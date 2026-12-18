@@ -595,8 +595,23 @@ class FitRun:
     (`dew.training.cooldown.Pending`): one its checkpoints kept unfinished, as the pool agreed it, or
     one due at its last step, which runs after the step's final save (`Trainer._wind_down`)."""
     warmed: JSON = None
-    """The last rung whose scoring programs were prepared."""
+    """The last rung a warm of its scoring programs was asked at (`Trainer._warmed`), beside training or
+    not."""
+    scoring: tuple[JSON, frozenset[str]] | None = None
+    """The last rung whose scoring programs a warm beside training (`Evaluator.warmed`) or an evaluation
+    compiled, and the suites they score: an evaluation of others, or at another rung, compiles its own on the
+    live path, which the loop lands a save of the step whole before (row 17535)."""
     validation_shapes: dict[str, list[Batch]] | None = None
+
+    def scores_compiled(self, rung: JSON, suites: frozenset[str]) -> bool:
+        """Whether every one of `suites`' scoring programs was compiled at `rung` (`scoring`)."""
+        return self.scoring is not None and self.scoring[0] == rung and suites <= self.scoring[1]
+
+    def scored_compiled(self, rung: JSON, suites: frozenset[str]) -> None:
+        """Hold `suites`' scoring programs compiled at `rung`, beside those compiled there before
+        (`scoring`)."""
+        held = self.scoring[1] if self.scoring is not None and self.scoring[0] == rung else frozenset()
+        self.scoring = (rung, held | suites)
 
     def replaying(self, current: int, taken: Callable[[], None]) -> bool:
         """Whether the run's step `current` is one a resume from a save inside an update replays

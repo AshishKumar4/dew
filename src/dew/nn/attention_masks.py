@@ -11,6 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from dew.mesh import mesh_axes
+
 from .documents import CrossDocuments, document_ids
 from .precision import at_least_fp32, float32_einsum, operand_precision
 from .visibility import same_chunk, window_sides
@@ -297,6 +299,32 @@ def with_key_starts(mask: jax.Array | None, starts: jax.Array | None, key_length
                            key_value_seq_starts=starts)
 
 
+def whole_beside[T](query: jax.Array, operands: T) -> T:
+    """`operands` (a call's keys, mask, bias, ids or valid keys: any pytree) with no Explicit mesh axis that
+    splits `query`'s sequence splitting any of their dimensions, as their types place them
+    (`sharding.explicit_spec`): a product or comparison of its queries with whole keys (the QK-Clip probe's
+    visibility and logits, `max_attention_logits`) then holds that axis on its queries alone, where operands
+    split over it on both free dimensions would place the result on it twice, which no sharding holds. The
+    attention itself exchanges its sequence's shards (`sequence_parallel_attention`); `operands` as they lie
+    where no Explicit axis splits the queries' sequence."""
+    from dew.nn.sharding import explicit_spec
+
+    placed = explicit_spec(query)
+    splitting = set() if placed is None else set(mesh_axes(placed.spec[-3])) & set(placed.mesh.explicit_axes)
+
+    def kept(part):
+        names = tuple(axis for axis in mesh_axes(part) if axis not in splitting)
+        return names or None
+
+    def whole(x):
+        held = explicit_spec(x) if isinstance(x, jax.Array) else None
+        if held is None or not any(splitting & set(mesh_axes(part)) for part in held.spec):
+            return x
+        return jax.sharding.reshard(x, jax.sharding.PartitionSpec(*map(kept, held.spec)))
+
+    return jax.tree.map(whole, operands) if splitting else operands
+
+
 def max_attention_logits(query: jax.Array, key: jax.Array, *, causal: bool = False,
                          sliding_window: int | None = None,
                          mask: jax.Array | None = None,
@@ -312,6 +340,7 @@ def max_attention_logits(query: jax.Array, key: jax.Array, *, causal: bool = Fal
     it already.
     """
     heads = query.shape[-2]
+    key, mask, bias = whole_beside(query, (key, mask, bias))
     key = repeat_kv_heads(key, heads)
     scale = 1.0 / math.sqrt(query.shape[-1])
     wide = at_least_fp32(jnp.result_type(query.dtype, key.dtype))

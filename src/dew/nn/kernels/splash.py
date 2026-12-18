@@ -63,7 +63,7 @@ from dew.nn.derivatives import Realization, Statement, bind, with_gradients_form
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates import attention_algebra, product
-from dew.nn.precision import compensated_sum, configured_precision, products_dtype
+from dew.nn.precision import compensated_sum, configured_precision, fp32_sum, products_dtype
 
 # Dew: a hidden key's logit -inf, not upstream's finite -0.7 * float32's largest, which outweighed a row's
 # own keys below it (a causal first query's one key at -3e38 read the hidden keys' values); a row's state
@@ -1207,10 +1207,11 @@ def _attention_bwd(blocks: BlockSizes, call: _Call, saved: tuple, operands: tupl
     if sinks is not None:
         # Dew: each query's D is di, the dQ kernel's own sum_k p * dp, not the rounded output's
         # rowsum(o * do).
-        # Dew: summed over its queries once rounded (`compensated_sum`), matching the reference's softmax VJP
-        # more closely than a plain float32 reduction.
+        # Dew: summed over its queries as the reference's softmax VJP sums them (`fp32_sum`), compensated and
+        # rounded once under the accurate forms alone (`compensated_sum`).
         sinks_exp = -_weights(sinks[..., None].astype(jnp.float32), peak, inverse)
-        dsinks = compensated_sum(sinks_exp * di, (sinks_exp.ndim - 1,)).astype(sinks.dtype)
+        summed = compensated_sum if generation.numerics().forms == "accurate" else fp32_sum
+        dsinks = summed(sinks_exp * di, (sinks_exp.ndim - 1,)).astype(sinks.dtype)
     (dq, dk, dv), dsinks = with_gradients_formed((dq, dk, dv), dsinks)
     return (
         zero_from_primal(fwd_mask_info),

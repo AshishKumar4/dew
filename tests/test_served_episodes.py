@@ -239,6 +239,58 @@ def test_an_episode_schedulers_cohort_draws_what_its_policy_draws_whole(kind, se
             np.testing.assert_array_equal(scheduled[name], whole[name], err_msg=f"seed {seed}: {name}")
 
 
+def test_a_scheduled_cohort_served_over_pages_records_its_samplers_heads_as_drawn_whole():
+    """An episode scheduler's cohort served over its model's pages (`RolloutScheduler.episodes`), its policy
+    asking for a head (`Sampling.head`, which score centering reads: `GRPOObjective(score_centering=True)`),
+    records each action's head as the policy drawing every turn whole records it (row 17547: the served
+    turns' generation dropped the heads, and the objective refused the cohort)."""
+    from dew.objectives.rl import GRPOObjective
+    from dew.objectives.rl.scheduler import RolloutScheduler, Synchronous
+
+    model = attention_model().with_kv_cache(KVCache(page_size=PAGE))
+    sampling = replace(GREEDY, eos_token_ids=tuple(range(1, VOCAB)), head=4)
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    policy = TextGeneration(model, variables)
+    acquisition = RolloutScheduler.episodes(
+        policy, conversations, lambda episode: 1.0,
+        objective=GRPOObjective(model, seq_len=PROMPT + RESPONSE, score_centering=True),
+        max_prompt_tokens=PROMPT, max_new_tokens=RESPONSE, max_turns=TURNS, sampling=sampling).acquisition
+    assert isinstance(acquisition, Synchronous)
+    drawing = acquisition.collector
+    assert isinstance(drawing, EpisodeCollector) and drawing.cache is not None, "served over its pages"
+
+    def heads(drawing: EpisodeCollector) -> list:
+        snapshot = Snapshot(variables, 0, 0, jax.random.key(23))
+        return [(transition.action.tokens, transition.action.head_ids, transition.action.head_log_probs)
+                for episode in drawing.episodes(snapshot, [Task("31")], GROUPS)
+                for transition in episode.transitions]
+
+    served = heads(drawing)
+    whole = heads(EpisodeCollector(policy, conversations, lambda episode: 1.0, PROMPT, RESPONSE, TURNS,
+                                   sampling=sampling))
+    assert served and all(ids is not None for _, ids, _ in served), served
+    assert served == whole
+
+
+def test_a_request_of_no_tokens_under_a_head_settles_its_empty_draws():
+    """A request of no new tokens (`Server.submit(..., 0)`) to a server whose policy asks for a head
+    (`Sampling.head`) settles at once, no token drawn and its head holding no slot, as a request's head
+    holds its draws' (row 17542: its empty head refused the copy into its slots)."""
+    from dew.inference.serving import Server
+
+    model = attention_model()
+    variables = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
+    # No end of text: the drawn request draws both its tokens.
+    sampling = replace(GREEDY, head=4, eos_token_ids=None)
+    server = Server.from_task(TextGeneration(model, variables, sampling=sampling), slots=2, capacity=16)
+    empty, drawn = server.submit([1, 2], 0, key=0), server.submit([1, 2], 2, key=0)
+    server.run()
+    held = [empty.result(), drawn.result()]
+    assert [int(np.asarray(each.lengths)[0]) for each in held] == [0, 2]
+    assert [np.asarray(each.head_ids).shape for each in held] == [(1, 0, 4), (1, 2, 4)]
+    assert (np.asarray(held[1].head_ids)[0, :, 0] == np.asarray(held[1].tokens)[0, -2:]).all()
+
+
 def test_a_collectors_served_cohorts_share_one_server_released_between_them(tmp_path):
     """A collector's served cohorts (`EpisodeCollector.cache`) share one server: made for the first, each
     later cohort's snapshot reloaded into it (`Server.reload`), and its cache, states and copy of the weights

@@ -218,9 +218,16 @@ def into_next_column(columns: int, rows: int, extent: int | None) -> bool:
     return columns == 1 and extent is not None and extent % rows != 0
 
 
-def written(smem, value: jax.Array) -> None:
-    """`value` written to the shared buffer `smem` in its dtype by an optimized transfer from its layout."""
-    smem[...] = value.astype(smem.dtype)
+def written(smem, value: jax.Array, *, ordered: bool = False) -> None:
+    """`value` written to the shared buffer `smem` in its dtype by an optimized transfer from its layout;
+    `ordered`, taking none of the warpgroup barriers Pallas puts before and after a store
+    (`unsafe_no_auto_barrier`), where its caller orders every other access of `smem` around it: a wait's
+    barrier before it, past every earlier read of `smem`, and `plgpu.commit_smem`'s fence and barrier after
+    it, before any copy or thread reads it (`stored`, `staged`)."""
+    if ordered:
+        plgpu.store(smem, value.astype(smem.dtype), unsafe_no_auto_barrier=True)
+    else:
+        smem[...] = value.astype(smem.dtype)
 
 
 def buffer_waits(chunks: int, buffers: int) -> tuple[int, ...]:
@@ -270,31 +277,80 @@ def chunked(value: jax.Array, view, smem) -> list[tuple[jax.Array, "Ref"]]:
 @dataclasses.dataclass(frozen=True)
 class StagedWriter:
     """A staged epilogue writer passed to `stored` / `Family.stored` in place of a register array:
-    `write(smem)` populates the shared staging buffer `smem` (or writes directly when `smem is None`)."""
+    `write(smem)` populates the shared staging buffer `smem` (or writes directly when `smem is None`).
+    `ordered`: its writes take none of Pallas's store barriers (`written`'s `ordered`, `Issuer.written`'s),
+    `stored`'s own ordering them as it orders a register array's."""
 
     write: Callable[["Ref | None"], None]
+    ordered: bool = False
 
 
-def stored(parts, views, *, smem, wait: bool = True) -> None:
+def stored(parts, views, *, smem, wait: bool = True, entered: bool = False) -> None:
     """Each of `parts` (a register array or a `StagedWriter`) written whole to its view of `views` through
-    the shared buffer `smem`, in turn, a chunk of its columns at a time where `smem` is narrower (`chunked`),
-    the buffer reused once its copy has read it; the last copy's reads of `smem` waited for unless `wait` is
-    false, when it stays in flight, one store group (`Family.store_wait`). Its writes to global memory land
-    on their own: a reader of them within the launch waits for them where it makes them visible
+    shared memory: through the one buffer `smem` in turn, a chunk of its columns at a time where `smem` is
+    narrower (`chunked`), the buffer reused once its copy has read it; or, `smem` a tuple of distinct tiles
+    one a part, each whole in its own, every part written before one fence and barrier and their copies one
+    store group (`_stored_apart`). The last copies' reads waited for unless `wait` is false, when they stay
+    in flight, one store group (`Family.store_wait`). A write takes no barrier of its own (`written`'s
+    `ordered`): one barrier before the first orders it after every earlier access of its buffer (the one
+    ending the caller's wait just before, `entered`, else its own), a wait's between two parts through one
+    buffer, and `plgpu.commit_smem`'s fence and barrier the copies after it (Pallas's barrier before and
+    after each store, and the commit's, met a GDN states walk's chunk 18 times). Its writes to global memory
+    land on their own: a reader of them within the launch waits for them where it makes them visible
     (`Family.visible`, `kept`, a partial's exchange), so no wait for them follows every store (on a B200 a
     full wait's L1 invalidate, `CCTL.IVALL`, took 1.5% to 7% of the recurrence launches' warp stalls)."""
+    if isinstance(smem, tuple):
+        _stored_apart(parts, views, smem, wait=wait, entered=entered)
+        return
     pieces = [piece for part, view in zip(parts, views, strict=True)
               for piece in ([(part, view)] if isinstance(part, StagedWriter) else chunked(part, view, smem))]
     last = len(pieces) - 1
     for index, (part, view) in enumerate(pieces):
-        if isinstance(part, StagedWriter):
-            part.write(smem)
-        else:
-            smem[...] = part.astype(smem.dtype)
+        _staged(part, smem, entered=entered or index > 0)
         plgpu.commit_smem()
         plgpu.copy_smem_to_gmem(smem, view)
         if index < last or wait:
             plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+
+
+def _stored_apart(parts, views, tiles: tuple, *, wait: bool, entered: bool) -> None:
+    """`stored` through a tile of each part's own (`tiles`): every part written whole into its tile, one
+    fence and barrier past them all (`plgpu.commit_smem`), their copies issued together and committed as
+    one store group, its reads waited for unless `wait` is false. A part wider than its tile raises
+    (`ValueError`): its chunks would take its tile in turn, a wait between each."""
+    for index, (part, view, tile) in enumerate(zip(parts, views, tiles, strict=True)):
+        if not isinstance(part, StagedWriter) and len(chunked(part, view, tile)) > 1:
+            raise ValueError(f"a part of {part.shape[-1]} columns fits no tile of {tile.shape[-1]} whole")
+        _staged(part, tile, entered=entered or index > 0)
+    plgpu.commit_smem()
+    last = len(tiles) - 1
+    for index, (view, tile) in enumerate(zip(views, tiles, strict=True)):
+        plgpu.copy_smem_to_gmem(tile, view, commit_group=index == last)
+    if wait:
+        plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+
+
+def _staged(part, smem, *, entered: bool) -> None:
+    """`part` written into `smem` for its copy (`stored`), its write taking no barrier of its own
+    (`written`'s `ordered`, a `StagedWriter`'s own): past a barrier of its threads first unless one has just
+    ordered it after every earlier access of `smem` (`entered`). A writer whose writes take Pallas's
+    barriers (`StagedWriter.ordered` false) meets them alone."""
+    if isinstance(part, StagedWriter):
+        if part.ordered and not entered:
+            _met()
+        part.write(smem)
+        return
+    if not entered:
+        _met()
+    written(smem, part, ordered=True)
+
+
+def _met() -> None:
+    """The warpgroup's threads past every access of shared memory before it (`mosaic.synced`)."""
+    from dew.nn.kernels import launches
+    from dew.nn.kernels.templates import mosaic  # it builds on this module
+
+    mosaic.synced(bool(launches.interpreting()))
 
 
 EXCHANGED_COLUMNS = 32
