@@ -368,34 +368,17 @@ def _gradient(index: Index, scaled, row, rows: int, held: set[int]
 def _reverse_call(scale: float, dtype, split: jax.sharding.PartitionSpec, flipped: bool,
                   transposed: bool | None, *values):
     """The map's reverse over the region's values (`_reversed`: the streams, the scaled cotangent, the rows'
-    vector, the table as the product reads it, laid back where `flipped`, and the widened row, which it reads
-    none of): the streams' cotangent and, where the
-    program makes it (`transposed` not None), the map's gradient as it lays it (`[parts * columns, mixes]`
-    where `transposed`), one launch
-    (`stream_map.mixes_reverse`), on each device's own rows where `split` splits them
-    (`shards.value_split`, `sharding.on_shards`; the table whole on each, its gradient summed over them)."""
+    vector, the table as the product reads it, laid back where `flipped`, and the widened row, which the
+    launch walks the streams in place of): the streams' cotangent and, where the program makes it
+    (`transposed` not None), the map's gradient as it lays it (`[parts * columns, mixes]` where
+    `transposed`), one launch planning that alone (`stream_map.mixes_reverse`'s `gradient`) on each device's
+    own rows where `split` splits them (its `rows`: the kernel's placement, the table whole on each, its
+    gradient summed over them)."""
     from dew.nn.kernels import stream_map
-    from dew.nn.sharding import on_shards
 
-    # The widened row the region's equations read is no operand of the launch, which walks the streams.
-    read = values[:4]
-
-    def launched(streams, scaled, vector, laid):
-        table = laid.T if flipped else laid
-        return stream_map.mixes_reverse(streams, scaled, vector * scale, table, dtype=dtype)
-
-    if not split:
-        dstreams, dtable = launched(*read)
-    else:
-        axes = tuple(axis for entry in split if entry
-                     for axis in ((entry,) if isinstance(entry, str) else entry))
-
-        def local(*own):
-            dstreams, dtable = launched(*own)
-            return dstreams, jax.lax.psum(dtable, axes)
-
-        dstreams, dtable = on_shards(local, split, read, whole=(3,),
-                                     out_specs=(split, jax.sharding.PartitionSpec()))
-    if transposed is None:
+    streams, scaled, vector, laid = values[:4]
+    dstreams, dtable = stream_map.mixes_reverse(streams, scaled, vector * scale, laid.T if flipped else laid,
+                                                dtype=dtype, gradient=transposed is not None, rows=split)
+    if dtable is None:
         return (dstreams,)
     return dstreams, dtable.T if transposed else dtable

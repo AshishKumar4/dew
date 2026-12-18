@@ -186,9 +186,11 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
     no product writing the widened row's cotangent `[*rows, parts * columns]` in fp32 left to XLA; on a CPU
     (the reverse's XLA arm, its sums of the map's gradient ordered by the rows it walks) holding check 1
     against the step as written; on two devices splitting the tokens, each device's own rows, the map's
-    gradient summed over them. Its float32 products summed in float32 (`precision.FP32_SUMS`), as an
-    accelerator sums them; the same map stating TF32's products (each product's table rounded first, which
-    the launch multiplies whole) takes no launch, its products as written (`statistics._whole_fp32`)."""
+    gradient summed over them. Pulled back along the streams alone (a frozen map), its launch plans no
+    gradient: its only output the streams' bf16 cotangent (`mixes_reverse`'s `gradient`). Its float32
+    products summed in float32 (`precision.FP32_SUMS`), as an accelerator sums them; the same map stating
+    TF32's products (each product's table rounded first, which the launch multiplies whole) takes no launch,
+    its products as written (`statistics._whole_fp32`)."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from kernel_compile import compiling_for
@@ -217,6 +219,10 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
         _, pull = jax.vjp(lambda each, table: mixes(each, table, 1e-6), streams, fn)
         return pull(cotangent)
 
+    def streams_step(streams, fn, cotangent):
+        _, pull = jax.vjp(lambda each: mixes(each, fn, 1e-6), streams)
+        return pull(cotangent)
+
     streamed = (2, 8, 4, 64)
     split = placed == "tokens split"
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if split else None
@@ -233,11 +239,14 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
                   for each in drawn(0))
     with (compiling_for("sm90", hopper), nn.logical_axis_rules(DEFAULT_RULES),
           jax.default_matmul_precision(FP32_SUMS)):
-        lowered = dew.jit(step).trace(*typed).lower()
+        lowered, alone = (dew.jit(each).trace(*typed).lower() for each in (step, streams_step))
     calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
     assert calls.count("stream_map_reverse") == (products == "fp32"), calls
     if products == "tf32":
         return
+    reverses = [[kind for _, kind in call.signature[1]] for call in kernel_calls(alone, unrun=True)
+                if call.name.startswith("stream_map_reverse")]
+    assert reverses == [["bf16"]], reverses
     wide = [op for op in _operations(lowered) if op[0] == "stablehlo.dot_general"
             and any(shape[-1:] == (math.prod(streamed[2:]),) and kind == "f32" for shape, kind in op[3])]
     assert not wide, wide
@@ -245,6 +254,8 @@ def test_a_next_sites_maps_reverse_walks_the_streams_once_for_their_cotangent_an
           jax.default_matmul_precision(FP32_SUMS),
           contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
         assert_as_exact(dew.jit(step), jax.jit(step), drawn, "the next site's map's reverse", seeds=8)
+        assert_as_exact(dew.jit(streams_step), jax.jit(streams_step), drawn,
+                        "the next site's map's reverse along the streams alone", seeds=2)
 
 
 def test_a_products_sum_with_itself_lowers_as_written():
