@@ -1352,10 +1352,9 @@ L_base:
             _rime.install_verified_image(reloc_cubin, "33" * 32, "sm_90a", sym, 0, 16, 0)
 
     # Truncated v3 bundles claiming impossible cubin/entry counts fail before allocating memory.
-    for bad_wire in (
-        b"RIMEKB01" + (3).to_bytes(4, "little") + (0xFFFFFFFF).to_bytes(4, "little"),
-        b"RIMEKB01" + (3).to_bytes(4, "little") + (0).to_bytes(4, "little") + (0xFFFFFFFF).to_bytes(4, "little"),
-    ):
+    hdr_v3 = b"RIMEKB01" + (3).to_bytes(4, "little")
+    u32_max = (0xFFFFFFFF).to_bytes(4, "little")
+    for bad_wire in (hdr_v3 + u32_max, hdr_v3 + (0).to_bytes(4, "little") + u32_max):
         with pytest.raises(ValueError):
             _rime.install_kernel_bundle(bad_wire)
         with pytest.raises(ValueError):
