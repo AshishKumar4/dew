@@ -1989,7 +1989,7 @@ class LMObjective(TokenScorer):
             counted = jnp.where(counts > 0, values.astype(width), 0) * counts.astype(width)
             return jnp.pad(counted, ((0, 0), (0, length - counted.shape[1])))
 
-        held, counted, mass = self._weighing(losses, weights, batch, width)
+        held, counted, mass = self._targets_weighed(losses, weights, batch, width)
         ce = Ratio(self.row_mean(losses, batch, weights=weights).total, counted)
         units = shares(held(losses), weights)
         prediction = Ratio(self.row_mean(held(losses), batch, weights=weights).total, mass)
@@ -2068,8 +2068,8 @@ class LMObjective(TokenScorer):
         return _Scored(statistics, Aux(reported, qk_stats=qk, effects=effects, inspected=scores.inspected,
                                        amax=scores.amax), scores, units)
 
-    def _weighing(self, losses: jax.Array, weights: jax.Array, batch: Batch, width
-                  ) -> tuple[Callable[[jax.Array], jax.Array], jax.Array, jax.Array]:
+    def _targets_weighed(self, losses: jax.Array, weights: jax.Array, batch: Batch, width
+                         ) -> tuple[Callable[[jax.Array], jax.Array], jax.Array, jax.Array]:
         """How its loss weighs its targets' cross entropies `losses` (`token_weights`): a cross entropy's
         weighing, at its probability's weight where it weighs them so (`ProbabilityWeights`), read from that
         cross entropy alone; the targets' count; and the loss's one mass, that count, or their probability
