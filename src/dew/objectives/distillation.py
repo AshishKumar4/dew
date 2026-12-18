@@ -169,6 +169,17 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
     untraced: ClassVar[Mapping[str, str]] = {
         "_projection_shapes": "a function of its feature pairs and the modules its programs run, which the "
                               "key holds"}
+    undelegated: ClassVar[Mapping[str, str]] = {
+        "complete_variables": "its draw (`init`) is each model's own, the student's and the teacher's `init`",
+        "fresh_variables": "its draw (`init`) is each model's own, the student's and the teacher's `init`",
+        "predict": "it scores through both models inside its own loss, and no run reads it as a model",
+        "final_states": "it scores through both models inside its own loss, and no run reads it as a model",
+        "output_table": "it scores through both models inside its own loss, and no run reads it as a model",
+        "predicts_by_head": "it scores through both models inside its own loss, and no run reads it as one",
+        "scored_units": "its loss mixes two models' terms, which credit no unit of the student's alone",
+        "task_settings": "its record is the student's own (`inference_record`), its task's settings among it"}
+    """The capabilities of the objective protocol its student or teacher states that it answers by no
+    delegation, each with the reason, every other one delegated or composed (row 17565)."""
 
     def __init__(
         self,
@@ -339,6 +350,17 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         count = len(self.student.program_key())
         self.student.substitute(modules[:count])
         self.teacher.substitute(modules[count:])
+
+    def tiles_first(self, templated: bool) -> bool:
+        """Whether a cold fit search starts its heads at their tile: as its student's does, which `tile_head`
+        moves the teacher's beside (row 17565: none, and its search climbed a rung its student's skips)."""
+        return self.student.tiles_first(templated)
+
+    def unfuse_head(self) -> str | None:
+        """The student's head moved from its gradient in the forward to the tiled head's backward, as its own
+        fit ladder moves it; the frozen teacher's never takes one (`restore_head`) (row 17565: it moved none,
+        and the ladder stopped short of the rung)."""
+        return self.student.unfuse_head()
 
     def tile_head(self, tile: tuple[int, int] | None = None) -> str | None:
         """Tile the student's head, the vocabulary head this objective trains, and the teacher's alike, so
