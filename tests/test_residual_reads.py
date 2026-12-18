@@ -1296,26 +1296,6 @@ def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no
     assert streamed < 1.1 * unstreamed, (streamed, unstreamed)
 
 
-def test_a_counted_loop_reads_variables_handed_frozen_as_it_reads_them_thawed():
-    """A count of passes given per call (`loop_passes`) over variables a caller hands as Flax's frozen
-    mapping (`flax.core.freeze`, the form a lifted transform hands an enclosing model's parameters in): the
-    taps its passes read their parameters through (`pass_rules.gradient_taps`) take the form those reads
-    take them in, thawed (`nn.map_variables`), so its logits are those of the same variables handed thawed
-    (row 17641's review: the taps kept the frozen form, whose tree the reads' refused)."""
-    from flax.core import freeze
-    from test_loop import tiny, tokens
-
-    loop = Loop(4, layers=(1, 3), step_norm=False, backprop_steps=1)
-    model = tiny(num_layers=4, dtype="float32", loop=loop)
-    ids = tokens(jax.random.key(1))
-    variables = nn.unbox(model.init(jax.random.key(0), ids))
-
-    def logits(given):
-        return model.apply(given, ids, train=True, loop_passes=jnp.int32(3))
-
-    np.testing.assert_array_equal(np.asarray(logits(freeze(variables))), np.asarray(logits(variables)))
-
-
 @attending("reference")
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_under(reads):

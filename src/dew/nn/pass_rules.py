@@ -31,7 +31,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.core import unfreeze
 
 from .. import _cache
 from .._records import ADDED
@@ -1067,10 +1066,7 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
         return _tap(leaf) if jnp.issubdtype(leaf.dtype, jnp.inexact) and (
             not mesh.explicit_axes or jax.typeof(leaf).sharding.mesh == mesh) else None
 
-    # Each tree thawed, as the passes' reads take their parameters (`nn.map_variables`): a caller's, or an
-    # enclosing lifted transform's, frozen parameters (row 17641's review).
-    taps = {name: jax.tree.map(tapped, unfreeze(tree))
-            for name, tree in model.variables.get('params', {}).items()
+    taps = {name: jax.tree.map(tapped, tree) for name, tree in model.variables.get('params', {}).items()
             if (run := group_layers(name)) is None or not read.isdisjoint(run)}
     return {name: tree for name, tree in taps.items() if jax.tree.leaves(tree)}
 
