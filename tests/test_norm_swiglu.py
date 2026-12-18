@@ -672,8 +672,9 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     itself, no map of whole rows), chosen or named, and over an Explicit mesh splitting the streams' features,
     named (row 17621: its sides read on their own axes, no stream's parts merged with its split features, the
     mix handed a launch's rank-2 tiles, each token's weight its own; one token's, no row axis, its one row);
-    its consumers' plain output stated by its layout (`formed_rows.Tile`) as by its dtype: the streams bitwise the mix's, the squares within the fp32 reduction bound of float64's; of no tokens,
-    empty streams and squares (XLA's arm, the rows' extents stated, none inferred from an empty row)."""
+    its consumers' plain output stated by its layout (`formed_rows.Tile`) as by its dtype: the streams
+    bitwise the mix's, the squares within the fp32 reduction bound of float64's; of no tokens, empty streams
+    and squares (XLA's arm, the rows' extents stated, none inferred from an empty row)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import formed_rows
