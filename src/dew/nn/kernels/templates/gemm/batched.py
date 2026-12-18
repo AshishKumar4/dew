@@ -142,18 +142,32 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
     return lambda *args: _with_committed(dispatched, *args)
 
 
-def _folded_sides(arrays: tuple, axes_of: tuple, mapped: tuple) -> tuple[tuple, tuple]:
+def _folded_sides(arrays: tuple, axes_of: tuple, mapped: tuple) -> tuple[tuple, tuple, tuple[int, ...]]:
     """A vmapped dense kernel gradient's epilogue's side operands as the grouped launch its fold runs takes
     them (`batched_gemm_t`): each a mapped matrix's (`mapped`, its batch axis leading) on the folded
     gradient's groups, its axes led by 'groups' (its own one group, where it states it, its batch's); each
-    shared one whole, as it is."""
-    folded, laid = [], []
-    for array, axes, held in zip(arrays, axes_of, mapped, strict=True):
+    shared one whole, as it is. Last, the places of the mapped column vectors, whose group the launch hands
+    a tile of (its rows alike), which the matrix's own call handed a column (`folded_epilogue`)."""
+    folded, laid, columned = [], [], []
+    for at, (array, axes, held) in enumerate(zip(arrays, axes_of, mapped, strict=True)):
         if held and 'groups' in axes:
             array = array.reshape(-1, *array.shape[2:])
+        elif held and tuple(axes) == ('columns',):
+            columned.append(at)
         folded.append(array)
         laid.append(('groups', *axes) if held and 'groups' not in axes else tuple(axes))
-    return tuple(folded), tuple(laid)
+    return tuple(folded), tuple(laid), tuple(columned)
+
+
+def folded_epilogue(epilogue, columned: tuple[int, ...]):
+    """A vmapped dense kernel gradient's `epilogue` as its fold's grouped launch calls it: each side at
+    `columned` (`_folded_sides`) its tile's first row, the column the matrix's own call handed it, so the
+    epilogue sees each side at the rank it was written for (row 17738)."""
+    return epilogue if not columned else functools.partial(_columns_restored, epilogue, columned)
+
+
+def _columns_restored(epilogue, columned: tuple[int, ...], acc, *sides):
+    return epilogue(acc, *(side[0] if at in columned else side for at, side in enumerate(sides)))
 
 
 def batched_gemm_t(dispatch_fn: Callable, run_gemm_t: Callable, portable_fn: Callable, *, dense: bool,

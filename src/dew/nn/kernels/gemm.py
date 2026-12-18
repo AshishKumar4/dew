@@ -891,8 +891,9 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
         lambda lf, rf, s, pa, ep, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
                                                     out_dtype=out_dtype, precision=precision,
-                                                    interpret_on_cpu=interpret_on_cpu, epilogue=epilogue,
-                                                    epilogue_sides=ep),
+                                                    interpret_on_cpu=interpret_on_cpu,
+                                                    epilogue=batched.folded_epilogue(epilogue, ep[2]),
+                                                    epilogue_sides=ep[:2]),
         portable, dense=dense, prologue=(prologue, prologue_axes), epilogue_axes=epilogue_axes)
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
     # without linearizing `custom_vmap_p` (row 6104).

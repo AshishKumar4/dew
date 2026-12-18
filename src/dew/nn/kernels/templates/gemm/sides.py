@@ -160,24 +160,23 @@ def gradient_whole(arrays: tuple, axes_of: tuple, shape: tuple[int, int, int]) -
         for array, axes in zip(arrays, axes_of, strict=True))
 
 
-def gradient_tiled(arrays: tuple, axes_of: tuple, shape: tuple[int, int, int]) -> tuple:
-    """A kernel gradient's epilogue's side operands as its bound hook takes them over the whole gradient of
-    `shape` read as one tile `[groups * depth, width]` (a split's runs' sum's epilogue): each broadcast across
-    the gradient (`gradient_whole`), then as its hook holds it (`axes.hook_axes`): a tile, a row's value a
-    row `[groups * depth]`, or a column's a column `[width]`, as a launch hands its tiles."""
-    groups, depth, width = shape
+def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) -> jax.Array:
+    """A kernel gradient's `epilogue` over its whole gradient `sums` (`[groups, depth, width]`) as a launch
+    runs it a tile at a time: each group's matrix one tile, its group axis mapped apart (`jax.vmap`), never
+    merged with its depth, which a mesh may split (`P(None, 'tensor', None)`), and each of its side operands
+    (`gradient_sides`' arrays and axes) as its hook holds it at that tile (`gradient_tile`: a tile, a row's
+    value a row, a column's a column): XLA's program's and a split's runs' sum's one evaluator (row 17735)."""
     laid = []
-    for whole, axes in zip(gradient_whole(arrays, axes_of, shape), axes_of, strict=True):
-        tile = whole.reshape(groups * depth, width)
+    for whole, axes in zip(gradient_whole(arrays, axes_of, sums.shape), axes_of, strict=True):
         rowed, columned = _held(axes)
-        laid.append(tile if rowed and columned else tile[:, 0] if rowed else tile[0])
-    return tuple(laid)
+        laid.append(whole if rowed and columned else whole[:, :, 0] if rowed else whole[:, 0, :])
+    return jax.vmap(epilogue)(sums, *laid)
 
 
 def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
     """The shape a kernel gradient's epilogue side on `axes` takes at a `tile` `[rows, columns]` of its
-    gradient, as every launch and XLA's program hand it (`gradient_tiled`): a tile, a row's value a row, or a
-    column's a column (row 17735)."""
+    gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
+    or a column's a column (row 17735)."""
     rowed, columned = _held(axes)
     return tile if rowed and columned else (tile[0],) if rowed else (tile[1],)
 

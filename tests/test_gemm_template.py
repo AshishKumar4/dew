@@ -1186,37 +1186,76 @@ def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile
                                       np.asarray(jax.jit(truth)(*draw(seed))))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_depth_split_grouped_kernel_gradients_epilogue_runs_each_groups_matrix_on_xla():
+    """A grouped kernel gradient on XLA's program (`gemm_xla.stored_through`) over an Explicit mesh splitting
+    its rows' features, so its gradient lands depth-split (`P(None, 'tensor', None)`), its epilogue updating
+    each matrix's momentum a tile and a depth row's scale a row: each group's matrix the epilogue's one tile
+    (`sides.gradient_epilogue`), its group axis never merged with the split depth (row 17735), the gradient
+    kept depth-split, bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(17735)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), DEPTH, WIDTH)), jnp.float32)
+    decay, scale = (jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32) for _ in range(2))
+    rows = jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32)
+    want = _momentum(_kernel_gradient(x, dy, SIZES), momentum, decay, scale, rows)
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh):
+        x = jax.device_put(x, NamedSharding(mesh, PartitionSpec(None, "tensor")))
+        momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, "tensor", None)))
+
+        @jax.jit
+        def updated(x, dy, momentum):
+            sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                     Side(scale, ("columns",)), Side(rows, ("rows",)))
+            with generation.chosen(grouped_matmul="xla"):
+                epilogue = Hook(_momentum, sides)
+                return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32, epilogue=epilogue)
+
+        got = updated(x, dy, momentum)
+        assert tuple(jax.typeof(got).sharding.spec)[:2] == (None, "tensor"), jax.typeof(got).sharding
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @INTERPRETS
 def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch():
     """A batch of dense kernel gradients (`jax.vmap` of `gemm.gemm_t`), each updating its own matrix's
-    momentum (a mapped side), its decay, scale and rows' scale shared: one grouped launch of an sm90's
-    template, its batch the launch's groups and each momentum its group's (`batched._folded_sides`), not XLA's
-    program a matrix (row 17738): bitwise each matrix's update."""
+    momentum and its own decay a column (mapped sides), its scale and rows' scale shared: one grouped launch
+    of an sm90's template, its batch the launch's groups and each momentum and decay its group's
+    (`batched._folded_sides`), the decay a column as the matrix's own call hands it (an epilogue indexing
+    it `[None, :]`), not XLA's program a matrix (row 17738): bitwise each matrix's update."""
     batch, rng = 3, np.random.default_rng(17738)
     x = jnp.asarray(rng.integers(-2, 3, (batch, ROWS, DEPTH)), jnp.bfloat16)
     dy = jnp.asarray(rng.integers(-2, 3, (batch, ROWS, WIDTH)), jnp.bfloat16)
     momentum = jnp.asarray(rng.integers(-8, 9, (batch, DEPTH, WIDTH)), jnp.float32)
-    decay, scale = (jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32) for _ in range(2))
+    decay = jnp.asarray(rng.integers(1, 5, (batch, WIDTH)) / 8, jnp.float32)
+    scale = jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32)
     rows = jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32)
 
-    def one(x, dy, momentum):
-        epilogue = Hook(_momentum, (Side(momentum, ("rows", "columns")), Side(decay, ("columns",)),
-                                    Side(scale, ("columns",)), Side(rows, ("rows",))))
+    def ranked(dw, momentum, decay, scale, rows):
+        return _momentum(dw, momentum, decay[None, :], scale, rows)
+
+    def one(x, dy, momentum, decay):
+        epilogue = Hook(ranked, (Side(momentum, ("rows", "columns")), Side(decay, ("columns",)),
+                                 Side(scale, ("columns",)), Side(rows, ("rows",))))
         with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
             return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=epilogue, interpret_on_cpu=True)
 
     with tuning.seen() as launched:
-        jax.eval_shape(jax.vmap(one), x, dy, momentum)
+        jax.eval_shape(jax.vmap(one), x, dy, momentum, decay)
     templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
                  and each.arguments.arguments.get("epilogue_operands")]
     assert len(templated) == 1, launched
     assert templated[0].arguments.arguments["tokens"].shape[0] == batch * ROWS, templated
-    def truth(x, dy, momentum):
+    def truth(x, dy, momentum, decay):
         return _momentum(_kernel_gradient(x, dy, None), momentum[None], decay, scale, rows)
 
     want = jax.vmap(truth)
-    np.testing.assert_array_equal(np.asarray(jax.jit(jax.vmap(one))(x, dy, momentum)),
-                                  np.asarray(jax.jit(want)(x, dy, momentum)))
+    np.testing.assert_array_equal(np.asarray(jax.jit(jax.vmap(one))(x, dy, momentum, decay)),
+                                  np.asarray(jax.jit(want)(x, dy, momentum, decay)))
 
 
 @INTERPRETS

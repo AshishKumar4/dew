@@ -84,7 +84,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
 )
 from dew.nn.kernels.templates.gemm.pricing import Walk, alike, family_of, tgmm_walk, tile_columns, tile_rows
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
-from dew.nn.kernels.templates.gemm.sides import gradient_tiled
+from dew.nn.kernels.templates.gemm.sides import gradient_epilogue
 from dew.nn.kernels.templates.gemm.tiling import TGMM, Tiles
 from dew.nn.kernels.templates.mosaic_sm100 import SCALE_ROWS, block_scale_views
 from dew.nn.kernels.templates.product import SCALE_DEPTH
@@ -287,7 +287,7 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
     `splits` runs of whole steps from the group's first step (at `origin`, the launch's
     `boundaries.step_origin`), the first and last clipped to its rows, each run a group of its own, its fp32
     partial summed after, then through `epilogue` where given (its function, side operands and their axes:
-    `sides.gradient_tiled`). The operands go as they came, the run's call
+    `sides.gradient_epilogue`). The operands go as they came, the run's call
     padding them (a padded table and its ungathered operand would meet at two row counts). An exact sum's
     runs sum exactly too, and their partials by IEEE adds in the runs' order: a reassociation of IEEE sums,
     which the exact-sum contract (`templates.product.promoted`) allows, where the tensor cores' truncating
@@ -313,10 +313,8 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
         gather=gather, whole_steps=dense, registers=registers, shared=shared, runs=tiles.splits)
     assert not isinstance(partials, tuple)  # one gradient, no cotangents side by side
     summed = partials.reshape(g, tiles.splits, m, n).sum(axis=1)
-    # The epilogue on its groups' rows one tile of the output's columns, as a launch's tiles run it, its
-    # side operands laid across the whole gradient as its hook takes a tile's (`sides.gradient_tiled`).
-    stored = summed if finish is None else finish(summed.reshape(g * m, n), *gradient_tiled(
-        epilogue_operands, epilogue_axes, (g, m, n))).reshape(g, m, n)
+    # The epilogue on each group's matrix as a launch's tiles run it (`sides.gradient_epilogue`).
+    stored = summed if finish is None else gradient_epilogue(finish, summed, epilogue_operands, epilogue_axes)
     return stored.astype(out_dtype)
 
 
