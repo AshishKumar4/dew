@@ -504,10 +504,15 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
         selected, finish = _output_launch(case.call, selected, arguments, options)
     route = generation.published(selected)
-    if (collected := _cache.KERNEL_WEIGHED.value) is not None:
-        collected.facts.append(_weighed(case.call, route.kernel))
-    if (bare := _cache.KERNEL_BARE.value) is not None:
-        bare.facts.append(_weighed(case.call, route.kernel, bare=True))
+    collected, bare = _cache.KERNEL_WEIGHED.value, _cache.KERNEL_BARE.value
+    if collected is not None or bare is not None:
+        # A Mosaic launch's derived tile is its binding's: derived once for both collections.
+        weighed = _weighed(case.call, route.kernel)
+        if collected is not None:
+            collected.facts.append(weighed)
+        if bare is not None:
+            bare.facts.append(weighed if route.kernel == MosaicGmm.name
+                              else _weighed(case.call, route.kernel, bare=True))
     if (bound := _cache.KERNEL_BOUND.value) is not None:
         bound.found.append((case.call, route.kernel))
     if finish is not None:
