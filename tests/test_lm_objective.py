@@ -428,8 +428,11 @@ def test_a_probability_weighted_loss_and_its_gradient_are_dynamic_fine_tunings(h
                                                     for each in (moved, student_moved))
         assert_computes_the_oracle(np.asarray(taken), np.asarray(true), "the distillation's move",
                                    roundings=WEIGHED_ROUNDINGS)
-        for (path, step), true_step in zip(jax.tree_util.tree_leaves_with_path(gradient),
-                                           jax.tree.leaves(true_gradient), strict=True):
+        # The student's parameters, which its loss trains (the frozen teacher's sum to the same twice).
+        student_gradient, true_student = (distilled["weighed"].student_variables(each)
+                                          for each in (gradient, true_gradient))
+        for (path, step), true_step in zip(jax.tree_util.tree_leaves_with_path(student_gradient),
+                                           jax.tree.leaves(true_student), strict=True):
             assert_computes_the_oracle(np.asarray(step), np.asarray(true_step),
                                        f"the distillation's move at {jax.tree_util.keystr(path)}",
                                        roundings=WEIGHED_ROUNDINGS)

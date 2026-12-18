@@ -1989,20 +1989,8 @@ class LMObjective(TokenScorer):
             counted = jnp.where(counts > 0, values.astype(width), 0) * counts.astype(width)
             return jnp.pad(counted, ((0, 0), (0, length - counted.shape[1])))
 
-        probability = self.token_weights
-
-        def held(values: jax.Array) -> jax.Array:
-            # A target's cross entropy at its probability's weight where the loss weighs it so
-            # (`ProbabilityWeights`), read from that cross entropy alone.
-            wide = values.astype(width)
-            return values if probability is None else wide * probability.held(wide)
-
-        counted = jax.lax.stop_gradient(self.row_mean(weights, batch).total)
+        held, counted, mass = self._weighing(losses, weights, batch, width)
         ce = Ratio(self.row_mean(losses, batch, weights=weights).total, counted)
-        # The loss's one mass: its targets' count, or their probability weights summed where they normalize
-        # it.
-        mass = counted if probability is None or not probability.normalized else jax.lax.stop_gradient(
-            self.row_mean(weights * probability.held(losses.astype(width)), batch).total)
         units = shares(held(losses), weights)
         prediction = Ratio(self.row_mean(held(losses), batch, weights=weights).total, mass)
         reported: dict[str, jax.Array | Pooled] = {"ce": ce, "perplexity": Exponentiated(ce.total, ce.mass)}
@@ -2079,6 +2067,23 @@ class LMObjective(TokenScorer):
                 reported["qk/max_logit"] = peak
         return _Scored(statistics, Aux(reported, qk_stats=qk, effects=effects, inspected=scores.inspected,
                                        amax=scores.amax), scores, units)
+
+    def _weighing(self, losses: jax.Array, weights: jax.Array, batch: Batch, width
+                  ) -> tuple[Callable[[jax.Array], jax.Array], jax.Array, jax.Array]:
+        """How its loss weighs its targets' cross entropies `losses` (`token_weights`): a cross entropy's
+        weighing, at its probability's weight where it weighs them so (`ProbabilityWeights`), read from that
+        cross entropy alone; the targets' count; and the loss's one mass, that count, or their probability
+        weights summed where they normalize it."""
+        probability = self.token_weights
+
+        def held(values: jax.Array) -> jax.Array:
+            wide = values.astype(width)
+            return values if probability is None else wide * probability.held(wide)
+
+        counted = jax.lax.stop_gradient(self.row_mean(weights, batch).total)
+        mass = counted if probability is None or not probability.normalized else jax.lax.stop_gradient(
+            self.row_mean(weights * probability.held(losses.astype(width)), batch).total)
+        return held, counted, mass
 
     def _query(self, params, prepared: ModelInputs, batch: Batch, step: Step):
         """Draw one time per document. Defer the query only if it depends on the
