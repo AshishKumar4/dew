@@ -1060,10 +1060,10 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
 @pytest.mark.parametrize("block, layers", [(1, None), (4, None), (4, (4, 8))],
                          ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
 def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epilogue(block, layers):
-    """A residual-read loop with low-rank adapters (`ResidualReads(adapter_rank=4)`, its time rows a batch
-    row's, `TimeReads`) differentiated, on an sm90 (its template interpreted), each launch its selector's: each
-    read's shift is its adapters' second product's launch (`kernels.adapted_read`), its epilogue reading the stream it shifts, wherever
-    the read runs: a read a layer (`DepthAttention.shifted`, a first layer's of whole sources among them), a
+    """A residual-read loop with low-rank adapters (`ResidualReads(adapter_rank=8)`, its time rows a batch
+    row's, `TimeReads`) differentiated, on an sm90 (its template interpreted), each launch its selector's:
+    each read's shift is its adapters' second product's launch (`kernels.adapted_read`), its epilogue reading
+    the stream it shifts, wherever the read runs: a read a layer (`DepthAttention.shifted`, a first layer's of whole sources among them), a
     pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row) and a sub-block's later layers
     one bank (`ReadBank`), forward and reverse (row 17674)."""
     from dew.nn.kernels import generation, grouped_matmul, tuning
