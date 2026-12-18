@@ -1840,7 +1840,6 @@ def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_
     bit."""
     import dew
     from dew.nn.kernels import gemm, grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm.hooks import MatrixCotangent, RowsCotangent
 
     bf16, f32 = jnp.bfloat16, jnp.float32
     rows, depth, width, groups = 256, 128, 192, 2
@@ -1865,17 +1864,15 @@ def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_
             hooked = dew.jit(step)(*operands)
         written = jax.jit(step)(*operands)
 
-    def hooked_by(op, kind) -> list:
-        called = [launch.arguments.arguments for launch in launches if isinstance(launch.op, op)]
-        # A launch's hook as the template takes it (`tuning.Prepared`), its source the hook stated.
-        stated = [(arguments, getattr(getattr(arguments.get("hooks"), "epilogue", None), "source", None))
-                  for arguments in called]
-        return [sorted((str(each.dtype), each.ndim) for each in arguments.get("epilogue_operands", ()))
-                for arguments, source in stated if isinstance(source, kind)]
+    def called(op) -> list:
+        return [launch.arguments.arguments for launch in launches if isinstance(launch.op, op)]
 
-    # The input gradient's launch takes no hook beside the gather; the matrix's reads the moment.
-    assert not hooked_by(grouped_matmul.MosaicGmm, RowsCotangent), launches
-    matrix = hooked_by(grouped_matmul.MosaicTgmm, MatrixCotangent)
+    # The input gradient's launches take no epilogue beside the gather; the matrix's reads the moment.
+    inputs = [getattr(arguments.get("hooks"), "epilogue", None)
+              for arguments in called(grouped_matmul.MosaicGmm)]
+    assert inputs and not any(inputs), launches
+    matrix = [sorted((str(each.dtype), each.ndim) for each in arguments["epilogue_operands"])
+              for arguments in called(grouped_matmul.MosaicTgmm) if arguments.get("epilogue_operands")]
     assert matrix and all(each == [("float32", 3)] for each in matrix), (matrix, launches)
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
