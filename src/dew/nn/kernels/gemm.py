@@ -252,12 +252,12 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
-    # Bound by its meaning, the portable program, its launch the realization stating its own pullback (the
-    # templates' products, `_pulled`, hooked too) and its forward, a named residual the forward's (`nested`).
+    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`, either operand hooked).
     pulled = _grouped_bound(backward)
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
-        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, zero_cotangents=True,
-        unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
+        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, hooked_operands=(0, 1),
+        hooked_scalars=(1,), zero_cotangents=True, unread=(9,) if retained is None else (),
+        nested=not any(named), primal=primal))
     outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside, gathered)
     return outs[0] if formed_alone else outs
@@ -447,25 +447,21 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     together = (_gradients_together(multiplied, d_products, matrices, given, group_sizes, compute, unnarrowed,
                                     {**options, 'tables': (gather, read)})
                 if wanted.issuperset(places) else None)
+    tabled = {**options, 'tables': (gather, read)}
     gradients = together or [None if place not in wanted
                              else jnp.zeros(own.shape, own.dtype) if d_product is None
                              else as_given(_kernel_gradient(multiplied[0], d_product, matrix, group_sizes,
-                                                            *multiplied[1:], compute, work,
-                                                            {**options, 'tables': (gather, read)}), own)
+                                                            *multiplied[1:], compute, work, tabled), own)
                              for place, d_product, matrix, own, work
                              in zip(places, d_products, matrices, given, unnarrowed, strict=True)]
-    # A hooked matrix's cotangent formed through its hook (a fused optimizer's update, `_matrix_hooked`) with
-    # every parameter gradient formed in its stored dtype, before the rows' cotangent leaves: one fence, so
-    # no layer below runs ahead of the update.
+    # A hooked matrix's update (`_matrix_hooked`) leaves with every parameter gradient and dX: one fence.
     fused = None if hook is None or operand == 0 else _matrix_hooked(
-        hook, stored_as, multiplied, (d_products, matrices, own_rhs), group_sizes, compute, works[0],
-        {**options, 'tables': (gather, read)})
+        hook, stored_as, multiplied, (d_products, matrices, own_rhs), group_sizes, compute, works[0], tabled)
     d_sides = tuple(_as_cotangent(d, a) for d, a in zip(d_epilogue, epilogue_arrays, strict=True))
     d_lhs, (gradients, d_prologue, d_sides, fused) = with_gradients_formed(
         d_lhs, (gradients, d_prologue, d_sides, fused))
     leaves = [d_lhs, gradients[0], zero_from_primal(group_sizes),
-              *(d_prologue or (None,) * len(prologue_arrays)),
-              *d_sides,
+              *(d_prologue or (None,) * len(prologue_arrays)), *d_sides,
               *gradients[1:], *(() if first is None else (zero_from_primal(first),)),
               *(() if gather is None else jax.tree.leaves(zero_from_primal(gather))),
               *(() if scatter is None else combined.leaves(scatter, d_weights, cotangent)),

@@ -75,7 +75,8 @@ class DecoderState:
     pending: jax.Array | None = None
     """Each row's token a speculative block emitted last and has not fed, -1 for none: the next block feeds
     it first, beside its candidates, in its one verify (`block_step`), and `logits` and `hidden` are the
-    target's before it. None for a decode that drafts nothing (`text.prefill_state`)."""
+    target's before it. None for a decode that drafts nothing, which a drafting decode's prefill owner seeds
+    (`drafting_state`)."""
     staged: Variables | None = None
     """The cache leaves a staged verify kept after every token it fed (`dew.nn.kv_cache.STAGED`), until the
     block keeps its accepted tokens (`DecodeOps.commit`); None otherwise."""
@@ -892,6 +893,17 @@ def refuse_undrafted(ops: DecodeOps) -> None:
                          "with MTP or DSpark weights or choose another strategy")
 
 
+def drafting_state(state: DecoderState, strategy: _Speculating | None) -> DecoderState:
+    """`state` as a decode under `strategy` carries it from its prefill on: where it drafts speculative
+    blocks (`Speculative`, `TreeSpeculative`), its rows holding no token unfed yet (`DecoderState.pending`,
+    -1), so every block's carry is one structure; as it is otherwise, an ordinary decode holding no such
+    leaf. The one initializer a prefill's owner calls, a server's admission and free slots included (row
+    17578: rows a loop's first passes drafted for were seated holding none)."""
+    if not isinstance(strategy, _Speculating) or state.pending is not None:
+        return state
+    return dataclasses.replace(state, pending=jnp.full((state.logits.shape[0],), -1, jnp.int32))
+
+
 def _coordinates(state: DecoderState, step: StepState, slots: jax.Array, held: jax.Array | None = None
                  ) -> jax.Array:
     """The logical coordinate of each slot a block may feed, its first the row's pending token where it
@@ -1248,7 +1260,9 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     assert verify is not None
     slots = jnp.arange(block_size + 1)[None, :]
     active, rows = step.active, step.rows
-    pending = jnp.full((rows,), -1, jnp.int32) if state.pending is None else state.pending
+    state = drafting_state(state, plan)
+    pending = state.pending
+    assert pending is not None
     held = pending >= 0
     # The response place of the block's first slot: a pending token's, the row's last emitted.
     origin = step.step - held.astype(jnp.int32)
@@ -1532,10 +1546,7 @@ def _speculate(state: DecoderState, start: StepState, ops: DecodeOps,
                          jnp.zeros(rows, bool)),
                    Head.point(jnp.full((rows, budget), -1), count).kept(jnp.zeros((rows, budget), bool))
                    if count else None)
-    if state.pending is None:
-        # No row holds a token unfed at first, and every block's carry holds one structure.
-        state = dataclasses.replace(state, pending=jnp.full((rows,), -1, jnp.int32))
-    carry = _SpeculativeCarry(state, start, empty)
+    carry = _SpeculativeCarry(drafting_state(state, plan), start, empty)
     out = lax.scan(outer, carry, None, length=plan.blocks(ops, budget))[0].out
     return dataclasses.replace(out, behavior_log_probs=jnp.where(out.valid, out.behavior_log_probs, 0.0),
                                raw_log_probs=jnp.where(out.valid, out.raw_log_probs, 0.0))

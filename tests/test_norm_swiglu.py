@@ -5,6 +5,7 @@ Held to float64 (check 1), not bitwise to XLA: bf16 VJPs keep wider intermediate
 import contextlib
 import dataclasses
 import functools
+import math
 import typing
 
 import jax
@@ -669,14 +670,16 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     launch's live operands leave room for) within the fp32 reduction bound, the reverse alone and with its
     cotangent's consumers fused (`hook`); a formed operand of no stream's parts side by side refused, the
     launch laying its rows by none. The write's streams and their squares (`formed_statistics`, the mix
-    written once beside each token's sum of its rounded streams' squares), its launch interpreted and XLA's
-    arm, the latter too over a mesh splitting the tokens (Auto, no axes stated: XLA's program partitions
-    itself, no map of whole rows), chosen or named, and over an Explicit mesh splitting the streams' features,
-    named (row 17621: its sides read on their own axes, no stream's parts merged with its split features, the
-    mix handed a launch's rank-2 tiles, each token's weight its own; one token's, no row axis, its one row);
-    its consumers' plain output stated by its layout (`formed_rows.Tile`) as by its dtype: the streams
-    bitwise the mix's, the squares within the fp32 reduction bound of float64's; of no tokens, empty streams
-    and squares (XLA's arm, the rows' extents stated, none inferred from an empty row)."""
+    written once beside each token's sum of its rounded streams' squares) and, given the next site's map
+    (`table`), its product with them, its launch interpreted and XLA's arm, the latter too over a mesh
+    splitting the tokens (Auto, no axes stated: XLA's program partitions itself, no map of whole rows),
+    chosen or named, and over an Explicit mesh splitting the streams' features or their tokens, named (row
+    17621: its sides read on their own axes, no stream's parts merged with its split features nor its split
+    tokens flattened, the mix handed a launch's rank-2 tiles, each token's weight its own; one token's, no
+    row axis, its one row); its consumers' plain output stated by its layout (`formed_rows.Tile`) as by its
+    dtype: the streams bitwise the mix's, the squares and the map's product within the fp32 reduction bound
+    of float64's; of no tokens, empty streams and squares (XLA's arm, the rows' extents stated, none
+    inferred from an empty row)."""
     from dew.nn.kernels import formed_rows
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -746,6 +749,11 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
         norm_swiglu._collapsed_backward_call(None, pre, scale, mean_square, dy, dread, norm,
                                              formed=Hook(mixed, (Side(out, ("rows", "columns")),)))
     squares = np.sum(np.square(np.asarray(streams, np.float64)), axis=(-2, -1))
+    # The next site's map (`stream_mixes`' `fn`), a row a mix over a token's streams flattened.
+    table = jax.random.normal(drawn_key(41, 0), (24, parts * width), f32)
+    flat = np.asarray(streams, np.float64).reshape(*lead, parts * width)
+    products = flat @ np.asarray(table, np.float64).T
+    bounds = np.abs(flat) @ np.abs(np.asarray(table, np.float64)).T
     # One token's streams, no row axis: the mix handed one row's tiles, as a launch lays them.
     first = (0,) * len(lead)
     one = Hook(mixed, tuple(Side(side.value[first], side.axes) for side in formed.sides))
@@ -753,19 +761,26 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
         written, summed = norm_swiglu.formed_statistics(one, dtype=bf16, implementation=each)
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams[first]))
         assert_fp32_reduction_bound(summed, squares[first], squares[first], terms=parts * width)
-    for written, summed in (norm_swiglu._written_statistics(formed, 0, bf16, kernel="pallas", interpret=True),
-                            norm_swiglu.formed_statistics(formed, dtype=bf16), *_split_statistics(formed)):
+    walked = functools.partial(norm_swiglu._written_statistics, formed, 0, out=bf16, kernel="pallas",
+                               interpret=True)
+    for written, summed, *mapped in (walked(None), walked(table),
+                                     norm_swiglu.formed_statistics(formed, dtype=bf16, table=table),
+                                     *_split_statistics(formed, table)):
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))
         assert_fp32_reduction_bound(summed, squares, squares, terms=parts * width)
+        for found in mapped:
+            assert_fp32_reduction_bound(found, products, bounds, terms=parts * width)
     none = Hook(mixed, tuple(Side(side.value[:0], side.axes) for side in formed.sides))
-    written, summed = norm_swiglu.formed_statistics(none, dtype=bf16)
-    assert (written.shape, summed.shape) == ((0, *lead[1:], parts, width), (0, *lead[1:]))
+    written, summed, mapped = norm_swiglu.formed_statistics(none, dtype=bf16, table=table)
+    assert (written.shape, summed.shape, mapped.shape) == (
+        (0, *lead[1:], parts, width), (0, *lead[1:]), (0, *lead[1:], table.shape[0]))
 
 
-def _split_statistics(formed) -> list:
-    """`formed`'s streams and squares on XLA's arm over a mesh splitting the tokens (Auto, no axes stated), as
-    chosen and as named, and over an Explicit mesh splitting the features (each side's where it holds a row's
-    columns, replicated elsewhere) or the streams' parts (each side's first parts axis, row 17677), named."""
+def _split_statistics(formed, table) -> list:
+    """`formed`'s streams, squares and product with the next site's map `table` on XLA's arm over a mesh
+    splitting the tokens (Auto, no axes stated), as chosen and as named, and over an Explicit mesh splitting
+    the features (each side's where it holds a row's columns, replicated elsewhere), the tokens (each side's
+    first row axis) or the streams' parts (each side's first parts axis, row 17677), named."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
     from sharded import collectives
 
@@ -777,7 +792,7 @@ def _split_statistics(formed) -> list:
         tokens = NamedSharding(mesh, PartitionSpec("data"))
         placed = Hook(formed.fn, tuple(Side(jax.device_put(side.value, tokens), side.axes)
                                        for side in formed.sides))
-        split = [norm_swiglu.formed_statistics(placed, dtype=bf16, implementation=each)
+        split = [norm_swiglu.formed_statistics(placed, dtype=bf16, table=table, implementation=each)
                  for each in ("auto", "xla")]
     features = Mesh(np.asarray(jax.devices()[:2]), ("model",), axis_types=(AxisType.Explicit,))
     with jax.set_mesh(features):
@@ -786,8 +801,9 @@ def _split_statistics(formed) -> list:
             return Side(jax.device_put(side.value, NamedSharding(features, PartitionSpec(*spec))), side.axes)
 
         featured_sides = tuple(map(featured, formed.sides))
-        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, featured_sides), dtype=bf16,
-                                                   implementation="xla"))
+        featured_statistics = norm_swiglu.formed_statistics(Hook(formed.fn, featured_sides), dtype=bf16,
+                                                            table=table, implementation="xla")
+        split.append(featured_statistics)
 
         # Each side its streams' parts split where it holds them (row 17677), its features whole.
         def parted(side):
@@ -798,8 +814,9 @@ def _split_statistics(formed) -> list:
             return Side(jax.device_put(side.value, placed), side.axes)
 
         parted_sides = tuple(map(parted, formed.sides))
-        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
-                                                   implementation="xla"))
+        parted_statistics = norm_swiglu.formed_statistics(Hook(formed.fn, parted_sides), dtype=bf16,
+                                                          table=table, implementation="xla")
+        split.append(parted_statistics)
 
         # Each token's squares summed where its parts are whole, before they are split again: no sum
         # between devices (row 17727).
@@ -814,15 +831,22 @@ def _split_statistics(formed) -> list:
         held = next(side for side in formed.sides if side.axes[-2:] == ("parts", "columns"))
         replicated = Side(jax.device_put(held.value, NamedSharding(features, PartitionSpec())), held.axes)
         branched_sides = tuple(replicated if side is held else featured(side) for side in formed.sides)
-        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, branched_sides), dtype=bf16,
+        branched_statistics = norm_swiglu.formed_statistics(Hook(formed.fn, branched_sides), dtype=bf16,
+                                                            implementation="xla")
+        split.append(branched_statistics)
+    batch = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(batch):
+        rowed = tuple(Side(jax.device_put(side.value, NamedSharding(batch, PartitionSpec("data"))), side.axes)
+                      for side in formed.sides)
+        split.append(norm_swiglu.formed_statistics(Hook(formed.fn, rowed), dtype=bf16, table=table,
                                                    implementation="xla"))
     # The streams placed as the side holding their parts lies, each split as it was split; a branch's split
     # features kept where the streams' own are whole.
     at = formed.sides.index(held)
-    for sides, (written, _) in zip((featured_sides, parted_sides), split[-3:-1], strict=True):
+    for sides, (written, *_) in ((featured_sides, featured_statistics), (parted_sides, parted_statistics)):
         assert _spec(written) == _spec(sides[at].value), (_spec(written), sides)
     branch = any(side.axes == ("rows", "columns") for side in formed.sides)
-    branched = split[-1][0]
+    branched = branched_statistics[0]
     assert _spec(branched)[-1] == ("model" if branch else None), _spec(branched)
     split.append(_overlapped_statistics(formed, held, branch))
     return split
@@ -1299,13 +1323,16 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["triton"] * 2
 
 
+@pytest.mark.parametrize("mapped", [False, True], ids=["its squares", "its squares and the next map's sums"])
 @pytest.mark.parametrize("target", ["sm90", "sm103"])
-def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(target):
+def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(target, mapped):
     """A hyper-connected 4-stream model's write at its width (`formed_statistics`), lowered for an H100 and a
     B300: the streams formed from the streams they mix, a token's mix weights, the write's weights and its
-    branch, written beside each token's sum of their squares by one launch, no mix product nor any reduction
-    over `[tokens, streams, width]` in XLA's program (the census's mix dot and add-reduce fusion, 206 GB a
-    40-layer B300 step at the feed-forward write alone)."""
+    branch, written beside each token's sum of their squares and, `mapped`, each of the next site's mixes'
+    product with them (`table`, `stream_mixes`' `fn`) by one launch, no mix product, no map's product nor any
+    reduction over `[tokens, streams, width]` in XLA's program (the census's mix dot and add-reduce fusion,
+    206 GB a 40-layer B300 step at the feed-forward write alone; the map's product read the streams back
+    again)."""
     from kernel_compile import lowered_for
     from test_lowering import _operations
 
@@ -1321,20 +1348,25 @@ def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(ta
 
         return tuple(stream(k) for k in range(parts))
 
-    def write(old, comb, post, out):
+    def write(old, comb, post, out, table):
         return norm_swiglu.formed_statistics(Hook(mix, (
             Side(old, ("rows", "parts", "columns")), Side(comb, ("rows", "parts", "parts")),
-            Side(post, ("rows", "parts")), Side(out, ("rows", "columns")))), dtype=jnp.bfloat16)
+            Side(post, ("rows", "parts")), Side(out, ("rows", "columns")))), dtype=jnp.bfloat16,
+            table=table if mapped else None)
 
     streams = jax.ShapeDtypeStruct((tokens, parts, width), jnp.bfloat16)
     specs = (streams, jax.ShapeDtypeStruct((tokens, parts, parts), jnp.bfloat16),
              jax.ShapeDtypeStruct((tokens, parts), jnp.bfloat16),
-             jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16))
+             jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16),
+             jax.ShapeDtypeStruct((2 * parts + parts * parts, parts * width), jnp.float32))
     with generation.assumed(target):
         lowered = lowered_for(write, specs, target)
     assert len(kernel_calls(lowered, unrun=True)) == 1, kernel_calls(lowered, unrun=True)
-    operations = [operation[0] for operation in _operations(lowered)]
-    assert "stablehlo.dot_general" not in operations and "stablehlo.reduce" not in operations, operations
+    # A product or a sum in XLA's program reads no more than a token's few sums: its column tiles' sums.
+    whole = [operation for operation in _operations(lowered)
+             if operation[0] in ("stablehlo.dot_general", "stablehlo.reduce")
+             and any(math.prod(shape) >= tokens * width for shape, _ in operation[2])]
+    assert not whole, whole
 
 
 def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_launch():

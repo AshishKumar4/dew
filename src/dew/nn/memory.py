@@ -110,7 +110,7 @@ from dew.nn.kv_cache import (
 from dew.nn.precision import softplus
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, memory_chunks
 from dew.nn.scatter import gather_positions
-from dew.nn.scoped import applied_in_scope
+from dew.nn.scoped import applied_in_scope, fanned_streams
 from dew.nn.sharding import LOW_RANK_FACTORS, rows_like
 from dew.quantization import (
     LinearProducts,
@@ -446,8 +446,6 @@ class InContextMemory(LinearProducts):
             places = rows_like(jnp.broadcast_to(jnp.arange(length)[None], (batch, length)), x)
         # A place is an int32 count, as the cache counts a document's tokens (`COUNT`), x64 or not.
         places = places.astype(jnp.int32)
-        steps = _Steps(query.astype(wide), key.astype(wide), value.astype(wide), theta, mu, a, real, places,
-                       self._keys(x))
         # A call of rows of one document chosen onto the general path (`generation.Choice.MEMORY_FORM`'s
         # "general", which decides such a call alone) takes it, a linear memory's off the shared recurrence
         # too (it ran the recurrence chosen so). A cached call keeps the
@@ -467,28 +465,34 @@ class InContextMemory(LinearProducts):
                                 "shared recurrence, a cached call, one over forks or over packed documents")
         # A server's mixed call runs its rows apart, each from its own state (`_admitted_read`).
         admitted = admitted_rows(self, call.metadata, length, COUNT) if call.decode else None
-        # A cached call's tokens at their places in the row's document, which the cache counts, and its
-        # rounding stream from the row's key where the call brings none (`_cached`).
-        cached, counted = self._cached(steps, tokens) if call.decode and admitted is None else (None, None)
-        if admitted is not None:
-            read = self._admitted_read(admitted, hooks, heads, steps, log_kept)
-        elif tokens.forks is not None and hooks is None:
-            read = self._unfolded(heads, steps if cached is None else cached, tokens, log_kept,
-                                  decoded=cached is not None)
-        elif cached is not None and self._recurrence() is not None:
-            # A linear memory's cache holds the recurrence's state on either route: the route may change
-            # between the calls one cache serves, as an adapter's dropout does with the dropout stream.
-            read = self._recurrent_decoded(hooks, heads, steps._replace(keys=cached.keys), log_kept, segments,
-                                           tokens)
-        elif hooks is not None:
-            read = self._recurrent(hooks, heads, steps, log_kept, max_segments=segments,
-                                   coordinates=tokens)[0]
-        elif cached is not None:
-            read = self._decoded(heads, cached)
-        elif tokens.max_segments > 1:
-            read = self._stepped(heads, steps)[0]
-        else:
-            read = self._one_document(heads, steps, features)
+        # A key of each stream a token and head (`_keys`), a stream none of the network's calls drew from
+        # taken back (`scoped.fanned_streams`; row 17711: every stream the call held counted as drawn).
+        with fanned_streams(self, (batch, length, self.heads), parameters=True) as split:
+            steps = _Steps(query.astype(wide), key.astype(wide), value.astype(wide), theta, mu, a, real,
+                           places, self._keys(x, split))
+            # A cached call's tokens at their places in the row's document, which the cache counts, and its
+            # rounding stream from the row's key where the call brings none (`_cached`).
+            cached, counted = (self._cached(steps, tokens) if call.decode and admitted is None
+                               else (None, None))
+            if admitted is not None:
+                read = self._admitted_read(admitted, hooks, heads, steps, log_kept)
+            elif tokens.forks is not None and hooks is None:
+                read = self._unfolded(heads, steps if cached is None else cached, tokens, log_kept,
+                                      decoded=cached is not None)
+            elif cached is not None and self._recurrence() is not None:
+                # A linear memory's cache holds the recurrence's state on either route: the route may change
+                # between the calls one cache serves, as an adapter's dropout does with the dropout stream.
+                read = self._recurrent_decoded(hooks, heads, steps._replace(keys=cached.keys), log_kept,
+                                               segments, tokens)
+            elif hooks is not None:
+                read = self._recurrent(hooks, heads, steps, log_kept, max_segments=segments,
+                                       coordinates=tokens)[0]
+            elif cached is not None:
+                read = self._decoded(heads, cached)
+            elif tokens.max_segments > 1:
+                read = self._stepped(heads, steps)[0]
+            else:
+                read = self._one_document(heads, steps, features)
         # A call over forks leaves the cache as it was, its count too (`_recurrent`).
         if counted is not None and tokens.forks is None:
             counted()
@@ -502,17 +506,14 @@ class InContextMemory(LinearProducts):
             read = read.reshape(batch, length, -1)
         return read
 
-    def _keys(self, x: jax.Array) -> dict[tuple, jax.Array] | None:
-        """Each token and head's key data `[B, S, H, ...]` of every RNG stream the call carries, by the
-        stream's name and its key's implementation, each split from its own stream, so the streams stay
-        as apart as the call holds them: a training forward's `dropout` and `stochastic_rounding`
-        (`training_rngs`), and an initialization's `params`, which a stream the network asks for and the
-        call lacks falls back to, as at any child; None without any. An application rewraps each token's
-        data in its stream's implementation, a typed rbg key's as rbg, and folds its use in (`_applied`)."""
-        assert self.scope is not None, "a bound memory has a scope"
-        streams = sorted(self.scope.rngs)
-        batch, length = x.shape[:2]
-        split = {name: jax.random.split(self.make_rng(name), (batch, length, self.heads)) for name in streams}
+    def _keys(self, x: jax.Array, split: dict[str, jax.Array]) -> dict[tuple, jax.Array] | None:
+        """Each token and head's key data `[B, S, H, ...]` of every RNG stream the call carries (`split`,
+        `scoped.fanned_streams`'), by the stream's name and its key's implementation, each split from its own
+        stream, so the streams stay as apart as the call holds them: a training forward's `dropout` and
+        `stochastic_rounding` (`training_rngs`), and an initialization's `params`, which a stream the network
+        asks for and the call lacks falls back to, as at any child; None without any. An application rewraps
+        each token's data in its stream's implementation, a typed rbg key's as rbg, and folds its use in
+        (`_applied`)."""
         return {(name, jax.random.key_impl(keys)): rows_like(jax.random.key_data(keys), x)
                 for name, keys in split.items()} or None
 

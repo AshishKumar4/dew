@@ -1609,106 +1609,6 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("mix", ["given comb", "comb of the streams", "bf16 product", "tf32 product",
-                                 "read raw and rounded"])
-@pytest.mark.parametrize("placed", ["one device", "tokens split"])
-def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams(placed, mix):
-    """A hyper-connection read's norm (`norm_swiglu.collapsed_rms_norm`, interpreted as an H100 runs it)
-    whose streams' cotangent has the residual streams' cotangent added after it, that cotangent the write's
-    mix transposed (each stream's the comb's sum of the next streams' cotangents, a product XLA writes whole
-    for the reverse alone to read), differentiated through its compile point (`dew.jit`): the product runs
-    in the reverse's hook (`hooked._formed`), formed a tile of the rows at a time from the comb and the next
-    streams' cotangent, never written, and the step computes as written (`jax.jit`), bit for bit; on two
-    devices splitting the tokens (`sharding.on_shards`) each device forms its own rows. A comb formed of the
-    streams themselves (each pair of them a product over their columns) stays XLA's product, its result the
-    hook's side: a contraction over a row's columns no hook forms (`parted.unrolls`). A mix whose product is
-    bf16 accumulates in fp32 and rounds once, as a GPU's product does (its partial sums past bf16's
-    digits); one stating TF32's products stays XLA's (`precision.exact_products`). A comb of the streams
-    zeroes most rows of the mix, where the step stores the reverse's own cotangent, whose row sums a hooked
-    launch's narrower tiles order apart from a plain one's: that step holds check 1 against the step as
-    written. A mix in fp32 its consumers read both as it is and rounded to bf16 is a side of the hook as
-    XLA writes it, its rounding formed in the hook from it: the mix's product kept, never a side whose
-    making the hook's region took."""
-    from flax import linen as nn
-    from jax.sharding import NamedSharding
-    from reference_error import assert_as_exact
-
-    import dew
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels import norm_swiglu, tuning
-    from dew.training import MeshSpec
-
-    bf16, f32 = jnp.bfloat16, jnp.float32
-
-    def reading(read, narrow=bf16, wide=f32):
-        # The step at its dtypes: bf16 rounded and fp32 summed, or (a check-1 truth) float64 throughout.
-        def step(streams, pre, scale, mixing, following):
-            # The comb given, or formed of two of the streams' values over their columns.
-            if mix == "comb of the streams":
-                mixing = jnp.einsum("bsjd,bskd->bsjk", *mixing, preferred_element_type=wide)
-            outputs, pull = jax.vjp(lambda each: read(each, pre, scale), streams)
-            (dstreams,) = pull(outputs)
-            if mix == "read raw and rounded":
-                residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
-                                      preferred_element_type=wide)
-                rounded = residual.astype(narrow).astype(wide)
-                return (dstreams.astype(wide) + residual + rounded).astype(narrow)
-            if mix == "tf32 product":
-                residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
-                                      preferred_element_type=wide,
-                                      precision=jax.lax.DotAlgorithmPreset.TF32_TF32_F32)
-            else:
-                summed = {} if mix == "bf16 product" else {"preferred_element_type": wide}
-                residual = jnp.einsum("bsjk,bskd->bsjd", mixing.astype(narrow), following, **summed)
-            return (dstreams.astype(wide) + residual.astype(narrow).astype(wide)).astype(narrow)
-
-        return step
-
-    step = reading(_collapsed_read)
-    truth = reading(functools.partial(_portable_read, dtype=jnp.float64), jnp.float64, jnp.float64)
-
-    def halves(key, shape, low, high):
-        # Halves, so the mix's every product and sum is exact in fp32 whatever order sums it, and in bf16.
-        return jax.random.randint(key, shape, low, high).astype(f32) / 2
-
-    streamed = (2, 4, 4, 256)
-    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if placed == "tokens split" else None
-
-    def drawn(seed):
-        keys = jax.random.split(jax.random.key(15739 + seed), 6)
-        # Of the streams: one-hot rows over a few columns, so each pair's product is 0 or 1, exact. A bf16
-        # product's next cotangents whole and up to 2^7, so its partial sums pass bf16's digits, its sum
-        # exact in fp32.
-        mixing = (tuple(jax.nn.one_hot(jax.random.randint(key, streamed[:3], 0, 8), streamed[3], dtype=bf16)
-                        for key in jax.random.split(keys[5])) if mix == "comb of the streams"
-                  else halves(keys[3], (*streamed[:3], 4), 0, 5))
-        following = (jax.random.randint(keys[4], streamed, -128, 128).astype(bf16) if mix == "bf16 product"
-                     else halves(keys[4], streamed, -16, 16).astype(bf16))
-        operands = (jax.random.normal(keys[0], streamed).astype(bf16),
-                    jax.nn.sigmoid(jax.random.normal(keys[1], streamed[:3])),
-                    0.7 + 0.2 * jax.random.normal(keys[2], streamed[3:]), mixing, following)
-        return operands if mesh is None else jax.device_put(operands, NamedSharding(mesh, P()))
-
-    with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
-          contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
-        with tuning.seen() as launches:
-            dew.jit(step).trace(*drawn(0))
-        # A TF32 product no CPU runs: its program alone.
-        if mix == "comb of the streams":
-            assert_as_exact(dew.jit(step), jax.jit(step), drawn, "a hooked reverse's mix of the streams",
-                            seeds=8, truth_fn=truth)
-        elif mix != "tf32 product":
-            assert_equal(dew.jit(step)(*drawn(0)), jax.jit(step)(*drawn(0)))
-    # Where its hook forms the mix, the reverse reads the comb a pair of streams at a time and the next
-    # streams' cotangent a row's streams (`norm_swiglu`'s parted roles), never the mix; a TF32 mix, the mix;
-    # a mix read raw and rounded, the mix twice: as it is, and to form its rounding from.
-    sides = {tuple(sorted(each.arguments.arguments["side_parts"])) for each in launches
-             if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
-    expected = {"tf32 product": ("rows",), "read raw and rounded": ("rows", "rows")}
-    assert sides == {expected.get(mix, ("rows", *("values",) * 4))}, sides
-
-
-@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("placed", ["one device", "tokens split"])
 @pytest.mark.parametrize("gate", ["a token's", "a batch's"])
 def test_a_reverses_rows_read_by_batch_and_sequence_take_their_consumers_in_its_hook(gate, placed):
@@ -1716,7 +1616,7 @@ def test_a_reverses_rows_read_by_batch_and_sequence_take_their_consumers_in_its_
     `[batch * sequence, hidden]`, interpreted as an H100 runs it), differentiated through its compile point
     (`dew.jit`): its stream's cotangent read back as `[batch, sequence, hidden]` (a flattened product's rows'
     view, as `projections.product` lays a decoder projection's), a residual cotangent added and gated, runs
-    in its reverse launch's hook (`hooked._row_view`): the residual a side laid by the rows, a token's gate
+    in its reverse launch's hook (`views.row_view`): the residual a side laid by the rows, a token's gate
     (`[batch, sequence, 1]`) too, a batch's (`[batch, 1, hidden]`, spanning some of the rows alone) left as
     written after it; on two devices splitting the tokens, each device's own rows. The step computes as
     written (`jax.jit`), bit for bit."""
@@ -1790,7 +1690,7 @@ def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
             stream, normed = norms.stream_rms_normalized(x, branch, scale, 1e-6, bf16, scale_offset=False,
                                                          scale_after_cast=False, fp32_statistics=True,
                                                          implementation="pallas")
-            return jnp.sum(stream.astype(f32)) + jnp.sum(normed.astype(f32))
+            return jnp.sum(jnp.asarray(stream, f32)) + jnp.sum(jnp.asarray(normed, f32))
 
         return jax.grad(loss)(scale) * 2.0
 
@@ -1801,6 +1701,183 @@ def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
         dew.jit(step).trace(*typed)
     reverses = [each.arguments.arguments for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)]
     assert reverses and not [arguments for arguments in reverses if arguments.get("cotangent")], reverses
+
+
+@pytest.mark.parametrize(("grouped", "scaled"), [(False, False), (True, False), (False, True)],
+                         ids=["dense", "grouped", "dense, scaled by its rows"])
+def test_a_products_matrix_gradients_update_runs_in_its_kernel_gradients_launch(grouped, scaled):
+    """A product (`gemm.gemm`, an H100's launch interpreted) differentiated for its matrix through its compile
+    point (`dew.jit`): the update after its kernel gradient (another layer's gradient of the shared matrix
+    added, a moment decayed by a scalar, a step's flag selecting through `jnp.where`) runs as the kernel
+    gradient's epilogue (`Realization.hooked_operands`, the matrix's), the cast of the other gradient and the
+    moment's decay computed there from what they read (`hooked._lifted`: the other gradient read in bf16),
+    each scalar a side of no dimension (`hooked_scalars`, a value a column as the launch stages it), and
+    computes the step as written (`jax.jit`: the gradient stored, then its update), bit for bit, every sum
+    and product exact; and scaled by a value a row of the matrix (`row_scale[:, None]`), a side the launch
+    spreads over its tile as it does a rows' cotangent's (`hooks.spread`)."""
+    import dew
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth, width = 256, 128, 192
+    sizes = np.array([128, 128], np.int32) if grouped else None
+    shape = (2, depth, width) if grouped else (depth, width)
+    rng = np.random.default_rng(17551)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    operands = (small((rows, depth), bf16), small(shape, bf16), small((rows, width), bf16),
+                small(shape, bf16), small(shape, f32), f32(0.875), f32(0.125), jnp.zeros((), jnp.bool_),
+                small((depth,), f32))
+
+    def step(x, w, dy, other, moment, decay, rate, first, row_scale):
+        _, pull = jax.vjp(lambda w: gemm.gemm(x, w, sizes, out_dtype=bf16, interpret_on_cpu=True), w)
+        (dw,) = pull(dy)
+        gradient = jax.lax.convert_element_type(dw, f32) + other.astype(f32)
+        if scaled:
+            gradient = gradient * row_scale[:, None]
+        return jnp.where(first, gradient, moment * decay + gradient * rate)
+
+    with generation.assumed("sm90", interpreted=True):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    read = [sorted((str(each.dtype), each.ndim) for each in launch.arguments.arguments["epilogue_operands"])
+            for launch in launches if isinstance(launch.op, grouped_matmul.MosaicTgmm)
+            and launch.arguments.arguments.get("epilogue_operands")]
+    # The other gradient in bf16 and the moment, each the matrix's; the decay, the rate and the flag a value a
+    # column; the row scale a value a row.
+    matrix = len(shape)
+    expected = sorted([("bfloat16", matrix), ("float32", matrix), ("float32", 1), ("float32", 1),
+                       ("int32", 1), *([("float32", 1)] if scaled else [])])
+    assert read and all(each == expected for each in read), read
+    np.testing.assert_array_equal(np.asarray(hooked), np.asarray(written))
+
+
+def test_a_products_input_gradient_scaled_by_a_broadcast_takes_its_hook_beside_a_live_matrix_gradient():
+    """A product (`gemm.gemm`, an H100's launch interpreted) differentiated in both its operands through its
+    compile point (`dew.jit`), its input gradient scaled by a scale broadcast over it as the program writes
+    it and its kernel gradient read by a moment's update: the input gradient's consumers run in its launch,
+    the scale its side as its launch reads one (a broadcast's, never a scalar its rows' launch refuses:
+    `Realization.hooked_scalars`, the matrix's alone), each operand's candidate walked through the launch's
+    admission (`hooked.written`), and the step computes as written (`jax.jit`), bit for bit."""
+    import dew
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth, width = 256, 128, 192
+    rng = np.random.default_rng(17752)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    operands = (small((rows, depth), bf16), small((depth, width), bf16), small((rows, width), bf16),
+                small((depth, width), f32), f32(0.5))
+
+    def step(x, w, dy, moment, scale):
+        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, out_dtype=bf16, interpret_on_cpu=True), x, w)
+        dx, dw = pull(dy)
+        read = (dx.astype(f32) * jnp.broadcast_to(scale, dx.shape)).astype(bf16)
+        return read, moment * 0.875 + dw.astype(f32) * 0.125
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    inputs = [launch for launch in launches if isinstance(launch.op, grouped_matmul.MosaicGmm)
+              and launch.arguments.arguments.get("epilogue_operands")]
+    assert inputs, launches
+    for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+
+def test_a_products_moment_update_runs_in_its_kernel_gradients_launch_beside_the_weight_it_steps():
+    """A product (`gemm.gemm`, an H100's launch interpreted) differentiated for its matrix through its compile
+    point (`dew.jit`), the step returning both a moment's update of the matrix's gradient and the matrix
+    stepped by it: the launch stores one result, so the region taking every consumer (two results) is refused
+    and the next one walked (`hooked.written`) takes the moment's update alone, the moment its side, as the
+    kernel gradient's epilogue, the matrix's step after it as written; the step computes as written
+    (`jax.jit`), bit for bit."""
+    import dew
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth, width = 256, 128, 192
+    rng = np.random.default_rng(17753)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    operands = (small((rows, depth), bf16), small((depth, width), bf16), small((rows, width), bf16),
+                small((depth, width), f32))
+
+    def step(x, w, dy, moment):
+        _, pull = jax.vjp(lambda w: gemm.gemm(x, w, out_dtype=bf16, interpret_on_cpu=True), w)
+        (dw,) = pull(dy)
+        updated = moment * 0.875 + dw.astype(f32) * 0.125
+        return updated, (w.astype(f32) - updated * 0.5).astype(bf16)
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    read = [sorted((str(each.dtype), each.ndim) for each in launch.arguments.arguments["epilogue_operands"])
+            for launch in launches if isinstance(launch.op, grouped_matmul.MosaicTgmm)
+            and launch.arguments.arguments.get("epilogue_operands")]
+    assert read and all(each == [("float32", 2)] for each in read), (read, launches)
+    for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+
+def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_input_gradients():
+    """A grouped product whose rows a gather reads (`gemm.gemm(gather=)`, an H100's launch interpreted),
+    differentiated in both its operands through its compile point (`dew.jit`), its input gradient's
+    consumers and its matrix gradient's moment update both after it: the input gradient's launch takes no
+    hook beside a gather (`gemm._rows_consumers`), so each of its candidates is refused and the walk passes
+    to the matrix's (`hooked.written`), whose update runs as the kernel gradient's epilogue, the moment its
+    side; the input gradient's consumers as written, and the step computes as written (`jax.jit`), bit for
+    bit."""
+    import dew
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth, width, groups = 256, 128, 192, 2
+    sizes = np.array([128, 128], np.int32)
+    rng = np.random.default_rng(17754)
+    gather = jnp.asarray(rng.permutation(rows), jnp.int32)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    operands = (small((rows, depth), bf16), small((groups, depth, width), bf16), small((rows, width), bf16),
+                small((groups, depth, width), f32))
+
+    def step(x, w, dy, moment):
+        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, sizes, gather=gather, out_dtype=bf16,
+                                                 interpret_on_cpu=True), x, w)
+        dx, dw = pull(dy)
+        return (dx.astype(f32) * 0.5).astype(bf16), moment * 0.875 + dw.astype(f32) * 0.125
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+
+    def called(op) -> list:
+        return [launch.arguments.arguments for launch in launches if isinstance(launch.op, op)]
+
+    # The input gradient's launches take no epilogue beside the gather; the matrix's reads the moment.
+    inputs = [getattr(arguments.get("hooks"), "epilogue", None)
+              for arguments in called(grouped_matmul.MosaicGmm)]
+    assert inputs and not any(inputs), launches
+    # Its one side, and what it stores (`grouped_mosaic`'s stored dtypes: the hook's, else the call's).
+    matrix = [([(str(each.dtype), each.ndim) for each in arguments["epilogue_operands"]],
+               [str(jnp.dtype(each)) for each in arguments["hooks"].out_dtypes or (arguments["out_dtype"],)])
+              for arguments in called(grouped_matmul.MosaicTgmm) if arguments.get("epilogue_operands")]
+    assert matrix and all(each == ([("float32", 3)], ["float32"]) for each in matrix), (matrix, launches)
+    for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
 @pytest.mark.mesh(devices=2)
