@@ -2311,7 +2311,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         else:
             mode_key = ("split", 0 if self.query_only else dkv_stages, 0 if config.fused else dq_stages,
                         () if self.query_only else self.score_kinds,
-                        () if (self.query_only and config.fused) else self.score_types, logits)
+                        () if (self.query_only and config.fused) else self.score_types, dkv_folded)
         scope_key = (target.generation, target.shared_limit, config, dtype, query.shape[-1], value.shape[-1],
                      self.query_only, self.score_reduces, mode_key, tpu_key)
         return _cache.holding(_BACKWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)

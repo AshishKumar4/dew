@@ -680,15 +680,11 @@ def test_a_folded_placed_walk_reads_its_rows_statistics_from_its_rings_alone(fam
 
     with generation.assumed("sm103"):
         traced = jax.make_jaxpr(backward)(query, key, key, query, _abstract_residuals(query.shape))
-    bodies = [eq.params["jaxpr"] for eq in programs.equations(traced.jaxpr)
-              if eq.primitive in programs.NATIVE_KERNELS and "dkv" in str(eq.params.get("name", ""))]
-    assert bodies, "the backward launches its dK/dV walk"
+    loads = [eq for eq in programs.equations(traced.jaxpr) if eq.primitive.name in ("load", "get")]
+    assert loads, "the backward's kernels read their refs"
     # A row statistic's array, `[batch, heads, queries]` in fp32, where its rings' slots are `[stages, rows]`.
-    read = [inner.primitive.name for body in bodies
-            for inner in programs.equations(getattr(body, "jaxpr", body))
-            if inner.primitive.name in ("load", "get") and inner.invars
-            and len(getattr(inner.invars[0].aval, "shape", ())) == 3
-            and getattr(inner.invars[0].aval, "dtype", None) == jnp.float32]
+    read = [eq.invars[0].aval for eq in loads if len(getattr(eq.invars[0].aval, "shape", ())) == 3
+            and getattr(eq.invars[0].aval, "dtype", None) == jnp.float32]
     assert not read, read
 
 
