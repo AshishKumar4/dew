@@ -988,7 +988,7 @@ STARTS = (1.0, 0.5, 0.5, 1.0)
 """An adapted read's starts (`ω`): its anchor and its stream's whole, two halves between."""
 
 
-@pytest.mark.parametrize("traced", [False, True], ids=["its site's starts", "a scan's starts"])
+@pytest.mark.parametrize("traced", [False, True], ids=["its site's starts", "an array of starts"])
 @pytest.mark.parametrize("offset", [True, False], ids=["its stream's partial offset", "whole sources"])
 @pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
 def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset, traced):
@@ -1029,9 +1029,8 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
         return tuple(attention_residuals._formed(each) for each in sources), state
 
     def read(sources, state, starts, at, tables):
-        # A site's starts the floats it states, a constant of the shift's program; a scan's its data.
-        stated = tuple(float(start) for start in STARTS)
-        return attention_residuals._adapted_shift(sources, at, state, starts if traced else stated, tables,
+        # A site's starts the floats it states, a constant of the shift's program; an array its data.
+        return attention_residuals._adapted_shift(sources, at, state, starts if traced else STARTS, tables,
                                                   None, norm_eps=1e-6, scaled=True, interpret=True)
 
     def apart(sources, state, starts, at, tables):
@@ -1062,7 +1061,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
               if isinstance(each.op, grouped_matmul.MosaicGmm) and each.arguments.arguments["hooks"].epilogue
               is not None]
     # The shifted read's one launch and the departure's: each source's tile and its row's share (a mixture's
-    # weight), an anchored read's batch row's columns, a scan's starts its anchored rows' second values,
+    # weight), an anchored read's batch row's columns, an array of starts its anchored rows' second values,
     # beside the shifted read's state.
     sides = count * (2 + (not mixture) * (1 + traced))
     assert sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched

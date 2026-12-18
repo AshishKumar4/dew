@@ -55,7 +55,6 @@ from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax import linen as nn, struct
 
 from .dense import watched_or_owned
@@ -814,17 +813,17 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     if adapted and _batch_rows(at, _leaf(values[0])) is not None:
         formed = tuple(_formed(value) for value in values)
-        # Its starts a constant of the shift's program where the read states them, else (a scan's traced
-        # layer row) operands of its map.
-        folded = _concrete(starts)
+        # A site's starts, its stated floats, a constant of the shift's program; an array of them (a scan's
+        # layer row, concrete or traced) an operand of its map.
+        stated = isinstance(starts, tuple)
         read = functools.partial(_adapted_shift, norm_eps=norm_eps, scaled=scaled)
 
-        def shifting(values, at, state, tables, valid, *traced):
-            return (read(values, at, state, folded if folded is not None else traced[0], tables, valid),)
+        def shifting(values, at, state, tables, valid, *operand):
+            return (read(values, at, state, starts if stated else operand[0], tables, valid),)
         # Each shard's own rows, as a mixed read's (`mixed_sources.rows_per_shard`): its batch rows its
         # product's groups, its one output a row's features.
         operands = (formed, jnp.asarray(at), state, tables, valid,
-                    *(() if folded is not None else (jnp.asarray(starts),)))
+                    *(() if stated else (jnp.asarray(starts),)))
         return mixed_sources.rows_per_shard(shifting, operands, residual_axes(formed[0]), (True,), rowed=1)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted or not mixed_sources.walks(values):
@@ -910,16 +909,6 @@ def _batch_rows(at, value) -> int | None:
     return weights[0]
 
 
-def _concrete(starts) -> tuple[float, ...] | None:
-    """A read's starts as the floats it states (a site's own, `DepthAttention.anchored`), None where a scan
-    reads them as data (a layer row of its starts, traced)."""
-    from jax.core import Tracer
-
-    if any(isinstance(start, Tracer) for start in jax.tree.leaves(starts)):
-        return None
-    return tuple(float(start) for start in np.ravel(np.asarray(starts)))
-
-
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
                    valid: jax.Array | None, *, norm_eps: float, scaled: bool, interpret=None) -> jax.Array:
     """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`, row
@@ -927,8 +916,8 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
     (`mixed_sources.adapter_inputs`, `_adapted_low`), then the second product, its epilogue forming the
     departure and the state's shift (`state`, None for the departure alone in the read's wide dtype) from the
     sources and each one's weight, `share_s·c_s - ω_s` (`c_s = ω_s + β_s`, `β_s = at @ bias_s` each batch
-    row's), a mixture's `share_s - ω_s` (`kernels.adapted_read`: `starts` concrete floats a constant of its
-    program, or an array a scan traces its rows' data), rounded once: no wide departure or second product's
+    row's), a mixture's `share_s - ω_s` (`kernels.adapted_read`: `starts` a site's tuple of floats a constant
+    of its program, an array its rows' data), rounded once: no wide departure or second product's
     output written. `interpret`, its row walk and its product interpreted in a CPU process as the GPU it
     emulates (their own seams)."""
     from .kernels import mixed_sources
