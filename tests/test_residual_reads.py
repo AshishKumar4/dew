@@ -773,10 +773,10 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     if local:
         with pytest.raises(ValueError):
             configured(other, "earlier", 2).run()
-    if local and pretrained:
-        # A timing an override states is the run's, the default's value too, refused the step it resumes.
-        with pytest.raises(ValueError):
-            named.override({"trainer.steps": 2, "loop.rule.memory_timing": other}).run()
+        if pretrained:
+            # A timing an override states is the run's, the default's value too, refused the step it resumes.
+            with pytest.raises(ValueError):
+                named.override({"trainer.steps": 2, "loop.rule.memory_timing": other}).run()
     else:
         assert _timings(LMRunConfig.load(str(directory)).record()) == _timings(named.record()) == {timing}
         _assert_served_and_fit_at(configured, directory, first, timing)
