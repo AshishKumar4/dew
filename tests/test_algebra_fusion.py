@@ -349,10 +349,11 @@ def test_a_biased_projection_traced_within_a_block_reading_its_bindings_binds_it
 
     types = (jax.ShapeDtypeStruct((640, 384), bf16), jax.ShapeDtypeStruct((384, 320), bf16),
              jax.ShapeDtypeStruct((320,), bf16))
-    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
-        with grouped_matmul.weighed() as calls, tuning.seen() as launched:
-            jax.make_jaxpr(biased)(*types)
-            bound = [kernel for _, kernel in calls if kernel == grouped_matmul.MosaicGmm.name]
+    chosen = generation.chosen(grouped_matmul="mosaic")
+    with (generation.assumed("sm90", interpreted=True), chosen, grouped_matmul.weighed() as calls,
+          tuning.seen() as launched):
+        jax.make_jaxpr(biased)(*types)
+        bound = [kernel for _, kernel in calls if kernel == grouped_matmul.MosaicGmm.name]
     emitted = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
     assert len(bound) == len(emitted) == 1, (bound, emitted)
 
