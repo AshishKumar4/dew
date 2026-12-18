@@ -163,12 +163,20 @@ class Forward:
         reduced exponent taxed every weight of an fp32 page's decode (row 17649)."""
         return self.natural and self.accurate
 
+    @property
+    def reduces_exponent(self) -> bool:
+        """Whether its walk's exponentials reduce their exponent (`natural_exp`): unfolded, and `compensated`
+        or of approximate math in natural units; else `exp2` (folded) or the native exponential (`power`,
+        `raised`). The one reading its emission and its register proposal take
+        (`attention_mosaic_registers.ForwardRegisters.reduced`)."""
+        return not self.base2 and (self.compensated or (self.approximate and not self.natural))
+
     def power(self, x: jax.Array) -> jax.Array:
-        """Step exponential in `spec`'s units (`exp2`/`fold_exp` folded, `jnp.exp`, or `natural_exp` where its
-        exponentials are `compensated`, or a walk of approximate math in natural units)."""
+        """Step exponential in `spec`'s units (`exp2`/`fold_exp` folded, `natural_exp` where it
+        `reduces_exponent`, else `jnp.exp`)."""
         if self.base2:
             return fold_exp(x, self.scale * LOG2E) if self.raw else jnp.exp2(x)
-        if self.compensated or (self.approximate and not self.natural):
+        if self.reduces_exponent:
             return natural_exp(x, self.scale) if self.raw else natural_exp(x)
         return jnp.exp(x * np.float32(self.scale)) if self.raw else jnp.exp(x)
 
@@ -177,7 +185,7 @@ class Forward:
         two halves about the power of two, so a weight under fp32's normals raised by it keeps its bits."""
         if self.base2:
             return jnp.exp2((x * np.float32(self.scale * LOG2E) if self.raw else x) + k)
-        if self.compensated or (self.approximate and not self.natural):
+        if self.reduces_exponent:
             return natural_exp(x, self.scale if self.raw else 1.0, offset=k)
         half = jnp.exp(x * np.float32(0.5 * (self.scale if self.raw else 1.0)))
         return power2(half, k, reach=TWO_FACTOR_REACH) * half

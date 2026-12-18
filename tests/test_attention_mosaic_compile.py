@@ -586,7 +586,8 @@ def _schedule_rows() -> list[Row]:
                 sp1k = template.spans(1024, 1024, 1, causal=True)
                 qn, kn = _sd(1, 1024, 16, 256), _sd(1, 1024, 4, 256)
                 op_f, ba_f = _bound_forward(qn, kn, sp1k, natural=False)
-                op_n, ba_n = _bound_forward(qn, kn, sp1k, natural=True)
+                # The accurate natural form's walk reduces its exponents (`Forward.reduces_exponent`).
+                op_n, ba_n = _bound_forward(qn, kn, sp1k, natural=True, accurate=True)
                 assert op_n.registers(ba_n, t64, target=target) > op_f.registers(ba_f, t64, target=target)
                 assert op_f.staged_bytes(ba_f, t128, target) > op_f.program_shared(t128, target)
             return KernelCase("prescaled-d256", lambda: (

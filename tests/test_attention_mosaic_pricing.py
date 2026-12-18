@@ -24,6 +24,24 @@ def _bound_forward(q, k, spans, *, kept=template.Kept.NONE, natural=attention_mo
                                           in_key=False, **kw)
 
 
+def test_a_fast_natural_forwards_register_proposal_prices_its_native_exponential():
+    """Row 17649: a B200's bf16 natural-form inference forward on 64-row chunks (`tcgen05.chunks`): its
+    register proposal (`MosaicForward.registers`, its admission's and residency's) prices the exponent's
+    reduction (`natural_exp`'s live tiles) where its call states the accurate form alone, as its emission
+    takes the exponential (`Forward.reduces_exponent`), so the fast form's proposal is below the accurate
+    one's, where both priced the reduction the fast walk no longer runs."""
+    spans = template.spans(1024, 1024, 1, causal=True)
+    q, k = _sd(1, 1024, 16, 128), _sd(1, 1024, 4, 128)
+    tiles = attention_mosaic.Tiles(64, 64, 2, 3, family="tcgen05.chunks")
+    counts = {}
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        for accurate in (False, True):
+            op, ba = _bound_forward(q, k, spans, natural=True, accurate=accurate)
+            counts[accurate] = op.registers(ba, tiles, target=target)
+    assert counts[False] < counts[True], counts
+
+
 @INTERPRETS
 @pytest.mark.parametrize("kept", list(template.Kept))
 def test_a_rewalk_on_fewer_consumers_reads_the_last_query_and_its_own_keys(kept):
