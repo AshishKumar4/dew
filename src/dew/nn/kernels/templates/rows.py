@@ -1203,6 +1203,18 @@ class _Reduction:
                 else:
                     triton.store(out.at[place], value, mask=row < self.size)
 
+    def wrote_statistic(self, extra, row, statistic, rank) -> None:
+        """A forward's saved statistic (`finish`'s) written once at its row: a pair's two CTAs hold it alike,
+        its leader writes it."""
+        if self.direct and self.paired:
+            @pl.when(rank == 0)
+            def leader_writes():
+                extra[row] = statistic[0]
+        elif self.direct:
+            extra[row] = statistic[0]
+        else:
+            triton.store(extra.at[row], statistic, mask=row < self.size)
+
     def walks(self, group):
         """The trips a program of `group` walks: its residue's rows' share of the programs', the first
         `rest` a row more on an uneven walk (a bound uniform across the program and its pair)."""
@@ -1253,7 +1265,7 @@ class _Reduction:
                 total = jnp.max(across.total_across_pair(spread, totaling))[None]
 
             def store(c, carried):
-                held, sums = carried
+                held, sums, _ = carried
                 _, carry, start, at, mask = single if single is not None else tile(c)
                 values, other, *mapped = self.finish(carry, total)
                 sums = tuple(s + self.summed(each, mask) for s, each in zip(sums, *mapped, strict=True))
@@ -1272,32 +1284,28 @@ class _Reduction:
                                 gpu.store(out.at[place], each.astype(out.dtype), optimized=False)
                             else:
                                 triton.store(out.at[place], each.astype(out.dtype), mask=mask)
-                    if saved is not None:
-                        return
-                    if self.direct and self.paired:
-                        # A pair's two CTAs hold the row's statistic alike: its leader writes it.
-                        @pl.when(rank == 0)
-                        def leader_writes():
-                            extra[row] = other[0]
-                    elif self.direct:
-                        extra[row] = other[0]
-                    else:
-                        triton.store(extra.at[row], other, mask=row < self.size)
 
                 outputs()
-                if saved is not None and partial:
+                if saved is None:
+                    # A forward's statistic a row's, alike at every tile: carried out, written once a row.
+                    return held, sums, other.astype(jnp.float32)
+                if partial:
                     contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
-                        return held + (contribution[0] if self.direct else contribution), sums
+                        return held + (contribution[0] if self.direct else contribution), sums, None
                     span = self.span(start)
                     update = contribution[0] if self.direct else contribution.sum(axis=0)
                     span.store(extra, index, span.load(extra, index) + update)
-                return held, sums
+                return held, sums, None
 
             summands = sum(each.summands for each in self.along)
-            started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in range(summands)))
-            held, sums = (store(0, started) if single is not None
-                          else lax.fori_loop(0, walked, lambda c, carried: store(lo + c, carried), started))
+            started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in range(summands)),
+                       None if saved is not None else jnp.zeros((self.height,), jnp.float32))
+            held, sums, statistic = (store(0, started) if single is not None
+                                     else lax.fori_loop(0, walked, lambda c, carried: store(lo + c, carried),
+                                                        started))
+            if statistic is not None:
+                self.wrote_statistic(extra, row, statistic, rank)
             self.wrote_along(alongs, sums, row)
             return held
 
