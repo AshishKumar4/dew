@@ -981,9 +981,9 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     args = (*arrays, weight, statistics)
     body = functools.partial(entry.run, len(arrays))
     if direct:
-        # Its steps every row's (each a marked walk step, `_Reduction.run`), its longest program's its
-        # trips: the walk's work as emission counts it, not a row a program.
-        stated = walked_rows(size, trips)
+        # Its steps every row's, a pair's CTAs each its half (each a marked step, `_Reduction.run`), its
+        # longest program's its trips: the walk's work as emission counts it, not a row a program (17654).
+        stated = walked_rows(size * (2 if paired else 1), trips)
         return _warpgroup(body, args, out_type, name=name, grid=(count,), width=columns, vectors=live,
                           interpret=interpret, scratch=scratch, cluster=2 if paired else 1, stated=stated)
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
@@ -1226,7 +1226,10 @@ class _Reduction:
         partial = saved is not None and scale is not None
         # A pair's CTA walks its half of each row's tiles, staged from the half's first column.
         rank = lax.axis_index(rings.CLUSTER) if self.paired else 0
-        lo, hi = (rank * (steps // 2), (rank + 1) * (steps // 2)) if self.paired else (0, steps)
+        # Its tiles' count static whatever its rank, its first tile its own: a loop of the CTA's own trips,
+        # which emission counts each (a rank's bounds left the count one trip, row 17654).
+        walked = steps // 2 if self.paired else steps
+        lo = rank * walked if self.paired else 0
         held_from = lo * self.columns
 
         weights = self.held_weights(scale, saved, residue, steps)
@@ -1242,7 +1245,8 @@ class _Reduction:
                                      held_from=held_from, weights=weights)
             single = tile(0) if steps == 1 else None
             total = (single[0] if single is not None else lax.fori_loop(
-                lo, hi, lambda c, a: a + tile(c, staging=True)[0], jnp.zeros((self.height,), jnp.float32)))
+                0, walked, lambda c, a: a + tile(lo + c, staging=True)[0],
+                jnp.zeros((self.height,), jnp.float32)))
             if totaling is not None:
                 # The pair's halves' sums, each spread over a tile a store across the pair moves whole.
                 spread = gpu.layout_cast(jnp.full(PAIRED_TILE, total[0], jnp.float32), gpu.Layout.WGMMA)
@@ -1292,7 +1296,8 @@ class _Reduction:
 
             summands = sum(each.summands for each in self.along)
             started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in range(summands)))
-            held, sums = store(0, started) if single is not None else lax.fori_loop(lo, hi, store, started)
+            held, sums = (store(0, started) if single is not None
+                          else lax.fori_loop(0, walked, lambda c, carried: store(lo + c, carried), started))
             self.wrote_along(alongs, sums, row)
             return held
 

@@ -1381,23 +1381,50 @@ def _row_launches(step, specs, chip: str, pinned=None) -> list:
 @pytest.mark.parametrize(("rows", "pinned"), [(8192, None), (8192, 1024), (4, 1024)],
                          ids=["the derived one wave", "a pinned 1024", "a pinned 1024 over four decode rows"])
 def test_a_norms_reverse_launches_the_grid_its_config_states(rows, pinned):
-    """An RMS norm's reverse over 8192 bf16 rows of 2048 on an H100 (the warpgroup row walk): at its derived
-    config, the walk's one wave (the programs its multiprocessors hold); pinned to 1024 programs, exactly
-    1024, never clamped to the wave or to a decode's four rows (its programs past them walking none), which
-    would order its weight gradient's partial sums otherwise than the config the tuner records states (row
-    17622)."""
-    def loss(x, scale):
-        normed = rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
-                                fp32_statistics=True, implementation="pallas")
+    """A sigmoid-gated norm's reverse over 8192 bf16 rows of 2048 on an H100 (the warpgroup row walk, its
+    derived config `ReverseConfig(1, None, 4)`): unpinned, the walk's one wave (the programs its
+    multiprocessors hold, a whole count of them); pinned to 1024 programs, exactly 1024, never clamped to the
+    wave or to a decode's four rows (its programs past them walking none), which would order its weight
+    gradient's partial sums otherwise than the config the tuner records states (rows 17622, 17652)."""
+    def loss(x, gate, scale):
+        normed = gated_rms_normalized(x, gate, scale, 1e-6, jnp.bfloat16, "sigmoid", implementation="pallas")
         return jnp.sum(normed.astype(jnp.float32))
 
-    specs = (jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16), jax.ShapeDtypeStruct((2048,), jnp.float32))
+    rowed = jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16)
+    specs = (rowed, rowed, jax.ShapeDtypeStruct((2048,), jnp.float32))
     pins = None if pinned is None else {norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, pinned, 4)}
-    launched = _row_launches(jax.grad(loss, argnums=(0, 1)), specs, "sm90", pins)
+    launched = _row_launches(jax.grad(loss, argnums=(0, 1, 2)), specs, "sm90", pins)
     found = [programs for name, programs, _ in launched if name.startswith("rms_norm_backward")]
     target = generation.gpu_target("sm90")
     assert found and all(count == pinned if pinned else count < 1024 and count % target.multiprocessors == 0
                          for count in found), found
+
+
+@pytest.mark.parametrize("chip", ["sm90", "sm103"])
+def test_a_linear_attentions_gated_norm_reverse_holds_a_threads_registers_within_128(chip):
+    """A linear attention's output norm's reverse (a silu-gated norm over 128-wide heads, `[tokens * heads,
+    128]` bf16, sixteen rows a program on Triton's masked launch) at its derived config, compiled for a
+    compile-only H100 and B300: its threads within 128 registers, none spilled, so a multiprocessor holds a
+    quarter of its warps; at four warps it held past 128, an eighth (the B300 step's slowest norm launch)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled, compiling
+
+    def step(x, gate, scale, cotangent):
+        _, pull = jax.vjp(lambda x, gate, scale: gated_rms_normalized(x, gate, scale, 1e-6, jnp.bfloat16,
+                                                                       "silu", implementation="pallas"),
+                          x, gate, scale)
+        return pull(cotangent)
+
+    rows = jax.ShapeDtypeStruct((32768, 128), jnp.bfloat16)
+    specs = (rows, rows, jax.ShapeDtypeStruct((128,), jnp.float32), rows)
+    with generation.assumed(chip):
+        def lower():
+            return lowered_for(step, specs, chip)
+
+        binaries = assembled.binaries(compiling.compiled(lower(), relower=lower))
+    reverse = [(b.registers, b.frame) for b in binaries if b.kernel.startswith("rms_norm_backward")]
+    assert reverse and all(registers <= 128 and not frame for registers, frame in reverse), reverse
 
 
 def test_a_gated_norms_uneven_walk_counts_every_row_it_walks():
