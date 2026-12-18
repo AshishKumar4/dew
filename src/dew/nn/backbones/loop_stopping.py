@@ -30,7 +30,7 @@ from jax.sharding import NamedSharding
 
 from dew.batch import COORDINATES_FIELD
 from dew.layout import Coordinates, coordinates as built_coordinates, real_slots
-from dew.mesh import explicit_placement, mesh_axes
+from dew.mesh import explicit_placement, kept_axes, mesh_axes
 
 from ..attention_kernels import FLASH, FLASH_INFERENCE, FLASH_PACKED_SEGMENTS
 from ..inputs import AttentionMetadata
@@ -39,7 +39,7 @@ from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
-from ..sharding import placed_for_map, rows_on_mesh
+from ..sharding import placed_for_map, resharded_as, rows_on_mesh
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -568,6 +568,15 @@ class Repack(NamedTuple):
         """The index of the least of `sizes` holding every group's documents still looping."""
         return _bucket(self.sizes, self.used)
 
+    def picked(self, size: int) -> jax.Array:
+        """Where each compacted row is one source row whole (`heads` None, `_ranked`): the batch row each of a
+        group's first `size` compacted rows is, `[groups * size]`, read beside the plan's groups as they are
+        placed (`_placed_groups`): the one row selector of a whole row's fields, its coordinates' and its
+        blocks' (row 17682: its blocks were gathered and tested slot by slot)."""
+        groups, rows, _ = self.source.shape
+        firsts = _placed_groups(jnp.arange(groups)[:, None] * rows, self.source)
+        return (firsts + jnp.maximum(self.source[:, :size, 0], 0)).reshape(-1)
+
     @property
     def capacities(self) -> tuple[int, ...]:
         """The runs a compacted pass's layout may bound its rows by (`Coordinates.max_segments`), the least
@@ -685,7 +694,12 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, axes: tuple[
         spec = jax.sharding.PartitionSpec(axes)
         placing = jax.shard_map(placing, in_specs=(spec,) * 3, out_specs=(spec,) * 3, axis_names=set(axes),
                                 check_vma=False)
-        operands = placed_for_map((spec,) * 3, operands, axes)
+        # Each row's metadata whole along its slots, which the plan sorts a row at a time: an Explicit axis
+        # splitting them (a sequence axis) gathered, the map holding its groups' rows alone (row 17681: the
+        # slot axis it left split was flattened into the rows it sorted).
+        auto = frozenset(mesh.auto_axes)
+        whole = kept_axes(jax.sharding.PartitionSpec(axes, None), lambda axis: axis not in auto)
+        operands = placed_for_map((spec,) * 3, resharded_as(whole, operands), axes)
     source, placed, used = placing(*operands)
     plan = Repack(source, placed, jnp.max(used), heads, cap)
     capacities = plan.capacities
@@ -855,9 +869,10 @@ def _blocks_repacked(blocks: jax.Array, plan: Repack, size: int) -> jax.Array:
     groups, rows, length = plan.source.shape
     batch = groups * rows
     held = (plan.source[:, :size] >= 0).reshape(groups * size, length)
-    source = plan.gathered(jnp.broadcast_to(blocks, (batch, length)), size)
     if plan.heads is None:
-        return jnp.where(held, source, -1)
+        # Each compacted row one source row whole: its row taken whole (`Repack.picked`, row 17682).
+        return jnp.where(held, jnp.broadcast_to(blocks, (batch, length))[plan.picked(size)], -1)
+    source = plan.gathered(jnp.broadcast_to(blocks, (batch, length)), size)
     owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
     return _ranked_keys(jnp.where(held & (source >= 0), plan.gathered(owner, size) * length + source, -1))
 
@@ -892,9 +907,7 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, cap
     kept by slot, a row's gathered."""
     groups, rows, _ = plan.source.shape
     if plan.heads is None:
-        firsts = _placed_groups(jnp.arange(groups)[:, None] * rows, plan.source)
-        picked = firsts + jnp.maximum(plan.source[:, :size, 0], 0)
-        return _coordinates_of_rows(coordinates, picked.reshape(-1))
+        return _coordinates_of_rows(coordinates, plan.picked(size))
     padded = coordinates.right_padded and coordinates.valid is not None
     begun = _runs_begun(plan, size, coordinates.valid if padded else None)
     held = (plan.source[:, :size] >= 0).reshape(groups * size, -1)

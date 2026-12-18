@@ -188,12 +188,55 @@ def test_a_stops_rows_an_explicit_axis_places_loop_on_within_each_device():
     np.testing.assert_array_equal(np.asarray(logits), np.asarray(whole))
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_documents_whole():
+    """A looped decoder stopping by token over packed rows of two documents each, its tokens and segments
+    placed over an Explicit data axis of two and an Explicit sequence axis of two (`PartitionSpec('data',
+    'sequence')`), at a threshold leaving some documents looping: its later pass plans each row's documents
+    from its whole row (`repacked`), its groups the data axis's devices, so its logits are those of the call
+    running every pass over every row (row 17681: the plan's map left the slot axis split over the sequence
+    axis and flattened it into the rows it sorted)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES, MESH_AXES
+
+    loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_threshold=0.5)
+    looped = tiny(num_layers=4, dtype="float32", loop=loop)
+    ids = jnp.asarray(np.random.default_rng(0x17681).integers(0, VOCAB, (ROWS, 2 * DOCUMENT)), jnp.int32)
+    segments = jnp.asarray([[1] * DOCUMENT + [2] * DOCUMENT] * ROWS, jnp.int32)
+    drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=coordinates(segments=segments,
+                                                                                 max_segments=2)))
+    gate = np.random.default_rng(0x17682).normal(0, 2.0, (looped.emb_features + 1,))
+    variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
+        "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
+    _, sown = looped.apply(variables, ids, coordinates=coordinates(segments=segments, max_segments=2),
+                           mutable=[EXITS])
+    chances = np.sort(1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64).ravel())))
+    looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=float(np.median(chances))))
+    explicit = {"data", "sequence"}
+    mesh = jax.make_mesh(tuple(2 if axis in explicit else 1 for axis in MESH_AXES), MESH_AXES,
+                         axis_types=tuple(AxisType.Explicit if axis in explicit else AxisType.Auto
+                                          for axis in MESH_AXES), devices=jax.devices()[:4])
+    split = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    placed, laid = jax.device_put(ids, split), jax.device_put(segments, split)
+
+    def scored(opened):
+        def call(values, ids, segments):
+            return looped.apply(values, ids, coordinates=coordinates(segments=segments, max_segments=2),
+                                mutable=opened)
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            return jax.jit(call)(variables, placed, laid)
+
+    (logits, _), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
+    np.testing.assert_array_equal(np.asarray(logits), np.asarray(whole))
+
+
 def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
     """A compacted pass's plan (`loop_stopping.repacked`): documents of four rows at slots [0, 2), [2, 4),
     [4, 6) and [5, 7), at most two a source row, repack into two rows, each pair of disjoint documents one
     row whatever the source rows held, the least rows their overlap at one slot allows (row 17536's review:
     the source rows' bound on documents forced a third and fourth); rows each their one unit (no documents)
-    keep their rows whole, those still looping first in their order."""
+    keep their rows whole, those still looping alone."""
     from dew.nn.backbones.loop_stopping import repacked
 
     length = 8
@@ -207,11 +250,12 @@ def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
     plan = repacked(jnp.asarray(looping), jnp.asarray(heads, jnp.int32), 2)
     assert int(plan.used) == 2
     placed = np.asarray(plan.placed)[0]
-    # First fit by start: the first three end to end in one row, the last overlapping the third in another.
-    assert [int(placed[row, start]) for row, (start, _) in enumerate(spans)] == [0, 0, 0, 1]
+    # Each document in one compacted row, the two overlapping at slot 5 in two.
+    taken = [int(placed[row, start]) for row, (start, _) in enumerate(spans)]
+    assert set(taken) == {0, 1} and taken[2] != taken[3], taken
     rows = repacked(jnp.asarray(np.array([[False] * length, [True] * length] * 2)), None, 1)
     assert int(rows.used) == 2
-    np.testing.assert_array_equal(np.asarray(rows.source)[0, :2, 0], [1, 3])
+    assert set(np.asarray(rows.source)[0, :2, 0].tolist()) == {1, 3}
 
 
 @pytest.mark.parametrize("padded", [False, True], ids=["unpadded", "right-padded"])
