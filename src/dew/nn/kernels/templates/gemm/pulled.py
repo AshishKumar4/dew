@@ -1,6 +1,6 @@
 """Dew: an entrywise prologue's pullback as a launch of its own (`gemm._prologue_cotangents`): the multiplied
 operand's cotangent pulled back through the prologue to its rows and side operands, each program a tile of
-its rows' columns (`rows.pointwise`), where no product's epilogue carries it (`gemm._prologue_pulled`
+its rows' columns (`rows.pointwise`), where no product's epilogue carries it (`gemm_route.prologue_pulled`
 refused: a pair's registers). Its arithmetic the fused epilogue's (`hooks.PulledPrologue`), so the
 two forms of the pullback agree; a grouped call's unrouted rows zeros, as there."""
 

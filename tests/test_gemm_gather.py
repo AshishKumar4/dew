@@ -593,6 +593,96 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
     _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
 
 
+def _moe_decode(tokens: int) -> tuple:
+    """A 256-expert top-8 MoE layer's decode step of `tokens` tokens (7168 features, 2048 an expert's
+    hidden width): its gathered gate and up (SwiGLU in their epilogue) and its scattered down projection,
+    each a function and its abstract operands, the experts' sizes of eight rows a token spread over them."""
+    from dew.nn import activations
+
+    bf16, experts, hidden, inter = jnp.bfloat16, 256, 7168, 2048
+    rows = 8 * tokens
+    slots = np.arange(rows) * 37 % experts
+    sizes = jnp.asarray(np.bincount(slots, minlength=experts), jnp.int32)
+    order = jnp.asarray(np.argsort(slots, kind="stable"), jnp.int32)
+    hook = Hook(activations.rounded_gated(activations.gated_hook("swiglu", None), bf16))
+
+    def gate_up(x, gate, up):
+        return gemm.gemm(x, gate, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3, paired=up,
+                         gather=Gather(order, 8, in_range=True), epilogue=hook, named=("gate", "up", None))
+
+    def down(h, w):
+        return gemm.gemm(h, w, sizes, compute=bf16, out_dtype=bf16, scatter=order)
+
+    stack = jax.ShapeDtypeStruct((experts, hidden, inter), bf16)
+    return ((gate_up, (jax.ShapeDtypeStruct((tokens, hidden), bf16), stack, stack)),
+            (down, (jax.ShapeDtypeStruct((rows, inter), bf16),
+                    jax.ShapeDtypeStruct((experts, inter, hidden), bf16))))
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("name", [pytest.param("sm90", marks=lowers("sm90")),
+                                  pytest.param("sm100", marks=lowers("sm100")),
+                                  pytest.param("sm103", marks=lowers("sm103"))])
+@pytest.mark.parametrize("tokens", [32, 64])
+def test_a_moe_decodes_gate_up_and_down_read_their_groups_live_rows(name, tokens):
+    """Rows 17329 and 17495: a 256-expert top-8 MoE decode step of 32 or 64 tokens (`_moe_decode`: one or two
+    rows an expert) on an H100, a B200 and a B300: its gathered gate and up and its scattered down projection
+    each take a tile whose kernel (`mosaic_gpu._gmm_scheduled`) loads a group's live rows alone
+    (`_kernel_loads`): a plain stream's at the least of its rungs holding them (`rings.Live`,
+    `rings.live_rungs`: whole 8-row tiles doubling to the block's), a copy a rung, and a gathered stream's
+    gather bounded by their count (`rings.Rows.live`, `gathered.Gathers`' `bounded`: its count an operand),
+    where the same tile, unsplit, over twice as many rows as its groups' tiles hold (past `groups *
+    block_m`: `mosaic_gpu.reads_live_rows`), loads each tile whole, as every tile read its rows, mostly
+    other experts', over each column tile; each compiles within the part's resources as its model plans
+    it."""
+    from test_kernel_configs import _compile_tiles
+
+    for at, (fn, shapes) in enumerate(_moe_decode(tokens)):
+        with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"):
+            with tuning.seen() as launches:
+                jax.eval_shape(fn, *shapes)
+            [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+            tile = launch.config
+            assert isinstance(tile, tiling.Tiles), tile
+            filled, filled_shapes = _moe_decode(2 * 256 * tile.block_m // 8)[at]
+            with tuning.pinned({grouped_matmul.MosaicGmm: dataclasses.replace(tile, splits=1)}):
+                decode, whole = (_kernel_loads(jax.make_jaxpr(each)(*operands).jaxpr)
+                                 for each, operands in ((fn, shapes), (filled, filled_shapes)))
+        assert decode > whole, (fn.__name__, tile, decode, whole)
+        _compile_tiles(name, launch.op, launch.arguments, [(f"{fn.__name__} of {tokens} tokens", tile)])
+
+
+def _kernel_loads(jaxpr) -> int:
+    """The copies into shared memory (`copy_gmem_to_smem`) `jaxpr`'s programs issue and the operands their
+    inline Mosaic GPU loads take (`inline_mgpu`: a gather's, a bounded one's count of rows among them), at
+    any depth: a kernel's, a branch's, a loop's."""
+    from jax.extend import core as jcore
+
+    return (sum((eqn.primitive.name == "copy_gmem_to_smem")
+                + (len(eqn.invars) if eqn.primitive.name == "inline_mgpu" else 0) for eqn in jaxpr.eqns)
+            + sum(map(_kernel_loads, jcore.subjaxprs(jaxpr))))
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("name", [pytest.param("sm100", marks=lowers("sm100")),
+                                  pytest.param("sm103", marks=lowers("sm103"))])
+def test_a_blackwell_moe_decode_takes_one_ctas_64_row_tiles(name):
+    """Row 17329: a 256-expert top-8 MoE decode of 32 tokens (`_moe_decode`: about one row an expert) on a
+    B200 and a B300: its gathered gate and up and its scattered down projection derive one CTA's 64-row
+    tcgen05 tile (`mosaic_sm100.RINGS_64`: half-lane tensor memory, one accumulator turn, read out whole in
+    the WGMMA layout), which issues half the products a 128-row tile's does for the rows each group holds,
+    and each compiles within the part's resources as its model plans it."""
+    from test_kernel_configs import _compile_tiles
+
+    for fn, shapes in _moe_decode(32):
+        with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+            jax.eval_shape(fn, *shapes)
+        [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        tile = launch.config
+        assert isinstance(tile, tiling.Tiles) and (tile.family, tile.block_m) == ("tcgen05.64", 64), tile
+        _compile_tiles(name, launch.op, launch.arguments, [(f"{fn.__name__} at 64 rows", tile)])
+
+
 @COMPILES_ON_CPU
 @lowers("sm100")
 def test_a_b200s_gathered_decode_of_tokens_eight_rows_do_not_divide_compiles():

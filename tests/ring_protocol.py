@@ -855,12 +855,19 @@ def _gathers(self: _Interpreter, body: gathered.Gathers, values, located, extent
     The warp's lanes are its one program: the body's warp syncs, which make a lane's fill seen by the
     others, are its own statement, not an event."""
     del extent_of
-    _, _, slot, barrier, _, _, *ahead = located
+    _, _, slot, barrier, _, _, *rest = located
+    live, ahead = (rest[0], rest[1:]) if body.bounded else (None, rest)
     # The slot's tiles: its leading axis as its allocation stages it (`swizzling.swizzle_transforms`'
-    # `TILE_ROWS`-row tiles), the memref's the body reads.
+    # `TILE_ROWS`-row tiles), the memref's the body reads; a bounded step's those holding its live rows.
     tiles = values[2].shape[1]
+    if live is not None:
+        rows = int(np.asarray(_governing(live, "a step's live rows")))
+        tiles = min(tiles, -(-rows // values[2].shape[3]))
+    # Every load warp arrives a step, the first expecting its tiles' copies.
     if body.expects:
         self.emit("expect", barrier, tiles)
+    else:
+        self.emit("arrive", barrier)
     if body.ahead:
         entries, parity = ahead
         parity = int(np.asarray(_governing(parity, "an entry's parity")))
@@ -892,7 +899,8 @@ def _lowered(body, avals, scalars: dict[int, int]) -> list[tuple[str, int | None
 def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str, int | None]]:
     """Read each parity from the lowered load address, including reads ahead. A body's actual
     address can disagree with its input parity. The TMA copies are counted separately."""
-    source, rows, slot, barrier, _, _, entries, _ = avals
+    source, rows, slot, barrier, _, _, *rest = avals
+    entries = rest[-2]
     # One stage's slot and barrier, as a kernel hands the body its ring's step: the walk's avals hold every
     # stage's (`_gathers`' `(slot, stage)`).
     slot = jax.core.ShapedArray(slot.shape[1:], slot.dtype)
@@ -906,8 +914,9 @@ def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str
 
     def lowered(memories, constants):
         entries_, source_, rows_, slot_, barrier_ = memories
+        live = (_Splat(constants["remaining"]),) if body.bounded else ()
         reading(None, source_, rows_, slot_, barrier_, _Splat(constants["column"]),
-                _Splat(constants["remaining"]), entries_, _Splat(constants["parity"]))
+                _Splat(constants["remaining"]), *live, entries_, _Splat(constants["parity"]))
 
     # Every entry of the step's within the table (`rings.Rows.window`'s `remaining`).
     return _lowering([entries, source, rows, slot, barrier],
