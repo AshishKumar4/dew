@@ -1138,11 +1138,13 @@ def _momentum(dw, momentum, decay, scale, rows):
 
 
 @INTERPRETS
-@pytest.mark.parametrize(("kernel", "dense", "tile"), [
-    ("mosaic", False, COOPERATIVE), ("mosaic", True, COOPERATIVE),
-    ("mosaic", False, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma")), ("xla", False, None)],
-    ids=["grouped", "dense", "grouped split", "xla"])
-def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile(kernel, dense, tile):
+@pytest.mark.parametrize(("kernel", "dense", "tile", "gpu"), [
+    ("mosaic", False, COOPERATIVE, "sm90"), ("mosaic", True, COOPERATIVE, "sm90"),
+    ("mosaic", False, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma"), "sm90"),
+    ("xla", False, None, "sm90"), ("mosaic", False, None, "sm80"),
+    ("mosaic", False, tiling.Tiles(128, 128, 64, 2, 1, family="tcgen05", staging=(32, 2)), "sm103")],
+    ids=["grouped", "dense", "grouped split", "xla", "an A100's fp32 parts", "a B300's narrowed read-out"])
+def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile(kernel, dense, tile, gpu):
     """`gemm.gemm_t`'s `epilogue` a `Hook` of side operands on the gradient's axes (`sides.gradient_sides`):
     a matrix's momentum updated from its kernel gradient as each tile is stored (the momentum a tile, its
     decay and scale a value a column), by one launch of an sm90's template (interpreted: grouped, dense, and
@@ -1150,34 +1152,43 @@ def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile
     (`mosaic_tgmm._side_tiles`), an empty group's momentum decayed too, or XLA's program
     (`gemm_xla.transposed_mainloop`): bitwise the update of the gradient XLA sums, every sum and product
     exact. A depth row's value a row on every route (row 17735), and the launch's tuning key its sides at
-    their own extents, their 'rows' the gradient's depth, never the tokens' bucket (row 17737)."""
+    their own extents, their 'rows' the gradient's depth, never the tokens' bucket (row 17737). An A100's
+    fp32 gradient at the highest precision its bf16 parts' launches, none handed the epilogue's sides, the
+    epilogue once on their sum (row 17764). A B300's tile staged 32 columns wide reads its tensor memory out
+    a narrowed chunk at a time through the column-local update, each side tile's same columns beside it,
+    the read-out its pricing plans (row 17765)."""
     sizes, groups = (None, 1) if dense else (SIZES, len(SIZES))
     pinned = {} if tile is None else {grouped_matmul.MosaicTgmm: tile}
+    wide = gpu == "sm80"
+    rows_dtype = jnp.float32 if wide else jnp.bfloat16
 
     def draw(seed):
         rng = np.random.default_rng([17541, seed])
-        return (jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16),
-                jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16),
+        return (jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), rows_dtype),
+                jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), rows_dtype),
                 jnp.asarray(rng.integers(-8, 9, (groups, DEPTH, WIDTH)), jnp.float32),
                 jnp.asarray(rng.integers(0, 4, WIDTH) / 4, jnp.float32),
                 jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32),
                 jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32))
 
     def updated(x, dy, momentum, decay, scale, rows):
-        epilogue = Hook(_momentum, (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
-                                    Side(scale, ("columns",)), Side(rows, ("rows",))))
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
+        update = hooks.ColumnLocal(_momentum) if gpu == "sm103" else _momentum
+        epilogue = Hook(update, (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                                 Side(scale, ("columns",)), Side(rows, ("rows",))))
+        with generation.assumed(gpu), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
             return gemm.gemm_t(x, dy, None if dense else jnp.asarray(SIZES), out_dtype=jnp.float32,
-                               epilogue=epilogue, interpret_on_cpu=True)
+                               epilogue=epilogue, interpret_on_cpu=True,
+                               precision=jax.lax.Precision.HIGHEST if wide else None)
 
     def truth(x, dy, momentum, decay, scale, rows):
         return _momentum(_kernel_gradient(x, dy, sizes), momentum, decay, scale, rows)
 
     with tuning.seen() as launched:
         jax.eval_shape(updated, *draw(0))
-    templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
-                 and each.arguments.arguments.get("epilogue_operands")]
-    assert len(templated) == (kernel == "mosaic"), launched
+    gradients = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    templated = [each for each in gradients if each.arguments.arguments.get("epilogue_operands")]
+    assert (len(templated), bool(gradients)) == (kernel == "mosaic" and not wide, kernel == "mosaic"), (
+        launched)
     for each in templated:
         keyed = each.op.keyed(each.arguments).arguments["epilogue_operands"]
         assert [side.shape for side in keyed] == [(groups, DEPTH, WIDTH), (WIDTH,), (WIDTH,), (DEPTH,)], keyed
