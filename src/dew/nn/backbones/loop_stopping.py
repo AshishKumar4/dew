@@ -607,17 +607,16 @@ class Repack(NamedTuple):
     def gathered(self, values, size: int) -> jax.Array:
         """`values` `[B, S, ...]` as a compacted pass's `size` rows a group hold them, `[groups * size, S,
         ...]`: each slot its document's (a slot no document fills, its group's first row's), read from its
-        rows whole along their slots and split along them again as they were (an Explicit sequence axis,
-        `whole_along`: row 17681's witness)."""
+        rows whole along their slots (an Explicit sequence axis's split gathered, `whole_along`) and left
+        whole: a metadata reader's runs, ranks and blocks read along them (`_runs_begun`, `_blocks_repacked`,
+        `_coordinates_repacked`), and the pass's activations split again where it takes them
+        (`compacted`'s, `_slots_as`; row 17681's witness)."""
         groups, rows, length = self.source.shape
         slots = jnp.arange(length)
         grouped = _placed_groups(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
                                  self.source)
-        placed, whole = explicit_placement(jax.typeof(grouped)), whole_along(grouped, 2)
-        picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(whole,
+        picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(whole_along(grouped, 2),
                                                                                    self.source[:, :size])
-        if placed is not None and whole is not grouped:
-            picked = jax.sharding.reshard(picked, placed.spec)
         return picked.reshape(groups * size, length, *picked.shape[3:])
 
     def runs(self, trimmed: jax.Array | None) -> jax.Array:
@@ -772,8 +771,9 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
         return jnp.moveaxis(leaf.reshape(-1, length, *leaf.shape[3:]), (0, 1), (axis, axis + 1))
 
     def gathered(leaf, size: int, axis: int = 0) -> jax.Array:
+        # An activation of the compacted rows, split along their slots as the call's are (`_slots_as`).
         moved = jnp.moveaxis(jnp.asarray(leaf), (axis, axis + 1), (0, 1))
-        return jnp.moveaxis(plan.gathered(moved, size), (0, 1), (axis, axis + 1))
+        return jnp.moveaxis(_slots_as(plan.gathered(moved, size), moved), (0, 1), (axis, axis + 1))
 
     def scattered(full, part, size: int, axis: int = 0) -> jax.Array:
         def back(held, ran, placed):
@@ -848,6 +848,20 @@ def _runs_begun(plan: Repack, size: int, trimmed: jax.Array | None) -> jax.Array
     real = held if trimmed is None else held & gathered(jnp.asarray(trimmed, bool))
     # Each slot's document by its row and first slot, a hole's -1: a run begins where it changes.
     return _run_starts(jnp.where(real, gathered(owner) * length + gathered(plan.heads), -1))
+
+
+def _slots_as(rows: jax.Array, like: jax.Array) -> jax.Array:
+    """`rows` `[R, S, ...]`, whole along their slots (`Repack.gathered`), split along them as `like`'s
+    `[B, S, ...]` are where an Explicit axis splits them (a sequence axis), every other dimension as it lies:
+    a compacted pass's activations laid out as the call's."""
+    held, own = explicit_placement(jax.typeof(like)), explicit_placement(jax.typeof(rows))
+    if held is None or own is None:
+        return rows
+    split = (*held.spec, None, None)[1]
+    if split is None:
+        return rows
+    entries = (*own.spec, *(None,) * rows.ndim)[:rows.ndim]
+    return jax.sharding.reshard(rows, jax.sharding.PartitionSpec(entries[0], split, *entries[2:]))
 
 
 def _placed_groups(grouped: jax.Array, like: jax.Array) -> jax.Array:

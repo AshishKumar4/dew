@@ -189,28 +189,35 @@ def test_a_stops_rows_an_explicit_axis_places_loop_on_within_each_device():
 
 
 @pytest.mark.mesh(devices=4)
-def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_documents_whole():
+@pytest.mark.parametrize("call", ["packed", "right padded", "block routed"])
+def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_documents_whole(call):
     """A looped decoder stopping by token over packed rows of two documents each, its tokens and segments
     placed over an Explicit data axis of two and an Explicit sequence axis of two (`PartitionSpec('data',
     'sequence')`), at a threshold leaving some documents looping: its later pass plans each row's documents
     from its whole row (`repacked`), its groups the data axis's devices, so its logits are those of the call
-    running every pass over every row (row 17681: the plan's map left the slot axis split over the sequence
-    axis and flattened it into the rows it sorted)."""
+    running every pass over every row, at every real token; so too a call padding each document's last token
+    on the right (`Coordinates.right_padded`) and one whose layers route by blocks (`Mixture.routing_block`),
+    whose runs and blocks the plan reads along each compacted row (row 17681: the plan's map left the slot
+    axis split over the sequence axis and flattened it into the rows it sorted)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.mesh import DEFAULT_RULES, MESH_AXES
 
     loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_threshold=0.5)
-    looped = tiny(num_layers=4, dtype="float32", loop=loop)
+    looped = tiny(num_layers=4, dtype="float32", loop=loop,
+                  **({"mixture": ROUTED["block routing"][0]} if call == "block routed" else {}))
     ids = jnp.asarray(np.random.default_rng(0x17681).integers(0, VOCAB, (ROWS, 2 * DOCUMENT)), jnp.int32)
     segments = jnp.asarray([[1] * DOCUMENT + [2] * DOCUMENT] * ROWS, jnp.int32)
+    real = jnp.broadcast_to(jnp.arange(2 * DOCUMENT) % DOCUMENT < DOCUMENT - (call == "right padded"),
+                            ids.shape)
+    padding = {"valid": real, "right_padded": True} if call == "right padded" else {}
     drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=coordinates(segments=segments,
-                                                                                 max_segments=2)))
+                                                                                 max_segments=2, **padding)))
     gate = np.random.default_rng(0x17682).normal(0, 2.0, (looped.emb_features + 1,))
     variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
-    _, sown = looped.apply(variables, ids, coordinates=coordinates(segments=segments, max_segments=2),
-                           mutable=[EXITS])
+    _, sown = looped.apply(variables, ids, coordinates=coordinates(segments=segments, max_segments=2,
+                                                                   **padding), mutable=[EXITS])
     chances = np.sort(1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64).ravel())))
     looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=float(np.median(chances))))
     explicit = {"data", "sequence"}
@@ -222,7 +229,7 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
     # sequence axis.
     placed = jax.device_put(ids, split)
     laid = jax.tree.map(lambda leaf: jax.device_put(leaf, split) if jnp.shape(leaf) == ids.shape else leaf,
-                        coordinates(segments=segments, max_segments=2))
+                        coordinates(segments=segments, max_segments=2, **padding))
 
     def scored(opened):
         def call(values, ids, laid):
@@ -231,7 +238,8 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
             return jax.jit(call)(variables, placed, laid)
 
     (logits, _), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
-    np.testing.assert_array_equal(np.asarray(logits), np.asarray(whole))
+    # A padding slot's state no output reads.
+    np.testing.assert_array_equal(np.asarray(logits)[np.asarray(real)], np.asarray(whole)[np.asarray(real)])
 
 
 def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
