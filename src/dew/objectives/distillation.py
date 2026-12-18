@@ -506,7 +506,9 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         # mass, the teacher's reported loss included (MaxText's
         # distillation_utils.py:492-547 and :562-566).
         weights = student.weights.astype(dtype)
-        mass = statistics.mass
+        # The teacher's terms over the student's targets' count, whatever mass its own loss holds (a loss that
+        # weighs its targets by their probability over those weights, `ProbabilityWeights.normalized`).
+        counted = jax.lax.stop_gradient(self.row_mean(weights, batch).total)
         # A position where anything the teacher gives is non-finite, its scores or a paired layer's
         # states, is left out of every term, each made finite before any arithmetic so no NaN reaches a
         # gradient through the masked branch.
@@ -536,13 +538,15 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             soft = self.row_mean(jax.lax.stop_gradient(ratio) * -student.losses.astype(dtype), batch,
                                  weights=scored).total
             estimate = self.row_mean(jax.lax.stop_gradient(ratio), batch, weights=scored).total
-        total = (1 - alpha) * statistics.total + alpha * temperature ** 2 * soft
+        anchored = alpha * temperature ** 2 * soft
         # The student's own metrics with their statistics, and each term the ratio its mean is over the
-        # student's mass, which a split step pools.
+        # student's targets, which a split step pools.
         reported: dict[str, jax.Array | Pooled] = {
             **aux.metrics, **aux.pooled, "distill/alpha": alpha, "distill/temperature": temperature,
-            "distill/kl": Ratio(estimate, mass), "distill/soft_loss": Ratio(temperature ** 2 * soft, mass),
-            "distill/teacher_loss": Ratio(self.row_mean(teacher_losses, batch, weights=scored).total, mass),
+            "distill/kl": Ratio(estimate, counted),
+            "distill/soft_loss": Ratio(temperature ** 2 * soft, counted),
+            "distill/teacher_loss": Ratio(self.row_mean(teacher_losses, batch, weights=scored).total,
+                                          counted),
             "distill/teacher_nonfinite": jnp.sum(weights * ~finite)}
         if self.features:
             projections = variables["params"].get(PROJECTIONS, {})
@@ -555,10 +559,18 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
                 distances.append(self._distance(own, jnp.where(finite[..., None], other, 0)))
             feature = (self.row_mean(jnp.stack(distances), batch, rows=1, weights=scored).total
                        / len(self.features))
-            total = total + beta * feature
-            reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, mass)})
-        mixed = (replace(routed, prediction=Ratio(total, mass)) if isinstance(routed, RoutedStatistics)
-                 else replace(routed, total=total, mass=mass))
+            anchored = anchored + beta * feature
+            reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, counted)})
+        weighing = self.student.token_weights
+        # One mass, the student's targets' count, for its own loss and the teacher's terms; or the teacher's
+        # beside a loss over its targets' probability weights, each over its own.
+        joined = weighing is None or not weighing.normalized
+        own = replace(statistics, total=(1 - alpha) * statistics.total + (anchored if joined else 0))
+        apart = () if joined else (Ratio(anchored, counted),)
+        if isinstance(routed, RoutedStatistics):
+            mixed = replace(routed, prediction=own, auxiliary=(*routed.auxiliary, *apart))
+        else:
+            mixed = RoutedStatistics(own, auxiliary=apart) if apart else own
         return mixed, replace(aux, metrics=reported)
 
     def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:

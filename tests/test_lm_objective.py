@@ -27,6 +27,7 @@ from reference_error import as_given, assert_as_exact, assert_computes_the_oracl
 from dew.batch import TEXT_KEY
 from dew.data.chat import ROLES_KEY, Role
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
 from dew.objectives.lm import LMObjective, Perplexity, ProbabilityWeights
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
@@ -356,8 +357,10 @@ def test_a_probability_weighted_loss_and_its_gradient_are_dynamic_fine_tunings(h
     fine-tuning's `-sg(p) log p`, at least its floor, over the targets' count or, normalized, their weights
     summed) computes its loss and gradient as that formula over the float64 twin's logits, the weights held
     still, whatever head scores it: the whole logits, a tiled head, and a fused head that takes its gradient
-    in its forward; beside a z-loss it leaves unweighted, its `ce` the unweighted cross entropy; and in a
-    distillation it weighs the student's own loss alone, the KL as it was (row 17658)."""
+    in its forward; beside a z-loss it leaves unweighted, its `ce` the unweighted cross entropy; normalized,
+    a looped decoder's loss of its first pass alone that pass's own, its mass that pass's; and in a
+    distillation it weighs the student's own loss alone, the KL over the student's targets as it was (row
+    17658; its review: the mass was the last pass's, and a normalized student's moved the KL's)."""
     from dew.objectives import DistillationObjective
 
     def twin(layers: int) -> CausalTransformer:
@@ -402,17 +405,29 @@ def test_a_probability_weighted_loss_and_its_gradient_are_dynamic_fine_tunings(h
                 assert_computes_the_oracle(np.asarray(taken), np.asarray(true),
                                            f"the gradient at {jax.tree_util.keystr(path)}",
                                            roundings=WEIGHED_ROUNDINGS)
-        if head != "whole" or weighting.normalized:
+        if head != "whole":
             return
-        # Over one mass, the distillation's loss moves by the student's own loss's move at its share.
+        tokens = jnp.asarray(token_batch(seed=0)[TEXT_KEY])
+        if weighting.normalized:
+            # A looped decoder's loss of its first pass alone is the first pass's own, its mass that pass's.
+            looped = model.clone(loop=Loop(2, layers=(0, 1)))
+            first, alone = (make_objective(model=each, pad_id=pad_id, token_weights=weighting, **given)
+                            for each, given in ((looped, {"pass_weights": (1.0, 0.0)}),
+                                                (looped.with_passes(1), {})))
+            held = widened(nn.unbox(first.init(jax.random.key(0))))
+            taken, true = (np.asarray(each.scalar_loss(held, {TEXT_KEY: tokens}, step_at())[0])
+                           for each in (first, alone))
+            assert_computes_the_oracle(taken, true, "the first pass's loss alone",
+                                       roundings=WEIGHED_ROUNDINGS)
+        # A distillation's loss moves by its student's own loss's move at its share, its teacher's term over
+        # the student's targets alike: normalized, with all of the share on the teacher, by none.
         teacher_model = twin(1)
         teacher = make_objective(model=teacher_model, variables=widened(nn.unbox(
             make_objective(model=teacher_model).init(jax.random.key(1)))))
-        alpha = 0.25
+        alpha = 1.0 if weighting.normalized else 0.25
         distilled = {name: DistillationObjective(student, teacher, alpha=alpha)
                      for name, student in (("plain", plain), ("weighed", weighed))}
         joint = widened(nn.unbox(distilled["weighed"].init(jax.random.key(0))))
-        tokens = jnp.asarray(token_batch(seed=0)[TEXT_KEY])
 
         def moved(params):
             losses = {name: objective.scalar_loss(params, {TEXT_KEY: tokens}, step_at())[0]
@@ -420,6 +435,8 @@ def test_a_probability_weighted_loss_and_its_gradient_are_dynamic_fine_tunings(h
             return losses["weighed"] - losses["plain"]
 
         def student_moved(params):
+            if weighting.normalized:
+                return jnp.zeros(())
             student = distilled["weighed"].student_variables(params)
             return (1 - alpha) * (weighed.scalar_loss(student, {TEXT_KEY: tokens}, step_at())[0]
                                   - plain.scalar_loss(student, {TEXT_KEY: tokens}, step_at())[0])

@@ -32,6 +32,7 @@ import dataclasses
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple
 
 import jax
@@ -41,6 +42,7 @@ from flax import linen as nn
 from jax.typing import ArrayLike
 
 from dew._coordination import agreed
+from dew._records import JSON
 from dew.artifacts import Artifact, TextSamples, TokenScores
 from dew.batch import (
     BLOCKS_FIELD,
@@ -247,6 +249,17 @@ def _check_reads(model: nn.Module) -> None:
 def _streamed_depths(model: nn.Module) -> bool:
     """Say whether the prediction depths carry their own residual streams (`DecoderTraining`)."""
     return isinstance(model, DecoderTraining) and model.mtp_hyper_connections is not None
+
+
+RECORDED_SINCE: Mapping[str, JSON] = MappingProxyType({"token_weights": None})
+"""The settings a token scorer's training record states (`Objective.training_record`) that a record written
+before it states none of, each the value such a run had: its targets' weighting, none
+(`dew.training.startup.predated`)."""
+
+
+type Weighs = Callable[[Callable[[jax.Array], jax.Array]], jax.Array]
+"""How a loss combines its cross entropies into its per-token term, given what each is weighed by (a language
+model's `_targets_weighed`)."""
 
 
 def _check_terms(model: nn.Module, *, mtp_weight: float | None, z_loss: float) -> None:
@@ -1989,9 +2002,10 @@ class LMObjective(TokenScorer):
             counted = jnp.where(counts > 0, values.astype(width), 0) * counts.astype(width)
             return jnp.pad(counted, ((0, 0), (0, length - counted.shape[1])))
 
-        held, counted, mass = self._targets_weighed(losses, weights, batch, width)
+        held, counted, mass_of = self._targets_weighed(weights, batch, width)
         ce = Ratio(self.row_mean(losses, batch, weights=weights).total, counted)
         units = shares(held(losses), weights)
+        mass = mass_of(lambda weigh: weigh(losses))
         prediction = Ratio(self.row_mean(held(losses), batch, weights=weights).total, mass)
         reported: dict[str, jax.Array | Pooled] = {"ce": ce, "perplexity": Exponentiated(ce.total, ce.mass)}
         if correct is not None:
@@ -1999,8 +2013,9 @@ class LMObjective(TokenScorer):
         if passes is not None and self.exit_entropy is None:
             # Each pass's cross entropy at its weight in the last pass's place, over the same counted targets:
             # where a count given per call ran some of the passes, over those alone (`PassWeights.ran`).
-            term = weighed(self._weights_over(self.model, len(passes[0]), passes[3], width),
-                           tuple(map(held, passes[0])))
+            over = self._weights_over(self.model, len(passes[0]), passes[3], width)
+            term, mass = (weighed(over, tuple(map(held, passes[0]))),
+                          mass_of(lambda weigh: weighed(over, tuple(map(weigh, passes[0])))))
             units = shares(term, weights)
             prediction = Ratio(self.row_mean(term, batch, weights=weights).total, mass)
         elif passes is not None and self.exit_entropy is not None:
@@ -2008,6 +2023,7 @@ class LMObjective(TokenScorer):
             pass_losses, gates, _, _ = passes
             term, expected, entropy = exit_objective(tuple(map(held, pass_losses)), gates, self.exit_entropy,
                                                      width)
+            mass = mass_of(lambda weigh: exit_objective(tuple(map(weigh, pass_losses)), gates, 0.0, width)[1])
             units = shares(term, weights)
             prediction = Ratio(self.row_mean(term, batch, weights=weights).total, mass)
             reported["exit_ce"] = Ratio(self.row_mean(expected, batch, weights=weights).total, counted)
@@ -2068,12 +2084,13 @@ class LMObjective(TokenScorer):
         return _Scored(statistics, Aux(reported, qk_stats=qk, effects=effects, inspected=scores.inspected,
                                        amax=scores.amax), scores, units)
 
-    def _targets_weighed(self, losses: jax.Array, weights: jax.Array, batch: Batch, width
-                         ) -> tuple[Callable[[jax.Array], jax.Array], jax.Array, jax.Array]:
-        """How its loss weighs its targets' cross entropies `losses` (`token_weights`): a cross entropy's
-        weighing, at its probability's weight where it weighs them so (`ProbabilityWeights`), read from that
-        cross entropy alone; the targets' count; and the loss's one mass, that count, or their probability
-        weights summed where they normalize it."""
+    def _targets_weighed(self, weights: jax.Array, batch: Batch, width) -> tuple[
+            Callable[[jax.Array], jax.Array], jax.Array, Callable[[Weighs], jax.Array]]:
+        """How its loss weighs its targets' cross entropies (`token_weights`): a cross entropy's weighing, at
+        its probability's weight where it weighs them so (`ProbabilityWeights`), read from that cross entropy
+        alone; the targets' count; and the loss's one mass, from how its term combines its cross entropies
+        (each pass's at its share or its exit's chance, a weighing given each): that count, or where it
+        normalizes them their probability weights combined so, summed, held still."""
         probability = self.token_weights
 
         def held(values: jax.Array) -> jax.Array:
@@ -2081,9 +2098,14 @@ class LMObjective(TokenScorer):
             return values if probability is None else wide * probability.held(wide)
 
         counted = jax.lax.stop_gradient(self.row_mean(weights, batch).total)
-        mass = counted if probability is None or not probability.normalized else jax.lax.stop_gradient(
-            self.row_mean(weights * probability.held(losses.astype(width)), batch).total)
-        return held, counted, mass
+
+        def mass_of(combined: Weighs) -> jax.Array:
+            if probability is None or not probability.normalized:
+                return counted
+            chances = combined(lambda values: probability.held(values.astype(width)))
+            return jax.lax.stop_gradient(self.row_mean(weights * chances, batch).total)
+
+        return held, counted, mass_of
 
     def _query(self, params, prepared: ModelInputs, batch: Batch, step: Step):
         """Draw one time per document. Defer the query only if it depends on the

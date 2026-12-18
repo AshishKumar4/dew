@@ -330,10 +330,25 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
             if ("teacher_recipe" in now and "teacher_recipe" not in training
                     and isinstance(numerics := training.get("numerics"), dict)):
                 saved = {**saved, "teacher_recipe": numerics.get("low_precision")}
+            saved = predated(saved, now)
         case _:
             dropped, saved = [], training
     return (differing_records(None, None, saved, now) + dropped
             + numerics_differs(training))
+
+
+def predated(saved: JSON, now: JSON) -> JSON:
+    """`saved`, an objective's training record, with each setting a record written before it states none of
+    read as the value such a run had (`dew.objectives.lm.objective.RECORDED_SINCE`), where this run's record
+    states it, at every depth of it (a distillation's student's), so a resume setting it otherwise is another
+    computation and one leaving it as it was resumes."""
+    from dew.objectives.lm.objective import RECORDED_SINCE
+
+    if not (isinstance(saved, dict) and isinstance(now, dict)):
+        return saved
+    held = {name: predated(value, now[name]) if name in now else value for name, value in saved.items()}
+    return {**{name: RECORDED_SINCE[name] for name in now.keys() & RECORDED_SINCE.keys() - held.keys()},
+            **held}
 
 
 def refuse_other_computation[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]",

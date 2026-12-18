@@ -399,6 +399,40 @@ def test_a_run_resumes_a_checkpoint_whose_teacher_ran_its_own_passes_and_no_othe
         trainer().fit(fixed(tokens), steps=2, resume="require", log_every=100)
 
 
+@pytest.mark.parametrize("distilled", [False, True], ids=["its own", "a distillation's student's"])
+def test_a_checkpoint_recording_no_weighting_of_its_targets_resumes_unweighed_and_refuses_a_weighing(
+        tmp_path, monkeypatch, distilled):
+    """A checkpoint whose training record states no weighting of its targets (`token_weights`), as one a Dew
+    wrote before records stated it, of a language model's loss or of a distillation's student's, resumes a
+    run that weighs none and refuses one weighing its targets by their probability (`ProbabilityWeights`) as
+    another computation (row 17658's review: a record stating none was compared on no key both held, and a
+    run weighing its targets resumed it)."""
+    from dew.objectives.base import Objective
+    from dew.objectives.lm import ProbabilityWeights
+
+    def objective(weighing: ProbabilityWeights | None) -> Objective:
+        student = LMObjective(looped(3), 16, ema_decay=None, token_weights=weighing)
+        if not distilled:
+            return student
+        return DistillationObjective(student, LMObjective(looped(3), 16, ema_decay=None))
+
+    def trainer(weighing: ProbabilityWeights | None = None) -> Trainer:
+        return Trainer(objective(weighing), optax.sgd(0.1), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(tmp_path)))
+
+    def earlier(self) -> dict:
+        written = Objective.training_record(self)
+        return {name: value for name, value in written.items() if name != "token_weights"}
+
+    tokens = {TEXT_KEY: jax.random.randint(jax.random.key(1), (jax.device_count(), 9), 1, 64, jnp.int32)}
+    with monkeypatch.context() as patched:
+        patched.setattr(LMObjective, "training_record", earlier)
+        trainer().fit(fixed(tokens), steps=1, checkpoint_every=1, log_every=100)
+    with pytest.raises(ValueError):
+        trainer(ProbabilityWeights()).fit(fixed(tokens), steps=2, resume="require", log_every=100)
+    assert int(trainer().fit(fixed(tokens), steps=2, resume="require", log_every=100).step) == 2
+
+
 def head_product(equation) -> bool:
     """Whether `equation` is a head's product, its states against a tile of a head's table
     (`chunked._tile_logits`): `[tokens, features] @ [columns, features].T`, contracted on both operands' last
