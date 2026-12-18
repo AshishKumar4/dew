@@ -879,6 +879,39 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     single.run()
     assert_same_draws(after.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
 
+    # Its running request withdrawn and the one queued behind it cancelled, the step runs no call (row
+    # 17725: the queue read before the seating dropped the cancelled request launched a call of no row).
+    emptied = Server.from_task(lone, slots=1, capacity=128)
+    running = emptied.submit(PROMPTS[2], WITHDRAWN_BUDGET, key=0)
+    emptied.step()
+    emptied.step()
+    queued = emptied.submit(PROMPTS[3], WITHDRAWN_BUDGET, key=1)
+    emptied.cancel(running)
+    queued.cancel()
+    steps = emptied.steps
+    emptied.step()
+    assert emptied.steps == steps and (emptied.occupancy, emptied.queued) == (0, 0), emptied.steps
+
+
+def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
+    """A one-slot server of a hybrid decoder keeping prefix states (`PagedKV(prefix_states=)`): its request of
+    one page and a budget of one finishes, its slot held until its state at the page's end is kept; the step
+    after keeps it and seats the request queued behind, which draws in that step's call (row 17726: the call
+    ran first with no row, the request seated a step later)."""
+    from dew.inference.serving import PagedKV, Server
+
+    server = Server.from_task(hybrid_task(), slots=1, capacity=64,
+                              cache=PagedKV(page_size=4, pages=8, prefix_cache=True, prefix_states=4))
+    first = server.submit((1, 2, 3, 4), 1, key=0)
+    second = server.submit((5, 6, 7), 4, key=1)
+    server.step()
+    server.step()
+    assert first.done() and not second.running()
+    server.step()
+    assert second.running() and server.occupancy == 1
+    server.run()
+    assert second.result() is not None
+
 
 def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
     """A prompt rollout its scheduler cancels (`PromptSource.cancel`, as a lookahead batch drawn again at
