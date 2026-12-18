@@ -361,14 +361,13 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
     projecting, projected_held = _staged(projected, landed[0], leaves, wide, landed[1])
     landing_rows = landed[0].shape[0]
     rebuilt, rebuilt_held = _staged(routed)
-    recipe = None if wired is None else wired.recipe
 
     def folded(payload, index, total, observed, send, leaves, wide, runs_held, projected_held):
-        sent, received, info = runs(runs_held, index * share)
-        moved = None if payload is None else Wired(payload, recipe)
+        sent, received, runs_read = runs(runs_held, index * share)
+        moved = None if payload is None or wired is None else wired._replace(payload=payload)
         arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
                              updates=updates, wired=moved)
-        rows, more = projecting(projected_held, arrived, leaves, wide, info)
+        rows, more = projecting(projected_held, arrived, leaves, wide, runs_read)
         return _exchanged(rows, total, received, sent, updates=updates), _largest(observed, more)
 
     def looped(payload, total, observed, rounds, send, leaves, wide, runs_held, projected_held):
@@ -418,13 +417,13 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
         def round_of(carry):
             index, d_send, sums = carry
-            sent, received, info = runs(runs_held, index * share)
+            sent, received, runs_read = runs(runs_held, index * share)
             arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
                                  updates=updates)
 
             def projected_at(arrived, *values):
                 leaves, wide, held = fill(values)
-                return projecting(held, arrived, leaves, wide, info)[0]
+                return projecting(held, arrived, leaves, wide, runs_read)[0]
 
             rows, pull = jax.vjp(projected_at, arrived, *moving)
             back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates)
