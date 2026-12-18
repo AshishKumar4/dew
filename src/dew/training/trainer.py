@@ -2105,12 +2105,11 @@ class Trainer(Generic[Loss, Effects]):
         ranked = plan.saved_suites(paused=paused) if scored else ()
         names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
         rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
-        if checkpoints is not None and saving:
+        if checkpoints is not None and (saving or run.local_due):
             # A save due here lands before anything that may fail, the wait for a warm beside training
-            # raising its failure among them (`evaluation_faults="raise"`, row 17617): whole where its
-            # scoring may yet compile on the live path, a warm in flight having compiled none yet.
-            self._saves(plan, run, interval, state, position, {}, evaluation_due=False,
-                        full=paused or not run.scores_compiled(rung, suites))
+            # raising its failure among them (`evaluation_faults="raise"`, row 17617): a persistent
+            # cadence's or a pause's, and a local cadence's, kept local (`_saves`).
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused)
             checkpoints.wait()
         run.wait_for_evaluation(interval)
         live = not run.scores_compiled(rung, suites)

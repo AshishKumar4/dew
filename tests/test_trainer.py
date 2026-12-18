@@ -301,16 +301,24 @@ def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluatio
     assert failures == [1.0] and 2 in scored and 4 in scored, (failures, scored)
 
 
-def test_a_checkpoint_due_where_a_failed_validation_warm_ends_the_run_lands_first(tmp_path):
+@pytest.mark.parametrize("cadence", ["persistent", "local"])
+def test_a_checkpoint_due_where_a_failed_validation_warm_ends_the_run_lands_first(tmp_path, cadence):
     """A run whose validation warm beside training fails, the failure ending it (`evaluation_faults="raise"`)
-    where it next waits for its evaluations, at a step whose checkpoint falls due there: the step's checkpoint
-    lands before the failure ends the run, which loses none of its training (row 17617: the wait for the warm
-    raised before the step's save)."""
-    raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
+    where it next waits for its evaluations, at a step whose checkpoint falls due there, on its persistent
+    cadence or its local one alone: the step's checkpoint lands before the failure ends the run, which loses
+    none of its training, a local cadence's copy kept local (row 17617: the wait for the warm raised before
+    the step's save; its review: a local cadence's was lost)."""
+    tiers = {"local_directory": str(tmp_path / "local"), "local_every": 2} if cadence == "local" else {}
+    checkpoints = Checkpoints(str(tmp_path / "run"), **tiers)
+    trainer = Trainer(FailingWarm(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
+                      advanced=dataclasses.replace(LOOSE, evaluation_faults="raise"))
+    persistent = {"checkpoint_every": 2} if cadence == "persistent" else {}
     with pytest.raises(RuntimeError):
-        make_trainer(tmp_path, objective=FailingWarm(), advanced=raising).fit(
-            dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2, checkpoint_every=2)
-    assert list(Checkpoints(str(tmp_path / "run")).committed()) == [2]
+        trainer.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2, **persistent)
+    local = [] if not tiers else sorted(int(held.name) for held in Path(checkpoints.local_path).iterdir()
+                                        if held.name.isdigit())
+    landed = (list(Checkpoints(str(tmp_path / "run")).committed()), local)
+    assert landed == (([2], []) if cadence == "persistent" else ([], [2])), landed
 
 
 def test_a_run_goes_on_past_a_cooldown_or_final_evaluation_that_fails(tmp_path):
