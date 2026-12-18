@@ -486,27 +486,32 @@ def run_heads(segments) -> jax.Array:
 
 def document_any(values: jax.Array, heads: jax.Array | None) -> jax.Array:
     """Whether any slot of each slot's document holds `values` `[B, S]` (its run by its first slot, `heads`;
-    None, its row), each row's slots whole where heads are (`run_heads`)."""
+    None, its row): a row at a time (`jax.vmap`), its rows placed as they lie (row 17640: an index of every
+    row read rows an Explicit axis splits as one), each row's slots whole where heads are (`run_heads`)."""
     if heads is None:
         return jnp.broadcast_to(jnp.any(values, axis=1, keepdims=True), values.shape)
-    values = whole_along(values, 1)
-    batch, length = values.shape
-    rows = jnp.arange(batch)[:, None]
-    held = jnp.zeros((batch, length), bool).at[rows, jnp.where(values, heads, length)].set(True, mode="drop")
-    return held[rows, heads]
+    length = values.shape[1]
+
+    def row(values, heads):
+        return jnp.zeros(length, bool).at[jnp.where(values, heads, length)].set(True, mode="drop")[heads]
+
+    return jax.vmap(row)(whole_along(values, 1), heads)
 
 
 def document_mean(values: jax.Array, real: jax.Array, heads: jax.Array) -> jax.Array:
     """Each slot's document's mean `[..., B, S, D]` of `values` `[..., B, S, D]` over its real tokens (`real`
     `[B, S]`), each document's slots by their first (`heads`): a row's exit gate pooling each of its
     documents (`gate_logit`). Selected, not weighed: a padding token's state is unspecified, a NaN
-    among them. Each row's slots whole where heads are (`run_heads`)."""
-    rows = jnp.arange(real.shape[0])[:, None]
-    real, values = whole_along(real, 1), whole_along(values, values.ndim - 2)
-    held = jnp.where(real[..., None], values, 0)
-    sums = jnp.zeros_like(held).at[..., rows, heads, :].add(held)
-    counts = jnp.zeros(real.shape, values.dtype).at[rows, heads].add(real.astype(values.dtype))
-    return sums[..., rows, heads, :] / jnp.maximum(counts[rows, heads], 1)[..., None]
+    among them. A row at a time, as `document_any` reads them."""
+    def row(values, real, heads):
+        held = jnp.where(real[:, None], values, 0)
+        sums = jnp.zeros_like(held).at[..., heads, :].add(held)
+        counts = jnp.zeros(real.shape, values.dtype).at[heads].add(real.astype(values.dtype))
+        return sums[..., heads, :] / jnp.maximum(counts[heads], 1)[:, None]
+
+    rows = values.ndim - 3
+    return jax.vmap(row, in_axes=(rows, 0, 0), out_axes=rows)(whole_along(values, rows + 1),
+                                                               whole_along(real, 1), heads)
 
 
 def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Array | None) -> jax.Array:
@@ -886,8 +891,9 @@ def _ranked_keys(keys: jax.Array) -> jax.Array:
     order = jnp.argsort(keys, axis=1)
     ordered = jnp.take_along_axis(keys, order, axis=1)
     ranks = jnp.cumsum(_run_starts(ordered) & (ordered >= 0), axis=1, dtype=jnp.int32) - 1
-    rows = jnp.arange(keys.shape[0])[:, None]
-    numbered = jnp.zeros_like(keys).at[rows, order].set(ranks, unique_indices=True)
+    # A row at a time, its rows placed as they lie (row 17640).
+    numbered = jax.vmap(lambda order, ranks: jnp.zeros_like(ranks).at[order].set(ranks, unique_indices=True))(
+        order, ranks)
     return jnp.where(keys >= 0, numbered, -1)
 
 
