@@ -1292,6 +1292,30 @@ def test_a_forwards_natural_rescale_pays_its_compensation_only_where_its_call_st
     assert fast < accurate, (fast, accurate)
 
 
+def test_a_wide_inference_forwards_output_chunks_are_written_within_its_stores_barriers():
+    """Row 17653's sibling: an H100's width-256 inference forward, its sums finished 64 columns at a time
+    (`_store_chunked_output`) and staged through one wider stage: each chunk written ordered within the
+    store's one barrier and commit (`stores.StagedWriter.ordered`, `Family.stage_output`), so its kernel
+    binds no plain store of a chunk into shared memory, whose two Pallas barriers each chunk met inside the
+    store's own (the duplicates removed from the recurrence's checkpoint writer)."""
+    from dew.nn import programs
+
+    q, k = _sd(1, 1024, 4, 256), _sd(1, 1024, 2, 256)
+    spans = template.spans(1024, 1024, 1, causal=True)
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(lambda q_, k_, v_: attention_mosaic.forward(
+            q_, k_, v_, spans, None, residuals=template.Kept.NONE))(q, k, k)
+    bodies = [eq.params["jaxpr"] for eq in programs.equations(traced.jaxpr)
+              if eq.primitive in programs.NATIVE_KERNELS and eq.params.get("jaxpr") is not None]
+    assert bodies, "the forward launches a kernel"
+    written = [(eq.primitive.name, eq.invars[1].aval.shape) for body in bodies
+               for eq in programs.equations(getattr(body, "jaxpr", body))
+               if eq.primitive.name in ("swap", "store") and len(eq.invars) > 1
+               and getattr(eq.invars[1].aval, "dtype", None) == jnp.bfloat16
+               and eq.invars[1].aval.shape[-1:] == (64,)]
+    assert written and all(name == "store" for name, _ in written), written
+
+
 @INTERPRETS
 def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interpreted():
     """Rows 2440/2808/15740/15938: `lowered_once` drops call arrays, in-place scaled guard emits no host
