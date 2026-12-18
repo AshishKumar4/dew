@@ -45,7 +45,7 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, a
     real tokens' logits. Its rows split over the devices by the axis the logical rules name, or placed by an
     Explicit axis none names (`group_axes`; row 17632: such rows' documents were repacked across the
     devices)."""
-    from dew.mesh import DEFAULT_RULES
+    from dew.mesh import DEFAULT_RULES, MESH_AXES
     from dew.training import MeshSpec
 
     loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_threshold=0.5)
@@ -84,7 +84,9 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, a
     if axis is None:
         mesh, placed = MeshSpec(fsdp=devices).build(jax.devices()[:devices]), (ids, packed)
     else:
-        mesh = jax.make_mesh((devices,), (axis,), axis_types=(AxisType.Explicit,),
+        # Every axis the logical rules name, of one device each, beside the rows' own of none's name.
+        mesh = jax.make_mesh((1,) * len(MESH_AXES) + (devices,), (*MESH_AXES, axis),
+                             axis_types=(AxisType.Explicit,) * (len(MESH_AXES) + 1),
                              devices=jax.devices()[:devices])
         rows = NamedSharding(mesh, PartitionSpec(axis))
         # Each array of the call's rows placed by them, a vector of places every row shares whole.

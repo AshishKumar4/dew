@@ -620,12 +620,13 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, axes: tuple[
     rows = batch // groups
     if heads is None:
         return _ranked(looping, groups, cap)
-    slots = jnp.arange(length, dtype=jnp.int32)
-    owner = jnp.broadcast_to(jnp.arange(rows, dtype=jnp.int32)[:, None], (rows, length))
     budget = FLASH_PACKED_SEGMENTS if _flash_named() else None
     real = jnp.ones((batch, length), bool) if trimmed is None else jnp.asarray(trimmed, bool)
 
     def group(looping: jax.Array, heads: jax.Array, real: jax.Array):
+        # Made within the group's own program: a map over Explicit axes takes no array it closes over.
+        slots = jnp.arange(length, dtype=jnp.int32)
+        owner = jnp.broadcast_to(jnp.arange(rows, dtype=jnp.int32)[:, None], (rows, length))
         begins = heads == slots
         # Each document's end: the next one's first slot in its row, past its last slot where none follows;
         # and past its last real slot, where its runs end (`_runs_begun`).
