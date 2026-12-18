@@ -39,7 +39,7 @@ from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
-from ..sharding import placed_for_map
+from ..sharding import placed_for_map, rows_like
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -585,7 +585,9 @@ class Repack(NamedTuple):
         ...]`: each slot its document's (a slot no document fills, its group's first row's)."""
         groups, rows, length = self.source.shape
         slots = jnp.arange(length)
-        grouped = jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:])
+        # Placed as the plan's groups are, where an Explicit axis splits them (a row index made whole).
+        grouped = rows_like(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
+                            self.source)
         picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(grouped,
                                                                                    self.source[:, :size])
         return picked.reshape(groups * size, length, *picked.shape[3:])
@@ -732,7 +734,8 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
 
     def grouped(leaf, axis: int, held: int) -> jax.Array:
         moved = jnp.moveaxis(jnp.asarray(leaf), (axis, axis + 1), (0, 1))
-        return moved.reshape(groups, held, length, *moved.shape[2:])
+        # Placed as the plan's groups are (`Repack.gathered`'s).
+        return rows_like(moved.reshape(groups, held, length, *moved.shape[2:]), plan.placed)
 
     def ungrouped(leaf, axis: int) -> jax.Array:
         return jnp.moveaxis(leaf.reshape(-1, length, *leaf.shape[3:]), (0, 1), (axis, axis + 1))
@@ -867,7 +870,8 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, cap
     kept by slot, a row's gathered."""
     groups, rows, _ = plan.source.shape
     if plan.heads is None:
-        picked = jnp.arange(groups)[:, None] * rows + jnp.maximum(plan.source[:, :size, 0], 0)
+        firsts = rows_like(jnp.arange(groups)[:, None] * rows, plan.source)
+        picked = firsts + jnp.maximum(plan.source[:, :size, 0], 0)
         return _coordinates_of_rows(coordinates, picked.reshape(-1))
     padded = coordinates.right_padded and coordinates.valid is not None
     begun = _runs_begun(plan, size, coordinates.valid if padded else None)

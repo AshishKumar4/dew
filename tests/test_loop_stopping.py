@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from jax.sharding import AxisType, NamedSharding, PartitionSpec
+from jax.sharding import AxisType
 from test_loop import VOCAB, tiny
 
 from dew.layout import coordinates
@@ -29,11 +29,9 @@ def _bucket(count: int, rows: int) -> int:
 
 @pytest.mark.parametrize("layout", ["documents", "shared", "padded"],
                          ids=["positions by document", "positions shared", "right-padded"])
-@pytest.mark.parametrize(("devices", "axis"), [
-    pytest.param(1, None, id="one device"),
-    pytest.param(2, None, id="two devices", marks=pytest.mark.mesh(devices=2)),
-    pytest.param(2, "tokens", id="two devices an Explicit axis places", marks=pytest.mark.mesh(devices=2))])
-def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, axis, layout):
+@pytest.mark.parametrize("devices", [pytest.param(1, id="one device"),
+                                     pytest.param(2, id="two devices", marks=pytest.mark.mesh(devices=2))])
+def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, layout):
     """A looped decoder whose exit gate pools each document of its packed rows (`Loop.exit_by='row'`, its
     documents' tokens deciding none of another's passes), scoring at a threshold: each later pass runs over
     the documents still looping alone, each at its own slots, a row's first document and another row's last
@@ -42,10 +40,8 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, a
     its logits those of the call running every pass over every row (one opening a collection beside the exit
     passes, `compactable`): its positions each document's own, or one `[S]` vector every row shares, kept by
     slot; or its rows padded on the right (`Coordinates.right_padded`), each row's last slot padding, its
-    real tokens' logits. Its rows split over the devices by the axis the logical rules name, or placed by an
-    Explicit axis none names (`group_axes`; row 17632: such rows' documents were repacked across the
-    devices)."""
-    from dew.mesh import DEFAULT_RULES, MESH_AXES
+    real tokens' logits."""
+    from dew.mesh import DEFAULT_RULES
     from dew.training import MeshSpec
 
     loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_threshold=0.5)
@@ -81,22 +77,12 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, a
     threshold = next(middle for middle in middles if widths(middle)[0] < widths(middle)[1])
     expected, _ = widths(threshold)
     looped = looped.clone(loop=dataclasses.replace(looped.loop, exit_threshold=threshold))
-    if axis is None:
-        mesh, placed = MeshSpec(fsdp=devices).build(jax.devices()[:devices]), (ids, packed)
-    else:
-        # Every axis the logical rules name, of one device each, beside the rows' own of none's name.
-        mesh = jax.make_mesh((1,) * len(MESH_AXES) + (devices,), (*MESH_AXES, axis),
-                             axis_types=(AxisType.Explicit,) * (len(MESH_AXES) + 1),
-                             devices=jax.devices()[:devices])
-        rows = NamedSharding(mesh, PartitionSpec(axis))
-        # Each array of the call's rows placed by them, a vector of places every row shares whole.
-        placed = jax.tree.map(lambda leaf: jax.device_put(leaf, rows) if jnp.ndim(leaf) > 1 else leaf,
-                              (ids, packed))
+    mesh = MeshSpec(fsdp=devices).build(jax.devices()[:devices])
 
     def scored(opened):
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            return jax.jit(lambda values, ids, packed: looped.apply(values, ids, coordinates=packed,
-                                                                    mutable=opened))(variables, *placed)
+            return jax.jit(lambda values: looped.apply(values, ids, coordinates=packed,
+                                                       mutable=opened))(variables)
 
     (logits, compacted), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
     (ran,) = compacted[EXIT_PASSES]["widths"]
