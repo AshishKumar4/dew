@@ -41,11 +41,11 @@ def _truth(streams, scaled, coeff, table):
 
 
 def _held_to_truth(lead, parts: int, width: int, mixes: int, *, mesh=None, gradient: bool = True,
-                   walked: bool = True):
+                   walked: bool = True, split: tuple[int, ...] = (1, 1, 1, 0)):
     """The reverse interpreted on Mosaic GPU's warpgroups (`walked`; else XLA's arithmetic of it, a CPU's)
-    (on `mesh` where given, its tokens split over its data axis, the map whole), its streams' cotangent (in
-    fp32) and, where `gradient`, the map's gradient held to their float64 truth (`_truth`) within a float32
-    sum's rounding, a row at a time; without it, no gradient made."""
+    (on `mesh` where given, the tokens of the operands `split` marks split over its data axis, the others
+    whole), its streams' cotangent (in fp32) and, where `gradient`, the map's gradient held to their float64
+    truth (`_truth`) within a float32 sum's rounding, a row at a time; without it, no gradient made."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     operands = _operands(lead, parts, width, mixes)
@@ -58,7 +58,7 @@ def _held_to_truth(lead, parts: int, width: int, mixes: int, *, mesh=None, gradi
     with generation.assumed("sm90", interpreted=True), (
             contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
         dstreams, dtable = stream_map.mixes_reverse(
-            *(placed(x, split) for x, split in zip(operands, (1, 1, 1, 0), strict=True)), dtype=jnp.float32,
+            *(placed(x, each) for x, each in zip(operands, split, strict=True)), dtype=jnp.float32,
             gradient=gradient, interpret=True if walked else None)
     truth = _truth(*operands)
     assert (dtable is None) == (not gradient), dtable
@@ -96,16 +96,19 @@ def test_a_maps_reverse_along_its_streams_alone_makes_their_cotangent_and_no_gra
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("walked", [True, False], ids=["walked", "XLA's arithmetic"])
-def test_a_maps_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(walked):
+@pytest.mark.parametrize(("walked", "split"), [
+    (True, (1, 1, 1, 0)), (False, (1, 1, 1, 0)), (False, (0, 1, 1, 0))],
+    ids=["walked", "XLA's arithmetic", "XLA's arithmetic, its cotangents alone split"])
+def test_a_maps_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(walked, split):
     """A map's reverse on two devices whose Explicit data axis splits its batch of tokens: each shard walks
-    its own rows, or takes XLA's arithmetic of them, which lays a shard's rows flat (the mesh's flattening
-    of a split batch is one JAX refuses), the map's gradient summed over the shards, both within a float32
-    sum's rounding of the float64 truth."""
+    its own rows; or XLA's arithmetic over the batch as the mesh places it, the streams with their
+    cotangents' scalars or whole beside them (no merge of a split batch with its sequence, which JAX
+    refuses); the map's gradient summed over the shards, both within a float32 sum's rounding of the float64
+    truth."""
     from jax.sharding import AxisType, Mesh
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    _held_to_truth((4, 8), 4, 256, 24, mesh=mesh, walked=walked)
+    _held_to_truth((4, 8), 4, 256, 24, mesh=mesh, walked=walked, split=split)
 
 
 @pytest.mark.parametrize("chip", ["sm100", "sm103"])
