@@ -201,6 +201,11 @@ def _operand(value) -> Hashable:
     if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
         # The owning equation records the operand positions below in canonical order.
         return ()
+    if (expansion := (_EXPANSIONS.get() or {}).get(id(value))) is not None:
+        # A high-level operation (`hijax.HiPrim`: `generation.linear_map`'s, an MX decode's) by the program
+        # it lowers as (`_expand`); its derivative and transpose its own rules, which a lowered body never
+        # reads, nor the functions they close over (row 17655).
+        return ("expanded", structural(expansion))
     if type(value) is linear_util.WrappedFun:
         # A custom derivative's rule (`custom_jvp_call`'s `jvp_jaxpr_fun`, `custom_vjp_call`'s `bwd`: a gated
         # delta rule's softplus, `jnp.logaddexp`'s), which a kernel's body lowered or counted never reads: its
@@ -281,9 +286,10 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     key = terms.parameter_key(body)
     # One walk of each program within the body, however many equations call it (the key states the calls):
     # its accesses, and each mesh axis named by a bare object it binds, by the slot it binds it at (`_AXES`).
-    accesses, axes, inlined = [], {}, []
+    accesses, axes, inlined, expansions = [], {}, [], {}
     for position, eqn in enumerate(programs.equations(body, distinct=True)):
         _bind_axes(eqn, axes)
+        _expand(eqn, expansions)
         if eqn.primitive in programs.HOST_CALLS:
             return _local(key, "it calls the host", eqn)
         if refs := [eff for eff in eqn.effects if isinstance(eff, state.RefEffect)]:
@@ -296,7 +302,7 @@ def _hook_key(body) -> tuple[Hashable, bool]:
         if eqn.primitive is primitives.inline_mgpu_p:
             inlined.append(eqn)
     try:
-        with _records.scoped(_AXES, axes):
+        with _records.scoped(_AXES, axes), _records.scoped(_EXPANSIONS, expansions):
             # Each inline body by what it runs as its kernel lowers, which its equation's key names alone.
             bodies = []
             for eqn in inlined:
@@ -345,6 +351,25 @@ def _bind_axes(eqn, axes: dict[int, int]) -> None:
             for name in value if isinstance(value, tuple) else (value,):
                 if type(name) is object:
                     axes.setdefault(id(name), len(axes))
+
+
+_EXPANSIONS: contextvars.ContextVar[dict[int, object] | None] = _cache.outside_pricing(
+    contextvars.ContextVar("hooked_expansions", default=None))
+"""The high-level operations a hook's body binds (`hijax.HiPrim`, a `call_hi_primitive`'s), by their
+identity, each the program it lowers as (`programs.high_expansion`), as `_hook_key` states them."""
+
+
+def _expand(eqn, expansions: dict[int, object]) -> None:
+    """The high-level operation `eqn` binds, if any, its program as it lowers (`programs.high_expansion`) in
+    `expansions` by the operation's identity, and each such one that program binds, at any depth."""
+    from dew.nn import programs
+
+    if (expansion := programs.high_expansion(eqn)) is None:
+        return
+    for value in eqn.params.values():
+        expansions.setdefault(id(value), expansion)
+    for inner in programs.equations(expansion, distinct=True):
+        _expand(inner, expansions)
 
 
 def _held_at(body, value) -> str:
