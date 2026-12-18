@@ -247,9 +247,9 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
     """A looped model's training step, its later evaluations' reads each over its sources and the stream's
     partial offset (`looping._evaluation`, `attention_residuals.partial_offset`), lowered for a compile-only
     B300 at 256-wide streams: its unadapted reads walk the offset where they read it (the anchored read's
-    launches, its forward one row walk); adapted, no read is a walk, each XLA's arithmetic, which fuses the offset
-    and the adapters' products into the read where a walk's operands and fp32 departure would be formed
-    around it (row 17566: a looped 40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
+    launches, its forward one row walk); adapted, no read is a walk, each XLA's arithmetic, which fuses the
+    offset and the adapters' products into the read where a walk's operands and fp32 departure would be
+    formed around it (row 17566: a looped 40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
     from flax import linen as nn
     from test_loop import tiny
 
