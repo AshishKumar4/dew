@@ -337,9 +337,11 @@ def _keys_summed(call: Call, sums: dict, slots, outs: dict, row, column, block: 
         value = family.tile_of(tile) + added[kind] if kind in added else family.tile_of(tile)
         views = finished.views(outs[kind], row, call.chunk, column, block)
         if landed is None:
-            written = [functools.partial(family.written, value=piece, optimized=False)
+            # Each piece's write as it lies, ordered within the store's own barriers where the family's
+            # store orders it (`Family.stage_output`'s `ordered`), its own Pallas's where not (cp.async's).
+            written = [functools.partial(family.stage_output, piece, ordered=True, optimized=False)
                        for piece in finished.pieces(value)]
-            family.stored([stores.StagedWriter(write) for write in written], views, smem=tile)
+            family.stored([stores.StagedWriter(write, ordered=True) for write in written], views, smem=tile)
         else:
             family.stored(finished.pieces(value), views, smem=landed)
     if queries is not None:
