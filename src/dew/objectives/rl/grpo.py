@@ -308,12 +308,6 @@ class GRPOObjective(TokenScorer):
         its documents, positions and the shared prompts its chains continue)."""
         return np.asarray(batch[IDS_KEY]), {COORDINATES_FIELD: packed_coordinates(batch, xp=np)}
 
-    def _auxiliary_forwards(self) -> str | None:
-        """Its reference policy's forward where its KL term reads one (`beta`), which no count states; its
-        policy's alone otherwise, counted as an LM's (`TokenScorer`)."""
-        return ("GRPOObjective's KL term (beta) runs its reference policy's forward, which no count states"
-                if self.beta > 0 else None)
-
     def _batch_conditioning(self, batch) -> dict:
         """None: its rows are conditioned on nothing but their prompts."""
         return {}
