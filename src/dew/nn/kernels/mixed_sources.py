@@ -263,13 +263,13 @@ def walks(values, interpret=None) -> bool:
 def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int = 0) -> tuple:
     """`read(*operands)` on each shard's whole rows where an automatic mesh axis splits them (`manual_map`):
     `operands` the sources, their row weights, then `rowed` operands of the sources' rows (a stream a read
-    shifts, `attention_residuals._adapted_shift`'s), then the tables. The sources and those placed as the
-    first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto them, or gathered), the row
-    weights as those rows where they hold a row's own and whole along a unit axis, each table whole on every
-    shard (its gradient summed over the shards, the map's transpose). Its outputs placed back by the role
-    `featured` states each: a row's features (`[..., D]`) as the sources were given, else a value a row a
-    source (`[..., n]`, an adapted read's shares) as their rows are, its sources whole; never by an extent,
-    which `n == D` would confuse: the one placement every read of a stream's rows takes."""
+    shifts, `attention_residuals._adapted_shift`'s), then the tables. The sources and the rowed operands
+    placed as the first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto them, or
+    gathered), the row weights as those rows where they hold a row's own and whole along a unit axis, each
+    table whole on every shard (its gradient summed over the shards, the map's transpose). Its outputs placed
+    back by the role `featured` states each: a row's features (`[..., D]`) as the sources were given, else a
+    value a row a source (`[..., n]`, an adapted read's shares) as their rows are, its sources whole; never
+    by an extent, which `n == D` would confuse: the one placement every read of a stream's rows takes."""
     if not automatic_axes():
         return read(*operands)
     sources, at = operands[:2]
