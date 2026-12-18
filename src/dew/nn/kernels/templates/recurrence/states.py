@@ -359,7 +359,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
         # The memory's parts, and the corrected values where every program stores them (a split key head's
         # first key block alone does: its stores the others'), a store each in flight (`walk_stores`).
         unsplit = stores_corrected and key_width == width
-        before_store = walk_stores(family, memory_stores(walk_call) + unsplit)
+        pending = walk_stores(memory_stores(walk_call) + unsplit)
 
         def step(role, sequence):
             (staged, scratch), lands = roled(role)
@@ -379,7 +379,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
             # once.
             @stored_unless(call, lambda: sequence.quiet_at(n))
             def _():
-                memory_stored(call, h_ref, state, memory(n, 0), column, bv, lands, before_store)
+                memory_stored(call, h_ref, state, memory(n, 0), column, bv, lands, pending)
             decay, factors = _write_terms(walk_call, loaded, load_scale=load_scale)
             value_columns = pl.ds(role * bv, bv)
 
@@ -406,9 +406,8 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                 # A split key head's first key block's program stores the values all its blocks share.
                 @stored_unless(call, lambda: sequence.quiet_at(n), only=key_start == 0)
                 def _():
-                    before_store()
                     held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
-                               family=family, smem=lands["corrected"], wait=False)
+                               family=family, smem=lands["corrected"], wait=False, pending=pending)
             gated = corrected if call.per_key else corrected * factors[0][:, None]
             if kept:
                 return (), _kept_written(family, accumulators, decay,

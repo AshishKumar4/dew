@@ -47,7 +47,7 @@ from dew.nn.kernels.templates.bodies import role_waited
 from dew.nn.kernels.templates.issuer import STAGING, Issuer, Product
 from dew.nn.kernels.templates.product import Support
 from dew.nn.kernels.templates.rings import CLUSTER, Ref, drain, loaded_once, produced, released_once
-from dew.nn.kernels.templates.stores import Output, column_spans
+from dew.nn.kernels.templates.stores import Output, column_spans, written
 from dew.nn.kernels.templates.walks import Walk
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
@@ -925,20 +925,33 @@ class Transport[Allocated, Opened](abc.ABC):
         through its consumers' own loads (mma.sync's) has nothing to publish."""
         plgpu.commit_smem()
 
-    def stage_output(self, value: jax.Array, smem) -> None:
+    def stage_output(self, value: jax.Array, smem, *, ordered: bool = False) -> None:
         """Write an epilogue tile `value` into `smem` in its dtype (unoptimized on cp.async where
-        layout inference rejects narrow decode tiles, row 5272)."""
+        layout inference rejects narrow decode tiles, row 5272). `ordered`: a write `stored` orders (a
+        `stores.StagedWriter.ordered` writer's), which a family storing by TMA takes with no barrier of its
+        own (`ring_family`); every other family keeps its own."""
+        del ordered
         smem[...] = value.astype(smem.dtype)
 
     @abc.abstractmethod
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
+    def stored(self, parts, views, *, smem, wait: bool = True, pending: int | None = None) -> None:
         """Each of `parts` (a register array or `StagedWriter`) written whole to its view of `views`, through
         `smem` where the family stores so. Unless `wait`, the last copy out of `smem` stays in flight as the
-        next work overlaps it, and the caller owns `smem`'s reuse: it waits (`store_wait`) before writing
-        `smem` again, an earlier deferred store's or an add's (`added`) reads of it included, so stores into
-        other tiles stay in flight past the call (`store_wait(stores - 1)` keeps one a tile). A call of
-        several parts still waits for each part's reads, every earlier store group with it, before writing the
-        next."""
+        next work overlaps it, and the caller owns `smem`'s reuse: it waits (`store_wait`, or the call's own
+        `pending`: at most that many of its deferred stores still reading their tiles before it writes)
+        before writing `smem` again, an earlier deferred store's or an add's (`added`) reads of it included,
+        so stores into other tiles stay in flight past the call (`pending=stores - 1` keeps one a tile). A
+        wait the call makes itself orders its writes, where one its caller made before it would take a
+        barrier of the call's own after it (`stores.stored`'s `entered`). A call of
+        several parts through one tile still waits for each part's reads, every earlier store group with it,
+        before writing the next; `smem` a tuple of distinct tiles, one a part, each part whole in its own,
+        writes them all before their copies, one store group (`stores.stored`)."""
+
+    def stored_apart(self, parts, views, tiles: tuple, *, wait: bool, pending: int | None = None) -> None:
+        """`stored` of `parts` through a tile of each one's own (`tiles`), a part at a time through its own:
+        a family whose copies a store group takes writes them all first (`stores.stored`)."""
+        for index, (part, view, tile) in enumerate(zip(parts, views, tiles, strict=True)):
+            self.stored((part,), (view,), smem=tile, wait=wait, pending=None if index else pending)
 
     def store_wait(self, pending: int, *, landed: bool = False) -> None:
         """Waits until at most `pending` of this thread's deferred stores (`stored(wait=False)`) still read
@@ -1195,9 +1208,17 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         narrowest, unless its instructions read such an operand at their own depth."""
         return self.depths(dtype)[-1]
 
-    def _store_staged(self, value: jax.Array, buffer) -> None:
-        # Mosaic GPU brackets an optimized store with the warpgroup's barriers itself.
-        buffer[...] = value.astype(buffer.dtype)
+    def _store_staged(self, value: jax.Array, buffer, *, rewritten: bool = False) -> None:
+        # Within its staging block (`staged_together`): ordered by the block's entry barrier and its publish
+        # where its issuer's products read the tile asynchronously (`Issuer.staged_ordered`), a tile the
+        # block read in place first (`rewritten`) past a barrier of its own after those reads; else
+        # bracketed by the warpgroup's barriers Mosaic GPU puts around an optimized store itself.
+        if not self.staged_ordered:
+            buffer[...] = value.astype(buffer.dtype)
+            return
+        if rewritten:
+            synced(bool(launches.interpreting()))
+        written(buffer, value, ordered=True)
 
     def formed(self, value: jax.Array, count: int, interpret: bool) -> tuple[jax.Array, ...]:
         """fp32 `value`'s `count` bf16 parts (`product.formed`), natively each saturating one in the family's
@@ -1208,15 +1229,16 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         narrowed = functools.partial(inline_forms.satfinite_bf16, layout=self.layout)
         return product.formed(value, count, narrowed)
 
-    def staged(self, value: jax.Array, buffer) -> Ref:
+    def staged(self, value: jax.Array, buffer, *, rewritten: bool = False) -> Ref:
         """`value` in the shared-memory tile `buffer`, in its dtype, for a product to read: a register
-        operand's way to an MMA. Mosaic GPU brackets a store with the warpgroup's barriers (its automatic
-        barriers), so every warp's reads of `buffer` are done before it and its writes seen after; the
-        family publishes them to its asynchronous readers (`published`), at once or, within
-        `staged_together`, with the block's others as it ends."""
-        self._store_staged(value, buffer)
-        if not STAGING.get():
-            self.published()
+        operand's way to an MMA, every warp's reads of `buffer` done before its store and its writes seen
+        after; the family publishes them to its asynchronous readers (`published`), at once or, within
+        `staged_together`, with the block's others as it ends. `rewritten`: `value` read from `buffer` itself
+        within the enclosing block (a prologue applied in place), whose reads the block's entry barrier
+        precedes, so its store meets a barrier of its own after them (another thread's read of an element
+        its store overwrites)."""
+        with self.staged_together():
+            self._store_staged(value, buffer, rewritten=rewritten)
         return buffer
 
     @contextlib.contextmanager
@@ -1224,8 +1246,17 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """Within the block, each tile `staged` is stored unpublished, and all of them published once as it
         ends (`published`): one fence for a step's every staged buffer where each took its own (a B200's
         Kimi Linear intra walk staged 18 a step, their fences 5.7k of a warp's 85.1k cycles). No product
-        issues within it (`issuing`). Each store keeps its own barriers, the fork dropping one that repeats
-        the one before it (`core._drop_repeated_barriers`): stores in a row meet once between each two."""
+        issues within it (`issuing`), and a block within another publishes with it. Where its issuer's
+        products read the tiles asynchronously (`Issuer.staged_ordered`), its stores take no barrier of their
+        own: one as it enters, past every earlier read of its tiles, and its publish's fence and barrier as it
+        ends order them, two a block (each store's own two and its publish's met a GDN reverse walk's
+        two-part operand three times, row 16802). Else each store keeps its own barriers, the fork dropping
+        one that repeats the one before it (`core._drop_repeated_barriers`)."""
+        if STAGING.get():
+            yield
+            return
+        if self.staged_ordered:
+            synced(bool(launches.interpreting()))
         with _records.scoped(STAGING, value=True):
             yield
         self.published()
