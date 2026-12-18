@@ -584,19 +584,6 @@ def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
 
-def test_a_gated_experts_pullback_runs_apart_from_a_down_projection_whose_tile_its_registers_cannot_hold():
-    """`gemm._prologue_pulled` (row 16796): a gated experts layer's down projection's input gradient (a step's
-    196608 routed rows over 256 experts of 2048 to 512) takes its gated product's pullback as its epilogue
-    only at the plain product's tile, where its register model holds it (`pricing.READ_OUTS_HELD`): on a
-    B200 and a B300 that tile is the pair's, whose CTA reads four chunks out, ptxas holding two at once, and
-    the pullback there spilled 224 to 308 bytes past 255 registers at five to seven live tiles a chunk, so it
-    runs apart; on an H100, whose sides it stages whole beside its walk, the 128 x 256 tile falls to
-    128 x 128 and the pullback runs apart."""
-    pulled = {target: [call["hooks"].epilogue is not None for call in _down_input_gradients(target)]
-              for target in ("sm90", "sm100", "sm103")}
-    assert pulled == {"sm90": [False], "sm100": [False], "sm103": [False]}, pulled
-
-
 def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():
     """CUTLASS's eligibility asks the installed wheel how it dispatches a GPU's own compute capability, so a
     GPU no target names (8.7, which the wheel runs as it runs every 8.x) takes the kernels a named GPU of its
@@ -813,20 +800,27 @@ def _gated_experts_traced(extents: tuple[int, int, int, int] = GATED_EXPERTS) ->
     jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
 
 
-@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
-def test_a_gated_experts_layers_gated_product_pulls_back_on_the_rows_launch_its_down_tile_leaves(target):
-    """Row 16796: a step's gated experts layer (`GATED_EXPERTS`) on an H100, a B200 and a B300, whose down
-    projection's input gradient leaves the gated product's pullback (its tile's registers refuse it as its
-    epilogue, `gemm._prologue_pulled`), takes that pullback on the rows' launch (`pulled.PULLED`: each
-    element's cotangents from its own tiles, read and written once), not XLA's fusion, which a B200 ran at a
-    third of its bandwidth (605 of 973 us); XLA's where the call names it."""
+@pytest.mark.parametrize(("target", "fused"), [("sm90", False), ("sm100", True), ("sm103", True)])
+def test_a_gated_experts_layers_gated_product_pulls_back_where_its_down_projections_read_out_holds_it(target,
+                                                                                                    fused):
+    """Row 16796: a step's gated experts layer (`GATED_EXPERTS`: 196608 routed rows over 256 experts of 2048
+    to 512) on an H100, a B200 and a B300. Its down projection's input gradient takes the gated product's
+    pullback as its epilogue (`gemm._prologue_pulled`) where its register model holds the hook's live set at
+    the read-out it narrows to (`grouped_mosaic._Mosaic._read_out`): a B200's and a B300's pair, read out
+    narrower than its four chunks, whose CTA spilled 224 to 308 bytes holding five to seven live tiles of
+    each (`test_gemm_tcgen05`'s gated pullback compiles: none spilled); an H100's 128 x 128 tile, its sides
+    staged whole beside its walk, leaves it, and its rows' launch takes it (`pulled.PULLED`: each element's
+    cotangents from its own tiles, read and written once), not XLA's fusion, which a B200 ran at a third of
+    its bandwidth (605 of 973 us); XLA's where the call names it."""
+    pulled = [call["hooks"].epilogue is not None for call in _down_input_gradients(target)]
+    assert pulled == [fused], pulled
     taken = {}
     for named in ("pallas", "xla"):
         with generation.assumed(target), generation.chosen(prologue_pullback=named), \
                 generation.routes() as routes:
             _gated_experts_traced()
         taken[named] = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
-    assert taken == {"pallas": ["pallas"], "xla": ["xla"]}, taken
+    assert taken == ({"pallas": [], "xla": []} if fused else {"pallas": ["pallas"], "xla": ["xla"]}), taken
 
 
 def _combined_down(seed: int, tokens: int = 64) -> tuple:
@@ -901,7 +895,8 @@ def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogu
     `gemm._prologue_cotangents`), the weights' within two fp32 reductions of theirs. An sm90's launch and an
     sm80's copying its stores through its registers (`stores.Registers`), over 128 slots and over a small
     batch's 16, fewer than a share's rows, its shares' rows within them stored by the warpgroup's threads
-    (`stores.clipped_rows`), the launch taken all the same."""
+    (`stores.clipped_rows`), the launch taken all the same: the template's named, whose selector takes
+    CUTLASS's launch on an sm80."""
     from reference_error import assert_fp32_reduction_bound
 
     from dew.nn.activations import gated_hook
@@ -909,7 +904,7 @@ def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogu
     order, table, gate, up, down, weights, cotangent = _combined_down(16796, tokens)
     loss = _combined_loss(order, table, cotangent, sizes)
 
-    with generation.assumed(generation_name, interpreted=True):
+    with generation.assumed(generation_name, interpreted=True), generation.chosen(grouped_matmul="mosaic"):
         with tuning.seen() as launches:
             fused = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
         with generation.chosen(prologue_pullback="xla"):

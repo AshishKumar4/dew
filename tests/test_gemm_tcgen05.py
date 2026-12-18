@@ -745,6 +745,7 @@ COMPILED = {
     "four streams' read, B200": ("sm100", lambda: _streams_read()),
     "row partials summed, B200": ("sm100", _row_partials),
     "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
+    "gated pullback's sides by chunks, B200": ("sm100", _pulled_sides),
     "gated pullback's sides by chunks, B300": ("sm103", _pulled_sides),
     "combined pullback's input gradient, B300": ("sm103", _combined_pulled),
     "blockwise fp8 scaled windows, B200": ("sm100", _blockwise_scaled),
