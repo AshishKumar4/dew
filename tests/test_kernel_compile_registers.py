@@ -747,6 +747,30 @@ def test_kernel_bodies_whose_linear_maps_differ_in_a_keyword_default_alone_key_a
     assert portable and also and doubled != tripled
 
 
+def test_a_kernel_body_marking_a_roles_own_rare_decision_keeps_a_program_every_process_states():
+    """A kernel's body marking a decision one role makes alone at a step (`after_walk.stepwise`, its mark a
+    subclass of a rare verdict's, `Stepwise` of `derivative_kinds.Rare`) has a program every process
+    states, its mark's class its own in it: apart from the same body marking a rare verdict
+    (`after_walk.rare`), where the exact type its key admitted refused the subclass and kept every such
+    kernel's lowering by none (row 17564)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import after_walk, kept_lowerings
+
+    def stated(mark) -> tuple[str, bool]:
+        def body(x_ref, o_ref):
+            o_ref[...] = jnp.where(mark(x_ref[0, 0] > 0), x_ref[...], 0.0)
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+
+    (stepwise, stated_stepwise), (rare, stated_rare) = stated(after_walk.stepwise), stated(after_walk.rare)
+    assert stated_stepwise and stated_rare and stepwise != rare
+
+
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
