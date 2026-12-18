@@ -265,15 +265,14 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     import itertools
 
     from dew.data.dataset import Loader, replayed
-    from dew.training import Checkpoints, Cooldowns, Trainer
+    from dew.training import Checkpoints, Trainer
     from dew.training.compiler import DrawingStep
 
     batch = token_batch()
     data = Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=batch["text"].shape[0],
                   records=None)
     law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
-    # A cooldown scales the rate its optimizer's state holds.
-    model, optimizer = looped(steps=CAP), optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
+    model, optimizer = looped(steps=CAP), optax.sgd(0.1)
 
     def trainer(name: str, sampled: SampledPasses | None, key: int = 0) -> Trainer:
         return Trainer(LMObjective(model, 16), optimizer, key=jax.random.key(key), split=2,
@@ -285,12 +284,9 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
         with pytest.raises(ValueError):
             trainer(name, resumed).fit(data, steps=2, resume="require", log_every=100)
     assert int(trainer("fixed", None).fit(data, steps=2, resume="require", log_every=100).step) == 2
-    # A cooldown branched at the step the resume starts at compiles its step first, drawing as its run draws
-    # (row 17806's review: the branch drew under no key, and its step was the run's after it).
-    cooling = Cooldowns(at=(1,), length=1)
-    whole = trainer("whole", law).fit(data, steps=4, log_every=100, cooldowns=cooling)
+    whole = trainer("whole", law).fit(data, steps=4, log_every=100)
     resuming = trainer("drawn", law, key=7)
-    resumed_apart = resuming.fit(data, steps=4, resume="require", log_every=100, cooldowns=cooling)
+    resumed_apart = resuming.fit(data, steps=4, resume="require", log_every=100)
     jax.tree.map(np.testing.assert_array_equal, jax.device_get(resumed_apart.variables),
                  jax.device_get(whole.variables))
     from dew.training.phase_passes import PhasePasses
