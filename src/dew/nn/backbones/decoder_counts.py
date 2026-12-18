@@ -14,7 +14,7 @@ from ..flops import MissingFlopsCount, counted_flops, parameter_flops, projectio
 from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
 from ..norms import NormSite
-from ..pass_rules import ResidualReads
+from ..pass_rules import ResidualReads, residual_reads
 from ..protocols import ReadsReference
 from .decoder_block import gate_flops
 from .layer_names import group_layers, layer_index
@@ -48,11 +48,10 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     `features`-wide product a source (the model's `emb_features` where None), as a depth read's are counted
     (`DepthAttention.depth_parameter_flops`); their weighted sums are elementwise. Each of the block's
     `streams` residual streams reads alike (`block_streams`). Zero for any other loop."""
-    loop = model.loop
-    if loop is None or not isinstance(loop.rule, ResidualReads) or evaluations < 1:
+    loop, reads = model.loop, residual_reads(model.loop)
+    if reads is None or evaluations < 1:
         return 0.0
     span, width = loop.span(model.num_layers), model.emb_features if features is None else features
-    reads = loop.rule
     # Each read as its site counts it (a layer's, and its feed-forward's under `sublayers`), its sources'
     # scores and its adapter's projections.
     site = DepthAttention(width, rows=reads.read_at.rows, adapter_rank=reads.adapter_rank, parent=None)
@@ -74,11 +73,11 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
 def first_read_flops(model, lengths, features: int | None = None, *, streams: int = 1) -> float:
     """A looped `model`'s first pass's reads (`read_flops`' arguments): its core read where its residual
     reads hold one (`core_flops`), the first pass reading nothing else."""
-    loop = model.loop
-    if loop is None or not isinstance(loop.rule, ResidualReads):
+    loop, reads = model.loop, residual_reads(model.loop)
+    if reads is None:
         return 0.0
     width = model.emb_features if features is None else features
-    return streams * core_flops(loop.rule, loop.span(model.num_layers), lengths, width)
+    return streams * core_flops(reads, loop.span(model.num_layers), lengths, width)
 
 
 def core_flops(reads: ResidualReads, span: tuple[int, int], lengths, width: int) -> float:
@@ -152,8 +151,8 @@ def differential_flops(decoder: CausalTransformer, lengths, *, trained: bool = F
     """A later evaluation's differential attention (`ResidualReads.differential_attention`): each of its
     block's softmax layers' reference's queries and their products (`ReadsReference.reference_flops`, their
     projection alone where `trained`), and its strength's projection of the stream, a column a head."""
-    loop = decoder.loop
-    if loop is None or not isinstance(loop.rule, ResidualReads) or not loop.rule.differential_attention:
+    loop, reads = decoder.loop, residual_reads(decoder.loop)
+    if loop is None or reads is None or not reads.differential_attention:
         return 0.0
     count = 0.0
     for index in range(*loop.span(decoder.num_layers)):
