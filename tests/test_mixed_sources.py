@@ -24,12 +24,17 @@ WIDTH = 256
 
 
 def _operands(kind: str, lead=(2, 4, 2), width: int = WIDTH, *, sources: int = 3, rows: int = 2,
-              known: bool = True, valid: bool = False, shared: bool = False, dtype=np.float32):
+              known: bool = True, valid: bool = False, shared: bool = False, partial: bool = False,
+              dtype=np.float32):
     """A read's operands of `kind`, drawn so every share is far from its neighbours' rounding: `sources`
     sources over `lead` rows, row weights a batch row's (`[B, 1, ..., rows]`, or every row's `[rows]` where
-    `shared`), its queries, starts, bias, identity table and valid sources (the second unread)."""
+    `shared`), its queries, starts, bias, identity table and valid sources (the second unread); its last
+    source a stream's partial offset where `partial` (`mixed_sources.Partial`, its state and anchor)."""
     rng = np.random.default_rng(len(kind) + sources)
     values = tuple(rng.normal(size=(*lead, width)).astype(dtype) for _ in range(sources))
+    if partial:
+        anchor = rng.normal(size=(*lead, width)).astype(dtype)
+        values = (*values[:-1], mixed_sources.Partial(values[-1] + anchor, anchor))
     at = rng.uniform(size=(rows,) if shared else (lead[0], *(1,) * (len(lead) - 1), rows)).astype(dtype)
     operands = {"queries": rng.normal(size=(rows, width)).astype(dtype) * 0.1,
                 "starts": rng.uniform(size=(sources,)).astype(dtype),
@@ -40,19 +45,19 @@ def _operands(kind: str, lead=(2, 4, 2), width: int = WIDTH, *, sources: int = 3
     return values, at, operands
 
 
-def _read(kind, at, operands, *, stream: bool, interpret, axes=None):
+def _read(kind, at, operands, *, stream: bool, interpret, axes=None, shifted: bool = False):
     def read(sources, queries, starts, bias, known):
         given = dict(operands, queries=queries, starts=starts, bias=bias, known=known)
         return mixed_sources.mixed_sources(sources, at, kind=kind, norm_eps=1e-6, scaled=True, stream=stream,
-                                           interpret=interpret, axes=axes, **given)
+                                           shifted=shifted, interpret=interpret, axes=axes, **given)
     return read
 
 
-def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = False):
+def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = False, shifted: bool = False):
     """The read's outputs and every differentiable operand's cotangent at fixed output cotangents (its row
     weights' too where `weighed`)."""
     def read(at, *args):
-        return _read(kind, at, operands, stream=stream, interpret=interpret)(*args)
+        return _read(kind, at, operands, stream=stream, interpret=interpret, shifted=shifted)(*args)
 
     args = (sources, operands["queries"], operands["starts"], operands["bias"], operands["known"])
     if weighed:
@@ -67,7 +72,7 @@ def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = F
 
 
 def _held_to_truth(kind, *, stream=False, valid=False, weighed=False, lead=(2, 4, 2), width=WIDTH, sources=3,
-                   rows=2, shared=False, mesh=None, split=None):
+                   rows=2, shared=False, mesh=None, split=None, partial=False, shifted=False):
     """The read interpreted on Mosaic GPU's warpgroups (on `mesh` where given, its sources split along their
     dimension `split` and its row weights along their batch rows, every table whole), its outputs and
     cotangents held to its float64 truth (XLA's arithmetic on float64 operands) within a float32 sum's
@@ -75,8 +80,8 @@ def _held_to_truth(kind, *, stream=False, valid=False, weighed=False, lead=(2, 4
     from jax.sharding import NamedSharding, PartitionSpec
 
     values, at, operands = _operands(kind, lead, width, sources=sources, rows=rows, valid=valid,
-                                     shared=shared)
-    settings = {"stream": stream, "weighed": weighed}
+                                     shared=shared, partial=partial)
+    settings = {"stream": stream, "weighed": weighed, "shifted": shifted}
 
     def placed(x, dimension: int | None):
         if mesh is None:
@@ -86,13 +91,13 @@ def _held_to_truth(kind, *, stream=False, valid=False, weighed=False, lead=(2, 4
 
     with generation.assumed("sm90", interpreted=True), (
             contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
-        got = _pulled(kind, tuple(placed(value, split) for value in values),
+        got = _pulled(kind, jax.tree.map(lambda value: placed(value, split), values),
                       placed(at, None if shared else 0),
                       {name: None if x is None else placed(x, None) for name, x in operands.items()},
                       interpret=True, **settings)
     with jax.enable_x64(new_val=True):
         wide = functools.partial(np.asarray, dtype=np.float64)
-        truth = _pulled(kind, tuple(map(wide, values)), wide(at),
+        truth = _pulled(kind, jax.tree.map(wide, values), wide(at),
                         {name: None if x is None else wide(x) for name, x in operands.items()},
                         interpret=None, **settings)
     for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
@@ -116,6 +121,17 @@ READS = {
     # Wide tables: even one source's reverse holds them a share at a time, a mixture's at more rows.
     "anchored, sixty-four table rows": {"kind": "anchored", "stream": True, "rows": 64, "lead": (2, 4)},
     "mixture, ninety-six table rows": {"kind": "mixture", "rows": 96, "lead": (2, 4)},
+    # A sub-block's read: its last source the stream's partial offset, formed in the walks; the stream handed
+    # on shifted by the departure (its state's cotangent the shifted stream's and its offset's), or the
+    # departure and the stream the adapters read, each in the state's dtype.
+    "anchored, a partial offset shifting its stream": {"kind": "anchored", "partial": True, "shifted": True,
+                                                        "valid": True},
+    "anchored, a partial offset beside its stream": {"kind": "anchored", "partial": True, "stream": True},
+    "mixture, a partial offset shifting its stream": {"kind": "mixture", "partial": True, "shifted": True},
+    "anchored, a partial offset of sixty-four table rows shifting its stream": {
+        "kind": "anchored", "partial": True, "shifted": True, "rows": 64, "lead": (2, 4)},
+    "anchored, seventeen sources, the last a partial offset, shifting its stream": {
+        "kind": "anchored", "partial": True, "shifted": True, "sources": 17, "rows": 16, "lead": (2, 4)},
 }
 
 
@@ -149,6 +165,23 @@ def test_a_mixed_reads_row_weights_take_their_cotangent_from_its_meaning():
     cotangent from its meaning's reverse, the row weights' among them, within a float32 sum's rounding of
     the read's float64 truth: bound to it, not refused, nor zero."""
     _held_to_truth("anchored", stream=True, weighed=True)
+
+
+@pytest.mark.parametrize("interpret", [None, True], ids=["meaning", "interpreted walks"])
+def test_an_anchored_reads_valid_sources_take_no_cotangent(interpret):
+    """An anchored read differentiated in the sources it reads (`valid`, a mask its scores read as `valid > 0`
+    and its shares count so): no cotangent of it, exactly, on its meaning's path (a CPU's) and its walks'
+    (interpreted), as a mask the walks form none of takes none (row 17601: the shares' count summed the mask
+    itself, so its meaning gave the mask the shares' cotangent)."""
+    values, at, operands = _operands("anchored", valid=True)
+
+    def read(valid):
+        out, = mixed_sources.mixed_sources(values, at, kind="anchored", norm_eps=1e-6, scaled=True,
+                                           interpret=interpret, **dict(operands, valid=valid))
+        return jnp.sum(jnp.sin(out))
+
+    cotangent = jax.grad(read)(jnp.asarray(operands["valid"]))
+    np.testing.assert_array_equal(np.asarray(cotangent), np.zeros_like(operands["valid"]))
 
 
 def _anchored_step(sources, at, queries, starts, bias, known, axes=None):

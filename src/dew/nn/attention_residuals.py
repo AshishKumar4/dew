@@ -407,7 +407,14 @@ def _bound_read(attended, operands):
 
 def _bound_shift(state, attended, operands) -> AppliedShift:
     """`state` shifted by the read `attended` of `operands` (`shifted_input`) as one launch of the read and
-    the shift (`_bound_read`): the launch hands on the stream in its own dtype, never the wide departure."""
+    the shift (`_bound_read`): the launch hands on the stream in its own dtype, never the wide departure; a
+    read whose last source is the stream's partial offset (`_partial`) shifts it itself, rounded once."""
+    values = operands[0]
+    if values and _is_partial(values[-1]) and values[-1].state is state:
+        shifting = functools.partial(attended, shifted=True)
+        shifted = bind(Statement("test_a_bound_launch_holds_every_order", meaning=shifting),
+                       Realization(shifting, launch=True))(*operands)
+        return AppliedShift(shifted, state, at_least_fp32(state.dtype))
     shifting = functools.partial(_shifted_by, attended)
     shifted = bind(Statement("test_a_bound_launch_holds_every_order", meaning=shifting),
                    Realization(shifting, launch=True))(state, *operands)
@@ -418,6 +425,25 @@ def _shifted_by(attended, state, *operands):
     """`state` plus the departure `attended(*operands)`, as its dtype holds it (`shifted_input`)."""
     departure = attended(*operands)
     return (state.astype(departure.dtype) + departure).astype(state.dtype)
+
+
+def _partial(state, opened):
+    """The stream `state`'s partial offset from `opened`, a read's last source, formed where its read walks it
+    (`kernels.mixed_sources.Partial`): never a whole array."""
+    from .kernels.mixed_sources import Partial
+
+    return Partial(state, opened)
+
+
+def _is_partial(source) -> bool:
+    from .kernels.mixed_sources import Partial
+
+    return isinstance(source, Partial)
+
+
+def _leaf(source):
+    """A source's array: a partial offset's stream."""
+    return source.state if _is_partial(source) else source
 
 
 def _layer_rows(parameters, start: int, count: int):
@@ -471,7 +497,7 @@ class ReadBank:
     def read(self, state, parameters):
         """A layer's read of the stream `state` by its rows `parameters`, and its operands."""
         read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled)
-        return read, ((*self.sources, state - self.opened), self.weights, None, parameters)
+        return read, ((*self.sources, _partial(state, self.opened)), self.weights, None, parameters)
 
 
 @struct.dataclass
@@ -628,7 +654,7 @@ class PeriodReads:
         tables, starts, partial = parameters
         valid = jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)])
         read = functools.partial(_masked, eps=self.eps, scaled=self.scaled)
-        return read, ((*self.sources, state - self.opened), self.weights, starts, valid, tables)
+        return read, ((*self.sources, _partial(state, self.opened)), self.weights, starts, valid, tables)
 
 
 def bank_departure(bank: ReadBank | PeriodReads, state, parameters) -> jax.Array:
@@ -724,14 +750,16 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, valid, tables, *, starts, eps, scaled):
+def _anchored(values, at, valid, tables, *, starts, eps, scaled, shifted=False):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
-    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
+    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
+                              shifted=shifted)
 
 
-def _masked(values, at, starts, valid, tables, *, eps, scaled):
+def _masked(values, at, starts, valid, tables, *, eps, scaled, shifted=False):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
-    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
+    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
+                              shifted=shifted)
 
 
 def _read(read, values, parameters, **options):
@@ -740,7 +768,7 @@ def _read(read, values, parameters, **options):
 
 
 def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
-                       valid: jax.Array | None = None) -> jax.Array:
+                       valid: jax.Array | None = None, shifted: bool = False) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
     `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
     alike over its streams) the weight `starts` (`ω`), in at least float32:
@@ -760,12 +788,15 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     `[n]`, where given, one at each source it reads among `values` (a sub-block's read in a scan over its
     pass's sub-blocks, `PeriodReads`, its sources padded to the last sub-block's count, each one it does not
     read zero and weighed zero): one it does not read takes no share and is no term of the softmax, its mean
-    over the ones it reads."""
+    over the ones it reads. Its last source may be the stream's partial offset (`_partial`), formed where the
+    read walks it; with `shifted`, the read hands on that stream plus the departure, in its dtype, rounded
+    once (the departure the adapters add to rounded to it first, its stream read in it too)."""
     from .kernels.mixed_sources import mixed_sources
     from .pass_rules import over_streams
 
     values = tuple(values)
-    wide = at_least_fp32(values[0].dtype)
+    leaf = _leaf(values[0])
+    wide = at_least_fp32(leaf.dtype)
     # Each row's identity query against each source's key, `[rows, n]`, the token's rows weighing them.
     known = None
     if tables.identities is not None:
@@ -774,7 +805,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     read = mixed_sources(values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored",
                          starts=starts, bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps,
-                         scaled=scaled, stream=adapted, axes=residual_axes(values[0]))
+                         scaled=scaled, stream=adapted, shifted=shifted and not adapted,
+                         axes=residual_axes(leaf))
     if not adapted:
         return read[0]
     # The stream the starts weigh, which the adapters read, summed in the read's pass over the sources.
@@ -782,8 +814,12 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     # Interpolate the low-rank maps' results. Multiplying interpolated factors instead would introduce
     # cross terms between neighbouring rows. Each product the sources' compute dtype's
     # (`computed_einsum`: a bf16 run's Tensor Cores), summed in float32.
-    compute, weights = values[0].dtype, over_streams(at, values[0].ndim).astype(wide)
+    compute, weights = leaf.dtype, over_streams(at, leaf.ndim).astype(wide)
     low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
                           dtype=compute)
-    return departed + computed_einsum('...rk,rkd->...d', low * weights[..., None], tables.adapter_b,
-                                      dtype=compute)
+    departure = departed.astype(wide) + computed_einsum('...rk,rkd->...d', low * weights[..., None],
+                                                        tables.adapter_b, dtype=compute)
+    if not shifted:
+        return departure
+    state = values[-1].state
+    return (state.astype(wide) + departure).astype(state.dtype)
