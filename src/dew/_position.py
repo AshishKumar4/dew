@@ -528,7 +528,9 @@ def _json_object(position: bytes) -> dict | None:
     try:
         stored = json.loads(position)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
+        # Bytes that are no JSON take the path JSON that is no object takes: no envelope a Dew read writes, a
+        # reader's own (the one `decode` promises).
+        stored = None
     return stored if isinstance(stored, dict) else None
 
 

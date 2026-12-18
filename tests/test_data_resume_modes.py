@@ -103,27 +103,20 @@ def every(row) -> bool:
     return True
 
 
-def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_refused(tmp_path, monkeypatch):
+def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_refused(tmp_path):
     """A run of batches of 32 ramping from 8 records a step to 32 at once, checkpointed at its first step's 8
     records by a Dew before plans stated a ramp's steps (`RAMP_STEPS`), resumed under a ramp from 8 by 8, a
     step of which ends there, its next another: nothing the position holds states the ramp that saved it, so
     an exact resume is refused, under its own ramp too, and a relaxed one starts its data again and trains on
     to its steps (row 17581's review: it resumed into the other ramp's steps, on a warning)."""
-    import importlib
+    from resumed_support import stating_no_ramp_steps
 
     from dew.data.compile import compile
     from dew.data.dataset import Ramp
-    from dew.data.plan import RAMP_STEPS, PlanChanged
+    from dew.data.plan import PlanChanged
     from dew.data.ramp import ramped
 
     (x,) = records(0)
-    compiled = importlib.import_module("dew.data.compile")
-    made = compiled._training_plan
-
-    def earlier(*args, **kwargs):
-        plan = made(*args, **kwargs)
-        return dataclasses.replace(plan, derived={name: fact for name, fact in plan.derived.items()
-                                                  if name != RAMP_STEPS})
 
     def fit(ramp: tuple[int, int, int], steps: int, data_resume: str):
         read = compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32), resume=data_resume)
@@ -131,8 +124,7 @@ def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_re
                           advanced=TrainerAdvanced(data_resume=data_resume))
         return trainer.fit(ramped(read, Ramp(*ramp)), steps=steps, log_every=1, checkpoint_every=1)
 
-    with monkeypatch.context() as patched:
-        patched.setattr(compiled, "_training_plan", earlier)
+    with stating_no_ramp_steps():
         fit((8, 24, 8), 1, "relaxed")
     for ramp in ((8, 8, 24), (8, 24, 8)):
         with pytest.raises(PlanChanged):
@@ -187,7 +179,7 @@ def test_a_ramped_run_over_another_read_resumed_over_a_global_order_restarts_or_
     if saved == "a per-share read":
         fit(compile(Pipeline(Memory({"x": x})).repeat().batch(32), read="streamed"), 1, "relaxed")
     elif saved == "arrays handed whole":
-        fit({"x": x[:32]}, 1, "relaxed")
+        fit({"x": records(0, 32)[0]}, 1, "relaxed")
     else:
         elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
         fit(ramped(compile(elastic, resume="relaxed"), ramp), 1, "relaxed")
