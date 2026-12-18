@@ -984,52 +984,55 @@ def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
     assert sorted([cotangent, *held]) in barriers, (held, barriers)
 
 
+@pytest.mark.parametrize("offset", [True, False], ids=["its stream's partial offset", "whole sources"])
 @pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
-def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture):
+def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset):
     """An adapted anchored read (`anchored_departure` with low-rank adapters) whose time rows weigh each batch
-    row alike (`[B, 1, rows]`), shifting its stream (`shifted`, its last source a `Partial` offset): one
-    launch of an sm90's template (interpreted), the adapters' second product grouped by batch row, its
-    epilogue reading the state, the sources, their shares and each batch row's `c_s` (`kernels.adapted_read`,
-    row 17674), no fp32 departure written; its shifted stream, its departure alone (`shifted` False) and
-    their gradients of the sources and tables as exact as XLA's arithmetic of the same read gives them
-    (`_formed_departure` plus the state; check 1, against it in float64), over 37 tokens a batch row (no
-    whole 128-row tile)."""
+    row alike (`[B, 1, rows]`), shifting the stream `state` it departs from, its last source that stream's
+    partial offset (`Partial`, a later layer's read) or its sources whole beside it (a first layer's,
+    `DepthAttention.shifted`), its starts operands as a scan's layer row is (traced): one launch of an sm90's
+    template (interpreted), the adapters' second product grouped by batch row, its epilogue reading the
+    state, the sources, their shares, starts and each batch row's `c_s` (`kernels.adapted_read`, row 17674),
+    no wide departure written; its shifted stream, its departure alone (no `state`) and their gradients of
+    the sources and tables as exact as XLA's arithmetic of the same read gives them (`_formed_departure`
+    plus the state; check 1, against it in float64), over 37 tokens a batch row (no whole 128-row tile)."""
     from dew.nn import attention_residuals
     from dew.nn.kernels import generation, grouped_matmul, tuning
     from dew.nn.kernels.mixed_sources import Partial
 
     batch, tokens, width, rows, rank = 2, 37, 64, 3, 8
-    starts = (1.0, 0.5, 0.5, 1.0)
+    count = 4
 
     def draw(seed):
         rng = np.random.default_rng(seed)
-        # The sources but the last, then the last's state and anchor (`Partial`).
+        # The sources but the last, then the stream and the last source (its anchor, where an offset).
         streams = tuple(rng.standard_normal((batch, tokens, width)).astype(jnp.bfloat16)
-                        for _ in range(len(starts) + 1))
+                        for _ in range(count + 1))
+        starts = np.asarray([1.0, 0.5, 0.5, 1.0], np.float32)
         at = np.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), np.float32)
         queries, bias = ((0.5 * rng.standard_normal(shape)).astype(np.float32)
-                         for shape in ((rows, width), (rows, len(starts), width)))
+                         for shape in ((rows, width), (rows, count, width)))
         adapters = tuple((rng.standard_normal(shape) / 8).astype(np.float32)
                          for shape in ((rows, width, rank), (rows, rank, width)))
         cotangent = rng.standard_normal((batch, tokens, width)).astype(np.float32)
-        return streams, at, queries, bias, *adapters, cotangent
+        return streams, starts, at, queries, bias, *adapters, cotangent
 
-    def read(sources, at, tables, shifted):
-        return anchored_departure(sources, starts, at, tables, norm_eps=1e-6, shifted=shifted)
+    def read(sources, starts, at, tables, state):
+        return anchored_departure(sources, starts, at, tables, norm_eps=1e-6, state=state)
 
-    def apart(sources, at, tables, shifted):
+    def apart(sources, starts, at, tables, state):
         formed = tuple(attention_residuals._formed(each) for each in sources)
         departure = attention_residuals._formed_departure(formed, starts, at, tables, norm_eps=1e-6)
-        state = sources[-1].state
-        return (state.astype(departure.dtype) + departure).astype(state.dtype) if shifted else departure
+        return departure if state is None else (state.astype(departure.dtype) + departure).astype(state.dtype)
 
     def stepped(fn):
         """The read's shifted stream, its departure and the departure's gradients of the streams and
         tables, `fn` the read (`read`, `apart`)."""
-        def step(streams, at, queries, bias, adapter_a, adapter_b, cotangent):
+        def step(streams, starts, at, queries, bias, adapter_a, adapter_b, cotangent):
             def departed(streams, tables, shifted=False):
-                *values, state, anchor = streams
-                return fn((*values, Partial(state, anchor)), at, tables, shifted)
+                *values, state, last = streams
+                sources = (*values, Partial(state, last) if offset else last)
+                return fn(sources, starts, at, tables, state if shifted else None)
 
             tables = ReadTables(queries, None if mixture else bias, adapter_a, adapter_b)
             departure, pull = jax.vjp(departed, streams, tables)
@@ -1047,10 +1050,39 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
               if isinstance(each.op, grouped_matmul.MosaicGmm) and each.arguments.arguments["hooks"].epilogue
               is not None]
     # The shifted read's one launch and the departure's, and nothing of either formed apart.
-    assert sorted(map(len, hooked)) == [(3 - mixture) * len(starts) + shifted for shifted in (False, True)], (
+    assert sorted(map(len, hooked)) == [(4 - mixture) * count + shifted for shifted in (False, True)], (
         launched)
     assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",
                     seeds=8)
+
+
+@pytest.mark.parametrize("block, layers", [(1, None), (4, None), (4, (4, 8))],
+                         ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
+def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epilogue(block, layers):
+    """A residual-read loop with low-rank adapters (`ResidualReads(adapter_rank=4)`, its time rows a batch
+    row's, `TimeReads`) differentiated, on an sm90's template interpreted: each read's shift is its adapters'
+    second product's launch (`kernels.adapted_read`), its epilogue reading the stream it shifts, wherever
+    the read runs: a read a layer (`DepthAttention.shifted`, a first layer's of whole sources among them), a
+    pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row) and a sub-block's later layers
+    one bank (`ReadBank`), forward and reverse (row 17674)."""
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+
+    rule = ResidualReads(block, TimeReads(3), adapter_rank=4)
+    looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
+        num_layers=8, emb_features=128, dtype=jnp.bfloat16, residual_in_fp32=False)
+    tokens = ids(length=16)
+    tree = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+
+    def loss(params):
+        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True).astype(jnp.float32))
+
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launched):
+        jax.eval_shape(jax.grad(loss), tree["params"])
+    shifts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+              and each.arguments.arguments["hooks"].epilogue is not None
+              and each.arguments.arguments["tokens"].shape[0] == tokens.size]
+    assert shifts, launched
 
 
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],

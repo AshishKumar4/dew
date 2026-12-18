@@ -604,7 +604,7 @@ def _adapted_shift(sources: int, *, named: bool = True):
 
     def shifted(low, matrix, state, shares, coefficients, *values):
         with generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext():
-            return adapted_read.shifted(values, shares, low, matrix, starts=(1.0,) * sources,
+            return adapted_read.shifted(values, shares, low, matrix, starts=jnp.ones((sources,), jnp.float32),
                                         coefficients=coefficients, state=state)
 
     bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)

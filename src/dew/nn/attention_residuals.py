@@ -412,20 +412,24 @@ def _bound_shift(state, attended, operands) -> AppliedShift:
     once."""
     values = operands[0]
     if values and _is_partial(values[-1]) and values[-1].state is state:
-        shifting = functools.partial(attended, shifted=True)
+        shifting = functools.partial(_offset_shifted, attended)
         shifted = bind(Statement("test_a_bound_launch_holds_every_order", meaning=shifting),
                        Realization(shifting, launch=True))(*operands)
         return AppliedShift(shifted, state, at_least_fp32(state.dtype))
-    shifting = functools.partial(_shifted_by, attended)
+    shifting = functools.partial(_state_shifted, attended)
     shifted = bind(Statement("test_a_bound_launch_holds_every_order", meaning=shifting),
                    Realization(shifting, launch=True))(state, *operands)
     return AppliedShift(shifted, state, at_least_fp32(state.dtype))
 
 
-def _shifted_by(attended, state, *operands):
-    """`state` plus the departure `attended(*operands)`, as its dtype holds it (`shifted_input`)."""
-    departure = attended(*operands)
-    return (state.astype(departure.dtype) + departure).astype(state.dtype)
+def _offset_shifted(attended, *operands):
+    """The read `attended` of `operands` shifting the stream its last source's partial offset is of."""
+    return attended(*operands, state=operands[0][-1].state)
+
+
+def _state_shifted(attended, state, *operands):
+    """The read `attended` of `operands`, whole sources, shifting the stream `state` it departs from."""
+    return attended(*operands, state=state)
 
 
 def partial_offset(state, opened):
@@ -752,16 +756,16 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, valid, tables, *, starts, eps, scaled, shifted=False):
+def _anchored(values, at, valid, tables, *, starts, eps, scaled, state=None):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
-                              shifted=shifted)
+                              state=state)
 
 
-def _masked(values, at, starts, valid, tables, *, eps, scaled, shifted=False):
+def _masked(values, at, starts, valid, tables, *, eps, scaled, state=None):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
-                              shifted=shifted)
+                              state=state)
 
 
 def _read(read, values, parameters, **options):
@@ -770,7 +774,7 @@ def _read(read, values, parameters, **options):
 
 
 def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
-                       valid: jax.Array | None = None, shifted: bool = False) -> jax.Array:
+                       valid: jax.Array | None = None, state: jax.Array | None = None) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
     `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
     alike over its streams) the weight `starts` (`ω`), in at least float32:
@@ -791,12 +795,15 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     the last sub-block's count, each one it does not read zero and weighed zero): one it does not read takes
     no share and is no term of the softmax, its mean over the ones it reads. Its last source may be the
     stream's partial offset (`partial_offset`), in its dtype as `state - opened` is wherever it is formed;
-    with `shifted`, the read hands on that stream plus the departure (and the adapters' term), in its dtype,
-    rounded once. A read of one and no adapters is one pass over the sources on a GPU
-    (`kernels.mixed_sources`), the offset formed where it walks it and the shifted stream its one write; any
-    other is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`, which XLA fuses
-    into the read and its consumers as it fuses the adapters' products: a kernel's operands and fp32 departure
-    formed around them moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row 17566)."""
+    with `state`, the stream it departs from (that offset's own, or one its whole sources are read beside),
+    the read hands on that stream plus the departure (and the adapters' term), in its dtype, rounded once:
+    an adapted read whose time rows weigh each batch row's tokens alike in its second product's epilogue
+    (`_adapted_shift`), whichever form its sources take. A read of one and no adapters is one pass over the
+    sources on a GPU (`kernels.mixed_sources`), the offset formed where it walks it and the shifted stream its
+    one write; any other is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`,
+    which XLA fuses into the read and its consumers as it fuses the adapters' products: a kernel's operands
+    and fp32 departure formed around them moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8
+    GB (row 17566)."""
     from .kernels.mixed_sources import mixed_sources
 
     values = tuple(values)
@@ -805,16 +812,15 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     if adapted and _batch_rows(at, values[0]) is not None:
         formed = tuple(_formed(value) for value in values)
-        state = values[-1].state if shifted else None
         return _adapted_shift(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid,
                               state=state)
-    if not _is_partial(values[-1]) or adapted:
+    whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
+    if whole or adapted:
         formed = tuple(_formed(value) for value in values)
         departure = _formed_departure(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled,
                                       valid=valid)
-        if not shifted:
+        if state is None:
             return departure
-        state = values[-1].state
         return (state.astype(departure.dtype) + departure).astype(state.dtype)
     leaf = _leaf(values[0])
     wide = at_least_fp32(leaf.dtype)
@@ -825,7 +831,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
     return mixed_sources(values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored",
                          starts=starts, bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps,
-                         scaled=scaled, shifted=shifted, axes=residual_axes(leaf))[0]
+                         scaled=scaled, shifted=state is not None, axes=residual_axes(leaf))[0]
 
 
 def _formed(source):
@@ -900,21 +906,17 @@ def _adapted_shift(values, starts, at, tables: ReadTables, *, norm_eps: float, s
                    valid: jax.Array | None, state: jax.Array | None) -> jax.Array:
     """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`,
     row 17674): its shares and the adapters' first product of the stream the starts weigh in XLA's arithmetic
-    (`_formed_shares`), then the second product, its epilogue forming the departure and the state's shift
-    (`state`, None for the departure alone in fp32) from the sources, shares and each batch row's `c_s = ω_s
-    + at @ bias_s`, rounded once: no fp32 departure or second product's output written."""
+    (`_formed_shares`, `_adapters_low`), then the second product, its epilogue forming the departure and the
+    state's shift (`state`, None for the departure alone in the read's wide dtype) from the sources, shares,
+    starts and each batch row's `c_s = ω_s + at @ bias_s`, rounded once: no wide departure or second
+    product's output written."""
     from .kernels.adapted_read import shifted as adapted_shifted
-    from .pass_rules import over_streams
 
-    assert tables.adapter_a is not None and tables.adapter_b is not None  # an adapted read's (its caller's)
+    assert tables.adapter_b is not None  # an adapted read's (its caller's)
     wide, compute = at_least_fp32(values[0].dtype), values[0].dtype
     shape, width = values[0].shape, values[0].shape[-1]
     shares = _formed_shares(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
-    stream = sum(jnp.asarray(start, wide) * value.astype(wide) for value, start in zip(values, starts,
-                                                                                       strict=True))
-    low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
-                          dtype=compute)
-    low = (low * over_streams(at, values[0].ndim).astype(wide)[..., None]).astype(compute)
+    low = _adapters_low(values, starts, at, tables, norm_eps=norm_eps).astype(compute)
     rows, rank = tables.adapter_b.shape[0], tables.adapter_b.shape[1]
     coefficients = None
     if tables.bias is not None:
@@ -924,7 +926,7 @@ def _adapted_shift(values, starts, at, tables: ReadTables, *, norm_eps: float, s
     held = None if state is None else state.reshape(-1, width)
     shifted = adapted_shifted(tuple(value.reshape(-1, width) for value in values),
                               shares.reshape(-1, len(values)), low.reshape(-1, rows * rank),
-                              tables.adapter_b.reshape(rows * rank, width), starts=tuple(starts),
+                              tables.adapter_b.reshape(rows * rank, width), starts=jnp.asarray(starts, wide),
                               coefficients=coefficients, state=held)
     return shifted.reshape(shape)
 
@@ -937,23 +939,32 @@ def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float
 
     wide = at_least_fp32(values[0].dtype)
     shares = _formed_shares(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
-    at = over_streams(at, values[0].ndim).astype(wide)
-    adapted = tables.adapter_a is not None and tables.adapter_b is not None
+    weights = over_streams(at, values[0].ndim).astype(wide)
     departed = jnp.zeros(values[0].shape, wide)
-    # The stream the starts weigh, which the adapters read, summed in the same pass over the sources.
-    stream = jnp.zeros(values[0].shape, wide) if adapted else None
     for index, (value, start) in enumerate(zip(values, starts, strict=True)):
         share, held, start = shares[..., index, None], value.astype(wide), jnp.asarray(start, wide)
         if tables.bias is not None:
-            share = share * (start + jnp.einsum('...r,rd->...d', at, tables.bias[:, index].astype(wide)))
+            share = share * (start + jnp.einsum('...r,rd->...d', weights, tables.bias[:, index].astype(wide)))
         departed = departed + (share - start) * held
-        stream = None if stream is None else stream + start * held
-    if stream is not None:
-        # Interpolate the low-rank maps' results. Multiplying interpolated factors instead would introduce
-        # cross terms between neighbouring rows. Each product the sources' compute dtype's
-        # (`computed_einsum`: a bf16 run's Tensor Cores), summed in float32.
-        compute = values[0].dtype
-        low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
-                              dtype=compute)
-        departed += computed_einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b, dtype=compute)
+    if tables.adapter_a is not None and tables.adapter_b is not None:
+        # Each product the sources' compute dtype's (`computed_einsum`: a bf16 run's Tensor Cores), summed in
+        # float32.
+        low = _adapters_low(values, starts, at, tables, norm_eps=norm_eps)
+        departed += computed_einsum('...rk,rkd->...d', low, tables.adapter_b, dtype=values[0].dtype)
     return departed
+
+
+def _adapters_low(values, starts, at, tables: ReadTables, *, norm_eps: float) -> jax.Array:
+    """An adapted read's first adapter product of the stream its `starts` weigh (`Σ_s ω_s v_s`, normalized),
+    each row's `[..., rows, k]` weighed by its time rows `at` (the low-rank maps' results interpolated: their
+    factors interpolated instead would cross neighbouring rows' terms), in at least float32: the one producer
+    of the adapters' input both finishes read (`_formed_departure`'s, `_adapted_shift`'s)."""
+    from .pass_rules import over_streams
+
+    assert tables.adapter_a is not None  # an adapted read's (its callers')
+    wide, compute = at_least_fp32(values[0].dtype), values[0].dtype
+    stream = sum(jnp.asarray(start, wide) * value.astype(wide) for value, start in zip(values, starts,
+                                                                                       strict=True))
+    low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
+                          dtype=compute)
+    return low * over_streams(at, values[0].ndim).astype(wide)[..., None]
