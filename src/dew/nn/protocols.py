@@ -124,6 +124,7 @@ __all__ = [
     "QuantizesInputs",
     "ReadsClips",
     "ReadsReference",
+    "ReadsRows",
     "ReadsTrain",
     "Recomputing",
     "RematChoosing",
@@ -918,6 +919,17 @@ class WalksInPieces(Protocol):
     runs it whole."""
 
     def walks_in_pieces(self) -> bool: ...
+
+
+@runtime_checkable
+class ReadsRows(Protocol):
+    """A decoder some layer of whose block `layers` ([first, end)) may compute a token from tokens of its row
+    beyond its own document: a capacity bounding each expert's slots by the row's tokens routed before each
+    (`dew.nn.moe.capacity_positions`). A stopping pass runs each of its rows whole
+    (`dew.nn.backbones.loop_stopping.Stopping.whole_rows`), a document moved beside another row's admitted
+    otherwise than in its own."""
+
+    def reads_rows(self, layers: tuple[int, int]) -> bool: ...
 
 
 @runtime_checkable
