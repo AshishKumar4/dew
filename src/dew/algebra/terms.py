@@ -9,6 +9,7 @@ from an equation states its shape (`rules.shape`), which rules read before they 
 
 from __future__ import annotations
 
+import abc
 import contextlib
 import contextvars
 import dataclasses
@@ -555,6 +556,33 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
     return _parameter_key_other(value, kind, set() if seen is None else seen)
 
 
+class Unstated(Exception):
+    """A function no statement holds (a value of a trace it closes over: `StatedFunctions.stated`)."""
+
+
+class StatedFunctions(abc.ABC):
+    """A primitive object's class stating the functions it holds by every binding of each (a linear map's,
+    `generation.linear_map`): its code and every value it reads, equal in every process that holds one
+    computing alike, as a key of the object reads it (`parameter_key`). Its class states them, so a
+    derivation's code reads no statement's (`dew._code`'s closure of `dew.algebra.derive`)."""
+
+    @staticmethod
+    @abc.abstractmethod
+    def stated(function: Callable, at: str) -> str:
+        """`function`'s statement (`at` naming where it is held); raises `Unstated` where none holds it."""
+
+
+def _stated_function(value: HiPrim, function: types.FunctionType, at: str) -> Hashable:
+    """A function a primitive object holds, as its class states it (`StatedFunctions`); by its identity
+    where its class states none or no statement holds it, which keeps a key holding it this process's own."""
+    if not isinstance(value, StatedFunctions):
+        return "object", _named(type(function)), _Identity(function)
+    try:
+        return "stated function", value.stated(function, at)
+    except Unstated:
+        return "object", _named(type(function)), _Identity(function)
+
+
 def _array_key(value, kind: type) -> Hashable:
     """Cross-process array digest (`parameter_key`), never transferring non-addressable global shards."""
     if isinstance(value, jax.Array) and not value.is_fully_addressable:
@@ -610,6 +638,13 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
     if isinstance(value, _rime_facts.VALUE_TYPES):
         _, arguments = value.__reduce__()
         return "rime", _named(kind), _parameter_key(arguments, seen)
+    if isinstance(value, HiPrim):
+        # A JAX primitive object of its class's (a linear map's, `generation.linear_map`): its class, the
+        # types it reads and makes and its parameters, all its program reads; each function among them by
+        # every binding of it (`_stated_function`), which its lowering and transposition trace.
+        params = {name: _stated_function(value, part, f"a {_named(kind)}'s {name}")
+                  if isinstance(part, types.FunctionType) else part for name, part in value.params.items()}
+        return "hi primitive", _named(kind), _parameter_key((value.in_avals, value.out_aval, params), seen)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _dataclass_param_key(value, kind, seen, lambda part: _parameter_key(part, seen))
     if (boxed := _container_param_key(value, kind, lambda part, _: _parameter_key(part, seen), seen,
