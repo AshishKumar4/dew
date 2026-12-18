@@ -45,7 +45,7 @@ from jax.extend import core as jcore
 from jax.sharding import PartitionSpec
 
 from dew.algebra import forms, parted, views
-from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, stages_bound
+from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, plain_call, spread_scalar, stages_bound
 from dew.nn.derivative_kinds import KernelGlue, marked_call_p
 from dew.nn.programs import entrywise, shape_of
 
@@ -117,7 +117,7 @@ def written(index: Index, held: set[int], base, *, products: bool = False) -> li
 def anchored(jaxpr: jcore.Jaxpr) -> bool:
     """Whether `jaxpr`'s body runs a pullback stating its call with a hook (`_reached`) where the program
     lowers as rewritten: a body the pass weighs though it binds no product (`fusion.fused_program`)."""
-    return LOWERED_AS_REWRITTEN.get() and any(_reached(equation) is not None for equation in jaxpr.eqns)
+    return LOWERED_AS_REWRITTEN.get() and any(_reached(equation) for equation in jaxpr.eqns)
 
 
 class _Reached(NamedTuple):
@@ -127,8 +127,9 @@ class _Reached(NamedTuple):
     *inputs, *side values, *formed sides' values, *operand's sides' values)`: the hook's outputs, then
     `rest`'s; `formed` the plan of the sides its hook forms, `_Parted`, None for none; `operand` its formed
     first operand's region, `parted.Forming`, which `inputs` then omit, None for none), what keys that call
-    beside the region's structure (`identity`), whether it takes a hook (`hooked`) and the value it may form
-    in its pass (`formed`, its first operand, None for none); `viewed` where the call returns its rank-2
+    beside the region's structure (`identity`), whether it takes a hook (`hooked`), the value it may form
+    in its pass (`formed`, its first operand, None for none) and whether its hook takes a scalar as a side
+    of no dimension (`scalars`, `KernelGlue.hooked_scalars`); `viewed` where the call returns its rank-2
     result through its rows' view (`views.row_view`: a projection's rows flattened in a manual mesh's map and
     laid back in it), its consumers that view's; `stores_first` where the call returns its result before
     that view too (or before a sum of `_passed`'s), which the hook then stores as the result itself, that
@@ -141,14 +142,16 @@ class _Reached(NamedTuple):
     identity: Hashable
     hooked: bool = True
     formed: jcore.Var | None = None
+    scalars: bool = False
     viewed: bool = False
     stores_first: bool = False
 
 
-def _reached(equation: jcore.JaxprEqn) -> _Reached | None:
-    """`equation` as a pullback stating its call with a hook (`_Reached`): its span (`_spanned_pullback`), or
-    a call whose body runs one (`_held_pullback`): a manual mesh's map running it on each device's rows (a
-    norm's reverse, `sharding.on_shards`), its rule's glue around it; None otherwise."""
+def _reached(equation: jcore.JaxprEqn) -> tuple[_Reached, ...]:
+    """`equation` as a pullback stating its call with a hook (`_Reached`), one for each live operand whose
+    cotangent the hook may take (`KernelGlue.hooked_operands`), in their order: its span
+    (`_spanned_pullback`), or a call whose body runs one (`_held_pullback`): a manual mesh's map running it on
+    each device's rows (a norm's reverse, `sharding.on_shards`), its rule's glue around it; none otherwise."""
     from jax._src import shard_map
 
     from dew.algebra import fusion
@@ -156,59 +159,70 @@ def _reached(equation: jcore.JaxprEqn) -> _Reached | None:
     if equation.primitive is shard_map.shard_map_p:
         return _held_pullback(equation, equation.params["jaxpr"])
     if equation.primitive not in fusion._RULED:
-        return None
+        return ()
     found = _spanned_pullback(equation)
     kind = equation.params.get("kind")
-    if found is not None or (equation.primitive is marked_call_p and not isinstance(kind, KernelGlue)):
+    if found or (equation.primitive is marked_call_p and not isinstance(kind, KernelGlue)):
         return found
     body = fusion.called(equation)
-    return None if body is None else _held_pullback(equation, body)
+    return () if body is None else _held_pullback(equation, body)
 
 
-def _spanned_pullback(equation: jcore.JaxprEqn) -> _Reached | None:
+def _spanned_pullback(equation: jcore.JaxprEqn) -> tuple[_Reached, ...]:
     """`equation` as a pullback span stating its call with a hook: the span itself, or reached through its
     rule's own calls (`fusion._declared_launch`), over the operands it was declared over or those of them it
-    still reads (`KernelGlue.read`), its first result among the equation's, and the equation's operands its
-    pruned span no longer reads (a rule's call around it hands it them) after them, which its call reads
-    none of; None otherwise."""
+    still reads (`KernelGlue.read`), its result that is the cotangent of an operand its hook may take
+    (`_operand_reached`, one for each), and the equation's operands its pruned span no longer reads (a rule's
+    call around it hands it them) after them, which its call reads none of; none otherwise."""
     from dew.algebra import fusion
 
     found = fusion._declared_launch(equation)
     if found is None:
-        return None
+        return ()
     span, operands, places = found
     kind = span.params["kind"]
     if (not isinstance(kind, KernelGlue) or (kind.hooked is None and kind.formed is None)
             or kind.layout is None):
-        return None
+        return ()
     variables = tuple(var for var in operands if isinstance(var, jcore.Var))
     given = kind.given([forms.aval(var) for var in variables])
     if len(variables) != len(operands) or given is None:
-        return None
+        return ()
     statics = dict(kind.statics)
     if LIVE not in statics:
         raise ValueError("a hooked pullback's live leaves are its span's static argument (nondiff_argnums "
                          f"({LIVE},)), which its call's layout reinserts; its span holds them as an operand")
-    # The hook is on the first operand's cotangent (`Realization.hooked`), the pullback's first result only
-    # where that operand is live: its results are its live operands' cotangents in order (a norm's
-    # reverse for its weight alone returns the weight's gradient first).
-    live = statics[LIVE]
-    if live is not None and not (isinstance(live, tuple) and live[:1] == (0,)):
-        return None
     kept = tuple(range(len(span.outvars))) if kind.kept is None else kind.kept
-    placed = [(var, kept[place]) for var, place in zip(equation.outvars, places, strict=True)]
-    first = [var for var, place in placed if place == 0]
-    if len(first) != 1:
-        return None
-    rest = tuple((var, place) for var, place in placed if place != 0)
+    placed = tuple((var, kept[place]) for var, place in zip(equation.outvars, places, strict=True))
     handed = set(variables)
     unread = tuple(dict.fromkeys(var for var in equation.invars
                                  if isinstance(var, jcore.Var) and var not in handed))
-    formed = None if kind.formed is None else _formed_place(kind)
-    call = functools.partial(_call, kind, tuple(place for _, place in rest), given, len(unread), formed)
+    return tuple(reached for operand in kind.hooked_operands
+                 if (reached := _operand_reached(kind, statics[LIVE], operand, placed, variables, given,
+                                                 unread)) is not None)
+
+
+def _operand_reached(kind: KernelGlue, live, operand: int, placed: Sequence[tuple[jcore.Var, int]],
+                     variables: tuple[jcore.Var, ...], given: tuple[int, ...],
+                     unread: tuple[jcore.Var, ...]) -> _Reached | None:
+    """A pullback span (`_spanned_pullback`) with a hook on the cotangent of its `operand`, where that operand
+    is `live`: the pullback's results (`placed`, each beside its place among them) are its live operands'
+    cotangents in order (a norm's reverse for its weight alone returns the weight's gradient first); its
+    first operand formed in its pass where its launch forms that (`Realization.formed`) and the hook is on
+    that operand's own cotangent. None where `operand` is not live."""
+    if live is not None and not (isinstance(live, tuple) and operand in live):
+        return None
+    at = operand if live is None else live.index(operand)
+    first = [var for var, place in placed if place == at]
+    if len(first) != 1:
+        return None
+    rest = tuple((var, place) for var, place in placed if place != at)
+    formed = None if kind.formed is None or operand else _formed_place(kind)
+    call = functools.partial(_call, kind, tuple(place for _, place in rest), given, len(unread), formed,
+                             operand, at)
     return _Reached(first[0], tuple(var for var, _ in rest), (*variables, *unread), call,
-                    ("spanned", kind.hooked, kind.formed, given), kind.hooked is not None,
-                    variables[given.index(formed)] if formed in given else None)
+                    ("spanned", kind.hooked, kind.formed, given, operand), kind.hooked is not None,
+                    variables[given.index(formed)] if formed in given else None, kind.hooked_scalars)
 
 
 def _formed_place(kind: KernelGlue) -> int | None:
@@ -224,17 +238,19 @@ def _formed_place(kind: KernelGlue) -> int | None:
     return leaf if isinstance(leaf, int) else None
 
 
-_FOUND: weakref.WeakKeyDictionary[jcore.Jaxpr, tuple[tuple[int, _Reached], ...]] = weakref.WeakKeyDictionary()
+_FOUND: weakref.WeakKeyDictionary[jcore.Jaxpr, tuple[tuple[int, tuple[_Reached, ...]], ...]] = (
+    weakref.WeakKeyDictionary())
 """Each call's body's hooked pullbacks (`_reached`) by place, found once a body: the pass asks of every call
 it visits at every depth (`anchored`)."""
 
 
-def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> _Reached | None:
+def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> tuple[_Reached, ...]:
     """A call (`equation`, of `body`) whose body runs one pullback stating its call with a hook (`_reached`,
     at any depth of such calls), its first result one of the body's results and read by nothing else of it:
     the call's, its first the call's result of it and its call the body's own with the pullback's hook
     (`_held_call`), a manual mesh's map's on each device's rows, each side split as the result's
-    dimensions it spans are; None otherwise (a protected span's body, a checkpoint's: never reached)."""
+    dimensions it spans are; one for each of its pullback's (`_reached`), none otherwise (a protected span's
+    body, a checkpoint's: never reached)."""
     found = _FOUND.get(body)
     if found is None:
         # A pullback whose results nothing of the body reads is none it runs (a transpose leaves its rule's
@@ -243,11 +259,20 @@ def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> _Reached | No
                 if isinstance(var, jcore.Var)}
         found = _FOUND.setdefault(body, tuple(
             (place, reached) for place, inner in enumerate(body.eqns)
-            if any(var in read for var in inner.outvars) and (reached := _reached(inner)) is not None))
+            if any(var in read for var in inner.outvars) and (reached := _reached(inner))))
     inputs = tuple(var for var in equation.invars if isinstance(var, jcore.Var))
     if len(found) != 1 or body.constvars or len(inputs) != len(equation.invars):
-        return None
-    ((place, inner),) = found
+        return ()
+    ((place, reached),) = found
+    return tuple(held for inner in reached
+                 if (held := _held_one(equation, body, place, inner, inputs)) is not None)
+
+
+def _held_one(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _Reached,
+              inputs: tuple[jcore.Var, ...]) -> _Reached | None:
+    """`_held_pullback`'s call of `body` with its pullback at `place` (`inner`) hooked, None where that
+    pullback's hooked result leaves the body other than as one of its results, read by nothing else of
+    it."""
     passed = _passed(equation, body, inner.first)
     if passed is None:
         return None
@@ -267,7 +292,7 @@ def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> _Reached | No
     call = functools.partial(_held_call, equation, body, place, inner, path, out[0], formed)
     identity = ("held", inner.identity, out[0], formed, stores_first)
     return _Reached(equation.outvars[out[0]], rest, inputs, call, identity, inner.hooked,
-                    None if formed is None else inputs[formed], viewed, stores_first)
+                    None if formed is None else inputs[formed], inner.scalars, viewed, stores_first)
 
 
 def _formed_at(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int,
@@ -338,10 +363,16 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Writt
     results waits for them); with `forming`, only where a side of them its hook forms (`_formed`); and the
     region making its first operand where its launch forms that (`_operand`), then none of them where none
     is. None where no region is."""
+    for pullback in _reached(index.jaxpr.eqns[place]):
+        if (region := _hooked_on(index, place, pullback, held, forming=forming)) is not None:
+            return region
+    return None
+
+
+def _hooked_on(index: Index, place: int, pullback: _Reached, held: set[int], *,
+               forming: bool) -> Written | None:
+    """`_hooked`'s region of the pullback at `place` with its hook on `pullback`'s result."""
     jaxpr = index.jaxpr
-    pullback = _reached(jaxpr.eqns[place])
-    if pullback is None:
-        return None
     first = pullback.first
     shape, view = shape_of(first), None
     if pullback.viewed:
@@ -378,17 +409,10 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Writt
         out = shape_of(equation.outvars[0]) if equation.outvars else None
         if out is None or out not in (shape, view):
             continue
-        read = [None if var in others else _side(index, var, out, shape) for var in equation.invars
-                if isinstance(var, jcore.Var) and var not in made]
-        # A side as the launch reads it (a cast's or a broadcast's operand, `_side`) none of what the region
-        # makes nor of the pullback's other results: a consumer reading another of its launch's outputs stays
-        # outside it.
-        laid = [side for side in read
-                if side is not None and side.value not in made and side.value not in others]
-        if (not entrywise(equation.primitive) or equation.effects or len(laid) != len(read)
-                or any(shape_of(var) != out for var in equation.outvars)):
+        laid = _taken(index, equation, made, others, out, shape, scalars=pullback.scalars)
+        if laid is None:
             continue
-        chain.append(_Step(at, tuple(laid)))
+        chain.append(_Step(at, laid))
         made.update(equation.outvars)
     operand = _operand(index, place, pullback, held)
     # Its first operand formed in its pass where its launch can (`_operand`), else read; its consumers as
@@ -398,10 +422,77 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Writt
         # A sum along a row the named hook alone takes, every part's tile at once (`_parted_hook`).
         if (forming and formed is None) or (formed is None and _sums(jaxpr, chain[:count], shape)):
             continue
+        taken = chain[:count] if formed is not None else _lifted(index, chain[:count], held, shape, view,
+                                                                 pullback)
         for each in dict.fromkeys((operand, None) if count else (operand,)):
-            if (region := _region(index, place, pullback, chain[:count], formed, each)) is not None:
+            if (region := _region(index, place, pullback, taken, formed, each)) is not None:
                 return region
     return None
+
+
+def _taken(index: Index, equation: jcore.JaxprEqn, made: set[jcore.Var], others: set[jcore.Var],
+           out: tuple[int, ...], shape: tuple[int, ...], *, scalars: bool) -> tuple[_Side, ...] | None:
+    """The sides of `equation`, reading values a hook `made`, where the hook takes it (`_hooked_on`): of no
+    effect and of the shape `out` (the result's `shape` or its rows' view), entrywise or a plain call of an
+    entrywise body laying its scalars over the values it reads (`_spreads`: JAX's `where`), every other value
+    it reads a side (`_side`): as the launch reads it (a cast's or a broadcast's operand), none of what the
+    region makes nor of the pullback's `others`, so a consumer reading another of its launch's outputs stays
+    outside it; None where the hook cannot take it."""
+    if (equation.effects or any(shape_of(var) != out for var in equation.outvars)
+            or not (entrywise(equation.primitive) or _spreads(equation))):
+        return None
+    sides = []
+    for var in equation.invars:
+        if not isinstance(var, jcore.Var) or var in made:
+            continue
+        side = None if var in others else _side(index, var, out, shape, scalars=scalars)
+        if side is None or side.value in made or side.value in others:
+            return None
+        sides.append(side)
+    return tuple(sides)
+
+
+def _spreads(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` calls a body a launch runs over its tiles (`fusion.plain_call`) whose every equation
+    is entrywise or lays a scalar over the values it reads (`fusion.spread_scalar`: `jnp.where`'s condition),
+    which `fusion.stages_bound` binds on a tile."""
+    body = plain_call(equation)
+    return body is not None and all((entrywise(inner.primitive) and not inner.effects) or spread_scalar(inner)
+                                    for inner in body.eqns)
+
+
+def _lifted(index: Index, chain: Sequence[_Step], held: set[int], shape: tuple[int, ...],
+            view: tuple[int, ...] | None, pullback: _Reached) -> list[_Step]:
+    """`chain` with each equation making one of its consumers' sides that the hook takes (`_taken`), its
+    values read by the hook alone, taken into it in its place, its own sides the hook's in that side's stead
+    (a gradient's sum of another launch's casts, a moment's decay of its state): the hook computes it from
+    what it reads, never written for it to read back. A side's maker's sides the result's whole shape or
+    scalars: a side spanning some of its dimensions alone is one the launch lays as the program broadcast
+    it, which only the chain's own reads take."""
+    taken = {step.at: step for step in chain}
+    others = set(pullback.rest)
+    grown = True
+    while grown:
+        grown = False
+        made = {var for at in taken for var in index.jaxpr.eqns[at].outvars} | {pullback.first}
+        for side in {side for step in taken.values() for side in step.sides if side.value is side.read}:
+            producer = index.producer.get(side.read)
+            if producer is None or producer in taken or producer in held:
+                continue
+            equation = index.jaxpr.eqns[producer]
+            out = shape_of(equation.outvars[0]) if equation.outvars else None
+            readers = {reader for var in equation.outvars for reader in index.readers.get(var, ())}
+            laid = (None if out is None or out not in (shape, view)
+                    else _taken(index, equation, made, others, out, shape, scalars=pullback.scalars))
+            if (laid is None or not readers <= taken.keys()
+                    or any(var in index.escaping for var in equation.outvars)
+                    or any(side.dims not in {(), tuple(range(len(out)))} for side in laid)):
+                continue
+            taken[producer] = _Step(producer, laid)
+            grown = True
+    made = {var for at in taken for var in index.jaxpr.eqns[at].outvars}
+    return [step._replace(sides=tuple(side for side in step.sides if side.read not in made))
+            for _, step in sorted(taken.items())]
 
 
 def _summed(equation: jcore.JaxprEqn, shape: tuple[int, ...]):
@@ -614,17 +705,22 @@ def _named(side: _Side, rows: int) -> tuple[str, ...] | None:
     return None if roles is None else parted.ROLES[roles]
 
 
-def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, ...]) -> _Side | None:
-    """`var`, a value a consumer of a pullback's result reads beside it, as a side of the hook (`_Side`):
-    a broadcast's operand by the dimensions of the result it spans, any other value by its own dimensions,
-    either one's unit dimensions a consumer spreads over the result's dropped as the launch reads it (a
-    gate's `[t, h, 1]`, however laid out, read as `[t, h]`); a broadcast of a scalar, which no launch lays as
-    a side, by its result. A cast's operand in the cast's place, which the hook casts a tile at a time
-    (`_call`): a value the program widens for the consumers alone (a bf16 residual summed in fp32) read as
-    it is, never written widened. Beside the result's rows' view (`shape`, not the result's `own`), the
-    dimensions of the view's rows it spans merged as the result's rows (`_Side.merged`). None where `var`
-    spreads over `shape` by no unit dimensions alone, or spans some of a view's rows and not the others."""
+def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, ...], *,
+          scalars: bool = False) -> _Side | None:
+    """`var`, a value a consumer of a pullback's result reads beside it, as a side of the hook (`_Side`): a
+    broadcast's operand by the dimensions of the result it spans, any other value by its own dimensions,
+    either one's unit dimensions a consumer spreads over the result's dropped as the launch reads it (a gate's
+    `[t, h, 1]`, however laid out, read as `[t, h]`); a scalar, or a broadcast of one, the scalar itself where
+    the launch takes one (`scalars`: a side of no dimension, a call laying it as `jnp.where` does its
+    condition), else a broadcast of one by its result. A cast's operand in the cast's place, which the hook
+    casts a tile at a time (`_call`): a value the program widens for the consumers alone (a bf16 residual
+    summed in fp32) read as it is, never written widened. Beside the result's rows' view (`shape`, not the
+    result's `own`), the dimensions of the view's rows it spans merged as the result's rows (`_Side.merged`).
+    None where `var` spreads over `shape` by no unit dimensions alone, or spans some of a view's rows and not
+    the others."""
     held = shape_of(var)
+    if not held and scalars:
+        return _Side(var, (), var)
     if len(held) != len(shape) or any(size not in {1, whole}
                                       for size, whole in zip(held, shape, strict=True)):
         return None
@@ -632,7 +728,8 @@ def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, 
     source = var if cast is None or cast.params.get("sharding") is not None or not isinstance(
         cast.invars[0], jcore.Var) else cast.invars[0]
     equation = _made_by(index, source, jax.lax.broadcast_in_dim_p)
-    if equation is None or not isinstance(operand := equation.invars[0], jcore.Var) or not shape_of(operand):
+    if equation is None or not isinstance(operand := equation.invars[0], jcore.Var) or (
+            not shape_of(operand) and not scalars):
         value, dims = source, tuple(range(len(shape)))
     else:
         value, dims = operand, tuple(equation.params["broadcast_dimensions"])
@@ -661,10 +758,12 @@ def _made_by(index: Index, var: jcore.Var, primitive) -> jcore.JaxprEqn | None:
 
 
 def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: int, formed_place: int | None,
-          chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
-          outputs: Sequence[jcore.Var], formed: _Parted | None, operand: parted.Forming | None, *values):
-    """The span's pullback with its hook (`KernelGlue.hooked`): the hook the chain's equations bound over a
-    tile of the result rounded to its own dtype as the program stores it, and of each side spread over it
+          hooked_operand: int, at: int, chain: Sequence[jcore.JaxprEqn], first: jcore.Var,
+          sides: Sequence[_Side], outputs: Sequence[jcore.Var], formed: _Parted | None,
+          operand: parted.Forming | None, *values):
+    """The span's pullback with its hook (`KernelGlue.hooked`) on the cotangent of its operand at
+    `hooked_operand` (its result at `at`): the hook the chain's equations bound over a tile of that result
+    rounded to its own dtype as the program stores it, and of each side spread over it
     (`fusion.stages_bound`), its outputs `outputs` in their dtypes; then the span's other kept results. Over
     the arrays its span was bound over, each it no longer reads (`given`, `KernelGlue.read`) a zero of its
     type: its body never read it, its hooked call takes its type alone (a reverse typed as its operand); the
@@ -678,8 +777,11 @@ def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: i
     from dew.nn.kernels.templates.hooks import Hook, Side
 
     def hook(tile, *tiles):
+        # A side of no dimension (a scalar, `_Reached.scalars`) spread over the tile, as the program spreads
+        # it (its broadcast, or the call reading it: a tile spread again is itself); each cast as read.
         bound = stages_bound(chain, {first: tile.astype(forms.aval(first).dtype),
-                                     **{side.read: each.astype(forms.aval(side.read).dtype)
+                                     **{side.read: (each if side.dims else jnp.broadcast_to(each, tile.shape)
+                                                    ).astype(forms.aval(side.read).dtype)
                                         for side, each in zip(sides, tiles, strict=True)}},
                              tile.shape)
         return tuple(bound[var] for var in outputs)
@@ -701,11 +803,12 @@ def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: i
     forming = {} if operand is None else {"formed": Hook(operand.program, operand.laid(made))}
     if not chain:
         cotangents = layout(functools.partial(called, **forming), *arrays)
-        return (cotangents[0], *(cotangents[place] for place in kept))
+        return (cotangents[at], *(cotangents[place] for place in kept))
     laid = (_parted_hook(chain, first, outputs, formed, plain, leaves) if formed is not None else Hook(
         hook, tuple(Side(side.laid(value), side.dims) for value, side in zip(plain, sides, strict=True))))
-    fused, rest = layout(functools.partial(called, hook=laid, stored_as=stored, **forming), *arrays)
-    return (*fused, *(rest[place - 1] for place in kept))
+    fused, rest = layout(functools.partial(called, hook=laid, stored_as=stored, operand=hooked_operand,
+                                           **forming), *arrays)
+    return (*fused, *(rest[place - (place > at)] for place in kept))
 
 
 def _stored(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Sequence[jcore.Var]) -> tuple:

@@ -125,6 +125,12 @@ class KernelGlue:
     """A launch's pullback span's call with its first operand formed in its pass from the values a row-local
     program reads (`dew.nn.derivatives.Realization.formed`), which the algebra pass fills; None for any
     other span."""
+    hooked_operands: tuple[int, ...] = dataclasses.field(default=(0,), compare=False)
+    """The operands whose cotangent its hook may take (`dew.nn.derivatives.Realization.hooked_operands`):
+    the first, a product's matrix too, whose kernel gradient its launch forms."""
+    hooked_scalars: bool = dataclasses.field(default=False, compare=False)
+    """Whether its hook takes a scalar as a side of no dimension (`Realization.hooked_scalars`), else a
+    broadcast of one at the cotangent's shape."""
 
     def given(self, types: Sequence) -> tuple[int, ...] | None:
         """The places among the arrays its span was bound over (`operands`) of a call's arrays of `types`:

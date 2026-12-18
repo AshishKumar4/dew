@@ -1703,6 +1703,52 @@ def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
     assert reverses and not [arguments for arguments in reverses if arguments.get("cotangent")], reverses
 
 
+@pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
+def test_a_products_matrix_gradients_update_runs_in_its_kernel_gradients_launch(grouped):
+    """A product (`gemm.gemm`, an H100's launch interpreted) differentiated for its matrix through its compile
+    point (`dew.jit`): the update after its kernel gradient (another layer's gradient of the shared matrix
+    added, a moment decayed by a scalar, a step's flag selecting through `jnp.where`) runs as the kernel
+    gradient's epilogue (`Realization.hooked_operands`, the matrix's), the cast of the other gradient and the
+    moment's decay computed there from what they read (`hooked._lifted`: the other gradient read in bf16),
+    each scalar a side of no dimension (`hooked_scalars`, a value a column as the launch stages it), and
+    computes the step as written (`jax.jit`: the gradient stored, then its update), bit for bit, every sum
+    and product exact."""
+    import dew
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth, width = 256, 128, 192
+    sizes = np.array([128, 128], np.int32) if grouped else None
+    shape = (2, depth, width) if grouped else (depth, width)
+    rng = np.random.default_rng(17551)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    operands = (small((rows, depth), bf16), small(shape, bf16), small((rows, width), bf16),
+                small(shape, bf16), small(shape, f32), f32(0.875), f32(0.125), jnp.zeros((), jnp.bool_))
+
+    def step(x, w, dy, other, moment, decay, rate, first):
+        _, pull = jax.vjp(lambda w: gemm.gemm(x, w, sizes, out_dtype=bf16, interpret_on_cpu=True), w)
+        (dw,) = pull(dy)
+        gradient = jax.lax.convert_element_type(dw, f32) + other.astype(f32)
+        return jnp.where(first, gradient, moment * decay + gradient * rate)
+
+    with generation.assumed("sm90", interpreted=True):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    read = [sorted((str(each.dtype), each.ndim) for each in launch.arguments.arguments["epilogue_operands"])
+            for launch in launches if isinstance(launch.op, grouped_matmul.MosaicTgmm)
+            and launch.arguments.arguments.get("epilogue_operands")]
+    # The other gradient in bf16 and the moment, each the matrix's; the decay, the rate and the flag a value a
+    # column.
+    matrix = len(shape)
+    assert read and all(each == sorted([("bfloat16", matrix), ("float32", matrix), ("float32", 1),
+                                        ("float32", 1), ("int32", 1)]) for each in read), read
+    np.testing.assert_array_equal(np.asarray(hooked), np.asarray(written))
+
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("first", ["auto mesh", "no mesh"])
 def test_a_regions_trace_under_one_mesh_serves_no_other(first):

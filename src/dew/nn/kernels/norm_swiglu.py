@@ -1048,9 +1048,12 @@ def _realized(forward, backward, *, hooking: bool = False, forming: bool = False
                                                         operands, strict=True) if operand is not None]
         return tuple(leaves[index] for index in live)
 
-    def hooked(saved, operands, cotangents, live, *, hook, stored_as, **formed):
+    def hooked(saved, operands, cotangents, live, *, hook, stored_as, operand=0, **formed):
         # The pullback with its first operand's cotangent's consumers fused (`_rms_backward_call`'s hook):
-        # their outputs, then `pulled`'s other results, its first dropped (`Realization.hooked`).
+        # their outputs, then `pulled`'s other results, its first dropped (`Realization.hooked`, its one
+        # hooked operand the first).
+        if operand:
+            raise ValueError(f"a norm's reverse hooks its first operand's cotangent alone, not {operand}'s")
         gradients, fused = backward(saved, operands, cotangents, hook=hook, stored_as=stored_as, **formed)
         leaves = [gradient for gradient, operand in zip(gradients, operands, strict=True)
                   if operand is not None]
