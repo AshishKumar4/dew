@@ -784,9 +784,26 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         # where a chunk's model holds 112 (the compile gate's caps scan, EM-least). Fewer where its hook
         # takes fewer (`columns`, `gemm.pricing.hook_chunk`: a narrower stated staging's), never more.
         width = accumulators[0].shape[1]
-        columns = self.chunk_columns(width) if columns is None else min(columns, self.chunk_columns(width))
+        columns = self._read_columns(width, columns)
         for first in range(0, width, columns):
             yield first, tuple(self.read(acc, first=first, columns=columns) for acc in accumulators)
+
+    def rolled_chunks(self, accumulators: tuple, columns: int | None = None) -> tuple[int, int] | None:
+        # Tensor memory read at a traced column (`column_span`, a multiple of the chunk's: Mosaic GPU's view
+        # of it takes one it can prove divides its tiles), the chunks alike: a loop of them, one chunk's code.
+        # A B300's gated pullback unrolled over its tile's chunks, 11K instructions, waited on fetching them
+        # ten times as long as it issued (row 17762). An accumulator read whole (`Accumulator.whole`) or a
+        # ragged last chunk stays unrolled.
+        width = accumulators[0].shape[1]
+        columns = self._read_columns(width, columns)
+        if width == columns or width % columns or any(acc.whole is not None for acc in accumulators):
+            return None
+        return width // columns, columns
+
+    def _read_columns(self, width: int, columns: int | None) -> int:
+        """The columns a consumer reads out of a `width`-wide tile at once (`chunks`'): its chunk's, or its
+        hook's where fewer."""
+        return self.chunk_columns(width) if columns is None else min(columns, self.chunk_columns(width))
 
     def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0,
              layout: plgpu_core.SomeLayout = STORED) -> jax.Array:

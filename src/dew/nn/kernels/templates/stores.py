@@ -447,10 +447,14 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     # A narrowed value and its place are its stored columns already (its caller's: a tile's column over the
     # divisor is no multiple of the stores' tiling the lowering can prove); a packed one's its tile's.
     chunks = column_chunks(value, width if narrowed else width * divisor)
-    # A part of its tile (`within`): its chunks the tile's from its first column's on, in that turn.
+    # A part of its tile (`within`): its chunks the tile's from its first column's on, in that turn; from a
+    # traced column (a rolled read-out's, `Issuer.rolled_chunks`), each chunk's wait the fewest groups any of
+    # the tile's chunks leaves, never weaker than its own (`buffer_waits`).
     offset, total = (0, len(chunks)) if within is None else (
         within[0] // (width * divisor), -(-within[1] // (width * divisor)))
-    waits = buffer_waits(total, buffers)[offset:] if waits is None else waits
+    if waits is None:
+        scheduled = buffer_waits(total, buffers)
+        waits = scheduled[offset:] if isinstance(offset, int) else (min(scheduled),) * len(chunks)
     threaded = (not isinstance(ref, Scattered) and not narrowed and not transposed and registers is None
                 and _unaligned(width * jax.dtypes.itemsize_bits(smem.dtype) // 8, first, stored, ladder))
     if threaded and divisor > 1:

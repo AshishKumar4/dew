@@ -848,6 +848,13 @@ class Issuer[Accumulator](abc.ABC):
         for first in range(0, width, columns):
             yield first, tuple(acc[:, first:first + columns] for acc in accumulators)
 
+    def rolled_chunks(self, accumulators: tuple, columns: int | None = None) -> tuple[int, int] | None:
+        """`chunks`' count and their columns where its consumer reads them out in a loop, each at a traced
+        first column (`read`), one chunk's code in place of each chunk's: None where it reads them unrolled,
+        its accumulators in registers (a fragment no traced column slices) or one chunk."""
+        del accumulators, columns
+        return None
+
     def started(self, shapes: tuple, initial: tuple | None = None) -> tuple[jax.Array, ...]:
         """Register accumulators of `shapes` as a walk starts: their `initial` values, zero where None."""
         initial = (None,) * len(shapes) if initial is None else initial
