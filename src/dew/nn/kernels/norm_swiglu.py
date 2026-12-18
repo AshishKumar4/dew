@@ -858,7 +858,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
                   formed_sides: tuple = (), *, row_block: int, programs: int, warps: int, offset: bool,
                   stored, after_cast: bool, inverse_rounded: bool, activation: str, weight_first: bool,
                   epilogue, interpret: bool, gate_first: bool = False, rounded: bool = False, cotangent=None,
-                  stored_as: tuple[formed_rows.Stored, ...] = (), side_parts: tuple[str | None, ...] = (),
+                  stored_as: tuple[formed_rows.Tile, ...] = (), side_parts: tuple[str | None, ...] = (),
                   formed: formed_rows.Formed | None = None) -> tuple:
     """The norm's reverse over `[rows, width]` as one row reduction (`rows.reduce_rows`, at the forward's mean
     squares): each row's reduction for its input's cotangent, then the input's cotangent with the stream's own
