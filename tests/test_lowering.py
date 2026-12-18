@@ -1006,7 +1006,7 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
     with jax.set_mesh(mesh):
         taken = jax.jit(convolved)(*(jax.device_put(field, split) for field in (x, segments, valid)))
     for name, one, other in zip(("outputs", "gradient"), taken, whole, strict=True):
-        np.testing.assert_allclose(np.asarray(one), np.asarray(other), rtol=1e-6, atol=1e-6, err_msg=name)
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
     assert taken[0].sharding.spec == PartitionSpec("data", "sequence", None), taken[0].sharding
 
 
