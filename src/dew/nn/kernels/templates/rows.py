@@ -850,7 +850,9 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     groups = pl.cdiv(size, height * period)
     one_row = height == 1 and threads == _warps()
     if reverse:
-        groups = min(groups, programs or (target.multiprocessors or 1))
+        # A stated grid launched whole (programs past the rows walk none, their partials zero); the rows
+        # bound a derived count alone (row 17622).
+        groups = programs if programs else min(groups, target.multiprocessors or 1)
     asked = programs if reverse else None
     # A warpgroup's launch, where it walks the rows (one a step) at the warps a caller asks (another count a
     # masked launch's: a spill's relief).
@@ -880,7 +882,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     paired = bool(scratch) and not staging
     if direct:
         groups = _wave(target, size, width, period, columns, live, scratch, paired=paired,
-                       asked=None if asked is None else min(asked, groups), mosaic=mosaic)
+                       asked=asked, mosaic=mosaic)
     count = groups * period
     # A warpgroup's programs each walk their residue's rows in turn, the first ones a row more where they
     # take them unevenly (`_Reduction.uneven`): one wave whatever the rows' count.
@@ -905,10 +907,23 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     if direct:
         # Its steps every row's (each a marked walk step, `_Reduction.run`), its longest program's its
         # trips: the walk's work as emission counts it, not a row a program.
-        stated = cost.Stated(size, longest=trips)
+        stated = walked_rows(size, trips)
         return _warpgroup(body, args, out_type, name=name, grid=(count,), width=columns, vectors=live,
                           interpret=interpret, scratch=scratch, cluster=2 if paired else 1, stated=stated)
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
+
+
+def row_step(index):
+    """A persistent row walk's step index through the walk-step mark (`mosaic.step_index`), so emission counts
+    its loop's trip as one step of the launch's stated steps (`walked_rows`); a trip of one walks no loop, its
+    index as given (row 17623)."""
+    return index if isinstance(index, int) else mosaic.step_index(index)
+
+
+def walked_rows(steps: int, longest: int) -> "cost.Stated":
+    """A persistent row walk's launch cost statement: every program's row steps (`row_step`) summed, and its
+    longest program's: the work emission counts a step, times the walk's own steps, not a row a program."""
+    return cost.Stated(steps, longest=longest)
 
 
 def _wave(target, size: int, width: int, period: int, columns: int, live: int, scratch: tuple, *,
@@ -920,10 +935,10 @@ def _wave(target, size: int, width: int, period: int, columns: int, live: int, s
     residue's share of them; a reverse's grid its config states (`asked`, row 17622: a pinned 1024 clamped to
     one wave changed its partial sums' order unreported), a whole walk's of it."""
     if asked is not None:
-        # A grid a config states (a pin's, a tuner's measured one) launches as stated where the walk takes it.
-        found = whole_programs(target, size, width, period, asked, mosaic=mosaic)
-        assert found is not None  # a warpgroup walk's (`reduce_rows`' `warpgroup`)
-        return found
+        # A grid a config states (a pin's, a tuner's measured one) launches as stated, the walk taking it
+        # (`whole_programs` of as many as the rows hold): its programs past the rows walk none.
+        assert whole_programs(target, size, width, period, asked, mosaic=mosaic) is not None
+        return asked
     slots = (target.multiprocessors or 1) * max(1, held_programs(target, columns, live, scratch=scratch))
     most = max(1, slots // (2 if paired else 1) // period)
     found = whole_programs(target, size, width, period, most, mosaic=mosaic)
@@ -1144,7 +1159,7 @@ class _Reduction:
             # A row a walk step (`mosaic.step_index`): emission counts the loop's trip as one, the launch's
             # stated steps the rows.
             # A trip of one walks no loop: its row the program's alone, no step to mark.
-            i = mosaic.step_index(i) if self.direct and not isinstance(i, int) else i
+            i = row_step(i) if self.direct else i
             first = (i * self.groups + group) * self.height * self.period + residue
             row = first if self.direct else first + jnp.arange(self.height) * self.period
             tile = functools.partial(self.tile, sources, scale, saved, row, residue, stages=stages,

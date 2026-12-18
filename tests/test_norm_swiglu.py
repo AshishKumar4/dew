@@ -1342,17 +1342,19 @@ def _row_launches(step, specs, chip: str, pinned=None) -> list:
             for eqn in programs.equations(traced.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
 
 
-@pytest.mark.parametrize("pinned", [None, 1024], ids=["the derived one wave", "a pinned 1024"])
-def test_a_norms_reverse_launches_the_grid_its_config_states(pinned):
+@pytest.mark.parametrize(("rows", "pinned"), [(8192, None), (8192, 1024), (4, 1024)],
+                         ids=["the derived one wave", "a pinned 1024", "a pinned 1024 over four decode rows"])
+def test_a_norms_reverse_launches_the_grid_its_config_states(rows, pinned):
     """An RMS norm's reverse over 8192 bf16 rows of 2048 on an H100 (the warpgroup row walk): at its derived
     config, the walk's one wave (the programs its multiprocessors hold); pinned to 1024 programs, exactly
-    1024, never clamped to the wave, which would order its weight gradient's partial sums otherwise than the
-    config the tuner records states (row 17622)."""
+    1024, never clamped to the wave or to a decode's four rows (its programs past them walking none), which
+    would order its weight gradient's partial sums otherwise than the config the tuner records states (row
+    17622)."""
     def loss(x, scale):
         return jnp.sum(rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, False, True,
                                       implementation="pallas").astype(jnp.float32))
 
-    specs = (jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16), jax.ShapeDtypeStruct((2048,), jnp.float32))
+    specs = (jax.ShapeDtypeStruct((rows, 2048), jnp.bfloat16), jax.ShapeDtypeStruct((2048,), jnp.float32))
     pins = None if pinned is None else {norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, pinned, 4)}
     launched = _row_launches(jax.grad(loss, argnums=(0, 1)), specs, "sm90", pins)
     found = [programs for name, programs, _ in launched if name.startswith("rms_norm_backward")]
