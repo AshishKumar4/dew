@@ -22,6 +22,7 @@ from dew.nn.protocols import (
     CrossAttending,
     Generating,
     HookedDecoder,
+    MergedCapacity,
     OutputTable,
     RecomputeStatement,
     ReplacesTokens,
@@ -101,8 +102,15 @@ class DecoderHooks(nn.Module):
         return self._hooked.kv_cache
 
     @nn.nowrap
-    def with_cache_capacity(self, capacity: int, *, merging: bool = False) -> Self:
-        return self._over(self._hooked.with_cache_capacity(capacity, merging=merging))
+    def with_cache_capacity(self, capacity: int) -> Self:
+        return self._over(self._hooked.with_cache_capacity(capacity))
+
+    @nn.nowrap
+    def with_merged_capacity(self, capacity: int) -> Self:
+        """The hooked decoder's merging clone (`MergedCapacity`), or its own resize where it states none."""
+        hooked = self._hooked
+        return self._over(hooked.with_merged_capacity(capacity) if isinstance(hooked, MergedCapacity)
+                          else hooked.with_cache_capacity(capacity))
 
     @nn.nowrap
     def with_kv_cache(self, layout: KVCache) -> Self:
