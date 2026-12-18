@@ -851,10 +851,11 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         if counts is not None and not _parts_launched(own, product, whole=whole):
             product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype))
             parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
+            # A part's launch takes no epilogue nor its sides: the epilogue runs once on the parts' sum.
             if (prologue is None or counts[0] == 1) and _parts_launched(called(
                     lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
                     hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
-                    promoted=parted.promoted), parted, whole=whole):
+                    promoted=parted.promoted, epilogue_operands=()), parted, whole=whole):
                 def part(left, right, epilogue, prior, axes, dtypes):
                     # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
                     del epilogue, axes, dtypes

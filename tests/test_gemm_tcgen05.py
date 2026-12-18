@@ -1080,6 +1080,42 @@ def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_pl
                         "a gated MLP read out 32 columns at a time", seeds=SEEDS, truth_fn=plain(truth=True))
 
 
+@INTERPRETS
+def test_a_b300s_kernel_gradient_runs_its_column_local_epilogue_at_the_read_out_it_prices():
+    """A B300's grouped kernel gradient through a column-local epilogue of a column side at a 32-column
+    staging (`mosaic_tgmm._read_out_columns`, row 17765): its launch reads its tensor memory out 32 columns
+    at a time, the read-out its pricing traces its hook at for its scratch and registers
+    (`hooks.read_out`), never tcgen05's 64-column chunk; interpreted, every tile the hook takes of a
+    consumer's rows that read-out's, the gradient so scaled bitwise its plain program's."""
+    tile = dataclasses.replace(TILE, staging=(32, 2))
+    sizes = jnp.asarray([128, 200, 56], jnp.int32)
+    starts = np.cumsum([0, *np.asarray(sizes)])
+    taken = []
+
+    def scaled(sums, scale):
+        taken.append(sums.shape)
+        return sums * scale
+
+    def ints(key, shape):
+        return jax.random.randint(jax.random.key(key), shape, -1, 2).astype(jnp.bfloat16)
+
+    x, dy = ints(0, (384, 256)), ints(1, (384, 256))
+    scale = jnp.asarray(np.arange(256) % 4 / 4 + 0.25, jnp.float32)
+
+    def launched():
+        with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"),
+              tuning.pinned({grouped_matmul.MosaicTgmm: tile})):
+            return gemm.gemm_t(x, dy, sizes, out_dtype=jnp.float32, precision="default",
+                               epilogue=Hook(ColumnLocal(scaled), (Side(scale, ("columns",)),)),
+                               interpret_on_cpu=True)
+
+    got = np.asarray(jax.jit(launched)())
+    assert {shape for shape in taken if shape[0] == tile.share} == {(tile.share, 32)}, taken
+    expected = np.stack([np.asarray(x[starts[g]:starts[g + 1]], np.float32).T
+                         @ np.asarray(dy[starts[g]:starts[g + 1]], np.float32) for g in range(3)])
+    np.testing.assert_array_equal(got, expected * np.asarray(scale))
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize('weighted', [False, True], ids=['two accumulators', 'with column weights'])
 def test_two_paired_programs_read_out_narrow_share_a_b200s_registers(weighted):

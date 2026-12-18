@@ -66,7 +66,7 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
     read = pricing.read_out_columns(family, columns, config.staging,
                                     quantized.forms_of(hooks.out_forms, stored),
                                     local=hooks.epilogue is not None and column_local(hooks.after()))
-    held_columns = min(native, read) if _reads_out_narrow(template, family, columns) else native
+    held_columns = min(native, read) if _reads_out_narrow(family, columns) else native
     plain = resources.tile_registers(family, config.sharing, block, dtype,
                                      accumulator_columns=held_columns, stored=stored,
                                      rhs_transposed=template._matrix_transposed(ba),
@@ -138,12 +138,12 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
                    rewrite_need)
     return max(plain + max(phases), rewrite_need)
 
-def _reads_out_narrow(template: _Mosaic, family: mosaic.Family, columns: int) -> bool:
+def _reads_out_narrow(family: mosaic.Family, columns: int) -> bool:
     """Whether the launch's finish reads its tensor-memory accumulators out at a hook's narrowed read-out
-    (`hooks.read_out`, `mosaic_gpu._finished`), which its register model then holds (row 14311): a
-    product's on a family keeping them in tensor memory; a kernel gradient's finish reads its issuer's
-    native chunks whatever its hook (`mosaic_tgmm._stored_chunks`)."""
-    return not template.STAGED_ROWS and bool(family.tensor_columns(columns, 1))
+    (`hooks.read_out`), which its register model then holds (row 14311): a product's
+    (`mosaic_gpu._finished`) and a kernel gradient's (`mosaic_tgmm._stored_chunks`) alike, on a family
+    keeping them in tensor memory, the one read-out its pricing and its traced epilogue read (row 17765)."""
+    return bool(family.tensor_columns(columns, 1))
 
 def _prologue_registers(template: _Mosaic, ba, config: tiling.Tiles, target=None) -> int:
     """A prologue's transform of a consumer's share of the rows' stage: that share and each side tile of
@@ -196,7 +196,7 @@ def _epilogue_registers(template: _Mosaic, ba, config: tiling.Tiles, stored: tup
     forms = quantized.forms_of(hooks.out_forms, out_dtypes)
     hooked = read_out(family, (config.share, columns), out_dtypes, forms, config.staging, hooks.after())
     # A column side's slice the hook reads beside each read-out (row 14311); a pair's allowance whole.
-    sliced = (hooked.columns if hooked.columns is not None and _reads_out_narrow(template, family, columns)
+    sliced = (hooked.columns if hooked.columns is not None and _reads_out_narrow(family, columns)
               else columns)
     vectors = sum(family.column_registers(sliced, side.dtype)
                   for side, axes in zip(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
