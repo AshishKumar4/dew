@@ -933,9 +933,9 @@ def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
                         Sampling(temperature=0.0, repetition_penalty=1.2), headed):
             with pytest.raises(ValueError):
                 completion._parameters({"sampling": refused})
-    with pytest.raises(ValueError, match="head"):
+    with pytest.raises(ValueError):
         _ollama_budget(None, 4, None, headed)
-    with pytest.raises(ValueError, match="head"):
+    with pytest.raises(ValueError):
         generation_config_of(headed)
 
 

@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, assert_rows_near, with_gradients
 from rl_support import TinyHead, assert_filled_batch_invariants
 from steady_state import steady_state
 
@@ -141,8 +141,10 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
         np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
     assert len(scored) == 3 and any(count < 3 for count, *_ in scored), scored
     for count, recorded, counted, every in scored:
-        assert np.abs(recorded - counted).max() < 1e-3, (count, recorded, counted)
-        assert count == 3 or np.abs(recorded - every).max() > 1e-2, (count, recorded, every)
+        assert_rows_near(recorded, counted, f"{count} passes", scaled=1e-3)
+        if count < 3:
+            with pytest.raises(AssertionError):
+                assert_rows_near(recorded, every, "every pass", scaled=1e-3)
     drawn.clear()
     fixed = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), rollout=rollout)
     Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), advanced=fixed).fit(data, steps=1)
