@@ -124,6 +124,8 @@ def _neighbours[C: (RowsConfig, ReverseConfig, BlockConfig)](config: C,
     found = [config]
     for name, (least, most) in steps.items():
         value = getattr(config, name)
+        if value is None:
+            continue  # a field its launch derives (a reverse's one wave): no count to step from
         found += [dataclasses.replace(config, **{name: other}) for other in (value // 2, value * 2)
                   if least <= other <= most]
     return tuple(dict.fromkeys(found))
@@ -181,9 +183,10 @@ class RowsConfig:
 @dataclasses.dataclass(frozen=True)
 class ReverseConfig:
     """The reverse's rows a step, its programs and their warps: rows and
-    programs first, which order the weight gradient's sums."""
+    programs first, which order the weight gradient's sums. `programs` None is the row engine's one wave
+    (`rows._wave`: the programs its device holds at once), a stated count launched as stated."""
     rows: int
-    programs: int
+    programs: int | None
     warps: int
 
 
@@ -1207,7 +1210,9 @@ class RmsBackward(_Relieved):
                 if ungated:
                     warps = _row_warps(width)
                     return ReverseConfig(1, _resident(programs, warps, period, target), warps)
-                return ReverseConfig(1, whole, 4)
+                # The walk's one wave, which it derives from the registers and shared memory it holds
+                # (`rows._wave`); a pinned or measured count it launches as stated.
+                return ReverseConfig(1, None, 4)
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
         # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
         # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
