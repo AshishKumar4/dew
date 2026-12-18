@@ -4,6 +4,7 @@ tokens, and compiled for the Blackwell GPUs a hyper-connected model's step runs 
 
 import contextlib
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -39,10 +40,11 @@ def _truth(streams, scaled, coeff, table):
     return dstreams.reshape(*lead, parts, width), weights.T @ flat
 
 
-def _held_to_truth(lead, parts: int, width: int, mixes: int, *, mesh=None):
+def _held_to_truth(lead, parts: int, width: int, mixes: int, *, mesh=None, gradient: bool = True, **placing):
     """The reverse interpreted on Mosaic GPU's warpgroups (on `mesh` where given, its tokens split over its
-    data axis, the map whole), its streams' cotangent (in fp32) and the map's gradient held to their float64
-    truth (`_truth`) within a float32 sum's rounding, a row at a time."""
+    data axis, the map whole, the map placed as `placing` states), its streams' cotangent (in fp32) and,
+    where `gradient`, the map's gradient held to their float64 truth (`_truth`) within a float32 sum's
+    rounding, a row at a time; without it, no gradient made."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     operands = _operands(lead, parts, width, mixes)
@@ -54,10 +56,12 @@ def _held_to_truth(lead, parts: int, width: int, mixes: int, *, mesh=None):
 
     with generation.assumed("sm90", interpreted=True), (
             contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
-        got = stream_map.mixes_reverse(*(placed(x, split) for x, split in zip(operands, (1, 1, 1, 0),
-                                                                              strict=True)),
-                                       dtype=jnp.float32, interpret=True)
-    for g, t in zip(got, _truth(*operands), strict=True):
+        dstreams, dtable = stream_map.mixes_reverse(
+            *(placed(x, split) for x, split in zip(operands, (1, 1, 1, 0), strict=True)), dtype=jnp.float32,
+            gradient=gradient, interpret=True, **placing)
+    truth = _truth(*operands)
+    assert (dtable is None) == (not gradient), dtable
+    for g, t in zip((dstreams, *((dtable,) if gradient else ())), truth, strict=False):
         g = np.asarray(g, np.float64)
         assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]), "mixes_reverse", scaled=2e-5)
 
@@ -79,15 +83,34 @@ def test_a_maps_reverse_holds_to_its_float64_truth(lead, parts, width, mixes):
     _held_to_truth(lead, parts, width, mixes)
 
 
+@pytest.mark.parametrize(("lead", "parts", "width", "mixes"), [
+    ((2, 8), 4, 256, 24),  # one pass, which would make both
+    ((3, 5), 8, 128, 80),  # the cotangent's and the gradient's walks apart
+], ids=["four streams", "eight streams' 80 mixes"])
+def test_a_maps_reverse_along_its_streams_alone_makes_their_cotangent_and_no_gradient(lead, parts, width,
+                                                                                      mixes):
+    """A map's reverse taken along its streams alone (`gradient=False`: a frozen map's): its streams'
+    cotangent within a float32 sum's rounding of its float64 truth, and no gradient of the map."""
+    _held_to_truth(lead, parts, width, mixes, gradient=False)
+
+
 @pytest.mark.mesh(devices=2)
-def test_a_maps_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth():
-    """A map's reverse on two devices whose Explicit data axis splits its tokens: each shard walks its own
-    rows, the map's gradient summed over the shards, both within a float32 sum's rounding of the float64
-    truth."""
-    from jax.sharding import AxisType, Mesh
+@pytest.mark.parametrize("placing", [{}, {"rows": "data"}], ids=["logical axes", "rows' split"])
+def test_a_maps_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(placing):
+    """A map's reverse on two devices whose Explicit data axis splits its tokens, placed by its streams'
+    placement or by the rows' split a program states (`rows`): each shard walks its own rows, the map's
+    gradient summed over the shards, both within a float32 sum's rounding of the float64 truth. A rows'
+    split of a token's streams, and a placement by both, are refused."""
+    from jax.sharding import AxisType, Mesh, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    _held_to_truth((4, 8), 4, 256, 24, mesh=mesh)
+    placed = {name: PartitionSpec(entry) for name, entry in placing.items()}
+    _held_to_truth((4, 8), 4, 256, 24, mesh=mesh, **placed)
+    if placing:
+        with pytest.raises(ValueError, match="holds each token's streams whole"):
+            _held_to_truth((4, 8), 4, 256, 24, mesh=mesh, rows=PartitionSpec(None, None, "data"))
+        with pytest.raises(ValueError, match="not both"):
+            _held_to_truth((4, 8), 4, 256, 24, mesh=mesh, rows=PartitionSpec("data"), axes=("batch", "seq"))
 
 
 @pytest.mark.parametrize("chip", ["sm100", "sm103"])
@@ -122,3 +145,32 @@ def test_a_hyper_connected_models_map_reverse_compiles_unspilled(chip, streams, 
     assert not [(b.kernel, b.frame) for b in binaries if b.frame], binaries
     products = [op for op in _operations(lowered) if op[0] == "stablehlo.dot_general"]
     assert not products, products
+
+
+@pytest.mark.parametrize(("streams", "mixes"), [(4, 24), (8, 80)], ids=["four streams", "eight streams"])
+def test_a_hyper_connected_models_streams_only_map_reverse_writes_their_cotangent_alone(streams, mixes):
+    """A hyper-connected model's map's reverse along its streams alone (`gradient=False`) at its width
+    (32768 tokens, streams of 2048), compiled for a compile-only B300: the cotangent's walk alone, one launch
+    whose only output is the streams' bf16 cotangent (no partial rows of the map's gradient, nor any sum of
+    them), its binary unspilled, and no gradient returned."""
+    from dew.nn import programs
+
+    specs = (jax.ShapeDtypeStruct((32768, streams, 2048), jnp.bfloat16),
+             jax.ShapeDtypeStruct((32768, mixes), jnp.float32), jax.ShapeDtypeStruct((32768,), jnp.float32),
+             jax.ShapeDtypeStruct((mixes, streams * 2048), jnp.float32))
+    reverse = functools.partial(stream_map.mixes_reverse, dtype=jnp.bfloat16, gradient=False)
+    with generation.assumed("sm103"), refusals.scope():
+        dstreams, dtable = jax.eval_shape(reverse, *specs)
+        traced = jax.make_jaxpr(reverse)(*specs)
+
+        def lower():
+            return lowered_for(reverse, specs, "sm103")
+
+        lowered = lower()
+        calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
+        binaries = assembled.binaries(compiling.compiled(lowered, relower=lower))
+    assert (dstreams.shape, dstreams.dtype, dtable) == (specs[0].shape, jnp.bfloat16, None)
+    written = [(math.prod(out.aval.shape), out.aval.dtype) for eqn in programs.equations(traced.jaxpr)
+               if eqn.primitive in programs.NATIVE_KERNELS for out in eqn.outvars]
+    assert calls == ["stream_map_reverse"] and written == [(32768 * streams * 2048, jnp.bfloat16)], written
+    assert not [(b.kernel, b.frame) for b in binaries if b.frame], binaries
