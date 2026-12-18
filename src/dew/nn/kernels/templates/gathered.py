@@ -136,7 +136,7 @@ class Committed(Ring):
         _, rows = view
         height, _ = self.block
         splat = plgpu.Layout.WG_SPLAT(())
-        table, remaining = rows.window(height)
+        table, remaining = _entry_window(rows, height)
         plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat, splat, splat))(
             Started(self.share, rows.tiled))(self.entries, table, jnp.asarray(ahead.parity, jnp.int32),
                                              jnp.asarray(ahead.held, jnp.int32), remaining)
@@ -161,7 +161,7 @@ class Committed(Ring):
         bytes_ = swizzled(self.block, tokens.dtype)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
         splat = plgpu.Layout.WG_SPLAT(())
-        table, remaining = rows.window(height)
+        table, remaining = _entry_window(rows, height)
         operands = (tokens, table, self.smem.at[slot], self.full.at[pl.ds(slot, 1)],
                     jnp.asarray(depth * width, jnp.int32), remaining)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), splat, splat)
@@ -188,7 +188,7 @@ class Committed(Ring):
                 # resolved and its slice formed where the walk has that step (`pl.ds`, the table's own
                 # index type and stride), none past the walk's last.
                 _, following = ahead.view()
-                next_rows, next_remaining = following.window(height)
+                next_rows, next_remaining = _entry_window(following, height)
                 plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat, splat))(Filled(self.share))(
                     self.entries, next_rows, 1 - jnp.asarray(ahead.parity, jnp.int32), next_remaining)
 
@@ -380,6 +380,18 @@ def _last_entry(remaining):
     if remaining is None:
         return None
     return mgpu_arith.subi(remaining, mgpu_utils.c(1, mgpu_ir.IntegerType.get_signless(32)))
+
+
+def _entry_window(rows: rings.Rows, height: int) -> tuple:
+    """A step's table and how many of its entries its gathers read (`rings.Rows.window`), no further than its
+    live rows where it states them (`rings.Rows.live`; at least one): the one range its first fill
+    (`Started`), its read-ahead (`Filled`) and its loads (`Gathers`) read, so no entry of a row past them is
+    read, as no row past them is copied (row 17740: a decode step's one live 8-row tile of eight read all
+    eight tiles' entries)."""
+    table, remaining = rows.window(height)
+    if rows.live is None:
+        return table, remaining
+    return table, jnp.maximum(jnp.minimum(remaining, jnp.asarray(rows.live, jnp.int32)), 1)
 
 
 def _bounded(row, last):

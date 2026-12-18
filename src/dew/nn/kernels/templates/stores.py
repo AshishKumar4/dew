@@ -454,9 +454,12 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     if threaded and divisor > 1:
         raise ValueError("a packed output's rows land from a share's first row alone (whole shares, "
                          "`quantized.forms_refusal`), its copies starting at aligned addresses")
+    # Where a tile's chunks issue a TMA group on some tiles and none on others (`_counted`), a count of
+    # groups names no buffer's last store: every group drained before a buffer is written again (row 17739).
+    counted = _counted(smem, ref, registers, threaded=threaded, partial=partial, transposed=transposed)
     for chunk, (start, piece) in enumerate(chunks):
         if registers is None:
-            plgpu.wait_smem_to_gmem(waits[chunk], wait_read_only=True)
+            plgpu.wait_smem_to_gmem(waits[chunk] if counted else 0, wait_read_only=True)
         elif chunk == 0 or buffers == 1:
             # The buffer's last copy (the tile before's, or the last chunk's) read by every thread; past the
             # first, two buffers' last copy precedes the meeting after the chunk between.
@@ -477,6 +480,22 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     if registers is not None:
         # Every thread's copies read before any goes on (a scoped buffer's memory taken by its next owner).
         registers.synced()
+
+
+def _counted(smem, ref, registers, *, threaded: bool, partial: bool, transposed: bool) -> bool:
+    """Whether each of a tile's chunks issues one TMA store group on every tile, as `buffer_waits`' counts
+    take them: a share its threads store issues none (`_rows_share`'s short of its tile's rows,
+    `_transposed_share`), so a launch whose tiles' shares are stored so on some tiles and by copies on
+    others (a threaded share, a transposed share past the rows' end where a copy's bound clips it,
+    `clipped_rows`) issues one on some tiles and none on others. A pair of 32-column buffers, a tile's full
+    share copied then the next tile's partial one stored by its threads, waited for one group outstanding on
+    its second chunk: the first tile's last copy, still reading the buffer the second chunk wrote."""
+    if threaded or partial:
+        return False
+    if not transposed:
+        return True
+    buffer = smem.at[0]
+    return clipped_rows(ref, buffer.shape[-1], buffer.shape[0], registers) is False
 
 
 def _unaligned(row_bytes: int, first, stored, ladder: list) -> bool:

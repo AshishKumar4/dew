@@ -174,13 +174,14 @@ def gathered(operands: tuple, tables: tuple) -> tuple:
 
 
 def stored_through(epilogue, sums: jax.Array, dtype, epilogue_sides: tuple = ((), ())) -> jax.Array:
-    """A kernel gradient's `sums` through its `epilogue` where given, beside its side operands and their axes
-    (`epilogue_sides`) across the whole gradient (`sides.gradient_whole`), in `dtype` (`gemm.gemm_t`'s)."""
+    """A kernel gradient's `sums` through its `epilogue` where given, in `dtype` (`gemm.gemm_t`'s): each
+    group's matrix and its side operands (`epilogue_sides`, their arrays and axes) as a launch hands its
+    tiles' (`sides.gradient_epilogue`), so the epilogue is one function of one tile signature on every route
+    (row 17735)."""
     if epilogue is None:
         return sums.astype(dtype)
     arrays, axes_of = epilogue_sides
-    groups, depth, width = sums.shape
-    return epilogue(sums, *sides.gradient_whole(arrays, axes_of, (groups, depth, width))).astype(dtype)
+    return sides.gradient_epilogue(epilogue, sums, arrays, axes_of).astype(dtype)
 
 
 @dataclasses.dataclass(frozen=True)
