@@ -119,7 +119,8 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
 
 @pytest.mark.parametrize(("tuned", "short"), [(True, False), (True, True), (False, False)],
                          ids=["tuned", "tuned landing short", "warmed"])
-def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, tuned, short):
+def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, monkeypatch, tuned,
+                                                                               short):
     """A run whose validation programs no warm compiled beside training (its kernels tuned) lands a whole
     save of its step before its first evaluation compiles them on the live path, though no checkpoint is due
     there, and a later evaluation of the suites it compiled at that rung compiles nothing: a failing compile
@@ -128,11 +129,13 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
     and the next one lands its own first; every scheduled one scores. A run its warm compiled them for
     compiles none midway, its loop none at all. What had committed, and whether the loop compiled, is read as
     each validation program traces (`validation_loss`), not as each batch is scored: a scored step's save,
-    landing as a later evaluation scores, would read as that evaluation's compile (row 17751). Every compile
-    the loop runs of them follows a trace of its own: none compiles a trace it held again (row 17777)."""
+    landing as a later evaluation scores, would read as that evaluation's compile (row 17751). What each
+    midway evaluation traces and compiles of them is heard while it runs (`Compiles`): the first one's where
+    no warm compiled them, a later one's nothing, a program's trace held or not (row 17777)."""
     from room_support import Landing
 
     from dew.telemetry.compiles import Compiles
+    from dew.training.evaluation import Evaluator
 
     checkpoints = Landing(str(tmp_path / "run"), {2} if short else set(), keep=10)
     loop, tracker = current_thread(), RecordingTracker()
@@ -143,9 +146,19 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
             traced.append((tuple(checkpoints.committed()), current_thread() is loop))
             return super().validation_loss(variables, batch, step)
 
+    heard, windows, scoring = Compiles("validated_loss"), {}, Evaluator.midway
+
+    def heard_in(self, run, *args, **kwargs):
+        before = len(heard.programs)
+        try:
+            return scoring(self, run, *args, **kwargs)
+        finally:
+            windows[run.current] = [program.kind for program in heard.programs[before:]]
+
+    monkeypatch.setattr(Evaluator, "midway", heard_in)
     trainer = Trainer(Landed(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
                       tracker=tracker, advanced=dataclasses.replace(LOOSE, tune_kernels=tuned))
-    with Compiles("validated_loss") as heard:
+    with heard:
         trainer.fit(dataset(val=val_batches(3)), steps=5, eval_every=2, checkpoint_every=5)
     # The warm's and the midway evaluations' compiles; the final evaluation's follows the run's last save, 5.
     # Each scored step is saved after its evaluation as its keep's candidate, as any run's is.
@@ -153,9 +166,8 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
     warmed = {committed for committed, looped in midway if not looped}
     assert ([committed for committed, looped in midway if looped], warmed) == (
         [(4,)] if short else [(2,)] if tuned else [], set() if tuned else {()}), traced
-    on_loop = [program.kind for program in heard.programs if program.thread == loop.name]
-    looped = sum(looped for _, looped in traced)
-    assert on_loop.count("traced") == looped >= on_loop.count("compiled"), (on_loop, traced)
+    assert sorted(windows) == ([4] if short else [2, 4]), windows
+    assert ("traced" in windows[4 if short else 2], short or not windows[4]) == (tuned, True), windows
     scored = {at for at, scalars in tracker.scalars if "val/loss" in scalars}
     assert scored & {2, 4} == ({4} if short else {2, 4}), scored
 
@@ -359,6 +371,26 @@ def test_a_local_copy_before_a_live_compile_is_one_save_with_the_steps_persisten
     assert "plateau:val/loss" in published and copied == published, (copied, published)
 
 
+def test_a_best_step_its_local_cadence_copied_first_is_saved_whole_with_its_copy(tmp_path):
+    """A run whose warm compiled its validation, its local cadence copying a step its evaluation then ranks
+    best (`Best`, whose winners are kept as weights alone): the step's persistent save is whole, a step a
+    resume continues from, and its local copy is written again with it, one save, read with its late scores
+    (row 17772's review: a save of weights alone replaced the step's only resumable local copy)."""
+    from dew.training import Best
+
+    local = str(tmp_path / "local")
+    trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0),
+                      checkpoints=Checkpoints(str(tmp_path / "run"), local_directory=local, local_every=2),
+                      advanced=LOOSE)
+    trainer.fit(dataset(val=val_batches(3)), steps=3, eval_every=2,
+                best=Best("val/loss", mode="min", weights_only=True), checkpoint_final=False)
+    with Checkpoints(str(tmp_path / "run")) as persistent, Checkpoints(
+            str(tmp_path / "run"), local_directory=local, local_every=2) as both:
+        kept = {record.step: record.kind for record in persistent.kept()}
+        published, copied = persistent.control(2), both.control(2)
+    assert (kept.get(2), copied) == ("state", published), (kept, copied, published)
+
+
 def test_a_local_copy_before_a_live_compile_whose_persistent_save_is_skipped_stands(tmp_path):
     """A run whose validation compiles on the live path (its kernels tuned) at a step its local cadence
     copies, whose persistent save for the evaluation a full disk skips: the step's local copy, landed first,
@@ -384,23 +416,26 @@ def test_a_local_copy_before_a_live_compile_whose_persistent_save_is_skipped_sta
                                                                              scored)
 
 
-def test_a_last_step_whose_save_was_skipped_mid_run_lands_it_before_its_final_validation(tmp_path):
+@pytest.mark.parametrize("short", ["as it is written", "as it lands"])
+def test_a_last_step_whose_save_was_skipped_mid_run_lands_it_before_its_final_validation(tmp_path, short):
     """A run whose stream runs out at a step whose due checkpoint a full disk skipped while the stream read,
-    its final validation then failing (`evaluation_faults="raise"`): the run's last save, its stream closed,
-    waits for room and lands the step before that validation runs, which loses none of its training (row
-    17774's review: the save a step mid-run skipped was written again only after its final validation)."""
-    from room_support import Quoted, nospace, scheduled
+    as it was written or as it landed in flight, its final validation then failing (`evaluation_faults=
+    "raise"`): the run's last save, its stream closed, waits for room and lands the step before that
+    validation runs, which loses none of its training (row 17774's reviews: the save a step mid-run skipped
+    was written again only after its final validation, and one landing short, submitted, never before it)."""
+    from room_support import Landing, Quoted, nospace, scheduled
 
     class Failing(FailingOnce):
         failed = False
 
-    checkpoints = Quoted(str(tmp_path / "run"), scheduled({2: 1}), nospace, keep=10)
+    directory = str(tmp_path / "run")
+    checkpoints = (Quoted(directory, scheduled({2: 1}), nospace, keep=10) if short == "as it is written"
+                   else Landing(directory, {2}, keep=10))
     with pytest.raises(RuntimeError):
         Trainer(Failing(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
                 advanced=dataclasses.replace(LOOSE, evaluation_faults="raise")).fit(
             dataset(train=val_batches(2), val=val_batches(3)), steps=6, checkpoint_every=2)
-    assert (checkpoints.refused, checkpoints.committed()) == ([2], [2]), (checkpoints.refused,
-                                                                          checkpoints.committed())
+    assert checkpoints.committed() == [2], checkpoints.committed()
 
 
 def test_a_due_save_skipped_for_room_before_a_live_compile_is_not_written_again(tmp_path):

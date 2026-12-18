@@ -2180,17 +2180,19 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        # A step's save a full disk skipped (`Checkpoints.written`) is not written again mid-run, where its
-        # stream still reads; at the run's end, its stream closed, it is its last, which waits for room,
-        # before anything there may fail (row 17774: a live evaluation's save wrote it again at once).
-        skipped = (run.train is not None and run.saved is not None
-                   and run.saved[0] == current != interval.last_saved)
-        unsaved = (interval.last_saved != current and not skipped) or (final and checkpoints.lost(current))
+        # A step's save a full disk skipped (`Checkpoints.written`) is not written again mid-run (row 17774: a
+        # live evaluation's save wrote it again at once). Once its stream has closed, a save of it that
+        # settled short of room, skipped or landing short in flight (`Checkpoints.lost`), is written again as
+        # the run's last, which waits for room, before anything there may fail (its review).
+        skipped = run.saved is not None and run.saved[0] == current != interval.last_saved
+        unsaved = ((interval.last_saved != current and not skipped)
+                   or (run.train is None and checkpoints.lost(current)))
         persistent = unsaved and (run.checkpoint_due or candidate or full
                                   or (final and plan.checkpoint_final))
         # A step whose local copy another save wrote (a resume's from that copy alone, the step's local
         # cadence's before its evaluation compiled on the live path) saved persistently writes that copy again
-        # as one save with it, the scores published for it either tier's (rows 16520, 17772).
+        # as one save with it, the scores published for it either tier's (rows 16520, 17772): whole, a best's
+        # of weights alone too, which the copy it replaces resumes from (its review).
         held = run.last_local_saved == current or (interval.resumable == current
                                                    and interval.last_saved != current)
         promoted = persistent and checkpoints.local_directory is not None and held
@@ -2205,8 +2207,8 @@ class Trainer(Generic[Loss, Effects]):
                 training_best=not plan.validation and not plan.best, run=run,
                 local=local, persistent=persistent, promoted=promoted,
                 provisional=not final and plan.evaluates,
-                weights_only=persistent and not run.checkpoint_due and not run.stopped and not full
-                and not (final and plan.checkpoint_final) and bool(winners)
+                weights_only=persistent and not promoted and not run.checkpoint_due and not run.stopped
+                and not full and not (final and plan.checkpoint_final) and bool(winners)
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
         if persistent:
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))

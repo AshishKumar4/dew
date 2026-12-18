@@ -103,10 +103,11 @@ def saved_checkpoint[L, E](
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
         if promoted:
-            # The local copy another save wrote is replaced only once its persistent partner landed: one
-            # skipped for room or landed short leaves the copy as it stood (row 17772's review).
+            # The local copy another save wrote is replaced only once its persistent partner landed whole, a
+            # step a resume continues from: one skipped for room, landed short, or of weights alone leaves the
+            # copy as it stood (row 17772's review).
             checkpoints.wait()
-            local = saved == [True] and not checkpoints.lost(step)
+            local = saved == [True] and not weights_only and not checkpoints.lost(step)
         if local:
             event = CheckpointRequested(str(checkpoints.local_directory), local=True)
             trainer._report(event, step,
