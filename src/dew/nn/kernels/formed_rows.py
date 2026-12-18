@@ -96,9 +96,10 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     last mapped outside it (`jax.vmap`), and sides of no row axis (one token's `[parts, width]` streams) one
     row, as a launch lays them. XLA's program of the sides as they lie, merging none of their axes
     (a mesh may split a stream's features apart from its parts, row 17621), each axis it reads a part at a
-    time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie, and
-    the streams' parts split again as they were (`_parts_placed`); `refused(why)` raised where a side follows
-    no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's parts."""
+    time whole where an Explicit mesh splits it (`_parts_whole`, row 17677), its features as they lie: the
+    streams' parts whole on each device, which a caller reduces over there and splits again after
+    (`parts_placed`, row 17727); `refused(why)` raised where a side follows no kind's axes, lies on none of
+    the rows at its kind's extents, or none holds a stream's parts."""
     if (mix := hook.fn) is None:
         raise refused("streams formed by no function")
     kinds, first = kinds_of(hook, refused), anchor(hook, refused)
@@ -121,12 +122,11 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
         formed = jax.vmap(formed)
     values = tuple(map(_parts_whole, hook.sides))
     # One row: a leading axis of one beside the sides' own placement, dropped from the streams formed.
-    streams = formed(*values) if lead else formed(*(value[None] for value in values))[0]
-    return _parts_placed(streams, hook.sides[first])
+    return formed(*values) if lead else formed(*(value[None] for value in values))[0]
 
 
-def _parts_placed(streams: jax.Array, held: Side) -> jax.Array:
-    """`streams`, formed of sides read a part whole (`_parts_whole`), their parts axis split again as `held`
+def parts_placed(streams: jax.Array, held: Side) -> jax.Array:
+    """`streams`, formed of sides read a part whole (`whole`), their parts axis split again as `held`
     (the side holding their parts) split it, as a launch's streams are each device's own parts
     (`_per_shard`'s kept parts): over each of its mesh axes, in their order, that no other axis of the
     streams took as their forming placed them (a branch's features split, say)."""
@@ -267,30 +267,28 @@ def layouts(stored_as: Sequence[Stored]) -> tuple[Tile, ...]:
     return tuple(map(layout, stored_as))
 
 
-def stored_dtypes(stored_as: Sequence[Stored], *, parted: bool, parts: int) -> tuple[tuple, tuple]:
+def stored_dtypes(stored_as: Sequence[Tile], *, parted: bool, parts: int) -> tuple[tuple, tuple]:
     """A hooked row launch's stored outputs as it writes them (each `Tile.written`): those it writes
     (`rows.reduce_rows`' `dtypes`), and each sum along the row (its `along`, `rows.Along`), its `parts` a row
     side by side in its own dtype."""
-    layouts = tuple(map(layout, stored_as))
-    return (tuple(each.written(parted, parts) for each in layouts if not each.along),
-            tuple(each.written(parted, parts) for each in layouts if each.along))
+    return (tuple(each.written(parted, parts) for each in stored_as if not each.along),
+            tuple(each.written(parted, parts) for each in stored_as if each.along))
 
 
-def laid_outputs(made: tuple, stored_as: Sequence[Stored]) -> tuple[list, list]:
+def laid_outputs(made: tuple, stored_as: Sequence[Tile]) -> tuple[list, list]:
     """A hook's outputs at a tile (`made`, each a tuple of its tiles a part) as the launch writes them
     (`Tile.laid`): those it stores, and the summands it sums along the row, in their order."""
-    layouts = tuple(map(layout, stored_as))
-    stored = [each.laid(tiles) for tiles, each in zip(made, layouts, strict=True) if not each.along]
-    summed = [tile for tiles, each in zip(made, layouts, strict=True) if each.along
+    stored = [each.laid(tiles) for tiles, each in zip(made, stored_as, strict=True) if not each.along]
+    summed = [tile for tiles, each in zip(made, stored_as, strict=True) if each.along
               for tile in each.laid(tiles)]
     return stored, summed
 
 
-def stored_outputs(written: Sequence, summed: Sequence, stored_as: Sequence[Stored]) -> tuple:
+def stored_outputs(written: Sequence, summed: Sequence, stored_as: Sequence[Tile]) -> tuple:
     """A hooked launch's outputs in `stored_as`' order: each written one (`written`) and each sum along the
     row (its parts' sums, `[rows, parts]` in its dtype, `summed`), each as the launch wrote it."""
     outputs, sums = iter(written), iter(summed)
-    return tuple(next(sums) if layout(each).along else next(outputs) for each in stored_as)
+    return tuple(next(sums) if each.along else next(outputs) for each in stored_as)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -349,7 +347,7 @@ def streams_consumed(cotangent, parted: bool, dstreams: tuple, held: tuple, dtyp
     return tuple(tuple(made) for made in zip(*each_stream, strict=True))
 
 
-def hook_dtypes(cotangent, sides: tuple, stored_as: tuple[Stored, ...], side_parts: tuple[str | None, ...], *,
+def hook_dtypes(cotangent, sides: tuple, stored_as: tuple[Tile, ...], side_parts: tuple[str | None, ...], *,
                 collapsed: bool) -> tuple[tuple[str, ...], str | None, bool]:
     """A norm reverse's cotangent hook's side dtypes, the dtype its consumers read the cotangent in
     (`Cotangent`'s, its op holding it prepared: `tuning.KernelOp.prepared`) and whether it takes every
@@ -364,7 +362,7 @@ def hook_dtypes(cotangent, sides: tuple, stored_as: tuple[Stored, ...], side_par
     parted = stated is not None and bool(stated.kinds)
     if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
             len(sides) != len(side_dtypes)) or len(side_parts) != (len(sides) if collapsed else 0) or (
-            parted and not collapsed) or not (parted or not any(layout(each).reduced for each in stored_as)):
+            parted and not collapsed) or not (parted or not any(each.reduced for each in stored_as)):
         raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
                          f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
                          f"hook {cotangent}")
@@ -420,9 +418,15 @@ def traced(value) -> str | None:
     if value is None or isinstance(value, str):
         return value
     made = taken(value)
+    return "formed:" + tuning.program(made, *tile_reads(made))
+
+
+def tile_reads(made: Formed) -> tuple:
+    """`made`'s launch's reads at a `[2, 3]` tile, abstract (`reads`), fp32 as the row engine reads its
+    sources: what its picks key it at (`traced`) and its streams' dtype is read from (`formed_sides`)."""
     kinds = [made.kinds[at] for at in made.order]
     count = sum(operands(kind, made.parts) for kind in kinds)
-    return "formed:" + tuning.program(made, *reads(kinds, made.parts, (2, 3), (jnp.float32,) * count))
+    return reads(kinds, made.parts, (2, 3), (jnp.float32,) * count)
 
 
 def anchor(hook: Hook, refused: Callable[[str], Exception]) -> int:
@@ -455,10 +459,7 @@ def formed_sides(hook: Hook, lead: tuple[int, ...], parts: int,
     formed = Formed(hook.fn, kinds, tuple(jnp.dtype(side.value.dtype).name for side in hook.sides), "float32",
                     parts, first)
     operands_laid = tuple(each for at in formed.order for each in groups[at])
-    # The streams' dtype as the mix forms them on a launch's tiles (`whole`'s, its one reading of the sides).
-    def streams(*values):
-        return whole(Hook(hook.fn, tuple(Side(value, side.axes) for value, side in zip(values, hook.sides,
-                                                                                     strict=True))), refused)
-
-    dtype = jax.eval_shape(streams, *(side.value for side in hook.sides)).dtype
+    # The streams' dtype as the mix forms them on a launch's tiles: its abstract reads (`tile_reads`).
+    tiles = jax.eval_shape(formed, *tile_reads(formed))
+    dtype = jnp.result_type(*(tile.dtype for tile in tiles))
     return dataclasses.replace(formed, dtype=jnp.dtype(dtype).name), operands_laid

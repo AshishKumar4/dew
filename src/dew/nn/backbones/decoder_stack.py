@@ -47,7 +47,16 @@ from ..inspection import counted, current_component, current_positions, watched_
 from ..kernels import generation
 from ..kv_cache import STAGED, cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
-from ..pass_rules import SAMPLERS, WALKS, PassRule, ResidualReads, TimeReads, Walk
+from ..pass_rules import (
+    SAMPLERS,
+    WALKS,
+    PassRule,
+    ResidualReads,
+    TimeReads,
+    Walk,
+    answers_refined,
+    residual_reads,
+)
 from ..residuals import RESIDUALS, with_gathered
 from ..scoped import applied_in_scope
 from ..sharding import (
@@ -477,15 +486,15 @@ class Loop:
         """The rows of a looped router's pass deltas (`router_deltas`): its rule's (`ResidualReads`' read
         rows), else one a later pass of the count it is made at (`router_passes`, which a run's count of
         passes holds); a later pass past them reads the last."""
-        if isinstance(self.rule, ResidualReads):
-            return self.rule.read_at.rows
+        if (reads := residual_reads(self)) is not None:
+            return reads.read_at.rows
         return self.router_passes or 1
 
     def router_weights(self, step) -> jax.Array | None:
         """Later pass `step`'s (from 1, static or traced) weights over a plain loop's router rows
         (`router_rows`): the one-hot of its row, the last for a pass past them; None where its routers keep no
         change (`router_deltas`), or its residual reads' rows weigh them (`looping._read_pass`)."""
-        if not self.router_deltas or isinstance(self.rule, ResidualReads):
+        if not self.router_deltas or residual_reads(self) is not None:
             return None
         return jax.nn.one_hot(jnp.minimum(jnp.asarray(step) - 1, self.router_rows - 1), self.router_rows,
                               dtype=jnp.float32)
@@ -601,7 +610,7 @@ class Loop:
     def _hold_router_passes(self) -> None:
         """Fix a plain loop's routers' rows at the count it is made at (`router_passes`), whatever count a run
         later sets, refusing fewer than one."""
-        if self.router_deltas and not isinstance(self.rule, ResidualReads) and self.router_passes is None:
+        if self.router_deltas and residual_reads(self) is None and self.router_passes is None:
             object.__setattr__(self, "router_passes", max(1, (self.horizon or self.steps) - 1))
         if self.router_passes is not None and self.router_passes < 1:
             raise ValueError("a loop's routers keep a row for at least one later pass, got "
@@ -645,13 +654,12 @@ class Loop:
             raise ValueError(f"a θ's starting value is an implicit loop's (implicit), within float32's "
                              f"range, θ's storage, got theta_init={self.theta_init} with "
                              f"implicit={self.implicit}")
-        if isinstance(self.rule, ResidualReads):
+        if residual_reads(self) is not None:
             self._check_residual_reads()
         elif self.rule is not None and not self.implicit:
             raise ValueError(f"a later pass's rule ({type(self.rule).__name__}) replaces an implicit loop's "
                              "θ-method: it takes implicit")
-        if self.sampler != "fixed" and not (isinstance(self.rule, ResidualReads)
-                                            and isinstance(self.rule.read_at, TimeReads)):
+        if self.sampler != "fixed" and not answers_refined(self):
             raise ValueError(f"the {self.sampler!r} sampler reads its evaluations at times between the "
                              "knots: a loop of residual reads by time (ResidualReads(read_at=TimeReads()))")
         if self.theta_passes is not None and self.steps > self.theta_passes:
@@ -693,8 +701,8 @@ class Loop:
         state, several blocks, a shared cache or an exit threshold (which skip an evaluation's cache),
         more passes than its reads by pass hold, a sampler its reads by pass have no times for, and exits
         where its evaluations are steps of an integration."""
-        rule = self.rule
-        assert isinstance(rule, ResidualReads)
+        rule = residual_reads(self)
+        assert rule is not None
         if (self.step_norm or self.reinject or self.implicit or self.euler or self.messages is not None
                 or self.blocks is not None or self.theta_passes is not None):
             raise ValueError("a residual-read loop starts every later evaluation from the block's input and "
@@ -716,7 +724,7 @@ class Loop:
         if self.walk.integrates and self.exiting:
             raise ValueError(f"under the {self.sampler!r} sampler an evaluation is a step of an integration, "
                              "no estimate: only the last exits, so it takes no exits and no exit_gate")
-        if self.walk.integrates and isinstance(self.rule, ResidualReads) and self.rule.core_read:
+        if self.walk.integrates and (reads := residual_reads(self)) is not None and reads.core_read:
             raise ValueError(f"under the {self.sampler!r} sampler the coda reads the block's input plus the "
                              "integration's endpoint, no pass's output: it takes no core read (core_read)")
 

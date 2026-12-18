@@ -867,7 +867,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
                   formed_sides: tuple = (), *, row_block: int, programs: int, warps: int, offset: bool,
                   stored, after_cast: bool, inverse_rounded: bool, activation: str, weight_first: bool,
                   epilogue, interpret: bool, gate_first: bool = False, rounded: bool = False, cotangent=None,
-                  stored_as: tuple[formed_rows.Stored, ...] = (), side_parts: tuple[str | None, ...] = (),
+                  stored_as: tuple[formed_rows.Tile, ...] = (), side_parts: tuple[str | None, ...] = (),
                   formed: formed_rows.Formed | None = None) -> tuple:
     """The norm's reverse over `[rows, width]` as one row reduction (`rows.reduce_rows`, at the forward's mean
     squares): each row's reduction for its input's cotangent, then the input's cotangent with the stream's own
@@ -1167,6 +1167,13 @@ class RmsBackward(_Relieved):
 
     HOOKS: ClassVar[tuple[str, ...]] = ('epilogue', 'cotangent', 'formed')
 
+    def bind(self, *args, **kwargs):
+        # Its outputs' layouts stated once, before its launch is keyed (`formed_rows.layouts`): a dtype and
+        # its `Tile` one launch, which every reader past the binding takes as stated (rows 17678, 17728).
+        bound = super().bind(*args, **kwargs)
+        stored = formed_rows.layouts(bound.arguments.get('stored_as') or ())
+        return type(bound)(bound.op, {**bound.arguments, 'stored_as': stored}) if stored else bound
+
     def traced(self, name: str, value) -> str | None:
         return (formed_rows.traced_cotangent(value) if name == 'cotangent'
                 else formed_rows.traced(value) if name == 'formed' else _traced_epilogue(value))
@@ -1213,16 +1220,17 @@ class RmsBackward(_Relieved):
                 # The walk's one wave, which it derives from the registers and shared memory it holds
                 # (`rows._wave`); a pinned or measured count it launches as stated.
                 return ReverseConfig(1, None, 4)
-        # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
-        # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
-        # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
-        # whose share is a fraction of four (no shift by a negative count). A gated one's twice as many: its
-        # gate's input and cotangent held beside the norm's, four warps' threads held a linear attention's
-        # 128-wide gated rows' reverse, sixteen a program, past 128 registers on an H100 and a B300 (two CTAs
-        # of four warps a multiprocessor, an eighth of its warps), eight's within them (two of eight). An
-        # ungated one-row launch's programs those its multiprocessors hold (`_resident`), whatever width the
-        # walk refuses.
-        share = (4 if ungated else 8) * block * width / ROW_ELEMENTS
+        # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of the elements its tile holds (a row
+        # padded to a power of two, every element of which a thread holds whatever the mask: a 2560-wide
+        # row's tile a 4096-wide one's, a gated 80-wide one's a 128-wide one's), the nearest power of two,
+        # from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at 255 registers,
+        # eight held it in 165 (row 16057); four a narrow one's, whose share is a fraction of four (no shift
+        # by a negative count). A gated one's twice as many: its gate's input and cotangent held beside the
+        # norm's, four warps' threads held a linear attention's 128-wide gated rows' reverse, sixteen a
+        # program, past 128 registers on an H100 and a B300 (two CTAs of four warps a multiprocessor, an
+        # eighth of its warps), eight's within them (two of eight). An ungated one-row launch's programs those
+        # its multiprocessors hold (`_resident`), whatever width the walk refuses.
+        share = (4 if ungated else 8) * block * pl.next_power_of_2(width) / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
         if block == 1 and ungated:
             programs = _resident(programs, warps, period, target)
@@ -1324,8 +1332,7 @@ def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, br
         None, sides, offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
         inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
         weight_first=norm.weight_first, epilogue=_logical(norm, stream.shape).epilogue,
-        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent,
-        stored_as=formed_rows.layouts(stored_as))
+        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as))
     # The programs' sums summed over programs, a periodic weight's each of its rows'.
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale,
@@ -1378,6 +1385,9 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
     none written or read whole, and the cotangent is the formed streams' (the caller's pullback of `formed`
     takes it to its sides)."""
     x, formed_sides, made, shape = _collapsed_rows(streams, pre, formed)
+    # Its outputs' layouts (`formed_rows.layouts`), as its launch's binding states them, which its outputs'
+    # logical shapes read.
+    stored = formed_rows.layouts(stored_as)
     *lead, parts, width = shape
     rows = math.prod(lead)
     refused = _refused("cotangent_side")
@@ -1412,12 +1422,12 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         formed_sides, offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
         inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
         weight_first=norm.weight_first, epilogue=_logical(norm, (*lead, width)).epilogue,
-        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent,
-        stored_as=formed_rows.layouts(stored_as), side_parts=roles, formed=made)
+        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=stored,
+        side_parts=roles, formed=made)
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (None if dstreams is None else dstreams.reshape(shape), dpre.reshape(pre.shape), dscale,
-            tuple(out.reshape(formed_rows.layout(each).logical(tuple(lead), parts, width))
-                  for out, each in zip(fused[0], stored_as, strict=True)) if fused else ())
+            tuple(out.reshape(each.logical(tuple(lead), parts, width))
+                  for out, each in zip(fused[0], stored, strict=True)) if fused else ())
 
 
 def _cotangent(value):
@@ -1659,9 +1669,11 @@ def _written_statistics(formed: Hook, at: int, out, *, kernel: str, interpret: b
     out = jnp.dtype(out)
     if kernel == 'xla':
         # The sides read on their own axes (`formed_rows.whole`): a mesh may split the streams' features,
-        # which a launch's operands merge with their parts (row 17621).
+        # which a launch's operands merge with their parts (row 17621). The squares summed over each token's
+        # parts where they are whole, the streams' parts split again after (row 17727).
         streams = formed_rows.whole(formed, _refused("formed_side")).astype(out)
-        return streams, jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(-2, -1))
+        squares = jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(-2, -1))
+        return formed_rows.parts_placed(streams, formed.sides[at]), squares
     *lead, parts, width = formed.sides[at].value.shape
     made, laid = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
     streams, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)

@@ -73,7 +73,7 @@ from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
 from ..ngpt import NGPT
 from ..norms import NormSite
-from ..pass_rules import PassRule, read_modules, relaying, taps_read
+from ..pass_rules import PassRule, read_modules, relaying, residual_reads, taps_read
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
 from ..protocols import (
@@ -120,7 +120,7 @@ from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
 from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
-from .looping import refined, residual_reads, run_loop, walks_fixed
+from .looping import refined, run_loop, walks_fixed
 
 _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""

@@ -308,13 +308,6 @@ class _ScaleLoaded(_Mosaic):
                  - resources.shared_bytes(family, scope(config.stages)))
         return step_scales.within(planned, spare, config, pricing.tile_columns(config, family))
 
-    def _stated(self, ba, config: tiling.Tiles, target) -> dict:
-        # Its scale loads planned once, as its allocations planned them (`_scale_loads`).
-        ran, tile = self._ran(ba, config, target)
-        with generation.as_target(target):
-            loads = self._scale_loads(ran, tile, self.launch_family(ran, tile, target))
-        return {**super()._stated(ba, config, target), 'scale_loads': loads}
-
     def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
         from .templates.gemm import pricing, step_scales
 

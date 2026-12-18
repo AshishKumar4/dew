@@ -338,16 +338,18 @@ def test_a_row_wider_than_a_ctas_shared_memory_reduces_over_a_pair(chip):
     assert paired and ctas <= multiprocessors, (ctas, multiprocessors)
 
     # Emission counts both CTAs' halves of every row a pair walks, its rows many trips a pair: the pair's
-    # arithmetic, a step's times the steps, twice that of the same rows half as wide, which one CTA walks,
-    # never the once a pair's step counted alone gives (row 17654).
+    # arithmetic an element, a step's times the steps over the row's elements, that of the same rows half as
+    # wide, which one CTA walks, within the pair's exchange of its halves' sums (about a hundredth); never
+    # half of it, the once a pair's step counted alone gives (row 17654), nor twice it.
     def counted(width: int) -> float:
         with generation.assumed(chip):
             rows = 8 * generation.gpu_target().multiprocessors
             traced = launches.priced_trace(_totaled, jax.ShapeDtypeStruct((rows, width), jnp.float32))
             (_, launched), = emission.launched_kernels(traced.jaxpr) or ()
-        return launched.work.operations + launched.work.flops
+        return (launched.work.operations + launched.work.flops) / (rows * width)
 
-    assert counted(65536) >= 1.5 * counted(32768), (counted(65536), counted(32768))
+    paired_element, alone_element = counted(65536), counted(32768)
+    assert alone_element <= paired_element <= 1.1 * alone_element, (paired_element, alone_element)
 
 
 @pytest.mark.parametrize("chip", ["sm90", "sm100"])
