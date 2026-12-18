@@ -198,8 +198,8 @@ def test_the_conv_pullback_sums_its_taps_as_its_primals_forms():
     segments = documents(1, 700)
 
     def pieces(x, weights, shift):
-        return kernel_conv(x, weights, True, shift, valid=None, segments=segments, parts=parts,
-                           dtype=jnp.float32)
+        return kernel_conv(x, weights, activation=True, shift=shift, valid=None, segments=segments,
+                           parts=parts, dtype=jnp.float32)
 
     assert_pulled_as_formed(pulled_across_forms(pieces, (x, weights, shift),
                                                 cotangents(x, parts, jnp.float32)))
