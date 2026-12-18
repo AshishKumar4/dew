@@ -276,36 +276,56 @@ def _pack_traced_region(fn, avals, target):
     return reg, roots, leaves, params, lits, exp, nodes, seeds, root_bindings
 
 
-def _assert_gil_detach_overlap(job, admitted, target):
+def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
+    import os
     import threading
 
-    started = threading.Event()
+    store_root = tmp_path / "gil_detach_verdicts"
+    verdicts_dir = store_root / stored.VERDICTS
     done = threading.Event()
+    worker_out: list[dict[str, object]] = []
     worker_errors: list[BaseException] = []
     nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
 
-    def _bg_saturate() -> None:
+    def _bg_exact_extract() -> None:
         try:
-            started.set()
-            for _ in range(16):
+            worker_out.append(
                 _rime.native_algebra_saturate_and_extract(
                     nodes, seeds, root_bindings, eqs, depth, admitted, target, "fused",
-                    leaves, params, root_name="main", literals=lits, expected_roots=exp,
+                    leaves, params, root_name="main", exact=True, exact_step_budget=0,
+                    also_extract_stable=True, literals=lits, expected_roots=exp,
+                    verdict_writable_dir=str(store_root),
                 )
+            )
         except BaseException as exc:
             worker_errors.append(exc)
         finally:
             done.set()
 
-    worker = threading.Thread(target=_bg_saturate)
+    worker = threading.Thread(target=_bg_exact_extract)
     worker.start()
-    assert started.wait(timeout=5.0)
-    fg_ticks = 0
+    observed_counts: set[int] = set()
     while not done.is_set():
-        fg_ticks += 1
-    worker.join(timeout=30.0)
+        try:
+            with os.scandir(verdicts_dir) as entries:
+                count = sum(1 for entry in entries if entry.name.endswith(".bin"))
+        except FileNotFoundError:
+            count = 0
+        observed_counts.add(count)
+    worker.join(timeout=60.0)
     assert not worker_errors, worker_errors
-    assert fg_ticks > 0
+    assert len(worker_out) == 1
+    out = worker_out[0]
+    assert decode_checked_dag(out["dag"]) is not None
+    final_bins = sorted(verdicts_dir.glob("*.bin"))
+    total_verdicts = len(final_bins)
+    assert total_verdicts >= 2
+    assert out["verdict_telemetry"]["solved"] == total_verdicts
+    # Observing `0 < c < total_verdicts` is impossible unless this single native call released
+    # the GIL between publishing earlier and later verdicts inside the extraction.
+    assert any(0 < c < total_verdicts for c in observed_counts), (
+        f"foreground thread never ran mid-extraction: observed={sorted(observed_counts)}, total={total_verdicts}"
+    )
 
 
 def _z3_answer(script: str) -> z3.CheckSatResult:
@@ -1018,7 +1038,7 @@ def _assert_native_scan_and_session(target) -> None:
         assert sess.node_count() > 0
 
 
-def test_native_egraph_end_to_end_pipeline_and_gil_detach():
+def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     """End-to-end behavioral verification of native `TypedJobBuilder`, `RimeNativeSession`,
     `decode_checked_dag`, scan token/chunk derivation, unified lossless-cast table, and GIL detach."""
     target = setting.target("sm90")
@@ -1089,7 +1109,7 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
     ) == [True, False]
 
     _assert_native_scan_and_session(target)
-    _assert_gil_detach_overlap(built_jobs[1], admitted, target)
+    _assert_gil_detach_overlap(built_jobs[2], admitted, target, tmp_path)
 
 
 def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:

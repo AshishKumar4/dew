@@ -15,7 +15,7 @@
 
 mod session;
 
-pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices};
+pub use session::{MilpSession, ResolvedMilpChoices};
 
 use std::path::{Path, PathBuf};
 
@@ -55,28 +55,6 @@ pub struct MilpProblem {
     pub integrality: Vec<u8>,
     pub var_lower: Vec<f64>,
     pub var_upper: Vec<f64>,
-}
-
-impl MilpProblem {
-    /// Converts a [`MilpStepProblem`] into a typed [`MilpProblem`] with compact `u8` integrality.
-    pub fn from_step(step: &MilpStepProblem) -> Self {
-        Self {
-            width: step.width,
-            cost_vec: step.cost_vec.clone(),
-            row_data: step.row_data.clone(),
-            row_indices: step.row_indices.clone(),
-            row_indptr: step.row_indptr.clone(),
-            row_lower: step.row_lower.clone(),
-            row_upper: step.row_upper.clone(),
-            integrality: step
-                .integrality
-                .iter()
-                .map(|&v| if v >= 0.5 { 1u8 } else { 0u8 })
-                .collect(),
-            var_lower: step.var_lower.clone(),
-            var_upper: step.var_upper.clone(),
-        }
-    }
 }
 
 /// Untrusted primal + optional dual proposal returned by a [`MilpOracle`] or verdict cache.
@@ -392,16 +370,25 @@ impl MilpSession {
         options: &[(String, MilpOptionValue)],
         cache: Option<&dyn VerdictCache>,
     ) -> Result<VerdictTelemetry, AlgebraError> {
-        let identity = oracle.identity(options).map_err(map_milp_error)?;
+        let identity = match cache {
+            Some(_) => Some(oracle.identity(options).map_err(map_milp_error)?),
+            None => None,
+        };
         let mut telemetry = VerdictTelemetry::default();
 
         while let Some(step) = self.next_step()? {
-            let problem = MilpProblem::from_step(&step);
-            let key = verdict_cache_key(&problem, &identity);
+            let cached_probe = match (cache, identity.as_ref()) {
+                (Some(store), Some(id)) => {
+                    let key = verdict_cache_key(step, id);
+                    let lookup = store.read(&key, step.width);
+                    Some((store, key, lookup))
+                }
+                _ => None,
+            };
 
             let mut refused_cached = false;
-            if let Some(store) = cache {
-                match store.read(&key, problem.width) {
+            if let Some((_, _, lookup)) = &cached_probe {
+                match lookup {
                     VerdictLookup::Held(cached) => {
                         if self
                             .submit_solution(
@@ -431,9 +418,16 @@ impl MilpSession {
                 telemetry.solved += 1;
             }
 
-            let fresh = oracle.solve(&problem, options).map_err(map_milp_error)?;
+            let fresh = {
+                let Some(problem) = self.pending_step() else {
+                    return Err(AlgebraError::InvalidConfig(
+                        "MILP session missing pending step after cache miss/refusal".to_owned(),
+                    ));
+                };
+                oracle.solve(problem, options).map_err(map_milp_error)?
+            };
             self.submit_solution(fresh.objective, &fresh.col_values, fresh.dual_bound)?;
-            if let Some(store) = cache {
+            if let Some((store, key, _)) = cached_probe {
                 store.write(&key, &fresh);
             }
         }
@@ -506,6 +500,7 @@ mod tests {
     /// Minimal exact brute-force oracle for small synthetic 2-node extraction MILPs in unit tests.
     struct SmallExactOracle {
         calls: RefCell<usize>,
+        identity_calls: RefCell<usize>,
         poison_solve: bool,
     }
 
@@ -513,6 +508,7 @@ mod tests {
         fn new(poison_solve: bool) -> Self {
             Self {
                 calls: RefCell::new(0),
+                identity_calls: RefCell::new(0),
                 poison_solve,
             }
         }
@@ -523,6 +519,7 @@ mod tests {
             &self,
             options: &[(String, MilpOptionValue)],
         ) -> Result<MilpSolverIdentity, MilpError> {
+            *self.identity_calls.borrow_mut() += 1;
             Ok(MilpSolverIdentity {
                 solver_name: "small-exact-test",
                 major: 1,
@@ -767,16 +764,31 @@ mod tests {
         let cache = MemoryVerdictCache::new();
         let oracle = SmallExactOracle::new(false);
 
-        // 1. Fresh solve populates cache.
+        // 0. Uncached solve skips solver identity queries and verdict key hashing completely.
+        let mut s0 = build_two_leaf_session();
+        let (res0, tel0) = s0
+            .solve_choices_with_oracle(&oracle, &[], None)
+            .expect("uncached solve");
+        assert!(tel0.solved >= 1 && tel0.held == 0 && tel0.refused == 0);
+        assert_eq!(*oracle.identity_calls.borrow(), 0);
+        assert_eq!(*oracle.calls.borrow(), tel0.solved);
+        assert!(res0.certified_global);
+
+        // 1. Fresh cached solve queries identity once and populates cache.
+        let calls_after_uncached = *oracle.calls.borrow();
         let mut s1 = build_two_leaf_session();
         let (res1, tel1) = s1
             .solve_choices_with_oracle(&oracle, &[], Some(&cache))
             .expect("fresh solve");
-        assert!(tel1.solved >= 1 && tel1.held == 0 && tel1.refused == 0);
-        assert_eq!(*oracle.calls.borrow(), tel1.solved);
+        assert_eq!(tel1.solved, tel0.solved);
+        assert!(tel1.held == 0 && tel1.refused == 0);
+        assert_eq!(*oracle.identity_calls.borrow(), 1);
+        assert_eq!(*oracle.calls.borrow(), calls_after_uncached + tel1.solved);
         assert!(res1.certified_global);
+        assert_eq!(res1.chosen_by_class, res0.chosen_by_class);
+        assert_eq!(res1.total_cost, res0.total_cost);
 
-        // 2. Identical second solve hits cache with zero oracle invocations.
+        // 2. Identical second solve hits cache with zero oracle invocations and identical checked DAG.
         let calls_before = *oracle.calls.borrow();
         let mut s2 = build_two_leaf_session();
         let (res2, tel2) = s2
@@ -786,6 +798,8 @@ mod tests {
         assert_eq!(tel2.held, tel1.solved);
         assert_eq!(tel2.solved, 0);
         assert_eq!(tel2.refused, 0);
+        assert_eq!(res2.chosen_by_class, res1.chosen_by_class);
+        assert_eq!(res2.total_cost, res1.total_cost);
         assert_eq!(res2.total_work.flops, res1.total_work.flops);
 
         // 3. Poison every cached entry with an infeasible all-zero primal vector:
@@ -808,6 +822,8 @@ mod tests {
             .expect("refused poisoned cache must recover via fresh solve");
         assert_eq!(tel3.refused, tel1.solved);
         assert_eq!(tel3.held, 0);
+        assert_eq!(res3.chosen_by_class, res1.chosen_by_class);
+        assert_eq!(res3.total_cost, res1.total_cost);
         assert_eq!(res3.total_work.flops, res1.total_work.flops);
 
         // 4. Poisoned oracle itself MUST fail loudly and never silently accept infeasible output.
@@ -817,5 +833,6 @@ mod tests {
             s4.solve_choices_with_oracle(&bad_oracle, &[], None).is_err(),
             "infeasible oracle proposal must fail loudly"
         );
+        assert_eq!(*bad_oracle.identity_calls.borrow(), 0);
     }
 }

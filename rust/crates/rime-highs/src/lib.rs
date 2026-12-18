@@ -10,6 +10,8 @@
 //!   `MilpProposal` as an untrusted primal/dual witness and verifies primal feasibility and
 //!   exact canonical cost before acceptance.
 
+#[cfg(test)]
+mod archive;
 mod ffi;
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
@@ -493,10 +495,8 @@ impl MilpOracle for HighsOracle {
         }
 
         let mut col_values = vec![0.0_f64; problem.width];
-        let mut col_dual = vec![0.0_f64; problem.width];
-        let mut row_value = vec![0.0_f64; problem.row_lower.len()];
-        let mut row_dual = vec![0.0_f64; problem.row_lower.len()];
-        // SAFETY: output buffers match `num_col` and `num_row` exactly.
+        // SAFETY: `col_values` matches `num_col` exactly; HiGHS `Highs_getSolution` checks each
+        // output pointer for NULL before writing, so unused dual and row-activity arrays stay NULL.
         let sol_rc = unsafe {
             Highs_getSolution(
                 handle.ptr,
@@ -505,21 +505,9 @@ impl MilpOracle for HighsOracle {
                 } else {
                     std::ptr::null_mut()
                 },
-                if problem.width > 0 {
-                    col_dual.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
-                if !row_value.is_empty() {
-                    row_value.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
-                if !row_dual.is_empty() {
-                    row_dual.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         if !HighsHandle::status_ok(sol_rc) {
@@ -693,5 +681,127 @@ mod tests {
             .expect("tight solve optimal");
         assert!((prop.objective - 2.0).abs() < 1e-9);
         assert!((prop.dual_bound.expect("dual bound") - 2.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn verified_archive_cache_rejects_mutated_cpp_and_ignores_legacy_unpacked_dir() {
+        use std::fs;
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("rime_highs_archive_auth_{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let stage_good = base.join("stage_good");
+        let stage_bad = base.join("stage_bad");
+        let cache_root = base.join("cache");
+        let out_cold = base.join("out_cold");
+        let out_warm = base.join("out_warm");
+        let out_tampered = base.join("out_tampered");
+        let top_dir = "HiGHS-testpin";
+        let commit = "testpin";
+
+        let build_tar = |stage: &std::path::Path, cpp_body: &str, archive_out: &std::path::Path| {
+            let root = stage.join(top_dir);
+            fs::create_dir_all(root.join("src/interfaces")).unwrap();
+            fs::write(root.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.15)\n").unwrap();
+            fs::write(root.join("LICENSE.txt"), "MIT License\n").unwrap();
+            fs::write(root.join("src/interfaces/highs_c_api.cpp"), cpp_body).unwrap();
+            let status = Command::new("tar")
+                .arg("-czf")
+                .arg(archive_out)
+                .arg("-C")
+                .arg(stage)
+                .arg(top_dir)
+                .status()
+                .expect("tar must run");
+            assert!(status.success(), "tar failed: {status}");
+        };
+
+        let good_tar = base.join("good.tar.gz");
+        let bad_tar = base.join("bad.tar.gz");
+        build_tar(&stage_good, "// authentic HiGHS source\n", &good_tar);
+        // Same LICENSE.txt, 1-byte different non-license C++ source.
+        build_tar(&stage_bad, "// tampered HiGHS source!\n", &bad_tar);
+
+        let good_bytes = fs::read(&good_tar).unwrap();
+        let expected_sha = archive::sha256_hex(&good_bytes);
+        assert_ne!(expected_sha, archive::sha256_hex(&fs::read(&bad_tar).unwrap()));
+
+        // Pre-plant a tampered legacy unpacked directory + `.rime_ready` marker under `cache_root`.
+        let legacy_dir = cache_root.join(top_dir);
+        fs::create_dir_all(legacy_dir.join("src/interfaces")).unwrap();
+        fs::write(legacy_dir.join("CMakeLists.txt"), "legacy\n").unwrap();
+        fs::write(legacy_dir.join(".rime_ready"), b"ok\n").unwrap();
+        fs::write(legacy_dir.join("src/interfaces/highs_c_api.cpp"), "// legacy tampered!\n").unwrap();
+
+        // 1. Cold fetch verifies archive, caches `.tar.gz`, ignores legacy unpacked dir, extracts into `$OUT_DIR/highs-src`.
+        let mut fetches = 0usize;
+        let (cached_path, cold_src) = archive::resolve_verified_archive(
+            &cache_root,
+            &out_cold,
+            commit,
+            top_dir,
+            &expected_sha,
+            |dst| {
+                fetches += 1;
+                fs::copy(&good_tar, dst).map(|_| ()).map_err(|e| e.to_string())
+            },
+        )
+        .expect("cold archive resolution");
+        assert_eq!(fetches, 1);
+        assert_eq!(cold_src, out_cold.join("highs-src"));
+        assert_eq!(
+            fs::read_to_string(cold_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            "// authentic HiGHS source\n"
+        );
+
+        // 2. Warm build re-verifies cached `.tar.gz` without fetching and extracts cleanly into new `$OUT_DIR/highs-src`.
+        let (_, warm_src) = archive::resolve_verified_archive(
+            &cache_root,
+            &out_warm,
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("warm build must not refetch".to_owned()),
+        )
+        .expect("warm archive resolution");
+        assert_eq!(
+            fs::read_to_string(warm_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            "// authentic HiGHS source\n"
+        );
+
+        // 3. Tampering cached `.tar.gz` with mutated C++ source (identical LICENSE.txt) is refused
+        //    loudly BEFORE extraction so mutated bytes can never compile under the pin.
+        fs::copy(&bad_tar, &cached_path).unwrap();
+        let err = archive::resolve_verified_archive(
+            &cache_root,
+            &out_tampered,
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("tampered cache must refuse loudly, not silently refetch".to_owned()),
+        )
+        .expect_err("tampered cached archive must fail SHA-256 verification");
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+        assert!(!out_tampered.join("highs-src").exists());
+
+        // 4. Symlink at the cached archive slot is refused even if it points to the authentic tarball.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&cached_path).unwrap();
+            std::os::unix::fs::symlink(&good_tar, &cached_path).unwrap();
+            let err = archive::resolve_verified_archive(
+                &cache_root,
+                &out_tampered,
+                commit,
+                top_dir,
+                &expected_sha,
+                |_| Err("symlink must refuse loudly, not refetch".to_owned()),
+            )
+            .expect_err("symlinked cached archive must be rejected");
+            assert!(err.contains("regular file"), "unexpected error: {err}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
