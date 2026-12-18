@@ -521,9 +521,10 @@ def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     head of another size than its id's tokens, or an id of no mass holding a probability, is refused. A pack
     of none but sessions its truncation masks keeps the heads' columns, of no mass, as a trainable pack's of
     the same shapes (row 17700: it dropped them, and score centering refused the batch). A pack under score
-    centering (`centered`) whose trained call recorded no head is refused, the masked session's heads beside
-    it giving the columns or not, as its ids would read heads of no mass (row 17775: the masked session's
-    heads alone gave the trained ids empty heads, and centering corrected none of them)."""
+    centering (`centered`) whose trained call recorded no head, or heads of absent entries alone, is refused,
+    the masked session's heads beside it giving the columns or not, as its ids would read heads of no mass
+    (row 17775: the masked session's heads alone gave the trained ids empty heads, and centering corrected
+    none of them)."""
     from dew.objectives.rl.sessions import Call, Session, Status, pack
 
     heads = ((3, 5, -1), (7, 2, 1))
@@ -545,7 +546,10 @@ def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
                        Status.COMPLETED, 1.0)
     assert set(pack([truncated], 8, rows=1, centered=True)) == set(masked)
     assert set(pack([truncated, headless], 8, rows=2)) >= {HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY}
-    for sessions in ([truncated, headless], [headless]):
+    absent = ((-1, -1, -1), (-1, -1, -1))
+    massless = Session("t", "g", 0, 2, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, head_ids=absent,
+                                             head_log_probs=((-np.inf,) * 3,) * 2),), Status.COMPLETED, 1.0)
+    for sessions in ([truncated, headless], [headless], [massless]):
         with pytest.raises(ValueError):
             pack(sessions, 8, rows=2, centered=True)
     completed = Session("t", "g", 0, 0, (call,), Status.COMPLETED, 1.0)

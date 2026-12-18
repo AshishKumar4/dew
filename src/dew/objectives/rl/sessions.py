@@ -1076,16 +1076,20 @@ def _heads(built: Sequence[_Chain], slots, shape: tuple[int, int], size: int | N
     where the sessions' calls recorded heads (`_head_size`), a call no pack trains on among them: a pack of
     none but masked sessions keeps the columns, of no mass (row 17700: it dropped them, and score centering
     refused the batch). Under score centering (`centered`) every trained sampled id's head is its own call's
-    record, a call that recorded none refused: its ids would read the columns' empty heads, of no mass, and
-    centering would correct none of them (row 17775: a masked session's heads alone gave the pack its
-    columns)."""
+    record of some mass (an id with a finite likelihood), a call that recorded none, or a head of absent
+    entries alone (each -1 at -inf), refused: its ids would read heads of no mass, and centering would
+    correct none of them (row 17775: a masked session's heads alone gave the pack its columns)."""
+    def massless(head) -> bool:
+        return head is None or not any(token >= 0 and np.isfinite(mass) for token, mass in zip(*head))
+
     if centered:
         headless = sorted({(chain.session, call) for chain in built
                            for call, head in zip(chain.calls, chain.heads, strict=True)
-                           if call >= 0 and head is None})
+                           if call >= 0 and massless(head)})
         if headless:
             raise ValueError(f"score centering reads each trained sampled id's sampler head, which the calls "
-                             f"(session, call) {headless} recorded none of: roll out under Sampling(head=K)")
+                             f"(session, call) {headless} recorded none of, or none of any mass: roll out "
+                             "under Sampling(head=K)")
     if size is None:
         return {}
     ids, log_probs = _empty_heads(shape, size)
