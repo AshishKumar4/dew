@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import operator
 from collections.abc import Callable
 
 import jax
@@ -343,11 +344,10 @@ def _closed_blocks(visible, keys, *, ratio: int) -> tuple[jax.Array, jax.Array]:
 
     # None where the walk stands at each key itself.
     jump, spans = previous, keys.astype(jnp.promote_types(keys.dtype, jnp.float32))
-    summed, at, first = None, None, None
+    parts, at, first = [], None, None
     for level in range(ratio.bit_length()):
         if ratio >> level & 1:
-            part = spans if at is None else taken(spans, at)
-            summed = part if summed is None else summed + part
+            parts.append(spans if at is None else taken(spans, at))
             if ratio >> (level + 1):
                 at = jump if at is None else taken(jump, at)
         if (ratio - 1) >> level & 1:
@@ -355,7 +355,7 @@ def _closed_blocks(visible, keys, *, ratio: int) -> tuple[jax.Array, jax.Array]:
         if ratio >> (level + 1):
             spans, jump = spans + taken(spans, jump), taken(jump, jump)
     first = jnp.broadcast_to(slots, previous.shape) if first is None else first
-    return first, (summed / ratio).astype(keys.dtype)
+    return first, (functools.reduce(operator.add, parts) / ratio).astype(keys.dtype)
 
 
 def call_starts(slots, own, prior, carried) -> jax.Array:
