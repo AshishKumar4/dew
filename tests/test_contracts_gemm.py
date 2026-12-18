@@ -21,7 +21,7 @@ from contract_support import (
     normal_draw,
 )
 from generation_support import interprets
-from reference_error import Followed, Rounded, as_given, assert_as_exact, widened
+from reference_error import Followed, Rounded, as_given, assert_as_exact, assert_rows_near, widened
 
 from dew.nn import precision
 from dew.nn.blocks import table_rows
@@ -1240,6 +1240,30 @@ def test_an_expert_routes_combine_holds_every_order(kernel, started):
                         taking=BOUND_ORDERS)
 
 
+def test_an_exchanges_slot_sums_hold_every_order():
+    """`expert_routes._slot_sums`, a combined exchange's pairs' sums (each landed row's slots weighed and
+    summed, `moe._exchange_combined`), bound with its reverse: each slot's cotangent and its weight's read at
+    its row, no scatter; a row of fewer slots than the table's width padded with the place past the slots,
+    and a slot of no row (the round's padding) taking none."""
+    from dew.nn import expert_routes
+
+    # Five slots over three rows of at most two: row 0 slots 3 and 0, row 1 slot 4, row 2 slot 1; slot 2 none.
+    table = jnp.asarray([[3, 0], [4, 5], [1, 5]], jnp.int32)
+    rows = jnp.asarray([0, 2, 3, 0, 1], jnp.int32)
+    operands, directions = normal_draw(17329, (5, 4), (5,)), normal_draw(17330, (5, 4), (5,))
+    (cotangent,) = normal_draw(17331, (3, 4))
+
+    def summed(projected, weights):
+        return expert_routes._slot_sums(projected, weights, rows, table)
+
+    def plain(projected, weights):
+        held = jnp.concatenate([projected, jnp.zeros((1, 4), projected.dtype)])
+        return jnp.einsum("rkd,rk->rd", held[table], jnp.append(weights, 0.0)[table])
+
+    assert_contract(summed, operands, directions, cotangent, "an exchange's slot sums", plain_fn=plain,
+                    taking=BOUND_ORDERS)
+
+
 COMBINED_FORMS = ("rows", "gathered", "named", "initial")
 """A combined grouped gemm's calls: its rows its own, or gathered from its tokens (`gather`, a token's row per
 route, as an expert dispatch's), its output named (`named`, kept for its reverse), its tokens' sums starting
@@ -1430,12 +1454,12 @@ def test_a_combined_grouped_gemms_routes_weights_differentiated_alone_take_their
 
 @pytest.mark.mesh(devices=4)
 def test_an_expert_exchange_holds_every_order():
-    """`moe._exchanged`, an exchange over the expert axis bound with its reverse over the runs each device
-    holds, its runs cut into updates: its operand's and its output's, whose rows it writes are zeros, as each
-    round's are."""
+    """`expert_exchange._exchanged`, an exchange over the expert axis bound with its reverse over the runs
+    each device holds, its runs cut into updates: its operand's and its output's, whose rows it writes are
+    zeros, as each round's are."""
     from jax.sharding import PartitionSpec as P
 
-    from dew.nn import moe
+    from dew.nn import expert_exchange
 
     table = jnp.asarray([[2, 0, 1, 1], [1, 2, 0, 1], [0, 1, 3, 0], [1, 1, 1, 1]], jnp.int32)
     share, width = 3, 2
@@ -1445,9 +1469,9 @@ def test_an_expert_exchange_holds_every_order():
     def shard(operand, output):
         me = jax.lax.axis_index("expert")
         starts = jnp.cumsum(table, axis=1) - table
-        sent = moe.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
-        received = moe.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
-        return moe._exchanged(operand, output, sent, received, updates=2)
+        sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
+        received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
+        return expert_exchange._exchanged(operand, output, sent, received, updates=2)
 
     def exchanged(operand, output):
         return jax.shard_map(shard, mesh=mesh, in_specs=P("expert"), out_specs=P("expert"))(operand, output)
@@ -1457,6 +1481,108 @@ def test_an_expert_exchange_holds_every_order():
     output = jnp.zeros((4 * 4 * share, width), jnp.float32)
     assert_contract(exchanged, (operand, output), (direction_operand, direction_output), cotangent,
                     "an expert exchange", taking=BOUND_ORDERS, placement="local")
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
+def test_a_wired_expert_exchange_holds_every_order(recipe):
+    """`expert_exchange._exchanged` of rows moved as a recipe's quantization of them
+    (`expert_exchange.Wired`), differentiated as the rows' own exchange, its value there that exchange's
+    (`Realization.differentiated_meaning`): every order, forward and reverse (row 17670: a reverse law alone
+    refused its forward mode); its operand's and its output's, whose rows it writes are zeros."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn import expert_exchange
+
+    table = jnp.asarray([[2, 0, 1, 1], [1, 2, 0, 1], [0, 1, 3, 0], [1, 1, 1, 1]], jnp.int32)
+    share, width = 3, 128
+    mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Auto,),
+                         devices=jax.devices()[:4])
+
+    def shard(operand, output, *, wired: bool):
+        me = jax.lax.axis_index("expert")
+        starts = jnp.cumsum(table, axis=1) - table
+        sent = expert_exchange.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
+        received = expert_exchange.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
+        held = expert_exchange.wired_rows(recipe, operand) if wired else None
+        return expert_exchange._exchanged(operand, output, sent, received, updates=2, wired=held)
+
+    def exchanged(operand, output, *, wired: bool = True):
+        return jax.shard_map(functools.partial(shard, wired=wired), mesh=mesh, in_specs=P("expert"),
+                             out_specs=P("expert"))(operand, output)
+
+    operand, direction_operand = normal_draw(17329, (4 * 4, width), (4 * 4, width))
+    direction_output, cotangent = normal_draw(17330, (4 * 4 * share, width), (4 * 4 * share, width))
+    output = jnp.zeros((4 * 4 * share, width), jnp.float32)
+    plain = functools.partial(exchanged, wired=False)
+    assert_contract(exchanged, (operand, output), (direction_operand, direction_output), cotangent,
+                    "a wired expert exchange", truth_fn=plain, plain_fn=plain, placement="local")
+
+
+OVERFLOWED = {
+    # Eight tokens a device of one slot each over four experts on four shards, device 0's three to shard 1:
+    # a token past the balanced share, a second round of exchanges and projections.
+    "rows": [[0, 0, 1, 1, 1, 2, 2, 3], [0, 0, 1, 1, 2, 2, 3, 3], [0, 0, 1, 1, 2, 2, 3, 3],
+             [0, 0, 1, 1, 2, 2, 3, 3]],
+    # Eight tokens a device of two slots each over eight experts, device 0's every slot on shard 1: four
+    # rounds of slots over the eight tokens its rows reach shard 1 with once, the others' one.
+    "combined": [[[2, 3]] * 8] + [[[0, 1], [0, 2], [2, 3], [4, 7], [6, 7], [1, 5], [3, 6], [4, 5]]] * 3,
+}
+"""Skewed routings each exchange overflows its balanced share with, taking further rounds (`moe._rounds`)."""
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("exchange", sorted(OVERFLOWED))
+def test_an_overflowing_expert_exchange_holds_every_order(exchange):
+    """An expert exchange whose skewed routing overflows a round (`OVERFLOWED`), whole: `moe._exchange_shard`,
+    its slots' rows exchanged, projected by each shard's experts' scales and sent back, or
+    `moe._exchange_combined`, each token's row sent once a shard and its slots' weighted sums returned,
+    every round past the first recomputed in its reverse (`moe._rounds`): every order, of its tokens, its
+    experts' parameters and its routes' weights (row 17329's EP theme: the contracts held one round's
+    exchange alone), each as the exchange's own formula, every shard's projection of a token's slots by its
+    expert's scale (`plain`): its replicated scales' gradient summed once over the shards (its review: each
+    round's pullback summed the shards, and its rounds' sum summed them again)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.moe import _exchange_combined, _exchange_shard
+
+    combined = exchange == "combined"
+    experts = 8 if combined else 4
+    indices = jnp.asarray(np.asarray(OVERFLOWED[exchange], np.int32).reshape(32, -1))
+    mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Auto,),
+                         devices=jax.devices()[:4])
+
+    def project(rows, sizes, ids, scales):
+        return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None], ()
+
+    def shard(x, indices, scales, weights):
+        dispatch = _exchange_combined if combined else _exchange_shard
+        return dispatch(project, x, indices, scales, weights, num_experts=experts, shards=4,
+                        output_dtype=x.dtype, capacity=None)[0]
+
+    def exchanged(x, scales, weights):
+        return jax.shard_map(shard, mesh=mesh, in_specs=(P("expert"), P("expert"), P(), P("expert")),
+                             out_specs=P("expert"))(x, indices, scales, weights)
+
+    def plain(x, scales, weights):
+        # A slot's row its token's by its weight and its expert's scale on its shard, a combined exchange's
+        # slots summed a token.
+        scaled = weights * scales[indices % (experts // 4)]
+        return x * jnp.sum(scaled, axis=-1, keepdims=True) if combined else x[:, None] * scaled[..., None]
+
+    x, direction_x = normal_draw(17331, (32, 8), (32, 8))
+    scales, direction_scales = normal_draw(17332, (experts // 4,), (experts // 4,))
+    weights, direction_weights = normal_draw(17333, (32, indices.shape[-1]), (32, indices.shape[-1]))
+    out = jax.eval_shape(exchanged, x, scales, weights)
+    (cotangent,) = normal_draw(17334, out.shape)
+    assert_contract(exchanged, (x, scales, weights), (direction_x, direction_scales, direction_weights),
+                    cotangent, f"an overflowing expert exchange, {exchange}", placement="local")
+    # Its value and every gradient, the replicated scales' among them, the formula's own.
+    value, pulled = jax.vjp(exchanged, x, scales, weights)
+    truth, truth_pulled = jax.vjp(plain, x, scales, weights)
+    for label, got, held in (("value", value, truth), *zip(("tokens", "scales", "weights"), pulled(cotangent),
+                                                         truth_pulled(cotangent), strict=True)):
+        assert_rows_near(np.atleast_1d(got), np.atleast_1d(held), f"{exchange}'s {label}", scaled=1e-5)
 
 
 def test_the_fused_router_holds_every_order():

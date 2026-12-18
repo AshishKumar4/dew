@@ -1,7 +1,8 @@
 """Dew: a mixture of experts' slot routing, each a rule bound with its own reverse: the slots sorted into the
 experts' order (`expert_order`) and back (`_permute`, `_inverted`), each slot's token row read in that
-order (`_routes`), and each token's routed rows weighed and summed back into it (`_combined_routes`), no
-scatter of rows either way (`dew.nn.moe`'s dispatch reads them)."""
+order (`_routes`), each token's routed rows weighed and summed back into it (`_combined_routes`), and each
+row's slots so (`_slot_sums`, a combined exchange's pairs'), no scatter of rows either way (`dew.nn.moe`'s
+dispatch reads them)."""
 
 import jax
 import jax.numpy as jnp
@@ -165,3 +166,44 @@ def _combined_pulled(saved, operands, cotangent, live) -> tuple:
 
 _combined = bind(Statement("test_an_expert_routes_combine_holds_every_order", meaning=_combined_meaning),
                  Realization(_combined_value, pulled=_combined_pulled))
+
+
+def _slot_sums(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
+    """Each row's slots' `projected` rows (`[slots, width]`) weighed by their `weights` (`[slots]`) and
+    summed, `[rows, width]`, in at least fp32 and rounded once to the slots' dtype: `table` each row's slots
+    (`[rows, k]`, the slots' count past a row's last), `rows` each slot's row (`[slots]`, the rows' count for
+    a slot of none), each slot of one row at most. Bound with a reverse that reads each slot's cotangent and
+    its weight's at its row, no scatter, where JAX's transpose of the table's gather adds each entry's row
+    into its slot atomically: a combined exchange's pairs' sums (`moe._exchange_combined`), a landed row's
+    slots of its pair."""
+    return _slot_summed(projected, weights, rows, table)
+
+
+def _slot_sums_meaning(projected: jax.Array, weights: jax.Array, rows: jax.Array, table: jax.Array
+                       ) -> jax.Array:
+    """`_slot_sums`' meaning: the table's slots' rows weighed and summed, a place past the slots none."""
+    del rows
+    held = jnp.concatenate([projected, jnp.zeros((1, projected.shape[-1]), projected.dtype)])
+    return weighted(held, table, jnp.append(weights, jnp.zeros((), weights.dtype))[table])
+
+
+def _slot_sums_pulled(saved, operands, cotangent, live) -> tuple:
+    """`_slot_sums`' reverse: each slot's cotangent its row's times its weight, and its weight's its row's
+    against its own row, both wide and rounded once; a slot of no row's none."""
+    del saved
+    projected, weights, rows, _ = operands
+    wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
+    summed = jnp.concatenate([cotangent.astype(wide), jnp.zeros((1, cotangent.shape[-1]), wide)])[rows]
+
+    def cotangent_of(index: int):
+        if index == 0:
+            return (summed * weights.astype(wide)[:, None]).astype(projected.dtype)
+        if index == 1:
+            return jnp.sum(projected.astype(wide) * summed, axis=-1).astype(weights.dtype)
+        return zero_from_primal(operands[index])
+
+    return tuple(cotangent_of(index) for index in live)
+
+
+_slot_summed = bind(Statement("test_an_exchanges_slot_sums_hold_every_order", meaning=_slot_sums_meaning),
+                    Realization(_slot_sums_meaning, pulled=_slot_sums_pulled))
