@@ -324,12 +324,11 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
             saved: JSON = {name: value for name, value in training.items()
                            if name not in ("numerics", "products")}
             # A distillation's frozen teacher computed in the run's recipe before its record named the
-            # recipe it computes in (`teacher_recipe`, row 17561): a record naming none read as the recipe its
-            # numerics state, so a recipe's run resumed with its teacher's targets moved is another
-            # computation.
-            if ("teacher_recipe" in now and "teacher_recipe" not in training
-                    and isinstance(numerics := training.get("numerics"), dict)):
-                saved = {**saved, "teacher_recipe": numerics.get("low_precision")}
+            # recipe it computes in (row 17561): a record naming none read as the recipe its numerics state.
+            from dew.objectives.distillation import TEACHER_RECIPE, saved_teacher_recipe
+
+            if TEACHER_RECIPE in now and TEACHER_RECIPE not in training:
+                saved = {**saved, TEACHER_RECIPE: saved_teacher_recipe(training)}
             saved = predated(saved, now)
         case None:
             # A step saved before Dew recorded its training states none of it, each setting read as such a

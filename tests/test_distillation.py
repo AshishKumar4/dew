@@ -681,8 +681,10 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
     """Under a run's low-precision recipe (FP8's blockwise projections), a distillation's student's
     projections take the recipe and its frozen teacher's none, its targets at its own precision: the
     distillation's step takes the recipe's products the student's own step takes, no more (row 17561: the
-    teacher's projections were quantized too, and the KL's targets moved); a checkpoint whose record names no
-    teacher's recipe resumes as the recipe its numerics state."""
+    teacher's projections were quantized too, and the KL's targets moved). A resume of a step whose record
+    names no teacher's recipe, a Dew's before it named one, computes the teacher in the recipe its numerics
+    state, as that step's did, and records it so, which the saved record reads as (`resumed`, row 17612: such
+    a run, resumed as it was configured, was refused as another computation); one naming none, in none."""
     from dew.nn.kernels import generation
     from dew.nn.numerics import FP8
 
@@ -690,8 +692,11 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
         return CausalTransformer(vocab_size=256, emb_features=128, num_layers=1, num_heads=2,
                                  mlp_features=256, max_seq_len=16, dtype=jnp.bfloat16)
 
-    objective = DistillationObjective(LMObjective(model(), 8, ema_decay=None),
-                                      LMObjective(model(), 8, ema_decay=None))
+    def distillation():
+        return DistillationObjective(LMObjective(model(), 8, ema_decay=None),
+                                     LMObjective(model(), 8, ema_decay=None))
+
+    objective = distillation()
     params = jax.eval_shape(lambda: nn.unbox(objective.init(jax.random.key(0))))
     batch = {TEXT_KEY: jnp.ones((2, 9), jnp.int32)}
 
@@ -703,8 +708,6 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
 
     own = taken(objective.student.loss, objective.student_variables(params))
     assert own and len(taken(objective.loss, params)) == len(own), own
-    # A checkpoint written before the record named its teacher's recipe computed the teacher in the run's:
-    # one written and resumed under a recipe differs in the teacher's recipe alone, one under none resumes.
     from dew.nn.numerics import Numerics
     from dew.training.phase_passes import numerics_record
     from dew.training.startup import training_differs
@@ -712,9 +715,51 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
     now = objective.training_record()
     legacy = {name: value for name, value in now.items() if name != "teacher_recipe"}
     assert now["teacher_recipe"] is None
-    for policy, differs in ((FP8, ["training.teacher_recipe"]), (Numerics("bf16-mixed"), [])):
+    # Each saved record, the numerics it was saved under, and whether its teacher computed in their recipe.
+    for written, policy, in_recipe in ((legacy, FP8, True), (legacy, Numerics("bf16-mixed"), False),
+                                       (now, FP8, False)):
+        resumed = distillation()
         with generation.run_precision(policy):
-            assert training_differs({**legacy, **numerics_record()}, now) == differs, policy
+            saved = {**written, **numerics_record()}
+            resumed.resumed(saved)
+            assert training_differs(saved, resumed.training_record()) == [], policy
+        assert len(taken(resumed.loss, params)) == (2 if in_recipe else 1) * len(own), policy
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["before its record named it", "since"])
+def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_step_did(tmp_path, monkeypatch,
+                                                                                      named):
+    """A distillation trained under a low-precision recipe (FP8) and resumed as it was configured: a step a
+    Dew saved before its record named its teacher's recipe, whose teacher computed in the run's, resumes
+    (`dew.training.restoring.admit_checkpoint`, `DistillationObjective.resumed`), its teacher computing in
+    that recipe and its later steps recording it so; one saved since, its teacher in none, resumes in none
+    (row 17612: the first was refused as another computation)."""
+    from dew.nn.numerics import FP8
+    from dew.training.phase_passes import PhasePasses
+
+    written = PhasePasses.training_record
+
+    def unnamed(self, objective, **trained):
+        return {name: value for name, value in written(self, objective, **trained).items()
+                if name != "teacher_recipe"}
+
+    def trainer() -> Trainer:
+        model = CausalTransformer(vocab_size=256, emb_features=128, num_layers=1, num_heads=2,
+                                  mlp_features=256, max_seq_len=16, dtype=jnp.bfloat16)
+        objective = DistillationObjective(LMObjective(model, 8, ema_decay=None),
+                                          LMObjective(model.clone(), 8, ema_decay=None))
+        return Trainer(objective, optax.sgd(0.1), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(tmp_path)), advanced=TrainerAdvanced(numerics=FP8))
+
+    tokens = {TEXT_KEY: jax.random.randint(jax.random.key(1), (jax.device_count(), 9), 1, 256, jnp.int32)}
+    with monkeypatch.context() as patched:
+        if not named:
+            patched.setattr(PhasePasses, "training_record", unnamed)
+        trainer().fit(fixed(tokens), steps=1, checkpoint_every=1, log_every=100)
+    resumed = trainer().fit(fixed(tokens), steps=2, resume="require", checkpoint_every=1, log_every=100)
+    assert int(resumed.step) == 2
+    recorded = Checkpoints(str(tmp_path)).training(2)["teacher_recipe"]
+    assert (recorded is None) == named, recorded
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():

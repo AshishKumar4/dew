@@ -91,14 +91,44 @@ Weight = float | optax.Schedule
 FeatureLoss = Literal["cosine", "l2"]
 
 
+TEACHER_RECIPE = "teacher_recipe"
+"""The training record's entry naming the low-precision recipe a distillation's frozen teacher computes in
+(`DistillationObjective.training_record`): the run's recipe's record, or None for none."""
+
+
+def saved_teacher_recipe(training: Mapping[str, JSON]) -> JSON:
+    """The recipe a step's frozen teacher computed in, as its training record states it (`TEACHER_RECIPE`):
+    the one it names; else, a record written before it named one, the run's own, as its numerics state
+    (`Numerics.low_precision`), which the teacher then computed in (row 17561)."""
+    if TEACHER_RECIPE in training:
+        return training[TEACHER_RECIPE]
+    numerics = training.get("numerics")
+    return numerics.get("low_precision") if isinstance(numerics, dict) else None
+
+
+def _run_recipe() -> JSON:
+    """The run's low-precision recipe as a training record states it (`dew.training.phase_passes.
+    numerics_record`'s `numerics.low_precision`), None for none."""
+    from dew.nn.kernels.generation import numerics
+    from dew.nn.numerics import Numerics
+    from dew.registry import to_record
+
+    recorded = to_record(numerics(), Numerics)
+    return recorded.get("low_precision") if isinstance(recorded, dict) else None
+
+
 @contextlib.contextmanager
-def _recipe_free() -> Iterator[None]:
-    """Within the block, the run's numerics without its low-precision recipe (`Numerics.low_precision`): the
-    frozen teacher's forward, which trains nothing, computes its targets at its own stated precision, the
-    recipe the student's alone (row 17561: a run's FP8 recipe quantized the teacher's projections, and moved
-    the KL's targets). Its record states it (`DistillationObjective.training_record`)."""
+def _teacher_numerics(*, in_recipe: bool) -> Iterator[None]:
+    """Within the block, the numerics the frozen teacher's forward computes in: the run's without its
+    low-precision recipe (`Numerics.low_precision`), the teacher, which trains nothing, computing its targets
+    at its own stated precision and the recipe the student's alone (row 17561: a run's FP8 recipe quantized
+    the teacher's projections and moved the KL's targets); the run's own where the teacher is `in_recipe`, as
+    a step a Dew saved before computed it (`DistillationObjective.resumed`, row 17612)."""
     from dew.nn.kernels.generation import numerics, run_precision
 
+    if in_recipe:
+        yield
+        return
     with run_precision(replace(numerics(), low_precision=None)):
         yield
 
@@ -226,6 +256,8 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         # The student's loss runs as its own (`predict`), passing the run's progress as it does; the
         # frozen teacher reads the run's end.
         self.passes_progress = student.passes_progress
+        # A new teacher computes in no recipe; a resume takes the one its step's did (`resumed`).
+        self._teacher_in_recipe = False
         averaged = student.ema
         # The EMA follows what moves, on the student's own clock; the teacher never does.
         self.ema = None if averaged is None else replace(
@@ -406,9 +438,19 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
 
     def training_record(self) -> dict[str, JSON]:
         """`Objective.training_record`, its student's and teacher's records among it, and the recipe its
-        teacher's forward computes in, none whatever the run's (`_recipe_free`): the student's is the run's
-        numerics' record, which a resume reads beside it (row 17561)."""
-        return {**super().training_record(), "teacher_recipe": None}
+        teacher's forward computes in (`TEACHER_RECIPE`, `_teacher_numerics`): none, or the run's where its
+        resume took it (`resumed`); the student's is the run's numerics' record, which a resume reads beside
+        it (row 17561)."""
+        recipe = _run_recipe() if self._teacher_in_recipe else None
+        return {**super().training_record(), TEACHER_RECIPE: recipe}
+
+    def resumed(self, training: JSON) -> None:
+        """`Objective.resumed`: its teacher computes in a recipe where the step's did
+        (`saved_teacher_recipe`), one a Dew saved before the record named the teacher's recipe computed under
+        one among them, so a run resumed as it was configured continues its computation, its record stating
+        that recipe again (row 17612); a new run's teacher computes in none."""
+        if isinstance(training, dict):
+            self._teacher_in_recipe = saved_teacher_recipe(training) is not None
 
     def model_variables(self, variables: Variables) -> Variables:
         """Return the student's model tree, without the teacher or the feature projections."""
@@ -447,7 +489,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             statistics, aux, student = self.student.predict(
                 student_variables, batch, student_step, train=step.training, layers=student_layers,
                 logits=whole)
-            with _recipe_free():
+            with _teacher_numerics(in_recipe=self._teacher_in_recipe):
                 _, _, teacher = self.teacher.predict(params[TEACHER], taught, teacher_step, train=False,
                                                      layers=layers, logits=whole)
             if (student.logits is not None and teacher.logits is not None
@@ -462,7 +504,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         # language model's.
         from dew.objectives.lm.chunked import head_distillation
 
-        with _recipe_free():
+        with _teacher_numerics(in_recipe=self._teacher_in_recipe):
             final, states = self.teacher.final_states(params[TEACHER], taught, teacher_step, layers=layers)
         # Where its final or a paired layer's states are not finite the teacher gives nothing there.
         kept = functools.reduce(jnp.logical_and, (jnp.all(jnp.isfinite(state), axis=-1) for state in states),

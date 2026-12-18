@@ -28,12 +28,15 @@ if TYPE_CHECKING:
 
 
 def admit_checkpoint[L, E](trainer: Trainer[L, E], resume: int, training: JSON = None) -> JSON:
-    """Install the saved rung before comparing the computation and tracing the step."""
+    """Install the saved rung, and what the step computed that its objective leaves to it
+    (`Objective.resumed`), before comparing the computation and tracing the step."""
     checkpoints = trainer.checkpoints
     assert checkpoints is not None
     trainer._compiler.resume_rung(checkpoints._rung(resume))
     if training is None:
         training = checkpoints.training(resume)
+    # What the step computed that its objective leaves to the step it continues (`Objective.resumed`).
+    trainer.objective.resumed(training)
     refuse_other_computation(trainer, checkpoints, resume, training)
     if (wrote := checkpoints.environment(resume)) is not None:
         environment_changes(wrote)

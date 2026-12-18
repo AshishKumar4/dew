@@ -1289,6 +1289,12 @@ class Objective(ABC, Generic[Loss, Effects]):
                 settings[name] = recorded
         return settings
 
+    def resumed(self, training: JSON) -> None:
+        """Take what a resumed step's training record states of a computation left to the step it continues,
+        before the run compares its own with it (`dew.training.restoring.admit_checkpoint`; row 17612: a
+        distillation's teacher's recipe, `DistillationObjective.resumed`). By default, none."""
+        del training
+
     @classmethod
     def _untraced(cls) -> dict[str, str]:
         """What its trace key leaves out, by name, each with its reason: its own class's and its bases'
@@ -1883,13 +1889,10 @@ class Objective(ABC, Generic[Loss, Effects]):
     def tile_head(self, tile: tuple[int, int] | None = None) -> str | None:
         """Move a head that keeps its whole logits for the backward pass to a bounded tile.
 
-        The tile is `tile`, or the objective's own when that is None. The
-        return value describes the new tile, or is None when there was nothing
-        to move, as for an objective with no such head. This is the first rung
-        of the fit ladder (`dew.training.memory.recompute_more`,
-        `dew.training.planning.FitSearch.ladder`), and a resumed run moves to
-        the same rung again.
-        """
+        The tile is `tile`, or the objective's own when that is None. The return value describes the new
+        tile, or is None when there was nothing to move, as for an objective with no such head. This is the
+        first rung of the fit ladder (`dew.training.memory.recompute_more`,
+        `dew.training.planning.FitSearch.ladder`), and a resumed run moves to the same rung again."""
         return None
 
     def tiles_first(self, templated: Callable[[], bool]) -> bool:
@@ -1899,22 +1902,19 @@ class Objective(ABC, Generic[Loss, Effects]):
     def unfuse_head(self) -> str | None:
         """Move a tiled head that takes its gradient in the forward to the tiled head's backward.
 
-        The fused head is the faster where it fits; its chunk holds the whole
-        vocabulary's logits, which the tiled head bounds to a tile, so this is
-        the rung of the fit ladder after `tile_head`. The return value
-        describes the move, or is None where nothing moved, as for an
-        objective whose step fuses no head.
-        """
+        The fused head is the faster where it fits; its chunk holds the whole vocabulary's logits, which the
+        tiled head bounds to a tile, so this is the rung of the fit ladder after `tile_head`. The return
+        value describes the move, or is None where nothing moved, as for an objective whose step fuses no
+        head."""
         return None
 
     def restore_head(self, tile: tuple[int, int] | None, *, fused: bool) -> None:
         """Set the head's backward tile to `tile`, None keeping its whole logits, and whether a tiled
         head takes its gradient in the forward (`unfuse_head`).
 
-        The trainer fits each batch shape it meets on its own, so before it
-        compiles a new shape it puts the objective back at the run's own rung,
-        the head's included (`tile_head` and `unfuse_head` only ever move up).
-        An objective with no such head has only None to restore."""
+        The trainer fits each batch shape it meets on its own, so before it compiles a new shape it puts
+        the objective back at the run's own rung, the head's included (`tile_head` and `unfuse_head` only
+        ever move up). An objective with no such head has only None to restore."""
         if tile is not None:
             raise ValueError(f"{type(self).__name__} has no head to tile, so no tile {tile} to restore")
 
