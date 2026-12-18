@@ -38,113 +38,9 @@ from jaxlib._jax import PjitFunction
 from dew import _hashing, _rime, _sources
 from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole as written_whole
 from dew._records import JSON
-from dew._rime import CANON_NODE_KINDS as _NK, facts as _rime_facts
+from dew._rime import NODE_KINDS as _NK, facts as _rime_facts
 
 _RIME_VALUE_TYPES = (*_rime_facts.VALUE_TYPES, _rime_facts.TargetHandle)
-
-# NodeKind tags exported once by Rust `rime-canon::graph::NodeKind::ALL_TAGS`.
-(
-    _K_NULL,
-    _K_BOOL,
-    _K_INT,
-    _K_FLOAT_BITS,
-    _K_COMPLEX_BITS,
-    _K_STR,
-    _K_BYTES,
-    _K_DTYPE,
-    _K_SCALAR_ARRAY,
-    _K_ND_ARRAY,
-    _K_JAX_ARRAY,
-    _K_SEQUENCE,
-    _K_SET,
-    _K_MAP,
-    _K_MAP_ENTRY,
-    _K_RECORD,
-    _K_NAMED_FIELD,
-    _K_NAMED,
-    _K_CLASS,
-    _K_OWN,
-    _K_CLASS_DEF,
-    _K_GENERATED_FIELD,
-    _K_FUNCTION,
-    _K_FUNCTION_READS,
-    _K_MODULE,
-    _K_LOGGER,
-    _K_PARTIAL,
-    _K_METHOD,
-    _K_JIT,
-    _K_OUTER_PROGRAM,
-    _K_NATIVE,
-    _K_STATELESS,
-    _K_MADE_CLASS,
-    _K_OBJECT,
-    _K_FORMAT,
-    _K_LAYOUT_AUTO,
-    _K_DEVICE,
-    _K_DEVICE_SHARDING,
-    _K_TRACEBACK,
-    _K_TREE_NODE,
-    _K_TREE_LEAF,
-    _K_TREE_NONE,
-    _K_CONVERTER,
-    _K_LIBRARY_SENTINEL,
-    _K_CUSTOM_RULE,
-    _K_KNOWN_OVERRIDE,
-    _K_MISSING,
-    _K_UNSPECIFIED,
-) = (
-    _NK[name]
-    for name in (
-        "NULL",
-        "BOOL",
-        "INT",
-        "FLOAT_BITS",
-        "COMPLEX_BITS",
-        "STR",
-        "BYTES",
-        "DTYPE",
-        "SCALAR_ARRAY",
-        "ND_ARRAY",
-        "JAX_ARRAY",
-        "SEQUENCE",
-        "SET",
-        "MAP",
-        "MAP_ENTRY",
-        "RECORD",
-        "NAMED_FIELD",
-        "NAMED",
-        "CLASS",
-        "OWN",
-        "CLASS_DEF",
-        "GENERATED_FIELD",
-        "FUNCTION",
-        "FUNCTION_READS",
-        "MODULE",
-        "LOGGER",
-        "PARTIAL",
-        "METHOD",
-        "JIT",
-        "OUTER_PROGRAM",
-        "NATIVE",
-        "STATELESS",
-        "MADE_CLASS",
-        "OBJECT",
-        "FORMAT",
-        "LAYOUT_AUTO",
-        "DEVICE",
-        "DEVICE_SHARDING",
-        "TRACEBACK",
-        "TREE_NODE",
-        "TREE_LEAF",
-        "TREE_NONE",
-        "CONVERTER",
-        "LIBRARY_SENTINEL",
-        "CUSTOM_RULE",
-        "KNOWN_OVERRIDE",
-        "MISSING",
-        "UNSPECIFIED",
-    )
-)
 
 
 class Unestablished(ValueError):
@@ -366,7 +262,7 @@ def _jit_options(value) -> Mapping:
 
 def _jit_option_wrap(value):
     if value is UNSPECIFIED:
-        return _Sentinel(_K_UNSPECIFIED, b"")
+        return _Sentinel(_NK.UNSPECIFIED, b"")
     if isinstance(value, tuple):
         return tuple(_jit_option_wrap(each) for each in value)
     return value
@@ -383,7 +279,7 @@ def _array_leaf(value: np.generic | np.ndarray, at: str) -> tuple[int, bytes]:
         [int(dim) for dim in raw_array.shape],
         np.ascontiguousarray(raw_array).tobytes(),
     )
-    kind = _K_SCALAR_ARRAY if isinstance(value, np.generic) else _K_ND_ARRAY
+    kind = _NK.SCALAR_ARRAY if isinstance(value, np.generic) else _NK.ND_ARRAY
     return kind, digest_hex.encode()
 
 
@@ -391,13 +287,13 @@ def _data_leaf(value, at: str) -> tuple[int, bytes] | None:
     if isinstance(value, np.generic | np.ndarray):
         return _array_leaf(value, at)
     if type(value) is float:
-        return _K_FLOAT_BITS, value.hex().encode()
+        return _NK.FLOAT_BITS, value.hex().encode()
     if type(value) is complex:
-        return _K_COMPLEX_BITS, f"{value.real.hex()}|{value.imag.hex()}".encode()
+        return _NK.COMPLEX_BITS, f"{value.real.hex()}|{value.imag.hex()}".encode()
     if type(value) is bytes:
-        return _K_BYTES, _rime.blake3_domain_bytes("dew.bytes.v1", value).encode()
+        return _NK.BYTES, _rime.blake3_domain_bytes("dew.bytes.v1", value).encode()
     if isinstance(value, np.dtype):
-        return _K_DTYPE, str(value).encode()
+        return _NK.DTYPE, str(value).encode()
     return None
 
 
@@ -529,7 +425,7 @@ def _plain_check(key: Hashable, at: str) -> bytes:
 
 def _named_field(tag: bytes, child, child_at: str, entry: tuple[type | None, frozenset[str]],
                  outer_at: str) -> tuple:
-    return (_Synthetic(_K_NAMED_FIELD, tag, [(child, child_at, entry)]), outer_at, entry)
+    return (_Synthetic(_NK.NAMED_FIELD, tag, [(child, child_at, entry)]), outer_at, entry)
 
 
 def _reads_synthetic(
@@ -542,7 +438,7 @@ def _reads_synthetic(
     for name, cell_val in sorted(cells.items()):
         if library and type(cell_val) is object:
             sentinel_tag = f"{function.__module__}\0{named}\0{name}".encode()
-            node_val = _Sentinel(_K_LIBRARY_SENTINEL, sentinel_tag)
+            node_val = _Sentinel(_NK.LIBRARY_SENTINEL, sentinel_tag)
         else:
             node_val = cell_val
         children.append(
@@ -554,7 +450,7 @@ def _reads_synthetic(
                 _named_field(f"g:{name}".encode(), glob_val, f"{at} ({named}'s global {name})", entry, at)
             )
     children.append(((function.__defaults__, function.__kwdefaults__), f"{at} ({named}'s defaults)", entry))
-    return _Synthetic(_K_FUNCTION_READS, b"", children)
+    return _Synthetic(_NK.FUNCTION_READS, b"", children)
 
 
 def _class_def_synthetic(
@@ -568,15 +464,15 @@ def _class_def_synthetic(
             )
     for field in _sources.generated_fields(held):
         fchildren: list = [
-            (_Sentinel(_K_MISSING, b"") if field.default is _sources.MISSING else field.default,
+            (_Sentinel(_NK.MISSING, b"") if field.default is _sources.MISSING else field.default,
              f"{at} ({held.__name__}.{field.name})", entry),
-            (_Sentinel(_K_MISSING, b"") if field.factory is _sources.MISSING else field.factory,
+            (_Sentinel(_NK.MISSING, b"") if field.factory is _sources.MISSING else field.factory,
              f"{at} ({held.__name__}.{field.name} factory)", entry),
         ]
         for part_name, part_val in field.parts:
             part_at = f"{at} ({held.__name__}.{field.name} {part_name})"
             fchildren.append(_named_field(f"p:{part_name}".encode(), part_val, part_at, entry, at))
-        children.append((_Synthetic(_K_GENERATED_FIELD, field.name.encode(), fchildren), at, entry))
+        children.append((_Synthetic(_NK.GENERATED_FIELD, field.name.encode(), fchildren), at, entry))
     maker = type(held)
     if _walked(maker.__module__):
         children.append(
@@ -585,20 +481,20 @@ def _class_def_synthetic(
     options = _sources.generation_options(held)
     opt_payload = "\0".join(f"{k}={v!r}" for k, v in options)
     payload = f"{_coded(held.__module__, at)}\0{held.__qualname__}\0{opt_payload}".encode()
-    return _Synthetic(_K_CLASS_DEF, payload, children)
+    return _Synthetic(_NK.CLASS_DEF, payload, children)
 
 
 def _pytreedef_synthetic(tree, at: str, entry: tuple[type | None, frozenset[str]]) -> _Synthetic:
     node = tree.node_data()
     if node is None:
-        return _Synthetic(_K_TREE_LEAF if tree.num_leaves else _K_TREE_NONE, b"", [])
+        return _Synthetic(_NK.TREE_LEAF if tree.num_leaves else _NK.TREE_NONE, b"", [])
     kind, held = node
     children: list = [
         (kind, at, entry),
         (held, f"{at} (a {kind.__qualname__}'s node data)", entry),
         *((child, at, entry) for child in tree.children()),
     ]
-    return _Synthetic(_K_TREE_NODE, b"", children)
+    return _Synthetic(_NK.TREE_NODE, b"", children)
 
 
 class _CanonWalker:
@@ -663,20 +559,20 @@ class _CanonWalker:
             self._push_children(nid, cur.children, use_known=use_known)
             return nid
         if use_known and id(cur) in self.known:
-            nid = self.session.alloc_node(_K_KNOWN_OVERRIDE, b"")
+            nid = self.session.alloc_node(_NK.KNOWN_OVERRIDE, b"")
             self._push_children(nid, [(self.known[id(cur)], cur_at, entry)], use_known=False)
             return nid
         if (leaf := _data_leaf(cur, cur_at)) is not None:
             return self.session.alloc_node(leaf[0], leaf[1])
         if cur is None:
-            return self.session.alloc_node(_K_NULL, b"")
+            return self.session.alloc_node(_NK.NULL, b"")
         t_cur = type(cur)
         if t_cur is bool:
-            return self.session.alloc_node(_K_BOOL, b"\x01" if cur else b"\x00")
+            return self.session.alloc_node(_NK.BOOL, b"\x01" if cur else b"\x00")
         if t_cur is int:
-            return self.session.alloc_node(_K_INT, str(cur).encode())
+            return self.session.alloc_node(_NK.INT, str(cur).encode())
         if t_cur is str:
-            return self.session.alloc_node(_K_STR, cur.encode())
+            return self.session.alloc_node(_NK.STR, cur.encode())
         if isinstance(cur, Tracer):
             raise Unestablished(f"{cur_at}: a value of a trace in progress")
         if isinstance(cur, jax.Array):
@@ -686,7 +582,7 @@ class _CanonWalker:
 
             dtype, bits = terms.held_bits(cur)
             bits_kind, bits_payload = _array_leaf(bits, cur_at)
-            nid = self.session.alloc_node(_K_JAX_ARRAY, b"\x01" if jax.typeof(cur).weak_type else b"\x00")
+            nid = self.session.alloc_node(_NK.JAX_ARRAY, b"\x01" if jax.typeof(cur).weak_type else b"\x00")
             self._push_children(nid, [
                 (dtype, f"{cur_at}.dtype", entry),
                 (_Sentinel(bits_kind, bits_payload), cur_at, entry),
@@ -704,7 +600,7 @@ class _CanonWalker:
         use_known: bool,
     ) -> int | None:
         if isinstance(cur, self.outer_program_type):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_OUTER_PROGRAM, payload=b"")
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.OUTER_PROGRAM, payload=b"")
             if inserted:
                 self._push_children(nid, [
                     (cur.function, f"{cur_at} (its function)", entry),
@@ -718,8 +614,8 @@ class _CanonWalker:
                     f"{cur_at}: a jitted {type(cur).__qualname__} recording no function it wraps"
                 )
             if not _sources.hand_written(wrapped_fn, _walked) and (named := _named(cur, cur_at)) is not None:
-                return self.session.alloc_node(_K_NAMED, f"{named[0]}\0{named[1]}".encode())
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_JIT, payload=b"")
+                return self.session.alloc_node(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.JIT, payload=b"")
             if inserted:
                 opts = _jit_options(cur)
                 jchildren: list = [
@@ -733,9 +629,9 @@ class _CanonWalker:
         if isinstance(cur, types.ModuleType):
             mod_name = _coded(cur.__name__, cur_at)
             if not _walked(cur.__name__):
-                return self.session.alloc_node(_K_MODULE, f"{mod_name}\0unwalked".encode())
+                return self.session.alloc_node(_NK.MODULE, f"{mod_name}\0unwalked".encode())
             nid, inserted = self._intern(
-                cur, entry, use_known=use_known, kind=_K_MODULE, payload=f"{mod_name}\0walked".encode()
+                cur, entry, use_known=use_known, kind=_NK.MODULE, payload=f"{mod_name}\0walked".encode()
             )
             if inserted:
                 mchildren = [
@@ -746,13 +642,13 @@ class _CanonWalker:
                 self._push_children(nid, mchildren, use_known=use_known)
             return nid
         if isinstance(cur, logging.Logger):
-            return self.session.alloc_node(_K_LOGGER, cur.name.encode())
+            return self.session.alloc_node(_NK.LOGGER, cur.name.encode())
         if isinstance(cur, types.FunctionType | type) and _walked(cur.__module__):
             return self._visit_walked_code(cur, cur_at, entry, use_known=use_known)
         if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
             rule_kind, rule_parts = wrapped_rule
             nid, inserted = self._intern(
-                cur, entry, use_known=use_known, kind=_K_CUSTOM_RULE, payload=rule_kind.encode()
+                cur, entry, use_known=use_known, kind=_NK.CUSTOM_RULE, payload=rule_kind.encode()
             )
             if inserted:
                 rchildren = [
@@ -762,20 +658,20 @@ class _CanonWalker:
                 self._push_children(nid, rchildren, use_known=use_known)
             return nid
         if isinstance(cur, type) and "_dew_made" in vars(cur):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_MADE_CLASS, payload=b"")
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.MADE_CLASS, payload=b"")
             if inserted:
                 made_child = (vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)
                 self._push_children(nid, [made_child], use_known=use_known)
             return nid
         if (named := _named(cur, cur_at)) is not None:
-            return self.session.alloc_node(_K_NAMED, f"{named[0]}\0{named[1]}".encode())
+            return self.session.alloc_node(_NK.NAMED, f"{named[0]}\0{named[1]}".encode())
         if isinstance(cur, type):
             if "<locals>" in cur.__qualname__:
                 raise Unestablished(
                     f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function"
                 )
             cls_tag = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}".encode()
-            return self.session.alloc_node(_K_CLASS, cls_tag)
+            return self.session.alloc_node(_NK.CLASS, cls_tag)
         return None
 
     def _visit_walked_code(
@@ -789,7 +685,7 @@ class _CanonWalker:
         mod_name = _coded(cur.__module__, cur_at)
         if isinstance(cur, types.FunctionType):
             payload = f"fn\0{mod_name}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_OWN, payload=payload)
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.OWN, payload=payload)
             if inserted:
                 self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)],
                                     use_known=use_known)
@@ -799,7 +695,7 @@ class _CanonWalker:
                 f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function"
             )
         payload = f"cls\0{mod_name}\0{cur.__qualname__}".encode()
-        nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_OWN, payload=payload)
+        nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.OWN, payload=payload)
         if inserted:
             classes = [held for held in cur.__mro__ if _walked(held.__module__)]
             if _sources.own_source(cur.__module__):
@@ -825,7 +721,7 @@ class _CanonWalker:
     ) -> int | None:
         t_cur = type(cur)
         if isinstance(cur, tuple | list):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_SEQUENCE, payload=b"")
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.SEQUENCE, payload=b"")
             if inserted:
                 self._push_children(nid, [
                     (t_cur, cur_at, entry),
@@ -833,17 +729,17 @@ class _CanonWalker:
                 ], use_known=use_known)
             return nid
         if isinstance(cur, set | frozenset):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_SET, payload=b"")
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.SET, payload=b"")
             if inserted:
                 schildren = [(t_cur, cur_at, entry), *((each, cur_at, entry) for each in cur)]
                 self._push_children(nid, schildren, use_known=use_known)
             return nid
         if isinstance(cur, Mapping):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_MAP, payload=b"")
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.MAP, payload=b"")
             if inserted:
                 mchildren = [
                     (t_cur, cur_at, entry),
-                    *((_Synthetic(_K_MAP_ENTRY, b"",
+                    *((_Synthetic(_NK.MAP_ENTRY, b"",
                                   [(k, cur_at, entry), (v, f"{cur_at}[{k!r}]", entry)]),
                        cur_at, entry)
                       for k, v in cur.items()),
@@ -851,7 +747,7 @@ class _CanonWalker:
                 self._push_children(nid, mchildren, use_known=use_known)
             return nid
         if isinstance(cur, functools.partial):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_PARTIAL, payload=b"")
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.PARTIAL, payload=b"")
             if inserted:
                 self._push_children(nid, [
                     (t_cur, cur_at, entry),
@@ -862,7 +758,7 @@ class _CanonWalker:
             return nid
         if isinstance(cur, types.MethodType):
             nid, inserted = self._intern(
-                cur, entry, use_known=use_known, kind=_K_METHOD, payload=cur.__name__.encode()
+                cur, entry, use_known=use_known, kind=_NK.METHOD, payload=cur.__name__.encode()
             )
             if inserted:
                 function = cur.__func__
@@ -880,16 +776,16 @@ class _CanonWalker:
             return nid
         if isinstance(cur, types.FunctionType):
             payload = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_FUNCTION, payload=payload)
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.FUNCTION, payload=payload)
             if inserted:
                 self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)],
                                     use_known=use_known)
             return nid
         if isinstance(cur, _RIME_VALUE_TYPES):
             payload = f"{type(cur).__module__}.{type(cur).__qualname__}\0{cur!r}".encode()
-            return self.session.alloc_node(_K_NATIVE, payload)
+            return self.session.alloc_node(_NK.NATIVE, payload)
         if _sources.generated_instance(cur):
-            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_RECORD, payload=b"")
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.RECORD, payload=b"")
             if inserted:
                 rchildren = [
                     (t_cur, cur_at, entry),
@@ -913,26 +809,26 @@ class _CanonWalker:
 
         key = terms.parameter_key(cur)
         if isinstance(key, tuple) and key[0] != "object":
-            return self.session.alloc_node(_K_NATIVE, _plain_check(key, cur_at))
+            return self.session.alloc_node(_NK.NATIVE, _plain_check(key, cur_at))
         if isinstance(cur, xla_client.Traceback):
-            return self.session.alloc_node(_K_TRACEBACK, "\n".join(traceback_frames(cur)).encode())
+            return self.session.alloc_node(_NK.TRACEBACK, "\n".join(traceback_frames(cur)).encode())
         if isinstance(cur, self.pytreedef_type):
             syn = _pytreedef_synthetic(cur, cur_at, entry)
             nid = self.session.alloc_node(syn.kind, syn.payload)
             self._push_children(nid, syn.children, use_known=use_known)
             return nid
         if isinstance(cur, Format):
-            nid = self.session.alloc_node(_K_FORMAT, b"")
+            nid = self.session.alloc_node(_NK.FORMAT, b"")
             self._push_children(nid, [(cur.layout, f"{cur_at}.layout", entry),
                                       (cur.sharding, f"{cur_at}.sharding", entry)], use_known=use_known)
             return nid
         if cur is Layout.AUTO:
-            return self.session.alloc_node(_K_LAYOUT_AUTO, b"")
+            return self.session.alloc_node(_NK.LAYOUT_AUTO, b"")
         if isinstance(cur, jax.Device):
-            return self.session.alloc_node(_K_DEVICE, f"{cur.platform}\0{cur.id}\0{cur.device_kind}".encode())
+            return self.session.alloc_node(_NK.DEVICE, f"{cur.platform}\0{cur.id}\0{cur.device_kind}".encode())
         if isinstance(cur, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(cur):
             [device] = cur.device_set
-            nid = self.session.alloc_node(_K_DEVICE_SHARDING, str(cur.memory_kind).encode())
+            nid = self.session.alloc_node(_NK.DEVICE_SHARDING, str(cur.memory_kind).encode())
             self._push_children(nid, [(device, cur_at, entry)], use_known=use_known)
             return nid
         t_cur = type(cur)
@@ -947,7 +843,7 @@ class _CanonWalker:
                         f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} leaves "
                         f"{', '.join(sorted(unset))} unset, which has no form an identity can state"
                     )
-                nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_OBJECT, payload=b"")
+                nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_NK.OBJECT, payload=b"")
                 if inserted:
                     ochildren = [
                         (t_cur, cur_at, entry),
@@ -959,11 +855,11 @@ class _CanonWalker:
                 return nid
         if (conv := _converter(cur)) is not None:
             conv_fn, takes_self, takes_field = conv
-            nid = self.session.alloc_node(_K_CONVERTER, bytes([int(takes_self), int(takes_field)]))
+            nid = self.session.alloc_node(_NK.CONVERTER, bytes([int(takes_self), int(takes_field)]))
             self._push_children(nid, [(conv_fn, f"{cur_at}'s converter", entry)], use_known=use_known)
             return nid
         if _stateless(cur):
-            nid = self.session.alloc_node(_K_STATELESS, b"")
+            nid = self.session.alloc_node(_NK.STATELESS, b"")
             self._push_children(nid, [(t_cur, f"{cur_at} (its type)", entry)], use_known=use_known)
             return nid
         raise Unestablished(

@@ -121,10 +121,21 @@ fn persist_entry_if_configured(entry: &ImageEntry) -> Result<(), FfiError> {
     let fname = cache_entry_filename(&entry.image_digest);
     let rel = loc.entry_rel(&fname);
     let display = loc.entry_display(&fname);
-    if rime_fs::exists_regular_under(&loc.root, &rel)
-        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))?
-    {
-        return Ok(());
+    match rime_fs::read_regular_under(&loc.root, &rel, None) {
+        Ok(bytes) => {
+            if let Ok(bundle) = KernelBundle::decode_and_verify(&bytes)
+                && bundle.entries.contains_key(&entry.image_digest)
+            {
+                return Ok(());
+            }
+        }
+        Err(FsError::NotFound(_)) => {}
+        Err(err) => {
+            return Err(FfiError::CachePersist(format!(
+                "{}: {err}",
+                display.display()
+            )));
+        }
     }
     let mut single = KernelBundle::new();
     single.entries.insert(entry.image_digest, entry.clone());
@@ -181,10 +192,31 @@ fn persist_schedule_ref_if_configured(
     let fname = schedule_ref_filename(schedule_key);
     let rel = loc.entry_rel(&fname);
     let display = loc.entry_display(&fname);
-    if rime_fs::exists_regular_under(&loc.root, &rel)
-        .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))?
-    {
-        return Ok(());
+    match rime_fs::open_regular_under(&loc.root, &rel) {
+        Ok(file) => match rime_fs::read_regular_file(file, Some(SCHEDULE_REF_LEN)) {
+            Ok(bytes) => {
+                if decode_schedule_ref(schedule_key, &bytes).ok() == Some(*image_digest) {
+                    return Ok(());
+                }
+            }
+            Err(FsError::Refused(_)) => {
+                // Regular file already passed no-follow open, so refusal here means oversized
+                // corrupt payload; repair atomically below.
+            }
+            Err(err) => {
+                return Err(FfiError::CachePersist(format!(
+                    "{}: {err}",
+                    display.display()
+                )));
+            }
+        },
+        Err(FsError::NotFound(_)) => {}
+        Err(err) => {
+            return Err(FfiError::CachePersist(format!(
+                "{}: {err}",
+                display.display()
+            )));
+        }
     }
     let encoded = encode_schedule_ref(schedule_key, image_digest);
     rime_fs::write_atomic_under(&loc.root, &rel, &encoded)
@@ -212,14 +244,7 @@ pub fn install_schedule_ref(
     // Ensure the referenced image is installed, verified, and present in the active cache dir.
     let entry = get_verified(image_digest)?;
     persist_entry_if_configured(&entry)?;
-    if let Some(loc) = persistent_location() {
-        let fname = schedule_ref_filename(schedule_key);
-        let rel = loc.entry_rel(&fname);
-        let display = loc.entry_display(&fname);
-        let encoded = encode_schedule_ref(schedule_key, image_digest);
-        rime_fs::write_atomic_under(&loc.root, &rel, &encoded)
-            .map_err(|err| FfiError::CachePersist(format!("{}: {err}", display.display())))?;
-    }
+    persist_schedule_ref_if_configured(schedule_key, image_digest)?;
     let mut guard = schedule_ref_table()
         .write()
         .expect("schedule ref lock poisoned");
@@ -276,23 +301,27 @@ pub fn lookup_schedule_ref_verified(
     Ok(Some(entry))
 }
 
-/// Verifies EVERY entry in `bundle` before atomically installing all of them.
-pub fn install_bundle(bundle: KernelBundle) -> Result<usize, FfiError> {
-    for entry in bundle.entries.values() {
-        entry.verify()?;
-    }
+fn insert_verified_bundle(bundle: KernelBundle) -> usize {
     let count = bundle.entries.len();
     let mut guard = table().write().expect("image registry lock poisoned");
     for (digest, entry) in bundle.entries {
         guard.insert(digest, Arc::new(entry));
     }
-    Ok(count)
+    count
 }
 
-/// Decodes and verifies raw bundle bytes, then atomically installs them.
+/// Verifies EVERY entry in `bundle` once before atomically installing all of them.
+pub fn install_bundle(bundle: KernelBundle) -> Result<usize, FfiError> {
+    for entry in bundle.entries.values() {
+        entry.verify()?;
+    }
+    Ok(insert_verified_bundle(bundle))
+}
+
+/// Decodes and verifies raw bundle bytes once, then atomically installs them.
 pub fn install_bundle_bytes(bytes: &[u8]) -> Result<usize, FfiError> {
     let bundle = KernelBundle::decode_and_verify(bytes)?;
-    install_bundle(bundle)
+    Ok(insert_verified_bundle(bundle))
 }
 
 /// Looks up a previously verified kernel image by full 32-byte digest.
@@ -496,6 +525,55 @@ mod tests {
         *persistent_slot().write().unwrap() = prev;
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn torn_persistent_cache_entries_are_repaired_atomically() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
+        let prev = persistent_location();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("rime_cache_torn_repair_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        clear();
+        set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
+        let cubin = minimal_elf_cubin_for_symbol("rime_repair_test");
+        let entry = ImageEntry {
+            image_digest: *blake3::hash(&cubin).as_bytes(),
+            recipe_key: [0xcc; 32],
+            target_sm: TargetSm::Sm90a,
+            entry_symbol: "rime_repair_test".into(),
+            smem_bytes: 0,
+            uses_pdl: false,
+            required_features: 0,
+            reg_count: 32,
+            frame_bytes: 0,
+            cubin,
+        };
+        let sched = [0x66u8; 32];
+        let digest = install_entry(entry.clone()).unwrap();
+        install_schedule_ref(&sched, &digest).unwrap();
+
+        let kb_path = dir.join("rime_images").join(cache_entry_filename(&digest));
+        let ref_path = dir.join("rime_images").join(schedule_ref_filename(&sched));
+        std::fs::write(&kb_path, b"").unwrap();
+        std::fs::write(&ref_path, b"").unwrap();
+
+        // Cold readers still fail loudly on torn entries rather than silently ignoring them.
+        clear();
+        assert!(lookup_schedule_ref_verified(&sched).is_err());
+
+        // Republishing atomically repairs both torn regular files so a fresh cold reader succeeds.
+        install_entry(entry).unwrap();
+        install_schedule_ref(&sched, &digest).unwrap();
+        clear();
+        let recovered = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(recovered.image_digest, digest);
+
+        clear();
+        *persistent_slot().write().unwrap() = prev;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(all(unix, not(miri)))]

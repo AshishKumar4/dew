@@ -589,6 +589,6 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert retimed_b200.store_reduce_latency == (1.5e-7, 4.0e-12)
     assert retimed_b200.gather_latency == (2.0e-7, 5.0e-12)
     copy_chain = facts.Work(chains=(facts.Chain(copies=1, copy_bytes=4096, stages=2),))
-    assert facts.chained(copy_chain, no_l2) == pytest.approx(500e-9)
+    assert facts.chained(copy_chain, no_l2) == 1000e-9 / 2
     store_chain = facts.Work(chains=(facts.Chain(stores=1, store_bytes=1000, stages=2),))
-    assert facts.chained(store_chain, retimed_b200) == pytest.approx(1.2e-7 + 3.0e-9)
+    assert facts.chained(store_chain, retimed_b200) == 1.2e-7 + 3.0e-12 * 1000.0

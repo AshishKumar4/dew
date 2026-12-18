@@ -871,11 +871,11 @@ def _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp: dict, ver: tuple[
             nvdisasm_resolver=lambda: None,
         )
 
-    # Rust exports one canonical `CANON_NODE_KINDS` table consumed by both Python encoders.
+    # Rust exports one canonical `CANON_NODE_KINDS` table consumed by both Python encoders via `NODE_KINDS`.
     assert set(_rime.CANON_NODE_KINDS.values()) == set(range(len(_rime.CANON_NODE_KINDS)))
-    assert _rime.CANON_NODE_KINDS["NULL"] == _stated._K_NULL == _rime_capture._NK_NULL
-    assert _rime.CANON_NODE_KINDS["PARTIAL"] == _stated._K_PARTIAL == _rime_capture._NK_PARTIAL
-    assert _rime.CANON_NODE_KINDS["UNORDERED_MAP"] == _rime_capture._NK_UNORDERED_MAP
+    assert _rime.CANON_NODE_KINDS["NULL"] == _stated._NK.NULL == _rime_capture.NODE_KINDS.NULL
+    assert _rime.CANON_NODE_KINDS["PARTIAL"] == _stated._NK.PARTIAL == _rime_capture.NODE_KINDS.PARTIAL
+    assert _rime.CANON_NODE_KINDS["UNORDERED_MAP"] == _rime_capture.NODE_KINDS.UNORDERED_MAP
 
     sem = _rime.blake3_domain_bytes("sem", b"gemm")
     facts = _rime.blake3_domain_bytes("facts", b"sm_90a")

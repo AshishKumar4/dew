@@ -36,7 +36,7 @@ structure core.num.nonzero.ZeroablePrimitive (Self : Type _) (Self_NonZeroInner
   markerCopyInst1 : core.marker.Copy Self_NonZeroInner
 
 /-- [rime_facts::catalog::RegisterRaises]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 19:0-23:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 20:0-24:1
     Visibility: public -/
 structure catalog.RegisterRaises where
   lowest : Std.I64
@@ -44,7 +44,7 @@ structure catalog.RegisterRaises where
   step : Std.I64
 
 /-- [rime_facts::catalog::Control]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 44:0-56:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 45:0-57:1
     Visibility: public -/
 structure catalog.Control where
   wait : F64
@@ -60,7 +60,7 @@ structure catalog.Control where
   trip : F64
 
 /-- [rime_facts::catalog::Multiprocessor]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 60:0-76:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 61:0-77:1
     Visibility: public -/
 structure catalog.Multiprocessor where
   resident_threads : Std.I64
@@ -80,7 +80,7 @@ structure catalog.Multiprocessor where
   register_raises : Option catalog.RegisterRaises
 
 /-- [rime_facts::catalog::IsaLegality]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 110:0-128:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 111:0-129:1
     Visibility: public -/
 structure catalog.IsaLegality where
   issuers : alloc.vec.Vec String
@@ -99,7 +99,7 @@ structure catalog.IsaLegality where
   accurate_exp : Bool
 
 /-- [rime_facts::catalog::ArchitectureRates]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 153:0-164:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 154:0-165:1
     Visibility: public -/
 structure catalog.ArchitectureRates where
   tensor_rates : alloc.collections.btree.map.BTreeMap String Std.I64
@@ -115,7 +115,7 @@ structure catalog.ArchitectureRates where
   l2_shares_reductions : Bool
 
 /-- [rime_facts::catalog::Architecture]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 168:0-173:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 169:0-174:1
     Visibility: public -/
 structure catalog.Architecture where
   legality : catalog.IsaLegality
@@ -124,7 +124,7 @@ structure catalog.Architecture where
   control : Option catalog.Control
 
 /-- [rime_facts::catalog::Measured]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 200:0-209:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 201:0-210:1
     Visibility: public -/
 structure catalog.Measured where
   fixed : Option F64
@@ -137,7 +137,7 @@ structure catalog.Measured where
   summed_walks : Bool
 
 /-- [rime_facts::catalog::Clocked]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 213:0-226:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 214:0-227:1
     Visibility: public -/
 structure catalog.Clocked where
   step : Option F64
@@ -152,7 +152,7 @@ structure catalog.Clocked where
   gather : Option (F64 × F64)
 
 /-- [rime_facts::UnitKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 319:0-328:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 320:0-329:1
     Visibility: public -/
 @[discriminant isize]
 inductive UnitKind where
@@ -166,7 +166,7 @@ inductive UnitKind where
 | Ratio : UnitKind
 
 /-- [rime_facts::ProvenanceKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 272:0-279:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 273:0-280:1
     Visibility: public -/
 @[discriminant isize]
 inductive ProvenanceKind where
@@ -178,7 +178,7 @@ inductive ProvenanceKind where
 | Simulator : ProvenanceKind
 
 /-- [rime_facts::Provenance]
-    Source: 'crates/rime-facts/src/lib.rs', lines 347:0-353:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 348:0-354:1
     Visibility: public -/
 structure Provenance where
   kind : ProvenanceKind
@@ -187,14 +187,14 @@ structure Provenance where
   source : String
 
 /-- [rime_facts::catalog::FactProvenance]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 230:0-233:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 231:0-234:1
     Visibility: public -/
 structure catalog.FactProvenance where
   field : String
   provenance : Provenance
 
 /-- [rime_facts::catalog::TargetSpec]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 237:0-258:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 238:0-259:1
     Visibility: public -/
 structure catalog.TargetSpec where
   generation : String
@@ -232,7 +232,7 @@ structure exact.ExactSum where
   non_finite : F64
 
 /-- [rime_facts::TargetSm]
-    Source: 'crates/rime-facts/src/lib.rs', lines 23:0-48:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 24:0-49:1
     Visibility: public -/
 @[discriminant u16 [75,80,86,87,89,90,901,100,1001,103,1031,110,1101,120,1201,121,1211,2002,2003,2004,2005,2006,2007,2008]]
 inductive TargetSm where
@@ -262,7 +262,7 @@ inductive TargetSm where
 | Tpu7x : TargetSm
 
 /-- [rime_facts::FactsError]
-    Source: 'crates/rime-facts/src/lib.rs', lines 51:0-75:1
+    Source: 'crates/rime-facts/src/lib.rs', lines 52:0-76:1
     Visibility: public -/
 @[discriminant isize]
 inductive FactsError where
@@ -465,7 +465,7 @@ structure work.UnitSeconds where
   unpriced : F64
 
 /-- [rime_facts::work::Latencies]
-    Source: 'crates/rime-facts/src/work.rs', lines 1427:0-1442:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1463:0-1478:1 -/
 structure work.Latencies where
   step : F64
   fixed : F64
@@ -483,14 +483,14 @@ structure work.Latencies where
   per_byte : F64
 
 /-- [rime_facts::work::Serial]
-    Source: 'crates/rime-facts/src/work.rs', lines 1696:0-1699:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1732:0-1735:1
     Visibility: public -/
 structure work.Serial where
   consumers : Std.I64
   ahead : F64
 
 /-- [rime_facts::work::ResidentWave]
-    Source: 'crates/rime-facts/src/work.rs', lines 1721:0-1733:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1757:0-1769:1 -/
 structure work.ResidentWave where
   per_program : work.Work
   «at» : work.Rates
@@ -505,19 +505,19 @@ structure work.ResidentWave where
   lone : F64
 
 /-- [rime_facts::work::FusedSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1868:0-1870:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1904:0-1906:1
     Visibility: public -/
 structure work.FusedSchedule where
   facts : work.PricedTarget
 
 /-- [rime_facts::work::WalkSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1904:0-1906:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1940:0-1942:1
     Visibility: public -/
 structure work.WalkSchedule where
   facts : work.PricedTarget
 
 /-- [rime_facts::work::KernelFormsKind]
-    Source: 'crates/rime-facts/src/work.rs', lines 1954:0-1958:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1990:0-1994:1
     Visibility: public -/
 @[discriminant isize]
 inductive work.KernelFormsKind where

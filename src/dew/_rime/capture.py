@@ -28,72 +28,65 @@ fresh_local_exec_key = _rime.fresh_local_exec_key
 
 _NAN_BITS: bytes = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
 
-# NodeKind discriminants exported once by Rust `rime_canon::graph::NodeKind::ALL_TAGS`.
-_NK = _rime.CANON_NODE_KINDS
-(
-    _NK_NULL,
-    _NK_BOOL,
-    _NK_INT,
-    _NK_FLOAT,
-    _NK_COMPLEX,
-    _NK_STR,
-    _NK_BYTES,
-    _NK_DTYPE,
-    _NK_NDARRAY,
-    _NK_JAX_ARRAY,
-    _NK_SEQUENCE,
-    _NK_SET,
-    _NK_MAP,
-    _NK_MAP_ENTRY,
-    _NK_RECORD,
-    _NK_NAMED_FIELD,
-    _NK_NAMED,
-    _NK_CLASS,
-    _NK_PARTIAL,
-    _NK_NATIVE,
-    _NK_OBJECT,
-    _NK_FORMAT,
-    _NK_LAYOUT_AUTO,
-    _NK_DEVICE,
-    _NK_DEVICE_SHARDING,
-    _NK_TREE_NODE,
-    _NK_TREE_LEAF,
-    _NK_UNORDERED_SET,
-    _NK_UNORDERED_MAP,
-) = (
-    _NK[name]
-    for name in (
-        "NULL",
-        "BOOL",
-        "INT",
-        "FLOAT_BITS",
-        "COMPLEX_BITS",
-        "STR",
-        "BYTES",
-        "DTYPE",
-        "ND_ARRAY",
-        "JAX_ARRAY",
-        "SEQUENCE",
-        "SET",
-        "MAP",
-        "MAP_ENTRY",
-        "RECORD",
-        "NAMED_FIELD",
-        "NAMED",
-        "CLASS",
-        "PARTIAL",
-        "NATIVE",
-        "OBJECT",
-        "FORMAT",
-        "LAYOUT_AUTO",
-        "DEVICE",
-        "DEVICE_SHARDING",
-        "TREE_NODE",
-        "TREE_LEAF",
-        "UNORDERED_SET",
-        "UNORDERED_MAP",
-    )
-)
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CanonNodeKinds:
+    """Typed view of Rust `rime_canon::graph::NodeKind::ALL_TAGS`, verified 1-to-1 at import."""
+
+    NULL: int
+    BOOL: int
+    INT: int
+    FLOAT_BITS: int
+    COMPLEX_BITS: int
+    STR: int
+    BYTES: int
+    DTYPE: int
+    SCALAR_ARRAY: int
+    ND_ARRAY: int
+    JAX_ARRAY: int
+    SEQUENCE: int
+    SET: int
+    MAP: int
+    MAP_ENTRY: int
+    RECORD: int
+    NAMED_FIELD: int
+    NAMED: int
+    CLASS: int
+    OWN: int
+    CLASS_DEF: int
+    GENERATED_FIELD: int
+    FUNCTION: int
+    FUNCTION_READS: int
+    MODULE: int
+    LOGGER: int
+    PARTIAL: int
+    METHOD: int
+    JIT: int
+    OUTER_PROGRAM: int
+    NATIVE: int
+    STATELESS: int
+    MADE_CLASS: int
+    OBJECT: int
+    FORMAT: int
+    LAYOUT_AUTO: int
+    DEVICE: int
+    DEVICE_SHARDING: int
+    TRACEBACK: int
+    TREE_NODE: int
+    TREE_LEAF: int
+    TREE_NONE: int
+    CONVERTER: int
+    LIBRARY_SENTINEL: int
+    CUSTOM_RULE: int
+    KNOWN_OVERRIDE: int
+    MISSING: int
+    UNSPECIFIED: int
+    UNORDERED_SET: int
+    UNORDERED_MAP: int
+
+
+NODE_KINDS: CanonNodeKinds = CanonNodeKinds(**_rime.CANON_NODE_KINDS)
+_NK = NODE_KINDS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -249,7 +242,7 @@ class _RegionEncoder:
         return f"{self._session_nonce}:{slot}:{kind.__module__}.{kind.__qualname__}".encode()
 
     def _intern_param(self, target) -> int:
-        node_id, inserted = self._param_session.intern_or_alloc(id(target), 0, _NK_NULL, b"")
+        node_id, inserted = self._param_session.intern_or_alloc(id(target), 0, _NK.NULL, b"")
         if inserted:
             self._keepalive.append(target)
             self._param_pending.append((node_id, target))
@@ -288,7 +281,7 @@ class _RegionEncoder:
 
         if isinstance(array_like, jax.Array):
             if not array_like.is_fully_addressable:
-                return _NK_OBJECT, self._intern_opaque(array_like)
+                return _NK.OBJECT, self._intern_opaque(array_like)
             if jnp.issubdtype(array_like.dtype, jax.dtypes.prng_key):
                 contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(array_like)))
                 dtype_name = f"prng_key:{array_like.dtype}"
@@ -298,44 +291,44 @@ class _RegionEncoder:
             fp = blake3_array_fingerprint(
                 dtype_name, [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
-            return _NK_JAX_ARRAY, fp.encode()
+            return _NK.JAX_ARRAY, fp.encode()
         if isinstance(array_like, np.ndarray | np.generic):
             if isinstance(array_like, np.ndarray) and array_like.dtype.hasobject:
-                return _NK_OBJECT, self._intern_opaque(array_like)
+                return _NK.OBJECT, self._intern_opaque(array_like)
             contiguous = np.ascontiguousarray(np.asarray(array_like))
             fp = blake3_array_fingerprint(
                 str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
-            return _NK_NDARRAY, fp.encode()
+            return _NK.ND_ARRAY, fp.encode()
         return None
 
     def _leaf_meta(self, cur) -> tuple[int, bytes] | None:
         import numpy as np
 
         if cur is None:
-            return _NK_NULL, b""
+            return _NK.NULL, b""
         if type(cur) is bool:
-            return _NK_BOOL, b"\x01" if cur else b"\x00"
+            return _NK.BOOL, b"\x01" if cur else b"\x00"
         if type(cur) is int:
-            return _NK_INT, str(cur).encode()
+            return _NK.INT, str(cur).encode()
         if type(cur) is float:
             bits = struct.pack("<d", cur) if not math.isnan(cur) else _NAN_BITS
-            return _NK_FLOAT, bits
+            return _NK.FLOAT_BITS, bits
         if type(cur) is complex:
             re_b = struct.pack("<d", cur.real) if not math.isnan(cur.real) else _NAN_BITS
             im_b = struct.pack("<d", cur.imag) if not math.isnan(cur.imag) else _NAN_BITS
-            return _NK_COMPLEX, re_b + im_b
+            return _NK.COMPLEX_BITS, re_b + im_b
         if type(cur) is str:
-            return _NK_STR, cur.encode()
+            return _NK.STR, cur.encode()
         if isinstance(cur, bytes | bytearray):
-            return _NK_BYTES, bytes(cur)
+            return _NK.BYTES, bytes(cur)
         if isinstance(cur, np.dtype):
-            return _NK_DTYPE, str(cur).encode()
+            return _NK.DTYPE, str(cur).encode()
         if isinstance(cur, enum.Enum):
             tag = f"enum:{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}"
-            return _NK_NAMED, tag.encode()
+            return _NK.NAMED, tag.encode()
         if isinstance(cur, type):
-            return _NK_CLASS, f"{cur.__module__}.{cur.__qualname__}".encode()
+            return _NK.CLASS, f"{cur.__module__}.{cur.__qualname__}".encode()
         return self._array_fingerprint_bytes(cur)
 
     @staticmethod
@@ -351,35 +344,35 @@ class _RegionEncoder:
         from jax._src import flattree, literals
 
         if isinstance(cur, flattree.FTTuple):
-            return _NK_RECORD, b"jax:FTTuple", [self._intern_param(e) for e in cur.elts]
+            return _NK.RECORD, b"jax:FTTuple", [self._intern_param(e) for e in cur.elts]
         if isinstance(cur, flattree.FTSingleton):
-            return _NK_RECORD, b"jax:FTSingleton", [self._intern_param(cur.val)]
+            return _NK.RECORD, b"jax:FTSingleton", [self._intern_param(cur.val)]
         if isinstance(cur, flattree.FTStatic):
-            return _NK_RECORD, b"jax:FTStatic", [self._intern_param(cur.val)]
+            return _NK.RECORD, b"jax:FTStatic", [self._intern_param(cur.val)]
         if isinstance(cur, flattree.FTFiltered):
-            return _NK_RECORD, b"jax:FTFiltered", [self._intern_param(cur.val)]
+            return _NK.RECORD, b"jax:FTFiltered", [self._intern_param(cur.val)]
         if isinstance(cur, flattree.FTDict):
-            return _NK_RECORD, b"jax:FTDict", [
+            return _NK.RECORD, b"jax:FTDict", [
                 self._intern_param(cur.keys),
                 self._intern_param(cur._vals),
             ]
         if isinstance(cur, flattree.FTPyTree):
-            return _NK_RECORD, b"jax:FTPyTree", [
+            return _NK.RECORD, b"jax:FTPyTree", [
                 self._intern_param(cur.tree),
                 self._intern_param(tuple(cur.vals)),
             ]
         if isinstance(cur, literals.TypedInt):
-            return _NK_RECORD, b"jax:TypedInt", [
+            return _NK.RECORD, b"jax:TypedInt", [
                 self._intern_param(int(cur)),
                 self._intern_param(cur.dtype),
             ]
         if isinstance(cur, literals.TypedFloat):
-            return _NK_RECORD, b"jax:TypedFloat", [
+            return _NK.RECORD, b"jax:TypedFloat", [
                 self._intern_param(self._typed_scalar_le_bytes(float(cur), cur.dtype)),
                 self._intern_param(cur.dtype),
             ]
         if isinstance(cur, literals.TypedComplex):
-            return _NK_RECORD, b"jax:TypedComplex", [
+            return _NK.RECORD, b"jax:TypedComplex", [
                 self._intern_param(self._typed_scalar_le_bytes(complex(cur), cur.dtype)),
                 self._intern_param(cur.dtype),
             ]
@@ -390,8 +383,8 @@ class _RegionEncoder:
             "Right",
         ):
             if cur.is_left:
-                return _NK_RECORD, b"jax:Either.Left", [self._intern_param(cur.from_left())]
-            return _NK_RECORD, b"jax:Either.Right", [self._intern_param(cur.from_right())]
+                return _NK.RECORD, b"jax:Either.Left", [self._intern_param(cur.from_left())]
+            return _NK.RECORD, b"jax:Either.Right", [self._intern_param(cur.from_right())]
         return None
 
     def _jax_structural_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
@@ -405,7 +398,7 @@ class _RegionEncoder:
         from dew._rime import facts as rime_facts
 
         if cur is UNSPECIFIED:
-            return _NK_NATIVE, b"jax:UNSPECIFIED", []
+            return _NK.NATIVE, b"jax:UNSPECIFIED", []
         if isinstance(cur, ManualAxisType):
             children = [
                 self._intern_param(cur.varying),
@@ -413,7 +406,7 @@ class _RegionEncoder:
                 self._intern_param(cur.reduced),
                 self._intern_param(cur.unreduced_kind),
             ]
-            return _NK_RECORD, b"jax:ManualAxisType", children
+            return _NK.RECORD, b"jax:ManualAxisType", children
         if isinstance(cur, PartitionSpec):
             children = [
                 self._intern_param(cur.partitions),
@@ -421,18 +414,18 @@ class _RegionEncoder:
                 self._intern_param(cur.reduced),
                 self._intern_param(cur.unreduced_kind),
             ]
-            return _NK_RECORD, b"jax:PartitionSpec", children
+            return _NK.RECORD, b"jax:PartitionSpec", children
         if cur is Layout.AUTO:
-            return _NK_LAYOUT_AUTO, b"auto", []
+            return _NK.LAYOUT_AUTO, b"auto", []
         if isinstance(cur, Layout):
             children = [
                 self._intern_param(cur.major_to_minor),
                 self._intern_param(cur.tiling),
                 self._intern_param(cur.sub_byte_element_size_in_bits),
             ]
-            return _NK_RECORD, b"jax:Layout", children
+            return _NK.RECORD, b"jax:Layout", children
         if isinstance(cur, Format):
-            return _NK_FORMAT, b"jax:Format", [
+            return _NK.FORMAT, b"jax:Format", [
                 self._intern_param(cur.layout),
                 self._intern_param(cur.sharding),
             ]
@@ -442,11 +435,11 @@ class _RegionEncoder:
                 self._intern_param(cur.spec),
                 self._intern_param(cur.memory_kind),
             ]
-            return _NK_DEVICE_SHARDING, b"jax:NamedSharding", children
+            return _NK.DEVICE_SHARDING, b"jax:NamedSharding", children
         if isinstance(cur, Mesh):
-            sizes_node = self._param_session.alloc_node(_NK_SEQUENCE, b"mesh_sizes")
+            sizes_node = self._param_session.alloc_node(_NK.SEQUENCE, b"mesh_sizes")
             size_children = [
-                self._param_session.alloc_node(_NK_INT, str(int(cur.shape[name])).encode())
+                self._param_session.alloc_node(_NK.INT, str(int(cur.shape[name])).encode())
                 for name in cur.axis_names
             ]
             self._param_session.set_children(sizes_node, size_children)
@@ -455,14 +448,14 @@ class _RegionEncoder:
                 self._intern_param(cur.axis_types),
                 sizes_node,
             ]
-            return _NK_DEVICE, b"jax:Mesh", children
+            return _NK.DEVICE, b"jax:Mesh", children
         if isinstance(cur, AbstractMesh):
             children = [
                 self._intern_param(cur.axis_sizes),
                 self._intern_param(cur.axis_names),
                 self._intern_param(cur.axis_types),
             ]
-            return _NK_DEVICE, b"jax:AbstractMesh", children
+            return _NK.DEVICE, b"jax:AbstractMesh", children
         if isinstance(cur, ShapedArray):
             manual = cur.manual_axis_type
             manual_tuple = (
@@ -479,15 +472,15 @@ class _RegionEncoder:
                 self._intern_param(cur.layout),
                 self._intern_param(manual_tuple),
             ]
-            return _NK_RECORD, b"jax:ShapedArray", children
+            return _NK.RECORD, b"jax:ShapedArray", children
         if isinstance(cur, jax.tree_util.PyTreeDef):
             node = cur.node_data()
             if node is None:
-                return _NK_TREE_LEAF, b"leaf", []
+                return _NK.TREE_LEAF, b"leaf", []
             node_kind, aux = node
             tag = f"{node_kind.__module__}.{node_kind.__qualname__}".encode()
             children = [self._intern_param(aux), *(self._intern_param(ch) for ch in cur.children())]
-            return _NK_TREE_NODE, tag, children
+            return _NK.TREE_NODE, tag, children
         if isinstance(cur, jax.lax.DotAlgorithm):
             fields = (
                 cur.lhs_precision_type,
@@ -498,14 +491,14 @@ class _RegionEncoder:
                 cur.num_primitive_operations,
                 cur.allow_imprecise_accumulation,
             )
-            return _NK_RECORD, b"jax:DotAlgorithm", [self._intern_param(part) for part in fields]
+            return _NK.RECORD, b"jax:DotAlgorithm", [self._intern_param(part) for part in fields]
         if isinstance(cur, jax_core.Jaxpr):
             sub_slot = self._scan_jaxpr(cur.jaxpr, cur.consts)
-            return _NK_NATIVE, f"jax:ClosedJaxpr:{sub_slot}".encode(), []
+            return _NK.NATIVE, f"jax:ClosedJaxpr:{sub_slot}".encode(), []
         if isinstance(cur, rime_facts.VALUE_TYPES):
             _, args = cur.__reduce__()
             tag = f"rime:{type(cur).__qualname__}".encode()
-            return _NK_RECORD, tag, [self._intern_param(args)]
+            return _NK.RECORD, tag, [self._intern_param(args)]
         return self._jax_flattree_or_literal_meta(cur)
 
     def _container_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
@@ -527,35 +520,35 @@ class _RegionEncoder:
             if extra:
                 extra_nodes: list[int] = []
                 for attr_name, attr_val in sorted(extra.items()):
-                    fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, str(attr_name).encode())
+                    fn_id = self._param_session.alloc_node(_NK.NAMED_FIELD, str(attr_name).encode())
                     self._param_session.set_children(fn_id, [self._intern_param(attr_val)])
                     extra_nodes.append(fn_id)
-                attrs_node = self._param_session.alloc_node(_NK_RECORD, b"partial_attrs")
+                attrs_node = self._param_session.alloc_node(_NK.RECORD, b"partial_attrs")
                 self._param_session.set_children(attrs_node, extra_nodes)
                 children.append(attrs_node)
-            return _NK_PARTIAL, tag, children
+            return _NK.PARTIAL, tag, children
         if isinstance(cur, tuple):
             kind = type(cur)
             tag = b"tuple" if kind is tuple else f"nt:{kind.__module__}.{kind.__qualname__}".encode()
-            return _NK_SEQUENCE, tag, [self._intern_param(element) for element in cur]
+            return _NK.SEQUENCE, tag, [self._intern_param(element) for element in cur]
         if isinstance(cur, list):
-            return _NK_SEQUENCE, b"list", [self._intern_param(element) for element in cur]
+            return _NK.SEQUENCE, b"list", [self._intern_param(element) for element in cur]
         if isinstance(cur, set | frozenset):
             # Capture unordered members ONCE in the single arena; Rust `rime-canon` orders them
             # canonically from cached bottom-up Merkle digests with zero re-traversal.
             tag = b"frozenset" if isinstance(cur, frozenset) else b"set"
-            return _NK_UNORDERED_SET, tag, [self._intern_param(element) for element in cur]
+            return _NK.UNORDERED_SET, tag, [self._intern_param(element) for element in cur]
         if isinstance(cur, Mapping):
             kind = type(cur)
             tag = f"map:{kind.__module__}.{kind.__qualname__}".encode()
             entries: list[int] = []
             for key, entry_value in cur.items():
-                entry_id = self._param_session.alloc_node(_NK_MAP_ENTRY, b"")
+                entry_id = self._param_session.alloc_node(_NK.MAP_ENTRY, b"")
                 self._param_session.set_children(
                     entry_id, [self._intern_param(key), self._intern_param(entry_value)]
                 )
                 entries.append(entry_id)
-            return _NK_UNORDERED_MAP, tag, entries
+            return _NK.UNORDERED_MAP, tag, entries
         if (
             dataclasses.is_dataclass(cur)
             and not isinstance(cur, type)
@@ -565,10 +558,10 @@ class _RegionEncoder:
             tag = f"dc:{kind.__module__}.{kind.__qualname__}".encode()
             field_nodes: list[int] = []
             for field in dataclasses.fields(cur):
-                fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, field.name.encode())
+                fn_id = self._param_session.alloc_node(_NK.NAMED_FIELD, field.name.encode())
                 self._param_session.set_children(fn_id, [self._intern_param(getattr(cur, field.name))])
                 field_nodes.append(fn_id)
-            return _NK_RECORD, tag, field_nodes
+            return _NK.RECORD, tag, field_nodes
         return None
 
     def _drain_param_worklist(self) -> None:
@@ -588,7 +581,7 @@ class _RegionEncoder:
                 self._param_session.set_node_meta(node_id, kind_code, payload)
                 self._param_session.set_children(node_id, children)
                 continue
-            self._param_session.set_node_meta(node_id, _NK_OBJECT, self._intern_opaque(cur))
+            self._param_session.set_node_meta(node_id, _NK.OBJECT, self._intern_opaque(cur))
             self._param_session.set_children(node_id, [])
 
     def _scan_const(self, value) -> tuple[_ConstToken, tuple]:
