@@ -2063,6 +2063,10 @@ class LMObjective(TokenScorer):
             reported["indexer_kl"] = Ratio(total, queries)
             indexed = Ratio(self.indexer.weight * total, queries)
         statistics: Ratio | RoutedStatistics = prediction
+        if self.token_weights is not None and self.token_weights.normalized:
+            # Its prediction over its targets' probability weights, apart from any term its holder adds over
+            # their count (a distillation's teacher's, `RoutedStatistics.auxiliary`).
+            statistics = RoutedStatistics(prediction)
         effects = None
         if balance is not None:
             queries = (self._query_weights(prepared, bool)
@@ -2102,7 +2106,8 @@ class LMObjective(TokenScorer):
         def mass_of(combined: Weighs) -> jax.Array:
             if probability is None or not probability.normalized:
                 return counted
-            chances = combined(lambda values: probability.held(values.astype(width)))
+            weighing = probability
+            chances = combined(lambda values: weighing.held(values.astype(width)))
             return jax.lax.stop_gradient(self.row_mean(weights * chances, batch).total)
 
         return held, counted, mass_of

@@ -561,16 +561,14 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
                        / len(self.features))
             anchored = anchored + beta * feature
             reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, counted)})
-        weighing = self.student.token_weights
-        # One mass, the student's targets' count, for its own loss and the teacher's terms; or the teacher's
-        # beside a loss over its targets' probability weights, each over its own.
-        joined = weighing is None or not weighing.normalized
-        own = replace(statistics, total=(1 - alpha) * statistics.total + (anchored if joined else 0))
-        apart = () if joined else (Ratio(anchored, counted),)
         if isinstance(routed, RoutedStatistics):
-            mixed = replace(routed, prediction=own, auxiliary=(*routed.auxiliary, *apart))
+            # The teacher's terms a term of their own over the student's targets' count, beside its loss of
+            # its own mass, whatever that is (its targets' probability weights, `ProbabilityWeights.normalized`).
+            own = replace(statistics, total=(1 - alpha) * statistics.total)
+            mixed = replace(routed, prediction=own, auxiliary=(*routed.auxiliary, Ratio(anchored, counted)))
         else:
-            mixed = RoutedStatistics(own, auxiliary=apart) if apart else own
+            # One mass, the student's targets' count, for its own loss and the teacher's terms.
+            mixed = replace(routed, total=(1 - alpha) * statistics.total + anchored)
         return mixed, replace(aux, metrics=reported)
 
     def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:
