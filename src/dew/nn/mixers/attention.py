@@ -1644,8 +1644,12 @@ class CausalSelfAttention(nn.Module):
         # Each slot's document's first slot (`_starts_written`), each query's its own.
         firsts = store.entries(INDEX_STARTS)
         own = jnp.take_along_axis(firsts, jnp.maximum(places, 0), axis=1)
-        seen = (jnp.broadcast_to(masking.mask, (B, 1, 1, capacity))[:, 0, 0] if S == 1
-                else filled_slots(jnp.max(places, axis=1) + 1, capacity) & jnp.asarray(masking.valid, bool))
+        if masking.mask is not None:
+            # A decode step's one query: the keys its mask shows it (`_hides_keys`).
+            seen = jnp.broadcast_to(masking.mask, (B, 1, 1, capacity))[:, 0, 0]
+        else:
+            assert masking.valid is not None
+            seen = filled_slots(jnp.max(places, axis=1) + 1, capacity) & jnp.asarray(masking.valid, bool)
         # A document's id its first slot past zero, a key no query sees none's.
         key_docs = jnp.where(seen, firsts + 1, 0)
         query_docs = jnp.where(places >= 0, own + 1, 0)
