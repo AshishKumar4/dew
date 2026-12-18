@@ -146,7 +146,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                 ba.arguments['tokens'], *ba.arguments.get('prologue_operands', ()))),
             epilogue_dtypes=hooks.epilogue_dtypes or (() if hooks.epilogue is None else (
                 'float32', *named(*ba.arguments.get('epilogue_operands', ())))),
-            accumulators=1 if ba.arguments.get('paired') is None else 2)
+            accumulators=1 if ba.arguments.get('paired') is None else 2, group_tiles=self.GROUP_TILES)
         if self.name == 'mosaic' and (stated.prologue is not None or stated.epilogue is not None):
             from .templates.gemm.locality import bound
             # Its epilogue bound too, a grouped call's alike (row 15311): eligibility, derivation, tuning and
@@ -183,10 +183,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         return admitted(hooks, epilogue=self.binds_epilogue(ba))
 
     ROWS: ClassVar[tuple[str, ...]]
-    TOKEN_SIDES: ClassVar[tuple[str, ...]] = ('prologue_operands', 'epilogue_operands')
-    """The hooks' side operands whose 'rows' are the tokens' (`keyed` buckets them with the tokens): a
-    product's prologue's and epilogue's; a kernel gradient's prologue's alone, its epilogue's 'rows' the
-    gradient's depth (row 17737)."""
+    GROUP_TILES: ClassVar[bool] = False
+    """Whether each tile is one group's (a kernel gradient's `[depth, width]` matrix), which its binding
+    states in its hooks (`Hooks.group_tiles`): its epilogue's sides by group read at the tile's group
+    (row 17738), and its epilogue's 'rows' the gradient's depth, not tokens (`token_sides`, row 17737)."""
     """The operands whose rows the launch's groups split: a product's `tokens`, a kernel gradient's
     `tokens` and `cotangent`."""
 
@@ -282,7 +282,9 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         hooks = ba.arguments.get('hooks', NO_HOOKS)
         for name, axes_of in (('prologue_operands', hooks.prologue_axes),
                               ('epilogue_operands', hooks.epilogue_axes)):
-            if name in arguments and name in self.TOKEN_SIDES:
+            # The sides whose 'rows' are the tokens': a product's prologue's and epilogue's, a kernel
+            # gradient's prologue's alone (`GROUP_TILES`: its epilogue's 'rows' its depth, row 17737).
+            if name in arguments and (name == 'prologue_operands' or not self.GROUP_TILES):
                 arguments[name] = tuple(
                     jax.ShapeDtypeStruct(tuple(rows if axis == 'rows' else extent
                                                for axis, extent in zip(axes, side.shape, strict=True)),

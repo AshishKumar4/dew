@@ -419,8 +419,9 @@ def _side_tiles(family: mosaic.Family, sides: tuple, wg, group, origins: dict, r
     """Dew: a consumer's share of a `tgmm` tile's epilogue side tiles (`sides`, each its global ref, axes,
     staging and barrier, `_tgmm_streamed`'s), loaded once at `origins` (its share's depth rows and the tile's
     columns), a side operand by group at the tile's `group` (`mosaic_gpu._side_copies`, as `gmm`'s): each
-    chunk's columns of them (`at(start, columns)`), each handed the epilogue as its hook takes it
-    (`axes.by_rows`: a side of the gradient's groups and depth rows at its group, `axes.hook_axes`)."""
+    chunk's columns of them (`at(start, columns)`), each handed the epilogue as its hook takes it at the
+    tile's one group (`axes.by_rows`' `selected`, `Hooks.group_tiles`: a side of the gradient's groups and
+    depth rows or columns at its group, a side of its groups alone its value over the tile's rows)."""
     copies, held = _side_copies(sides, origins, group, wg)
     family.loaded(copies, **held)
 
@@ -428,7 +429,7 @@ def _side_tiles(family: mosaic.Family, sides: tuple, wg, group, origins: dict, r
         columns = {'columns': slice(start, start + width)}
         return tuple(axes.by_rows(family.side_tile(
             smem.at[wg].at[axes.placed(axes.held(side_axes), axes.run_columns(columns, side_axes))],
-            axes.held(side_axes)), side_axes, rows) for _, side_axes, smem, _ in sides)
+            axes.held(side_axes)), side_axes, rows, selected=True) for _, side_axes, smem, _ in sides)
 
     return at
 

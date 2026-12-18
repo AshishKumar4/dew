@@ -54,6 +54,10 @@ class Hooks:
     """The column ranges side by side the launch's rows hold (a `Parted` prologue's): its rows' first `[rows,
     depth]` the product's, read where they lie, each further one its next side operand's (the rows again,
     `('rows', 'depth')`, read at that range's columns, `mosaic_gpu.gmm`'s `ranges`)."""
+    group_tiles: bool = False
+    """Whether each tile of the launch is one group's (a kernel gradient's `[depth, width]` matrix): a side
+    by group its epilogue takes read at the tile's group, never spread over its rows (`axes.hook_axes`'
+    `selected`, row 17738). A launch's binding states it (`_GroupedLaunch.GROUP_TILES`), never a caller."""
     handed: object = None
     """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
@@ -535,15 +539,16 @@ def column_local(hook) -> bool:
     return True
 
 
-def side_shape(axes_of: tuple, extents: dict) -> tuple[int, ...]:
+def side_shape(axes_of: tuple, extents: dict, *, selected: bool = False) -> tuple[int, ...]:
     """The shape of the tile a hook takes of a side on `axes_of` where its accumulator's extents are
     `extents` (by launch axis, 'groups' at each row): a run's (`templates.axes.run_axis`) its rows by the
-    narrowed output's columns (`axes.run_columns`); any other side's along each axis."""
+    narrowed output's columns (`axes.run_columns`); any other side's along each axis its hook takes
+    (`axes.hook_axes`, each tile one group's where `selected`: `Hooks.group_tiles`)."""
     from dew.nn.kernels.templates import axes
 
     by_axis = axes.run_columns(extents, axes_of)
     return tuple(by_axis['columns' if axes.run_of(axis) is not None else axis]
-                 for axis in axes.hook_axes(axes_of))
+                 for axis in axes.hook_axes(axes_of, selected=selected))
 
 
 class ReadOut(NamedTuple):
@@ -599,7 +604,7 @@ def traced_epilogue(hooks: Hooks, family, tile, dtypes: tuple, target) -> Traced
     shape = (rows, columns or family.chunk_columns(width))
     extents = {"rows": rows, "groups": rows, "columns": shape[1]}
     acc = jax.ShapeDtypeStruct(shape, jnp.float32)
-    sides = tuple(jax.ShapeDtypeStruct(side_shape(axes, extents), dtype)
+    sides = tuple(jax.ShapeDtypeStruct(side_shape(axes, extents, selected=hooks.group_tiles), dtype)
                   for axes, dtype in zip(hooks.epilogue_axes, hooks.epilogue_dtypes[1:], strict=True))
     arguments = (acc,) * hooks.accumulators + sides
     layout = family.layout

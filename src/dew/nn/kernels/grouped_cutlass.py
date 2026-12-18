@@ -182,7 +182,7 @@ class CutlassTgmm(_Cutlass):
     gradient a GEMM over its rows, an empty group's zero, its pair splitting the gradient's rows."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'cotangent')
-    TOKEN_SIDES: ClassVar[tuple[str, ...]] = ('prologue_operands',)
+    GROUP_TILES: ClassVar[bool] = True
 
     def tile(self, ba) -> tiling.Tiles | None:
         # Dew's record of a kernel gradient pairs no row tiles (`tiling.Tiles.cluster`: `tgmm` takes no
