@@ -35,8 +35,8 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
-from dew.batch import COORDINATES_FIELD, Variables, merge
-from dew.layout import Coordinates, prefix_sum, real_slots, token_coordinates, with_validity
+from dew.batch import Variables, merge
+from dew.layout import Coordinates, cached_coordinates, prefix_sum, token_coordinates
 from dew.nn.continuum import (
     HeadTerms,
     Levels,
@@ -1534,12 +1534,10 @@ class CausalTransformer(LinearProducts):
                   whole_blocks: bool = False, progress: Progress | None = None):
         """What the stack reads of a call (`hidden_and_mtp_inputs`, `refined`): its input `x`, the layers' own
         inputs and the attention's metadata, each built from the call's inputs as the forward builds them."""
-        if decode and coordinates is not None and coordinates.segments is not None:
-            # A cache keeps a laid-out row's real tokens alone (`real_slots`), however many documents its
-            # bound states (a chunk of one document padded by segment 0 among them): its padding writes no
-            # key and moves no recurrent state, its documents' starts counted over its real tokens.
-            laid = {COORDINATES_FIELD: coordinates}
-            coordinates = with_validity(laid, real_slots(laid, tokens.shape[:2]))[COORDINATES_FIELD]
+        if decode:
+            # A cache keeps a laid-out row's real tokens alone, however many documents its bound states (a
+            # chunk of one document padded by segment 0 among them), its documents' starts counted over them.
+            coordinates = cached_coordinates(coordinates, tokens.shape[:2])
         attention_metadata = call_metadata(
             self, tokens, decode, image_groups, block_groups, rotary_positions, attention_pairwise_mask,
             attention_key_positions, attention_key_runs, media_mask, admitted, coordinates, conditioning,
