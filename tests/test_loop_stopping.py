@@ -218,12 +218,15 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
                          axis_types=tuple(AxisType.Explicit if axis in explicit else AxisType.Auto
                                           for axis in MESH_AXES), devices=jax.devices()[:4])
     split = NamedSharding(mesh, PartitionSpec("data", "sequence"))
-    placed, laid = jax.device_put(ids, split), jax.device_put(segments, split)
+    # Each row's coordinates laid out as its tokens are, their rows over the data axis and slots over the
+    # sequence axis.
+    placed = jax.device_put(ids, split)
+    laid = jax.tree.map(lambda leaf: jax.device_put(leaf, split) if jnp.ndim(leaf) == 2 else leaf,
+                        coordinates(segments=segments, max_segments=2))
 
     def scored(opened):
-        def call(values, ids, segments):
-            return looped.apply(values, ids, coordinates=coordinates(segments=segments, max_segments=2),
-                                mutable=opened)
+        def call(values, ids, laid):
+            return looped.apply(values, ids, coordinates=laid, mutable=opened)
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
             return jax.jit(call)(variables, placed, laid)
 
