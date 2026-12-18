@@ -407,13 +407,12 @@ ATTENTION_AXES: dict[str, LogicalAxes] = {
 
 class CausalSelfAttention(nn.Module):
     """Grouped-query attention with RoPE, QK/V norms, optional gating/DEX/QSA/XSA, and KV cache."""
-    READS: ClassVar[frozenset[str]] = frozenset({"pairwise_mask", "key_positions", "key_runs", "key_valid",
+    reads: ClassVar[frozenset[str]] = frozenset({"pairwise_mask", "key_positions", "key_runs", "key_valid",
                                                  "position_bias", "admitted", "forks"})
-    """The call's `MIXING` fields a layer reads (`reads`), but under QSA."""
     prologued: ClassVar[bool] = True
     honours: ClassVar[Mapping[str, frozenset[str]]] = MappingProxyType({
         "mixed": frozenset({"admitted"}), "local": frozenset({"key_valid", "key_positions"}),
-        "general": READS - {"admitted"}})
+        "general": reads - {"admitted"}})
 
     ctx: MixerContext
     qk_norm_weight: bool = True  # False: Llama 4's weightless L2 norm
@@ -933,9 +932,10 @@ class CausalSelfAttention(nn.Module):
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL, train: bool = False):
         decode, kv_store, attention_metadata = call.decode, call.kv_store, call.metadata
-        if unread := call.unread(self.reads):
-            # A field it reads not (under QSA a pairwise mask or key runs, `reads`), called alone as its block
-            # refuses it, where a route ran it as if unset or read it as another.
+        if unread := call.unread(self.reads - (QSA_UNREAD if self.qsa is not None else frozenset())):
+            # A field it reads not (under QSA a pairwise mask or key runs, `QSA_UNREAD`), refused however it
+            # is built or called (alone, or by its block, which refuses what its `reads` leaves out), where
+            # called alone a QSA layer ran a pairwise mask as its keys' validity within its documents.
             raise ValueError(f"{self.name}: {type(self).__name__} does not read the call's "
                              f"{', '.join(unread)}, and would run it as if unset")
         # Wide logits are the reference attention's (`MixerContext.wide_logits`), which a cached call's and a
@@ -2082,15 +2082,6 @@ class CausalSelfAttention(nn.Module):
         return metadata is None or (not self._unhonoured(metadata, "local") and all(
             getattr(metadata, name) is None for name in self._group_fields()))
 
-    @property
-    def reads(self) -> frozenset[str]:
-        """The call's `MIXING` fields it reads (`ReadsMixing`, its block refusing the others): under QSA
-        (`qsa`) no pairwise mask or key runs, either of which may hide a key from one query that sees the keys
-        after it from another, where every query that sees a key counts it at one rank (`qsa_selection`);
-        its keys' validity (`attention_key_valid`) hides a key from every query alike, which its windows pool
-        past (`qsa_bits`; a cached call's `_seen`)."""
-        return self.READS - {"pairwise_mask", "key_runs"} if self.qsa is not None else self.READS
-
     def _unhonoured(self, metadata: AttentionMetadata | None, route: str) -> tuple[str, ...]:
         if metadata is None:
             return ()
@@ -2186,6 +2177,21 @@ class AttentionMixer(MixerBase):
         return functools.partial(CausalSelfAttention, ctx=ctx, **kind)
 
 
+
+QSA_UNREAD = frozenset({"pairwise_mask", "key_runs"})
+"""The call's fields a QSA layer reads not (`QSASelfAttention.reads`): either may hide a key from one query
+that sees the keys after it from another, where every query that sees a key counts it at one rank."""
+
+
+class QSASelfAttention(CausalSelfAttention):
+    """`CausalSelfAttention` under QSA (`qsa`), which reads no pairwise mask or key runs: either may hide a
+    key from one query that sees the keys after it from another, where every query that sees a key counts it
+    at one rank (`qsa_selection`). Its keys' validity (`attention_key_valid`) hides a key from every query
+    alike, which its windows pool past (`qsa_bits`; a cached call's `_seen`)."""
+
+    reads: ClassVar[frozenset[str]] = CausalSelfAttention.reads - QSA_UNREAD
+
+
 @dataclasses.dataclass(frozen=True)
 class QSAAttentionMixer(AttentionMixer):
     """Qwen4-Exp's `qwen_sparse_attention` layer: the attention reading the keys its QSA indexer picks
@@ -2201,4 +2207,4 @@ class QSAAttentionMixer(AttentionMixer):
         kind = {field.name: getattr(self, field.name) for field in dataclasses.fields(self)
                 if field.name not in own}
         qsa = QSA(**{name: getattr(self, name) for name in own})
-        return functools.partial(CausalSelfAttention, ctx=ctx, qsa=qsa, **kind)
+        return functools.partial(QSASelfAttention, ctx=ctx, qsa=qsa, **kind)
