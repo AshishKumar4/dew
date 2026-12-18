@@ -259,8 +259,12 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
     `[batch, sequence, hidden]` before its consumers read it (a residual's contribution added, the sum
     scaled by its row's scale, narrowed), runs them as its input gradient's epilogue, each consumer and side
     taken through the rows' view (`algebra.hooked`), on an H100's launch interpreted, one device's or each
-    device's own rows where a mesh splits the batch: bitwise the step as written (`jax.jit`)."""
+    device's own rows where a mesh splits the batch, traced as a trainer's step traces it
+    (`sharded.layer_scope`: a run's layout, which maps the projection per shard, `projections.mapped_shards`,
+    its weight gathered in the map, the kernel the selector's): bitwise the step as written (`jax.jit`)."""
     import contextlib
+
+    from sharded import layer_scope
 
     import dew
     from dew.nn import dense
@@ -286,7 +290,8 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
     named = contextlib.nullcontext() if kernel is None else generation.chosen(grouped_matmul=kernel)
     with generation.assumed("sm90", interpreted=True), named:
         written = jax.jit(step)(*operands)
-        with jax.set_mesh(mesh), tuning.seen() as launches:
+        traced = contextlib.nullcontext() if devices == 1 else layer_scope()
+        with jax.set_mesh(mesh), traced, tuning.seen() as launches:
             split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
             hooked = dew.jit(step)(*(jax.device_put(each, split) if each.shape[0] == batch else each
                                      for each in operands))
