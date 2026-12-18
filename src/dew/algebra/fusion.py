@@ -2420,26 +2420,26 @@ def _traced(region: Written, *, _base: tuple[Hashable, Hashable] | None = None) 
 
 
 def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Trace:
-    """`region`'s call traced as one nested program over its inputs' types (`nested`), once a process for
-    its identity (`Written.key`) in the context a kernel is chosen in (`choice_context`), held with the
-    facts its trace read while each answers alike, those read again wherever it is taken
+    """`region`'s call traced as one nested program over its inputs' types (`nested`), once a process for its
+    identity (`Written.key`), its context (`choice_context`) and the mesh and placements it traces at, held
+    with the facts its trace read while each answers alike, read again wherever it is taken
     (`_cache.holding`); nothing reported (`_traced` reports where it writes it)."""
-    # A family's call (a recognized attention's) places its own values on the mesh they are typed on, its
-    # shard map's specs read from the mesh's rules, so it traces at them as typed: unplaced under that mesh
-    # they read as replicated and its shard map refused them. A product's replay places none (`_shapes`), but
-    # one on each device's rows (`shards`), whose map reads its inputs' placements.
+    # A family's call places its values as typed (its shard map's specs read from the mesh's rules); a
+    # product's replay places none (`_shapes`), its map on each device's rows reads theirs (`shards`).
     product = isinstance(region.key, tuple) and region.key[0] == "product"
     placed = not product and forms.mesh_named(region.inputs) is not None
+    with forms.meshed(region.inputs):
+        mesh, shapes = jax.sharding.get_abstract_mesh(), _shapes(region.inputs, placed=placed)
 
     def traced_once() -> _Trace:
         with forms.meshed(region.inputs):
-            shapes = _shapes(region.inputs, placed=placed)
             traced, record = recorded(lambda: jax.make_jaxpr(nested(region.call))(*shapes))
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    # A trial's trace held apart (`_cache.trial`): its launches certified nothing, which a program's must.
-    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value)
+    # A trial's held apart (`_cache.trial`: its launches certified nothing), and an Auto mesh's from others'.
+    placement = mesh, tuple((shape.sharding, shape.manual_axis_type) for shape in shapes)
+    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value, placement)
     return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
 
