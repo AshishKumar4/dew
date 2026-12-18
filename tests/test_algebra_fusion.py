@@ -1716,7 +1716,7 @@ def test_a_reverses_rows_read_by_batch_and_sequence_take_their_consumers_in_its_
     `[batch * sequence, hidden]`, interpreted as an H100 runs it), differentiated through its compile point
     (`dew.jit`): its stream's cotangent read back as `[batch, sequence, hidden]` (a flattened product's rows'
     view, as `projections.product` lays a decoder projection's), a residual cotangent added and gated, runs
-    in its reverse launch's hook (`hooked._row_view`): the residual a side laid by the rows, a token's gate
+    in its reverse launch's hook (`views.row_view`): the residual a side laid by the rows, a token's gate
     (`[batch, sequence, 1]`) too, a batch's (`[batch, 1, hidden]`, spanning some of the rows alone) left as
     written after it; on two devices splitting the tokens, each device's own rows. The step computes as
     written (`jax.jit`), bit for bit."""
