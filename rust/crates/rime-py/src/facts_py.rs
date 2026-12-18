@@ -2710,15 +2710,15 @@ impl PyTargetHandle {
         s.shared_limit.hash(&mut h);
         s.aliases.hash(&mut h);
         s.multiprocessors.hash(&mut h);
-        s.clock_hz.map(|v| hash_f64(&mut h, v));
-        s.memory_bandwidth.map(|v| hash_f64(&mut h, v));
+        hash_opt_f64(&mut h, s.clock_hz);
+        hash_opt_f64(&mut h, s.memory_bandwidth);
         s.memory.hash(&mut h);
         s.l2_bytes.hash(&mut h);
         s.l2_partitions.hash(&mut h);
         s.int8_triton_gemm.hash(&mut h);
         s.triton_gemm_fusions.hash(&mut h);
         s.dot_merger.hash(&mut h);
-        s.vmem_rate.map(|v| hash_f64(&mut h, v));
+        hash_opt_f64(&mut h, s.vmem_rate);
         s.compile_topology.hash(&mut h);
         h.finish()
     }
