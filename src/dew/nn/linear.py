@@ -675,28 +675,30 @@ def forked_conv(x, kernel, coordinates: Coordinates, *, history=None, bias=None,
     `parts`, `dtype` and `activation` are `causal_conv1d`'s."""
     forks = coordinates.forks
     assert forks is not None and coordinates.segments is not None
-    segments = jnp.asarray(coordinates.segments, jnp.int32)
-    real = (jnp.ones(segments.shape, bool) if coordinates.valid is None
-            else jnp.asarray(coordinates.valid, bool)) & (segments > 0)
+    # The row read whole where an Explicit axis splits it, as `_stream` reads it, each output laid back as
+    # `x` lies (row 17787).
+    stream = whole_along(x, 1)
+    segments = whole_along(jnp.asarray(coordinates.segments, jnp.int32), 1)
+    real = segments > 0
+    if coordinates.valid is not None:
+        real = real & whole_along(jnp.asarray(coordinates.valid, bool), 1)
     entered = jnp.asarray(forks.parents, jnp.int32) + 1
     width = kernel.shape[1] - 1
     if coordinates.valid is None or coordinates.right_padded:
-        held = fork_histories(x, segments, real, forks, width, history)
+        held = fork_histories(stream, segments, real, forks, width, history)
         # Each document enters its parent's history, the row's start's at slot 1 (`entered_conv1d`).
-        return entered_conv1d(x, kernel, real, segments, held, entered, bias=bias, parts=parts, dtype=dtype,
-                              activation=activation)
-    # The row read whole where an Explicit axis splits it, as `_stream` reads it, each real token's output
-    # back at its slot laid as `x` lies (row 17787).
-    whole = whole_along(real, 1)
-    rank, source = _stream_order(whole)
-    compact = gather_positions(whole_along(x, 1), source, fill=0)
-    documents = gather_positions(whole_along(segments, 1), source, fill=0)
+        convolved = entered_conv1d(stream, kernel, real, segments, held, entered, bias=bias, parts=parts,
+                                   dtype=dtype, activation=activation)
+        return jax.tree.map(lambda piece: token_placed(piece, x), convolved)
+    rank, source = _stream_order(real)
+    compact = gather_positions(stream, source, fill=0)
+    documents = gather_positions(segments, source, fill=0)
     held = fork_histories(compact, documents, documents > 0, forks, width, history)
     wide = at_least_fp32(x.dtype) if dtype is None else jnp.promote_types(at_least_fp32(x.dtype), dtype)
     convolved = entered_conv1d(compact, kernel, documents > 0, documents, held, entered, bias=bias,
                                dtype=wide, activation=activation)
     assert isinstance(convolved, jax.Array), "a conv of no parts is one array"
-    output = gather_positions(convolved, jnp.where(whole, rank, whole.shape[1]), fill=0, like=x)
+    output = gather_positions(convolved, jnp.where(real, rank, real.shape[1]), fill=0, like=x)
     return short_conv.conv_pieces(output, parts, x.dtype if dtype is None else dtype)
 
 

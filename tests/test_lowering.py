@@ -967,6 +967,50 @@ def test_a_held_convolution_over_an_explicit_sequence_split_is_its_whole_rows_la
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("mask", ["gapped", "right padded"])
+def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_laid_as_they_lie(mask):
+    """A causal convolution over documents one continues another of (`forked_conv`, `dew.layout.Forks`),
+    rows whose real tokens hold gaps (gathered to the front by their order and back by their rank) or come
+    first (`right_padded`, convolved as they stand), in a step whose rows an Explicit data axis splits and
+    whose tokens an Explicit sequence axis splits: its outputs and its inputs' gradient are the unsplit
+    call's, its outputs laid as its inputs lie (row 17787's review: a right-padded fork padded its split
+    row)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.layout import Coordinates, Forks
+    from dew.nn.linear import forked_conv
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(4, 32, 8)).astype(np.float32)
+    kernel = jnp.asarray(rng.normal(size=(8, 4)).astype(np.float32))
+    places = np.broadcast_to(np.arange(32), (4, 32))
+    padded = mask == "right padded"
+    segments = (np.where(places < 12, 1, np.where(places < 24, 2, 0)) if padded
+                else np.where(places < 16, 1, 2)).astype(np.int32)
+    valid = segments > 0 if padded else ~np.isin(places, [3, 4, 20, 27])
+    parents = np.asarray([[0, 1]] * 4, np.int32)
+    forks = Forks(jnp.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
+
+    def convolved(x, segments, valid):
+        laid = Coordinates(segments=segments, valid=valid, forks=forks, max_segments=2, right_padded=padded)
+
+        def loss(x):
+            return jnp.sum(forked_conv(x, kernel, laid) ** 2)
+
+        return forked_conv(x, kernel, laid), jax.grad(loss)(x)
+
+    whole = jax.jit(convolved)(x, segments, valid)
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    split = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    with jax.set_mesh(mesh):
+        taken = jax.jit(convolved)(*(jax.device_put(field, split) for field in (x, segments, valid)))
+    for name, one, other in zip(("outputs", "gradient"), taken, whole, strict=True):
+        np.testing.assert_allclose(np.asarray(one), np.asarray(other), rtol=1e-6, atol=1e-6, err_msg=name)
+    assert taken[0].sharding.spec == PartitionSpec("data", "sequence", None), taken[0].sharding
+
+
+@pytest.mark.mesh(devices=4)
 def test_an_engram_lookback_of_gapped_rows_over_an_explicit_sequence_split_is_their_whole_rows():
     """Engram's look-back over rows whose real tokens hold gaps, its positions one `[S]` vector the rows
     share (a cached call's `Coordinates.positions`), in a step whose rows an Explicit data axis splits and
