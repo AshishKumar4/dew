@@ -156,7 +156,7 @@ def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
     (ran,) = compacted[EXIT_PASSES]["widths"]
     assert set(np.asarray(ran).tolist()) == {width}, np.asarray(ran)
     assert np.isfinite(np.asarray(logits)[real]).all()
-    np.testing.assert_allclose(np.asarray(logits)[real], np.asarray(whole)[real], rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(np.asarray(logits)[real], np.asarray(whole)[real])
     assert not list(unswitched(traced.jaxpr.jaxpr))
 
 

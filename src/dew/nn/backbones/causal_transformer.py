@@ -603,9 +603,9 @@ class CausalTransformer(LinearProducts):
         return tuple(range(self.num_layers)) if mixture.layers is None else mixture.layers
 
     def reads_rows(self, layers: tuple[int, int]) -> bool:
-        """Whether a layer of `layers` ([first, end)) may compute a token from tokens of its row beyond its own
-        document (`dew.nn.protocols.ReadsRows`): a routed one whose mixture bounds each expert's slots by the
-        row's tokens routed before each (`Mixture.capacity_factor`)."""
+        """Whether a layer of `layers` ([first, end)) may compute a token from tokens of its row beyond its
+        own document (`dew.nn.protocols.ReadsRows`): a routed one whose mixture bounds each expert's slots by
+        the row's tokens routed before each (`Mixture.capacity_factor`)."""
         first, end = layers
         return (self.mixture is not None and self.mixture.capacity_factor is not None
                 and any(first <= layer < end for layer in self.sparse_layers))
