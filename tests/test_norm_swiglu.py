@@ -2,6 +2,7 @@
 Held to float64 (check 1), not bitwise to XLA: bf16 VJPs keep wider intermediates than its autodiff."""
 
 
+import contextlib
 import dataclasses
 import functools
 import typing
@@ -1324,3 +1325,55 @@ def test_a_memory_blend_of_three_lanes_lowers_its_launches_for_an_h100():
     with generation.assumed("sm90"):
         lowered = lowered_for(step, specs, "sm90")
     assert len(kernel_calls(lowered, unrun=True)) == 2
+
+
+def _row_launches(step, specs, chip: str, pinned=None) -> list:
+    """Each Mosaic GPU or Triton launch of `step` at `specs` traced for a compile-only `chip` (pinned
+    configs where given), with its name, its programs and, where emission counts it, its work."""
+    from dew.nn import programs
+    from dew.nn.kernels import launches
+    from dew.nn.kernels.templates import emission
+
+    with generation.assumed(chip), (tuning.pinned(pinned) if pinned else contextlib.nullcontext()):
+        traced = launches.priced_trace(step, *specs)
+        counted = dict(emission.launched_kernels(traced.jaxpr) or ())
+    return [(str(eqn.params.get("name") or eqn.params["meshes"][0].kernel_name).split("__")[0],
+             emission.launch_programs(eqn), counted.get(eqn))
+            for eqn in programs.equations(traced.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
+
+
+@pytest.mark.parametrize("pinned", [None, 1024], ids=["the derived one wave", "a pinned 1024"])
+def test_a_norms_reverse_launches_the_grid_its_config_states(pinned):
+    """An RMS norm's reverse over 8192 bf16 rows of 2048 on an H100 (the warpgroup row walk): at its derived
+    config, the walk's one wave (the programs its multiprocessors hold); pinned to 1024 programs, exactly
+    1024, never clamped to the wave, which would order its weight gradient's partial sums otherwise than the
+    config the tuner records states (row 17622)."""
+    def loss(x, scale):
+        return jnp.sum(rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, False, True,
+                                      implementation="pallas").astype(jnp.float32))
+
+    specs = (jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16), jax.ShapeDtypeStruct((2048,), jnp.float32))
+    pins = None if pinned is None else {norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, pinned, 4)}
+    launched = _row_launches(jax.grad(loss, argnums=(0, 1)), specs, "sm90", pins)
+    found = [programs for name, programs, _ in launched if name.startswith("rms_norm_backward")]
+    target = generation.gpu_target("sm90")
+    assert found and all(count == pinned if pinned else count < 1024 and count % target.multiprocessors == 0
+                         for count in found), found
+
+
+def test_a_gated_norms_uneven_walk_counts_every_row_it_walks():
+    """A sigmoid-gated norm over 8193 bf16 rows of 2048 on an H100 (the warpgroup row walk, its programs
+    walking their rows unevenly): emission counts its exponentials for every row walked, 8193 x 2048 of them,
+    not a row a program (row 17623: an unmarked loop's trip counted once)."""
+    def norm(x, gate, scale):
+        return gated_rms_normalized(x, gate, scale, 1e-6, jnp.bfloat16, "sigmoid", implementation="pallas")
+
+    rows, width = 8193, 2048
+    specs = (jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+             jax.ShapeDtypeStruct((rows, width), jnp.bfloat16), jax.ShapeDtypeStruct((width,), jnp.float32))
+    found = [(programs, launched) for name, programs, launched in _row_launches(norm, specs, "sm90")
+             if launched is not None]
+    assert found, "the gated norm's launch is costed by emission"
+    (programs, launched), = found
+    assert programs < rows
+    assert launched.work.exponentials >= rows * width, (launched.work.exponentials, rows * width)
