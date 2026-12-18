@@ -509,21 +509,26 @@ def test_an_expert_layer_moves_its_rows_wired_in_a_draw_alone():
     assert "ui8" in served, served
 
 
-def test_a_mixture_states_its_wire_where_it_generates_and_never_where_it_trains_writing_a_cache(monkeypatch):
-    """A decoder of routed experts (`Mixture`) asks its recipe's wire (`moe.rows_wire`) where it generates
-    (`sampling.generate`, a draw's boundary, `moe.inference_exchanges`) and never in a training step, one
-    that writes its decode cache as it differentiates its weights among them (`objectives.lm.stacking`'s
-    adaptation steps; row 17329's EP review: a cache's write permission named no draw)."""
-    from dew.nn import moe
+def test_a_decoder_draws_where_it_generates_and_never_where_it_trains_writing_a_cache():
+    """A decoder of routed experts (`Mixture`) traces as a draw (`moe.inference_exchanges`, which states an
+    expert layer's wire, `moe.ExpertMLP`) where it generates (`sampling.generate`, a draw's boundary) and
+    never in a training step, one that writes its decode cache as it differentiates its weights among them
+    (`objectives.lm.stacking`'s adaptation steps; row 17329's EP review: a cache's write permission named no
+    draw): each read of its embeddings records whether its call draws (`_cache.EXPERT_WIRE`)."""
+    from dew import _cache
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import Mixture
     from dew.sampling import Sampling, generate
 
-    asked = []
-    monkeypatch.setattr(moe, "rows_wire", lambda *given: asked.append(given) and None)
-    model = CausalTransformer(vocab_size=16, emb_features=16, num_layers=1, num_heads=2, head_dim=8,
-                              mlp_features=32, max_seq_len=16, dtype="float32",
-                              mixture=Mixture(experts=4, top_k=2))
+    drawn = []
+
+    class Recorded(CausalTransformer):
+        def scaled_embeddings(self, x):
+            drawn.append(bool(_cache.EXPERT_WIRE.value))
+            return super().scaled_embeddings(x)
+
+    model = Recorded(vocab_size=16, emb_features=16, num_layers=1, num_heads=2, head_dim=8, mlp_features=32,
+                     max_seq_len=16, dtype="float32", mixture=Mixture(experts=4, top_k=2))
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
     params = jax.jit(model.init)(jax.random.key(0), prompts)
     _, opened = model.apply(params, 2, method=CausalTransformer.init_cache, mutable=["cache"])
@@ -533,10 +538,12 @@ def test_a_mixture_states_its_wire_where_it_generates_and_never_where_it_trains_
                                 mutable=["cache"])
         return jnp.sum(logits)
 
+    drawn.clear()
     jax.grad(trained)(params["params"])
-    assert asked == []
+    assert drawn and not any(drawn), drawn
+    drawn.clear()
     generate(model, params, prompts, 2, key=jax.random.key(0), sampling=Sampling(temperature=0.0))
-    assert asked
+    assert drawn and all(drawn), drawn
 
 
 @pytest.mark.mesh(devices=4)
