@@ -366,6 +366,39 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(ca
     assert (stepped(1), stepped(0)) == ({(False, True)}, {(True, False)})
 
 
+def test_a_declared_tangents_statics_named_out_of_order_read_their_own_settled_places():
+    """A declared tangent (`declared_tangent`) naming its static arguments out of order
+    (`nondiff_argnums=(2, 0)`), the first an array an engine states settled where its step is traced
+    (`templates.bodies.settled`) and the last None: differentiated forward (`jax.jvp`) and through its
+    registered tangent as JAX calls it (`.jvp`), its tangent reads each static at its own place, the array
+    as settled, both statics in their places' order."""
+    from dew.nn import derivative_kinds
+    from dew.nn.derivatives import declared_tangent
+    from dew.nn.kernels.templates import bodies
+
+    seen = []
+
+    def primal(w, x, unused):
+        return w * x
+
+    def tangent(w, unused, primals, tangents):
+        seen.append((bodies.is_settled(w), unused))
+        (x,), (dx,) = primals, tangents
+        return w * x, w * dx
+
+    rule = declared_tangent(derivative_kinds.Protected(), primal, tangent, nondiff_argnums=(2, 0))
+    w, x = jnp.full(4, 2.0, jnp.float32), jnp.ones(4, jnp.float32)
+
+    def step(w, x):
+        with bodies.settled(w):
+            moved = jax.jvp(lambda x: rule(w, x, None), (x,), (x,))[1]
+            _, called = rule.jvp(w, None, (x,), (x,))
+        return moved + called
+
+    jax.jit(step).lower(w, x)
+    assert seen and set(seen) == {(True, None)}, seen
+
+
 PLACED = ("called in a block", "in none", "pulled back in a block",
           "a global setting changed before the pullback")
 
