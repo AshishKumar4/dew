@@ -73,7 +73,7 @@ from .kernels.selection import Kernel, Op, Requirement, select
 from .norms import gated_rms_normalized
 from .precision import L2NORM_EPS, at_least_fp32, float32_dot_general, fp32_sum
 from .precision_values import asks_default_precision
-from .scatter import gather_positions
+from .scatter import gather_positions, token_placed
 from .sharding import (
     HEADS,
     MLP_HIDDEN,
@@ -347,31 +347,32 @@ def _stream(x, width: int, valid, held, segments, *, right_padded: bool) -> _Str
     and the history keeps the last real token's document alone, an earlier one's entries zero, as the next
     call continues it."""
     batch, length, channels = x.shape
+    # The row read whole on each device where an Explicit axis splits it, its stream, its history and a gapped
+    # row's order gathered along the whole row (`gather_positions`), whose callers lay a token's result back
+    # as `x` lies (`token_placed`; row 17787: a split row's order was sorted, its stream concatenated).
+    x = whole_along(x, 1)
+    valid = None if valid is None else whole_along(jnp.asarray(valid, bool), 1)
+    segments = None if segments is None else whole_along(jnp.asarray(segments), 1)
+    state = rows_like(jnp.zeros((batch, width, channels), x.dtype), x) if held is None else held
     if right_padded or valid is None:
-        empty = jnp.zeros((batch, width, channels), x.dtype)
-        stream = jnp.concatenate([rows_like(empty, x) if held is None else held, x], axis=1)
+        stream = jnp.concatenate([state, x], axis=1)
         # The K-1 stream rows that end at the row's last real token.
         ends = (rows_like(jnp.full((batch,), length, jnp.int32), x) if valid is None
                 else jnp.sum(valid, axis=1, dtype=jnp.int32))
         rows = ends[:, None] + jnp.arange(width)[None, :]
-        history = jnp.take_along_axis(stream, rows[:, :, None], axis=1)
+        history = gather_positions(stream, rows)
         if segments is None:
             return _Stream(stream, None, None, history)
         owners = _held_first(segments, width)
-        last = jnp.take_along_axis(owners, ends[:, None] + width - 1, axis=1)
-        history = jnp.where((jnp.take_along_axis(owners, rows, axis=1) == last)[:, :, None], history, 0)
+        last = gather_positions(owners, ends[:, None] + width - 1)
+        history = jnp.where((gather_positions(owners, rows) == last)[:, :, None], history, 0)
         return _Stream(stream, owners, None, history)
-    state = rows_like(jnp.zeros((batch, width, channels), x.dtype), x) if held is None else held
-    # A row whose real tokens are gathered to its front is read whole on each device where an Explicit axis
-    # splits it, every gather and scan of it along the whole row (row 17787: its order sorted a split row).
-    x, valid = whole_along(x, 1), whole_along(valid, 1)
-    segments = None if segments is None else whole_along(jnp.asarray(segments), 1)
     rank, source = _stream_order(valid)
     compact = gather_positions(x, source, fill=0)
     stream = jnp.concatenate([state, compact], axis=1)
     # The K-1 stream rows from the row's token count on are the history it leaves.
     rows = (rank[:, -1] + 1)[:, None] + jnp.arange(width)[None, :]
-    history = jnp.take_along_axis(stream, rows[:, :, None], axis=1)
+    history = gather_positions(stream, rows)
     if segments is None:
         return _Stream(stream, None, rank, history)
     # The stream's documents, the history in front counting as the first real token's.
@@ -379,8 +380,8 @@ def _stream(x, width: int, valid, held, segments, *, right_padded: bool) -> _Str
     owners = _held_first(ordered, width)
     # The next call continues the last real token's document, so the history keeps only its tokens; an
     # earlier document's, where the last is shorter than K-1, read as its start's zeros.
-    kept = jnp.take_along_axis(owners, rows, axis=1)
-    last = jnp.take_along_axis(ordered, jnp.maximum(rank[:, -1:], 0), axis=1)
+    kept = gather_positions(owners, rows)
+    last = gather_positions(ordered, jnp.maximum(rank[:, -1:], 0))
     history = jnp.where(((kept == last) | (rank[:, -1:] < 0))[:, :, None], history, 0)
     return _Stream(stream, owners, rank, history)
 
@@ -393,8 +394,9 @@ def stream_histories(read: _Stream, width: int, valid) -> jax.Array:
     keeps the last token's, a padding token's the token's before (row 17421: a second stream, unpacked and
     padded its own way, read them)."""
     batch, length = read.stream.shape[0], read.stream.shape[1] - width
+    # Counted along the whole row, as its stream is read (`_stream`).
     counts = (jnp.broadcast_to(jnp.arange(1, length + 1), (batch, length)) if valid is None
-              else prefix_sum(jnp.asarray(valid, bool), dtype=jnp.int32))
+              else prefix_sum(whole_along(jnp.asarray(valid, bool), 1), dtype=jnp.int32))
     rows = counts[:, :, None] + jnp.arange(width)
     windows = jnp.take_along_axis(read.stream[:, None], rows[..., None], axis=2)
     if read.owners is not None:
@@ -418,11 +420,14 @@ def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_
     if read.owners is not None:
         same = jnp.stack([read.owners[:, place:place + length] for place in range(kernel_size)], axis=-1)
         windows = jnp.where((same == read.owners[:, width:, None])[:, :, None, :], windows, 0)
-    if read.rank is not None:
-        windows = jnp.take_along_axis(windows, jnp.maximum(read.rank, 0)[:, :, None, None], axis=1)
-    if valid is not None:
-        windows = jnp.where(jnp.asarray(valid, bool)[:, :, None, None], windows, 0)
-    return windows, stream_histories(read, width, valid) if each else read.history
+    histories = stream_histories(read, width, valid) if each else read.history
+    # Each real token's windows at its slot, a padding slot's zero, laid as `x` lies (row 17787).
+    real = None if valid is None else whole_along(jnp.asarray(valid, bool), 1)
+    if read.rank is not None and real is not None:
+        return gather_positions(windows, jnp.where(real, read.rank, length), fill=0, like=x), histories
+    if real is not None:
+        windows = jnp.where(real[:, :, None, None], windows, 0)
+    return token_placed(windows, x), histories
 
 
 def _held_first(segments, width: int):
@@ -676,7 +681,8 @@ def forked_conv(x, kernel, coordinates: Coordinates, *, history=None, bias=None,
         # Each document enters its parent's history, the row's start's at slot 1 (`entered_conv1d`).
         return entered_conv1d(x, kernel, real, segments, held, entered, bias=bias, parts=parts, dtype=dtype,
                               activation=activation)
-    # The row read whole where an Explicit axis splits it, as `_stream` reads it (row 17787).
+    # The row read whole where an Explicit axis splits it, as `_stream` reads it, each real token's output
+    # back at its slot laid as `x` lies (row 17787).
     whole = whole_along(real, 1)
     rank, source = _stream_order(whole)
     compact = gather_positions(whole_along(x, 1), source, fill=0)
@@ -686,9 +692,8 @@ def forked_conv(x, kernel, coordinates: Coordinates, *, history=None, bias=None,
     convolved = entered_conv1d(compact, kernel, documents > 0, documents, held, entered, bias=bias,
                                dtype=wide, activation=activation)
     assert isinstance(convolved, jax.Array), "a conv of no parts is one array"
-    output = gather_positions(convolved, jnp.maximum(rank, 0))
-    return short_conv.conv_pieces(jnp.where(real[:, :, None], output, 0), parts,
-                                  x.dtype if dtype is None else dtype)
+    output = gather_positions(convolved, jnp.where(whole, rank, whole.shape[1]), fill=0, like=x)
+    return short_conv.conv_pieces(output, parts, x.dtype if dtype is None else dtype)
 
 
 def fork_start(held, shape: tuple[int, ...], dtype):
@@ -1020,8 +1025,9 @@ def _masked_conv1d(x, kernel, valid, state=None, bias=None, segments=None, parts
     # convolution is the output of real token j.
     convolved = causal_conv1d(read.stream, kernel, activation, bias=bias, segments=read.owners,
                               dtype=at_least_fp32(x.dtype))[:, width:]
-    # Each real token's output back at its slot, placed as the row's tokens are (`gather_positions`).
-    output = jnp.where(valid[:, :, None], gather_positions(convolved, jnp.maximum(rank, 0)), 0)
+    # Each real token's output back at its slot, a padding slot's zero, laid as `x` lies (`gather_positions`).
+    real = whole_along(valid, 1)
+    output = gather_positions(convolved, jnp.where(real, rank, real.shape[1]), fill=0, like=x)
     return short_conv.conv_pieces(output, parts, x.dtype if dtype is None else dtype), history
 
 
