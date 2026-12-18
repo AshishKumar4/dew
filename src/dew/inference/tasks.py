@@ -633,15 +633,29 @@ class SavedRun:
 
     @functools.cached_property
     def _legacy(self) -> _Legacy:
-        """How the step holds the model's leaves an earlier Dew wrote otherwise
-        (`checkpoints._legacy.migration`) and, for each leaf it holds more rows of, its path in the step and
-        the model's shape of it: read off the step's metadata once, the model drawn as shapes
+        """How the step holds the model's leaves an earlier Dew wrote otherwise (`_legacy_of`), read off its
+        metadata once."""
+        return self._legacy_of(self._held)
+
+    def model_shapes(self, held: Variables) -> Variables:
+        """The model's part of `held`, the step's leaves' shapes and dtypes as a checkpointer read them
+        (`Checkpoints.stored`: its local tier's, or its persistent one's), as the run's model holds them,
+        those an earlier Dew wrote otherwise migrated (`_legacy_of`; row 17554: a local copy's memory tables
+        under their earlier names reached a resume's held shapes as stored)."""
+        from dew.checkpoints._legacy import migrated
+
+        return migrated(self.objective.model_tree(held["variables"]), self._legacy_of(held).migration, None)
+
+    def _legacy_of(self, step_held: Variables) -> _Legacy:
+        """How `step_held`, the step's stored leaves (`Checkpoints.stored`), holds the model's leaves an
+        earlier Dew wrote otherwise (`checkpoints._legacy.migration`) and, for each leaf it holds more rows
+        of, its path in the step and the model's shape of it: the model drawn as shapes
         (`interop.drawn.initialized`) only for a step holding such a leaf (`holds_legacy`); none else."""
         from dew.checkpoints._legacy import Migration, holds_legacy, migrated_paths, migration
         from dew.checkpoints._packed import _names
         from dew.interop.drawn import initialized
 
-        stored = self._held["variables"]
+        stored = step_held["variables"]
         held = self.objective.model_tree(stored)
         if not holds_legacy(held):
             return _Legacy(Migration({}, {}, {}), {})
@@ -744,8 +758,7 @@ class ResumedStep:
         if record is None or 'unrecorded' in record:
             return None
         run = SavedRun.declared(directory, record, step)
-        return cls(run, run.objective.model_tree(checkpoints.stored(step)["variables"]),
-                   checkpoints.training(step))
+        return cls(run, run.model_shapes(checkpoints.stored(step)), checkpoints.training(step))
 
     def source(self, model: nn.Module) -> ResumedSource:
         """`model`, the one this step declares as a resume builds it, as the source a run resuming from the
