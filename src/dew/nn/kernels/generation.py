@@ -1081,9 +1081,8 @@ def _linear_primitive() -> type:
         residual_tangent: Callable | None
         carried: Callable | None
         """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`), its
-        tangent in its residuals (`residual_tangent`) and the trace context it was called in (`carried`,
-        `_cache.Carried`, entered as each rule traces; None within a launch's body), `params` that `HiPrim`
-        makes attributes."""
+        tangent in its residuals (`residual_tangent`) and the context it was called in (`carried`, entered as
+        each rule traces; None within a launch's body), `params` that `HiPrim` makes attributes."""
 
         def __init__(self, apply, pullback, in_avals, out_aval, carried, zero_cotangents=False,
                      traced_tangent=False, summed_first=False, residual_tangent=None):
