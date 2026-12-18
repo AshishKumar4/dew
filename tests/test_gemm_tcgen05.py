@@ -794,6 +794,23 @@ window a group's step (row 17619), and an FP8 product summed exactly a window at
 pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
 
 
+def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out():
+    """A B300's kernel gradient through a column-local update at a tile staged 32 columns wide
+    (`_column_local_gradient`, row 17765): every tensor-memory load its native launch traces is a consumer's
+    128 rows by the 32 columns its read-out plans (`hooks.read_out`, which its pricing traces its hook at and
+    its register model holds), never tcgen05's 64-column chunk an emitter of its own read."""
+    from jax._src.pallas.mosaic_gpu import primitives as gpu_prims
+
+    from dew.nn import programs
+
+    gradient, shapes = _column_local_gradient()
+    with generation.assumed("sm103"):
+        traced = jax.make_jaxpr(gradient)(*shapes)
+    loads = {eqn.outvars[0].aval.shape for eqn in programs.equations(traced.jaxpr, distinct=True)
+             if eqn.primitive is gpu_prims.async_load_tmem_p}
+    assert loads == {(128, 32)}, loads
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("case", COMPILED)
 def test_a_tcgen05_launch_compiles_within_its_resources(case):
