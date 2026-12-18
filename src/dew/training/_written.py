@@ -64,7 +64,7 @@ def saved_checkpoint[L, E](
     """Hold prefetch once for a step's writes. Both tiers use the same gathered cursor,
     rollout and checked state unless the persistent write keeps only weights. A persistent write of a step
     whose local copy another save wrote is one save with that copy, under its save id (`linked`,
-    `Checkpoints.local_save`), the copy as it stands."""
+    `Checkpoints.local_save`), the copy as it stands, the scores it carries published for both."""
     began = time.perf_counter()
     trainer._display.status("writing a checkpoint" if persistent else "writing a local checkpoint")
     metadata = dict(scores or {})
@@ -103,6 +103,10 @@ def saved_checkpoint[L, E](
                 trainer._report(skip, step)
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
+            if saved == [True] and linked is not None and scores:
+                # The evaluation the save carries is published for its generation as a late one is, which a
+                # read of the local copy written before it merges (`Checkpoints.control`; row 17772's review).
+                checkpoints.scored(step, metadata, ranking, run.stop_control)
         if local:
             event = CheckpointRequested(str(checkpoints.local_directory), local=True)
             trainer._report(event, step,

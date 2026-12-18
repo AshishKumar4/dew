@@ -992,7 +992,6 @@ class Checkpoints:
                              preservation.PreservationContext] | None = None
         self._metadata: tuple[bool, int, _StepFacts] | None = None
         self._reading_resume: tuple[Selected, contextlib.ExitStack] | None = None
-        # The step and save id of the local copy this process last wrote (`save_local`, `local_save`).
         self._local_written: tuple[int, str] | None = None
         self._recovery: _Recovery | None = None
         # The digests the save still in flight records, which no kept step lists yet.
@@ -1153,18 +1152,12 @@ class Checkpoints:
         return self._header(step, local=True).custom_metadata or {}
 
     def local_save(self, step: int) -> str | None:
-        """The save id of the local tier's copy of `step`: the one this process wrote (`save_local`), else the
-        copy a resume found there, as its record states it; None where the tier holds none of `step`. A
-        persistent save of the step under it is one save with the copy, the scores published for either the
-        other's too (`dew.training._written`; rows 16520, 17772: a local copy and a later persistent save of
-        its step were two, and a resume from the copy read none of the other's scores)."""
-        if self.local_directory is None:
-            return None
+        """The save id of the local tier's copy of `step`, this process's (`save_local`) or the copy's own
+        record's, None where it holds none: a persistent save of the step under it is one save with the copy
+        (`dew.training._written`; rows 16520, 17772)."""
         if self._local_written is not None and self._local_written[0] == step:
             return self._local_written[1]
-        if step != self._local_latest():
-            return None
-        held = self._custom_of(step).get("save")
+        held = self._custom_of(step).get("save") if step == self._local_latest() else None
         return held if isinstance(held, str) else None
 
     def _best_step(self, name: str | None) -> int | None:
@@ -1850,10 +1843,8 @@ class Checkpoints:
     ) -> None:
         """Write `state` under `step` to this process's local directory, asynchronously, with its
         rollout's tree where it holds one (`rollout`, replicated: every process writes it whole), laid out
-        as `save` takes it (`_Laid`). It is a save of its own, the scores published for another save of its
-        step none of its, but where it is one with its step's persistent save (`_save`, the id they share,
-        `dew.training._written`'s paired writes; row 16520: a local retry took a scored save's id by its
-        step).
+        as `save` takes it (`_Laid`): a save of its own, one with its step's persistent save where they share
+        its id (`_save`, `dew.training._written`'s paired writes, `local_save`; row 16520).
 
         The new step replaces the previous local step. As with `save`, a state with arrays in pinned host
         memory is written before this returns. The placement is saved with the state, which a pool's resume is
