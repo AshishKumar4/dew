@@ -733,8 +733,8 @@ fn install_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<usize> {
 #[pyfunction]
 fn inspect_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<(u32, Vec<String>)> {
     let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
-    let digests = bundle.entries.keys().map(to_hex).collect();
-    Ok((bundle.schema_version, digests))
+    let digests = bundle.entries().keys().map(to_hex).collect();
+    Ok((bundle.schema_version(), digests))
 }
 
 /// Inspects a serialized `KernelBundle` (verifying every blob) and returns `(schema_version, entries)`
@@ -746,7 +746,7 @@ fn inspect_kernel_bundle_entries<'py>(
 ) -> PyResult<(u32, Bound<'py, pyo3::types::PyList>)> {
     let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
     let list = pyo3::types::PyList::empty(py);
-    for entry in bundle.entries.values() {
+    for entry in bundle.entries().values() {
         let ed = PyDict::new(py);
         ed.set_item("image_digest", to_hex(&entry.record.image_digest))?;
         ed.set_item("cubin_digest", to_hex(&entry.record.cubin_digest))?;
@@ -760,7 +760,7 @@ fn inspect_kernel_bundle_entries<'py>(
         ed.set_item("required_features", entry.record.required_features)?;
         list.append(ed)?;
     }
-    Ok((bundle.schema_version, list))
+    Ok((bundle.schema_version(), list))
 }
 
 #[pyfunction]

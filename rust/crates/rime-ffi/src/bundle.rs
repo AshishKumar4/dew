@@ -525,11 +525,20 @@ impl ImageEntry {
 
 /// Atomic deduplicated bundle carried beside a serialized XLA executable: stores each unique
 /// CUBIN binary ONCE in `cubins` and each unique launch record ONCE in `entries`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Fields stay private so constructible bundles always satisfy schema v3, exact `image_digest`
+/// map keys, shared `Arc<[u8]>` CUBIN references, and zero unreferenced CUBINs.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelBundle {
-    pub schema_version: u32,
-    pub cubins: BTreeMap<[u8; 32], Arc<[u8]>>,
-    pub entries: BTreeMap<[u8; 32], ImageEntry>,
+    schema_version: u32,
+    cubins: BTreeMap<[u8; 32], Arc<[u8]>>,
+    entries: BTreeMap<[u8; 32], ImageEntry>,
+}
+
+impl Default for KernelBundle {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl KernelBundle {
@@ -541,14 +550,36 @@ impl KernelBundle {
         }
     }
 
-    pub fn insert_verified(&mut self, mut entry: ImageEntry) -> Result<(), FfiError> {
-        entry.verify()?;
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    pub fn cubins(&self) -> &BTreeMap<[u8; 32], Arc<[u8]>> {
+        &self.cubins
+    }
+
+    pub fn entries(&self) -> &BTreeMap<[u8; 32], ImageEntry> {
+        &self.entries
+    }
+
+    pub(crate) fn insert_already_verified(&mut self, mut entry: ImageEntry) {
         let shared = self
             .cubins
             .entry(entry.record.cubin_digest)
             .or_insert_with(|| Arc::clone(&entry.cubin));
         entry.cubin = Arc::clone(shared);
         self.entries.insert(entry.record.image_digest, entry);
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (BTreeMap<[u8; 32], Arc<[u8]>>, BTreeMap<[u8; 32], ImageEntry>) {
+        (self.cubins, self.entries)
+    }
+
+    pub fn insert_verified(&mut self, entry: ImageEntry) -> Result<(), FfiError> {
+        entry.verify()?;
+        self.insert_already_verified(entry);
         Ok(())
     }
 
@@ -1628,6 +1659,23 @@ pub(crate) mod tests {
                 "KernelBundle::decode_and_verify must reject {label}"
             );
         }
+
+        // `KernelBundle::default()` equals `KernelBundle::new()` (schema v3), installs directly,
+        // and round-trips through wire encode/decode cleanly both empty and populated.
+        let empty_default = KernelBundle::default();
+        assert_eq!(empty_default.schema_version(), BUNDLE_SCHEMA_VERSION);
+        empty_default.verify().expect("empty default bundle verifies");
+        assert_eq!(
+            KernelBundle::decode_and_verify(&empty_default.encode()).unwrap(),
+            empty_default
+        );
+        let mut populated_default = KernelBundle::default();
+        populated_default.insert_verified(e_a.clone()).unwrap();
+        populated_default.verify().expect("populated default bundle verifies");
+        assert_eq!(
+            KernelBundle::decode_and_verify(&populated_default.encode()).unwrap(),
+            populated_default
+        );
 
         for invalid in ["", "%", "_", "$", "0bad", "a b", "a.b"] {
             assert!(

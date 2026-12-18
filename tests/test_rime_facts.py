@@ -378,6 +378,17 @@ def _assert_gated_gbdt_calibrator() -> None:
     roundtrip = facts.ResidualCalibrator.from_dict(json.loads(json.dumps(gated.to_dict())))
     assert roundtrip == gated
     assert pickle.loads(pickle.dumps(gated)) == gated
+    # Saved GBDT models with incompatible feature width (e.g. legacy 2-feature) fail at load.
+    bad_dict = json.loads(json.dumps(gated.to_dict()))
+    bad_dict["gbdt"] = {
+        "feature_dim": 2,
+        "oob_var": 0.01,
+        "min_target": -1.0,
+        "max_target": 1.0,
+        "members": [{"base_score": 0.0, "trees": [[[65535, 0, 0, 0.0]]]}],
+    }
+    with pytest.raises(ValueError):
+        facts.ResidualCalibrator.from_dict(bad_dict)
 
 
 def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
