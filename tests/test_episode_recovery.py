@@ -138,17 +138,17 @@ def test_a_cohort_collected_at_a_count_of_passes_records_it_on_each_action_live_
     from dew.nn.backbones.decoder_stack import Loop
 
     def drawn(episodes) -> tuple:
-        return tuple((transition.action.tokens, transition.action.log_probs)
+        return tuple((transition.action.tokens, transition.action.behavior_log_probs)
                      for episode in episodes for transition in episode.transitions)
 
     looped = LoopedToolPolicy()
     trainer, collector = build(environment(), journal=EpisodeJournal(str(tmp_path)))
+    state = trainer.initial_state()
 
     def policy(model) -> TextGeneration:
-        return TextGeneration(model, collector.policy.variables)
+        return TextGeneration(model, state.variables)
 
     counting = replace(collector, policy=policy(looped))
-    state = trainer.initial_state()
     snapshot = replace(cohort_snapshot(state), loop_passes=2)
     live = counting.episodes(snapshot, [Task("31")], GROUPS)
     recovered = counting.episodes(snapshot, [Task("31")], GROUPS)
