@@ -310,7 +310,11 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
         return None
     from dew.algebra import shards
 
-    if (split := shards.value_split(streams, rows)) is None:
+    # The kernel places the launch by the streams' own type where every axis splitting values automatically
+    # is Explicit (each device's rows whole however the type splits them, a replicated stream's too); under
+    # an Auto axis, which no type states, by the rows' split the program's layout gives (`value_split`).
+    typed = _placed_by_type(streams)
+    if (split := None if typed else shards.value_split(streams, rows)) is None and not typed:
         return None
     gradient = _gradient(index, scaled, row, rows, held)
     places = tuple(sorted({place, summed, rounded, laid_out, *made,
@@ -326,6 +330,16 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
                              None if gradient is None else gradient[2])
     return Written(places, inputs, outputs, at, call,
                    ("mixes reverse", scale, flipped, index.structure(inputs, places, outputs)))
+
+
+def _placed_by_type(value: jcore.Var) -> bool:
+    """Whether every axis of `value`'s mesh splitting values automatically (`sharding.automatic_axes`) is
+    Explicit, so its type states how they place it (`placement.explicit_axes`)."""
+    from dew.distributed.placement import explicit_axes
+    from dew.nn.sharding import automatic_axes
+
+    with forms.meshed((value,)):
+        return set(automatic_axes()) <= set(explicit_axes(jax.sharding.get_abstract_mesh()))
 
 
 def _whole_fp32(product: jcore.JaxprEqn) -> bool:
@@ -365,15 +379,15 @@ def _gradient(index: Index, scaled, row, rows: int, held: set[int]
     return None
 
 
-def _reverse_call(scale: float, dtype, split: jax.sharding.PartitionSpec, flipped: bool,
+def _reverse_call(scale: float, dtype, split: jax.sharding.PartitionSpec | None, flipped: bool,
                   transposed: bool | None, *values):
     """The map's reverse over the region's values (`_reversed`: the streams, the scaled cotangent, the rows'
     vector, the table as the product reads it, laid back where `flipped`, and the widened row, which the
     launch walks the streams in place of): the streams' cotangent and, where the program makes it
     (`transposed` not None), the map's gradient as it lays it (`[parts * columns, mixes]` where
     `transposed`), one launch planning that alone (`stream_map.mixes_reverse`'s `gradient`) on each device's
-    own rows where `split` splits them (its `rows`: the kernel's placement, the table whole on each, its
-    gradient summed over them)."""
+    own rows, the table whole on each and its gradient summed over them: placed by the streams' type, or
+    where an Auto axis splits them by `split`, their rows' split (its `rows`)."""
     from dew.nn.kernels import stream_map
 
     streams, scaled, vector, laid = values[:4]
