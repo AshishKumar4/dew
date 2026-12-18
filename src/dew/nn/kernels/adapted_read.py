@@ -42,14 +42,16 @@ def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array
     sizes = jnp.full((groups,), tokens // groups, jnp.int32)
     matrices = jnp.broadcast_to(matrix.astype(low.dtype), (groups, *matrix.shape))
     count = len(sources)
-    folded = starts if isinstance(starts, tuple) else None
-    weighed = None if folded is not None else jnp.asarray(starts, wide)
     # A row's values a source: its share, then where its start is data its `ω_s·(share_s - 1)` (a mixture's
     # `share_s - ω_s` alone); a column's, an anchored read's `c_s`, where its start is data `β_s`.
-    rowed = ((shares,) if folded is not None else (shares - weighed,) if betas is None
-             else (shares, weighed * (shares - 1)))
-    columns = (() if betas is None else
-               ((betas + jnp.asarray(folded, wide)[None, :, None],) if folded is not None else (betas,)))
+    if isinstance(starts, tuple):
+        folded = starts
+        rowed = (shares,)
+        columns = () if betas is None else (betas + jnp.asarray(folded, wide)[None, :, None],)
+    else:
+        folded, weighed = None, jnp.asarray(starts, wide)
+        rowed = (shares - weighed,) if betas is None else (shares, weighed * (shares - 1))
+        columns = () if betas is None else (betas,)
     sides = (*(() if state is None else (Side(state, ("rows", "columns")),)),
              *(Side(source, ("rows", "columns")) for source in sources),
              *(Side(each[:, at], ("rows",)) for each in rowed for at in range(count)),

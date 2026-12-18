@@ -913,7 +913,9 @@ def _batch_rows(at, value) -> int | None:
 def _concrete(starts) -> tuple[float, ...] | None:
     """A read's starts as the floats it states (a site's own, `DepthAttention.anchored`), None where a scan
     reads them as data (a layer row of its starts, traced)."""
-    if any(isinstance(start, jax.core.Tracer) for start in jax.tree.leaves(starts)):
+    from jax.core import Tracer
+
+    if any(isinstance(start, Tracer) for start in jax.tree.leaves(starts)):
         return None
     return tuple(float(start) for start in np.ravel(np.asarray(starts)))
 
