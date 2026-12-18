@@ -564,7 +564,6 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
         opened = state
         sources = (shifted_anchor, *last, *finished)
         for layer in range(start, start + 1 if grouped else end):
-            # The stream's partial offset formed where the read walks it, never whole (row 17566).
             values = sources if layer == start else (*sources, partial_offset(state, opened))
             keys = loop_keys(module, reads, reads.source_slots(span, layer))
             applied = layers[layer - first].shifted(state, values, weights, keys)
