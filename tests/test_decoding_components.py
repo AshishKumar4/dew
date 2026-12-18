@@ -137,6 +137,11 @@ def _near_the_bound(logits, k: int, p: float) -> np.ndarray:
     return near
 
 
+def _widest(shape) -> int:
+    """A compiled instruction's `shape`'s widest dimension, its tuple's parts' among them."""
+    return max([*shape.dimensions, *(_widest(part) for part in shape.tuple_shapes)], default=0)
+
+
 def _assert_as_in_turn(got, logits, k: int, p: float, where: str) -> None:
     """`got` the fused filter of `logits` as `TopK` then `TopP` filter it in turn, entry for entry, but where
     an entry's cumulative mass lies within a rounding of the bound (`_near_the_bound`), those few."""
@@ -216,9 +221,11 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     each entry where it lies, as the two in turn filter the whole row off the mesh: over drawn rows, and rows
     whose ties at the cutoff span both vocabulary shards, the tail's left out by their places across the
     shards in one pass; its collectives gather no row's vocabulary, only the shards' `k` candidates and
-    their counts, and it loops over nothing (row 17288's review: a map over the rows alone gathered every
-    row's vocabulary onto each device; row 17384: a map over every axis gathered the Auto axis's rows; row
-    17387: the tied tail's places were found by a search a vocabulary scan and a collective a step)."""
+    their counts, and it loops over nothing, each entry compared where it lies with its row's last left out
+    (row 17288's review: a map over the rows alone gathered every row's vocabulary onto each device; row
+    17384: a map over every axis gathered the Auto axis's rows; row 17387: the tied tail's places were found
+    by a search a vocabulary scan and a collective a step; row 17468: what it left out was scattered into a
+    mask its shard wide; row 17660: the check was dropped with the top-p alone's, whose order's cut loops)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.telemetry import hlo
@@ -236,11 +243,98 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
         compiled = step.lower(rows).compile()
         got = step(rows)
     _assert_as_in_turn(jax.device_get(got), logits, k, 0.8, "split")
-    def widest(shape) -> int:
-        return max([*shape.dimensions, *(widest(part) for part in shape.tuple_shapes)], default=0)
 
     ops = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)]
-    gathered = [(each.opcode, widest(each.proto.shape)) for each in ops
+    gathered = [(each.opcode, _widest(each.proto.shape)) for each in ops
                 if each.opcode.startswith("all-gather")]
     assert gathered and all(size < width // 2 for _, size in gathered), gathered
-    assert not [each.opcode for each in ops if each.opcode == "while"]
+    assert not [each.opcode for each in ops if each.opcode in ("while", "scatter")]
+
+
+def _summed_over_shards(jaxpr) -> tuple[int, int]:
+    """The sums over a mesh's shards (`psum`) a call of `jaxpr` runs, those its loops' steps run and the rest
+    apart: a scan's body's as many times as it steps, a branch's the most of its branches', any other
+    program's within it once."""
+    from jax.extend.core import Jaxpr
+
+    looped = once = 0
+    for equation in jaxpr.eqns:
+        name = equation.primitive.name
+        if name.startswith("psum"):
+            once += 1
+        elif name == "scan":
+            looped += equation.params["length"] * sum(_summed_over_shards(equation.params["jaxpr"].jaxpr))
+        else:
+            programs = ([each.jaxpr for each in equation.params["branches"]] if name == "cond"
+                        else [program for value in equation.params.values()
+                              if isinstance(program := getattr(value, "jaxpr", value), Jaxpr)])
+            counts = [_summed_over_shards(program) for program in programs]
+            if counts:
+                taken = max(counts, key=sum) if name == "cond" else tuple(map(sum, zip(*counts, strict=True)))
+                looped, once = looped + taken[0], once + taken[1]
+    return looped, once
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
+def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(rows_axis):
+    """A sampling policy's top-p with no top-k (`Sampling(top_p=)`'s chain, `TopP` alone) over logits a
+    served batch's rows and an Explicit axis its vocabulary split, the rows' axis Explicit too or Auto,
+    filters each entry where it lies as `TopP` filters the whole row off the mesh (`nucleus_kept`): over drawn
+    rows, and rows whose ties span both vocabulary shards; in the scores' own precision, float64 scores a
+    float32 rounds alike kept apart as `TopP` keeps them, and of bfloat16 rows of one tied score at a top-p
+    of zero the last entry kept; its collectives gather no row's vocabulary (row 17469: its sort of the row
+    was refused the split axis; its review: the fused filter's every entry a candidate gathered each row's
+    vocabulary and weighed float32 casts, and a bfloat16 cap of the tied count left out the last entry); and
+    over the shards it sums once a pass of the cut of its scores' order, 8 passes of a float32 order's 32 bits
+    4 at a time, and four times besides, the row's total and its tied tail (row 17592: a halving summed once a
+    bit, each sum after a read of the whole shard; row 17662: a ninth pass cut nothing)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.sampling import Sampling
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(17469)
+    width = 212
+    drawn = np.concatenate([rng.normal(scale=2.0, size=(4, width)), rng.integers(-2, 2, (4, width))])
+    logits = jnp.asarray(drawn, jnp.float32)
+    chained = decoding.chain(Sampling(temperature=1.0, top_p=0.8).transforms())
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        rows = jax.device_put(logits, NamedSharding(mesh, P("data", "tensor")))
+        step = jax.jit(lambda logits: chained(None, logits))
+        compiled = step.lower(rows).compile()
+        got = step(rows)
+    # Its top-k keeping every entry, `TopP` alone off the mesh.
+    _assert_as_in_turn(jax.device_get(got), logits, width, 0.8, "top-p alone, split")
+    with jax.set_mesh(mesh):
+        graph = jax.make_jaxpr(lambda logits: chained(None, logits))(rows)
+    assert _summed_over_shards(graph.jaxpr) == (8, 4), _summed_over_shards(graph.jaxpr)
+    ops = [each for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)]
+
+    # A shard's vocabulary is half the row's: no gather holds as many.
+    gathered = [(each.opcode, _widest(each.proto.shape)) for each in ops
+                if each.opcode.startswith("all-gather") and _widest(each.proto.shape) >= width // 2]
+    assert not gathered, gathered
+    with jax.enable_x64():
+        # Each shard one of a row's two scores, which a float32 rounds alike: the higher kept, as off it.
+        close = jnp.asarray([[1.00000001, 1.0], [1.0, 1.00000001]], jnp.float64)
+        nucleus = decoding.TopP(0.4)
+        with jax.set_mesh(mesh):
+            split = jax.jit(lambda logits: nucleus(None, logits))(
+                jax.device_put(close, NamedSharding(mesh, P("data", "tensor"))))
+        whole = nucleus(None, close)
+        assert split.dtype == whole.dtype == jnp.float64
+        np.testing.assert_array_equal(np.asarray(split), np.asarray(whole))
+        assert np.isfinite(np.asarray(whole)).tolist() == [[True, False], [False, True]]
+    # Rows of one tied score whose share, in bfloat16, fits every entry: each row's last kept alone.
+    tied, every = jnp.zeros((2, 512), jnp.bfloat16), decoding.TopP(0.0)
+    with jax.set_mesh(mesh):
+        split = jax.jit(lambda logits: every(None, logits))(
+            jax.device_put(tied, NamedSharding(mesh, P("data", "tensor"))))
+    whole = every(None, tied)
+    assert split.dtype == whole.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(split, np.float32), np.asarray(whole, np.float32))
+    kept = [np.flatnonzero(np.isfinite(row)).tolist() for row in np.asarray(whole, np.float32)]
+    assert kept == [[511], [511]], kept

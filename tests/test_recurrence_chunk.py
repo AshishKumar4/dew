@@ -441,18 +441,22 @@ def oja_edge(state, key, value, beta):
     ([2.0 ** 120, 0.0], [0.0], [2.0 ** -60, 1.0], 2.0 ** -100, [2.0 ** 120, -2.0 ** -40]),
     ([2.0 ** 127] * 4, [0.0], [0.5] * 4, 0.25, [2.0 ** 127 - 2.0 ** 125] * 4)],
     ids=['a correction past the largest', 'a gated value past the least', 'an ungated read past the largest'])
+@pytest.mark.usefixtures('accurate_forms')
 def test_an_oja_decode_tokens_gate_scales_its_formed_correction(state, key, value, beta, expected):
-    """A decode token of Oja's rule (`oja_edge`), its memory and output exact in fp32: the gated correction
-    `beta k - beta v^T S^T` one exact sum, which neither its ungated parts past fp32's largest (2^128) nor
-    `beta v` past its least (2^-160) loses."""
+    """A decode token of Oja's rule (`oja_edge`) under the accurate forms (`generation.exact_sums`), its
+    memory and output exact in fp32: the gated correction `beta k - beta v^T S^T` one exact sum, which neither
+    its ungated parts past fp32's largest (2^128) nor `beta v` past its least (2^-160) loses; the fast forms
+    sum it in fp32 as the reference does."""
     out, updated = oja_edge(state, key, value, beta)
     assert (out.tolist(), updated.tolist()) == (expected, expected)
 
 
+@pytest.mark.usefixtures('accurate_forms')
 def test_an_oja_decode_tokens_gate_gradient_sums_its_terms_exactly():
-    """The gate's derivative of a decode token of Oja's rule (`oja_edge`) at a memory `[2^31, 2, 0, 0]`,
-    values of 1/2 and a key of 2^30: its write's `k` 2^30 and its erase's read `v^T S^T` 2^30 + 1, summed
-    exactly, give twice its second output's -1, where each rounded apart cancelled to zero."""
+    """The gate's derivative of a decode token of Oja's rule (`oja_edge`) under the accurate forms
+    (`generation.exact_sums`) at a memory `[2^31, 2, 0, 0]`, values of 1/2 and a key of 2^30: its write's `k`
+    2^30 and its erase's read `v^T S^T` 2^30 + 1, summed exactly, give twice its second output's -1, where
+    each rounded apart cancelled to zero."""
     def second(beta):
         return 2.0 * oja_edge([2.0 ** 31, 2.0, 0.0, 0.0], [2.0 ** 30], [0.5] * 4, beta)[0][1]
 
@@ -621,13 +625,15 @@ and value scaled by a drawn power of two, so its products keep their exact ties 
 below two that cancel are the aligned sum's own cases (tests/test_aligned_sum.py)."""
 
 
+@pytest.mark.usefixtures("accurate_forms")
 @pytest.mark.parametrize("case", ENTRY_CASES)
 @pytest.mark.parametrize("values_first", [False, True], ids=["keys first", "values first"])
 def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case):
     """A document's entry write (`chunked_launch.entry_write`) of cancelling terms across exponent bands
-    beside a surviving last term: its write, its tangent along the weight and the weight's gradient on par
-    from float64 with the surviving last term alone (check 1, row 8715), in both layouts, where three levels
-    cancelling beside the largest summed to inf (row 8757)."""
+    beside a surviving last term, under the accurate forms (terms past fp32's range are theirs alone): its
+    write, its tangent along the weight and the weight's gradient on par from float64 with the surviving last
+    term alone (check 1, row 8715), in both layouts, where three levels cancelling beside the largest summed
+    to inf (row 8757)."""
     from dew.nn.kernels.chunked_launch import entry_write
 
     def draw(seed):

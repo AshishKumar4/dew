@@ -43,21 +43,17 @@ reads."""
 
 from __future__ import annotations
 
-import ast
 import dataclasses
 import enum
 import functools
 import hashlib
-import inspect
 import json
 import logging
-import math
 import os
 import re
 import sys
-import textwrap
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
@@ -288,12 +284,13 @@ def entry(path: str | os.PathLike) -> bool:
 
 def _store_key(name: str) -> str:
     """Domain-separated 32-byte BLAKE3 key hex binding `RIMEDER1` frames to `name`."""
-    return _rime.blake3_domain_bytes("dew.algebra.stored.v1", name.encode("utf-8"))
+    return _rime.algebra_store_key_hex(name)
 
 
 def _decode_payload(payload: bytes, layout: int = FORMAT) -> dict:
     record = json.loads(payload.decode("utf-8"))
-    if not isinstance(record, dict) or record.get("format") != layout:
+    fmt = record.get("format") if isinstance(record, dict) else None
+    if not isinstance(record, dict) or type(fmt) is not int or fmt != layout:
         raise ValueError("an entry of another layout")
     return record
 
@@ -406,119 +403,8 @@ def keep_as_written(name: str) -> None:
 
 
 VERDICTS = "verdicts"
-"""The oracle's verdicts' directory within the store's (`directory`): each an integer program's solution
-(`dew.algebra.extract._Program._least`), named by the program, its solver's identity and the code that
-writes and reads it (`verdict_code`)."""
-
-VERDICT_FORMAT = 2
-"""The layout of a verdict's record (`keep_verdict`): its optimum, variables' values, and optional dual
-bound."""
-
-
-class Verdict(NamedTuple):
-    """The oracle's verdict as one read of the store found it (`verdict`): `held` its optimum and its
-    variables' values, None where it was `missing` (no file) or `refused` (a file whose text is not its own,
-    `_record`, or a record of another layout, width or no finite optimum), plus optional `dual_bound`."""
-
-    held: tuple[float, np.ndarray] | None
-    refused: bool
-    dual_bound: float | None = None
-
-
-def verdict(name: str, width: int) -> Verdict:
-    """The oracle's verdict `name` as `keep_verdict` wrote it, its optimum and its `width` variables' values,
-    and whether a file its read found was refused: all of one read, so a verdict another process keeps after
-    it found none never reads as refused (row 15830)."""
-    try:
-        payload = _rime.algebra_store_read_file(_verdict_path(name), _store_key(name))
-    except _rime.StoreTornError as error:
-        _log.debug("the oracle's verdict %s is torn: %s", name, error)
-        return Verdict(None, refused=True)
-    except OSError as error:
-        _log.debug("the oracle's verdict %s not read: %s", name, error)
-        return Verdict(None, refused=True)
-    if payload is None:
-        return Verdict(None, refused=False)
-    try:
-        record = _decode_payload(payload, VERDICT_FORMAT)
-        optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
-        raw_db = record.get("dual_bound")
-        dual_bound = None if raw_db is None else float(raw_db)
-    except (ValueError, TypeError, KeyError, RecursionError) as error:
-        _log.debug("the oracle's verdict %s not read: %s", name, error)
-        return Verdict(None, refused=True)
-    if (chosen.shape != (width,) or not math.isfinite(optimum)
-            or (dual_bound is not None and not math.isfinite(dual_bound))):
-        _log.debug("the oracle's verdict %s is of another program's width or holds no finite optimum", name)
-        return Verdict(None, refused=True)
-    return Verdict((optimum, chosen), refused=False, dual_bound=dual_bound)
-
-
-def keep_verdict(
-    name: str, optimum: float, chosen: np.ndarray, *, dual_bound: float | None = None
-) -> None:
-    """The oracle's verdict `name`, `optimum` at `chosen` (with optional verified `dual_bound`), written
-    where the store is written, as `written` writes an entry (not flushed: a torn one is no verdict,
-    `verdict`); none where it is the read-only store or cannot be written, the program solved again where
-    next asked."""
-    try:
-        record: dict[str, object] = {
-            "format": VERDICT_FORMAT,
-            "optimum": float(optimum),
-            "chosen": np.asarray(chosen, float).tolist(),
-        }
-        if dual_bound is not None:
-            record["dual_bound"] = float(dual_bound)
-        _write_framed(_verdict_path(name), name, record)
-    except (OSError, Unstated) as error:
-        _log.debug("the oracle's verdict %s not kept: %s", name, error)
-
-
-def _verdict_path(name: str) -> str:
-    return os.path.join(directory(), VERDICTS, f"{name}.json")
-
-
-@functools.cache
-def verdict_code(*writers: Callable) -> str | None:
-    """The digest of the code that produces and encodes a verdict: `writers` (the solve and its result's
-    handling, `dew.algebra.extract._solved`) and this module's verdict codec (`verdict`, `keep_verdict`,
-    their path and frame, `_record`, `_framed`, `_summed`, and `VERDICT_FORMAT`), each function by its syntax
-    without its docstring (`_syntax`), which every verdict's name holds (`dew.algebra.extract._verdict_name`):
-    a verdict kept by another writer's code (a lane's tree sharing the store with main's) is none of a
-    reader's, while any other code's change (a derivation's, the extractor's, the program's statement, which
-    the program's own arrays name) reads the verdicts kept before it (row 15797). None where that code's
-    source cannot be read (a sourceless import, a checkout whose file is gone since it was imported): no
-    verdict is named, read or kept then, and every program is solved."""
-    digest = hashlib.blake2b(
-        f"{VERDICT_FORMAT}:{_rime.ALGEBRA_STORE_FORMAT_VERSION}:{_rime.RIME_ALGEBRA_SOURCE_DIGEST}".encode(),
-        digest_size=20,
-    )
-    try:
-        codec_fns = (
-            *writers,
-            verdict,
-            keep_verdict,
-            _verdict_path,
-            _write_framed,
-            _decode_payload,
-            _store_key,
-        )
-        for function in codec_fns:
-            digest.update(_syntax(function).encode())
-    except (OSError, TypeError) as unread:
-        _log.info("the oracle's verdicts are neither read nor kept: their code is unread: %s", unread)
-        return None
-    return digest.hexdigest()
-
-
-def _syntax(function: Callable) -> str:
-    """`function`'s definition as its syntax tree states it (`ast.dump`), its docstring dropped: what its code
-    computes, a comment's or a docstring's edit none of it (`verdict_code`)."""
-    (made,) = ast.parse(textwrap.dedent(inspect.getsource(function))).body
-    if (isinstance(made, ast.FunctionDef | ast.AsyncFunctionDef) and isinstance(made.body[0], ast.Expr)
-            and isinstance(made.body[0].value, ast.Constant) and isinstance(made.body[0].value.value, str)):
-        made.body = made.body[1:]
-    return ast.dump(made)
+"""The oracle's verdicts' directory within the store's (`directory`), holding Rust `rime-algebra`
+`RIMEDER1`/`RIMEMLP1` binary verdict files keyed by program arrays and HiGHS solver identity."""
 
 
 def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> None:

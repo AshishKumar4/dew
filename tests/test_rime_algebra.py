@@ -8,21 +8,33 @@ boundaries, GELU `±FLT_MAX` finite tails, and complete elimination of Python `e
 from __future__ import annotations
 
 import hashlib
-import shutil
-import subprocess
 import sys
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import z3
 from jax.core import ShapedArray
 from jax.extend.core import Primitive
 from reference_error import assert_as_exact
 
 import _rime
 from dew import algebra
-from dew._rime.algebra import ProgramBuilder, Term, rewrite, var
+from dew._rime.algebra import (
+    Affine,
+    Chunk,
+    FactCall,
+    Term,
+    Token,
+    TypedJobBuilder,
+    decode_checked_dag,
+    eq,
+    func_id,
+    rel_id,
+    rewrite,
+    var,
+)
 from dew.algebra import (
     carry,
     cost,
@@ -31,6 +43,7 @@ from dew.algebra import (
     extract,
     linear_scan,
     program,
+    records,
     rules,
     setting,
     stored,
@@ -40,22 +53,24 @@ from dew.nn import activations
 
 
 def test_algebra_runs_end_to_end_without_python_egglog():
-    """Importing and running Dew's full algebra pass never loads the Python `egglog` package."""
-    def fn(x, w, b):
-        shifted = x - jnp.max(x, axis=-1, keepdims=True)
-        return jnp.sum((x @ w) + b, axis=-1) + jnp.sum(jnp.exp(shifted), axis=-1)
+    """Dew's full algebra pass splices a cheaper form end-to-end without loading Python `egglog`."""
+    def fn(a, b, c):
+        ta, tb, tc = jnp.tanh(a), jnp.tanh(b), jnp.tanh(c)
+        return (ta * tc) + (tb * tc)
 
     rewritten = algebra.rewritten(fn)
 
     def draw(seed: int):
         rng = np.random.default_rng(seed)
-        return (
-            jnp.asarray(rng.standard_normal((8, 16)) * 0.25, jnp.float32),
-            jnp.asarray(rng.standard_normal((16, 16)) * 0.1, jnp.float32),
-            jnp.asarray(rng.standard_normal((16,)) * 0.05, jnp.float32),
+        return tuple(
+            jnp.asarray(rng.standard_normal((16, 64)) * 0.25, jnp.float32) for _ in range(3)
         )
 
-    assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime stage2b end-to-end", seeds=8)
+    with records.scope():
+        jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct((16, 64), jnp.float32) for _ in range(3)))
+        assert any(made.spliced and made.after < made.before for made in records.rewrites())
+
+    assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime native e-graph end-to-end", seeds=8)
     assert "egglog" not in sys.modules
 
 
@@ -104,7 +119,8 @@ def test_rimeder1_unified_store_roundtrip_and_tamper_rejection(tmp_path):
 
 
 def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
-    """Shared-choice extraction agrees bit-for-bit on full reachable `Work` across greedy, B&B, and MILP."""
+    """Shared-choice extraction agrees bit-for-bit on full reachable `Work` across greedy, B&B,
+    and in-process HiGHS MILP (`exact_step_budget=0`)."""
     def shared_expr(a, b, c):
         # Shared subexpression `(a * c) + (b * c)` with a second consumer reusing `(a * c)`
         # creates a genuine shared-DAG tradeoff under `linear` distributivity.
@@ -116,62 +132,51 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     )
     region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
     target_h100 = setting.target("sm90")
+    builder = TypedJobBuilder()
+    _, roots = engine.emit_bundle(builder, region, root_name="main")
     leaves, params = cost.region_payload(region, target_h100)
-    builder = ProgramBuilder()
-    engine.emit_bundle(builder, region)
-    prog, eqs, depth = builder.build(), region.equations, region.depth
+    literals, expected = cost.region_contract(region, roots=roots)
+    nodes, seeds, root_refs = builder.build()
 
-    greedy = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+    unchecked = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
+        exact=False, checked=False, exact_step_budget=50_000,
+        literals=literals, expected_roots=expected,
+    )
+    assert unchecked["certified_global"] is False
+    assert unchecked["solver_within_tol"] is False
+    greedy = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
         exact=False, checked=True, exact_step_budget=50_000,
+        literals=literals, expected_roots=expected,
     )
-    bnb = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+    bnb = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
         exact=True, exact_step_budget=50_000,
+        literals=literals, expected_roots=expected,
     )
-    milp = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+    milp = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
         exact=True, exact_step_budget=0,
+        literals=literals, expected_roots=expected,
     )
-    checked_milp = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+    checked_milp = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
         exact=False, checked=True, exact_step_budget=0,
+        literals=literals, expected_roots=expected,
     )
-    assert greedy["status"] == "complete"
-    assert bnb["status"] == "complete"
-    assert milp["status"] == "needs_external_milp"
-    assert checked_milp["status"] == "needs_external_milp"
-    assert isinstance(milp["session"], _rime.RimeMilpSession)
+    assert bnb["certified_global"] is True and milp["certified_global"] is True
+    assert milp["verdict_telemetry"]["solved"] >= 1
+    assert checked_milp["verdict_telemetry"]["solved"] >= 1
 
-    # Strict MilpSession contract: premature finish, malformed/nonbinary/duplicate/NaN solver
-    # decisions MUST raise `ValueError` rather than silently falling back to greedy or overwriting.
-    adversarial = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
-        exact=True, exact_step_budget=0,
-    )
-    assert adversarial["status"] == "needs_external_milp"
-    adv_sess = adversarial["session"]
-    with pytest.raises(ValueError):
-        adv_sess.finish()
-    adv_step = adv_sess.next_step()
-    assert adv_step is not None
-    with pytest.raises(ValueError):
-        adv_sess.next_step()
-    adv_w = int(adv_step["width"])
-    nonbin = [0.0] * adv_w
-    nonbin[0] = 0.6
-    with pytest.raises(ValueError):
-        adv_sess.submit_solution(0.0, nonbin)
-    with pytest.raises(ValueError):
-        adv_sess.submit_solution(float("nan"), [0.0] * adv_w)
-    with pytest.raises(ValueError):
-        adv_sess.submit_solution(0.0, [1.0] * adv_w)
-    with pytest.raises(ValueError):
-        adv_sess.finish()
-
-    node_bnb, levels_bnb, work_bnb, _, _ = extract.resolve_outcome(bnb, exact=True)
-    node_milp, levels_milp, work_milp, _, _ = extract.resolve_outcome(milp, exact=True)
-    node_chk, _, work_chk, _, _ = extract.resolve_outcome(checked_milp, checked=True)
+    node_bnb, levels_bnb, work_bnb, _, _ = extract.resolve_native_outcome(bnb)
+    node_milp, levels_milp, work_milp, _, _ = extract.resolve_native_outcome(milp)
+    node_chk, _, work_chk, _, _ = extract.resolve_native_outcome(checked_milp)
     assert node_bnb is not None and node_milp is not None and node_chk is not None
     assert float(levels_bnb[0]["valued"]) == float(levels_milp[0]["valued"])
     assert work_bnb == work_milp
@@ -196,13 +201,17 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
         _rime.algebra_product_work(
             1, 1, 1, 1, "unknown_fake_dtype", [], asks_default=True, dot_arith=None, target=target_h100
         )
+    tb_bad_dt = TypedJobBuilder()
+    tb_bad_dt.emit_root("main", Term.bundle((Term.leaf(0),)))
+    bd_nodes, bd_seeds, bd_roots = tb_bad_dt.build()
     with pytest.raises(ValueError):
-        _rime.algebra_price_traced_region(
-            '(let x (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of x)))',
+        _rime.native_algebra_price_traced_region(
+            bd_nodes, bd_seeds, bd_roots,
             target_h100,
             "fused",
             {0: {"shape": [4], "dtype": "unknown_fake_dtype"}},
             [],
+            root_name="main",
         )
     planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert (
@@ -211,6 +220,8 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
         and planned.spreads == ((0, 1), (1, 2))
         and planned.laid is None
     )
+    # Behavioral witness for runtime-compiled rules: double negation splices when enabled,
+    # and stays untouched when omitted.
     x_var, p_var = var("x", Term), var("p", int)
     runtime_rs = rules.Rules.declared(
         "test_runtime_compile",
@@ -219,8 +230,23 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
                           rules.Drawn(((4,),))),),
         "test",
     )
-    assert "(ruleset custom_rs_" in str(runtime_rs.egglog_source)
-    assert runtime_rs._rust_roots == frozenset({"neg"})
+    assert runtime_rs.compiled is not None
+    neg_region, _, neg_leaves, neg_params, neg_lits, neg_exp, nn, ns, nr = _pack_traced_region(
+        lambda x: jax.lax.neg(jax.lax.neg(x)),
+        (jax.ShapeDtypeStruct((16,), jnp.float32),),
+        target_h100,
+    )
+    without_rt = _rime.native_algebra_saturate_and_extract(
+        nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
+        neg_leaves, neg_params, root_name="main", literals=neg_lits, expected_roots=neg_exp,
+    )
+    with_rt = _rime.native_algebra_saturate_and_extract(
+        nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
+        neg_leaves, neg_params, root_name="main", literals=neg_lits, expected_roots=neg_exp,
+        extra_rulesets=[("double_neg", runtime_rs.compiled)],
+    )
+    assert decode_checked_dag(without_rt["dag"]) != Term.bundle((Term.leaf(0),))
+    assert decode_checked_dag(with_rt["dag"]) == Term.bundle((Term.leaf(0),))
 
     # `linear_scan.derive` uses `schedule.facts` (never ambient target) and rejects unknown Schedule types.
     extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
@@ -239,108 +265,153 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
     assert isinstance(carry.CARRIED.ruleset, str)
 
 
-def test_algebra_smt_audit_and_mandatory_z3_proofs():
-    """All compiler and runtime rule actions are accounted for and proven unsat by Z3."""
-    audit = _rime.algebra_smt_audit()
-    obligations = audit["obligations"]
-    classified = audit["classified_non_smt"]
-    audited_sets = set(audit["rulesets_audited"])
-    assert {
-        "facts",
-        "identities",
-        "contracted",
-        "stable",
-        "linear",
-        "reuse",
-        "joined",
-        "summed",
-        "undifferentiated extrema",
-        "carrying",
-        "carried",
-        "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=1,bf=0,er=0,st=1]",
-        "a scan's chunk [c=1,s=0,vr=0,ap=1,ac=0,bf=1,er=1,st=1]",
-        "a scan's chunk [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
-        "chunk shapes [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=0,s=0,vr=1,ap=0,ac=0,bf=0,er=0,st=1]",
-        "a scan's chunk [c=1,s=0,vr=0,ap=0,ac=0,bf=0,er=0,st=4]",
-    } <= audited_sets
-    # 24 fixed compiler rulesets + all 104 legal structural ChunkSpec flag combinations × 2 = 232.
-    assert len(audit["rulesets_audited"]) == 232
-    assert len(obligations) + len(classified) == int(audit["total_union_actions"])
-    # Exact verified count across all compiler rulesets (no loose `>= 10` lower bound).
-    assert len(obligations) == 16
+def _pack_traced_region(fn, avals, target):
+    closed = jax.make_jaxpr(fn)(*avals)
+    reg = terms.region(closed)
+    tb = TypedJobBuilder()
+    _, roots = engine.emit_bundle(tb, reg, root_name="main")
+    leaves, params = cost.region_payload(reg, target)
+    lits, exp = cost.region_contract(reg, roots=roots)
+    nodes, seeds, root_bindings = tb.build()
+    return reg, roots, leaves, params, lits, exp, nodes, seeds, root_bindings
 
-    # Also audit a runtime-declared ruleset through the exact same Rust SMT-LIB2 pipeline.
-    x_var, p_var = var("x", Term), var("p", int)
-    rt_rule = rewrite(x_var.unary("neg", p_var).unary("neg", p_var)).to(x_var)
-    rt_audit = _rime.algebra_smt_audit_runtime(
-        "runtime_double_neg", [{"name": "double neg", "rules": [rt_rule.to_ast_dict()]}]
-    )
-    assert len(rt_audit["obligations"]) == 1
-    assert len(rt_audit["classified_non_smt"]) == 0
-    assert int(rt_audit["total_union_actions"]) == 1
-    all_obligations = [*obligations, *rt_audit["obligations"]]
 
-    # Contracted FMA marker-only rules (`x*y+z`, `x*y-z`) are explicitly classified as marker erasure,
-    # never vacuous `(assert (not (= E E)))` obligations, and match actual lowering semantics.
-    marker_entries = [
-        entry
-        for entry in classified
-        if entry["ruleset"] == "contracted" and entry["reason"] == "marker_erasure_identity"
-    ]
-    assert len(marker_entries) == 2
-    assert {ob["ruleset"] for ob in obligations} == {"identities", "contracted", "stable", "linear", "reuse"}
+def _assert_gil_detach_overlap(job, admitted, target):
+    import threading
 
-    # Stable unguarded division rules MUST NOT receive invented nonzero guards.
-    unproven_divs = [
-        entry
-        for entry in classified
-        if entry["ruleset"] == "stable" and entry["reason"] == "unproven_divisor_domain"
-    ]
-    assert len(unproven_divs) == 2
+    started = threading.Event()
+    done = threading.Event()
+    worker_errors: list[BaseException] = []
+    nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
 
-    # Reuse rules discharge `(not (= y 0.0))` strictly from `log2_floor(y)` with distinct guard sets.
-    reuse_obs = [ob for ob in obligations if ob["ruleset"] == "reuse"]
-    assert len(reuse_obs) == 2
-    assert all("(not (= y 0.0))" in ob["discharged_facts"] for ob in reuse_obs)
-    assert reuse_obs[0]["discharged_facts"] != reuse_obs[1]["discharged_facts"]
-
-    # Mandatory real Z3 execution (fail loudly if no Z3 solver is installed).
-    z3_bin = shutil.which("z3")
-    z3_mod = None
-    if z3_bin is None:
+    def _bg_saturate() -> None:
         try:
-            import z3 as z3_pkg
+            started.set()
+            for _ in range(16):
+                _rime.native_algebra_saturate_and_extract(
+                    nodes, seeds, root_bindings, eqs, depth, admitted, target, "fused",
+                    leaves, params, root_name="main", literals=lits, expected_roots=exp,
+                )
+        except BaseException as exc:
+            worker_errors.append(exc)
+        finally:
+            done.set()
 
-            z3_mod = z3_pkg
-        except ImportError:
-            pytest.fail("real Z3 verification required: install `z3` binary or `z3-solver` Python package")
+    worker = threading.Thread(target=_bg_saturate)
+    worker.start()
+    assert started.wait(timeout=5.0)
+    fg_ticks = 0
+    while not done.is_set():
+        fg_ticks += 1
+    worker.join(timeout=30.0)
+    assert not worker_errors, worker_errors
+    assert fg_ticks > 0
 
-    for ob in all_obligations:
+
+def _z3_answer(script: str) -> z3.CheckSatResult:
+    """Z3's answer to an SMT-LIB2 refutation script."""
+    solver = z3.Solver()
+    solver.from_string(script)
+    return solver.check()
+
+
+def _divisors(rule: dict) -> dict[str, bool]:
+    """Each divisor a rule's facts bind through `log2_floor` (its existence means `|y| >= 2^floor`,
+    so `y != 0`), and whether a fact `0 <= floor` also bounds it to `|y| >= 1`."""
+    facts = rule.get("facts", rule.get("when", []))
+    floors = {}
+    for fact in facts:
+        if fact["kind"] == "eq":
+            for floor, call in ((fact["lhs"], fact["rhs"]), (fact["rhs"], fact["lhs"])):
+                if (floor["kind"] == "var" and call["kind"] == "call" and call["op"] == "log2_floor"
+                        and call["args"][0]["kind"] == "var"):
+                    floors[floor["name"]] = call["args"][0]["name"]
+    zero_le = {
+        args[1]["name"]
+        for fact in facts
+        if fact["kind"] == "expr" and fact["expr"]["kind"] == "call" and fact["expr"]["op"] == "<="
+        and len(args := fact["expr"]["args"]) == 2
+        and args[0] == {"kind": "int", "value": 0}
+        and args[1]["kind"] == "var"
+    }
+    return {divisor: floor in zero_le for floor, divisor in floors.items()}
+
+
+def _consts(expr: z3.ExprRef, out: dict[str, z3.ExprRef]) -> dict[str, z3.ExprRef]:
+    """The free constants of a Z3 expression, by name."""
+    if z3.is_const(expr) and expr.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+        out[str(expr)] = expr
+    for child in expr.children():
+        _consts(child, out)
+    return out
+
+
+def _check_divisors(ob: dict, rule: dict) -> set[bool]:
+    """Checks with Z3 that an obligation's discharged facts about each divisor its rule's facts
+    bind are equivalent to what those facts state, `y != 0` or `|y| >= 1`; returns the kinds of
+    statement it checked."""
+    names: dict[str, z3.ExprRef] = {}
+    for assertion in z3.parse_smt2_string(ob["smtlib2"]):
+        _consts(assertion, names)
+    guards = [z3.parse_smt2_string(f"(assert {fact})", decls=names)[0] for fact in ob["discharged_facts"]]
+    checked = set()
+    for divisor, at_least_one in _divisors(rule).items():
+        if divisor not in names:
+            continue
+        y = names[divisor]
+        own = [guard for guard in guards if set(_consts(guard, {})) == {divisor}]
+        stated = z3.Or(y >= 1, y <= -1) if at_least_one else y != 0
+        solver = z3.Solver()
+        solver.add(z3.Xor(z3.And(*own), stated))
+        assert solver.check() == z3.unsat, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}] on {divisor}"
+        checked.add(at_least_one)
+    return checked
+
+
+def test_z3_proves_every_audited_rewrite_and_admits_each_divisor_its_rule_states():
+    """Z3 proves every real-arithmetic obligation the audit draws from the compiler's rulesets and
+    from runtime rules, and finds a model for a wrong rewrite through the same pipeline. A division
+    becomes an obligation only under its rule's own divisor facts, whose guards admit exactly the
+    divisors those facts state, in the compiler's reciprocal rules as in runtime ones."""
+    audit = _rime.algebra_smt_audit()
+    x, y, z, p, floor = var("x"), var("y"), var("z"), var("p", int), var("floor", int)
+    quotient = x.binary("mul", y, p).binary("div", z, p)
+    regrouped = x.binary("mul", y.binary("div", z, p), p)
+    divisor = eq(floor).to(FactCall("log2_floor", (z,)))
+    rules = [
+        rewrite(x.unary("neg", p).unary("neg", p)).to(x),
+        rewrite(x.unary("neg", p)).to(x),
+        rewrite(x.binary("fmul", y, p).binary("fadd", z, p)).to(x.binary("mul", y, p).binary("add", z, p)),
+        rewrite(quotient).to(regrouped),
+        rewrite(quotient).to(regrouped, divisor),
+        rewrite(quotient).to(regrouped, divisor, FactCall("<=", (0, floor))),
+    ]
+    asts = [rule.to_ast_dict() for rule in rules]
+    runtime = _rime.algebra_smt_audit_runtime("runtime", [{"name": "witnesses", "rules": asts}])
+    held = {ob["rule_index"]: ob for ob in runtime["obligations"]}
+    classified = {entry["rule_index"]: entry["reason"] for entry in runtime["classified_non_smt"]}
+    assert set(held) == {0, 1, 4, 5}
+    assert classified == {2: "marker_erasure_identity", 3: "unproven_divisor_domain"}
+    assert _z3_answer(held[1]["smtlib2"]) == z3.sat
+
+    for ob in [*audit["obligations"], held[0], held[4], held[5]]:
         assert ob["lhs_smt"] != ob["rhs_smt"], f"vacuous reflexivity in {ob}"
-        script = str(ob["smtlib2"])
-        assert "(set-logic QF_NRA)" in script and "(check-sat)" in script
-        if z3_bin is not None:
-            proc = subprocess.run(
-                [z3_bin, "-smt2", "-in"],
-                input=script,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            assert proc.returncode == 0, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {proc.stderr}"
-            assert proc.stdout.strip().splitlines()[-1] == "unsat", (
-                f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {proc.stdout}\n{script}"
-            )
-        else:
-            assert z3_mod is not None
-            solver = z3_mod.Solver()
-            solver.from_string(script)
-            assert solver.check() == z3_mod.unsat, (
-                f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {solver.check()}\n{script}"
-            )
+        assert _z3_answer(ob["smtlib2"]) == z3.unsat, f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]"
+
+    compiled = {
+        (rs["name"], family["name"], index): rule
+        for rs in _rime.algebra_rulesets_ast()
+        for family in rs["families"]
+        for index, rule in enumerate(family["rules"])
+    }
+    stated = {at_least_one for rule in compiled.values() for at_least_one in _divisors(rule).values()}
+    proven = set()
+    for ob in audit["obligations"]:
+        if (rule := compiled.get((ob["ruleset"], ob["family"], ob["rule_index"]))) is not None:
+            proven |= _check_divisors(ob, rule)
+    assert proven == stated
+    assert _check_divisors(held[4], asts[4]) == {False}
+    assert _check_divisors(held[5], asts[5]) == {True}
 
 
 def test_proofs_nan_guard_norm_track_and_primitive_identity():
@@ -550,9 +621,12 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
         deep_term = deep_term.unary("neg", 0)
     deep_region.outputs = [deep_term]
     assert derive._lag_cancels(deep_region, (), 1.0) is True
+    tb_lim = TypedJobBuilder()
+    tb_lim.emit_root("main", Term.bundle((Term.leaf(0),)))
+    ln, ls, lr = tb_lim.build()
     with pytest.raises(ValueError):
-        _rime.algebra_saturate_and_extract(
-            '(let x (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of x)))',
+        _rime.native_algebra_saturate_and_extract(
+            ln, ls, lr,
             4,
             1,
             ["identities"],
@@ -560,6 +634,7 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
             "fused",
             {0: {"shape": [4], "dtype": "float32"}},
             [],
+            root_name="main",
             growth=(1 << 63) - 1,
         )
 
@@ -567,16 +642,24 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
     with pytest.raises(ValueError):
         sm.record_reduce_max(0, 1, 2, [3])
 
-    # Malformed query fails loudly with `ValueError` instead of returning `False`; missing named root fails.
-    header = _rime.algebra_term_header(["identities"])
-    with _rime.RimeEGraph(header) as session:
-        session.run('(let leaf (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of leaf)))')
-        assert session.check("(positive leaf)") is False
+    # Unknown rel/func id or missing named root fails loudly with `ValueError`.
+    with _rime.RimeNativeSession() as session:
+        tb_q = TypedJobBuilder()
+        leaf_id = tb_q.bind(Term.leaf(0))
+        tb_q.emit_root("main", Term.bundle((Term.leaf(0),)))
+        qn, qs, qr = tb_q.take_delta()
+        session.ingest_delta(qn, qs, qr)
+        assert session.check_rel(rel_id("positive"), [leaf_id]) is False
         with pytest.raises(ValueError):
-            session.check("(((")
+            session.check_rel(255, [leaf_id])
         target = setting.target("sm90")
         with pytest.raises(ValueError):
-            session.extract_priced(target, "fused", {}, [], root_name="missing_root")
+            session.lookup_i64(255, [leaf_id])
+        with pytest.raises(ValueError):
+            _rime.native_algebra_price_traced_region(
+                qn, qs, qr, target, "fused", {0: {"shape": [4], "dtype": "float32"}}, [],
+                root_name="missing_root",
+            )
 
 
 def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
@@ -598,7 +681,6 @@ def test_fused_and_carry_forced_milp_accepts_unpriced_non_monotone_chain():
     """`Fused` and `Carry` forced MILP (`exact=True, exact_step_budget=0`) ignore unpriced chains
     outside Walk's monotone domain (a negative exposed latency) and return the exact same optimal
     price with or without them; a chain of no stages is no chain."""
-    header = _rime.algebra_term_header(["identities"])
     target = setting.target("sm90")
     with pytest.raises(ValueError):
         _rime.Chain(exposed=1.0, stages=0)
@@ -627,48 +709,40 @@ def test_fused_and_carry_forced_milp_accepts_unpriced_non_monotone_chain():
             "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0, chains=(non_monotone_chain,)),
         },
     }
-    program_src = (
-        '(let x (TermLeaf 0))'
-        '(let y (TermLeaf 1))'
-        '(union x y)'
-        '(set (rime_root "main") (TermBundle (vec-of x)))'
-    )
+    tb = TypedJobBuilder()
+    lx, ly = Term.leaf(0), Term.leaf(1)
+    tb.emit_union(lx, ly)
+    tb.emit_root("main", Term.bundle((lx,)))
+    nodes, seeds, root_refs = tb.build()
+
     for schedule in ("fused", "carry"):
-        with _rime.RimeEGraph(header) as s_clean, _rime.RimeEGraph(header) as s_chained:
-            s_clean.run(program_src)
-            s_chained.run(program_src)
-            out_clean = s_clean.extract_priced(
-                target, schedule, leaves_clean, [], exact=True, exact_step_budget=0
-            )
-            out_chained = s_chained.extract_priced(
-                target, schedule, leaves_chained, [], exact=True, exact_step_budget=0
-            )
-            assert out_clean["status"] == "needs_external_milp"
-            assert out_chained["status"] == "needs_external_milp"
-            node_clean, cost_clean, work_clean, _, _ = extract.resolve_outcome(
-                out_clean, exact=True, carry_mode=schedule == "carry"
-            )
-            node_chained, cost_chained, work_chained, _, _ = extract.resolve_outcome(
-                out_chained, exact=True, carry_mode=schedule == "carry"
-            )
-            assert cost_clean == cost_chained
-            assert node_clean == node_chained
-            assert work_clean.operations == 1024.0
-            assert work_chained.operations == 1024.0
-            active_level = 2 if schedule == "carry" else 0
-            assert sum(cost_clean[active_level]["summed"]) > 0.0
+        out_clean = _rime.native_algebra_saturate_and_extract(
+            nodes, seeds, root_refs, 2, 1, ["identities"], target, schedule, leaves_clean, [],
+            root_name="main", exact=True, exact_step_budget=0,
+        )
+        out_chained = _rime.native_algebra_saturate_and_extract(
+            nodes, seeds, root_refs, 2, 1, ["identities"], target, schedule, leaves_chained, [],
+            root_name="main", exact=True, exact_step_budget=0,
+        )
+        node_clean, cost_clean, work_clean, _, _ = extract.resolve_native_outcome(out_clean)
+        node_chained, cost_chained, work_chained, _, _ = extract.resolve_native_outcome(out_chained)
+        assert cost_clean == cost_chained
+        assert node_clean == node_chained
+        assert work_clean.operations == 1024.0
+        assert work_chained.operations == 1024.0
+        active_level = 2 if schedule == "carry" else 0
+        assert sum(cost_clean[active_level]["summed"]) > 0.0
 
 
 def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_isolated():
-    """Fresh EGraph isolation prevents cross-call state aliasing and `CheckedDag` rejects malformed
-    `TermDot`/leaf/root outputs at the Rust boundary before returning to Python."""
+    """Distinct interleaved jobs stay strictly isolated and `CheckedDag` rejects malformed
+    `TermDot`/leaf/literal/root outputs at the Rust boundary before returning to Python."""
     target = setting.target("sm90")
-    leaves = {
-        1: {"shape": [8, 6, 16], "dtype": "float32"},
-        2: {"shape": [8, 6, 16], "dtype": "float32"},
+    leaves_a = {
+        **{i: {"shape": [8, 6, 16], "dtype": "float32"} for i in range(6)},
         6: {"shape": [16, 8], "dtype": "float32"},
     }
-    params = [
+    params_a = [
         {"prim_name": "mul", "reduce_axes": [], "convert_new_dtype": None, "product": None},
         {
             "prim_name": "dot_general",
@@ -685,52 +759,71 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
             },
         },
     ]
-    valid_prog = (
-        '(set (reach) 126) (plain 0)'
-        ' (let t1 (TermLeaf 6)) (let t10 (TermLeaf 1)) (let t13 (TermLeaf 2))'
-        ' (set (shape t1) (vec-of 16 8)) (set (dtype t1) "float32")'
-        ' (set (shape t10) (vec-of 8 6 16)) (set (dtype t10) "float32")'
-        ' (set (shape t13) (vec-of 8 6 16)) (set (dtype t13) "float32")'
-        ' (let t14 (TermBinary t10 "mul" t13 0))'
-        ' (let t15 (TermDot t14 t1 1))'
-        ' (set (shape t14) (vec-of 8 6 16)) (set (dtype t14) "float32")'
-        ' (set (shape t15) (vec-of 8 6 8)) (set (dtype t15) "float32")'
-        ' (set (rime_root "main") (TermBundle (vec-of t15)))'
-    )
+
+    def build_valid_a():
+        tb = TypedJobBuilder()
+        t1, t10, t13 = Term.leaf(6), Term.leaf(1), Term.leaf(2)
+        t14 = t10.binary("mul", t13, 0)
+        t15 = t14.dot(t1, 1)
+        tb.emit_set("reach", (), 126)
+        tb.emit_relation("plain", 0)
+        typed_shapes = (
+            (t1, (16, 8)), (t10, (8, 6, 16)), (t13, (8, 6, 16)), (t14, (8, 6, 16)), (t15, (8, 6, 8)),
+        )
+        for node, shp in typed_shapes:
+            tb.emit_set("shape", (node,), shp)
+            tb.emit_set("dtype", (node,), "float32")
+        tb.emit_root("main", Term.bundle((t15,)))
+        return tb.build()
+
+    a_nodes, a_seeds, a_roots = build_valid_a()
     expected_ok = [([8, 6, 8], "float32")]
 
-    # 1. 12 consecutive calls share header key and must match a fresh call bit-for-bit.
-    fresh = _rime.algebra_saturate_and_extract(
-        valid_prog, 4, 3, ["identities", "contracted", "summed"], target, "fused", leaves, params,
-        extra_rulesets=[("fresh", "rs_fresh", "(ruleset rs_fresh)")],
-        root_name="main", literals=[], expected_roots=expected_ok,
+    # Distinct A -> B -> A semantic isolation across different shapes, params, and rulesets.
+    reg_b, _, leaves_b, params_b, lits_b, exp_b, b_nodes, b_seeds, b_roots = _pack_traced_region(
+        lambda a, b, c: (a * c) + (b * c),
+        tuple(jax.ShapeDtypeStruct((16, 32), jnp.bfloat16) for _ in range(3)),
+        target,
     )
-    assert fresh["status"] == "complete"
-    for _ in range(12):
-        res = _rime.algebra_saturate_and_extract(
-            valid_prog, 4, 3, ["identities", "contracted", "summed"], target, "fused", leaves, params,
-            root_name="main", literals=[], expected_roots=expected_ok,
-        )
-        assert res["arena"] == fresh["arena"]
 
-    # 2. Boundary validator rejects rank-2 TermDot, unknown leaf, out-of-bounds literal, and root mismatches.
-    bad_dot_prog = (
-        '(let t1 (TermLeaf 6))'
-        ' (set (shape t1) (vec-of 16 8)) (set (dtype t1) "float32")'
-        ' (let t15 (TermDot t1 t1 1))'
-        ' (set (rime_root "main") (TermBundle (vec-of t15)))'
+    res_a1 = _rime.native_algebra_saturate_and_extract(
+        a_nodes, a_seeds, a_roots, 4, 3, ["identities", "contracted", "summed"], target, "fused",
+        leaves_a, params_a, root_name="main", literals=[], expected_roots=expected_ok,
     )
-    bad_leaf_prog = '(let x (TermLeaf 99)) (set (rime_root "main") (TermBundle (vec-of x)))'
-    bad_lit_prog = '(let x (TermLiteral 0)) (set (rime_root "main") (TermBundle (vec-of x)))'
-    for bad_prog in (bad_dot_prog, bad_leaf_prog, bad_lit_prog):
+    res_b = _rime.native_algebra_saturate_and_extract(
+        b_nodes, b_seeds, b_roots, reg_b.equations, reg_b.depth, ["identities", "linear"], target, "fused",
+        leaves_b, params_b, root_name="main", literals=lits_b, expected_roots=exp_b,
+    )
+    res_a2 = _rime.native_algebra_saturate_and_extract(
+        a_nodes, a_seeds, a_roots, 4, 3, ["identities", "contracted", "summed"], target, "fused",
+        leaves_a, params_a, root_name="main", literals=[], expected_roots=expected_ok,
+    )
+    assert decode_checked_dag(res_a1["dag"]) == decode_checked_dag(res_a2["dag"])
+    assert decode_checked_dag(res_b["dag"]) != decode_checked_dag(res_a1["dag"])
+
+    # Boundary validator rejects rank-2 TermDot, unknown leaf, out-of-bounds literal, and root mismatches.
+    tb_bad_dot = TypedJobBuilder()
+    t1_bad = Term.leaf(6)
+    tb_bad_dot.emit_set("shape", (t1_bad,), (16, 8))
+    tb_bad_dot.emit_set("dtype", (t1_bad,), "float32")
+    tb_bad_dot.emit_root("main", Term.bundle((t1_bad.dot(t1_bad, 1),)))
+
+    tb_bad_leaf = TypedJobBuilder()
+    tb_bad_leaf.emit_root("main", Term.bundle((Term.leaf(99),)))
+
+    tb_bad_lit = TypedJobBuilder()
+    tb_bad_lit.emit_root("main", Term.bundle((Term.literal(0),)))
+
+    for bad_tb in (tb_bad_dot, tb_bad_leaf, tb_bad_lit):
+        bn, bs, br = bad_tb.build()
         with pytest.raises(ValueError):
-            _rime.algebra_saturate_and_extract(
-                bad_prog, 2, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
+            _rime.native_algebra_saturate_and_extract(
+                bn, bs, br, 2, 1, [], target, "fused", leaves_a, params_a, root_name="main", literals=[]
             )
     for bad_expected in ([([8, 6, 16], "float32")], [([8, 6, 8], "bfloat16")]):
         with pytest.raises(ValueError):
-            _rime.algebra_saturate_and_extract(
-                valid_prog, 4, 3, [], target, "fused", leaves, params,
+            _rime.native_algebra_saturate_and_extract(
+                a_nodes, a_seeds, a_roots, 4, 3, [], target, "fused", leaves_a, params_a,
                 root_name="main", literals=[], expected_roots=bad_expected,
             )
 
@@ -768,42 +861,386 @@ def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
             "product": None,
         },
     ]
-    bad_cmp_with_add = (
-        '(let x (TermLeaf 0)) (let c (TermCompare x "lt" x 0))'
-        ' (set (rime_root "main") (TermBundle (vec-of c)))'
+
+    def bundle_job(expr: Term):
+        tb = TypedJobBuilder()
+        tb.emit_root("main", Term.bundle((expr,)))
+        return tb.build()
+
+    lx, lp = Term.leaf(0), Term.leaf(1)
+    bad_cases = (
+        (lx.compare("lt", lx, 0), [([16, 8], "bool")]),
+        (lx.binary("add", lx, 1), [([16, 8], "float32")]),
+        (Term.select(lx, lx, lx), [([16, 8], "float32")]),
+        (Term.select(lp, Term.state(999, 7), lx), [([16, 8], "float32")]),
     )
-    bad_foreign_op = (
-        '(let x (TermLeaf 0)) (let y (TermBinary x "add" x 1))'
-        ' (set (rime_root "main") (TermBundle (vec-of y)))'
-    )
-    bad_f32_select = (
-        '(let x (TermLeaf 0)) (let s (TermSelect x x x))'
-        ' (set (rime_root "main") (TermBundle (vec-of s)))'
-    )
-    bad_nested_state = (
-        '(let p (TermLeaf 1)) (let x (TermLeaf 0))'
-        ' (let s (TermSelect p (TermState 999 7) x))'
-        ' (set (rime_root "main") (TermBundle (vec-of s)))'
-    )
-    for prog, exp in (
-        (bad_cmp_with_add, [([16, 8], "bool")]),
-        (bad_foreign_op, [([16, 8], "float32")]),
-        (bad_f32_select, [([16, 8], "float32")]),
-        (bad_nested_state, [([16, 8], "float32")]),
-    ):
+    for bad_expr, exp in bad_cases:
+        bn, bs, br = bundle_job(bad_expr)
         with pytest.raises(ValueError):
-            _rime.algebra_saturate_and_extract(
-                prog, 2, 1, [], target, "fused", typed_leaves, typed_params,
+            _rime.native_algebra_saturate_and_extract(
+                bn, bs, br, 2, 1, [], target, "fused", typed_leaves, typed_params,
                 root_name="main", literals=[], expected_roots=exp,
             )
     for pred_leaf in (1, 2):
-        ok_select = (
-            f'(let p (TermLeaf {pred_leaf})) (let x (TermLeaf 0))'
-            ' (let s (TermSelect p x x))'
-            ' (set (rime_root "main") (TermBundle (vec-of s)))'
-        )
-        ok_res = _rime.algebra_saturate_and_extract(
-            ok_select, 2, 1, [], target, "fused", typed_leaves, typed_params,
+        ok_n, ok_s, ok_r = bundle_job(Term.select(Term.leaf(pred_leaf), lx, lx))
+        ok_res = _rime.native_algebra_saturate_and_extract(
+            ok_n, ok_s, ok_r, 2, 1, [], target, "fused", typed_leaves, typed_params,
             root_name="main", literals=[], expected_roots=[([16, 8], "float32")],
         )
-        assert ok_res["status"] == "complete"
+        assert decode_checked_dag(ok_res["dag"]) == Term.bundle((Term.select(Term.leaf(pred_leaf), lx, lx),))
+
+
+def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_path):
+    """Covers FP6 (`float6_e2m3fn`/`float6_e3m2fn`) proof/lowering, runtime rule schema checking,
+    and catalogue ownership decoupling from legacy framed-JSON entries."""
+    import hashlib
+    import json
+    import sys
+    from pathlib import Path
+
+    import dew
+    from dew import _files
+
+    # 1. FP6 dtypes lower cleanly through public `dew.jit` widened FP32 reductions without proof refusal.
+    for dt in (jnp.float6_e2m3fn, jnp.float6_e3m2fn):
+        fn = dew.jit(lambda x: jnp.sum(x.astype(jnp.float32), axis=-1))
+        xs = jnp.ones((4, 8), dtype=dt)
+        out = fn(xs)
+        assert out.shape == (4,) and out.dtype == jnp.float32
+        assert np.array_equal(np.asarray(out), np.full((4,), 8.0, dtype=np.float32))
+
+    # 2. Runtime rule compiler checks declared PatternVar sorts and rejects unbound RHS vars.
+    x_int = var("x", int)
+    y_term = var("y", Term)
+    p_term = var("p", Term)
+    with pytest.raises(ValueError):
+        rules.Rules.declared(
+            "bad_sort_rule", "exact",
+            (rules.RuleFamily("bad sort", (rewrite(x_int.unary("neg", p_term)).to(x_int),),
+                              rules.Drawn(((4,),))),),
+            "test",
+        )
+    with pytest.raises(ValueError):
+        rules.Rules.declared(
+            "bad_unbound_rule", "exact",
+            (rules.RuleFamily("unbound", (rewrite(var("a", Term)).to(y_term),),
+                              rules.Drawn(((4,),))),),
+            "test",
+        )
+
+    # 3. `derived_catalogue._foreign` accepts legacy BLAKE2b framed JSON and manifest-owned entries,
+    #    while still refusing foreign files.
+    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import derived_catalogue
+
+    cat_dir = tmp_path / "derived"
+    cat_dir.mkdir()
+    key = "a" * 40
+    body = json.dumps({"format": 1, "forms": []}, sort_keys=True)
+    digest = hashlib.blake2b(f"{key}\n{body}".encode(), digest_size=20).hexdigest()
+    (cat_dir / f"{key}.json").write_text(f"{digest}\n{body}", encoding="utf-8")
+    held = {Path(f"{key}.json"): "file"}
+    assert derived_catalogue._foreign({}, held, cat_dir) == set()
+
+    (cat_dir / "notes.txt").write_text("user file", encoding="utf-8")
+    held_with_foreign = {**held, Path("notes.txt"): "file"}
+    assert derived_catalogue._foreign({}, held_with_foreign, cat_dir) == {Path("notes.txt")}
+    with pytest.raises(FileExistsError), _files.swapped(cat_dir, derived_catalogue._foreign):
+        pass
+
+
+def _assert_native_scan_and_session(target) -> None:
+    from dew.nn.precision_values import dtype_lossless_in
+
+    # Scan token affine recognition via `TypedJobBuilder.bind_form_of` (FormOf excluded from CheckedDag).
+    tok_update = Token.scalar(Token.exp(Token.value(0))).times(Token.state()).plus(
+        Token.column(Token.value(1)).times(Token.row(Token.value(2)))
+    )
+    tok_read = Token.read(Token.value(3), Token.state())
+    tb_tok = TypedJobBuilder()
+    tb_tok.emit_root("update", tb_tok.bind_form_of(tok_update))
+    tb_tok.emit_root("readout", tb_tok.bind_form_of(tok_read))
+    tn, ts, tr = tb_tok.build()
+    tok_res = _rime.native_algebra_derive_scan_token(
+        coupled=False, nodes=tn, seeds=ts, roots=tr, chain_depth=4, root_names=["update", "readout"],
+    )
+    assert tok_res["dags"][0] is not None and tok_res["dags"][1] is not None
+    assert isinstance(decode_checked_dag(tok_res["dags"][0]), Affine)
+    assert isinstance(decode_checked_dag(tok_res["dags"][1]), Affine)
+
+    # Scan chunk derivation.
+    extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
+    chunk_loop = Chunk.plain(Chunk.token("U"))
+    chunk_root = Chunk.pair(chunk_loop.outputs(), chunk_loop.state())
+    tb_ch = TypedJobBuilder()
+    tb_ch.emit_root("root", chunk_root)
+    for val_node, (rows, cols) in linear_scan._leaf_shapes(extents).items():
+        tb_ch.emit_set("rows_of", (val_node,), rows)
+        tb_ch.emit_set("columns_of", (val_node,), cols)
+    cn, cs, cr = tb_ch.build()
+    ch_res = _rime.native_algebra_derive_scan_chunk(
+        corrects=False, values_read=False, apart=0, across=False, before=False, erased=False,
+        tokens=64, keys=32, values=32, decay_keys=1, readout_stride=1,
+        target=target, schedule="fused", precision_names=["default"], asks_default=True,
+        dot_arith=None, nodes=cn, seeds=cs, roots=cr, root_depth=4,
+    )
+    assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
+    assert ch_res["critical_work"].operations > 0.0 and ch_res["critical_work"].exponentials > 0.0
+
+    # Unified lossless dtype containment matches Rust `DtypeInfo::lossless_in` (incl. FP8/FP6/complex).
+    lossless_cases = (
+        (jnp.bfloat16, jnp.float32, True),
+        (jnp.float16, jnp.bfloat16, False),
+        (jnp.float6_e2m3fn, jnp.float32, True),
+        (jnp.float6_e3m2fn, jnp.float16, True),
+        (jnp.float32, jnp.complex64, True),
+        (jnp.complex64, jnp.float32, False),
+        (jnp.int16, jnp.float32, False),
+        (jnp.int32, jnp.int32, True),
+    )
+    for src_dt, dst_dt, expected in lossless_cases:
+        assert dtype_lossless_in(src_dt, dst_dt) is expected
+
+    # Interactive `RimeNativeSession` delta ingestion and O(1) queries.
+    with _rime.RimeNativeSession() as sess:
+        tb_s = TypedJobBuilder()
+        x = Term.leaf(0)
+        x_id = tb_s.bind(x)
+        tb_s.emit_set("walked", (x,), 1)
+        tb_s.emit_relation("local", x)
+        dn, ds, dr = tb_s.take_delta()
+        sess.ingest_delta(dn, ds, dr)
+        assert sess.check_rel(rel_id("local"), [x_id]) is True
+        assert sess.has_func(func_id("walked"), [x_id]) is True
+        assert sess.lookup_i64(func_id("walked"), [x_id]) == 1
+        assert sess.node_count() > 0
+
+
+def test_native_egraph_end_to_end_pipeline_and_gil_detach():
+    """End-to-end behavioral verification of native `TypedJobBuilder`, `RimeNativeSession`,
+    `decode_checked_dag`, scan token/chunk derivation, unified lossless-cast table, and GIL detach."""
+    target = setting.target("sm90")
+    admitted = [rs.name for rs in rules.admitted(accurate=False)]
+
+    # 1. Real traced JAX regions: logsumexp stability + dot distributivity + RMSNorm-style reduce.
+    workloads = [
+        (
+            "logsumexp",
+            lambda x: jnp.log(jnp.sum(jnp.exp(x), axis=-1)),
+            (ShapedArray((16, 64), jnp.float32),),
+        ),
+        (
+            "dot_distrib",
+            lambda a, b, c: (a @ c) + (b @ c),
+            (
+                ShapedArray((32, 64), jnp.bfloat16),
+                ShapedArray((32, 64), jnp.bfloat16),
+                ShapedArray((64, 32), jnp.bfloat16),
+            ),
+        ),
+        (
+            "rmsnorm",
+            lambda x, w: x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + 1e-6) * w,
+            (ShapedArray((16, 64), jnp.float32), ShapedArray((64,), jnp.float32)),
+        ),
+    ]
+    built_jobs = []
+    for _label, fn, avals in workloads:
+        reg, roots, leaves, params, lits, exp, n_nodes, n_seeds, n_roots = _pack_traced_region(
+            fn, avals, target
+        )
+        out = _rime.native_algebra_saturate_and_extract(
+            n_nodes, n_seeds, n_roots, reg.equations, reg.depth, admitted, target,
+            "fused", leaves, params, root_name="main", compute_before=True,
+            also_extract_stable=True, per_root_variants=4, literals=lits, expected_roots=exp,
+        )
+        assert decode_checked_dag(out["dag"]) is not None
+        assert out["total_cost"][0]["valued"] > 0.0
+        assert out["before_cost"] is not None
+        assert out["total_cost"][0]["valued"] <= out["before_cost"][0]["valued"]
+        assert len(out["per_root_variants"]) == len(roots)
+        p_nat = _rime.native_algebra_price_traced_region(
+            n_nodes, n_seeds, n_roots, target, "fused", leaves, params, root_name="main",
+            literals=lits, expected_roots=exp,
+        )
+        assert p_nat["cost"][0]["valued"] == out["before_cost"][0]["valued"]
+        built_jobs.append((n_nodes, n_seeds, n_roots, reg.equations, reg.depth, leaves, params, lits, exp))
+
+    # 2. Equivalence checking (bounded distributivity `a*c + b*c == (a+b)*c`, vs distinct `a`).
+    closed_eq = jax.make_jaxpr(lambda a, b, c: ((a * c) + (b * c), (a + b) * c, a))(
+        ShapedArray((16, 32), jnp.float32),
+        ShapedArray((16, 32), jnp.float32),
+        ShapedArray((16, 32), jnp.float32),
+    )
+    reg_eq = terms.region(closed_eq, {0: 4.0, 1: 4.0, 2: 4.0})
+    tb_eq = TypedJobBuilder()
+    engine.emit_region(tb_eq, reg_eq, include_summed=True)
+    r0, r1, r2 = reg_eq.outputs[0], reg_eq.outputs[1], reg_eq.outputs[2]
+    assert r0 is not None and r1 is not None and r2 is not None
+    tb_eq.emit_root("lhs", r0)
+    tb_eq.emit_root("rhs", r1)
+    tb_eq.emit_root("other", r2)
+    eq_nodes, eq_seeds, eq_roots = tb_eq.build()
+    assert _rime.native_algebra_check_equivalences(
+        eq_nodes, eq_seeds, eq_roots, reg_eq.equations, reg_eq.depth, admitted,
+        [("lhs", "rhs"), ("lhs", "other")],
+    ) == [True, False]
+
+    _assert_native_scan_and_session(target)
+    _assert_gil_detach_overlap(built_jobs[1], admitted, target)
+
+
+def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"format": fmt + 1, "optimum": 1.0, "chosen": [1.0]},
+        {"format": True, "optimum": 1.0, "chosen": [1.0]},
+        {"format": fmt, "optimum": True, "chosen": [1.0]},
+        {"format": fmt, "optimum": float("nan"), "chosen": [1.0]},
+        {"format": fmt, "optimum": 1.0, "chosen": [float("inf")]},
+        {"format": fmt, "optimum": 1.0, "chosen": [False]},
+        {"format": fmt, "optimum": 1.0, "chosen": "x"},
+        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": float("inf")},
+        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": True},
+    )
+
+
+def _assert_bin_verdict_and_linked_dir(tmp_path):
+    """Produces a real `RIMEMLP1` `.bin` verdict and verifies linked `verdicts/` stays untouched."""
+    verdicts_dir = tmp_path / stored.VERDICTS
+    verdicts_dir.mkdir(exist_ok=True)
+    target = setting.target("sm90")
+    reg, _, leaves, params, lits, exp, nodes, seeds, roots = _pack_traced_region(
+        lambda a, b, c, d: (a + b) + (c + d),
+        tuple(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)),
+        target,
+    )
+    solved = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, roots, reg.equations, reg.depth, ["identities"], target, "fused",
+        leaves, params, root_name="main", exact=True, exact_step_budget=0,
+        literals=lits, expected_roots=exp, verdict_writable_dir=str(verdicts_dir),
+    )
+    assert solved["verdict_telemetry"]["solved"] >= 1
+    bin_files = sorted(verdicts_dir.glob("*.bin"))
+    assert len(bin_files) == solved["verdict_telemetry"]["solved"]
+    assert all(_rime.algebra_store_verify_verdict_file(p.stem, str(p)) for p in bin_files)
+    bin_path = bin_files[0]
+    bin_stem, bin_raw = bin_path.stem, bin_path.read_bytes()
+    assert len(bin_stem) == 64
+    assert _rime.algebra_store_verify_verdict_bytes(bin_stem, bin_raw)
+    assert _rime.algebra_store_verify_verdict_file(bin_stem, str(bin_path))
+    parsed_bin = _rime.algebra_store_read_verdict_file(bin_stem, str(bin_path))
+    assert parsed_bin is not None and np.isfinite(parsed_bin[0])
+    assert not _rime.algebra_store_verify_verdict_bytes("0" * 64, bin_raw)
+    tampered_bin = bytearray(bin_raw)
+    tampered_bin[-1] ^= 0x01
+    bad_bin_path = verdicts_dir / f"{'1' * 64}.bin"
+    bad_bin_path.write_bytes(bytes(tampered_bin))
+    assert not _rime.algebra_store_verify_verdict_bytes(bin_stem, bytes(tampered_bin))
+    # Linked `verdicts/` refuses reads/CLI and native MILP persistence never mutates its target.
+    sentinel_dir = tmp_path / "external_target"
+    sentinel_dir.mkdir()
+    sentinel_file = sentinel_dir / bin_path.name
+    sentinel_file.write_bytes(bin_raw)
+    linked_root = tmp_path / "linked_root"
+    linked_root.mkdir()
+    linked_verdicts = linked_root / stored.VERDICTS
+    linked_verdicts.symlink_to(sentinel_dir)
+    linked_bin = linked_verdicts / bin_path.name
+    res_linked = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, roots, reg.equations, reg.depth, ["identities"], target, "fused",
+        leaves, params, root_name="main", exact=True, exact_step_budget=0,
+        literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_verdicts),
+    )
+    assert res_linked["verdict_telemetry"]["refused"] >= 1
+    assert sentinel_file.read_bytes() == bin_raw
+    assert sorted(p.name for p in sentinel_dir.iterdir()) == [bin_path.name]
+    with pytest.raises(_rime.StoreTornError):
+        _rime.algebra_store_write_verdict_file(bin_stem, str(linked_bin), b"{}")
+    assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_bin))
+    return bin_path, bad_bin_path, linked_bin
+
+
+def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
+    """`_rime` verifies both `RIMEMLP1` `.bin` and legacy `.json` `RIMEDER1` verdicts and
+    `python -m _rime_store verify` runs without importing `jax`, `numpy`, or `dew`."""
+    import json
+    import os
+    import subprocess
+
+    env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+    probe_code = (
+        "import _rime_store, sys; "
+        "assert not [m for m in ('jax', 'numpy', 'dew') if m in sys.modules]; print('ok')"
+    )
+    probe = subprocess.run(
+        [sys.executable, "-c", probe_code], capture_output=True, text=True, check=False, env=env,
+    )
+    assert probe.returncode == 0 and probe.stdout.strip() == "ok", probe.stderr
+    bin_path, bad_bin_path, linked_bin = _assert_bin_verdict_and_linked_dir(tmp_path)
+    verdicts_dir = tmp_path / stored.VERDICTS
+    good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
+    good_path = verdicts_dir / f"{good_name}.json"
+    good_body = json.dumps({"format": fmt, "optimum": 1.5, "chosen": [0.0, 1.0], "dual_bound": 1.25}).encode()
+    assert _rime.algebra_store_write_verdict_file(good_name, str(good_path), good_body)
+    good_raw = good_path.read_bytes()
+    assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw)
+    assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path))
+    assert not _rime.algebra_store_verify_verdict_bytes("f" * 40, good_raw)
+    float_fmt_id = "c" * 40
+    float_fmt_path = verdicts_dir / f"{float_fmt_id}.json"
+    float_fmt_raw = stored._framed(float_fmt_id, {"format": float(fmt), "optimum": 1.0, "chosen": [1.0]})
+    float_fmt_path.write_bytes(float_fmt_raw)
+    assert not _rime.algebra_store_verify_verdict_bytes(float_fmt_id, float_fmt_raw)
+    for bad_num, rec in enumerate(_bad_verdict_records(fmt)):
+        bad_id = f"{bad_num:040x}"
+        assert not _rime.algebra_store_verify_verdict_bytes(bad_id, stored._framed(bad_id, rec)), rec
+    sym_id, sym_target = "d" * 40, tmp_path / "real_verdict.json"
+    sym_target.write_bytes(stored._framed(sym_id, {"format": fmt, "optimum": 1.0, "chosen": [1.0]}))
+    sym_path = verdicts_dir / f"{sym_id}.json"
+    sym_path.symlink_to(sym_target)
+    assert not _rime.algebra_store_verify_verdict_file(sym_id, str(sym_path))
+    oversized_id = "e" * 40
+    oversized_payload = (
+        f'{{"format":{fmt},"optimum":1.0,"chosen":[1.0]' + (" " * _rime.ALGEBRA_MAX_VERDICT_BYTES) + "}"
+    ).encode()
+    oversized_raw = _rime.algebra_store_encode(_rime.algebra_store_key_hex(oversized_id), oversized_payload)
+    oversized_path = verdicts_dir / f"{oversized_id}.json"
+    oversized_path.write_bytes(oversized_raw)
+    assert not _rime.algebra_store_verify_verdict_bytes(oversized_id, oversized_raw)
+    assert not _rime.algebra_store_write_verdict_file(
+        "f" * 40, str(verdicts_dir / f"{'f' * 40}.json"), oversized_payload
+    )
+    bad_ver_id = "9" * 40
+    bad_ver_path = verdicts_dir / f"{bad_ver_id}.json"
+    bad_ver_body = (
+        b"RIMEDER1" + (99).to_bytes(4, "little") + bytes.fromhex(_rime.algebra_store_key_hex(bad_ver_id))
+        + (2).to_bytes(8, "little") + b"{}"
+    )
+    bad_ver_path.write_bytes(bad_ver_body)
+    bad_ver_path.write_bytes(bad_ver_body + bytes.fromhex(_rime.blake3_file(str(bad_ver_path))))
+    with pytest.raises(_rime.StoreTornError):
+        _rime.algebra_store_read_verdict_file(bad_ver_id, str(bad_ver_path))
+    wrong_ext = verdicts_dir / f"{good_name}.bin"
+    wrong_ext.write_bytes(good_raw)
+    batch = [
+        str(oversized_path), str(sym_path), str(linked_bin), str(bad_ver_path),
+        str(float_fmt_path), str(bin_path), str(bad_bin_path), str(good_path), str(wrong_ext),
+    ]
+    cli = subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", "-z"],
+        input=b"\0".join(p.encode() for p in batch) + b"\0", capture_output=True, check=False, env=env,
+    )
+    assert cli.returncode == 0, cli.stderr.decode(errors="replace")
+    assert cli.stdout.decode().splitlines() == [
+        f"bad\t{oversized_path}\tinvalid verdict", f"bad\t{sym_path}\tinvalid verdict",
+        f"bad\t{linked_bin}\tinvalid verdict", f"bad\t{bad_ver_path}\tinvalid verdict",
+        f"bad\t{float_fmt_path}\tinvalid verdict", f"ok\t{bin_path}",
+        f"bad\t{bad_bin_path}\tinvalid verdict", f"ok\t{good_path}",
+        f"bad\t{wrong_ext}\tnot a verdict",
+    ]
+    assert subprocess.run(
+        [sys.executable, "-m", "_rime_store", "verify", "--unknown-flag"],
+        capture_output=True, text=True, check=False, env=env,
+    ).returncode != 0

@@ -189,9 +189,11 @@ def test_aligned_and_fla_site_arrays_trace_under_eval_shape():
 
 
 @pytest.mark.parametrize('value_width', [16, 18], ids=['unpadded', 'padded'])
-def test_skip_pullback_preserves_range_and_nan_propagation(value_width):
-    """Two-band skip reduction (`recurrence_algebra.skipped_bands`) keeps alternating large-magnitude rows
-    finite and never hides a row's NaN behind another row's infinity on either unpadded or padded paths."""
+def test_skip_pullback_preserves_range_and_nan_propagation(value_width, accurate_forms):
+    """Under the accurate forms the two-band skip reduction (`recurrence_algebra.skipped_bands`,
+    `mainloop_backward._summed_skip`) keeps alternating large-magnitude rows finite and never hides a row's
+    NaN behind another row's infinity on either unpadded or padded paths; the fast forms take mamba_ssm's
+    one fp32 sum, its range fp32's."""
 
     from dew.nn.kernels.templates.recurrence import mainloop, template
 

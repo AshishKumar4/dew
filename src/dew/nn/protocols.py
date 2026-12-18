@@ -124,6 +124,7 @@ __all__ = [
     "QuantizesInputs",
     "ReadsClips",
     "ReadsReference",
+    "ReadsRows",
     "ReadsTrain",
     "Recomputing",
     "RematChoosing",
@@ -863,10 +864,10 @@ between them; and a fixed walk's `before`, the estimate its last evaluation read
 
 GATHERED_COPY = "gathered_copy"
 """The collection a caller hands a gathered loop's step copies of its block's matrices in
-(`looping.handed_copy`), each at its parameter's path, stacked `[n, *leaf]` whole on each of the gathered
-axes' `n` devices: the passes read them in place of gathering their own (`Loop.gathered`), and the step's
-gradient of each is every device's own partial sum, stacked as the copy is, for the caller to add up over
-its steps and reduce once (`sharding.handed_over`)."""
+(`loop_gathering.handed_copy`), each at its parameter's path, stacked `[n, *leaf]` whole on each of the
+gathered axes' `n` devices: the passes read them in place of gathering their own (`Loop.gathered`), and the
+step's gradient of each is every device's own partial sum, stacked as the copy is, for the caller to add up
+over its steps and reduce once (`sharding.handed_over`)."""
 
 EXIT_PASSES = "exit_passes"
 """The collection a looped decoder under an exit threshold (`Loop.exit_threshold`) writes each token's
@@ -918,6 +919,17 @@ class WalksInPieces(Protocol):
     runs it whole."""
 
     def walks_in_pieces(self) -> bool: ...
+
+
+@runtime_checkable
+class ReadsRows(Protocol):
+    """A decoder some layer of whose block `layers` ([first, end)) may compute a token from tokens of its row
+    beyond its own document: a capacity bounding each expert's slots by the row's tokens routed before each
+    (`dew.nn.moe.capacity_positions`). A stopping pass runs each of its rows whole
+    (`dew.nn.backbones.loop_stopping.Stopping.whole_rows`), a document moved beside another row's admitted
+    otherwise than in its own."""
+
+    def reads_rows(self, layers: tuple[int, int]) -> bool: ...
 
 
 @runtime_checkable
@@ -1541,10 +1553,9 @@ class BlockDrafting(Protocol):
     def drafts_blocks(self) -> bool: ...
 
     @property
-    def drafts_by_visits(self) -> bool:
-        """Whether its drafter's taps are the target's visits in a forward's order (a Markov block drafter's,
-        `CausalTransformer.visits`), which a count of its loop's passes skips; a DSpark drafter's are its
-        layers."""
+    def drafted_passes(self) -> int:
+        """The fewest passes of its loop whose forward records every visit its drafter's taps name (a Markov
+        block drafter's, `CausalTransformer.visits`), one where they name none (a DSpark drafter's layers)."""
         ...
 
 

@@ -56,6 +56,10 @@ class MosaicTgmm(_Mosaic):
         return False
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        return self._allocated(ba, config, family, None)
+
+    def _allocated(self, ba, config: tiling.Tiles, family, scale_loads) -> allocations.Allocations:
+        """`_allocations` with its epilogue's scale loads as `scale_loads` plans them (none of its own)."""
         from .templates.gemm import allocations
 
         return allocations.tgmm_allocations(
@@ -68,7 +72,7 @@ class MosaicTgmm(_Mosaic):
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
             parts=self._parts(ba, config, family), formed=self._formed(ba),
-            ranges=ba.arguments['hooks'].ranges)
+            ranges=ba.arguments['hooks'].ranges, scale_loads=scale_loads)
 
     def _plain(self, ba) -> bool:
         # Its stages read as loaded (`unstaged`), summed by its tensor cores, unscaled, no cotangents beside,
@@ -101,11 +105,11 @@ class MosaicTgmm(_Mosaic):
                                       dense=dense, whole_steps=whole_steps, unstaged=self.unstaged(ba),
                                       interpret=bool(call['interpret'])).steps
 
-    def _span_family(self, ba, tile: tiling.Tiles, target) -> mosaic.Family:
-        # Its walks' slots each its own: its launch's family (`mosaic_tgmm.walked_family`).
+    def launch_family(self, ba, config: tiling.Tiles, target) -> mosaic.Family:
+        # Its walks' slots each its own (`mosaic_tgmm.walked_family`), as its launch schedules them.
         from .templates.gemm import mosaic_tgmm
 
-        return mosaic_tgmm.walked_family(tile, self._operand_dtype(ba), target)
+        return mosaic_tgmm.walked_family(config, self._operand_dtype(ba), target)
 
     def _stated_walks(self, ba, tile: tiling.Tiles) -> tuple[int, ...] | None:
         """Each group's walk's whole steps at `tile` where the call states its sizes (host constants, read
@@ -134,24 +138,25 @@ class MosaicTgmm(_Mosaic):
         # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:
         # `mosaic_tgmm.tgmm_stated`); a grouped call's a group's on average, whose rows set its walks as they
         # run, each walk's slots its own (`mosaic.ScaleSpans.ragged`).
-        from .templates.gemm import pricing
-
         if (walks := self._stated_walks(ba, tile)) is not None:
             # Stated groups: spans up to the longest walk's steps, each walk's slots its own.
             return max(walks) or None
         ran, tile = self._ran(ba, tile, target)
-        family = pricing.family_of(tile, self._operand_dtype(ran), target)
+        family = self.launch_family(ran, tile, target)
         if (stated := self._steps(ran, tile, family, tailed=False)) is not None:
             return stated
         rows = walked_rows(ran.arguments['tokens'], ran.arguments.get('gather'), gradient=True)
         return rows // tile.block_k // max(ran.arguments['sizes'].shape[0], 1) or None
 
-    def _scale_spans(self, ba, steps: int) -> tuple[int, ...]:
-        # A dense call's whole divisors of its stated steps; a grouped call's any of its groups' (each walk's
-        # slots its own, its last one's cut at its last step).
+    def _scale_spans(self, ba, walks: SpanWalks) -> tuple[int, ...]:
+        # A dense call's whole divisors of its stated steps; a grouped call's the spans its walks' boxes take
+        # (each walk's slots its own, its last box read whole: `SpanWalks.spans`), each a tensor map's box.
+        from .templates import copies
         from .templates.mosaic_sm100 import scale_spans
 
-        return scale_spans(steps, whole=bool(ba.arguments.get('dense')))
+        if ba.arguments.get('dense'):
+            return scale_spans(walks.total)
+        return walks.spans(copies.BOX_ELEMENTS)
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole

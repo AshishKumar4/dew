@@ -57,6 +57,7 @@ def depths(decoder: CausalTransformer, types: Sequence[str], kinds: dict[str, Re
             mixer=mtp_mixer, feedforward=mtp_feedforward,
             emb_features=decoder.emb_features,
             hyper_connections=decoder.mtp_hyper_connections,
+            normed=decoder.mtp_final_norm,
             norm_eps=decoder.norm_eps,
             scale_offset=decoder.scale_offset,
             scale_after_cast=decoder.scale_after_cast,
@@ -141,5 +142,12 @@ def depth_step(decoder: CausalTransformer, hidden, tokens, *, depth: int = 0, in
 
 
 def prediction_kind(decoder: CausalTransformer, types: Sequence[str]) -> str:
-    """A prediction depth's mixer kind: `mtp_layer_type`, else full attention, else the first layer's."""
-    return decoder.mtp_layer_type or ('full_attention' if 'full_attention' in types else types[0])
+    """A prediction depth's mixer kind: `mtp_layer_type`, else the one a depth takes unstated
+    (`unstated_prediction_kind`)."""
+    return decoder.mtp_layer_type or unstated_prediction_kind(types)
+
+
+def unstated_prediction_kind(types: Sequence[str]) -> str:
+    """The mixer kind a prediction depth over layers of `types` takes where none is stated: full attention
+    where a layer is of it, else the first layer's."""
+    return 'full_attention' if 'full_attention' in types else types[0]

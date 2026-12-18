@@ -247,7 +247,8 @@ def admitted_or_missed(take: Callable[[], jax.stages.Compiled],
 def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
                         refusals: list[Exception], *, relower: Callable[[], jax.stages.Lowered],
                         first: compiling.Attempt | None = None) -> jax.stages.Compiled | None:
-    """Return `program` compiled under `options`, or None if XLA refuses it for memory (`refused_for_memory`).
+    """Return `program` compiled under `options`, or None if XLA refuses it for device memory
+    (`compiling.out_of_device_memory`).
 
     It compiles through the kernel templates' reports (`compiling.compiled`): where a launch's kernel
     spills, its config is refused and the step lowered afresh (`relower`), its derivation taking the
@@ -255,51 +256,22 @@ def compiled_if_it_fits(program: jax.stages.Lowered, options: jax.stages.Compile
     program's temporaries against HBM while it compiles and raises RESOURCE_EXHAUSTED instead of
     returning an executable whose memory `step_fits` could read, so the refusal means the step does
     not fit. For example, on a v6e, Qwen3-0.6B at 16 x 1024
-    tokens asked for 38.47G of temporaries next to 31.24G of HBM. A program its admission refuses is a miss
-    too (`admitted_or_missed`). Any other compile error is raised. `first` is its first compile where
-    another thread made it (`compiling.attempts`).
+    tokens asked for 38.47G of temporaries next to 31.24G of HBM. A GPU left a fraction of its memory for a
+    decoder's step refuses it at the whole head's GEMM, every autotuned config short of room: the step at a
+    rung that holds less compiles. A program its admission refuses is a miss too (`admitted_or_missed`). Any
+    other compile error is raised, what a compile's audits raise once XLA has compiled the program among
+    them (row 16010: `report.Uninspected`). `first` is its first compile where another thread made it
+    (`compiling.attempts`).
     """
     try:
         return admitted_or_missed(lambda: compiling.compiled(program, options, relower=relower, first=first),
                                   refusals)
     except jax.errors.JaxRuntimeError as error:
-        if not refused_for_memory(error.error_code_string, str(error)):
+        if not compiling.out_of_device_memory(error.error_code_string, error.payloads):
             raise
         _log.info("XLA refused the step for memory: %s", error)
         refusals.append(error)
         return None
-
-
-AUTOTUNED_FAILURES = re.compile(r"^Failures \((\d+)\):$", re.MULTILINE)
-"""The head of a GPU GEMM autotuner's list of what failed (XLA's `PickBestConfig`, config_selector.cc): every
-config's failure (`ConfigRunner::Failure::ToString`, config_runner.cc: `EXECUTION FAILED`, `COMPILATION
-FAILED`, `REDZONE CHECK FAILED` or `WRONG RESULTS`, then its status) and every excluded backend's line, one
-a line, as many as the head counts."""
-
-EXECUTED_OUT_OF_MEMORY = re.compile(r"^EXECUTION FAILED: RESOURCE_EXHAUSTED: ", re.MULTILINE)
-
-UNSERIALIZED = "Failed to serialize message"
-"""What protobuf's serializer says where a message passes its 2 GiB ceiling, an executable's proto among them
-(`GpuExecutableProto`), which XLA raises as RESOURCE_EXHAUSTED: a program too large to serialize, which holds
-no less device memory at a rung that holds less."""
-
-
-def refused_for_memory(code: str, message: str) -> bool:
-    """Whether XLA refused a program it compiled for memory, by its error's status `code` and `message`:
-    RESOURCE_EXHAUSTED but a message too large to serialize (`UNSERIALIZED`), or on a GPU its GEMM autotuner
-    finding no config it could profile (NOT_FOUND) where each of the failures it lists (`AUTOTUNED_FAILURES`)
-    is a config's execution out of device memory. One that failed to compile, failed its redzone check or gave
-    wrong results, or a backend excluded beside them, is no memory refusal, and the error is raised. A GPU
-    left a fraction of its memory for a decoder's step refuses it so at the whole head's GEMM, every config
-    short of room: the step at a rung that holds less compiles. What a compile's audits raise once XLA has
-    compiled the program (`compiling.compiled`'s) is theirs, never a refusal (row 16010)."""
-    if code == 'RESOURCE_EXHAUSTED':
-        return UNSERIALIZED not in message
-    failures = AUTOTUNED_FAILURES.search(message)
-    if code != 'NOT_FOUND' or failures is None:
-        return False
-    count = int(failures.group(1))
-    return count > 0 and len(EXECUTED_OUT_OF_MEMORY.findall(message, failures.end())) == count
 
 
 def split_share(params: Variables) -> float:
@@ -391,18 +363,16 @@ def remat_stated[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> bool
 def rung_record[LossT, EffectsT](objective: Objective[LossT, EffectsT], xla_defaults: bool, *,
                                  narrow: bool, ns_group: int | None = None, gathered: bool = False,
                                  loop_gathered: bool = False) -> dict[str, JSON]:
-    """The rung of the fit ladder a step compiles at, as a checkpoint records
-    it: the objective's head tile and whether that head is fused, its trained
-    modules' remat (`recompute_record`), whether the step keeps XLA's
-    default options, beside each head (`dew.training.planning.FitSearch.ladder`),
-    whether it reads the parameters through narrow copies
-    (`dew.training.narrow`), and the stacks of one shape its Newton-Schulz joins at a time where the run
-    states none (`ns_group`, `dew.newton_schulz.released`: None joins them all), and, where it does, that it
-    keeps each layer's gathered compute weights from its forward for its backward (`gathered`,
-    `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it), and, where it
-    does, that its looped decoder reads its block gathered once (`loop_gathered`,
-    `dew.nn.backbones.looping.planned_gathering`; absent where it does not). Each decides the program a step
-    runs."""
+    """The rung of the fit ladder a step compiles at, as a checkpoint records it: the objective's head tile
+    and whether that head is fused, its trained modules' remat (`recompute_record`), whether the step keeps
+    XLA's default options, beside each head (`dew.training.planning.FitSearch.ladder`), whether it reads the
+    parameters through narrow copies (`dew.training.narrow`), and the stacks of one shape its Newton-Schulz
+    joins at a time where the run states none (`ns_group`, `dew.newton_schulz.released`: None joins them all),
+    and, where it does, that it keeps each layer's gathered compute weights from its forward for its backward
+    (`gathered`, `dew.nn.residuals.keeping_gathered`; absent where it does not, as every record before it),
+    and, where it does, that its looped decoder reads its block gathered once (`loop_gathered`,
+    `dew.nn.backbones.loop_gathering.planned_gathering`; absent where it does not). Each decides the program a
+    step runs."""
     tile = head_tile_of(objective)
     found: dict[str, JSON] = {'head_tile': None if tile is None else list(tile),
                               'head_fused': head_fused_of(objective), 'remat': recompute_record(objective),
@@ -1349,16 +1319,17 @@ def refuse_wide_floats(state: TrainState, mesh: Mesh) -> None:
 
 
 
-def tiled_start[LossT, EffectsT](objective: Objective[LossT, EffectsT], templated: bool, *,
-                                 cold: bool) -> tuple[tuple[int, int] | None, bool] | None:
+def tiled_start[LossT, EffectsT](objective: Objective[LossT, EffectsT], templated: Callable[[], bool]
+                                 ) -> tuple[tuple[int, int] | None, bool] | None:
     """Move a cold fit search's start, `objective`'s head, to its tile (`Objective.tile_head`, fused where its
-    loss fuses) where the start's first lowering found the head it scores whole would take the template's
-    gradients tiled (`templated`, `dew.objectives.lm.chunked.head_products`): the fused linear-CE tile,
+    loss fuses) where the start's loss trace found the head it scores whole would take the template's
+    gradients tiled (`templated`, `dew.training._candidates.head_templated`), before the search lowers any
+    step (row 16062: it lowered the whole head's step to read it, then let it go): the fused linear-CE tile,
     faster than the whole logits and holding a tile of them, which the template's selector decides per head,
-    operands and platform, not a rule (row 16822), as the objective takes it (`Objective.tiles_first`). The
-    head it moved to, its tile and fusion, its search's base and its compiler's later layouts' start from
-    then (`FitSearch.tiled_start`); None where it moved none."""
-    if not (cold and objective.tiles_first(templated)):
+    operands and platform, not a rule (row 16822), as the objective takes it (`Objective.tiles_first`, which
+    asks `templated` of a head it would move alone). The head it moved to, its tile and fusion, its search's
+    base and its compiler's later layouts' start from then; None where it moved none."""
+    if not objective.tiles_first(templated):
         return None
     _log.info("starting at %s: the head's tiled gradients take the template", objective.tile_head())
     return head_tile_of(objective), head_fused_of(objective)

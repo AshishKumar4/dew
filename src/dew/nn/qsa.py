@@ -55,7 +55,14 @@ from .precision import float32_dot_general
 from .protocols import ProjectionGroup
 from .residuals import SELECTION
 from .sharding import HEADS, RESIDUAL, row_shards
-from .sparse_selection import index_agreements, rows_mapped, selected_bits, summed_agreements, top_k_keys
+from .sparse_selection import (
+    index_agreements,
+    rows_mapped,
+    selected_bits,
+    summed_agreements,
+    top_k_chosen,
+    top_k_keys,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -193,7 +200,8 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     from .kernels.templates.attention import key_words
 
     batch, length = query.shape[:2]
-    docs = jnp.ones((batch, length), jnp.int32) if documents is None else jnp.asarray(documents)
+    docs = (jnp.ones_like(query[..., 0, 0], dtype=jnp.int32) if documents is None
+            else jnp.asarray(documents))
     real = docs != 0
     if valid is not None:
         real = real & jnp.broadcast_to(valid, real.shape)
@@ -216,7 +224,8 @@ def _windows_seen(spec: QSA, query, windows, block_keys, places, docs, indexer: 
                   ) -> tuple[jax.Array, jax.Array]:
     """Which of a row's `windows` (`document_windows`', their keys `block_keys` `[B, T, width]`) each query
     `[B, Q, heads, width]` at its key slot `places` `[B, Q]` (-1 none) of document `docs` `[B, Q]` keeps
-    `[B, Q, T]` (the module doc's step 3: its document's windows closed at or before it, scored and the best
+    `[B, Q, T]`, int8 nonzero where kept as the search writes it (`top_k_chosen`, which the packer reads as
+    written: the module doc's step 3, its document's windows closed at or before it, scored and the best
     kept, their scores and choice sown), and where its unfinished prefix starts `[B, Q]` (`_tail_starts`:
     past its last complete window, kept or not)."""
     from .block_sparse import window_runs
@@ -226,7 +235,7 @@ def _windows_seen(spec: QSA, query, windows, block_keys, places, docs, indexer: 
     complete = (windows.live[:, None] & (ends[:, None] <= places[..., None] + 1)
                 & (windows.document[:, None] == docs[..., None]))
     _sown(indexer, scores, agreements, complete, spec.blocks)
-    return top_k_keys(scores, complete, spec.blocks), _tail_starts(windows, ends, docs, places + 1)
+    return top_k_chosen(scores, complete, spec.blocks), _tail_starts(windows, ends, docs, places + 1)
 
 
 def _tail_starts(windows, ends, docs, places) -> jax.Array:
@@ -237,11 +246,18 @@ def _tail_starts(windows, ends, docs, places) -> jax.Array:
     (its document, its place) less its count before its document, the last of them its own. O(Q log T),
     where the reduction over each query's every window read `[B, Q, T]` (row 16992: 155.6 ms a step at
     32768 tokens on 8x B300), whatever the documents' layout."""
+    if not ends.shape[1]:
+        return jnp.zeros_like(docs, dtype=jnp.int32)
+    # Each row's searches its own: on each shard of rows an Explicit axis splits.
+    return row_shards(_tail_starts_of_rows, windows.live, windows.document, ends, docs, places)
+
+
+def _tail_starts_of_rows(live, document, ends, docs, places) -> jax.Array:
+    """`_tail_starts` of rows whose windows' liveness `live`, documents `document` and ends `ends` `[B, T]`
+    and queries' documents `docs` and places `places` `[B, Q]` are their own."""
     batch, length = docs.shape
     entries = ends.shape[1]
-    if not entries:
-        return jnp.zeros((batch, length), jnp.int32)
-    live = jnp.sum(windows.live, axis=1, dtype=jnp.int32)[:, None]
+    live = jnp.sum(live, axis=1, dtype=jnp.int32)[:, None]
 
     def counted(before: Callable[[jax.Array, jax.Array], jax.Array]) -> jax.Array:
         # The live windows a prefix of, those `before` holds of: binary search, each step a gather a query.
@@ -249,7 +265,7 @@ def _tail_starts(windows, ends, docs, places) -> jax.Array:
         for _ in range(entries.bit_length()):
             mid = (lo + hi) // 2
             at = jnp.minimum(mid, entries - 1)
-            taken = before(jnp.take_along_axis(windows.document, at, axis=1),
+            taken = before(jnp.take_along_axis(document, at, axis=1),
                            jnp.take_along_axis(ends, at, axis=1))
             active = lo < hi
             lo, hi = jnp.where(active & taken, mid + 1, lo), jnp.where(active & ~taken, mid, hi)
@@ -482,7 +498,7 @@ def seen_slots(spec: QSA, windows, chosen, tail, places, starts, key_docs):
     (`tail`, its document's first slot `starts` `[B, Q]` where it holds no complete window) to its own slot,
     in slot order, the slots past the count 0."""
     kept = functools.partial(_seen_kept, ratio=spec.indexer_compress_ratio, kept=spec.blocks)
-    return rows_mapped(kept, chosen, windows.sources, key_docs != 0, jnp.maximum(tail, starts), places)
+    return rows_mapped(kept, chosen != 0, windows.sources, key_docs != 0, jnp.maximum(tail, starts), places)
 
 
 def _seen_kept(chosen, sources, seen, first, place, *, ratio: int, kept: int):

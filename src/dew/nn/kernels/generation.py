@@ -18,6 +18,7 @@ import functools
 import inspect
 import itertools
 import logging
+import math
 import os
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
@@ -148,6 +149,9 @@ class Choice(enum.StrEnum):
     GEMM_EPILOGUE = 'gemm_epilogue'
     GEMM_PROLOGUE = 'gemm_prologue'
     GROUPED_MATMUL = 'grouped_matmul'
+    INDEXER_SCORES = 'indexer_scores'
+    """A lightning indexer's heads' relus of a query's agreements with every key its queries share, summed
+    over its heads, in a launch of their own (`dew.nn.sparse_selection.INDEXER_SCORES`)."""
     LAYER_SCAN = 'layer_scan'
     """How a decoder's stack compiles, decided without a selector (`dew.nn.backbones.decoder_stages.scanned`):
     "scanned" runs each run of like layers and each period's repeats under one scanned body; "plain", the
@@ -172,12 +176,18 @@ class Choice(enum.StrEnum):
     NVFP4_BLOCK = 'nvfp4_block'
     NVFP4_QUANTIZE = 'nvfp4_quantize'
     PAGED_DECODE = 'paged_decode'
+    PROLOGUE_PULLBACK = 'prologue_pullback'
+    """An entrywise GEMM prologue's pullback where no product's epilogue carries it: the rows' launch or XLA's
+    fusion (`dew.nn.kernels.templates.gemm.pulled.PULLED`)."""
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'
     ROUTED_SUM = 'routed_sum'
     """A token's routes' rows read at their slots and summed in route order, weighed or not: an expert
     dispatch's combine and its routes' reverse (`dew.nn.kernels.routed.ROUTED`)."""
     ROUTER = 'router'
+    SELECTED_BITS = 'selected_bits'
+    """A selection of a row's entries packed as each query's keys' bits, the words the attention's walks read
+    (`dew.nn.sparse_selection.SELECTED_BITS`)."""
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'
     SINKHORN = 'sinkhorn'
@@ -265,6 +275,16 @@ def numerics() -> Numerics:
 
     held = _cache.NUMERICS.value
     return Numerics() if held is None else held
+
+
+def exact_sums() -> bool:
+    """Whether a recurrence's sums take their exact forms (`dew.nn.aligned.aligned_sum`,
+    `precision.compensated_sum`, `two_sum`'s pairs): under the run's accurate forms alone (`numerics`), whose
+    gate holds past fp32's range, a product of 2^127's terms or a cancellation across exponent bands. Under
+    its fast forms, the default, each sum is its reference's fp32 one, as fla's and mamba_ssm's kernels sum,
+    finite within fp32's range: sums past it are the accurate forms' alone (docs/design/kernel-templates.md,
+    fast by default)."""
+    return numerics().forms == 'accurate'
 
 
 @contextlib.contextmanager
@@ -482,6 +502,34 @@ def target_config(target: GpuTarget, memory: int | None = None) -> str:
 platform_name: "CUDA"
 device_description_str: "{target.device_kind}"
 """
+
+
+@functools.cache
+def compile_only_tpus(topology: str) -> tuple:
+    """The devices of the TPU `topology` ('v5e:4x4', as `jax.experimental.topologies` names one,
+    `tpu_topology` one fitting a placement), none attached: libtpu compiles a program over them on any host
+    that holds it, as MaxText's train_compile does, a mesh's collectives included, as for that topology's
+    TPUs."""
+    import jax.experimental.topologies as topologies
+
+    return tuple(topologies.get_topology_desc(topology, "tpu").devices)
+
+
+def tpu_topology(generation: str, count: int) -> str:
+    """The smallest topology of the TPU `generation` holding `count` chips: its catalog's compile-only one
+    (`targets.GpuTarget.compile_topology`, 'v5e:2x2'), its smallest axis doubled (the last of those alike)
+    until it holds them, as TPU slices grow ('v5e:2x4', '4x4', '4x8'; 'v5p:2x2x2', '2x2x4', '2x4x4'). A
+    generation of no compile-only topology (a GPU's) is refused."""
+    stated = gpu_target(generation).compile_topology
+    if stated is None:
+        raise ValueError(f"{generation!r} states no compile-only TPU topology")
+    kind, _, shape = stated.partition(":")
+    axes = [int(size) for size in shape.split("x")]
+    while math.prod(axes) < count:
+        smallest = min(axes)
+        at = max(index for index, size in enumerate(axes) if size == smallest)
+        axes[at] *= 2
+    return f"{kind}:{'x'.join(map(str, axes))}"
 
 
 def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None,
@@ -878,8 +926,15 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     them or JAX's of it would lose one (a kernel's, a double-float walk's error terms, an exact sum's integer
     limbs): a walk's the same walk driven by each coefficient's tangent times the state it multiplies beside
     its moving tangents (one walk, one adjoint walk in reverse), a bilinear map's itself in each operand
-    (`bilinear_map`), each order again such maps."""
+    (`bilinear_map`), each order again such maps. Each function runs under the trace context the map was
+    called in (`_cache.carried`, the states a program's trace reads, `Carried.traced`: a block's kernel
+    choices, its numerics, JAX's settings), which its transposition, its lowering and a later order are
+    traced outside; within a launch's body (a decode in its prologue), under the launch's own, no part of
+    its program's key (a kernel names its body alike under any choices)."""
     import jax
+
+    from dew import _cache
+    from dew.nn.kernels.templates import refusals
 
     # The output's type as `apply` traces it, its sharding included: a shape and dtype alone
     # (`jax.eval_shape`'s) drop an explicit axis's, and reverse mode would hand the pullback its cotangent
@@ -888,8 +943,9 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
         traced, shapes = jax.make_jaxpr(apply, return_shape=True)(residuals, moving)
         out_aval = jax.tree.unflatten(jax.tree.structure(shapes), traced.out_avals)
     in_avals = jax.tree.map(jax.typeof, (residuals, moving))
-    primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, zero_cotangents, traced_tangent,
-                                    summed_first, residual_tangent)
+    carried = None if refusals.launch_tracing() else _cache.carried().traced()
+    primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, carried, zero_cotangents,
+                                    traced_tangent, summed_first, residual_tangent)
     return primitive(residuals, moving)
 
 
@@ -1010,6 +1066,20 @@ def _lanes_tangent(stated: Callable, residual_axes, moving_axes, mapped: dict) -
     return batched
 
 
+def _stated_function(function: Callable, at: str) -> str:
+    """`function`, one of a linear map's (`params`), by every binding of it (`dew._stated.stated`: its code,
+    the globals it reads and its closure by value, its defaults and keyword defaults), as a key of the map
+    reads it (`dew.algebra.terms.StatedFunctions`); `terms.Unstated` where no statement holds it (a value of
+    a trace it closes over)."""
+    from dew._stated import Unestablished, stated
+    from dew.algebra import terms
+
+    try:
+        return str(stated(function, at))
+    except Unestablished as unstated:
+        raise terms.Unstated(at) from unstated
+
+
 @functools.cache
 def _linear_primitive() -> type:
     """`linear_map`'s primitive, defined at its first call: this module imports no JAX of its own."""
@@ -1018,29 +1088,39 @@ def _linear_primitive() -> type:
     from jax._src.core import unmapped_aval
     from jax.experimental import hijax
 
+    from dew.algebra import terms
     from dew.nn.kernels import lanes
 
-    class Linear(hijax.HiPrim):
+    class Linear(hijax.HiPrim, terms.StatedFunctions):
         apply: Callable
         pullback: Callable
         zero_cotangents: bool
         traced_tangent: bool
         summed_first: bool
         residual_tangent: Callable | None
-        """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`) and
-        its tangent in its residuals (`residual_tangent`), `params` that `HiPrim` makes attributes."""
+        carried: Callable | None
+        """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`), its
+        tangent in its residuals (`residual_tangent`) and the context it was called in (`carried`, entered as
+        each rule traces; None within a launch's body), `params` that `HiPrim` makes attributes."""
 
-        def __init__(self, apply, pullback, in_avals, out_aval, zero_cotangents=False, traced_tangent=False,
-                     summed_first=False, residual_tangent=None):
+        def __init__(self, apply, pullback, in_avals, out_aval, carried, zero_cotangents=False,
+                     traced_tangent=False, summed_first=False, residual_tangent=None):
             self.in_avals, self.out_aval = in_avals, out_aval
             self.params = {"apply": apply, "pullback": pullback, "zero_cotangents": zero_cotangents,
                            "traced_tangent": traced_tangent, "summed_first": summed_first,
-                           "residual_tangent": residual_tangent}
+                           "residual_tangent": residual_tangent, "carried": carried}
             super().__init__()
+
+        stated = staticmethod(_stated_function)
+
+        def entered(self) -> contextlib.AbstractContextManager[None]:
+            """The trace context the map was called in (`carried`), entered; none within a launch's body."""
+            return contextlib.nullcontext() if self.carried is None else self.carried()
 
         def expand(self, *args):
             residuals, moving = args
-            return self.apply(residuals, moving)
+            with self.entered():
+                return self.apply(residuals, moving)
 
         def transpose(self, out_ct, *maybe_accums):
             from dew.nn.sharding import summed_to
@@ -1049,7 +1129,8 @@ def _linear_primitive() -> type:
             if _all_zero(out_ct):
                 return
             held = _provided(out_ct) if self.zero_cotangents else _instantiated(out_ct)
-            pulled = self.pullback(residuals, held)
+            with self.entered():
+                pulled = self.pullback(residuals, held)
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
             # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
             # pullback reading residuals a checked map splits gives each device its partial of a replicated
@@ -1059,6 +1140,10 @@ def _linear_primitive() -> type:
                     accum.accum(summed_to(value, accum.aval))
 
         def jvp(self, primals, tangents):
+            with self.entered():
+                return self._tangent(primals, tangents)
+
+        def _tangent(self, primals, tangents):
             residuals, moving = primals
             d_residuals, d_moving = tangents
             if self.traced_tangent:
@@ -1086,7 +1171,12 @@ def _linear_primitive() -> type:
         vjp_fwd, vjp_bwd_retval = hijax.vjp_from_jvp
 
         def batch(self, axis_data, args, dims):
-            # A linear map again, of `apply` and `pullback` mapped, so a batch transposes to the pullback.
+            # A linear map again, of `apply` and `pullback` mapped, so a batch transposes to the pullback,
+            # called in the trace context this one was.
+            with self.entered():
+                return self._batched(axis_data, args, dims)
+
+        def _batched(self, axis_data, args, dims):
             residual_axes, moving_axes = dims
             mapped = {"axis_size": axis_data.size, "axis_name": axis_data.name,
                       "spmd_axis_name": axis_data.spmd_name or axis_data.explicit_mesh_axis}

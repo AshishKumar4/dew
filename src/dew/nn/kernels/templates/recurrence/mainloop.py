@@ -55,7 +55,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, Required, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -70,6 +70,7 @@ from dew.nn.kernels import generation, recurrence_algebra as algebra, tables, ta
 from dew.nn.kernels.templates import axes, bundles, mosaic, product, resources, ring_family, rings, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.persistent import CLAIMING_REGISTERS, Scheduled
+from dew.nn.kernels.templates.recurrence.state_checkpoint import Staged
 from dew.nn.kernels.templates.recurrence.table import Table
 from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid, stated_outputs
 from dew.nn.kernels.templates.resources import largest_live_set
@@ -365,11 +366,12 @@ class Operand:
         return [piece.astype(self.stored) for piece in pieces]
 
     def store(self, ref, value, row, rows: int, column, columns: int, *, family: mosaic.Family,
-              smem, wait: bool = True) -> None:
+              smem, wait: bool = True, pending: int | None = None) -> None:
         """`value` `[rows, columns]` as its parts at `row` and `column`, through `smem` (a `[rows, columns]`
         tile of its stored dtype the launch lands its stores in, `_landed`), its last copy left in flight
-        unless `wait` (`Family.stored`, `walk_stores`)."""
-        family.stored(self.pieces(value), self.views(ref, row, rows, column, columns), smem=smem, wait=wait)
+        unless `wait`, after its own wait for at most `pending` stores in flight (`Family.stored`)."""
+        family.stored(self.pieces(value), self.views(ref, row, rows, column, columns), smem=smem, wait=wait,
+                      pending=pending)
 
     @property
     def leading(self) -> "Operand":
@@ -380,6 +382,21 @@ class Operand:
     def landing(self, rows: int, columns: int) -> tuple:
         """A store's `landing` entry (`launch_kernel`): a `[rows, columns]` tile in its stored dtype."""
         return (rows, columns), self.stored
+
+    def tiles(self, name: str) -> tuple[str, ...]:
+        """The names of its landing tiles under `name`, a part each (`landings`): `{name}_0`, ..."""
+        return tuple(f"{name}_{p}" for p in range(self.parts))
+
+    def landings(self, name: str, rows: int, columns: int) -> dict:
+        """A store's `landing` entries (`launch_kernel`) under `name`, a `[rows, columns]` tile of its stored
+        dtype a part (`tiles`), so its parts are written and copied out at once (`staged`)."""
+        return dict.fromkeys(self.tiles(name), self.landing(rows, columns))
+
+    def staged(self, ref, value, row, rows: int, column, columns: int, lands: dict, name: str) -> Staged:
+        """`value` `[rows, columns]` as its parts at `row` and `column` of `ref`, each through its own landing
+        tile (`landings`' under `name`): a part of a walk step's one store group (`step_stored`)."""
+        return Staged(self.pieces(value), list(self.views(ref, row, rows, column, columns)),
+                      [lands[tile] for tile in self.tiles(name)])
 
     def shape(self, columns: int) -> TokenLaid:
         """An output of its layout `[parts * rows, columns]`, its rows the call's tokens' (`TokenLaid`)."""
@@ -581,6 +598,11 @@ class Call:
     rounded: bool = False
     """Whether it takes the run's fast forms' numbers (`chunk_forward.forward`'s `rounded`): a decay's prefix
     then one fp32 sum, a head's plain, a key dimension's its compensated sum rounded (`prefix_limbs`)."""
+    exact_sums: bool = False
+    """Whether its backward's sums take their exact forms (`generation.exact_sums`: the run's accurate
+    forms), apart from its products' rounding (`rounded`): a grouped call's score gradients
+    (`mainloop_backward._grouped_scores`) and the skip's (`mainloop_backward._skip_terms`). Under the fast
+    forms each is its reference's fp32 sum, whatever precision its products take."""
     descending: bool = False
     """Whether its backward's keys' scores' gradient sums its queries from the chunk's last
     (`mainloop_backward.descending_sums`, resolved where its call is routed and carried to its pullback)."""
@@ -1336,16 +1358,6 @@ def stored_unless(call: Call, quiet: Callable[[], jax.Array], *, only: jax.Array
     return run
 
 
-def walk_stores(family: mosaic.Family, stores: int):
-    """A walk step's `stores` stores, each through its own landing tile and left in flight (`wait=False`):
-    `before()` ahead of each waits until at most `stores - 1` of the thread's stores still read their tiles,
-    the oldest of them the same tile's in the step before, so a step's stores overlap the next step's work
-    (waited out each, the states walk stalled on them). `sequence_walk` waits them out after its last
-    step."""
-    return lambda: family.store_wait(stores - 1)
-
-
-
 def _landing_keys(landing: dict, family: mosaic.Family) -> dict:
     """Each store's landing tile by name (`_landed`'s keys): its own, or on a family whose stores finish when
     they return (`Family.walks_scoped`) one a shape and dtype, its stores' in turn, so tiles of one form leave
@@ -1360,7 +1372,8 @@ def _landed(landing: dict, family: mosaic.Family) -> dict:
     (`_landing_keys`): every family's stores go through shared memory (`Family.stored`, `Family.added`; a TMA
     copy, or rows through registers where a GPU has none), since a product layout's register store of a tile
     to global memory leaves partial 32-byte sectors (JAX's `plan_gmem_transfer` refuses it). Each a landing
-    tile (`Family.landing_memory`), whose copy a store leaves in flight (`walk_stores`) its family awaits."""
+    tile (`Family.landing_memory`), whose copy a store leaves in flight (a walk step's, `step_stored`) its
+    family awaits."""
     keys = _landing_keys(landing, family)
     return {keys[name]: family.landing_memory(shape, dtype) for name, (shape, dtype) in landing.items()}
 
@@ -1441,10 +1454,28 @@ def _product_widths(blocks: dict, staging: tuple, chunk: int) -> tuple[int, ...]
     return tuple(sorted(width for width in found if 16 <= width <= 256 and width % 16 == 0))
 
 
-Laid = tuple[resources.LaunchPlan | None, int, resources.Launch, int, Callable[[int], dict],
-             Callable[[int], resources.Scope], tuple, dict, tuple]
-"""A launch laid and planned (`_laid_launch`'s): `(plan, programs, planning, registers, allocations, scope,
-staging, landing, after_walks)`."""
+class Laid(NamedTuple):
+    """A launch laid and planned (`_laid_launch`'s), which `launch_kernel` launches as it is."""
+
+    plan: resources.LaunchPlan | None
+    """Its ring depth and the programs a multiprocessor holds of it; None where none holds it."""
+    programs: int
+    planning: resources.Launch
+    """What its plan read: its streams scoped at each depth, its registers, roles and producer."""
+    registers: int
+    allocations: Callable[[int], dict]
+    scope: Callable[[int], resources.Scope]
+    staging: tuple
+    landing: dict
+    after_walks: tuple
+    claimed: tuple
+    """The grid axes it claims its tiles along as it runs (`Call.claimed`), none for most launches."""
+    producer: int | None
+    """The registers its producer lowers to (`Call.producers`, a claimer's `CLAIMING_REGISTERS` up)."""
+
+    def holds(self, family: mosaic.Family) -> bool:
+        """Whether a multiprocessor holds a program of it and a consumer thread its stated registers."""
+        return self.plan is not None and registers_fit(family, self.registers)
 
 
 def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, *, staging: tuple = (),
@@ -1452,14 +1483,17 @@ def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, s
                  swizzles: dict[str, int] | None = None, reduces: bool = True, after: tuple = (),
                  issues: bool = True, together: tuple[int, ...] = (), sums: tuple[int, ...] = (),
                  reducing: bool = False, after_walks: tuple = (), persistent: bool = False,
-                 persisted: tuple = (), producer: int | None = None) -> Laid:
-    """A launch's tiles laid and planned (`launch_kernel`'s, its arguments' meanings theirs): `(plan,
-    programs, planning, registers, allocations, scope, staging, landing, after_walks)`, its consumer
+                 grid_names: tuple = ()) -> Laid:
+    """A launch's tiles laid and planned (`launch_kernel`'s, its arguments' meanings theirs), its consumer
     registers its `held` model's beside its addresses, its shared memory `shared_allocation`'s, planned by
     `_walk_laid` at setmaxnreg's least (a raised producer moves registers within a program's pool, which its
     entry sets and so how many programs a multiprocessor holds; its consumers' share beside it is the
-    assembler's to certify, `template.Mosaic._raised`) and at most the residents its tiles cap `name` at."""
+    assembler's to certify, `template.Mosaic._raised`) and at most the residents its tiles cap `name` at. A
+    persistent launch claiming its tiles along `grid_names` (`_claims`) is laid with its claims' scratch
+    and planned at its claiming producer's registers: the one planner a caller choosing a launch by its plan
+    (`laid_launch`) and `launch_kernel` both read, so a launch chosen by its plan launches as planned."""
     family = call.family
+    claimed, persisted, producer = _claims(call, name, grid_names if persistent else (), consumers)
     staging, after_walks = halves_tiled(family, staging), halves_tiled(family, after_walks)
     registers = held.registers(family, addressed((*staging, *after_walks), landing or {}))
     allocations, scope, staged, landed = shared_allocation(call, blocks, staging, landing or {}, once=once,
@@ -1472,15 +1506,43 @@ def _laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, s
                                                       stages=stages, consumers=consumers,
                                                       entry=held.entry(family),
                                                       most_programs=call.residents.of(name),
-                                                      producer=producer)
-    return found, programs, planning, registers, allocations, scope, staged, landed, after_walks
+                                                      producer=producer if claimed else None)
+    return Laid(found, programs, planning, registers, allocations, scope, staged, landed, after_walks,
+                claimed, producer)
+
+
+def _claims(call: Call, name: str, grid_names: tuple, consumers: int) -> tuple:
+    """`(claimed, persisted, producer)`: the axes of a persistent launch's `grid_names` it claims tiles
+    along (`Call.claimed`), their scratch and its producer's registers, a claimer's CLAIMING_REGISTERS up."""
+    claimed, producer = call.claimed(grid_names) if grid_names else (), call.producers.of(name)
+    if not claimed:
+        return (), (), producer
+    persisted = call.family.persist_scratch(consumers, claimed=claimed)[0]
+    return claimed, persisted, max(producer or 0, CLAIMING_REGISTERS)
+
+
+class Laying(TypedDict, total=False):
+    """A walk launch's description beside its grid and register model, as `walk_lanes` lays it and
+    `launch_kernel` launches it (their arguments' meanings `launch_kernel`'s)."""
+
+    blocks: Required[dict]
+    stages: Required[int | tuple]
+    staging: tuple
+    landing: dict | None
+    once: dict | None
+    consumers: int
+    reduces: bool
+    reducing: bool
+    after: tuple
+    sums: tuple[int, ...]
 
 
 def laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, **laid) -> Laid:
     """The launch `name` (`recurrence...`, as `named` names it for `call`) laid and planned as `launch_kernel`
-    lays it from the same description (`_laid_launch`'s tuple, its plan first: its ring depth and the programs
-    a multiprocessor holds, at most its tiles' cap on it, `Call.residents`; None where none holds it), which
-    `launch_kernel` takes as given (`laid`) where its caller planned it to choose it."""
+    lays it from the same description (`_laid_launch`'s, its plan its ring depth and the programs a
+    multiprocessor holds, at most its tiles' cap on it, `Call.residents`; None where none holds it), its
+    claims among it (`grid_names`), which `launch_kernel` takes as given (`laid`) where its caller planned it
+    to choose it."""
     return _laid_launch(call, named(name, call), held, blocks, grid, stages, **laid)
 
 
@@ -1539,20 +1601,15 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     arguments), which it launches as laid."""
     family = call.family
     name = named(name or f"recurrence{program.__qualname__.split('.')[0]}", call)
-    producer = call.producers.of(name)
     assert not after_walks or (consumers == 1 and not persistent), "a walk of one role reads past its walk"
     # Laid once: where the caller planned it to choose it (`laid_launch`, at these arguments), as it did.
-    claimed = call.claimed(grid_names) if persistent else ()
-    persisted = family.persist_scratch(consumers, claimed=claimed)[0] if claimed else ()
-    if claimed:
-        # Its producer claims the tiles beside its loads (`persistent.CLAIMING_REGISTERS`), planned so.
-        producer = max(producer or 0, CLAIMING_REGISTERS)
     laid = laid or _laid_launch(call, name, held, blocks, grid, stages, staging=staging, landing=landing,
                                 once=once, consumers=consumers, swizzles=swizzles, reduces=reduces,
                                 after=after, issues=issues, together=together, sums=sums, reducing=reducing,
-                                after_walks=after_walks, persistent=persistent, persisted=persisted,
-                                producer=producer if claimed else None)
-    found, programs, planning, registers, allocations, scope, staging, landing, after_walks = laid
+                                after_walks=after_walks, persistent=persistent, grid_names=grid_names)
+    assert laid.claimed == (call.claimed(grid_names) if persistent else ()), "laid along its own grid's axes"
+    (found, programs, planning, registers, allocations, scope, staging, landing, after_walks, claimed,
+     producer) = laid
     tiles = math.prod(grid)
     threads = 128 * family.warpgroups(consumers)
     # Where no multiprocessor holds the launch, its record says so (`Launch.resident` zero), which the
@@ -1575,7 +1632,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     products = _products_scoped(call, blocks, (*staging, *after_walks), consumers, issues, together, sums)
     entry = _program_entry(program, call, staging=staging, landing=landing, streams=streams,
                            products=products, after_walks=after_walks, live=live, grid=grid,
-                           grid_names=grid_names, persistent=persistent, producer=producer)
+                           grid_names=grid_names, persistent=persistent, producer=producer, claimed=claimed)
     entry.__name__ = name
 
     def charged(arrays) -> list:
@@ -1605,11 +1662,12 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
 
 
 def _program_entry(program, call: Call, *, staging: tuple, landing: dict, streams: dict, products,
-                   after_walks: tuple, live, grid, grid_names, persistent: bool, producer):
+                   after_walks: tuple, live, grid, grid_names, persistent: bool, producer, claimed: tuple):
     """`launch_kernel`'s kernel body over its operands: `program`'s tile at its grid indices where `live`
     holds, its staging, its landings (`staging`'s last) and the tiles it reads past its walk (`after_walks`,
     the program given `after`) scoped (`Family.scoped`), and the walk it returns run (`Transport.run`), or,
-    `persistent`, each tile's walk on as many programs as the device holds (`_persisted`)."""
+    `persistent`, each tile's walk on as many programs as the device holds (`_persisted`), claimed along the
+    axes its laid launch claims (`Laid.claimed`)."""
     family = call.family
 
     def entry(*arrays):
@@ -1626,7 +1684,7 @@ def _program_entry(program, call: Call, *, staging: tuple, landing: dict, stream
 
             if persistent:
                 _persisted(family, streams["walked"], given, live, arrays, grid, grid_names, call.interpret,
-                           producer, once=streams.get("once"), claimed=call.claimed(grid_names))
+                           producer, once=streams.get("once"), claimed=claimed)
                 return
             walked = given({axis: family.program_index(axis) for axis in grid_names})
             if walked is not None:
@@ -1707,7 +1765,8 @@ def widest_layout(call: Call) -> mosaic.Family:
 
 def issuing(call: Call, launching: Callable, default: mosaic.Family | None = None, *, name: str = '') -> Call:
     """`call` on the bundle its tiles took for the kernel `launching` emits (`Tiles.issuers`; its launch's
-    `name` where it names one, `weighted_kernel`), else on `default` (the solve's `widest_layout`)."""
+    `name` where it names one, `weighted.weighted_kernel`), else on `default` (the solve's
+    `widest_layout`)."""
     chosen = call.issuers.of(named(name or f"recurrence{launching.__name__}", call))
     family = default if chosen is None else bundles.named(chosen, bundle_dtype(call.given.dtype), call.target)
     return call if family is None or family == call.family else dataclasses.replace(call, family=family)
@@ -1768,9 +1827,9 @@ def _solved(k, v, prefix: tuple, beta, taken, call: Call, *, keeps: bool = True,
     staged once for every block's product: one launch's tiles and one load of the keys, where two launches
     stored and loaded the inverse between them. Where it `keeps` no inverse (a forward no backward reads,
     `a` None), its store's landing tile goes, room for a second program a multiprocessor. Where it
-    `applies` none, `(a,)` alone, which `_weighted` applies (`_solves_apart`). Under an erase along reads of
-    their own (`reads` `[R, H * Dk]`, `chunk_forward.forward`'s), the system's rows and the weights are the
-    reads' (`b k^T`, `w = X (b beta exp2 g)`), streamed beside the keys."""
+    `applies` none, `(a,)` alone, which `weighted._weighted` applies (`_solves_apart`). Under an erase along
+    reads of their own (`reads` `[R, H * Dk]`, `chunk_forward.forward`'s), the system's rows and the weights
+    are the reads' (`b k^T`, `w = X (b beta exp2 g)`), streamed beside the keys."""
     chunk = call.chunk
     reading = reads is not None
     # The system's rows and the weights' operand: the reads where the call takes them, else the keys.
@@ -1880,8 +1939,8 @@ def _solved(k, v, prefix: tuple, beta, taken, call: Call, *, keeps: bool = True,
 
 
 def _solves_apart(call: Call) -> bool:
-    """Whether a decay a head's solve leaves its inverse's application to `_weighted`: where the doubling's
-    merges take multiple fp32 parts (`_merged`, bf16 parts on wgmma) or fp32 TF32 on `mma.sync`
+    """Whether a decay a head's solve leaves its inverse's application to `weighted._weighted`: where the
+    doubling's merges take multiple fp32 parts (`_merged`, bf16 parts on wgmma) or fp32 TF32 on `mma.sync`
     (`Family.operands_in_registers`): beside the application's tiles the solve spills on wgmma and overflows
     a consumer mma.sync GPU's 99 KB block (row 8569), where one-part TF32 on tcgen05 stays fused."""
     return _merged(call).parts > 1 or not solve_persistent(call)
@@ -2032,14 +2091,15 @@ def product_results(call: Call) -> str:
 
 
 class Walked[C: tables.Column](NamedTuple):
-    """A sequence's row of the template's walks' table `[N, 7]` (`chunk_forward._layout`), its one
+    """A sequence's row of the template's walks' table `[N, 8]` (`chunk_forward._layout`), its one
     declaration: its first chunk and its chunks, the row whose memory it enters and leaves, whether it
     takes that memory and gives it back (1 or 0; `chunked_launch.Span`'s `takes` and `gives`, its row's
     where it begins and ends its row), and whether the walk stores nothing at its first chunk
     (`quiet_first`) or, walked back, at its last (`quiet_last`): a run of a packed row's aligned chunks
     (`chunk_forward._aligned_runs`) begins at a chunk a document starts in past its first token, whose
     memory and values the run before it stores, and ends a chunk past its last where the next run so
-    begins. `C` is its columns' arrays: the host's table, or a kernel's scalar loads of its row
+    begins; and the table's live sequences (`live`, every row's alike), its first rows (`walks_table`).
+    `C` is its columns' arrays: the host's table, or a kernel's scalar loads of its row
     (`tables.unpacked`)."""
 
     first: C
@@ -2049,6 +2109,7 @@ class Walked[C: tables.Column](NamedTuple):
     gives: C
     quiet_first: C
     quiet_last: C
+    live: C
 
     def quiet_at(self, n, *, back: bool = False):
         """Whether its walk stores nothing at chunk `n`: its first, the run before it storing it
@@ -2058,11 +2119,31 @@ class Walked[C: tables.Column](NamedTuple):
         return (n == self.first) & (self.quiet_first > 0)
 
 
+def walks_table(first, chunks, row, takes, gives, quiet_first, quiet_last) -> jax.Array:
+    """The walks' table `[N, 8]` int32 of the sequences of these columns (`Walked`'s, `live` its own): those
+    of chunks past zero first, the longest first, then the rest, each row's `live` their count. A table
+    sized by its documents' bound holds mostly empty sequences (at a 32k-token row without one, 512 a row,
+    its documents a few dozen), which its walks walk none of (`lane_walks`, `sequence_live`); a lane taking
+    every lanes-th of them, longest first, walks at most the longest one's chunks past their mean a lane."""
+    columns = [jnp.asarray(column)
+               for column in (first, chunks, row, takes, gives, quiet_first, quiet_last)]
+    order = jnp.argsort(-columns[1], stable=True)
+    count = jnp.broadcast_to(jnp.sum(columns[1] > 0, dtype=jnp.int32), columns[1].shape)
+    return tables.packed(Walked._make([*(column[order] for column in columns), count]))
+
+
+def walked_live(table: int, looping: bool) -> Callable:
+    """A walk launch's programs' liveness (`launch_kernel`'s `live`): every one where it loops its lanes'
+    sequences (`lane_walks`, which walks a lane's none where it has none), else `sequence_live`'s."""
+    return (lambda *_: True) if looping else sequence_live(table)
+
+
 def sequence_live(table: int) -> Callable:
-    """A walk's program's liveness (`launch_kernel`'s `live`): its sequence's chunks past zero
-    (`Walked.chunks`), its walks' table its launch's `table`-th operand."""
-    count = tables.column(Walked, "chunks")
-    return lambda at, refs, entry: entry(refs[table].at[at["sequences"]], count) > 0
+    """A walk's program's liveness (`launch_kernel`'s `live`) where it walks its grid's one sequence: its
+    sequence among the table's live ones, its first rows (`walks_table`), their count read at its first row
+    (`Walked.live`); its walks' table its launch's `table`-th operand."""
+    count = tables.column(Walked, "live")
+    return lambda at, refs, entry: at["sequences"] < entry(refs[table].at[0], count)
 
 
 def fp32_operand(call: Call) -> Operand:
@@ -2081,275 +2162,6 @@ def finished_form(call: Call, once: bool) -> Operand:
     return call.given if once and call.given.parts == 1 else fp32_operand(call)
 
 
-def _weighted_held(call: Call, block: int) -> Held:
-    """`_weighted`'s consumer thread at key block `block`: under the delta rule the inverse beside a value
-    block's product; its decay and its keys or values; under a decay a key dimension the key block's prefix,
-    its range decay's two terms (`algebra.range_decay`, as `between`'s) and its decayed write too.
-    The decayed keys alone (`recurrence_decayed_keys`, no delta rule) hold no inverse, which no step reads."""
-    chunk = call.chunk
-    held = call.held
-    # Under a decay a key dimension with the delta rule, a value block's steps before the key blocks': the
-    # inverse, a value tile, its write-gated fp32 copy beside the product's accumulator and fragments
-    # (unstated, the gated copy took registers past its residency's).
-    vb = call.value_block
-    # The key block's last-token prefix, a column's vector a limb, read before the step's wait and held
-    # through its value block's product (`_weighted`): a column vector's lanes hold its columns as a
-    # 32-row tile's (`f32(32, n)`, the output's and the states' column vectors).
-    valued = ([held_tile(held, chunk, chunk) + held_tile(call.given, chunk, vb) + [f32(chunk, vb)] * 2
-               + product_fragments(call, (held, chunk, chunk), (held, chunk, vb))
-               + [f32(32, block)] * call.prefix_limbs]
-              if call.per_key and call.delta else [])
-    return Held(phases=(
-        *valued,
-        held_tile(held, chunk, chunk) * call.delta + [f32(chunk, call.block)] * 2
-        + held_tile(call.given, chunk, call.block)
-        + [f32(chunk, block)] * (3 + call.prefix_limbs) * call.per_key
-        # The inverse against the scaled values and keys in turn, the delta rule's alone (`algebra.weighted`).
-        + (largest_live_set(
-            product_fragments(call, (held, chunk, chunk), (held, chunk, vb)),
-            product_fragments(call, (held, chunk, chunk),
-                              (held, chunk, block if call.per_key else call.block)))
-           if call.delta else []),))
-
-
-def weighted_kernel(call: Call) -> str:
-    """`_weighted`'s kernel: without the delta rule the decayed keys alone, a kernel apart from the delta
-    rule's in a training call forming both, so the gate reads each module and its spill apart."""
-    return "recurrence_weighted" if call.delta else "recurrence_decayed_keys"
-
-
-@building(lambda launch: ("recurrence_weighted", "recurrence_decayed_keys"))
-def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
-    """`(w [R, HV * Dk], u [R, HV * Dv])` as `call.held` (`algebra.weighted`): the inverse against the decayed
-    write-gated keys and against the write-gated values, under the decay's `prefix` (`chunk_forward._Run`'s);
-    under a decay a key dimension `(w, u, the keys decayed to their chunk's end [R, HV * Dk])` as `call.held`
-    (`algebra.key_decayed_write`, which the memory takes), and the decayed keys alone without the delta rule
-    (`a` None). There a step takes a key block and a value block (the longer row's blocks alone past the
-    shorter's), the inverse and the write gates loaded once a chunk for both where the family holds once
-    streams apart (`mosaic.Walk.once`), as fla_kda's recompute_w_u forms w and u in one program: the values'
-    products formed beside the key walk's first step hold one program a multiprocessor, and a launch of
-    their own reads the inverse and the write gates again."""
-    chunk, width, value_width, family, held = call.chunk, call.width, call.value_width, call.family, call.held
-    # Under a decay a key dimension a walk of the key blocks, the block a multiprocessor holds most programs
-    # of (`key_block`): streaming every block at once, its shared memory holds one program.
-    keyed = (key_block(call, functools.partial(_weighted_held, call),
-                       functools.partial(_weighted_staged, call),
-                       functools.partial(_weighted_streamed, call)) if call.per_key else call.block)
-    # Under a decay a key dimension with the delta rule, the call's value block beside each step's key block,
-    # not as many narrow value blocks as key blocks.
-    key_steps = width // keyed if call.per_key else 1
-    vb, plain = call.value_block, call.plain_decays
-    value_steps = value_width // vb if call.per_key and call.delta else 0
-    steps = max(key_steps, value_steps)
-    # The inverse and the write gates loaded once a chunk where the family holds once streams apart.
-    once = _weighted_once(call)
-
-    def program(at, k_ref, v_ref, a_ref, *refs, streams, staging, landing):
-        prefix_refs, (beta_ref, _taken_ref, *outs) = refs[:len(prefix)], refs[len(prefix):]
-        n, h = at["chunks"], at["heads"]
-        row = n * chunk
-        streamed = family.copies_vectors
-        views, read = _weighted_views(call, (k_ref, v_ref, a_ref, prefix_refs, beta_ref), n, h,
-                                      (key_steps, value_steps))
-        walked = {name: view for name, view in views.items() if name not in once}
-
-        def weighted_values(slots, betas, issue, c: int, columns=None) -> None:
-            """Value block `c`'s weights, the inverse against its write-gated values (`algebra.weighted`'s
-            'apply_u'), stored."""
-            tile = stream_tile(slots, "values", call.given, columns=columns).value()
-            inverse = stream_tile(slots, "inverse", held)
-            u = algebra.weighted("apply_u", inverse, tile.astype(held.dtype), betas, issue)
-            held.store(outs[1], u, row, chunk, h * value_width + c * vb, vb, family=family,
-                       smem=landing["values"])
-
-        def step(index, slots, carry, accumulators, loaded=None, *, keys: bool = True, values: bool = True):
-            """A step: under a decay a key dimension its value block (where `values`) and its key block
-            (where `keys`), else every block of both."""
-            key_step = call.per_key and keys
-            # The key block's last token's prefix, read from global memory ahead of the slots' wait.
-            ends = pl.ds(h * width + index * keyed, keyed)
-            last = (tuple(family.columns_of(ref.at[row + chunk - 1, ends]) for ref in prefix_refs)
-                    if key_step else ())
-            # Every slot waited for each step, the values' too, which the first step alone reads: a load no
-            # step waits for leaves its barrier's phases unobserved (the interpreter refuses it).
-            slots.acquire_all()
-            found = read(slots) if streamed else loaded
-            assert found is not None, "a family that streams no vectors loads them in the prologue"
-            betas, rowed = found
-            # The inverse, the write gates and the issuer under the delta rule, which a decay a head's call
-            # of this launch always takes (`prepared`).
-            applied, decay = None, None
-            if call.delta:
-                # A key block's own staging where it is narrower than a value block's.
-                issue = Issuer(call, {"apply_u": staging[0], "apply_w": staging[-1]})
-                inverse = stream_tile(slots, "inverse", held)
-                applied = inverse, betas, issue
-
-                # The values' weights, a value tile at a time (`Call.value_block`): under a decay a head
-                # every tile of the whole row, under a key dimension's the step's own.
-                if call.per_key and values:
-                    weighted_values(slots, betas, issue, index)
-                for c in range(0 if call.per_key else value_width // vb):
-                    weighted_values(slots, betas, issue, c, pl.ds(c * vb, vb))
-            if rowed is not None:
-                decay = lax.broadcast_in_dim(algebra.raised_decay(rowed, plain=plain), (chunk, keyed), (0,))
-            # Under a decay a key dimension the step's own key block (its streams' slots whole), else each.
-            for c, block in (([(index, None)] if keys else []) if call.per_key
-                             else [(c, pl.ds(c * keyed, keyed)) for c in range(width // keyed)]):
-                tile = stream_tile(slots, "keys", call.given, columns=block).value()
-                if call.per_key:
-                    limbs = tuple(tile.value() for tile in limb_tiles(call, slots))
-                    decay = algebra.raised_decay(limbs, plain=plain)
-                    written = algebra.key_decayed_write(tile, limbs, last, plain=plain)
-                    held.store(outs[-1], written, row, chunk, h * width + c * keyed, keyed,
-                               family=family, smem=landing["keyed"])
-                if applied is not None:
-                    inverse, betas, issue = applied
-                    w = algebra.weighted("apply_w", inverse, tile.astype(held.dtype), betas, issue, decay)
-                    held.store(outs[0], w, row, chunk, h * width + c * keyed, keyed, family=family,
-                               smem=landing["keyed" if call.per_key else "block"])
-            return carry, accumulators
-
-        return mosaic.Walk(walked, step, steps=steps, segments=_paired_segments(step, key_steps, value_steps),
-                           once={name: view for name, view in views.items() if name in once},
-                           prologue=None if streamed else lambda: read(None))
-
-    values = value_width if call.delta else 0
-    out_type = ((held.shape(call.heads * width), held.shape(call.heads * value_width)) * call.delta
-                + (held.shape(call.heads * width),) * call.per_key)
-    # Without the delta rule the inverse's place takes the keys, an operand no step reads: the model's
-    # products, the inverse applied to the keys and values, none.
-    model = 2 * chunk * chunk * (width + values) if call.delta else 0
-    staging, landing = _weighted_staged(call, keyed)
-    inputs = (k, v, k if a is None else a, *prefix, beta, taken)
-    # Its streams split into those its walk steps through and those loaded `once` (`_weighted_once`).
-    streamed = _weighted_streamed(call, keyed)
-    walked = {name: block for name, block in streamed.items() if name not in once}
-    held_once = {name: block for name, block in streamed.items() if name in once}
-    return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
-                         grid_names=("chunks", "heads"),
-                         blocks=walked, once=held_once or None,
-                         stages=(1, 2) if call.per_key else 1, live=chunk_liveness(len(inputs) - 1),
-                         steps=steps, model=model, held=_weighted_held(call, keyed),
-                         staging=staging, landing=landing,
-                         name=weighted_kernel(call),
-                         # A key block's walk a program a tile: persistent, it overstates its model's FLOPs.
-                         persistent=not call.per_key,
-                         swizzles=_weighted_swizzles(call, keyed))(*inputs)
-
-
-def _weighted_views(call: Call, refs: tuple, n, h, steps: tuple[int, int]) -> tuple[dict, Callable]:
-    """`_weighted`'s streams' views at chunk `n` and value head `h` of its keys', values', inverse's,
-    prefix's and write gates' refs (`refs`), and the read of its row's vectors: under a decay a key
-    dimension a key block and a value block a step (`steps`, the rows' block counts: the shorter row held at
-    its last block past them), else the keys and values whole; the inverse whole; the write gates and a
-    decay a head's prefix streamed with the tiles where the family copies vectors (`vector_views`, a tile
-    ahead), else read from global memory (`read(None)`)."""
-    key_steps, value_steps = steps
-    k_ref, v_ref, a_ref, prefix_refs, beta_ref = refs
-    chunk, width, value_width, family = call.chunk, call.width, call.value_width, call.family
-    row, span = n * chunk, pl.ds(n * chunk, chunk)
-    given = {"keys": call.given.views(k_ref, row, chunk, h // call.group * width, width)}
-    if call.per_key:
-        given.update(limb_views(call, prefix_refs, row, chunk, h * width, width))
-    held = call.held
-    whole = {"inverse": held.views(a_ref, row, chunk, h * chunk, chunk)} if call.delta else {}
-    values = call.given.views(v_ref, row, chunk, h * value_width, value_width)
-    if call.delta and not call.per_key:
-        whole.update(values=values)
-    def at(blocks: int):
-        """A row of `blocks` blocks' index at step `i`, held at its last past them."""
-        return (lambda i: (0, i)) if blocks >= max(steps) else (lambda i: (0, jnp.minimum(i, blocks - 1)))
-
-    views = {**stream_views(at(key_steps), **given), **stream_views(lambda i: (0, 0), **whole)}
-    if value_steps:
-        views |= stream_views(at(value_steps), values=values)
-    vectors = {**({"write": beta_ref} if call.delta else {}),
-               **({} if call.per_key else dict(zip(head_names(call), prefix_refs, strict=True)))}
-    streamed = family.copies_vectors
-    if streamed:
-        views |= vector_views(n, h, **vectors)
-
-    def read(refs):
-        """The write gates and a decay a head's prefix, a row's vectors, from their streams' slots or from
-        global memory."""
-        rows = {name: family.rows_of(refs[f"{name}0"] if streamed else ref.at[h, span])
-                for name, ref in vectors.items()}
-        return rows.get("write"), None if call.per_key else tuple(rows[name] for name in head_names(call))
-
-    return views, read
-
-
-def _paired_segments(step: Callable, key_steps: int, value_steps: int) -> tuple:
-    """`_weighted`'s walk's segments where it walks a value row beside its key row (`value_steps`): both
-    rows' blocks a step while both have one, then the longer row's alone (`step`'s `keys` or `values`
-    false); none where it walks no values."""
-    steps, both = max(key_steps, value_steps), min(key_steps, value_steps)
-    if not value_steps:
-        return ()
-    if both == steps:
-        return ((step, 0, steps),)
-    alone = functools.partial(step, **{"keys" if value_steps > key_steps else "values": False})
-    return ((step, 0, both), (alone, both, steps))
-
-
-def _weighted_swizzles(call: Call, keyed: int) -> dict:
-    """`_weighted`'s streams a block of their row (a tile slices only whole swizzle rows): the keys and a
-    decay a key dimension's prefix, each part's widest swizzle at `keyed` columns, and the values at their
-    block (`Call.value_block`) where it walks them."""
-    walked: dict[str, int] = dict.fromkeys(("keys", *PREFIX_STREAMS), keyed)
-    if call.per_key:
-        walked["values"] = call.value_block
-    return {part: resources.widest_swizzle(operand.stored, walked[name])
-            for name, (_, operand) in _weighted_blocks(call, keyed).items() if name in walked
-            for part in operand.parted(name).names}
-
-
-def _weighted_once(call: Call) -> tuple[str, ...]:
-    """`_weighted`'s streams loaded once a chunk (`mosaic.Walk.once`): under a decay a key dimension with the
-    delta rule, where the family holds once streams apart (`walks_once`), the inverse and the write gates
-    every step reads alike; none else (a decay a head's launch walks one step)."""
-    if not (call.per_key and call.delta and call.family.walks_once):
-        return ()
-    return (*call.held.parted("inverse").names, *vector_blocks(call, "write"))
-
-
-def _weighted_blocks(call: Call, keyed: int) -> dict:
-    """`_weighted`'s streams' tiles by name, `(shape, operand)`: the keys and a decay a key dimension's prefix
-    a key block (`keyed`) wide where it walks them (the keys whole under a decay a head), the inverse and the
-    values whole."""
-    chunk = call.chunk
-    width = keyed if call.per_key else call.width
-    given = {"keys": ((chunk, width), call.given)}
-    if call.per_key:
-        given.update(limb_blocks(call, chunk, width))
-    if call.delta:
-        # The values whole under a decay a head; a value block a step beside the key blocks' under a key
-        # dimension's (`Call.value_block`).
-        values = call.value_block if call.per_key else call.value_width
-        given.update(inverse=((chunk, chunk), call.held), values=((chunk, values), call.given))
-    return given
-
-
-def _weighted_streamed(call: Call, keyed: int) -> dict:
-    """`_weighted`'s walked streams at key block `keyed` (`_weighted_blocks`), its vectors' beside."""
-    return stream_blocks(**_weighted_blocks(call, keyed)) | vector_blocks(
-        call, *(("write",) if call.delta else ()), *(() if call.per_key else head_names(call)))
-
-
-def _weighted_staged(call: Call, keyed: int) -> tuple:
-    """`_weighted`'s staging tiles and landings at key block `keyed`: its products' staged operands where
-    the delta rule takes them, a value tile's (`Call.value_block`) and a key block's, one set where they
-    are as wide, and their landings: a value tile's, a block's and a key block's own only where it is one."""
-    chunk, vb = call.chunk, call.value_block
-    held = call.held
-    widths = ((chunk, vb), (chunk, keyed if call.per_key else call.block))
-    staging = staging_tiles(call.family, held, *dict.fromkeys(widths)) if call.delta else ()
-    return staging, {"block": held.landing(chunk, call.block),
-                     **({"values": held.landing(chunk, vb)} if call.delta else {}),
-                     **({"keyed": held.landing(chunk, keyed)} if call.per_key else {})}
-
-
 def table_held(held: Held, call: Call, table: Table | None, bv: int) -> Held:
     """`held` (a walk's `Held`) with its table's phase where it walks a forked call's (`Taking`, `Returning`):
     beside the memory carried, a key slice of the memory it takes up and of the entry write it adds, or of
@@ -2359,107 +2171,222 @@ def table_held(held: Held, call: Call, table: Table | None, bv: int) -> Held:
     return dataclasses.replace(held, phases=(*held.phases, [f32(call.block, bv)] * 2))
 
 
-def sequence_walk(call: Call, memory: Operand, name: str, entering: tuple, walked: tuple, step,
-                  sequence: Walked[jax.Array], out, bv: int, *, landing, prefetch: Callable | None = None,
-                  walkers: int = 1, producer: int | None = None, table: Callable | None = None,
-                  keeps: bool = False) -> None:
-    """A sequence's memory over `walkers` value blocks `bv` wide, one a consumer role beside one producer
-    (`Tiles.walkers`): the memory each role takes, its columns of each key slice's tile `{name}{i}` of
-    `memory` (`entering`, the opened streams and their views), zero where the `sequence` (`Walked`) takes
-    none; the role's `step(role)` over its chunks of `walked` (the same, its value streams the roles'
-    columns side by side); and the memory it gives written to each slice's view `out(role, i)` where it
-    gives one, through `landing(role)` (a slice's shared tile, `_landed`, or where None one scoped
-    after the walk, `final_memory_landing`) (`states._states`', and `_reverse`'s from its last chunk). Where
-    `prefetch(n)` is given, it loads chunk `n`'s own values from global memory (its prefix), a step ahead:
-    each step issues the next chunk's loads before its own work and takes the ones the step before issued
-    (`step(role)(n, slots, state, accumulators, loaded)`), so their latency is the step's, not on its path.
-    Its producer lowers to `producer`, the floor its launch plans with (`launch_kernel`'s; where None
-    `resources.producer_floor`). A forked call's walk takes a role's table (`table(role)`: `Taking`, or the
-    reverse walk's `Returning`): before each step its memory as the table gives it, after it as the table
-    keeps it, and at the walk's start the table opened where it opens. Where the walk `keeps` the memory in
-    its issuer's own memory (`Tiles.kept_states`), the memory is the chunks walk's sums (`Family.walk`'s,
-    `Issuer.accumulated`'s) from the memory it takes, each step given no memory and its key slices as those
-    sums (`step(role)(n, slots, (), sums, loaded)`), which it reads and writes in place, returning none."""
+class Walks(NamedTuple):
+    """The sequences a walk program walks in turn (`sequence_walk`): `total` of them (a static 1 where it
+    walks its grid's one), the `k`-th's row of the walks' table (`Walked`), its memory's once streams opened
+    at their views (`entering`: `(opened, views)`) and where it gives its memory (`out(role, i)`),
+    `at(k)`."""
+
+    total: jax.Array | int
+    at: Callable
+
+
+def lane_walks(table, lane, lanes: int, entry: Callable, walked: Callable) -> Walks:
+    """A looping walk program's sequences (`Walks`): the walks' table's live ones (`walks_table` lays them
+    first, `Walked.live` their count) its `lane` of `lanes` takes, `lane`, `lane + lanes`, ..., the `k`-th's
+    row of `table` given to `walked(sequence)` for its `(sequence, entering, out)`."""
+    live = entry(table.at[0], tables.column(Walked, "live"))
+
+    def at(k):
+        return walked(tables.unpacked(Walked, lambda i: entry(table.at[lane + k * lanes], i)))
+
+    return Walks(jnp.maximum(live - lane + lanes - 1, 0) // lanes, at)
+
+
+def walked_back(sequence: Walked, chunks: int) -> Walked:
+    """`sequence` walked from its last chunk of a call's `chunks` (the reverse walk's, `_reverse`): its chunks
+    counted from the call's last, taking the memory it gives and giving the one it takes; its own
+    inverse."""
+    return sequence._replace(first=chunks - sequence.first - sequence.chunks, takes=sequence.gives,
+                             gives=sequence.takes)
+
+
+def program_walks(table, lane, lanes: int, sequences: int, entry: Callable, walking: Callable) -> tuple:
+    """A walk program's `Walks` and the row it walks where it walks one: where its lanes are the table's
+    `sequences`, its grid's one sequence (`lane`'s) and its row; else its lane's live ones in turn
+    (`lane_walks`), no one row (a forked walk's table reads one, `table.taken_by`)."""
+    if lanes == sequences:
+        one = tables.unpacked(Walked, lambda i: entry(table.at[lane], i))
+        return Walks(1, lambda k: walking(one)), one.row
+    return lane_walks(table, lane, lanes, entry, walking), None
+
+
+def memory_walking(call: Call, once, name: str, given: Operand, given_ref, out_ref, memory: Callable, walked,
+                   walked_width: int, slices: int, bv: int, *, chunks: int | None = None) -> Callable:
+    """`program_walks`' `walking` of a states or reverse walk: a sequence's once streams `{name}{i}`, each of
+    its `slices` key slices of the memory its row takes (`given`'s, `given_ref` at `memory(row, i)`), the
+    program's `once` streams opened at their views, and where it gives its memory (`out_ref`'s rows of its
+    row, its role's columns); walked from its last of the call's `chunks` where given (`walked_back`, the
+    reverse walk's)."""
+    def walking(sequence: Walked) -> tuple:
+        row = sequence.row
+        views = stream_views(**{f"{name}{i}": given.views(given_ref, memory(row, i), call.block, walked,
+                                                          walked_width) for i in range(slices)})
+
+        def out(role, i):
+            return out_ref.at[pl.ds(memory(row, i), call.block), pl.ds(walked + role * bv, bv)]
+
+        walk = sequence if chunks is None else walked_back(sequence, chunks)
+        return walk, (call.family.opened(once, views), views), out
+
+    return walking
+
+
+def walk_lanes(call: Call, name: str, held: Held, grid: dict, sequences: int, laying: Laying, *,
+               loops: bool) -> tuple[int, Laid]:
+    """A states or reverse walk's lanes, its grid's `sequences` axis beside `grid`'s, and its launch laid
+    over them (`laid_launch`, `laying` the rest of its description): each program walks its lane's live
+    sequences in turn (`lane_walks`), as many lanes as the device holds at once of a lane's programs
+    (`grid`'s tiles: its heads', value and key blocks'), at the plan's residency (`cost.wave`), at least one
+    and at most the table's `sequences`; each program one where they are as many, or where it `loops`
+    none (a forked or kept walk). A grid a sequence each, sized by the documents' bound, launched its every
+    empty sequence's programs (a 32k-token row's walks without a bound: 65,536 programs a row for a few
+    dozen documents' few thousand); a wave and a part, its last programs walked their lanes after the
+    rest."""
+    tiles = math.prod(grid.values())
+    rest = {key: value for key, value in laying.items() if key not in ("blocks", "stages")}
+    laid = laid_launch(call, name, held, laying["blocks"], (tiles,), laying["stages"], **rest)
+    lanes = sequences
+    if loops:
+        wave = cost.wave(call.target.multiprocessors or None, laid.plan.programs if laid.plan else 1)
+        lanes = max(1, min(sequences, wave // tiles))
+    # Its plan its residency's alone, whatever its grid; its programs its lanes' tiles.
+    return lanes, laid._replace(programs=lanes * tiles)
+
+
+def sequence_walk(call: Call, memory: Operand, name: str, walked: tuple, step, walks: Walks, bv: int, *,
+                  landing, prefetch: Callable | None = None, walkers: int = 1, producer: int | None = None,
+                  table: Callable | None = None, keeps: bool = False) -> None:
+    """Each of a program's `walks` (`Walks`) in turn, a sequence's memory over `walkers` value blocks `bv`
+    wide, one a consumer role beside one producer (`Tiles.walkers`): the memory each role takes, its columns
+    of each key slice's tile `{name}{i}` of `memory` (the sequence's entering streams, its once streams
+    opened at its views), zero where the sequence (`Walked`) takes none; the role's
+    `step(role, sequence)` over its chunks of `walked` (the program's streams and views, its value streams
+    the roles' columns side by side); and the memory it gives written to each slice's view `out(role, i)`
+    where it gives one, through `landing(role)` (a slice's shared tile, `_landed`, or where None one scoped
+    after the walk, `final_memory_landing`) (`states._states`', and `_reverse`'s from its last chunk). Each
+    walk's rings run on from the one before (`rings.streamed`'s `counted`): its once streams a turn a walk,
+    its chunks' the walks' steps before it. Where `prefetch(n)` is given, it loads chunk `n`'s own values
+    from global memory (its prefix), a step ahead: each step issues the next chunk's loads before its own
+    work and takes the ones the step before issued (`step(role)(n, slots, state, accumulators, loaded)`),
+    so their latency is the step's, not on its path. Its producer lowers to `producer`, the floor its launch
+    plans with (`launch_kernel`'s; where None `resources.producer_floor`). A forked call's walk takes a
+    role's table (`table(role)`: `Taking`, or the reverse walk's `Returning`): before each step its memory
+    as the table gives it, after it as the table keeps it, and at the walk's start the table opened where
+    it opens. Where the walk `keeps` the memory in its issuer's own memory (`Tiles.kept_states`), the memory
+    is the chunks walk's sums (`Family.walk`'s, `Issuer.accumulated`'s) from the memory it takes, each step
+    given no memory and its key slices as those sums (`step(role)(n, slots, (), sums, loaded)`), which it
+    reads and writes in place, returning none. A forked or kept walk walks one sequence."""
     family, slices = call.family, call.width // call.block
     assert not (keeps and table is not None), "a forked call's table takes its memory up between chunks"
+    assert _one(walks.total) or (table is None and not keeps), "a forked or kept walk walks one sequence"
     sums = ((call.block, bv),) * slices if keeps else ()
-    (entered, entered_views), (chunks, views) = entering, walked
-    start, count, kept, written = sequence.first, sequence.chunks, sequence.takes, sequence.gives
+    chunks, views = walked
 
     def consumer(wg):
         # Each role's columns and tiles at static offsets (`mosaic.per_role`).
         mosaic.per_role(wg, walkers, walk)
 
     def walk(role, wg):
-        stepped, tabled = step(role), None if table is None else table(role)
+        tabled = None if table is None else table(role)
         if tabled is not None:
             tabled.opened()
 
-        def taken_up(n, state):
-            return state if tabled is None else tabled.before(n, state)
+        def walked_one(k, counted):
+            sequence, (entered, entered_views), out = walks.at(k)
+            start, count, kept, written = sequence.first, sequence.chunks, sequence.takes, sequence.gives
+            stepped = step(role, sequence)
 
-        def role_step(n, slots, state, accumulators, *loaded):
-            state, accumulators = stepped(n, slots, state, accumulators, *loaded)
-            return (state if tabled is None else tabled.after(n, state)), accumulators
+            def taken_up(n, state):
+                return state if tabled is None else tabled.before(n, state)
 
-        def walked_step(n, slots, carry, accumulators):
-            return role_step(n, slots, taken_up(n, carry), accumulators)
+            def role_step(n, slots, state, accumulators, *loaded):
+                state, accumulators = stepped(n, slots, state, accumulators, *loaded)
+                return (state if tabled is None else tabled.after(n, state)), accumulators
 
-        if (fetch := prefetch) is not None:
-            last = start + count - 1
+            def walked_step(n, slots, carry, accumulators):
+                return role_step(n, slots, taken_up(n, carry), accumulators)
 
-            def fetched_step(n, slots, carry, accumulators):
-                state, loaded = carry
-                # The memory a chunk takes up from its table before the next chunk's prefix is fetched, so
-                # the fetched vectors live across the step alone, not the table's reads too, which spills a
-                # forked forward (row 5376).
-                state = taken_up(n, state)
-                ahead = fetch(jnp.minimum(n + 1, last))
-                state, accumulators = role_step(n, slots, state, accumulators, loaded)
-                return (state, ahead), accumulators
+            if (fetch := prefetch) is not None:
+                last = start + count - 1
 
-            walked_step = fetched_step
+                def fetched_step(n, slots, carry, accumulators):
+                    state, loaded = carry
+                    # The memory a chunk takes up from its table before the next chunk's prefix is fetched,
+                    # so the fetched vectors live across the step alone, not the table's reads too, which
+                    # spills a forked forward (row 5376).
+                    state = taken_up(n, state)
+                    ahead = fetch(jnp.minimum(n + 1, last))
+                    state, accumulators = role_step(n, slots, state, accumulators, loaded)
+                    return (state, ahead), accumulators
 
-        def taken(index, slots, carry, accumulators):
-            del index, carry
-            # A finite memory times zero where the sequence takes none (a select takes no scalar condition
-            # over a tile in Mosaic GPU's warpgroup lowering).
-            scale = jnp.where(kept > 0, 1.0, 0.0)
-            return [stream_tile(slots, f"{name}{i}", memory, columns=pl.ds(role * bv, bv)).value() * scale
-                    for i in range(slices)], accumulators
+                walked_step = fetched_step
 
-        # The streams a producer loads, or on a layout without one the role's own feed of them.
-        state = family.walk(family.fed(entered, entered_views, 0, 1, wg), ((taken, 0, 1),),
-                            [family.zeros((call.block, bv))] * slices, (), call.interpret)[0]
-        carried: list | tuple = () if keeps else state
-        carry = carried if prefetch is None else (carried, prefetch(start))
-        carry, finals = family.walk(family.fed(chunks, views, start, start + count, wg),
-                                    ((walked_step, start, start + count),), carry, sums, call.interpret,
-                                    first=start, initial=tuple(state) if keeps else None)
-        if keeps:
-            state = list(finals)
-        elif prefetch is not None:
-            state = carry[0]
-        else:
-            state = carry
-        # The steps' stores left in flight (`walk_stores`) done reading their tiles before the program ends.
-        family.store_wait(0)
+            def taken(index, slots, carry, accumulators):
+                del index, carry
+                # A finite memory times zero where the sequence takes none (a select takes no scalar
+                # condition over a tile in Mosaic GPU's warpgroup lowering).
+                scale = jnp.where(kept > 0, 1.0, 0.0)
+                return [stream_tile(slots, f"{name}{i}", memory, columns=pl.ds(role * bv, bv)).value() * scale
+                        for i in range(slices)], accumulators
 
-        @pl.when(written > 0)
-        def _():
-            def store(smem):
-                family.stored(list(state), [out(role, i) for i in range(slices)], smem=smem)
-
-            if landing(role) is None:
-                swizzling.run_scoped(store, family.staged_memory((call.block, bv), jnp.float32))
+            # The streams a producer loads, or on a layout without one the role's own feed of them; each
+            # walk's a turn past the walks' before it on the once rings, its chunks their steps past.
+            state = family.walk(family.fed(entered, entered_views, 0, 1, wg, counted=k), ((taken, 0, 1),),
+                                [family.zeros((call.block, bv))] * slices, (), call.interpret, first=-k)[0]
+            carried: list | tuple = () if keeps else state
+            carry = carried if prefetch is None else (carried, prefetch(start))
+            carry, finals = family.walk(family.fed(chunks, views, start, start + count, wg, counted=counted),
+                                        ((walked_step, start, start + count),), carry, sums, call.interpret,
+                                        first=start - counted, initial=tuple(state) if keeps else None)
+            if keeps:
+                state = list(finals)
+            elif prefetch is not None:
+                state = carry[0]
             else:
-                store(landing(role))
+                state = carry
+            # The steps' store groups left in flight (`step_stored`) done reading their tiles before the
+            # memory.
+            family.store_wait(0)
+
+            @pl.when(written > 0)
+            def _():
+                def store(smem):
+                    family.stored(list(state), [out(role, i) for i in range(slices)], smem=smem)
+
+                if landing(role) is None:
+                    swizzling.run_scoped(store, family.staged_memory((call.block, bv), jnp.float32))
+                else:
+                    store(landing(role))
+            return counted + count
+
+        _walked(walks.total, walked_one)
 
     def streamed():
-        family.stream(entered, entered_views, 0, 1)
-        family.stream(chunks, views, start, start + count)
+        def streamed_one(k, counted):
+            sequence, (entered, entered_views), _ = walks.at(k)
+            start, count = sequence.first, sequence.chunks
+            family.stream(entered, entered_views, 0, 1, counted=k)
+            family.stream(chunks, views, start, start + count, counted=counted)
+            return counted + count
+
+        _walked(walks.total, streamed_one)
 
     family.scheduled(walkers, consumer, streamed, floor=producer)
+
+
+def _walked(count, walked: Callable) -> None:
+    """`walked(k, counted)` for each of `count` walks in turn, `counted` the steps the walks before took
+    (`walked`'s returns): once, from none, where `count` is a static 1."""
+    if _one(count):
+        walked(0, 0)
+        return
+    jax.lax.fori_loop(0, count, walked, jnp.int32(0))
+
+
+def _one(count) -> bool:
+    """Whether `count` of walks is a static 1 (a program walking its grid's one sequence)."""
+    return isinstance(count, int) and count == 1
 
 
 def _roles_staged(family: mosaic.Family, staging: tuple, landing: dict, consumers: int

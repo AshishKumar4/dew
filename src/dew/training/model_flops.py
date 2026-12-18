@@ -16,7 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.batch import CLOSES_WINDOW, EXAMPLES_CONSUMED, VALID_ROWS, Batch
+from dew.batch import CLOSES_WINDOW, EXAMPLES_CONSUMED, TOKENS, TRAINING_FLOPS, VALID_ROWS, Batch
 from dew.data.dataset import rows_of, take_batch
 from dew.nn.sharding import explicit_placement
 from dew.objectives.base import Objective
@@ -25,15 +25,14 @@ from dew.state import TokenCount
 if TYPE_CHECKING:
     from dew.data.pipeline import DeviceStep
 
-TRAINING_FLOPS = "__dew_training_flops"
-TOKENS = "__dew_real_tokens"
 
 
 def prepare_counts[Loss, Effects](objective: Objective[Loss, Effects], batch: Batch, *, count_model: bool,
-                                 counts: Sequence[Objective[Loss, Effects]] | None = None) -> Batch:
+                                 counts: Sequence[Objective[Loss, Effects] | None] | None = None) -> Batch:
     """Count the source's host rows, preserving its checkpoint and model inputs. A run that draws its looped
     model's pass count per microbatch (`dew.training.phase_passes.SampledPasses`) states `counts`, its
-    objective at each count from 1 to its cap: a row's work then stands at each, `[rows, cap]`, and each
+    objective at each count from 1 to its cap (None at one its law never draws, whose work stands at 0): a
+    row's work then stands at each, `[rows, cap]`, and each
     microbatch counts its own rows' at the count it runs (`step_counts`), each real row its own work's share
     of the batch's (rows of other lengths, a packed row's documents, other work)."""
     if not count_model and not objective.counts_tokens:
@@ -67,8 +66,8 @@ def prepare_counts[Loss, Effects](objective: Objective[Loss, Effects], batch: Ba
                     shares[row] = counted_at.training_flops(None, take_batch(batch, slice(row, row + 1)))
             return (training * shares / max(shares.sum(), 1.0)).astype(np.float32)
 
-        counted[TRAINING_FLOPS] = (spread(objective) if counts is None
-                                   else np.stack([spread(each) for each in counts], axis=1))
+        counted[TRAINING_FLOPS] = (spread(objective) if counts is None else np.stack(
+            [np.zeros(rows, np.float32) if each is None else spread(each) for each in counts], axis=1))
     return counted
 
 

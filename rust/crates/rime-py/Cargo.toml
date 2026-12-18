@@ -21,8 +21,12 @@ rime-algebra = { path = "../rime-algebra" }
 rime-canon = { path = "../rime-canon" }
 rime-facts = { path = "../rime-facts" }
 rime-ffi = { path = "../rime-ffi" }
+rime-highs = { path = "../rime-highs" }
 rime-ptx = { path = "../rime-ptx" }
 pyo3.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

@@ -133,7 +133,7 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     keeps each Pallas Mosaic GPU lowering beside its programs, as Dew's own directory does: a second program
     of the process and a second process read the kernel's lowering back rather than lowering it again,
     where it lowered every kernel again in every program and process. Kept by the kernel's whole identity
-    (`kept_lowerings.lowering_key`): another matmul precision's kernels, named alike, read none, and a process
+    (`kept_lowerings.Keyed`): another matmul precision's kernels, named alike, read none, and a process
     under both serves neither; a torn entry reads as none, replaced, never removed."""
     from process_support import fresh
 
@@ -190,17 +190,55 @@ print(json.dumps([dict(counts) for counts in served]))
 """
 
 
+FREE_LOWERED = """
+import collections, json, sys
+import jax, jax.numpy as jnp
+from jax._src import monitoring
+from jax.sharding import NamedSharding, PartitionSpec
+from jax.experimental.pallas import triton
+from dew.nn.kernels import generation, launches
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.training.runtime import ready_process
+
+served = []
+monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/triton/lowerings/" in event else None)
+ready_process()
+devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
+x = jax.ShapeDtypeStruct((128, 256), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
+
+
+def doubled(x_ref, out_ref):
+    out_ref[...] = x_ref[...] * 2
+
+
+free = launches.pallas_call(doubled, name="free_doubled",
+                            out_shape=jax.ShapeDtypeStruct((128, 256), jnp.float32),
+                            compiler_params=triton.CompilerParams(num_warps=4, num_stages=1))
+with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
+    for at in range(int(sys.argv[1])):
+        served.append(collections.Counter())
+        jax.jit(lambda x: free(x) + at).trace(x).lower()
+print(json.dumps([dict(counts) for counts in served]))
+"""
+
+
 @pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
                     reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
-def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(tmp_path):
+@pytest.mark.parametrize("script", [TRITON_LOWERED, FREE_LOWERED], ids=["a launch's", "no launch's"])
+def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(
+        tmp_path, script):
     """A cache directory the user names keeps each Pallas Triton lowering beside its programs as it keeps
     Mosaic GPU's (`kept_lowerings.PallasLowerings`): a masked row norm's Triton launch lowered by a second
     program of the process and by a second process is read back, where every process lowered every Triton
-    kernel again, about a second each."""
+    kernel again, about a second each; and a kernel called outside any launch (a free-standing
+    `launches.pallas_call`, as a sparse selection's or an indexer's are), its name no launch's, by its own
+    body (`kept_lowerings.body_identity`), where every lowering of it was unkeyed (row 17183: a recomputed
+    frontier step lowered its free kernels again in each program)."""
     from process_support import fresh
 
     def lowered(programs: int) -> list[dict]:
-        return fresh(TRITON_LOWERED, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
+        return fresh(script, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
                      variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
 
     first, again = lowered(2)
@@ -208,6 +246,64 @@ def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_progr
         first, again)
     (second,) = lowered(1)
     assert second.get("hit") and not second.get("miss"), second
+
+
+
+
+MAPPED_LOWERED = """
+import collections, json, sys
+import jax, jax.numpy as jnp
+from jax._src import monitoring
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import triton
+from jax.sharding import NamedSharding, PartitionSpec
+from dew.nn.kernels import generation, launches
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.training.runtime import ready_process
+
+served = []
+monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/triton/lowerings/" in event else None)
+ready_process()
+devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
+x = jax.ShapeDtypeStruct((128, 256), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
+
+
+def doubled(x_ref, out_ref):
+    out_ref[...] = x_ref[...] * 2
+
+
+def tiled(rows):
+    return launches.pallas_call(doubled, name="free_tiled", grid=(2,),
+                                in_specs=[pl.BlockSpec((64, 256), rows)],
+                                out_specs=pl.BlockSpec((64, 256), lambda i: (i, 0)),
+                                out_shape=jax.ShapeDtypeStruct((128, 256), jnp.float32),
+                                compiler_params=triton.CompilerParams(num_warps=4, num_stages=1))
+
+
+maps = {"forward": lambda i: (i, 0), "reversed": lambda i: (1 - i, 0)}
+with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
+    for at, name in enumerate(sys.argv[1].split(",")):
+        served.append(collections.Counter())
+        jax.jit(lambda x: tiled(maps[name])(x) + at).trace(x).lower()
+print(json.dumps([dict(counts) for counts in served]))
+"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
+                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
+def test_a_free_kernels_lowering_is_kept_by_its_blocks_index_maps_too(tmp_path):
+    """A kernel no launch names, kept by its own body (`kept_lowerings.body_identity`), is kept by the index
+    maps its blocks are read at too: the same body over the same blocks of the same grid, its rows read in
+    another order, is another lowering (each embeds its maps' offsets), and the first order's again is the
+    first's (the review of row 17183's head: a body's key alone handed the second order the first's)."""
+    from process_support import fresh
+
+    forward, reversed_, again = fresh(MAPPED_LOWERED, "forward,reversed,forward",
+                                      cache_dir=tmp_path / "theirs", platforms="cpu",
+                                      variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
+    assert forward.get("miss") and reversed_.get("miss") and not reversed_.get("hit"), (forward, reversed_)
+    assert again.get("hit") and not again.get("miss"), again
 
 
 def test_a_lone_process_admits_the_default_cache_unopened_and_runs_uncached_where_it_cannot_be_made(tmp_path):
@@ -312,7 +408,7 @@ CACHED = """
 import concurrent.futures, json, sys, threading
 import fsspec, jax
 from dew._cache import enable_compilation_cache, kernel_picks_path, records_root
-from dew.nn.kernels import tuning, tuning_run, verdict_store
+from dew.nn.kernels import pick_store, tuning, verdict_store
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
 jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
 enable_compilation_cache(sys.argv[1])
@@ -325,7 +421,7 @@ print(on_the_host, records_root().startswith(sys.argv[1]))
 # Dew's own records of the cache: a derived choice, a certification verdict and a GPU's measured picks.
 verdict_store.store_choice("sm90", "a launch", (64, 128))
 verdict_store.store_verdict("sm90", "a launch", {})
-tuning_run._store("NVIDIA H100", {})
+pick_store._store("NVIDIA H100", {})
 print(verdict_store.stored_choice("sm90", "a launch") == (64, 128))
 verdict_store.choices_written()
 print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
@@ -352,8 +448,8 @@ def outdated(path):
     tuning._published(path, json.dumps({"data": ["another's"]}).encode(), found[1])
     return found
 tuning._versioned = outdated
-tuning_run._store("NVIDIA H100", {})
-print(tuning_run._stored(picks, tuning._contents(picks)))
+pick_store._store("NVIDIA H100", {})
+print(pick_store._stored(picks, tuning._contents(picks)))
 """
 """A process that set two of JAX's cache settings naming its cache (`enable_compilation_cache`), printing
 JAX's cache directory and its settings after, then keeping Dew's own records of the cache and printing

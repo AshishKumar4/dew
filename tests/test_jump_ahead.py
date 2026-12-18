@@ -206,6 +206,23 @@ def test_a_roomy_looped_start_reads_its_block_gathered_within_two_compiles(tmp_p
     assert read(plan) == [(True, False), (True, True)] and plan.get("loop_gathered") is True, plan
 
 
+def test_a_resume_whose_rung_records_no_gathered_read_asks_its_block_gathered(tmp_path, monkeypatch):
+    """A resume at a rung that records no gathered read of its looped block (a checkpoint's from before the
+    read was recorded, `Rung.loop_gathered`) asks the block gathered beside it where it fits, as a cold start
+    does: the same step, its gradient reduced once a layer (row 17557: a resume never asked it, and every
+    pass of the resumed run reduced its block's gradient alone)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "first"))
+    roomy, _ = reducing(*looped_decoder(ROOMY))
+    rung = roomy.planned.rung
+    assert rung.get("loop_gathered") is True, rung
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "resumed"))
+    resume, text = looped_decoder(ROOMY)
+    resume._compiler.resume_rung({name: value for name, value in rung.items() if name != "loop_gathered"})
+    continued, _ = reducing(resume, text)
+    probes, _ = continued.probes()
+    assert [probe.get("loop_gathered", False) for probe in probes] == [False, True], probes
+
+
 def test_a_plan_reading_its_block_gathered_runs_the_program_a_run_stating_it_runs(tmp_path, monkeypatch):
     """Place the last fitting probe of the selected rung, even when both layouts fitted."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))

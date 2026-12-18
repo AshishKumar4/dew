@@ -342,6 +342,10 @@ native launch's, which a compile-only prepare's device cannot run."""
 CUBLAS_BF16 = "cuBLASLt's dense bf16 product stored in bf16, which no CPU dot computes"
 """Why the XLA fallback's direct bf16 product stays on the GPU."""
 
+SPLIT_FRAGMENTS = ("a row's sums over blocks splitting its accumulator's fragments, read from the slices "
+                   "they touch, which the interpreter sums over its columns")
+"""A summed output's blocks of no whole fragments (`quantized.block_spans`), a register layout's own."""
+
 BALANCED_TAIL = "a balanced tail's partials fixed up across programs, which the interpreter runs in one order"
 """Why a dense kernel gradient's balanced tail stays on the GPU."""
 
@@ -432,6 +436,9 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
         Cell("the template runs widths no tile divides",
              functools.partial(gemm_widths.unaligned_widths_run_on_the_template, gemm_widths.WIDTHS,
                                interpret=False), fault=PARTIAL_TILE),
+        *(Cell(f"a dense product's row sums over 24-column blocks hold check 1 on {name}",
+               functools.partial(gemm_template.a_dense_products_row_sums_hold_check_1, "mosaic", 24, name),
+               name, fault=SPLIT_FRAGMENTS) for name in ("sm90", "sm100")),
         *(Cell(f"a pair's cooperative tile holds check 1 with its hooks: {case}",
                functools.partial(gemm_template.a_cooperative_tile_holds_check_1_with_its_hooks, case,
                                  gemm_template.PAIRED), "sm90", fault=CLUSTER)
@@ -563,6 +570,14 @@ def test_the_nvfp4_matrix_holds_on_this_gpu():
     """Seeded cells: check-1 training step, matrix decoded in mainloop vs once a call;
     a GPU-only red seeded at each case, each cell on its own GPU; the other pairs are the CPU's."""
     run_cells(kernel_matrix.seeded_cells("nvfp4"))
+
+
+@pytest.mark.generations("sm80", "sm90")
+def test_the_prologue_pullback_matrix_holds_on_this_gpu():
+    """The prologue pullback's check-1 matrix run natively (`prologue_pullback_matrix`), each cell of this
+    GPU's generation: a gated product's pullback through its down projection's prologue on the rows' launch
+    on par with XLA's fusion of the same VJP, which only this run checks natively."""
+    run_cells(cells_of(kernel_matrix.check("prologue_pullback")))
 
 
 def test_the_mx_matrix_holds_on_this_gpu():

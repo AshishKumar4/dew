@@ -37,6 +37,7 @@ from dew.nn.attention_masks import (
     max_attention_logits,
     repeat_kv_heads,
     visibility_mask,
+    whole_beside,
 )
 from dew.nn.attention_terms import (
     QKClip,
@@ -81,6 +82,7 @@ from dew.nn.kv_cache import (
     INDEX_STARTS,
     INDEX_WINDOWS,
     TABLE,
+    AdmittedRows,
     CacheSpec,
     KVSpec,
     KVStore,
@@ -1750,9 +1752,13 @@ class CausalSelfAttention(nn.Module):
                 else key_places if query_places is None else (query_places, key_places))
         sowing = self._sows
         if sowing:
-            seen = visibility_mask(S, key.shape[-3], causal, window, mask, documents, block_groups=blocks,
-                                   image_groups=images, key_valid=valid, key_runs=runs, places=held,
-                                   query_slots=query_slots)
+            # The probe's visibility formed of its operands whole beside the queries' sequence, as its
+            # logits are (`whole_beside`): a key-split pairwise mask or a documents' ids split on both sides.
+            seen_mask, seen_documents, seen_valid, seen_runs, seen_places = whole_beside(
+                query, (mask, documents, valid, runs, held))
+            seen = visibility_mask(S, key.shape[-3], causal, window, seen_mask, seen_documents,
+                                   block_groups=blocks, image_groups=images, key_valid=seen_valid,
+                                   key_runs=seen_runs, places=seen_places, query_slots=query_slots)
             found = with_context_logits(self, max_attention_logits(query, key, mask=seen,
                                                                    bias=dense_bias(bias, key.shape[-3])))
             self.sow(QK, "max_logits", found)
@@ -1845,7 +1851,7 @@ class CausalSelfAttention(nn.Module):
             # A paged row reads and writes through the pages its admission assigned.
             self.put_variable("cache", TABLE, self.get_variable("cache", TABLE).at[admitted.slots].set(
                 admitted.tables, mode="drop"))
-        token_rows = jnp.concatenate([jnp.arange(rows), jnp.repeat(admitted.slots, width)])
+        token_rows = AdmittedRows(admitted, rows, width).token_rows()
         # The call's tokens' groups of the fields the layer reads whole, kept beside their keys (`GROUPS`).
         groups = {name: jnp.asarray(getattr(metadata, name), jnp.int32)[0] for name in self._group_fields()
                   if getattr(metadata, name) is not None}

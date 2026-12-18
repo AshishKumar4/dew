@@ -211,10 +211,11 @@ def _rows_of(family: mosaic.Family, ref, keys: int) -> jax.Array:
 
 def intra_block_stored(call: Call, name: str, block, ref, landing: dict, *, row, head) -> None:
     """The intra walk's sub-chunk row block `[SUB, C]` of output `name` (the scores, or the system's inverse)
-    at `row`, a sub-chunk's rows of the chunk's square, as `call.held`, each through its own landing, its
-    last copy left in flight (`Family.stored`)."""
+    at `row`, a sub-chunk's rows of the chunk's square, as `call.held`, each through its own landing, after
+    its own wait for every store still in flight (`pending` none: the block before's, through a landing it
+    may share), its wait's barrier ordering its writes, and its last copy left in flight (`Family.stored`)."""
     call.held.store(ref, block, row, algebra.SUB, head * call.chunk, call.chunk, family=call.family,
-                    smem=landing["square" if name == "scores" else "inverse"], wait=False)
+                    smem=landing["square" if name == "scores" else "inverse"], wait=False, pending=0)
 
 
 def _sum_index(call: Call, output: int, later: int) -> int:
@@ -499,7 +500,7 @@ def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: Sequence,
     own block's inverse (`own_pairs.intra_own`'s), `L_b` the walk's sums of its rows' pairs before its
     sub-chunk (`algebra.columns_before`: a row whose write gate overflows times a zero factor is a NaN past
     them), `X` the rows of blocks before it (staged, zero past them), `E_b` the identity's rows: fla_kda's
-    merges, each stored less its unit diagonal, as `mainloop._weighted` takes it. The own blocks `own_refs`
+    merges, each stored less its unit diagonal, as `weighted._weighted` takes it. The own blocks `own_refs`
     (base global refs, indexed at `row` and `head * SUB`) are read into their tiles at once, each thread its
     run of words (`own_loaded`): every sub-chunk's own scores in its columns of one row block's tile, which
     each row block reads its columns of. Each row block's stores stay in flight past it, its landing's reads
@@ -517,7 +518,6 @@ def _read_out(call: Call, products: tuple[str, ...], totals, own_refs: Sequence,
         return family.as_tile(jnp.where(columns_of == rows_of + b * sub, 1.0, 0.0))
 
     def stored(name, block, b):
-        family.store_wait(0)
         intra_block_stored(call, name, block, sums[0 if name == "scores" else 1], landing, row=row + b * sub,
                            head=head)
 

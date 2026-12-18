@@ -312,10 +312,10 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
         case dict():
             dropped = [f"training.{field}" for field in ("sampled_passes", "phase_passes")
                        if training.get(field) and field not in now]
-            # The modules that run their own passes whatever the run's count (a frozen teacher's), which a
-            # record before row 17327 holds none of, its run having run them at its count (row 17351).
-            if training.get("own_passes") != now.get("own_passes"):
-                dropped.append("training.own_passes")
+            # A pass count drawn per microbatch on one side alone, either way (row 17412: a fixed loop's
+            # checkpoint resumed drawing, its record naming no law, differed on no key both held).
+            if now.get("sampled_passes") and "sampled_passes" not in training:
+                dropped.append("training.sampled_passes")
             match training.get("phase_passes"), now.get("phase_passes"):
                 case list() as saved_counts, list() as counts:
                     now = {**now, "phase_passes": trained_counts(saved_counts, counts)}
@@ -323,6 +323,13 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
             # record as it reads.
             saved: JSON = {name: value for name, value in training.items()
                            if name not in ("numerics", "products")}
+            # A distillation's frozen teacher computed in the run's recipe before its record named the
+            # recipe it computes in (`teacher_recipe`, row 17561): a record naming none read as the recipe its
+            # numerics state, so a recipe's run resumed with its teacher's targets moved is another
+            # computation.
+            if ("teacher_recipe" in now and "teacher_recipe" not in training
+                    and isinstance(numerics := training.get("numerics"), dict)):
+                saved = {**saved, "teacher_recipe": numerics.get("low_precision")}
         case _:
             dropped, saved = [], training
     return (differing_records(None, None, saved, now) + dropped

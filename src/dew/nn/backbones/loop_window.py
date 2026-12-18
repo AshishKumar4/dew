@@ -79,6 +79,7 @@ def counted_passes(looped, x, bank, passes, walk=None):
     model, shared = looped.model, looped.shared
     own = jnp.ndim(passes) > 0
     counts = _token_counts(looped.inputs, passes, x.shape[1]) if own else passes
+    bound = _counted_bound(looped.inputs, counts) if own else passes
     kept = looped.block_cache(model) if shared is not None and own and looped.decode else None
     entering = None if shared is None else shared.entering
 
@@ -113,11 +114,11 @@ def counted_passes(looped, x, bank, passes, walk=None):
                                     _rows_kept(reached, moved, held[1], axis=0 if walk is None else 1))
             return ((x, moved, left), entering), exited
 
-        carry, exited = sown_switch(counted_branch(step, jnp.max(passes), None), (skip, run), model, carry)
+        carry, exited = sown_switch(counted_branch(step, bound, None), (skip, run), model, carry)
         if exited is not None:
             looped.sown(model, *exited, ran=step < counts)
         if kept is not None:
-            kept = looped.kept_rows(kept, looped.block_cache(model), passes <= step)
+            kept = looped.kept_rows(kept, looped.block_cache(model), passes <= step, x.shape[:2])
         if walk is not None and looped.mid is not None:
             # A shortcut query's midpoint, the walk where it stands at its step (`_Passes.remember`).
             take = step == looped.mid_step
@@ -145,6 +146,19 @@ def _token_counts(inputs: Mapping, passes: jax.Array, tokens: int) -> jax.Array:
     layout = AdmittedRows.of(admitted, passes.shape[0], tokens)
     pieces = passes[jnp.minimum(admitted.slots, passes.shape[0] - 1)]
     return layout.joined(passes[:, None], jnp.broadcast_to(pieces[:, None], (layout.pieces, layout.width)))
+
+
+def _counted_bound(inputs: Mapping, counts: jax.Array) -> jax.Array:
+    """The most passes a real token's count reaches (`counted_passes`' bound: a pass past it skipped for every
+    row): each real token's count (`_token_counts`: a row's `[B]`, each token at its row's, or a mixed call's
+    `[1, T]`), a token the call holds out (`AttentionMetadata.valid`: a finished slot's, a padding piece's)
+    counting none, whatever count its slot last held (row 17544: a finished slot's count of four ran every
+    later request's step through four passes)."""
+    metadata = inputs.get("attention_metadata")
+    valid = None if metadata is None else metadata.valid
+    if valid is None:
+        return jnp.max(counts)
+    return jnp.max(jnp.where(valid, counts[:, None] if counts.ndim == 1 else counts, 0))
 
 
 def _walk_row(walk, step: int):

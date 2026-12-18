@@ -38,7 +38,7 @@ def port_training(module, dtype=jnp.bfloat16, *, interpret: bool = True) -> tupl
         state = jax.ShapeDtypeStruct((1, 2, 64, 64), jnp.float32)
 
         def rule(*args):
-            return mamba_ssd.ssd_scan(*args, None, 64, interpret)
+            return mamba_ssd.ssd_scan(*args, None, 64, interpret, generation.exact_sums())
 
         operands = (x, rates, heads, rows, rows, heads, state)
     else:

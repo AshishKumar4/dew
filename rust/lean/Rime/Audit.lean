@@ -5,6 +5,7 @@ import Rime.Facts.Pricing
 import Rime.Facts.Agree
 import Rime.Facts.Exact
 import Rime.Algebra.Phase
+import Rime.Algebra.Replay
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -185,6 +186,11 @@ def guarantees : List Guarantee := [
       returned with the memo unchanged; otherwise the digest of its node-body schema over its \
       children's tags, memoized"
     trusts := blake3Model },
+  { entry := `rime_canon.cert.words4_cmp, proof := `Rime.Canon.words4_cmp_spec
+    domain := "every two four-word lists: their three-way lexicographic order" },
+  { entry := `rime_canon.cert.edge_key_less, proof := `Rime.Canon.edge_key_less_spec
+    domain := "every two sort keys and count below usize::MAX: lexicographic on rank, primary, \
+      secondary, extra degree, own digest, then original position; one comparison counted" },
   { entry := `rime_canon.cert.hash_acyclic, proof := `Rime.Canon.hash_acyclic_spec
     domain := "every valid graph, reached node and memo with room: the digest of its node-body \
       schema over its children's hashes (an unordered container's in its sort's order)"
@@ -301,6 +307,15 @@ def guarantees : List Guarantee := [
   { entry := `rime_algebra.validate.kernel.sort_dag, proof := `Rime.Algebra.sort_dag_spec
     domain := "every DAG and language: every node's sort, accepted exactly when the DAG is laid \
       out, every node fits its language's signatures and its root has the language's sort" },
+  -- The solver boundary's certificates: a replayed certificate proves its claims.
+  { entry := `rime_algebra.validate.replay.check_cert, proof := `Rime.Algebra.check_cert_sound
+    domain := "every rule table, every statement the caller supplies (its anchored terms, the \
+      seeds it vouches for, its claims) and every certificate whose steps, each appending at most \
+      a seed's, step's and head's arguments, fit a usize: in every model of agreement where the \
+      table's rows are sound and the statement's seeds hold, each claim's source and extracted \
+      terms agree at the level reported (Reorders lifted only through operands read for their \
+      real value; at Bounded the rewriting alone, which only the final candidate's measured error \
+      admits)" },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"

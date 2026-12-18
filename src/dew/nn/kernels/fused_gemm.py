@@ -41,7 +41,7 @@ import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -62,7 +62,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
-from dew.nn.kernels.templates import base, emission
+from dew.nn.kernels.templates import emission
 from dew.nn.kernels.templates.gemm import (
     gather_rows,
     locality,
@@ -84,10 +84,6 @@ from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import at_least_fp32
 from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.sharding import computed_from
-
-if TYPE_CHECKING:
-    import tokamax
-
 
 FUSION_ROW = 'ledger 1295'
 """The fusion analysis's limits."""
@@ -157,8 +153,7 @@ def _discover(region, inputs):
     made: list = []
     token = _FUSIBLES.set(made)
     try:
-        with (gemm.unbuilt(), generation.routes(alone=True) as routes, _cache.KERNEL_SEEN(None),
-              grouped_matmul.weighed()):
+        with gemm.unbuilt(), generation.routes(alone=True) as routes, _cache.KERNEL_SEEN(None):
             jax.eval_shape(region, *inputs)
     finally:
         _FUSIBLES.reset(token)
@@ -173,9 +168,9 @@ def _fuse(region, inputs):
         _FUSING.reset(fusing)
 
 
-_FUSIBLES: contextvars.ContextVar[list | None] = _cache.outside_pricing(
-    contextvars.ContextVar('fused_gemm_fusibles', default=None))
-"""The fusible products a region makes while `fused` traces it."""
+_FUSIBLES: contextvars.ContextVar[list | None] = _cache.collecting(_cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_fusibles', default=None)))
+"""The fusible products a region makes while `fused` traces it (`_cache.collecting`)."""
 
 _FUSING: contextvars.ContextVar[bool] = _cache.outside_pricing(
     contextvars.ContextVar('fused_gemm_fusing', default=False))
@@ -221,8 +216,7 @@ def analysis(region, *inputs) -> Analysis:
         # fusible product needs the fuser's own stage, launch and price decisions.
         made, found = _discover(region, inputs)
         if made:
-            with (generation.routes(alone=True) as found, _cache.KERNEL_SEEN(None), grouped_matmul.weighed(),
-                  gemm.unbuilt()):
+            with generation.routes(alone=True) as found, _cache.KERNEL_SEEN(None), gemm.unbuilt():
                 jax.eval_shape(functools.partial(_fuse, region), inputs)
     except KernelRefused as refusal:
         return Analysis(None, None, None, refused=str(refusal))
@@ -307,9 +301,9 @@ class Formed:
     side_bytes: float
 
 
-_PRICED: contextvars.ContextVar[list | None] = _cache.outside_pricing(
-    contextvars.ContextVar('fused_gemm_priced', default=None))
-"""The regions `_product` traces while `analysis` collects them."""
+_PRICED: contextvars.ContextVar[list | None] = _cache.collecting(_cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_priced', default=None)))
+"""The regions `_product` traces while `analysis` collects them (`_cache.collecting`)."""
 
 
 def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, float | None, bool]:
@@ -479,20 +473,9 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
         # (`hooked_resident`) and the forms it compiles its hooks' special functions in
         # (`special_forms`), where `analysis` collects the region.
-        with grouped_matmul.weighed() as hooked:
+        with grouped_matmul.weighed_facts() as hooked:
             value = call()
-        return value, hooked_resident(hooked, unhooked), special_forms(hooked)
-
-    def unhooked():
-        # The bare product's call as its unfused path makes it, weighed and its routes no program's; one the
-        # call's named kernel refuses unhooked has no launch to weigh (as `gemm_route._keeps_launch` reads a
-        # call a chosen kernel refuses).
-        try:
-            with generation.routes(alone=True), grouped_matmul.weighed() as found:
-                bare()
-        except KernelRefused:
-            return []
-        return found
+        return value, hooked_resident(hooked, functools.partial(unhooked_facts, bare)), special_forms(hooked)
 
     def plain():
         # The product with no consumer the launch takes: its prologue alone priced; its rows' widened base
@@ -1704,10 +1687,23 @@ def _unchecked(on_tiles: bool):
     return jax_config._check_vma(new_val=False) if on_tiles else contextlib.nullcontext()
 
 
-def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
-                    unhooked: Callable[[], Sequence[tuple[base.Call, str]]]) -> bool:
+def unhooked_facts[Value](bare: Callable[[], Value]) -> Sequence[grouped_matmul.Weighed]:
+    """The bare product's call (`bare`, as its unfused path makes it) weighed, its routes no program's: its
+    Mosaic binding's tile whatever launch it selects (`grouped_matmul.bare_facts`), what a hooked launch's
+    residency is judged against (`hooked_resident`); none where the call's named kernel refuses it unhooked,
+    which has no launch to weigh (as `gemm_route._keeps_launch` reads a call a chosen kernel refuses)."""
+    try:
+        with generation.routes(alone=True), grouped_matmul.bare_facts() as found:
+            bare()
+    except KernelRefused:
+        return []
+    return found
+
+
+def hooked_resident(hooked: Sequence[grouped_matmul.Weighed],
+                    unhooked: Callable[[], Sequence[grouped_matmul.Weighed]]) -> bool:
     """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
-    them, each the last call `grouped_matmul.weighed` collected, `unhooked`'s weighed only where
+    them, each the last call `grouped_matmul.weighed_facts` collected, `unhooked`'s weighed only where
     `hooked`'s is a Mosaic launch (kernel-templates §4: a neighbour joins the kernel where the kernel with
     it still holds its residency and stays spill-free; row 9032): the programs a
     multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
@@ -1721,43 +1717,27 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
     launched = _mosaic_launch(hooked)
     if launched is None:
         return True
-    kernel, template, ba = launched
-    target = generation.gpu_target()
-    config = template.derived(ba, target)
+    config = launched.mosaic
     if config is None:
         return False
     bare = unhooked()
     if not bare:
         return True
-    plain_template, plain_ba = bare[-1][0].bound[kernel]
-    plain = plain_template.derived(plain_ba, target)
+    plain = bare[-1].mosaic
     return plain is None or plain.family != config.family or config.programs >= plain.programs
 
 
-def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
-    """The special functions' forms the last launch `grouped_matmul.weighed` collected compiles its hooks'
-    in, where it is a Mosaic template's at a tile it derives: its family's (`hook_forms`); None for any
-    other launch, or none (one MUFU an element, `operation_work.operation_work`)."""
-
+def special_forms(hooked: Sequence[grouped_matmul.Weighed]) -> Mapping | None:
+    """The special functions' forms the last launch `grouped_matmul.weighed_facts` collected compiles its
+    hooks' in, where it is a Mosaic template's at a tile it derives: its family's (`hook_forms`); None for
+    any other launch, or none (one MUFU an element, `operation_work.operation_work`)."""
     launched = _mosaic_launch(hooked)
-    if launched is None:
+    if launched is None or launched.mosaic is None or launched.tokens is None:
         return None
-    _, template, ba = launched
-    target = generation.gpu_target()
-    config = template.derived(ba, target)
-    if config is None:
-        return None
-    return hook_forms(pricing.family_of(config, ba.arguments['tokens'].dtype, target))
+    return hook_forms(pricing.family_of(launched.mosaic, launched.tokens, generation.gpu_target()))
 
 
-def _mosaic_launch(hooked: Sequence[tuple[base.Call, str]]
-                   ) -> "tuple[str, base.Template, tokamax.BoundArguments] | None":
-    """The last launch `grouped_matmul.weighed` collected where it is a Mosaic template's: its kernel's
-    name, its template and its call's bindings; None for any other launch, or none."""
-    if not hooked:
-        return None
-    call, kernel = hooked[-1]
-    if kernel != 'mosaic' or kernel not in call.bound:
-        return None
-    template, ba = call.bound[kernel]
-    return kernel, template, ba
+def _mosaic_launch(hooked: Sequence[grouped_matmul.Weighed]) -> grouped_matmul.Weighed | None:
+    """The last launch `grouped_matmul.weighed_facts` collected where it is a Mosaic template's; None for any
+    other launch, or none."""
+    return hooked[-1] if hooked and hooked[-1].kernel == 'mosaic' else None

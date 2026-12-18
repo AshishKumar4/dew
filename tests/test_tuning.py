@@ -22,7 +22,7 @@ from tuned import recorded
 
 from dew.nn import sharding
 from dew.nn.activations import gated_product
-from dew.nn.kernels import generation, norm_swiglu, options, tuning, tuning_run, verdict_store
+from dew.nn.kernels import generation, norm_swiglu, options, pick_store, tuning, tuning_run, verdict_store
 from dew.nn.kernels.templates import assembled, kernel_names, refusals
 from dew.nn.norms import stream_rms_normalized
 
@@ -154,7 +154,8 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
                         norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, 256, 2),
                         norm_swiglu.SwigluForward: norm_swiglu.BlockConfig(4096, 8)}):
         pinned = launches(15)
-    assert pinned["rms_norm_forward"] == [[15], 1] and pinned["rms_norm_backward"] == [[15], 2]
+    # The reverse's pinned grid launches whole, its programs past the 15 rows walking none (row 17622).
+    assert pinned["rms_norm_forward"] == [[15], 1] and pinned["rms_norm_backward"] == [[256], 2]
     assert pinned["swiglu_forward"] == [[1, 1], 8] and pinned["swiglu_backward"] == usual["swiglu_backward"]
     with (tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.BlockConfig(1024, 4)}),
           pytest.raises(tuning.Unpinnable) as refused):
@@ -187,7 +188,7 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
                                    metadata={})
     # A plain norm's pick beside them: a launch with no branch, which the seam's nearest search passes over.
     [alone] = recorded(plain, _shapes(15)[0], _shapes(15)[2])
-    picks = tuning_run.dumps_picks(jax.devices()[0].device_kind, (
+    picks = pick_store.dumps_picks(jax.devices()[0].device_kind, (
         *((ba, tuning.Timings({picked[type(ba.op)]: timing})) for ba in found),
         (alone, tuning.Timings({norm_swiglu.RowsConfig(16, 8): timing}))))
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
@@ -342,8 +343,8 @@ def _checkout_pick(path, op, operands, rows, warps):
                                    metadata={})
     pick = tuning.Timings({norm_swiglu.RowsConfig(rows, warps): timing})
     with patch.object(_cache, "kernel_picks_path", return_value=path):
-        tuning_run._store("gpu", {tuning._launch_key(launch): (tuning_run._described(launch), pick)})
-    read, foreign = tuning_run._read(path)
+        pick_store._store("gpu", {tuning._launch_key(launch): (pick_store._described(launch), pick)})
+    read, foreign = pick_store._read(path)
     return [[sorted(ba.arguments), dataclasses.astuple(times.fastest_config)]
             for ba, _, times in read.values()], len(foreign)
 

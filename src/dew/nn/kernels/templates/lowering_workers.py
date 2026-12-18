@@ -12,7 +12,7 @@ devices standing for that GPU (`Placement.mesh`), and sending back the lowerings
 (`kept_lowerings.Made`), which this process's provider holds as it receives them
 (`kept_lowerings.received`): its certification of the launch then reads each (`awaited`), and compiles them
 here as before. A worker's lowering is read only under the full key this process asks it by
-(`kept_lowerings.lowering_key`): one of another key costs a lowering here and is told with the parts the
+(`kept_lowerings.Keyed`): one of another key costs a lowering here and is told with the parts the
 two keys differ in (`kept_lowerings.SHIPPED`), never read. A launch no worker can rebuild (a hook closing
 over a function of its own, which pickle carries by name only) is lowered here as before, and told
 (`tally`)."""
@@ -119,10 +119,10 @@ class Placement:
 
     @classmethod
     def mapped(cls, device, held: jax.sharding.AbstractMesh, checked: bool) -> "Placement":
-        """A map's placement on `device`'s GPU where it was staged on no concrete mesh (`jax.shard_map`
+        """A map's placement on `device`'s GPU or TPU where it was staged on no concrete mesh (`jax.shard_map`
         under a compile point with no `jax.set_mesh` around it, `report._certifying_placement`): its
         abstract mesh `held`'s axes and sizes, each of its own type but those it holds manual, which the
-        call's map makes so, over compile-only devices of `device`'s kind and multiprocessors."""
+        call's map makes so, over compile-only devices of `device`'s kind and multiprocessors (`mesh`)."""
         manual = jax.sharding.AxisType.Manual
         return cls(generation._generation(device), device.device_kind, generation._multiprocessors(device),
                    tuple(range(held.size)), tuple(held.axis_sizes), tuple(held.axis_names),
@@ -134,10 +134,17 @@ class Placement:
         return Certifying(self.mesh(), self.manual, self.concrete, self.checked)
 
     def mesh(self) -> jax.sharding.Mesh:
-        """Its mesh over compile-only devices of its GPU, each by its own device id."""
-        devices = {device.id: device for device in generation.compile_only_gpus(
-            self.generation, max(self.ids) + 1, multiprocessors=self.multiprocessors,
-            device_kind=self.device_kind)}
+        """Its mesh over compile-only devices of its generation, each by its own device id: a GPU's
+        (`generation.compile_only_gpus`), or a TPU's, the chips in turn of the smallest topology of its
+        generation holding them all (`generation.tpu_topology`, `compile_only_tpus`), which no CUDA target
+        states the facts of."""
+        count = max(self.ids) + 1
+        if generation.gpu_target(self.generation).compile_topology is None:
+            devices = {device.id: device for device in generation.compile_only_gpus(
+                self.generation, count, multiprocessors=self.multiprocessors, device_kind=self.device_kind)}
+        else:
+            devices = dict(enumerate(generation.compile_only_tpus(generation.tpu_topology(self.generation,
+                                                                                         count))))
         return jax.sharding.Mesh(np.array([devices[at] for at in self.ids]).reshape(self.shape),
                                  self.axis_names, axis_types=self.axis_types)
 
@@ -146,7 +153,7 @@ class Placement:
 class _Array:
     """An array operand of a launch as its recipe carries it, by its shape, its dtype's name and its manual
     axis type in its call's map (the axes it varies over, reduced or unreduced along): a lowering reads no
-    operand's values (`tuning.KernelOp.lowering`), but a kernel's name reads its types
+    traced operand's values (`tuning.KernelOp.lowering`), but a kernel's name reads its types
     (`report.lowered_launch`)."""
 
     shape: tuple[int, ...]
@@ -167,13 +174,13 @@ class _Array:
 
 @dataclasses.dataclass(frozen=True)
 class Recipe:
-    """A launch as a worker lowers it (`report.lowered_launch`): its op, its arguments (each array its shape
-    and dtype), its config and mode, the GPU it is certified for and where (`Placement`), the states its
-    trace reads (`_cache.trace_states`, each JAX setting by name and each of Dew's contexts by its place,
-    Flax's logical axis rules, and each context variable of `_PACKAGES` by its module and name, each value
-    pickled apart, so one no pickle carries is left out alone), what its lowering reads of this process
-    (`lowering_inputs`, but the mesh, its worker's own), and the directory this process keeps lowerings in,
-    which the worker reads (None where it keeps none)."""
+    """A launch as a worker lowers it (`report.lowered_launch`): its op, its arguments (each traced array its
+    shape and dtype, a host constant itself), its config and mode, the GPU it is certified for and where
+    (`Placement`), the states its trace reads (`_cache.trace_states`, each JAX setting by name and each of
+    Dew's contexts by its place, Flax's logical axis rules, and each context variable of `_PACKAGES` by its
+    module and name, each value pickled apart, so one no pickle carries is left out alone), what its lowering
+    reads of this process (`lowering_inputs`, but the mesh, its worker's own), and the directory this process
+    keeps lowerings in, which the worker reads (None where it keeps none)."""
 
     op: "tokamax.Op"
     arguments: dict
@@ -217,7 +224,7 @@ class Lowered:
     taken: tuple[str, ...] = ()
     """The keys of the kernels it read where its parent's directory held them (`read`'s)."""
     unkeyed: tuple[str, ...] = ()
-    """The kernels it lowered keying none (`kept_lowerings.lowering_key`'s None), lowered here again."""
+    """The kernels it lowered keying none (`PallasLowerings.keyed`'s None), lowered here again."""
     notes: tuple[str, ...] = ()
     """Where it keyed one none, what its keying logged (`_NOTED`), which tells why."""
     peak: int = 0
@@ -522,6 +529,8 @@ def _recipe(taken: _Taken) -> Recipe:
     which costs its kernels' keys only (a lowering of another key is told, never read)."""
     from jax._src import config as jax_config
 
+    from dew.nn.kernels import tuning
+
     placement = Placement.of(taken.placement)
     # The placement's own devices, by themselves: another client's device of the same id (a CPU's 0) is none.
     placed = frozenset(taken.placement[0].devices.flat)
@@ -541,8 +550,9 @@ def _recipe(taken: _Taken) -> Recipe:
     inputs = None if taken.inputs is None else {
         field.name: getattr(taken.inputs, field.name) for field in dataclasses.fields(taken.inputs)
         if field.name != "mesh"}
-    arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if hasattr(leaf, "shape") and hasattr(leaf, "dtype")
-                             else leaf, dict(taken.arguments.arguments))
+    # A host constant (a call's stated group sizes) ships as itself, which no array's type states.
+    arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if tuning.traced_operand(leaf) else leaf,
+                             dict(taken.arguments.arguments))
     return Recipe(taken.op, arguments, taken.config, taken.reverse, taken.target, placement, tuple(states),
                   tuple(variables), taken.axes, inputs, kept_lowerings.installed_directory())
 
@@ -756,18 +766,17 @@ class _Making(kept_lowerings.PallasLowerings):
         self.unkeyed: list[str] = []
 
     def lookup(self, request) -> bytes | None:
-        if (key := kept_lowerings.lowering_key(request, self.identity(request.name))) is None:
+        keyed = self.keyed(request)
+        if keyed is None:
             self.unkeyed.append(request.name)
-        artifact = super().lookup(request)
-        if artifact is not None and key is not None:
-            self.read[request.name] = kept_lowerings.key_parts(request, self.identity(request.name))
-            self.taken.append(key)
+        artifact = self.looked(request, keyed)
+        if artifact is not None and keyed is not None:
+            self.read[request.name] = keyed.parts()
+            self.taken.append(keyed.key)
         return artifact
 
     def store(self, request, artifact: bytes) -> None:
-        identity = self.identity(request.name)
-        if (key := kept_lowerings.lowering_key(request, identity)) is None:
+        if (keyed := self.keyed(request)) is None:
             return
-        self._hold(key, artifact)
-        self.made.append(kept_lowerings.Made(key, artifact, request.name,
-                                             kept_lowerings.key_parts(request, identity)))
+        self._hold(keyed.key, artifact)
+        self.made.append(kept_lowerings.Made(keyed.key, artifact, request.name, keyed.parts()))

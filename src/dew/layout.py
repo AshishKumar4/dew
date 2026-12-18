@@ -724,6 +724,19 @@ def real_slots(fields: Mapping[str, jax.Array | np.ndarray | Coordinates], shape
     return real if segments is None else real & (segments != 0)
 
 
+def cached_coordinates(coordinates: Coordinates | None, shape: tuple[int, ...]) -> Coordinates | None:
+    """A cached call's `coordinates` of its `shape` `[B, S]` tokens as its cache keeps them: its real slots
+    alone (`real_slots`), a laid-out row's padding (its documents' 0) as unreal as a mask's, so the padding
+    writes no key, moves no recurrent state and places no next token, whatever wrapper or trunk reads them;
+    as they are where they lay out no documents."""
+    if coordinates is None or coordinates.segments is None:
+        return coordinates
+    laid = {COORDINATES_FIELD: coordinates}
+    held = with_validity(laid, real_slots(laid, shape))[COORDINATES_FIELD]
+    assert isinstance(held, Coordinates)
+    return held
+
+
 def shifted_span(shape: tuple[int, ...], shift: int, *, valid=None, segments=None, xp=jnp):
     """Which `[B, S - shift]` source positions can reach the token `shift` places later: every
     intervening token is valid, including both endpoints, and their document IDs match. Padding

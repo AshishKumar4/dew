@@ -16,7 +16,7 @@ its run did not name at the fused tile where its tiled gradients take the templa
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, Literal
 
 import jax
@@ -190,11 +190,11 @@ class HeadedObjective(Objective[Loss, Effects]):
         self.head_fused = True
         return f"the head tiled {self.head_tile}"
 
-    def tiles_first(self, templated: bool) -> bool:
+    def tiles_first(self, templated: Callable[[], bool]) -> bool:
         """Whether a cold fit search starts this head at its tile: where its whole head's tiled gradients take
-        the template (`templated`), its whole logits the class's default (`keeps_whole_logits`), no head its
-        run named, and none tiled yet."""
-        return templated and self.head_tile is None and not self._head_named
+        the template (`templated`, asked last), its whole logits the class's default (`keeps_whole_logits`),
+        no head its run named, and none tiled yet."""
+        return self.head_tile is None and not self._head_named and templated()
 
     def unfuse_head(self) -> str | None:
         """Move a tiled head to take its gradient in the backward, and report the move; None where

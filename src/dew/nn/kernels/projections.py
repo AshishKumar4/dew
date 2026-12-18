@@ -51,6 +51,7 @@ from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand, twice_scaled
 from dew.nn.residuals import GATHERED_WEIGHTS, keeps_gathered
 from dew.nn.sharding import (
+    auto_part,
     automatic_axes,
     constrained,
     explicit_placement,
@@ -205,11 +206,14 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
 
 
 def _recipe_axis(rows: jax.Array):
-    """A recipe follows its matrix's Explicit row partition or the automatic batch split."""
-    if (placed := explicit_spec(rows)) is not None:
-        return placed.spec[0]
-    split = rows_split(rows)
-    return None if split is None else split[0]
+    """The axes a recipe's map runs its rows' shards along, the first row dimension's, in the order its
+    shards' rows lie (`local_sizes`): its merged placement (`sharding.rows_on_mesh`: its Explicit axes and
+    the Auto axes its layout lays it on that divide what they leave, rows typed `P("fsdp")` beside an Auto
+    data axis split on both, where each data shard's rows ran twice, row 17368), every other active axis
+    replicating a device's rows (four decode rows on fsdp and data, which a sequence axis splits no
+    further); None where none splits them."""
+    split = rows_on_mesh(rows)
+    return split[0] if len(split) else None
 
 
 def recipe_projection(rows: jax.Array, matrix: jax.Array, group_sizes: jax.Array | None = None, *,
@@ -339,7 +343,7 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     (`_laid_groups`), under MXFP8 alone (`_mx_gated_chain_value`: the hidden activation quantized in one
     launch reading the gate's and up's products), its activation one taking a zero up product to zero (a gated
     MLP's, as its groups' padding rows need); rows a mesh splits each device's own chain over its share of
-    each group (`_local_sizes`), the sizes counting every device's rows. `rounded_to`, `recipe_projection`'s:
+    each group (`local_sizes`), the sizes counting every device's rows. `rounded_to`, `recipe_projection`'s:
     the matrices' masters taken in that dtype, each rounded as MXFP8's quantizations read it, no copy made,
     their gradients the masters' dtype; every other recipe's quantization, and a mesh-split chain's, reads
     them rounded first."""
@@ -380,12 +384,12 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
         up, down = rounded_operand(up, rounded), rounded_operand(down, rounded)
         gate, rounded = None if gate is None else rounded_operand(gate, rounded), None
     if grouped and along is not None:
-        # Each device's rows its own chain over its share of each group (`_local_sizes`), as
+        # Each device's rows its own chain over its share of each group (`local_sizes`), as
         # `_projected_apart` maps a projection's; the matrices and the sizes whole.
         axes = mesh_axes(along)
 
         def grouped_each(rows, up, down, gate, group_sizes):
-            sizes = _local_sizes(group_sizes, rows.shape[0], axes)
+            sizes = local_sizes(group_sizes, rows.shape[0], axes)
             return _grouped_chain(rows, up, down, gate, activation, sizes, out_dtype=out_dtype, names=names,
                                   rounded=None)
 
@@ -432,14 +436,14 @@ def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, along, tenso
     launch's must be), laid in whole 128-row blocks of its own as a data-parallel recipe quantizes them, the
     matrix, the groups' sizes and the bias whole on every device and the matrix's and bias's gradients
     summed over the devices (the map's transpose). Experts' sizes count every device's rows together, each
-    group's after the last's: a device's groups are its share of each (`_local_sizes`). A delayed recipe's
+    group's after the last's: a device's groups are its share of each (`local_sizes`). A delayed recipe's
     `tensor_scale` whole on every device too: the run's one scale, every device's rows quantized under it; and
     the matrix's `weight_scale` (`kept_columns`) whole as the matrix is."""
 
     names = mesh_axes(along)
 
     def projected(rows, matrix, group_sizes, bias, tensor_scale, weight_scale):
-        sizes = None if group_sizes is None else _local_sizes(group_sizes, rows.shape[0], names)
+        sizes = None if group_sizes is None else local_sizes(group_sizes, rows.shape[0], names)
         out = recipe_projection(rows, matrix, sizes, out_dtype=out_dtype, bias=bias,
                                 tensor_scale=tensor_scale, weight_scale=weight_scale)
         assert out is not None, "the recipe takes the projection on every device as on the whole"
@@ -449,7 +453,7 @@ def _projected_apart(rows, matrix, group_sizes, *, out_dtype, bias, along, tenso
                      (rows, matrix, group_sizes, bias, tensor_scale, weight_scale), whole=(1, 2, 3, 4, 5))
 
 
-def _local_sizes(group_sizes: jax.Array, count: int, names: tuple) -> jax.Array:
+def local_sizes(group_sizes: jax.Array, count: int, names: tuple) -> jax.Array:
     """A device's share of each group of `group_sizes` (counting every device's rows, each group's after the
     last's), its `count` rows the device's run of them (`names`' index along the rows): each group's rows
     within the device's, so the device's rows in groups are a prefix of its own, as `recipe_projection`
@@ -1556,22 +1560,36 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
     if layout is None or (split := rows_split(lhs)) is None:
         return None
     mesh = jax.sharding.get_abstract_mesh()
-    if axes := frozenset(stacked_axes(mesh, mesh.explicit_axes)):
-        gathered = {}
-        for index, matrix in enumerate(matrices, start=1):
-            weight = explicit_placement(jax.typeof(matrix))
-            held = axes if matrix.ndim == 2 else frozenset()
-            if (weight is None or matrix.ndim not in (1, 2) or weight.spec.reduced != held
-                    or weight.spec.unreduced or any(weight.spec.partitions)):
-                return None
-            gathered[index] = weight.spec
-    else:
-        # Read the stored path, or a scanned layer can reshard its full bank every iteration.
-        gathered = {index: layout.leaf_spec(mesh, stored_path(path), each)
-                    for index, (path, each) in enumerate(zip(paths, matrices, strict=True), start=1)}
+    gathered = {}
+    for index, (path, matrix) in enumerate(zip(paths, matrices, strict=True), start=1):
+        # Each Explicit axis as the weight's type states it, partitioned (gathered in the map) or whole,
+        # reduced where a gathered loop holds it (row 17369); a partial sum still to take is no weight's.
+        typed = explicit_placement(jax.typeof(matrix)) if mesh.explicit_axes else None
+        spec = jax.sharding.PartitionSpec() if typed is None else typed.spec
+        if spec.unreduced or (typed is not None and matrix.ndim not in (1, 2)):
+            return None
+        if mesh.auto_axes:
+            # Each Auto axis as the layout places it, read at the stored path (a scanned layer's run would
+            # reshard its whole bank every iteration).
+            spec = _placed_beside(spec, auto_part(layout.leaf_spec(mesh, stored_path(path), matrix), mesh),
+                                  matrix.ndim)
+        gathered[index] = spec
     held = shard_shapes((lhs,), (split,))[0]
     rows = jax.ShapeDtypeStruct((math.prod(held.shape[:-1]), held.shape[-1]), lhs.dtype)
     return split, gathered, rows
+
+
+def _placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.PartitionSpec,
+                   ndim: int) -> jax.sharding.PartitionSpec:
+    """`spec` (a weight's Explicit placement and its sums) with `auto` (its Auto axes' placement) beside each
+    dimension's Explicit axes: the weight's one placement on a mesh of both, its sums kept."""
+    def entry(dimension: int):
+        axes = [*mesh_axes(spec[dimension] if dimension < len(spec) else None)]
+        axes += [axis for axis in mesh_axes(auto[dimension] if dimension < len(auto) else None)
+                 if axis not in axes]
+        return None if not axes else axes[0] if len(axes) == 1 else tuple(axes)
+
+    return spec.update(partitions=tuple(entry(dimension) for dimension in range(ndim)))
 
 
 def kernel_path(layer) -> tuple:

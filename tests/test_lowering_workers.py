@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import kernel_compile as kc
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU
+from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU
 from process_support import fresh
 
 from dew.nn.kernels import gemm, generation
@@ -238,6 +238,23 @@ def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_on
     assert options._price_mesh(attached) != options._price_mesh(rebuilt)
 
 
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+@pytest.mark.parametrize(("chip", "widths"), [("v5e", (2, 16)), ("v5p", (8, 16))])
+def test_a_map_certified_on_a_tpu_is_placed_over_compile_only_tpus_of_a_topology_holding_it(chip, widths):
+    """A map staged on a TPU's abstract mesh, certified on a TPU of its generation, is placed over
+    compile-only TPUs of the smallest topology of the generation holding it (`generation.tpu_topology`), wider
+    than the generation's catalog topology among them: a v5e's sixteen over v5e:4x4's chips (row 17416: a CUDA
+    target was asked for a v5e's compile facts)."""
+    tpu = generation.compile_only_tpus(kc.TPU_TOPOLOGIES[chip])[0]
+    manual = jax.sharding.AxisType.Manual
+    for width in widths:
+        held = jax.sharding.AbstractMesh((width,), ("x",), axis_types=(manual,))
+        mapped = lowering_workers.Placement.mapped(tpu, held, checked=False).mesh()
+        assert mapped.shape == {"x": width}, (chip, width)
+        assert {device.device_kind for device in mapped.devices.flat} == {tpu.device_kind}
+
+
 _PRICED_AFTER = """
 import json, sys
 if sys.argv[1] == "pallas first":
@@ -307,14 +324,23 @@ def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
         pool.released()
 
 
+def _recipe(mesh, arguments=None, states=()) -> lowering_workers.Recipe:
+    """The recipe of a launch shipped with `arguments` and the trace `states` on `mesh`
+    (`lowering_workers._recipe`)."""
+    import contextvars
+
+    return lowering_workers._recipe(lowering_workers._Taken(
+        op=None, arguments=types.SimpleNamespace(arguments=dict(arguments or {})), config=None, reverse=False,
+        target=None, placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
+        states=states, context=contextvars.Context(), axes=(), inputs=None))
+
+
 def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id():
     """A shipped launch's states as its recipe carries them (`lowering_workers._recipe`): the compile-only GPU
     its placement holds as the default device, carried by its id for its worker's device of that id, and a
     CPU device of the same id, another client's, left out rather than taken for the GPU (a captured CPU 0
     became the worker's GPU 0 where devices were matched by their ids alone)."""
-    import contextvars
     import pickle
-    import types
 
     from jax._src import config as jax_config
 
@@ -324,15 +350,24 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
     mesh = jax.sharding.Mesh(np.array([gpu]), ("data",))
 
     def carried(device):
-        taken = lowering_workers._Taken(
-            op=None, arguments=types.SimpleNamespace(arguments={}), config=None, reverse=False, target=None,
-            placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
-            states=((jax_config.default_device, device),),
-            context=contextvars.Context(), axes=(), inputs=None)
-        return [pickle.loads(value) for *_, value in lowering_workers._recipe(taken).states]
+        recipe = _recipe(mesh, states=((jax_config.default_device, device),))
+        return [pickle.loads(value) for *_, value in recipe.states]
 
     assert carried(gpu) == [lowering_workers._Placed(gpu.id)]
     assert carried(cpu) == []
+
+
+def test_a_recipe_carries_a_launchs_host_constants_as_themselves_and_its_arrays_by_their_types():
+    """A shipped launch's arguments as its recipe carries them (`lowering_workers._recipe`): a call's stated
+    group sizes, a NumPy array, as themselves, which its worker's launch reads as its parent's did
+    (`row_tiles.whole_tiles`, its tables made on the host), and an array by its shape and dtype (an A100's
+    summed forms were refused in its worker, where its sizes shipped as their type alone)."""
+    (gpu,) = generation.compile_only_gpus("sm90", 1)
+    sizes, tokens = np.full((2,), 1024, np.int32), jnp.zeros((2048, 128), jnp.bfloat16)
+    carried = _recipe(jax.sharding.Mesh(np.array([gpu]), ("data",)), {"tokens": tokens, "sizes": sizes})
+    assert carried.arguments["sizes"] is sizes
+    stated = lowering_workers._Array((2048, 128), "bfloat16", jax.typeof(tokens).mat)
+    assert carried.arguments["tokens"] == stated
 
 
 def test_dews_kernels_import_where_the_system_states_no_resource_module():

@@ -63,8 +63,9 @@ import numpy as np
 from jax.extend import core as jcore
 
 import _rime
+from dew._cache import ALGEBRA
 from dew._rime import op_work as _rime_op_work
-from dew._rime.algebra import Affine, Chunk, ProgramBuilder, Token, decode_arena
+from dew._rime.algebra import Affine, Chunk, Token, TypedJobBuilder, decode_checked_dag
 from dew.algebra import cost, engine, extract, records, terms
 from dew.algebra.forms import Program, Refused, aval
 
@@ -174,14 +175,15 @@ def _extracted(
     made = _translated(update, atoms, pair=pair, outputs=2 if pair else 1)
     read = _translated(readout, atoms, pair=pair)
     began = time.perf_counter()
-    builder = ProgramBuilder()
-    h_made = builder.bind(made)
-    h_read = builder.bind(read)
-    builder.emit_raw(f'(set (rime_token_root "update") (form_of {h_made}))')
-    builder.emit_raw(f'(set (rime_token_root "readout") (form_of {h_read}))')
-    raw = _rime.algebra_derive_scan_token(
+    builder = TypedJobBuilder()
+    builder.emit_root("update", builder.bind_form_of(made))
+    builder.emit_root("readout", builder.bind_form_of(read))
+    nodes, seeds, root_bindings = builder.build()
+    raw = _rime.native_algebra_derive_scan_token(
         pair,
-        builder.build(),
+        nodes,
+        seeds,
+        root_bindings,
         max(_chain(update), _chain(readout)),
         ["update", "readout"],
         growth=saturation.growth,
@@ -191,9 +193,9 @@ def _extracted(
     records.record_rewrite(report)
     stopped = (f" (its saturation stopped at its limits, {report.limits[0]} nodes and "
                f"{report.limits[1]} iterations, short of its fixpoint)" if report.limited else "")
-    arenas = raw["arenas"]
-    made_raw = None if arenas[0] is None else decode_arena(arenas[0])
-    read_raw = None if arenas[1] is None else decode_arena(arenas[1])
+    dags = raw["dags"]
+    made_raw = None if dags[0] is None else decode_checked_dag(dags[0])
+    read_raw = None if dags[1] is None else decode_checked_dag(dags[1])
     made_affine = made_raw if isinstance(made_raw, Affine) else None
     read_affine = read_raw if isinstance(read_raw, Affine) else None
     return made_affine, read_affine, atoms, stopped
@@ -592,15 +594,17 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     values = Chunk.token("U")
     loop = Chunk.loop(values) if corrects else Chunk.plain(values)
     root = Chunk.pair(loop.outputs(), loop.state())
-    builder = ProgramBuilder()
-    builder.emit_root("rime_chunk_root", "root", root)
+    builder = TypedJobBuilder()
+    builder.emit_root("root", root)
     for value, (rows, columns) in _leaf_shapes(extents).items():
         builder.emit_set("rows_of", (value,), rows)
         builder.emit_set("columns_of", (value,), columns)
+    nodes, seeds, root_bindings = builder.build()
     dot_arith, dot_tpu_preset, precision_names, asks_default = _rime_op_work._dot_mode_inputs(
         precision, jnp.float32, jnp.float32
     )
-    raw = _rime.algebra_derive_scan_chunk(
+    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
+    raw = _rime.native_algebra_derive_scan_chunk(
         corrects,
         extents.values_read,
         extents.apart,
@@ -617,14 +621,19 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
         precision_names,
         asks_default,
         dot_arith,
-        builder.build(),
+        nodes,
+        seeds,
+        root_bindings,
         _depth(root),
         dot_tpu_preset=dot_tpu_preset,
         growth=saturation.growth,
         iter_depth=saturation.depth,
         checked=checked,
+        oracle_options=list(ALGEBRA.value.oracle),
+        verdict_writable_dir=writable_dir,
+        verdict_fallback_dirs=fallback_dirs,
     )
-    extracted, critical_work = extract.resolve_chunk_outcome(raw, checked=checked)
+    extracted, critical_work = extract.resolve_native_chunk_outcome(raw)
     parts = terms.args_of(extracted, Chunk.pair)
     outputs, state = parts if parts is not None else (extracted.outputs(), extracted.state())
     price = cost.Seconds(critical_work, schedule)

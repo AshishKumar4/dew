@@ -644,6 +644,7 @@ def facts_catalog_targets() -> dict[str, TargetCatalogRow]: ...
 def facts_catalog_skus() -> dict[tuple[str, str], TargetCatalogRow]: ...
 def facts_target_by_sku(sku_id: str, isa: str) -> TargetCatalogRow: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
+def facts_dtype_lossless_in(src_name: str, dst_name: str) -> bool: ...
 def reconcile_nvgpu_lean_facts(json_text: str, sku_id: str, isa: str) -> ReconcileReportDict: ...
 def facts_followed(first: Sequence[Chain], then: Sequence[Chain]) -> tuple[Chain, ...]: ...
 def facts_repeated(w: Work, count: float) -> Work: ...
@@ -754,6 +755,8 @@ ALGEBRA_UNIT: int
 ALGEBRA_NOWHERE: Apart
 ALGEBRA_WHOLE: Apart
 ALGEBRA_STORE_FORMAT_VERSION: int
+ALGEBRA_VERDICT_FORMAT: int
+ALGEBRA_MAX_VERDICT_BYTES: int
 
 class GreedyDearerError(ValueError): ...
 class StoreTornError(ValueError): ...
@@ -872,8 +875,133 @@ class RulesetAstDict(TypedDict):
     root_primitives: list[str]
     families: list[RuleFamilyAstDict]
 
+class RimeCompiledRuleset:
+    @property
+    def id(self) -> str: ...
+    @property
+    def rule_count(self) -> int: ...
+
+class SchemaIdsDict(TypedDict):
+    ctors: dict[str, int]
+    funcs: dict[str, int]
+    rels: dict[str, int]
+
+class CheckedDagDict(TypedDict):
+    root: int
+    nodes: list[tuple[object, ...]]
+
+class VerdictTelemetryDict(TypedDict):
+    held: int
+    solved: int
+    refused: int
+    unkeyable: int
+
+class NativeExtractedRegionDict(TypedDict):
+    report: SaturationReportDict
+    before_cost: list[CostLevelDict] | None
+    before_work: Work | None
+    total_cost: list[CostLevelDict]
+    total_work: Work
+    total_seq_work: Work
+    total_extra: float
+    dag: CheckedDagDict
+    stable: tuple[CheckedDagDict, list[CostLevelDict]] | None
+    variants: list[tuple[CheckedDagDict, list[CostLevelDict]]]
+    per_root_variants: list[list[tuple[CheckedDagDict, list[CostLevelDict]]]]
+    solver_within_tol: bool
+    certified_global: bool
+    verdict_telemetry: VerdictTelemetryDict
+
+class NativeMultiExtractDict(TypedDict):
+    report: SaturationReportDict
+    extractions: list[NativeExtractedRegionDict]
+
+class NativeTracedPriceDict(TypedDict):
+    cost: list[CostLevelDict]
+    work: Work
+    dag: CheckedDagDict
+
+class NativeScanTokenDict(TypedDict):
+    report: SaturationReportDict
+    dags: list[CheckedDagDict | None]
+
+class NativeScanChunkDict(TypedDict):
+    report: SaturationReportDict
+    dag: CheckedDagDict
+    critical_work: Work
+    verdict_telemetry: VerdictTelemetryDict
+
+class NativeDerivationPlanDict(TypedDict):
+    report: SaturationReportDict
+    accumulating: list[int]
+    adding: list[int]
+    rescaling: list[int]
+    merging: list[int]
+    extraction: NativeExtractedRegionDict
+
+class RimeNativeSession:
+    def __init__(self) -> None: ...
+    def ingest_delta(
+        self,
+        nodes: Sequence[tuple[object, ...]],
+        seeds: Sequence[tuple[object, ...]],
+        roots: Sequence[tuple[str, int]] = ...,
+    ) -> dict[str, int]: ...
+    def node_count(self) -> int: ...
+    def check_rel(self, rel_id: int, node_args: Sequence[int]) -> bool: ...
+    def has_func(self, func_id: int, node_args: Sequence[int]) -> bool: ...
+    def lookup_i64(self, func_id: int, node_args: Sequence[int]) -> int | None: ...
+    def lookup_str(self, func_id: int, node_args: Sequence[int]) -> str | None: ...
+    def lookup_i64_vec(self, func_id: int, node_args: Sequence[int]) -> list[int] | None: ...
+    def saturate_term(
+        self,
+        admitted_rulesets: Sequence[str] = ...,
+        equations: int = ...,
+        depth: int = ...,
+        growth: int = ...,
+        iter_depth: int = ...,
+        extra_rulesets: Sequence[tuple[str, RimeCompiledRuleset]] | None = None,
+    ) -> SaturationReportDict: ...
+    def run_walking_closure(self, scaled: bool, moments: bool) -> tuple[bool, int]: ...
+    def run_plain_walked(self) -> tuple[bool, int]: ...
+    def run_derivation_plan(
+        self,
+        scaled: bool,
+        rescaling_decoupled: bool,
+        moments: bool,
+        admitted_rulesets: Sequence[str],
+        equations: int,
+        depth: int,
+        root_node_ids: Sequence[int],
+        step_node_ids: Sequence[int],
+        merge_node_ids: Sequence[int],
+        target: object,
+        leaves: Mapping[int, Mapping[str, object]],
+        params: Sequence[Mapping[str, object]],
+        extra_rulesets: Sequence[tuple[str, RimeCompiledRuleset]] | None = None,
+        growth: int = ...,
+        iter_depth: int = ...,
+        exact: bool = False,
+        checked: bool = False,
+        exact_step_budget: int = ...,
+        literals: Sequence[tuple[Sequence[int], str]] | None = None,
+        expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+        states: Sequence[tuple[Sequence[int], str]] | None = None,
+        rescaled_ops: Sequence[str] | None = None,
+        oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+        verdict_writable_dir: str | None = None,
+        verdict_fallback_dirs: Sequence[str] = ...,
+    ) -> NativeDerivationPlanDict: ...
+    def __enter__(self) -> RimeNativeSession: ...
+    def __exit__(
+        self,
+        exc_type: object = None,
+        exc_val: object = None,
+        exc_tb: object = None,
+    ) -> None: ...
+
 class RuntimeCompiledRulesetDict(TypedDict):
-    egglog_source: str
+    compiled: RimeCompiledRuleset
     head_patterns: dict[str, list[list[tuple[str, int]]]]
     root_primitives: list[str]
     max_lhs_depth: int
@@ -899,9 +1027,6 @@ class SmtNonSmtDict(TypedDict):
 
 class SmtAuditDict(TypedDict):
     rulesets_audited: list[str]
-    total_rules: int
-    total_fact_only_rules: int
-    total_union_actions: int
     obligations: list[SmtObligationDict]
     classified_non_smt: list[SmtNonSmtDict]
 
@@ -910,18 +1035,6 @@ class ContractionSumsPlanDict(TypedDict):
     axes: list[int]
     spreads: tuple[list[int], list[int]]
     laid: tuple[list[int], list[int]] | None
-
-class MilpStepProblemDict(TypedDict):
-    width: int
-    cost_vec: list[float]
-    row_data: list[float]
-    row_indices: list[int]
-    row_indptr: list[int]
-    row_lower: list[float]
-    row_upper: list[float]
-    integrality: list[int]
-    var_lower: list[float]
-    var_upper: list[float]
 
 class SaturationReportDict(TypedDict):
     equations: int
@@ -939,167 +1052,9 @@ class CostLevelDict(TypedDict):
     added: float
     valued: float
 
-class ExtractedArenaDict(TypedDict):
-    root: int
-    nodes: list[tuple[str, list[int]]]
-
-class MilpFinishDict(TypedDict):
-    arena: ExtractedArenaDict
-    total_cost: list[CostLevelDict]
-    total_work: Work
-    total_seq_work: Work
-    total_extra: float
-    solver_within_tol: bool
-    certified_global: bool
-
-class ExtractedRegionCompleteDict(TypedDict):
-    status: Literal["complete"]
-    report: SaturationReportDict
-    before_cost: list[CostLevelDict] | None
-    before_work: Work | None
-    total_cost: list[CostLevelDict]
-    total_work: Work
-    total_seq_work: Work
-    total_extra: float
-    arena: ExtractedArenaDict
-    stable: tuple[ExtractedArenaDict, list[CostLevelDict]] | None
-    variants: list[tuple[ExtractedArenaDict, list[CostLevelDict]]]
-    per_root_variants: list[list[tuple[ExtractedArenaDict, list[CostLevelDict]]]]
-    serialized_nodes: int
-    serialized_classes: int
-
-class ExtractedRegionMilpDict(TypedDict):
-    status: Literal["needs_external_milp"]
-    report: SaturationReportDict
-    before_cost: list[CostLevelDict] | None
-    before_work: Work | None
-    session: RimeMilpSession
-    serialized_nodes: int
-    serialized_classes: int
-
-type ExtractedRegionOutcomeDict = ExtractedRegionCompleteDict | ExtractedRegionMilpDict
-
 class TracedRegionPriceDict(TypedDict):
     cost: list[CostLevelDict]
     work: Work
-
-class DerivationPlanDict(TypedDict):
-    report: SaturationReportDict
-    accumulating: list[int]
-    adding: list[int]
-    rescaling: list[int]
-    merging: list[int]
-    outcome: ExtractedRegionOutcomeDict
-
-class MultiExtractOutcomeDict(TypedDict):
-    report: SaturationReportDict
-    outcomes: list[ExtractedRegionOutcomeDict]
-
-class ScanTokenOutcomeDict(TypedDict):
-    report: SaturationReportDict
-    arenas: list[ExtractedArenaDict | None]
-
-class ScanChunkCompleteDict(TypedDict):
-    status: Literal["complete"]
-    report: SaturationReportDict
-    arena: ExtractedArenaDict
-    critical_work: Work
-
-class ScanChunkMilpDict(TypedDict):
-    status: Literal["needs_external_milp"]
-    report: SaturationReportDict
-    session: RimeMilpSession
-
-type ScanChunkOutcomeDict = ScanChunkCompleteDict | ScanChunkMilpDict
-
-class CustomNodeDict(TypedDict):
-    op: str
-    eclass: str
-    children: list[str]
-    cost: float
-
-class CustomSaturationDict(TypedDict):
-    report: SaturationReportDict
-    nodes: dict[str, CustomNodeDict]
-    root_eclasses: list[str]
-
-class RimeMilpSession:
-    def next_step(self) -> MilpStepProblemDict | None: ...
-    def submit_solution(
-        self, opt_value: float, sol: Sequence[float], dual_bound: float | None = None
-    ) -> None: ...
-    def is_solver_within_tol(self) -> bool: ...
-    def is_certified(self) -> bool: ...
-    def finish(self) -> MilpFinishDict: ...
-    def finish_certified(self) -> MilpFinishDict: ...
-    def finish_feasible(self) -> MilpFinishDict: ...
-
-class RimeEGraph:
-    def __init__(self, header: str) -> None: ...
-    def run(self, program: str) -> tuple[bool, int]: ...
-    def node_count(self) -> int: ...
-    def check(self, fact_expr: str) -> bool: ...
-    def has_value(self, call_expr: str) -> bool: ...
-    def lookup_i64(self, call_expr: str) -> int | None: ...
-    def saturate(
-        self,
-        facts_schedule: str,
-        rulesets: Sequence[tuple[str, str]],
-        equations: int,
-        depth: int,
-        always_run_facts: bool = True,
-        growth: int = ...,
-        iter_depth: int = ...,
-    ) -> SaturationReportDict: ...
-    def run_walking_closure(self, walking_id: str, moments: bool) -> tuple[bool, int]: ...
-    def run_plain_walked(self) -> tuple[bool, int]: ...
-    def run_derivation_plan(
-        self,
-        walking_id: str,
-        decoupled_name: str,
-        decoupled_id: str,
-        moments: bool,
-        admitted_rulesets: Sequence[tuple[str, str]],
-        equations: int,
-        depth: int,
-        root_handles: Sequence[str],
-        step_handles: Sequence[str],
-        merge_handles: Sequence[str],
-        target: object,
-        leaves: Mapping[int, Mapping[str, object]],
-        params: Sequence[Mapping[str, object]],
-        growth: int = ...,
-        iter_depth: int = ...,
-        exact: bool = False,
-        checked: bool = False,
-        exact_step_budget: int = ...,
-        literals: Sequence[tuple[Sequence[int], str]] | None = None,
-        states: Sequence[tuple[Sequence[int], str]] | None = None,
-        rescaled_ops: Sequence[str] | None = None,
-    ) -> DerivationPlanDict: ...
-    def extract_priced(
-        self,
-        target: object,
-        schedule: str,
-        leaves: Mapping[int, Mapping[str, object]],
-        params: Sequence[Mapping[str, object]],
-        root_name: str | None = None,
-        stable: bool = False,
-        forbid_derivation_markers: bool = False,
-        forms_kind: str | None = None,
-        exact: bool = False,
-        checked: bool = False,
-        exact_step_budget: int = ...,
-        max_variants: int = ...,
-        also_extract_stable: bool = False,
-        per_root_variants: int = ...,
-        literals: Sequence[tuple[Sequence[int], str]] | None = None,
-        expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
-    ) -> ExtractedRegionOutcomeDict: ...
-    def extract_default(self, root_name: str | None = None) -> ExtractedArenaDict: ...
-    def close(self) -> None: ...
-    def __enter__(self) -> RimeEGraph: ...
-    def __exit__(self, exc_type: object = None, exc_val: object = None, exc_tb: object = None) -> None: ...
 
 def algebra_compile_runtime_ruleset(
     egglog_id: str, rules_ast: Sequence[Mapping[str, object]]
@@ -1126,28 +1081,6 @@ def algebra_smt_audit() -> SmtAuditDict: ...
 def algebra_smt_audit_runtime(
     name: str, families: Sequence[Mapping[str, object]]
 ) -> SmtAuditDict: ...
-def algebra_term_header(admitted: Sequence[str]) -> str: ...
-def algebra_derive_header(
-    scaled: bool = True,
-    rescaling: bool = True,
-    include_moments: bool = True,
-    admitted: Sequence[str] = ...,
-    extra_rulesets: Sequence[tuple[str, str, str]] = ...,
-) -> str: ...
-def algebra_scan_token_header(coupled: bool = False) -> str: ...
-def algebra_scan_chunk_header(
-    corrects: bool = False,
-    scalar: bool = False,
-    values_read: bool = False,
-    apart: int = 0,
-    across: bool = False,
-    before: bool = False,
-    erased: bool = False,
-    tokens: int = 64,
-    keys: int = 64,
-    values: int = 64,
-    readout_stride: int = 1,
-) -> str: ...
 def algebra_product_work(
     rows: int,
     depth: int,
@@ -1168,114 +1101,7 @@ def algebra_plan_contraction_sums(
     left: Sequence[int],
     right: Sequence[int],
 ) -> ContractionSumsPlanDict: ...
-def algebra_price_traced_region(
-    region_program: str,
-    target: object,
-    schedule: str,
-    leaves: Mapping[int, Mapping[str, object]],
-    params: Sequence[Mapping[str, object]],
-    root_name: str | None = None,
-    stable: bool = False,
-    forbid_derivation_markers: bool = False,
-    forms_kind: str | None = None,
-    literals: Sequence[tuple[Sequence[int], str]] | None = None,
-    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
-) -> TracedRegionPriceDict: ...
-def algebra_saturate_and_extract(
-    region_program: str,
-    equations: int,
-    depth: int,
-    admitted_rulesets: Sequence[str],
-    target: object,
-    schedule: str,
-    leaves: Mapping[int, Mapping[str, object]],
-    params: Sequence[Mapping[str, object]],
-    growth: int = ...,
-    iter_depth: int = ...,
-    stable: bool = False,
-    forbid_derivation_markers: bool = False,
-    forms_kind: str | None = None,
-    exact: bool = False,
-    exact_if_fired: str | None = None,
-    checked: bool = False,
-    exact_step_budget: int = ...,
-    max_variants: int = ...,
-    extra_rulesets: Sequence[tuple[str, str, str]] = ...,
-    root_name: str | None = None,
-    compute_before: bool = False,
-    also_extract_stable: bool = False,
-    per_root_variants: int = ...,
-    literals: Sequence[tuple[Sequence[int], str]] | None = None,
-    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
-) -> ExtractedRegionOutcomeDict: ...
-def algebra_saturate_and_extract_batch(
-    jobs: Sequence[Mapping[str, object]],
-) -> list[ExtractedRegionOutcomeDict]: ...
-def algebra_saturate_and_extract_multi(
-    header: str,
-    facts_schedule: str,
-    rulesets: Sequence[tuple[str, str]],
-    region_program: str,
-    equations: int,
-    depth: int,
-    extractions: Sequence[Mapping[str, object]],
-    growth: int = ...,
-    iter_depth: int = ...,
-) -> MultiExtractOutcomeDict: ...
-def algebra_check_equivalences(
-    region_program: str,
-    equations: int,
-    depth: int,
-    admitted_rulesets: Sequence[str],
-    pairs: Sequence[tuple[str, str]],
-    growth: int = ...,
-    iter_depth: int = ...,
-    extra_rulesets: Sequence[tuple[str, str, str]] = ...,
-) -> list[bool]: ...
-def algebra_derive_scan_token(
-    coupled: bool,
-    program: str,
-    chain_depth: int,
-    root_names: Sequence[str],
-    sized_hint: int | None = None,
-    growth: int = ...,
-    iter_depth: int = ...,
-) -> ScanTokenOutcomeDict: ...
-def algebra_derive_scan_chunk(
-    corrects: bool,
-    values_read: bool,
-    apart: int,
-    across: bool,
-    before: bool,
-    erased: bool,
-    tokens: int,
-    keys: int,
-    values: int,
-    decay_keys: int,
-    readout_stride: int,
-    target: object,
-    schedule: str,
-    precision_names: Sequence[str],
-    asks_default: bool,
-    dot_arith: tuple[bool, int, int, int] | None,
-    program: str,
-    root_depth: int,
-    dot_tpu_preset: str | None = None,
-    growth: int = ...,
-    iter_depth: int = ...,
-    checked: bool = False,
-    exact_step_budget: int = ...,
-) -> ScanChunkOutcomeDict: ...
-def algebra_run_custom_saturation(
-    header: str,
-    facts_schedule: str,
-    rulesets: Sequence[tuple[str, str]],
-    region_program: str,
-    equations: int,
-    depth: int,
-    growth: int = ...,
-    iter_depth: int = ...,
-) -> CustomSaturationDict: ...
+def algebra_store_key_hex(name: str) -> str: ...
 def algebra_store_encode(key_hex: str, payload: bytes) -> bytes: ...
 def algebra_store_decode(key_hex: str, raw: bytes) -> bytes: ...
 def algebra_store_write_file(path: str, key_hex: str, payload: bytes) -> None: ...
@@ -1283,6 +1109,12 @@ def algebra_store_read_file(path: str, key_hex: str) -> bytes | None: ...
 def algebra_store_read_from_dirs(
     dirs: Sequence[str], filename: str, key_hex: str
 ) -> tuple[str, bytes] | None: ...
+def algebra_store_verify_verdict_bytes(name: str, raw: bytes) -> bool: ...
+def algebra_store_verify_verdict_file(name: str, path: str) -> bool: ...
+def algebra_store_read_verdict_file(
+    name: str, path: str
+) -> tuple[float, list[float], float | None] | None: ...
+def algebra_store_write_verdict_file(name: str, path: str, payload: bytes) -> bool: ...
 def algebra_log2_ceil(value: float) -> int: ...
 def algebra_floor_log2(value: float) -> int: ...
 def algebra_count_log2_ceil(n: int) -> int: ...
@@ -1389,3 +1221,137 @@ def algebra_lag_cancels(
     sums: Sequence[int],
     lag_val: float,
 ) -> bool: ...
+def algebra_schema_ids() -> SchemaIdsDict: ...
+def native_algebra_oracle_identity(
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+) -> (
+    tuple[
+        str,
+        tuple[int, int, int],
+        tuple[tuple[str, bool | int | float | str], ...],
+        tuple[tuple[str, bool | int | float | str], ...],
+        float,
+        int,
+    ]
+    | None
+): ...
+def native_algebra_saturate_and_extract(
+    nodes: Sequence[tuple[object, ...]],
+    seeds: Sequence[tuple[object, ...]],
+    roots: Sequence[tuple[str, int]],
+    equations: int,
+    depth: int,
+    admitted_rulesets: Sequence[str],
+    target: object,
+    schedule: str,
+    leaves: Mapping[int, Mapping[str, object]],
+    params: Sequence[Mapping[str, object]],
+    growth: int = ...,
+    iter_depth: int = ...,
+    stable: bool = False,
+    forbid_derivation_markers: bool = False,
+    forms_kind: str | None = None,
+    exact: bool = False,
+    exact_if_fired: str | None = None,
+    checked: bool = False,
+    exact_step_budget: int = ...,
+    max_variants: int = ...,
+    extra_rulesets: Sequence[tuple[str, RimeCompiledRuleset]] | None = None,
+    root_name: str | None = None,
+    compute_before: bool = False,
+    also_extract_stable: bool = False,
+    per_root_variants: int = ...,
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+    verdict_writable_dir: str | None = None,
+    verdict_fallback_dirs: Sequence[str] = ...,
+) -> NativeExtractedRegionDict: ...
+def native_algebra_saturate_and_extract_multi(
+    nodes: Sequence[tuple[object, ...]],
+    seeds: Sequence[tuple[object, ...]],
+    roots: Sequence[tuple[str, int]],
+    equations: int,
+    depth: int,
+    fact_rulesets: Sequence[str],
+    step_rulesets: Sequence[str],
+    target: object,
+    leaves: Mapping[int, Mapping[str, object]],
+    params: Sequence[Mapping[str, object]],
+    extractions: Sequence[Mapping[str, object]],
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    extra_rulesets: Sequence[tuple[str, RimeCompiledRuleset]] | None = None,
+    growth: int = ...,
+    iter_depth: int = ...,
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+    verdict_writable_dir: str | None = None,
+    verdict_fallback_dirs: Sequence[str] = ...,
+) -> NativeMultiExtractDict: ...
+def native_algebra_price_traced_region(
+    nodes: Sequence[tuple[object, ...]],
+    seeds: Sequence[tuple[object, ...]],
+    roots: Sequence[tuple[str, int]],
+    target: object,
+    schedule: str,
+    leaves: Mapping[int, Mapping[str, object]],
+    params: Sequence[Mapping[str, object]],
+    root_name: str | None = None,
+    stable: bool = False,
+    forbid_derivation_markers: bool = False,
+    forms_kind: str | None = None,
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+) -> NativeTracedPriceDict: ...
+def native_algebra_check_equivalences(
+    nodes: Sequence[tuple[object, ...]],
+    seeds: Sequence[tuple[object, ...]],
+    roots: Sequence[tuple[str, int]],
+    equations: int,
+    depth: int,
+    admitted_rulesets: Sequence[str],
+    pairs: Sequence[tuple[str, str]],
+    growth: int = ...,
+    iter_depth: int = ...,
+    extra_rulesets: Sequence[tuple[str, RimeCompiledRuleset]] | None = None,
+) -> list[bool]: ...
+def native_algebra_derive_scan_token(
+    coupled: bool,
+    nodes: Sequence[tuple[object, ...]],
+    seeds: Sequence[tuple[object, ...]],
+    roots: Sequence[tuple[str, int]],
+    chain_depth: int,
+    root_names: Sequence[str],
+    sized_hint: int | None = None,
+    growth: int = ...,
+    iter_depth: int = ...,
+) -> NativeScanTokenDict: ...
+def native_algebra_derive_scan_chunk(
+    corrects: bool,
+    values_read: bool,
+    apart: int,
+    across: bool,
+    before: bool,
+    erased: bool,
+    tokens: int,
+    keys: int,
+    values: int,
+    decay_keys: int,
+    readout_stride: int,
+    target: object,
+    schedule: str,
+    precision_names: Sequence[str],
+    asks_default: bool,
+    dot_arith: tuple[bool, int, int, int] | None,
+    nodes: Sequence[tuple[object, ...]],
+    seeds: Sequence[tuple[object, ...]],
+    roots: Sequence[tuple[str, int]],
+    root_depth: int,
+    dot_tpu_preset: str | None = None,
+    growth: int = ...,
+    iter_depth: int = ...,
+    checked: bool = False,
+    exact_step_budget: int = ...,
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+    verdict_writable_dir: str | None = None,
+    verdict_fallback_dirs: Sequence[str] = ...,
+) -> NativeScanChunkDict: ...

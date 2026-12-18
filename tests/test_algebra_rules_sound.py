@@ -18,7 +18,7 @@ from reference_error import assert_as_exact
 from sympy.core.sympify import sympify
 
 import _rime
-from dew._rime.algebra import ProgramBuilder, Term, shape_sexpr
+from dew._rime.algebra import Term, TypedJobBuilder, func_id, rel_id
 from dew.algebra import engine, rules, terms
 
 _TERM_METHOD = {op: name for name, op in Term._CONSTRUCTOR_OPS.items()}
@@ -611,20 +611,16 @@ def _mode_power(params) -> int:
 def _shape_fact(matched, conditions, actions):
     if matched is None:
         # A value is a matrix exactly when the array has two axes.
-        header = _rime.algebra_term_header([])
+        matrix_rel = rel_id("matrix")
         for shape in SHAPES:
-            session = _rime.RimeEGraph(header)
-            try:
-                builder = ProgramBuilder()
+            with _rime.RimeNativeSession() as session:
+                builder = TypedJobBuilder()
                 term = terms.Term.leaf(0)
-                builder.emit_set("shape", (term,), shape_sexpr(shape))
-                session.run(builder.build())
-                session.run("(run-schedule (saturate rs_facts))")
-                assert session.check(f"(matrix {builder.handle_of(term)})") == (
-                    np.ones(shape).ndim == 2
-                ), shape
-            finally:
-                session.close()
+                h = builder.bind(term)
+                builder.emit_set("shape", (term,), tuple(shape))
+                session.ingest_delta(*builder.take_delta())
+                session.saturate_term([], 1, 1)
+                assert session.check_rel(matrix_rel, [h]) == (np.ones(shape).ndim == 2), shape
         return
     proven = False
     for evaluated, value in _instantiations(matched, conditions, symbolic=False):
@@ -661,9 +657,9 @@ def _dtypes(dtype):
     with jax.enable_x64(new_val=True):
         region = terms.region(jax.make_jaxpr(layer)(jax.ShapeDtypeStruct((4, 8), dtype),
                                                     jax.ShapeDtypeStruct((8, 4), dtype)))
-    session = _rime.RimeEGraph(_rime.algebra_term_header([]))
-    try:
-        builder = ProgramBuilder()
+    dtype_func = func_id("dtype")
+    with _rime.RimeNativeSession() as session:
+        builder = TypedJobBuilder()
         for term, _ in region.shapes:
             builder.bind(term)
             if terms.key(term) in region.literal_keys or terms.args_of(term, terms.Term.leaf) is not None:
@@ -673,17 +669,17 @@ def _dtypes(dtype):
                 kind, args, rhs = fact
                 if kind == "rel":
                     builder.emit_relation(str(args[0]), *args[1:])
-                else:
+                elif rhs is not None:
                     builder.emit_set(str(args[0]), args[1:], rhs)
-        session.run(builder.build())
-        session.run("(run-schedule (saturate rs_facts))")
+        session.ingest_delta(*builder.take_delta())
+        session.saturate_term([], 1, 1)
         for term, _ in region.shapes:
             expected = np.dtype(region.dtypes[terms.key(term)]).name
-            assert session.check(f'(= (dtype {builder.handle_of(term)}) "{expected}")'), (
+            h = builder.handle_of(term)
+            assert h is not None
+            assert session.lookup_str(dtype_func, [h]) == expected, (
                 dtype, term, expected,
             )
-    finally:
-        session.close()
 
 
 def _magnitude(action: dict, evaluated, matched, conditions):

@@ -15,7 +15,7 @@ from process_support import fresh
 from reference_error import assert_as_exact
 
 from dew.nn import norms
-from dew.nn.kernels import formats, fused_gemm, gemm, generation
+from dew.nn.kernels import formats, fused_gemm, gemm, gemm_route, generation
 from dew.nn.kernels.templates.gemm import Gather
 from dew.nn.numerics import ACCURATE
 
@@ -93,6 +93,30 @@ print(json.dumps(_regions_told()))
 
 
 @COMPILES_ON_CPU
+def test_a_hooked_launchs_residency_is_judged_against_the_bare_products_mosaic_tile_whatever_it_takes():
+    """The bare product a hooked launch's residency is judged against (`fused_gemm.unhooked_facts`, which a
+    fused product's weighing reads) weighs its Mosaic binding's tile where the bare call takes XLA's launch
+    (an H100's call so chosen), so a hooked Mosaic tile of fewer programs is refused
+    (`fused_gemm.hooked_resident`), never passed for want of the bare one's."""
+    import dataclasses
+
+    from dew.nn.kernels import grouped_matmul
+
+    x, w = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((128, 256), jnp.bfloat16)
+
+    def bare():
+        jax.eval_shape(lambda x, w: gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True), x, w)
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="xla"):
+        (plain,) = fused_gemm.unhooked_facts(bare)[-1:]
+    assert plain.kernel == "xla" and plain.mosaic is not None, plain
+    # A bare tile of one more program a multiprocessor than the hooked one's, on its bundle.
+    more = plain._replace(mosaic=dataclasses.replace(plain.mosaic, programs=plain.mosaic.programs + 1))
+    hooked = [grouped_matmul.Weighed("mosaic", plain.mosaic, plain.tokens)]
+    assert not fused_gemm.hooked_resident(hooked, lambda: [more])
+    assert fused_gemm.hooked_resident(hooked, lambda: [plain])
+
+
 def test_a_fused_regions_launches_are_lowered_by_lowering_workers(tmp_path):
     """Six fused regions certified beside their trace on a compile-only sm90 (`_regions_told`), in two runs of
     one tree over one compilation cache, beside which each keeps its verdicts: in each, each launch past a
@@ -114,16 +138,16 @@ def test_a_fused_regions_launches_are_lowered_by_lowering_workers(tmp_path):
 
 @COMPILES_ON_CPU
 def test_a_dense_launch_is_priced_and_routed_on_a_compile_only_gpu():
-    """`fused_gemm.launch_seconds` and `gemm.side_by_side` ask of a dense product's launch by its operands'
-    and its group sizes' shapes alone (`gemm_route.DENSE_SIZES`), so a process on a compile-only GPU (an
-    AOT plan's, a composed step's fit search) prices and routes it: its sizes had been an array, which a
+    """`fused_gemm.launch_seconds` and `gemm_route.side_by_side` ask of a dense product's launch by its
+    operands' and its group sizes' shapes alone (`gemm_route.DENSE_SIZES`), so a process on a compile-only GPU
+    (an AOT plan's, a composed step's fit search) prices and routes it: its sizes had been an array, which a
     compile-only client cannot make."""
     bf16 = jnp.dtype(jnp.bfloat16)
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=bf16)
     with generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0]):
         seconds = fused_gemm.launch_seconds(4096, 1024, 2048, bf16, None, paired=False, epilogue=None,
                                             out_dtypes=(bf16,), target=generation.gpu_target())
-        gemm.side_by_side(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None, whole=True)
+        gemm_route.side_by_side(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None, whole=True)
     assert seconds is not None and seconds > 0, seconds
 
 

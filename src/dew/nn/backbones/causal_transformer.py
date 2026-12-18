@@ -35,8 +35,8 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew._records import JSON, NUMBERS, ROUNDS, RUNS, TRAINS
-from dew.batch import COORDINATES_FIELD, Variables, merge
-from dew.layout import Coordinates, prefix_sum, real_slots, token_coordinates, with_validity
+from dew.batch import Variables, merge
+from dew.layout import Coordinates, cached_coordinates, prefix_sum, token_coordinates
 from dew.nn.continuum import (
     HeadTerms,
     Levels,
@@ -51,7 +51,7 @@ from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
 from ..attention_residuals import AttentionResiduals, shifted_input
-from ..block_draft import BlockDrafter, MarkovBlockDraft
+from ..block_draft import BlockDrafter, MarkovBlockDraft, fewest_passes
 from ..cross_attention import CrossBlocks, crossed_flops
 from ..cross_pass import CrossPass, message_modules
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
@@ -119,16 +119,8 @@ from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_coll
 from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
-from .looping import (
-    gathered_reads,
-    gathered_span,
-    loop_gathers,
-    refined,
-    residual_reads,
-    run_loop,
-    summed_reads,
-    walks_fixed,
-)
+from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
+from .looping import refined, residual_reads, run_loop, walks_fixed
 
 _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
@@ -402,6 +394,10 @@ class CausalTransformer(LinearProducts):
     """The residual streams of the prediction depths. None gives the depths
     plain residuals and normalized trunk inputs. Setting it opts the depth into
     streams, separately from the trunk's `hyper_connections`."""
+    mtp_final_norm: bool = True
+    """Whether each prediction depth norms its output before the shared head
+    (`MTPBlock.normed`), apart from the trunk's `final_norm`: Qwen4-Exp's
+    depth, as its trunk, holds none."""
     altup: AltUp | None = None             # Gemma 3n's residual copies (`dew.nn.gemma3n`); None disables
     laurel_rank: int | None = None         # Gemma 3n's learned augmented residual; None disables
     hyper_connections: HyperConnections | None = None  # mHC's stack of residual streams; None disables
@@ -601,6 +597,14 @@ class CausalTransformer(LinearProducts):
         if mixture is None:
             return ()
         return tuple(range(self.num_layers)) if mixture.layers is None else mixture.layers
+
+    def reads_rows(self, layers: tuple[int, int]) -> bool:
+        """Whether a layer of `layers` ([first, end)) may compute a token from tokens of its row beyond its
+        own document (`dew.nn.protocols.ReadsRows`): a routed one whose mixture bounds each expert's slots by
+        the row's tokens routed before each (`Mixture.capacity_factor`)."""
+        first, end = layers
+        return (self.mixture is not None and self.mixture.capacity_factor is not None
+                and any(first <= layer < end for layer in self.sparse_layers))
 
     @property
     def sharing_layers(self) -> tuple[int, ...]:
@@ -1342,9 +1346,13 @@ class CausalTransformer(LinearProducts):
         return self.dspark is not None or self.block_draft is not None
 
     @property
-    def drafts_by_visits(self) -> bool:
-        """Whether its block drafter reads the target's visits in order (`block_draft`; `BlockDrafting`)."""
-        return self.block_draft is not None
+    def drafted_passes(self) -> int:
+        """The fewest passes of its loop whose forward records every visit its block drafter's taps name
+        (`block_draft.fewest_passes`), one where it loops none or drafts by no visits (`BlockDrafting`)."""
+        if self.block_draft is None or self.loop is None:
+            return 1
+        loop, layers = self.loop, self.num_layers
+        return fewest_passes(self.block_draft, self.visits(), lambda layer: loop.repeats(layer, layers))
 
     @nn.nowrap
     def visits(self) -> tuple[int, ...]:
@@ -1530,12 +1538,10 @@ class CausalTransformer(LinearProducts):
                   whole_blocks: bool = False, progress: Progress | None = None):
         """What the stack reads of a call (`hidden_and_mtp_inputs`, `refined`): its input `x`, the layers' own
         inputs and the attention's metadata, each built from the call's inputs as the forward builds them."""
-        if decode and coordinates is not None and coordinates.segments is not None:
-            # A cache keeps a laid-out row's real tokens alone (`real_slots`), however many documents its
-            # bound states (a chunk of one document padded by segment 0 among them): its padding writes no
-            # key and moves no recurrent state, its documents' starts counted over its real tokens.
-            laid = {COORDINATES_FIELD: coordinates}
-            coordinates = with_validity(laid, real_slots(laid, tokens.shape[:2]))[COORDINATES_FIELD]
+        if decode:
+            # A cache keeps a laid-out row's real tokens alone, however many documents its bound states (a
+            # chunk of one document padded by segment 0 among them), its documents' starts counted over them.
+            coordinates = cached_coordinates(coordinates, tokens.shape[:2])
         attention_metadata = call_metadata(
             self, tokens, decode, image_groups, block_groups, rotary_positions, attention_pairwise_mask,
             attention_key_positions, attention_key_runs, media_mask, admitted, coordinates, conditioning,
@@ -1994,19 +2000,21 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def gathered_span(self) -> tuple[int, int]:
-        """`LoopGathering.gathered_span`: its loop's (`looping.gathered_span`)."""
+        """`LoopGathering.gathered_span`: its loop's (`loop_gathering.gathered_span`)."""
         return gathered_span(self._one_block_loop(), self.num_layers)
 
     @nn.nowrap
     def gathered_reads(self, path: tuple[str, ...], ndim: int) -> bool:
-        """`LoopGathering.gathered_reads`: as its passes gather (`looping.gathered_reads`), but what they read
+        """`LoopGathering.gathered_reads`: as its passes gather (`loop_gathering.gathered_reads`), but what
+        they read
         where it lies (`reads_in_place`)."""
         return gathered_reads(self._one_block_loop(), self.gathered_span(), path) and not self.reads_in_place(
             path, ndim)
 
     @nn.nowrap
     def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:
-        """`LoopGathering.summed_reads`: as its passes sum (`looping.summed_reads`), never a table its layer
+        """`LoopGathering.summed_reads`: as its passes sum (`loop_gathering.summed_reads`), never a table its
+        layer
         looks rows up in (`sharding.looked_up`)."""
         return (summed_reads(self._one_block_loop(), self.gathered_span(), path, ndim)
                 and not self.reads_in_place(path, ndim))

@@ -29,6 +29,7 @@ from dew.layout import coordinates, real_slots
 from dew.lora import adapter_names
 from dew.mesh import logical_spec
 from dew.nn.attention_blocks import CROSS_KEY, CROSS_VALUE
+from dew.nn.block_draft import CheckedPasses
 from dew.nn.cross_attention import CROSS_CACHE
 from dew.nn.inputs import Admitted, ModelInputs, default_placement
 from dew.nn.kernels.options import (
@@ -69,6 +70,7 @@ from dew.sampling.text import (
     decode_ops,
     drafting_depths,
     empty_cache,
+    passes_floor,
     prefill_state,
     rounding_keys,
 )
@@ -207,13 +209,15 @@ def rows_prefilled(model: nn.Module, params: Variables, pad_id: int, admission: 
     ops = decode_ops(narrow, params, pad_id, drafting_depths(model, plan), progress)
     rounding = rounding_keys(jax.random.wrap_key_data(admission.keys, impl=prng))
     return prefill_state(narrow, params, admission.prompts, ops, rounding=rounding, progress=progress,
-                         adapters=_rows_of(model, admission), passes=_counts(admission, counted))
+                         adapters=_rows_of(model, admission),
+                         passes=_checked(model, plan, admission.passes) if counted else None)
 
 
-def _counts(admission: Admission, counted: bool) -> jax.Array | None:
-    """The admitted rows' counts of a looped model's passes where a step runs each at its own
-    (`Dense.counted`), else None: every pass."""
-    return admission.passes if counted else None
+def _checked(model: nn.Module, plan: Speculative | None, counts: jax.Array) -> CheckedPasses:
+    """The rows' `counts` of a looped model's passes where a step runs each at its own (`Dense.counted`):
+    each its request's, the server's checked no fewer than a decode under `plan` runs (`passes_floor`,
+    `Server._own_passes`), or the loop's own."""
+    return CheckedPasses(counts, passes_floor(model, plan)[0])
 
 
 def admitted_types(model: nn.Module, params: Variables, pad_id: int, admission: Admission,
@@ -440,8 +444,9 @@ class Paged:
             state.decoder.cache, allocated, admission.cursors, tables=admission.tables,
             rows=lambda path, leaf: _taken(leaf, admission.slots, self.groups, row_axis(path)))
         ops = decode_ops(model, params, pad_id, drafting_depths(model, self.plan), progress)
+        counts = _checked(model, self.plan, admission.passes) if self.counted else None
         fresh, real = prefill_state(model, params, admission.prompts, ops, cache=cache, progress=progress,
-                                    adapters=adapters, passes=_counts(admission, self.counted))
+                                    adapters=adapters, passes=counts)
 
         def merged(path: tuple[jax.tree_util.KeyEntry, ...], resident: jax.Array,
                    updated: jax.Array) -> jax.Array:
@@ -571,8 +576,8 @@ def _mixed_step(model: nn.Module, params: Variables, pad_id: int, placement: Pla
     fields = admission.prompts.token_fields
     # Each row's count of a looped model's passes where the step runs them (`Dense.counted`), an admitted
     # row's its request's: each token at its row's (`loop_window.counted_passes`).
-    counts = (None if decoder.passes is None
-              else decoder.passes.at[admission.slots].set(admission.passes, mode="drop"))
+    counts = (None if decoder.passes is None else jax.tree.map(
+        lambda held: held.at[admission.slots].set(admission.passes, mode="drop"), decoder.passes))
 
     def grouped(name: str) -> jax.Array | None:
         """The pieces' tokens' `name` groups (`kv_cache.GROUPS`, image or block) where they carry them, -1 at
@@ -637,7 +642,7 @@ def split_donated(state: Slots) -> tuple[Slots, Slots]:
             jax.tree.map(lambda leaf: None if matrix(leaf) else leaf, state))
 
 
-def _with_counts(state: Slots, counts: jax.Array | None) -> Slots:
+def _with_counts(state: Slots, counts: CheckedPasses | None) -> Slots:
     """`state` with `counts` its decoder state's rows' counts of a looped model's passes
     (`DecoderState.passes`)."""
     return dataclasses.replace(state, decoder=dataclasses.replace(state.decoder, passes=counts))
@@ -671,7 +676,7 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
         def iterated(state: Slots, admission: Admission | None) -> tuple[Slots, Draws]:
             # Each row's count on its decoder state for the iteration's forwards where they run it
             # (`DecoderState.passes`), its slot's (`Slots.passes`) between iterations.
-            counts = state.passes if placement.counted else None
+            counts = _checked(model, placement.plan, state.passes) if placement.counted else None
             state, draws = _advanced(model, params, pad_id, placement, _with_counts(state, counts), admission,
                                      transforms, stopping, grammar, progress, head)
             return _with_counts(state, None), draws

@@ -30,6 +30,7 @@ import numpy as np
 
 from dew.nn import derivatives, float_bits
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
+from dew.nn.kernels import generation
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
 from dew.nn.kernels.templates.product import Blocks, Descending, Exact, Support, Transposed
@@ -372,15 +373,17 @@ LEFT_CHUNK = 8
 
 
 def _remembered_left(entered, cotangent, issue: Issue, name: str, shape: tuple[int, ...]):
-    """`cotangent @ entered^T`, the readout's gradient in its decayed operand: over the read width in pieces
-    of LEFT_CHUNK, each piece's product issued and the pieces summed rounded once (`compensated_sum`), so
-    its rounding is a piece's whatever order a backend's product sums in, not XLA:CPU's order over the whole
+    """`cotangent @ entered^T`, the readout's gradient in its decayed operand: under the fast forms one
+    product issued; under the accurate forms (`generation.exact_sums`) over the read width in pieces of
+    LEFT_CHUNK, each piece's product issued and the pieces summed rounded once (`compensated_sum`), so its
+    rounding is a piece's whatever order a backend's product sums in, not XLA:CPU's order over the whole
     width, which loses C's gradient under deep decays (row 4543). Summed back to the decayed operand's
     `shape` where `entered`'s batch axes broadcast it (`unbroadcast`)."""
     width = entered.shape[-1]
-    pieces = [issue(name, cotangent[..., start:start + LEFT_CHUNK],
-                    jnp.swapaxes(entered[..., start:start + LEFT_CHUNK], -1, -2))
-              for start in range(0, width, LEFT_CHUNK)]
+    piece = LEFT_CHUNK if generation.exact_sums() else width
+    pieces = [issue(name, cotangent[..., start:start + piece],
+                    jnp.swapaxes(entered[..., start:start + piece], -1, -2))
+              for start in range(0, width, piece)]
     left = pieces[0] if len(pieces) == 1 else compensated_sum(jnp.stack(pieces), (0,))
     return left if left.shape == shape else unbroadcast(left, shape)
 
@@ -1305,15 +1308,19 @@ def key_scores_back(scores: Tile, out_grads: TileLoad, corrected: TileLoad, bloc
 
 
 def key_reverse_carried(grad: list, keys: TileLoad, weights: TileLoad | None, queries: TileLoad,
-                        out_grad: Tile, local, kept: list, dtype, issue: Issue) -> tuple[list, jax.Array]:
+                        out_grad: Tile, local, kept: list, dtype, issue: Issue,
+                        emit: Callable[[int, jax.Array], None] | None = None) -> tuple[list, jax.Array]:
     """One chunk of the memory's reverse recurrence under a decay a key dimension (fla's dhu with its gated
     keys): `reverse_carried`'s, its keys already gated to the chunk's end (`key_decayed_write`'s) and its
     queries to its start and scaled (`key_gated`'s), so neither product takes a row's decay: the corrected
-    values' gradient `dv = k grad + local` ('values_dv') and the memory entered's, each key slice decayed by
-    its rows' decays across the chunk `kept[i]` `[K_i, 1]`, `grad kept + q^T do - w^T dv` ('reads' on the
-    output's gradient as it is, 'weights_dv' on `dv` cast to `dtype`)."""
+    values' gradient `dv = k grad + local` ('values_dv'), to `emit(0, dv)` as it is formed where given, and
+    the memory entered's, each key slice decayed by its rows' decays across the chunk `kept[i]` `[K_i, 1]`,
+    `grad kept + q^T do - w^T dv` ('reads' on the output's gradient as it is, 'weights_dv' on `dv` cast to
+    `dtype`)."""
     dv = functools.reduce(jnp.add, (issue("values_dv", keys(i), part.astype(dtype))
                                     for i, part in enumerate(grad))) + local
+    if emit is not None:
+        emit(0, dv)
 
     def slice_entered(i, part):
         entered = part * kept[i] + issue("reads", queries(i).T, out_grad)

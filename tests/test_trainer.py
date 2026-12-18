@@ -117,6 +117,35 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
     assert any(name.startswith("val/") for name in names), sorted(names)
 
 
+@pytest.mark.parametrize(("tuned", "short"), [(True, False), (True, True), (False, False)],
+                         ids=["tuned", "tuned landing short", "warmed"])
+def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(tmp_path, tuned, short):
+    """A run whose validation programs no warm compiled beside training (its kernels tuned) lands a whole
+    save of its step before its first evaluation compiles them on the live path, though no checkpoint is due
+    there, and a later evaluation of the suites it compiled at that rung compiles nothing: a failing compile
+    then loses no training (row 17535: an 8 x B300 run's first evaluation ran out of memory with only its
+    unsaved steps behind it). Where that save landed short of room (`Landing`), the evaluation is not run,
+    and the next one lands its own first. A run its warm compiled them for compiles none midway. What had
+    committed is read as each compile traces its scoring (`_validation_report`)."""
+    from room_support import Landing
+
+    checkpoints = Landing(str(tmp_path / "run"), {2} if short else set(), keep=10)
+    landed: set[tuple[int, ...]] = set()
+
+    class Landed(Regression):
+        def _validation_report(self, variables, batch, step, *, loss, evaluate):
+            landed.add(tuple(checkpoints.committed()))
+            return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+    trainer = Trainer(Landed(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
+                      advanced=dataclasses.replace(LOOSE, tune_kernels=tuned))
+    trainer.fit(dataset(val=val_batches(3)), steps=5, eval_every=2, checkpoint_every=5)
+    # The warm's and the midway evaluations' traces; the final evaluation's follows the run's last save, 5.
+    # Each scored step is saved after its evaluation as its keep's candidate, as any run's is.
+    midway = {committed for committed in landed if 5 not in committed}
+    assert midway == ({(4,)} if short else {(2,)} if tuned else {()}), landed
+
+
 class RowMeanRegression(Regression):
     """`Regression` whose loss is a mean over the batch's real rows (`Objective.row_mean`), which adds across
     a batch's parts as across a step's microbatches."""
@@ -215,19 +244,23 @@ class Halted(BaseException):
 
 
 def test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_the_halt():
-    """A run that goes on past a failed evaluation (`evaluation_faults="continue"`), whose validation reads
-    its first batch (the admission's warm-up) and whose live scoring then fails to read and is halted as
-    its read closes (an interrupt at the close): the halt ends the run at that evaluation, the read's failure
-    noted on it, and no update follows it, never a note on the recoverable failure the run trains past
-    (`_close_source`, `Evaluator.survived`; rows 17339, 17358)."""
-    reads = itertools.count()
+    """A run that goes on past a failed evaluation (`evaluation_faults="continue"`), whose validation the
+    admission reads whole (its warm-up's batches, before the first step), and whose live scoring at its
+    second step's evaluation then fails to read and is halted as its read closes (an interrupt at the close):
+    the halt ends the run at that evaluation, the read's failure noted on it, and no update follows it, never
+    a note on the recoverable failure the run trains past (`_close_source`, `Evaluator.survived`; rows 17339,
+    17358; row 17462: the witness failed at the admission's second read, before any step, its trace empty)."""
+    opened = itertools.count()
     unreadable = "a validation batch this run cannot read"
 
     class Halting(Counting):
-        failed = False
+        def __init__(self):
+            super().__init__()
+            # The admission's read the first opened; each later one live scoring's.
+            self.live, self.failed = next(opened) > 0, False
 
         def __next__(self):
-            if next(reads):
+            if self.live:
                 self.failed = True
                 raise RuntimeError(unreadable)
             return super().__next__()
@@ -238,9 +271,10 @@ def test_a_run_whose_validation_fails_and_is_halted_closing_its_read_stops_on_th
 
     tracker = RecordingTracker()
     with pytest.raises(Halted) as halted:
-        make_trainer(tracker=tracker).fit(dataset(val=Halting), steps=4, log_every=1, eval_every=1)
+        make_trainer(tracker=tracker).fit(dataset(val=Halting), steps=4, log_every=1, eval_every=2)
     assert any(unreadable in note for note in getattr(halted.value, "__notes__", ()))
-    assert all(step <= 1 for step, _ in tracker.scalars), tracker.scalars
+    logged = {step for step, _ in tracker.scalars}
+    assert 1 in logged and max(logged) <= 2, tracker.scalars
 
 
 class FailingWarm(Regression):
