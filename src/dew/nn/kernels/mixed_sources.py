@@ -66,7 +66,9 @@ def _taken(sources, parts_read) -> tuple[list, tuple, jax.Array | None]:
     for source in sources:
         if isinstance(source, Partial):
             state = parts_read[at][0]
-            values.append(state - parts_read[at + 1][0])
+            # The difference rounded to the stream's dtype, as a stream's offset is wherever it is formed
+            # (a watched read's `stream - opened`): one precision whichever path reads it.
+            values.append((state - parts_read[at + 1][0]).astype(source.state.dtype).astype(jnp.float32))
             at += 2
         else:
             values.append(parts_read[at][0])
@@ -75,9 +77,10 @@ def _taken(sources, parts_read) -> tuple[list, tuple, jax.Array | None]:
 
 
 def _whole(source) -> jax.Array:
-    """A source whole, in at least float32: a `Partial`'s difference formed as its walks form it."""
+    """A source whole, in at least float32: a `Partial`'s difference in its stream's dtype, as its walks form
+    it."""
     if isinstance(source, Partial):
-        return _wide(source.state) - _wide(source.anchor)
+        return _wide(source.state - source.anchor)
     return _wide(source)
 
 
@@ -99,8 +102,8 @@ class _Read:
     shifted: bool = False
     """Whether the read hands on its last source's (a `Partial`'s) state shifted by the departure."""
     dtype: jnp.dtype = _FLOAT32
-    """Its outputs' dtype: the partial source's state's where it hands on the stream or the adapters read
-    its stream, else float32."""
+    """Its outputs' dtype: the partial source's state's where it hands on the shifted stream (the stream's
+    own, rounded once), else float32 (a departure and the adapters' stream, as every read's)."""
 
     @property
     def factor(self) -> float:
@@ -135,7 +138,8 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     takes where zero. `axes`: the sources' logical axes, which place their rows on a mesh where an automatic
     axis splits them (`norm_swiglu.whole_rows`). The last of `values` may be a `Partial`, formed where the
     walks read it; with it, `shifted` hands on its state plus the departure (in place of the departure), and
-    the outputs are in its state's dtype where `shifted` or `stream`, each rounded once."""
+    its shifted stream in its state's dtype, rounded once; its departure and stream in float32, as any
+    read's."""
     if kind not in KINDS:
         raise ValueError(f"a read is one of {KINDS}, not {kind!r}")
     if (kind == "anchored") != (bias is not None and bias.ndim == 3):
@@ -189,7 +193,7 @@ def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: f
     wide = jnp.promote_types(leaf.dtype, jnp.float32)
     weights, per = _row_weights(at.astype(wide), lead, queries.shape[0])
     partial = values[-1] if isinstance(values[-1], Partial) else None
-    dtype = jnp.dtype(partial.state.dtype if partial is not None and (shifted or stream) else wide)
+    dtype = jnp.dtype(partial.state.dtype if partial is not None and shifted else wide)
     read = _Read(kind, n, queries.shape[0], width, per, eps, scaled, stream, interpret, shifted, dtype)
     # Every table in the sources' float32 or wider dtype (a float64 truth's own).
     operands = _Operands(sources, weights, queries.astype(wide), starts.astype(wide).reshape(1, n),
@@ -393,6 +397,33 @@ def _sums(read: _Read, sources, rests: Callable[[_Tile], tuple], weights, querie
     return tiles, found
 
 
+class _Roles(NamedTuple):
+    """A forward tile's place among the read's tiles (`_walked_forward`): whether it adds to the fp32 sum of
+    the tiles before it (`prior`), weighs the stream (`streams`, a first table-row tile's) adding to the
+    stream's sum before it (`prior_stream`), and rounds the read's sum or the stream's (`last`,
+    `last_stream`: the tile holding the last source, and the last table rows where the read reads them)."""
+
+    prior: bool
+    streams: bool
+    prior_stream: bool
+    last: bool
+    last_stream: bool
+
+    @classmethod
+    def of(cls, read: _Read, tile: _Tile) -> "_Roles":
+        streams = read.stream and tile.first
+        whole = tile.sources.stop == read.n
+        return cls(prior=tile.sources.start > 0 or (read.anchored and not tile.first), streams=streams,
+                   prior_stream=streams and tile.sources.start > 0,
+                   last=whole and (not read.anchored or tile.rows.stop == read.r),
+                   last_stream=streams and whole)
+
+    @classmethod
+    def most(cls, read: _Read) -> "_Roles":
+        """The most a tile reads beside its sources: a later tile's, both sums chained."""
+        return cls(prior=True, streams=read.stream, prior_stream=read.stream, last=False, last_stream=False)
+
+
 def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
     def counts(tile: _Tile) -> tuple:
         return ("squares", "dots") if tile.first else ("dots",)
@@ -407,47 +438,40 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
     scores, _ = _scores(read, dots, squares, weights, known, valid)
     shares = _shares(read, scores, valid)
 
-    partial = sources[-1] if isinstance(sources[-1], Partial) else None
-
-    def extras(tile: _Tile) -> int:
-        # Past its sources' reads, at most: the read's fp32 sum before it, the stream's, and the state it
-        # shifts where it reads no partial source.
-        return 2 + int(read.shifted and tile.sources.stop < read.n)
-
-    def walk_of(tile: _Tile) -> rows.ColumnWalk:
+    def walk_of(tile: _Tile, roles: "_Roles") -> rows.ColumnWalk:
+        """A tile's walk: its sources' reads, the fp32 sums of the tiles before it it adds to (`roles`), its
+        tables, and its outputs (the read's, the stream's where it weighs it), rounded where it is the
+        last."""
         size, table = len(tile.sources), len(tile.rows)
-        return rows.ColumnWalk(rowed=(1,) * (len(_rowed(sources[tile.span])) + extras(tile)),
-                               scalars=(table, size, size), tables=(table * size,) if read.anchored else (),
-                               outputs=((1, jnp.float32),) * (1 + read.stream), sums=0, accumulated=(),
-                               held=1 if read.anchored else 0)
+        return rows.ColumnWalk(
+            rowed=(1,) * (len(_rowed(sources[tile.span])) + roles.prior + roles.prior_stream),
+            scalars=(table, size, size), tables=(table * size,) if read.anchored else (),
+            outputs=((1, read.dtype if roles.last else jnp.float32),
+                     *(((1, read.dtype if roles.last_stream else jnp.float32),)
+                       if roles.streams else ())),
+            sums=0, accumulated=(), held=1 if read.anchored else 0)
 
-    # A mixture's walk reads no table: its one share of the rows, the first.
-    tiles = [tile for tile in _tiles(read, walk_of) if tile.first or read.anchored]
-    last_stream = max((k for k, tile in enumerate(tiles) if tile.first), default=-1) if read.stream else -1
+    # Tiles sized for the most a tile reads (a later one's chained sums), each walked at its own roles.
+    tiles = [tile for tile in _tiles(read, lambda tile: walk_of(tile, _Roles.most(read)))
+             if tile.first or read.anchored]
     mixed: jax.Array | None = None
     streamed: jax.Array | None = None
-    for k, tile in enumerate(tiles):
-        # Each tile adds its share to the fp32 sum of the tiles before it; the last rounds it once (and, with
-        # `shifted`, adds the partial source's state first).
-        last = k == len(tiles) - 1
-        streams = read.stream and tile.first
-        state_read = read.shifted and last and tile.sources.stop < read.n
-        prior, prior_stream = mixed is not None, streams and streamed is not None
-        chained = (*((mixed,) if mixed is not None else ()),
-                   *((streamed,) if streams and streamed is not None else ()),
-                   *((partial.state,) if state_read and partial is not None else ()))
+    for tile in tiles:
+        # Each tile adds its share to the fp32 sum of the tiles before it; the last (which holds the last
+        # source, a `Partial` among them) rounds it once, with `shifted` its state added first.
+        roles = _Roles.of(read, tile)
+        last, streams, prior, prior_stream = roles.last, roles.streams, roles.prior, roles.prior_stream
+        chained = (*((mixed,) if prior and mixed is not None else ()),
+                   *((streamed,) if prior_stream and streamed is not None else ()))
 
         def body(parts_read, scalars, table_tiles, tile: _Tile = tile, last: bool = last,
-                 streams: bool = streams, state_read: bool = state_read, prior: bool = prior,
-                 prior_stream: bool = prior_stream) -> tuple:
+                 streams: bool = streams, prior: bool = prior, prior_stream: bool = prior_stream) -> tuple:
             count = len(tile.sources)
             values, rest, state = _taken(sources[tile.span], parts_read)
             rest = [operand[0] for operand in rest]
             weights_row, shares_row, omega = scalars
             out = rest.pop(0) if prior else 0.0
             stream_before = rest.pop(0) if prior_stream else None
-            if state_read:
-                state = rest.pop(0)
             for j, v in enumerate(values):
                 # A tile's share of `(alpha (omega + beta) - omega) v`: its table rows' bias, and the rest
                 # its first's.
@@ -466,14 +490,7 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
             return ((out,), (weighed if stream_before is None else stream_before + weighed,)), (), ()
 
         held = (weights[:, tile.table], shares[:, tile.span], starts[:, tile.span])
-        size = len(tile.sources)
-        walk = rows.ColumnWalk(rowed=(1,) * (len(_rowed(sources[tile.span])) + len(chained)),
-                               scalars=(len(tile.rows), size, size),
-                               tables=(len(tile.rows) * size,) if read.anchored else (),
-                               outputs=((1, read.dtype if last else jnp.float32),
-                                        *(((1, read.dtype if k == last_stream else jnp.float32),)
-                                          if streams else ())),
-                               sums=0, accumulated=(), held=1 if read.anchored else 0)
+        walk = walk_of(tile, roles)
         outs, _, _ = rows.column_walk((*_rowed(sources[tile.span]), *chained), held,
                                       _tables(read, queries, bias, tile, query=False), body, walk,
                                       width=read.width, name=f"mixed_{read.kind}", interpret=read.interpret)
