@@ -1735,10 +1735,11 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
                        implementation)
     order = formed_rows.ordered(at, len(formed.sides))
     count = len(order)
-    if kernel == 'xla' and explicit_spec(formed.sides[at].value) is None:
+    if kernel == 'xla' and all(explicit_spec(side.value) is None for side in formed.sides):
         # XLA's program partitions itself, whatever places the tokens: no map of whole rows (`_per_shard`),
-        # which a mesh's split of no stated axes leaves none of. It lays the rows flat, which JAX refuses of
-        # a row an Explicit axis splits: there each shard's own rows, as the launch's.
+        # which a mesh's split of no stated axes leaves none of. It lays every side's rows flat as the launch
+        # does (`formed_rows.laid`), which JAX refuses of rows an Explicit axis splits: there each shard's own
+        # rows, as the launch's.
         return _written_statistics(formed, at, table, out, kernel=kernel, interpret=False)
 
     def local(*values):
