@@ -906,6 +906,7 @@ def _adapted_shift(values, starts, at, tables: ReadTables, *, norm_eps: float, s
     from .kernels.adapted_read import shifted as adapted_shifted
     from .pass_rules import over_streams
 
+    assert tables.adapter_a is not None and tables.adapter_b is not None  # an adapted read's (its caller's)
     wide, compute = at_least_fp32(values[0].dtype), values[0].dtype
     shape, width = values[0].shape, values[0].shape[-1]
     shares = _formed_shares(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)

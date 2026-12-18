@@ -655,8 +655,9 @@ def test_a_b300s_adapted_shift_takes_the_template_where_its_sides_fit_and_xla_pa
         hooked = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
                   and each.arguments.arguments["hooks"].epilogue is not None]
         if taken:
-            assert len(hooked) == 1 and hooked[0].family.startswith("tcgen05"), (sources, launches)
-            assert hooked[0].staging is not None and hooked[0].staging[0] == 32, hooked
+            [config] = hooked
+            assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
+            assert config.staging is not None and config.staging[0] == 32, config
         else:
             assert not hooked, (sources, launches)
 

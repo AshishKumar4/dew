@@ -30,7 +30,7 @@ def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array
     `starts` the `n` floats `ω`, `coefficients` `[groups, n, width]` fp32 `c`, each group a batch row's
     tokens, equal in count; None, a read of no bias, every `c` one) and `state` `[tokens, width]`, rounded
     once to its dtype; without a state the departure in fp32."""
-    tokens, width = sources[0].shape
+    tokens = sources[0].shape[0]
     groups = 1 if coefficients is None else coefficients.shape[0]
     sizes = jnp.full((groups,), tokens // groups, jnp.int32)
     matrices = jnp.broadcast_to(matrix.astype(low.dtype), (groups, *matrix.shape))
