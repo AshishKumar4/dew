@@ -27,10 +27,11 @@ def _bucket(count: int, rows: int) -> int:
     return min(size for size in (rows >> shift for shift in range(rows.bit_length())) if size >= count)
 
 
-def _compacting(chances: np.ndarray, devices: int) -> tuple[float, int]:
+def _compacting(chances: np.ndarray, devices: int) -> tuple[float, int] | None:
     """A threshold at which a later pass over the documents of `chances` (`[rows, documents]`, their first
     pass's) not sure at it runs in fewer rows repacked than kept in their own, each device's rows a group,
-    and the rows it runs: each group's first and last documents pairing in one row."""
+    and the rows it runs: each group's first and last documents pairing in one row; None where no threshold
+    does."""
     groups = np.split(np.arange(chances.shape[0]), devices)
 
     def widths(threshold: float) -> tuple[int, int]:
@@ -40,8 +41,8 @@ def _compacting(chances: np.ndarray, devices: int) -> tuple[float, int]:
         return devices * repacked, devices * kept
 
     middles = (float(low + high) / 2 for low, high in itertools.pairwise(np.sort(chances.ravel())))
-    threshold = next(middle for middle in middles if widths(middle)[0] < widths(middle)[1])
-    return threshold, widths(threshold)[0]
+    threshold = next((middle for middle in middles if widths(middle)[0] < widths(middle)[1]), None)
+    return None if threshold is None else (threshold, widths(threshold)[0])
 
 
 @pytest.mark.parametrize("layout", ["documents", "shared", "padded"],
@@ -78,7 +79,9 @@ def test_a_packed_rows_documents_stop_apart_and_loop_on_in_fewer_rows(devices, l
     _, sown = looped.apply(variables, ids, coordinates=packed, mutable=[EXITS])
     first = np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]
     assert np.array_equal(first[:, :DOCUMENT], np.repeat(first[:, :1], DOCUMENT, axis=1))
-    threshold, expected = _compacting(1 / (1 + np.exp(-first[:, ::DOCUMENT])), devices)
+    compacting = _compacting(1 / (1 + np.exp(-first[:, ::DOCUMENT])), devices)
+    assert compacting is not None, first
+    threshold, expected = compacting
     looped = looped.clone(loop=dataclasses.replace(looped.loop, exit_threshold=threshold))
     mesh = MeshSpec(fsdp=devices).build(jax.devices()[:devices])
 
@@ -215,17 +218,26 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
     padded = call.startswith("right padded")
     real = jnp.broadcast_to(jnp.arange(2 * DOCUMENT) % DOCUMENT < DOCUMENT - padded, ids.shape)
     padding = {"valid": real, "right_padded": True} if padded else {}
-    drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=coordinates(segments=segments,
-                                                                                 max_segments=2, **padding)))
-    gate = np.random.default_rng(0x17682).normal(0, 2.0, (looped.emb_features + 1,))
-    variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
-        "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
-    _, sown = looped.apply(variables, ids, coordinates=coordinates(segments=segments, max_segments=2,
-                                                                   **padding), mutable=[EXITS])
-    # A document loops on while any real token of it is unsure: its least chance to exit at its first pass.
-    chances = 1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]))
-    least = np.where(np.asarray(real), chances, np.inf).reshape(ROWS, 2, DOCUMENT).min(axis=-1)
-    threshold, expected = _compacting(least, 2)
+    packed = coordinates(segments=segments, max_segments=2, **padding)
+    drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=packed))
+
+    def gated(draw: int) -> tuple[dict, tuple[float, int] | None]:
+        # A gate drawn from `draw`, and a threshold its documents' first-pass chances compact at: a document
+        # loops on while any real token of it is unsure, its least chance to exit.
+        gate = np.random.default_rng(draw).normal(0, 2.0, (looped.emb_features + 1,))
+        exit_gate = {"kernel": jnp.asarray(gate[:-1, None], jnp.float32),
+                     "bias": jnp.asarray(gate[-1:], jnp.float32)}
+        variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": exit_gate}}
+        _, sown = looped.apply(variables, ids, coordinates=packed, mutable=[EXITS])
+        chances = 1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]))
+        least = np.where(np.asarray(real), chances, np.inf).reshape(ROWS, 2, DOCUMENT).min(axis=-1)
+        return variables, _compacting(least, 2)
+
+    # The first of the seeded gates whose documents leave a threshold that compacts them.
+    variables, compacting = next(found for found in map(gated, range(0x17682, 0x17682 + 64))
+                                 if found[1] is not None)
+    assert compacting is not None
+    threshold, expected = compacting
     looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=threshold))
     explicit = {"data", "sequence"}
     mesh = jax.make_mesh(tuple(2 if axis in explicit else 1 for axis in MESH_AXES), MESH_AXES,
@@ -236,7 +248,7 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
     # sequence axis.
     placed = jax.device_put(ids, split)
     laid = jax.tree.map(lambda leaf: jax.device_put(leaf, split) if jnp.shape(leaf) == ids.shape else leaf,
-                        coordinates(segments=segments, max_segments=2, **padding))
+                        packed)
 
     def scored(opened):
         def call(values, ids, laid):
