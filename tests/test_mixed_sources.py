@@ -235,6 +235,27 @@ def test_an_adapted_reads_inputs_hold_to_their_float64_truth(kind, valid, lead):
             assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]), kind, scaled=2e-5)
 
 
+@pytest.mark.parametrize("sources", [6, 17], ids=["six sources", "a core read's seventeen"])
+def test_an_adapted_reads_inputs_compile_to_one_unspilled_launch(sources):
+    """An adapted read's operands of its adapters' products (`mixed_sources.adapter_inputs`) over a looped
+    model's bf16 rows of 2048 under a batch row's weights, compiled for a compile-only B300: one row walk
+    (`mixed_anchored_adapted`), its shares noted at each row beside its normalized stream, no thread's
+    registers spilled."""
+    values, at, operands = _operands("anchored", lead=(4, 64), width=2048, sources=sources)
+    specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
+
+    def inputs(*values):
+        return mixed_sources.adapter_inputs(values, at, operands["queries"], starts=operands["starts"],
+                                            bias=operands["bias"], known=operands["known"], norm_eps=1e-6,
+                                            scaled=True, dtype=jnp.bfloat16)
+
+    with generation.assumed("sm103"), refusals.scope():
+        binaries = assembled.binaries(lowered_for(inputs, specs, "sm103").compile())
+    launched = [(b.kernel.split("__")[0], b.registers, b.frame) for b in binaries]
+    assert [name for name, *_ in launched] == ["mixed_anchored_adapted"], launched
+    assert all(not frame for *_, frame in launched), launched
+
+
 def _anchored_step(sources, at, queries, starts, bias, known, axes=None):
     """A looped model's anchored read with its stream and every cotangent of its operands, its rows placed by
     their logical `axes` where given."""
