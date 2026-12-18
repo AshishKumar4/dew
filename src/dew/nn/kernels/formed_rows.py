@@ -93,7 +93,8 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
     read whole on their own axes, as a launch's tiles read them (`Formed.whole`): a stream's parts each
     `[rows, width]`, a value a row a part `[rows, 1]` each (a pair's `tiles[j][k]`), a row's columns as they
     lie, a value a row `[rows, 1]`, `fn` called on a launch's rank-2 tiles, each leading axis past the rows'
-    last mapped outside it (`jax.vmap`). XLA's program of the sides as they lie, merging none of their axes
+    last mapped outside it (`jax.vmap`), and sides of no row axis (one token's `[parts, width]` streams) one
+    row, as a launch lays them. XLA's program of the sides as they lie, merging none of their axes
     (a mesh may split a stream's features apart from its parts, row 17621); `refused(why)` raised where a
     side follows no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's
     parts."""
@@ -117,7 +118,10 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
 
     for _ in lead[:-1]:
         formed = jax.vmap(formed)
-    return formed(*(side.value for side in hook.sides))
+    if lead:
+        return formed(*(side.value for side in hook.sides))
+    # One row, a leading axis of one beside the sides' own placement, dropped from the streams formed.
+    return formed(*(side.value[None] for side in hook.sides))[0]
 
 
 def grouped(kinds: Sequence[str], parts: int, reads: Sequence) -> tuple:

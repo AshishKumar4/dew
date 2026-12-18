@@ -671,9 +671,8 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     arm, the latter too over a mesh splitting the tokens (Auto, no axes stated: XLA's program partitions
     itself, no map of whole rows), chosen or named, and over an Explicit mesh splitting the streams' features,
     named (row 17621: its sides read on their own axes, no stream's parts merged with its split features, the
-    mix handed a launch's rank-2 tiles, each token's weight its own); its consumers' plain output stated by
-    its layout (`formed_rows.Tile`) as by its dtype:
-    the streams bitwise the mix's, the squares within the fp32 reduction bound of float64's; of no tokens,
+    mix handed a launch's rank-2 tiles, each token's weight its own; one token's, no row axis, its one row);
+    its consumers' plain output stated by its layout (`formed_rows.Tile`) as by its dtype: the streams bitwise the mix's, the squares within the fp32 reduction bound of float64's; of no tokens,
     empty streams and squares (XLA's arm, the rows' extents stated, none inferred from an empty row)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -746,6 +745,13 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
         norm_swiglu._collapsed_backward_call(None, pre, scale, mean_square, dy, dread, norm,
                                              formed=Hook(mixed, (Side(out, ("rows", "columns")),)))
     squares = np.sum(np.square(np.asarray(streams, np.float64)), axis=(-2, -1))
+    # One token's streams, no row axis: the mix handed one row's tiles, as a launch lays them.
+    first = (0,) * len(lead)
+    one = Hook(mixed, tuple(Side(side.value[first], side.axes) for side in formed.sides))
+    for each in ("auto", "xla"):
+        written, summed = norm_swiglu.formed_statistics(one, dtype=bf16, implementation=each)
+        np.testing.assert_array_equal(np.asarray(written), np.asarray(streams[first]))
+        assert_fp32_reduction_bound(summed, squares[first], squares[first], terms=parts * width)
     # The write's XLA arm over a mesh splitting the tokens (Auto, no axes stated), as chosen and as named.
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Auto,))
     with jax.set_mesh(mesh):
