@@ -494,12 +494,10 @@ def prefill_state(model: nn.Module, params: Variables, inputs: ModelInputs, ops:
     drawn = logits if selective else logits[rows, slot]
     rotary = flat_field(inputs.token_fields, "rotary_positions")
     logical = jnp.asarray(rotary) if rotary is not None else token_positions(inputs.token_fields)
-    # A drafting decode's rows hold no token they emitted unfed (`DecoderState.pending`), from the start, so
-    # every block's carry holds one structure.
-    pending = jnp.full((batch,), -1, jnp.int32) if ops.depths or ops.record is not None else None
+    # A drafting decode's rows hold no token unfed from the start, which its owner seeds
+    # (`strategies.drafting_state`): an ordinary decode's hold no such leaf.
     state = DecoderState(updated["cache"], drawn, next_position(inputs.token_fields, real),
-                         None if states is None else states[rows, slot], adapters=adapters, passes=passes,
-                         pending=pending)
+                         None if states is None else states[rows, slot], adapters=adapters, passes=passes)
     if rebuild_position(model) is not None:
         # A rebuild replays a row's ids alone (`_rebuilt`), so a prompt's blocks would not reach it.
         if (cache is not None or logical is not None or inputs.conditioning

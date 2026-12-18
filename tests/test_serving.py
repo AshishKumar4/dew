@@ -552,22 +552,32 @@ def test_a_server_that_prefills_on_a_mesh_of_its_own_scores_its_draws_as_a_full_
                            seeds=(PREFILL_MESH_SEEDS,) * 2)
 
 
-@pytest.mark.parametrize("temperature, decode_steps, keys", [(0.0, 1, None), (1.0, 4, None), (1.0, 4, "rbg")],
-                         ids=["greedy", "sampled-four-steps", "sampled-four-steps-rbg"])
-def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, decode_steps, keys):
+@pytest.mark.parametrize("temperature, decode_steps, keys, drafter",
+                         [(0.0, 1, None, "depth"), (1.0, 4, None, "depth"), (1.0, 4, "rbg", "depth"),
+                          (0.0, 1, None, "loop")],
+                         ids=["greedy", "sampled-four-steps", "sampled-four-steps-rbg", "greedy-loop"])
+def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, decode_steps, keys, drafter):
     """A task whose strategy is speculative blocks (`Speculative`) serves them: each iteration every row
-    drafts with the model's prediction depth, verifies and emits a block, rows of different widths and
-    budgets beside one another, seated mid-flight, ending inside a call, and every request draws what its
-    lone task call draws, greedy or sampled, the sampled ones under counter-based row keys too, as the
-    RBG implementation keys them (3617: every row's own stream, whatever slot it sits in, where vmap would
-    draw them all from the first), served outside the context that made RBG the default, as an engine's
-    thread serves it (3943). Speculation over paged or chunked rows is refused by name, and so is a
-    reload with a row running, whose next block would open on the old weights' logits."""
-    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1)
+    drafts with the model's prediction depth, or a looped model's first passes (`draft_passes`), verifies and
+    emits a block, rows of different widths and budgets beside one another, seated mid-flight, ending inside
+    a call, and every request draws what its lone task call draws, greedy or sampled, the sampled ones under
+    counter-based row keys too, as the RBG implementation keys them (3617: every row's own stream, whatever
+    slot it sits in, where vmap would draw them all from the first), served outside the context that made
+    RBG the default, as an engine's thread serves it (3943; row 17578: rows a loop's passes drafted for,
+    seated beside drafted ones, held no pending token's leaf). Speculation over paged or chunked rows is
+    refused by name, and so is a reload with a row running, whose next block would open on the old
+    weights' logits."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    if drafter == "depth":
+        model, plan = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1), Speculative(block=3)
+    else:
+        model = decoder().clone(max_seq_len=128, loop=Loop(3, step_norm=False))
+        plan = Speculative(block=3, draft_passes=2)
     # Drawn under one compile: op by op, the draw was 22 s of the greedy case's 122 (row 12454).
     params = nn.unbox(jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 2), jnp.int32)))
     bound = TextGeneration(model, params, RunProcessor(Digits()),
-                           sampling=Sampling(temperature=temperature, strategy=Speculative(block=3)))
+                           sampling=Sampling(temperature=temperature, strategy=plan))
     with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
         alone = workload(bound)
         server = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps)
