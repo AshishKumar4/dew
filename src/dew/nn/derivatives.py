@@ -1172,7 +1172,7 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
     so a constant still splits where it is known; a call of no array, `function` itself. A rule `saving`
     residuals is marked so (`marked`). A value of its arguments (`_BoundSpan`), not a closure: a lowering
     keyed by a hook of it holds, and a worker process takes it (`tuning.lowered_once`, `dew-certify`)."""
-    return _BoundSpan(kind, function, frozenset(static), saving)
+    return _BoundSpan(kind, function, _static_places(static), saving)
 
 
 @dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
@@ -1183,7 +1183,7 @@ class _BoundSpan:
 
     kind: Kind
     function: Callable
-    fixed: frozenset[int]
+    fixed: tuple[int, ...]
     saving: bool
 
     @property
@@ -1229,14 +1229,14 @@ def _bound_span(structure, places: tuple[int, ...], constants: tuple, perturbed:
     """`bound_span`'s span, and with its leading arguments bound, a declared launch's layout
     (`KernelGlue.layout`): `function` over its arguments, those at `places` of the flattened `(operands,
     keywords)` (`structure`) the span's `arrays` (a forward's primal again `CustomVJPPrimal`, its flag
-    `perturbed`), every other leaf its constant. Reinsert statics in their original order."""
+    `perturbed`), every other leaf its constant; its `statics` back at their positions, in order (`_placed`,
+    every rule's one reconstruction)."""
     filled = list(constants)
     for index, array, perturbs in zip(places, arrays, perturbed, strict=True):
         filled[index] = array if perturbs is None else CustomVJPPrimal(array, perturbs)
     operands, named = jax.tree.unflatten(structure, filled)
-    for position, value in statics:
-        operands.insert(position, value)
-    return function(*operands, **named)
+    return function(*_placed([value for _, value in statics], operands, [place for place, _ in statics]),
+                    **named)
 
 
 def _array(leaf):

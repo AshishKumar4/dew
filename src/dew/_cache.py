@@ -901,8 +901,10 @@ def trial() -> Iterator[None]:
     `certified`): a pass weighing a region's forms (`dew.algebra.fusion`'s `weighed`), a recognizer's probe
     of a call, a route asking whether a launch keeps its tile; their launches certify nothing, a program
     tracing them for itself certifying each. Keyed on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program
-    never takes a trial's trace and its launches uncertified; no price's or kernel's name's."""
-    with KERNEL_TRIAL("trial"):
+    never takes a trial's trace and its launches uncertified; no price's or kernel's name's. Its calls bind
+    nothing a block reading a program's bindings reads (`KERNEL_BOUND`): a trial's launch is no program's,
+    the program's own trace binding each it emits."""
+    with KERNEL_TRIAL("trial"), KERNEL_BOUND(None):
         yield
 
 

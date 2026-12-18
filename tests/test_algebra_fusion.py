@@ -332,6 +332,51 @@ def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_each_of_i
     assert again and both == first + again, (first, again, both)
 
 
+def test_a_region_written_within_one_weighing_is_the_one_written_within_another():
+    """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
+    H100), its program traced anew within each of two weighings (`grouped_matmul.weighed_facts`, two
+    collections), is traced once: the second weighing takes the trace the first held, keyed by whether a
+    weighing collects, never by which (`fusion.choice_context` under `_cache.collecting_as_stated`), and
+    collects its calls again, alike in both."""
+    from dew.algebra import fusion
+    from dew.nn.kernels import grouped_matmul
+
+    operands = _chained_types(1408)
+    before = set(fusion._traces)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        with grouped_matmul.weighed_facts() as first:
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+        held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+        with grouped_matmul.weighed_facts() as second:
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+    assert held and taken.keys() == held.keys(), (held, taken)
+    assert all(taken[key] is held[key] for key in held), (held, taken)
+    assert first and first == second, (first, second)
+
+
+def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_the_launches_it_emits_alone():
+    """A model's norm on its fused kernel's path, projected (`module_normed`: Dew's Pallas RMSNorm before the
+    template's product on an assumed H100, its launch opened in place, `fusion._opened_where_fused`),
+    rewritten at its compile point within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`): the block reads one call for each launch the program emits, none of a trial's
+    (the opened launch's probe, `_cache.trial`) or a price's (a region weighed for its decision), which emit
+    nothing."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def program(x, w):
+        return module_normed(x, w, implementation="pallas")
+
+    types = (jax.ShapeDtypeStruct((384, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 256), jnp.bfloat16))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        closed = jax.make_jaxpr(program)(*types)
+        with grouped_matmul.weighed() as calls, tuning.seen() as launched:
+            algebra.rewritten_program(closed)
+            bound = [kernel for _, kernel in calls if kernel == grouped_matmul.MosaicGmm.name]
+    emitted = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert emitted and len(bound) == len(emitted), (bound, emitted)
+
+
 def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
     H100) is traced once across a plain trace and one inside a block setting a context its trace keys on to

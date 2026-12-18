@@ -2287,7 +2287,10 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
     from dew.algebra import setting
     from dew.nn.kernels.options import trace_context
 
-    return setting.context(), trace_context(facts_apart=True)
+    # Whether a block around it collects what its traces select or price, never which collection: a held
+    # decision or trace collects again where taken (`_cache.collecting`), each weighing a collection apart.
+    with _cache.collecting_as_stated():
+        return setting.context(), trace_context(facts_apart=True)
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
