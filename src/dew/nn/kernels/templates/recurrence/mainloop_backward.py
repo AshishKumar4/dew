@@ -64,13 +64,12 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     vector_blocks,
     vector_views,
     walk_lanes,
-    walk_stores,
     walked_back,
     walked_live,
     walked_once,
     whole_blocks,
 )
-from dew.nn.kernels.templates.recurrence.state_checkpoint import memory_landing, memory_stored, memory_stores
+from dew.nn.kernels.templates.recurrence.state_checkpoint import memory_landing, memory_parts, step_stored
 from dew.nn.kernels.templates.recurrence.states import walked_keys
 from dew.nn.kernels.templates.recurrence.table import (
     Table,
@@ -972,8 +971,7 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     # block.
     staged = dict.fromkeys(((call.block, bv), (call.pair, bv)))
     landing = {**memory_landing(walk_call, bv),
-               **{f"corrected{b}": values.landing(call.pair, bv)
-                  for b in range(call.pair_blocks if call.walks_values else 0)},
+               **(values.landings("corrected", chunk, bv) if call.walks_values else {}),
                **final_landing, **table_landing(call, table is not None, bv)}
     laying: Laying = {"blocks": blocks, "stages": (1, 2), "consumers": tiles.walkers,
                       "reducing": _coarse_reads(call), "once": finals, "after": after, "landing": landing,
@@ -1013,7 +1011,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
     after the rest (`table_returned`'s first; its stored slots' sums no caller reads). On the bundle its
     tiles take for it (`mainloop.issuing`)."""
     call = issuing(call, _reverse)
-    chunk, width, value_width, family = call.chunk, call.width, call.value_width, call.family
+    width, value_width, family = call.width, call.value_width, call.family
     grads = _value_grads(call)
     # A key block a program where the states walk takes one (`states.walked_keys`), as fla's chunk_bwd_dh.
     _, key_width, walk_call = walked_keys(call, tiles, table)
@@ -1055,10 +1053,6 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                                  walked_width, slices, bv, chunks=chunks)
         walks, row = program_walks(seq_ref, lane, lanes, bound, family.entry_of, walking)
 
-        # Each key slice's part of the memory's gradient and each block's corrected values', a store each in
-        # flight.
-        pending = walk_stores(memory_stores(walk_call) + call.pair_blocks * call.walks_values)
-
         def step(role, backward):
             (*staged, (second,)), lands = roled(role)
             sliced, chunked = staged[0], staged[-1]  # a key slice's operand, a block's where wider
@@ -1070,27 +1064,24 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
             n = chunks - 1 - f
             load_scale = turn_load_scale(
                 family, table_refs[0] if table is not None and table.turning is not None else None, n)
-            @stored_unless(call, lambda: sequence.quiet_at(n, back=True))
-            def _():
-                memory_stored(call, dh_ref, grad, memory(n, 0), column, bv, lands, pending)
-                for i, part in enumerate(grad):
-                    if entered_ref is not None:
+
+            def quiet():
+                return sequence.quiet_at(n, back=True)
+
+            emit = _reverse_stored(call, grads, (dh_ref, dv_ref), memory, bv,
+                                   (column, h * value_width + column), n, lands, quiet, grad)
+            if entered_ref is not None:
+                @stored_unless(call, quiet)
+                def _():
+                    for i, part in enumerate(grad):
                         entered = stream_tile(slots, f"entered{i}", call.memories, columns=columns)
                         decayed_mem = algebra.key_memory_decay(entered.value(), part)
                         call.family.vector_written(
                             decay_ref[0].at[column // bv, pl.ds(memory(n, i), call.block)],
                             decayed_mem if load_scale is None else decayed_mem * load_scale)
 
-            def stored(b, dv):
-                # Block `b`'s corrected values' gradient, as it is formed.
-                @stored_unless(call, lambda: sequence.quiet_at(n, back=True))
-                def _():
-                    grads.store(dv_ref, dv, n * chunk + b * call.pair, call.pair, h * value_width + column,
-                                bv, family=family, smem=lands[f"corrected{b}"], wait=False,
-                                pending=pending)
-
             grad = _reverse_carried(walk_call, slots, grad, columns, issue, prefix_refs, h, n, scale=scale,
-                                    emit=stored if call.walks_values else None)
+                                    emit=emit)
             return grad, accumulators
 
         sequence_walk(walk_call, final, "final", (walked_streams, views), step, walks, bv,
@@ -1109,6 +1100,35 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                                  walk_call=walk_call)(*operands)
     # A forked call's stored slots' gathered gradients the walk alone reads.
     return launched[:-1] if returns == 2 else launched
+
+
+def _reverse_stored(call: Call, grads: Operand, refs: tuple, memory: Callable, bv: int, columns: tuple, n,
+                    lands: dict, quiet: Callable, leaving: list) -> Callable | None:
+    """A `_reverse` step's stores (`step_stored`): the gradient of the memory leaving chunk `n` (`leaving`,
+    its key slices), stored as the memories lie at `memory(n, 0)` of `refs`' first, every slice at once; with
+    the corrected values' gradient where the walk forms it (`Call.walks_values`: the delta rule's or a key
+    dimension's decay, its chunk one block, as no call walks their pairs apart, `paired`), at `refs`' second,
+    as it is formed: one store group a step, its parts formed where it stores them, at the value block's
+    `columns` of the memories and of the values. Returns the walk's `emit` of the values' gradient where it
+    forms one; where it forms none the memory's is stored at once."""
+    dh_ref, dv_ref = refs
+    column, values_column = columns
+
+    def stepped(*also):
+        stored_unless(call, quiet)(lambda: step_stored(
+            call.family, memory_parts(call, dh_ref, leaving, memory(n, 0), column, bv, lands),
+            *(part() for part in also)))
+
+    if not call.walks_values:
+        stepped()
+        return None
+
+    def emit(b, dv):
+        del b
+        stepped(lambda: grads.staged(dv_ref, dv, n * call.chunk, call.chunk, values_column, bv, lands,
+                                     "corrected"))
+
+    return emit
 
 
 def _reverse_carried(call: Call, slots, grad: list, columns, issue: algebra.Issue, prefix: tuple, h, n, *,
@@ -1142,11 +1162,8 @@ def _reverse_carried(call: Call, slots, grad: list, columns, issue: algebra.Issu
 
         kept = [algebra.raised_decay(tuple(last_row(ref, i) for ref in prefix),
                                      plain=call.plain_decays)[:, None] for i in range(width // call.block)]
-        grad, dv = algebra.key_reverse_carried(grad, keys, weights, queries, out, local, kept, held.dtype,
-                                               issue)
-        if emit is not None:
-            emit(0, dv)
-        return grad
+        return algebra.key_reverse_carried(grad, keys, weights, queries, out, local, kept, held.dtype, issue,
+                                           emit)[0]
     spans = [pl.ds(n * chunk + b * pair, pair) for b in range(call.pair_blocks)]
     prefixes = [tuple(family.rows_of(ref.at[h, span]) for ref in prefix) for span in spans]
     ending = tuple(jnp.full((pair,), family.entry_of(ref.at[h], last)) for ref in prefix)
@@ -1496,14 +1513,18 @@ def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     it held three, its residency's ladder past its foot (row 6718's)."""
     family, splits = call.family, call.value_width // vq
     tiles, once = walked_once(call, _query_key_streams(call, vq), _query_key_shared(call))
-    grid = (call.width // call.block, call.chunks, call.heads // call.group)
-    # A program walks every split (`_walks_splits`) or takes one, the value splits a grid axis.
-    axes = ("blocks", "chunks", "heads") if _walks_splits(call) or splits == 1 else ("values", "blocks",
-                                                                                     "chunks", "heads")
+    # A chunk and key head's programs adjacent in the launch's order (its last axes the fastest), its key
+    # blocks last: each reads the chunk's values, output gradient, corrected values' gradient and scores'
+    # gradient whole, the block after its first while L2 holds them (key blocks the slowest axis, 8192
+    # tiles apart at a 32k-token Qwen3-Next layer, a B300's query_key read 4.0 GB of DRAM, 12 GB of L2).
+    # A program walks every split (`_walks_splits`) or takes one, the value splits an axis beside them.
+    named = {"chunks": call.chunks, "heads": call.heads // call.group,
+             **({} if _walks_splits(call) or splits == 1 else {"values": splits}),
+             "blocks": call.width // call.block}
 
     def launch(*, holds: bool) -> QueryKeyLaunch:
         return QueryKeyLaunch(holds, {"stages": (1, min(2, _query_key_steps(call, vq))),
-                "grid": grid if len(axes) == 3 else (splits, *grid), "grid_names": axes,
+                "grid": tuple(named.values()), "grid_names": tuple(named),
                 "blocks": tiles, "once": once or None, "held": _query_key_held(call, vq, vb, holds=holds),
                 "swizzles": _query_key_swizzles(call, vq, vb),
                 "landing": _query_key_landing(call, splits, _query_key_summed(call, splits, holds)),

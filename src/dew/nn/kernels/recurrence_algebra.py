@@ -1308,15 +1308,19 @@ def key_scores_back(scores: Tile, out_grads: TileLoad, corrected: TileLoad, bloc
 
 
 def key_reverse_carried(grad: list, keys: TileLoad, weights: TileLoad | None, queries: TileLoad,
-                        out_grad: Tile, local, kept: list, dtype, issue: Issue) -> tuple[list, jax.Array]:
+                        out_grad: Tile, local, kept: list, dtype, issue: Issue,
+                        emit: Callable[[int, jax.Array], None] | None = None) -> tuple[list, jax.Array]:
     """One chunk of the memory's reverse recurrence under a decay a key dimension (fla's dhu with its gated
     keys): `reverse_carried`'s, its keys already gated to the chunk's end (`key_decayed_write`'s) and its
     queries to its start and scaled (`key_gated`'s), so neither product takes a row's decay: the corrected
-    values' gradient `dv = k grad + local` ('values_dv') and the memory entered's, each key slice decayed by
-    its rows' decays across the chunk `kept[i]` `[K_i, 1]`, `grad kept + q^T do - w^T dv` ('reads' on the
-    output's gradient as it is, 'weights_dv' on `dv` cast to `dtype`)."""
+    values' gradient `dv = k grad + local` ('values_dv'), to `emit(0, dv)` as it is formed where given, and
+    the memory entered's, each key slice decayed by its rows' decays across the chunk `kept[i]` `[K_i, 1]`,
+    `grad kept + q^T do - w^T dv` ('reads' on the output's gradient as it is, 'weights_dv' on `dv` cast to
+    `dtype`)."""
     dv = functools.reduce(jnp.add, (issue("values_dv", keys(i), part.astype(dtype))
                                     for i, part in enumerate(grad))) + local
+    if emit is not None:
+        emit(0, dv)
 
     def slice_entered(i, part):
         entered = part * kept[i] + issue("reads", queries(i).T, out_grad)
