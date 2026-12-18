@@ -507,6 +507,8 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
 
 def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack):
     """`_evaluated`'s evaluation, under its routers' weights."""
+    from ..attention_residuals import partial_offset
+
     first, _ = span
     stream = _stream_dtype(module, a)
     if reads.memory_lanes and not isinstance(incoming, MemoryBank):
@@ -538,7 +540,7 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
         opened = state
         sources = (shifted_anchor, *last, *finished)
         for layer in range(start, start + 1 if grouped else end):
-            values = sources if layer == start else (*sources, state - opened)
+            values = sources if layer == start else (*sources, partial_offset(state, opened))
             keys = loop_keys(module, reads, reads.source_slots(span, layer))
             applied = layers[layer - first].shifted(state, values, weights, keys)
             passed = _pass_read(module, reads, span, layer, (sources, opened, weights), applied)
