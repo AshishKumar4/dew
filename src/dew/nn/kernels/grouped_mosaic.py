@@ -1293,8 +1293,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             row_tiles.whole_tiles(ba.arguments['sizes'], config.block_m * config.cluster)))
         if not self._granular(ba, config, family, target) or config.staging_refusal(
                 outputs, family.specialized(config.share, columns),
-                first=None if self._stores_group_rows(staged, family) and not whole else 0,
-                extent=self._output_rows(staged, config, family)) is not None:
+                first=None if self._stores_group_rows(staged, family) and not whole else 0) is not None:
             return False
         if config.warpgroups > family.consumers and not _stages_for(family, outputs, config):
             return False
@@ -1313,13 +1312,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         extent = family.copy_extent
         return all((extent is None or block <= extent) and block % family.vector_unit(dtype) == 0
                    for block, dtype in vectors)
-
-    def _output_rows(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
-        """The rows of the call's outputs a tile's transposed output stores its shares over
-        (`Tiles.staging_refusal`'s `extent`) as a launch at `config` allocates them: a product's
-        (`MosaicGmm`); None where its outputs take no transposed form."""
-        del ba, config, family
-        return None
 
     @property
     def _scaled(self) -> bool:

@@ -64,7 +64,8 @@ class Output(NamedTuple):
     product's scales as its consumer reads them: a 128-row share's 128 bytes of E8M0 or 512 of fp32 a
     stored row, whatever the tile's width): its chunk's buffer `[chunk // divisor, rows]`, stored whole at
     its share's first row, the tensor's bound clipping the rows past its last (`transposed_rows`), or, a
-    share of a grouped tile's rows, those rows alone by its threads (`staged`). `narrowed`, its value
+    share of a grouped tile's rows or one passing the rows' end where no bound clips it (`clipped_rows`),
+    those rows alone by its threads (`staged`). `narrowed`, its value
     already a `divisor`-th of the tile's columns as its epilogue computes it (a wide gated product's hidden
     activation, one of each gate and up column pair, `templates.gemm.wide`), stored as computed, a chunk's
     `chunk // divisor` columns, placed in its own columns (its caller's `place`). `reduces`, its `write`
@@ -164,8 +165,8 @@ def chunk_staging(output: Output, consumers: int, staging: tuple[int, int] | Non
 
 
 def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None, *,
-                    piece: int | None = None, packed: tuple[Output, ...] = (), first: int | None = 0,
-                    extent: int | None = None) -> str | None:
+                    piece: int | None = None, packed: tuple[Output, ...] = (), first: int | None = 0
+                    ) -> str | None:
     """Why a `columns`-wide output tile of `dtypes` stages in no chunks of `staging`'s (chunk columns,
     buffers), its derived ones where none is stated (`output_staging`), None where it does: what a launch's
     candidate asks of a pin before it takes it (a GEMM's tile's). A chunk divides the tile and the `piece`
@@ -177,9 +178,8 @@ def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None
     derived, stores no whole rows of them (`_packed_refusal`): a 128-column tile's NVFP4 scales. Stored from
     a first row known only as it runs (`first` None: a grouped tile's group), a chunk whose rows of any
     output are no whole 128-byte units is refused (`row_starts_aligned`): its copies would start its shared
-    rows off a tensor copy's address (row 14182: an RTX PRO 6000 faults). Over an output of `extent` rows
-    (None: unknown), a transposed output's chunk of one stored column is refused where its last share passes
-    the rows' end (`into_next_column`), as its stores would be (row 14312)."""
+    rows off a tensor copy's address (row 14182: an RTX PRO 6000 faults). A transposed output's share passing
+    the rows' end stores within them whatever its chunk (`staged`)."""
     chunk, buffers = ((staged_columns(columns, dtypes, packed=packed, piece=piece), OUTPUT_BUFFERS)
                       if staging is None else staging)
     if chunk < 1 or columns % chunk or (piece or columns) % chunk or buffers < 1:
@@ -199,23 +199,17 @@ def staging_refusal(columns: int, dtypes, staging: tuple[int, int] | None = None
         if unaligned:
             return (f"a chunk of {chunk} columns stored from a group's first row stores rows of "
                     f"{', '.join(unaligned)} no whole {copies.SHARED_ALIGNMENT}-byte units")
-    if (refusal := _packed_refusal(chunk, packed)) is not None:
-        return refusal
-    return next((f"a transposed output's chunk of {chunk} columns, one stored column of "
-                 f"{output.shape[0]}-row shares over {extent} rows, runs its last share into its next column"
-                 for output in packed
-                 if output.transposed and into_next_column(chunk // output.divisor, output.shape[0], extent)),
-                None)
+    return _packed_refusal(chunk, packed)
 
 
-def into_next_column(columns: int, rows: int, extent: int | None) -> bool:
-    """Whether a transposed output's chunk of `columns` stored columns, in shares of `rows` rows over an
-    output of `extent` rows (None: unknown, taken as whole shares), runs its last share into its next
-    column: one column a chunk is one contiguous run, which Mosaic GPU copies by a linear bulk copy clamped
-    at the whole tensor's end, not its row's (`launch_context.async_copy`), so a share passing the rows' end
-    writes the next column's first rows. The one rule its stores (`staged`) and a tile's staging
-    (`staging_refusal`) refuse by (row 14312: a 136-row output's one-column chunk at 128-row shares)."""
-    return columns == 1 and extent is not None and extent % rows != 0
+def clipped_rows(ref, rows: int, columns: int, registers: Registers | None) -> bool:
+    """Whether a transposed output's whole shares of `rows` rows, `columns` stored columns a chunk, may pass
+    the rows' end of `ref` (`[columns, extent]`) where no copy's bound clips them: a copy through registers
+    (`Registers`), or one column a chunk, one contiguous run, which Mosaic GPU copies by a linear bulk copy
+    clamped at the whole tensor's end, not its row's (`launch_context.async_copy`), which would write the
+    next column's first rows (row 14312: a 136-row output's one-column chunk at 128-row shares). Such a
+    share's rows within the tensor are stored by the warpgroup's threads (`staged`)."""
+    return ref.shape[-1] % rows != 0 and (registers is not None or columns == 1)
 
 
 def written(smem, value: jax.Array) -> None:
@@ -398,9 +392,6 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
             raise ValueError("a scattered output's rows land through a table no copy through registers takes")
         if divisor > 1 or transposed:
             raise ValueError("a scattered output's rows land a row at a time as computed, none packed")
-    elif transposed and not partial and into_next_column(width, smem.shape[-1], ref.shape[-1]):
-        raise ValueError(f"a transposed output's one-column chunk of {smem.shape[-1]}-row shares over "
-                         f"{ref.shape[-1]} rows runs its last share into its next column")
     elif not narrowed and not transposed:
         # Every chunk's rows start a tensor copy at an aligned shared address, packed or not (row 14182: an
         # ordinary 32-column bf16 chunk of a grouped tile started its copy 64 bytes into a row).
@@ -428,19 +419,50 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
         at = column + start if narrowed else (column + start) // divisor
         buffer = smem.at[(offset + chunk) % buffers]
         if partial:
-            from dew.nn.kernels.templates import gathered  # it builds on `Ring`
-
-            write(buffer, piece)
-            gathered.transposed_share(buffer, ref, row_start, first, stored, at)
+            _transposed_share(buffer, piece, ref, row_start, first, stored, at, write=write)
             continue
         if transposed:
-            transposed_rows(buffer, piece, ref, row_start, at, write=write, registers=registers)
+            _transposed_whole(buffer, piece, ref, row_start, at, write=write, registers=registers)
             continue
         staged_rows(buffer, piece, ref, row_start, first, stored, at, *ladder, write=write,
                     registers=registers)
     if registers is not None:
         # Every thread's copies read before any goes on (a scoped buffer's memory taken by its next owner).
         registers.synced()
+
+
+def _transposed_share(buffer, piece: jax.Array, ref, row_start, first, stored, column, *,
+                      write: Callable) -> None:
+    """A transposed output's chunk `piece` written to `buffer` and its share's rows `first` to `first +
+    stored` alone stored to `ref` at `column` and `row_start` by the warpgroup's threads
+    (`gathered.transposed_share`)."""
+    from dew.nn.kernels.templates import gathered  # it builds on `Ring`
+
+    write(buffer, piece)
+    gathered.transposed_share(buffer, ref, row_start, first, stored, column)
+
+
+def _transposed_whole(buffer, piece: jax.Array, ref, row_start, column, *, write: Callable,
+                      registers: Registers | None) -> None:
+    """A transposed output's whole share's chunk `piece` stored at `column` and `row_start`
+    (`transposed_rows`), or, a share passing the rows' end where no copy's bound clips it (`clipped_rows`),
+    its rows within them by the warpgroup's threads (`_transposed_share`)."""
+    rows, extent = buffer.shape[-1], ref.shape[-1]
+    past = clipped_rows(ref, rows, buffer.shape[0], registers) and row_start + rows > extent
+    if isinstance(past, bool):
+        if past:
+            _transposed_share(buffer, piece, ref, row_start, 0, extent - row_start, column, write=write)
+        else:
+            transposed_rows(buffer, piece, ref, row_start, column, write=write, registers=registers)
+        return
+
+    @pl.when(past)
+    def _():
+        _transposed_share(buffer, piece, ref, row_start, 0, extent - row_start, column, write=write)
+
+    @pl.when(jnp.logical_not(past))
+    def _():
+        transposed_rows(buffer, piece, ref, row_start, column, write=write, registers=registers)
 
 
 def stored_whole(first, stored, rows: int) -> bool:
@@ -505,11 +527,10 @@ def transposed_rows(smem, value: jax.Array, o_gmem, row_start, column, *, write:
     the share's rows contiguous, `write`'s packing: `Output.transposed`) and stored whole to `o_gmem`
     (`[columns, rows]`) at `column` and the share's first row `row_start`, one TMA copy its own store group:
     its rows its box's inner extent, which no partial ladder takes in whole 16-byte units, so a share stores
-    all its rows, the tensor's bound clipping those past its last. Its caller (`staged`) refuses a share
+    all its rows, the tensor's bound clipping those past its last. Its caller (`staged`) stores a share
     whose first row and rows are not the static 0 and the share's (a grouped tile's, a share ending
-    mid-tensor), so a dense call states each share whole, its last's rows past the tensor clipped. With
-    `registers`, copied through them (`Registers`): no bound clips it, so its tensor holds whole shares
-    (`gemm.tiling.Tiles.staging_refusal`)."""
+    mid-tensor) by its threads, and one passing the rows' end where no bound clips it (`clipped_rows`). With
+    `registers`, copied through them (`Registers`)."""
     write(smem, value)
     view = o_gmem.at[pl.ds(column, smem.shape[0]), pl.ds(row_start, smem.shape[1])]
     if registers is not None:

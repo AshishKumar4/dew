@@ -829,12 +829,11 @@ def test_a_gated_experts_layers_gated_product_pulls_back_on_the_rows_launch_its_
     assert taken == {"pallas": ["pallas"], "xla": ["xla"]}, taken
 
 
-def _combined_down(seed: int) -> tuple:
-    """A mixture's down projection's operands: 64 tokens of 2 routes each (their order and table), a slot's
+def _combined_down(seed: int, tokens: int = 64) -> tuple:
+    """A mixture's down projection's operands: `tokens` of 2 routes each (their order and table), a slot's
     gate and up of 64, three experts' 64 -> 32 down matrices, the routes' weights and the tokens'
-    cotangent: its 128 slots whole 64-row shares, which a transposed output's one-column chunk stores
-    whole (`stores.into_next_column`)."""
-    tokens, top_k, hidden, width = 64, 2, 64, 32
+    cotangent."""
+    top_k, hidden, width = 2, 64, 32
     draw = np.random.default_rng(seed)
     order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
     table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
@@ -849,18 +848,18 @@ COMBINED_SIZES = (40, 48, 40)
 """`_combined_loss`'s experts' slots, groups starting mid-tile."""
 
 
-def _combined_loss(order, table, cotangent):
+def _combined_loss(order, table, cotangent, sizes: tuple = COMBINED_SIZES):
     """`_combined_down`'s down projection of a gated product its prologue (`activations.gated_hook`, the up
-    its side) over three experts' 40, 48 and 40 slots (`COMBINED_SIZES`), its rows weighed and summed into
-    their tokens (`combined.Combined`), against `cotangent`: a function of the gate, up, matrices and
-    weights."""
+    its side) over three experts' `sizes` slots (by default 40, 48 and 40, `COMBINED_SIZES`), its rows
+    weighed and summed into their tokens (`combined.Combined`), against `cotangent`: a function of the gate,
+    up, matrices and weights."""
     from dew.nn.activations import gated_hook
     from dew.nn.kernels.combined import Combined
 
     def loss(gate, up, down, weights):
         scales = jax.lax.stop_gradient(weights.ravel()[order])
         prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
-        out = gemm.gemm(gate, down, jnp.asarray(COMBINED_SIZES, jnp.int32), prologue=prologue,
+        out = gemm.gemm(gate, down, jnp.asarray(sizes, jnp.int32), prologue=prologue,
                         out_dtype=jnp.bfloat16, scatter=Combined(order, table, weights, scales))
         return jnp.sum(out.astype(jnp.float32) * cotangent)
 
@@ -887,23 +886,30 @@ def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
 
 
-def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogue():
+@pytest.mark.parametrize(("tokens", "sizes"), [(64, COMBINED_SIZES), (8, (5, 6, 5))],
+                         ids=["128 slots", "16 slots"])
+@pytest.mark.parametrize("generation_name", ["sm90", "sm80"])
+def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogue(generation_name, tokens,
+                                                                                    sizes):
     """A mixture's down projection of a gated product its prologue (`activations.gated_hook`, the up its
     side), its rows weighed and summed into their tokens (`combined.Combined`), its groups starting mid-tile,
     differentiated: its input gradient's epilogue (`gemm_route.combined_pulled`, `hooks.PulledCombined`)
     pulls each slot's row back through its weight and the prologue, weighs the kernel gradient's rows and
-    sums each weight's partials over 64-column blocks, a row's stored by its own group's walk
+    sums each weight's partials over blocks of a chunk's columns, a row's stored by its own group's walk
     (`stores.staged`), so no `[slots, hidden]` wide product is stored: the gate's, the up's and the
     matrices' gradients bitwise those of the pullback run apart (a block naming the prologue's pullback,
-    `gemm._prologue_cotangents`), the weights' within two fp32 reductions of theirs."""
+    `gemm._prologue_cotangents`), the weights' within two fp32 reductions of theirs. An sm90's launch and an
+    sm80's copying its stores through its registers (`stores.Registers`), over 128 slots and over a small
+    batch's 16, fewer than a share's rows, its shares' rows within them stored by the warpgroup's threads
+    (`stores.clipped_rows`), the launch taken all the same."""
     from reference_error import assert_fp32_reduction_bound
 
     from dew.nn.activations import gated_hook
 
-    order, table, gate, up, down, weights, cotangent = _combined_down(16796)
-    loss = _combined_loss(order, table, cotangent)
+    order, table, gate, up, down, weights, cotangent = _combined_down(16796, tokens)
+    loss = _combined_loss(order, table, cotangent, sizes)
 
-    with generation.assumed("sm90", interpreted=True):
+    with generation.assumed(generation_name, interpreted=True):
         with tuning.seen() as launches:
             fused = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
         with generation.chosen(prologue_pullback="xla"):
@@ -914,7 +920,7 @@ def test_a_combined_down_projections_reverse_runs_as_its_input_gradients_epilogu
     for ours, theirs in zip(fused[:3], apart[:3], strict=True):
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
     # Each route's weight's terms: its slot's row of the input gradient's product against the gated product.
-    experts = np.repeat(np.arange(down.shape[0]), COMBINED_SIZES)
+    experts = np.repeat(np.arange(down.shape[0]), sizes)
     rows = np.asarray(cotangent.astype(jnp.bfloat16), np.float64)[np.asarray(order) // table.shape[1]]
     product = np.einsum("rw,rhw->rh", rows, np.asarray(down, np.float64)[experts])
     hidden = np.asarray(gated_hook("swiglu")(gate, up), np.float64)

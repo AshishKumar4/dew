@@ -339,9 +339,10 @@ ROW_SUMS = hooks.StatedEpilogue(silu_alone, (), out_forms=(quantized.Form(64, tr
 @INTERPRETS
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 @pytest.mark.parametrize("block", [64, 24])
-def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel, block):
+@pytest.mark.parametrize("rows", [256, 200], ids=["whole shares", "a clipped last share"])
+def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel, block, rows):
     """`a_dense_products_row_sums_hold_check_1`, interpreted, and natively on a GPU (`test_gpu_gemm`)."""
-    a_dense_products_row_sums_hold_check_1(kernel, block)
+    a_dense_products_row_sums_hold_check_1(kernel, block, rows=rows)
     staged = quantized.formed(COOPERATIVE, ROW_PARTIALS)
     for whole in (True, False):
         quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, whole=whole)
@@ -350,18 +351,19 @@ def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(ke
                                 scattered=True)
 
 
-def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90"):
+def a_dense_products_row_sums_hold_check_1(kernel, block, target="sm90", rows=256):
     """A dense product whose epilogue's second output is stored summed (`quantized.Form.summed`): each
     `block`-column block's row sums of the epilogue's own values, `[width // block, rows]` fp32, each block's
     as the product's own blocks sum them, so no `[rows, width]` value is stored for a row reduction after a
     product (the algebra pass's); a `target`'s launch, and XLA's program, on par with the product's
-    blocks summed whole (check 1) against float64, its rows whole 128-row shares (a transposed chunk of one
-    stored column runs a share past the rows' end into its next column, `stores.into_next_column`); a block
-    no power of two its own columns (24: an indexer's 24 heads' sums, which a block's column shift grouped
+    blocks summed whole (check 1) against float64, its `rows` whole 128-row shares or its last share past
+    the rows' end, whose chunk of one stored column a linear bulk copy would run into its next column, its
+    rows within them stored by the warpgroup's threads (`stores.clipped_rows`); a block no power of two its
+    own columns (24: an indexer's 24 heads' sums, which a block's column shift grouped
     in 16s, dropping its trailing columns). A grouped call whose groups start mid-tile stores each group's
     own rows of a share (`test_a_grouped_products_row_sums_are_its_blocks_wherever_its_groups_start`); a
     scattered one's rows, landing a row at a time, take no form."""
-    rows, depth, width = 256, 128, 192
+    depth, width = 128, 192
     forms = (None, quantized.Form(block, transposed=True, summed=True))
 
     def draw(seed):

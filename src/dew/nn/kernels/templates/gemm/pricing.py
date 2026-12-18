@@ -652,19 +652,16 @@ def hook_staging(tiles: "Tiles", family: mosaic.Family, held: int,
         return None
     chunk = family.shared_chunk(columns, held)
     stated, buffers = tiles.staging or (native, stores.OUTPUT_BUFFERS)
-    if chunk >= min(native, stated) or not read_holds(chunk, native, forms):
+    if chunk >= min(native, stated) or not read_holds(chunk, forms):
         return None
     return chunk, buffers
 
 
-def read_holds(chunk: int, native: int, forms: tuple) -> bool:
-    """Whether an epilogue reading `chunk` columns at a time where its issuer reads `native` keeps each
-    output's form whole (`quantized.Form`): whole `unit`s a chunk (a wide gated product's gate and up runs,
-    a block scale's columns), and a transposed output no fewer stored columns a chunk than two where it
-    stored as many (one a chunk whose last share passes the rows' end writes into its next column,
-    `stores.into_next_column`)."""
-    return all(form is None or (chunk % form.unit == 0 and (
-        not form.transposed or chunk // form.divisor >= min(2, native // form.divisor))) for form in forms)
+def read_holds(chunk: int, forms: tuple) -> bool:
+    """Whether an epilogue reading `chunk` columns at a time keeps each output's form whole
+    (`quantized.Form`): whole `unit`s a chunk (a wide gated product's gate and up runs, a block scale's
+    columns, a summed output's blocks)."""
+    return all(form is None or chunk % form.unit == 0 for form in forms)
 
 
 def read_out_columns(family: mosaic.Family, columns: int, staging: tuple[int, int] | None, forms: tuple = (),
@@ -680,7 +677,7 @@ def read_out_columns(family: mosaic.Family, columns: int, staging: tuple[int, in
     if not local or not family.tensor_columns(columns, 1) or staging is None or staging[0] >= native:
         return native
     read = max(staging[0], family.shared_chunk(columns, native))
-    return read if read < native and read_holds(read, native, forms) else native
+    return read if read < native and read_holds(read, forms) else native
 
 
 def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = (), forms: tuple = (),
