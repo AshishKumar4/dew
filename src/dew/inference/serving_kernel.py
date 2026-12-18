@@ -784,7 +784,7 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     and the admitting step's); pass XLA_FLAGS to change the backend's
     defaults. See docs/performance.md for the measurements.
     """
-    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12), donate_argnums=(5,),
+    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
                          in_shardings=(None, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
 
