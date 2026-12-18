@@ -805,8 +805,12 @@ def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, sc
         _rows(o_ref, row, 1)[...] = sum(total[1:], total[0])
         return total
 
+    # Its tokens counted as its chunk's table counts them, an aligned chunk's whole count too: a constant
+    # count let the compiler unroll the plain walk whole, its every token's load live at once (240 registers
+    # at two warps, a multiprocessor's programs four where its compensated walk's 64 held sixteen).
+    walked = chunk_ref[column(ChunkSpan, "taken")]
     zero = jnp.zeros((1, *s_ref.shape[1:]), jnp.float32)
-    jax.lax.fori_loop(0, count, step, (zero,) * (1 + exact))
+    jax.lax.fori_loop(0, walked, step, (zero,) * (1 + exact))
 
 
 @dataclasses.dataclass(frozen=True)
