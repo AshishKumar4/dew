@@ -15,7 +15,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.kernels import tuning, xla_products
-from dew.nn.kernels.templates import bodies
 
 
 def _with_committed(fn: Callable, *operands):
@@ -107,6 +106,9 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
     signature (row 15226), as does a call whose route was selected for it (`named`), which keeps that route
     (`_unfolded_vmap`)."""
     def called(*args):
+        # Imported where it is read: a dense layer's import loads no launch body (Mosaic GPU's among them).
+        from dew.nn.kernels.templates import bodies
+
         # Its body traced with the call's settled arrays settled again (`bodies.settled_through`):
         # `custom_vmap` traces it with fresh tracers of them.
         settled = bodies.settled_through(dispatch_fn, args)
