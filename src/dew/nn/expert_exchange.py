@@ -18,10 +18,10 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew.mesh import EXPERT_AXIS
 
-from .derivative_kinds import Surrogate
-from .derivatives import Realization, Reverse, Statement, bind
+from .derivatives import Realization, Statement, bind
 from .expert_routes import _inverted, expert_order
 from .kernels import formats, generation, projections
+from .programs import holes
 
 
 def exchange_share(slots: int, shards: int) -> int:
@@ -147,15 +147,14 @@ def _exchange(updates: int | None) -> Callable:
 
 @functools.cache
 def _wired_exchange(updates: int | None, recipe: str) -> Callable:
-    """`_exchanged` of rows moved as `recipe`'s quantization of them (`Wired`), `updates` updates a run,
-    bound with its reverse (a surrogate's, `bind`'s reverse law): its value, where no derivative is taken,
-    the operand's quantized rows' bytes exchanged and decoded where they land (`wire_decoded`); where one
-    is, the operand's own rows exchanged as they are, its reverse the operand's own exchange's (the
-    cotangent's received runs sent back over the held runs in the rows' own dtype). A recipe's weight
-    gradient reads its product's rows as they are, quantized along the tokens
-    (`projections.recipe_projection`), which no row's codes along its depth hold, so a differentiated
-    exchange's every gradient is the unwired one's; its forward is as well, the recipe quantizing the landed
-    rows to the codes the wire would move (`WIRES`)."""
+    """`_exchanged` of rows moved as `recipe`'s quantization of them (`Wired`), `updates` updates a run: its
+    value, where no derivative is taken, the operand's quantized rows' bytes exchanged and decoded where they
+    land (`wire_decoded`); where one is, its meaning's, the operand's own rows exchanged as they are
+    (`_exchange`), every derivative of it, forward and reverse, the unwired exchange's (row 17670: a reverse
+    law alone refused a forward-mode derivative of a wired dispatch). A recipe's weight gradient reads its
+    product's rows as they are, quantized along the tokens (`projections.recipe_projection`), which no row's
+    codes along its depth hold, so a differentiated exchange's every gradient is the unwired one's; its
+    forward is as well, the recipe quantizing the landed rows to the codes the wire would move (`WIRES`)."""
     def value(operand, payload, output, *runs):
         del operand
         sent, received = Runs(*runs[:3]), Runs(*runs[3:])
@@ -163,22 +162,13 @@ def _wired_exchange(updates: int | None, recipe: str) -> Callable:
                          received, updates=updates)
         return output + wire_decoded(recipe, landed, output.shape[-1], output.dtype)
 
-    def forward(operand, payload, output, *runs):
-        # The rows as they are, the codes and scales unread; the operand's rows and dtype alone (no width),
-        # and the runs, for the reverse.
+    def meaning(operand, payload, output, *runs):
+        # The rows as they are, the codes and scales unread.
         del payload
-        moved = _ragged(operand, output, Runs(*runs[:3]), Runs(*runs[3:]), updates=updates)
-        return moved, (operand[:, :0], runs)
+        return _exchange(updates)(operand, output, *runs)
 
-    def backward(saved, cotangent):
-        held, runs = saved
-        sent, received = Runs(*runs[:3]), Runs(*runs[3:])
-        rows = jnp.zeros((held.shape[0], cotangent.shape[-1]), held.dtype)
-        returned = _ragged(cotangent.astype(held.dtype), rows, received, sent, updates=updates)
-        return (returned, None, cotangent, *(None,) * len(runs))
-
-    return bind(Statement("test_a_wired_expert_exchange_holds_every_reverse_order",
-                          law=Reverse(forward, backward)), Realization(value, kind=Surrogate()))
+    return bind(Statement("test_a_wired_expert_exchange_holds_every_order", meaning=meaning),
+                Realization(value, differentiated_meaning=True))
 
 
 def _ragged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, *,
@@ -333,3 +323,106 @@ def _token_pairs(experts: jax.Array, per_shard: int, shards: int, share: int, ro
     return TokenPairs(order, inverse, peer, places - base[kept], round_, base,
                   jnp.where(shard < shards, round_[placed], rounds), placed, lead,
                   jnp.max(jnp.where(paired, round_ + 1, 0)))
+
+
+def _largest(first: tuple[jax.Array, ...], second: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+    return tuple(jnp.maximum(one, other) for one, other in zip(first, second, strict=True))
+
+
+def _overflowed(runs_of: Callable, projecting: Callable, rebuilt: Callable, wired: Wired | None, *,
+                most_rounds: int, share: int, landing_rows: int, updates: int | None) -> Callable:
+    """An exchange's rounds past the first (`moe._rounds`) as one bound loop over the rounds its routing
+    takes, `(total, observed, rounds, send, leaves, wide, held, rebuilt_held)` to the total and the largest
+    magnitudes past them: each round's rows sent over its runs (`runs_of`; under `wired`, where no derivative
+    is taken, as the wire's quantization of them), projected (`projecting(rows, leaves, wide, runs, *held)`)
+    and sent back into the total.
+
+    Forward, a `while_loop` of the rounds the routing takes alone. Its reverse, another: each round's rows'
+    cotangent the total's at the rows it wrote, sent back over its runs, through its projection again, the
+    landed rows' sent back into the sent rows' (`send`'s), whose rows no other round sends, and its
+    parameters' and what it closes over summed over the rounds, each master's in its own fp32
+    (`moe._read_wide`); the sent rows rebuilt from the tokens (`rebuilt(*rebuilt_held)`), and each master
+    read as a zero (`copies.compute_read` reads none of its value). So a step holds no row a round sends
+    past its forward, no master and no round's values: a loop over every round a routing may take
+    (`most_rounds`) held each one's reverse's values, a switch's zeros where it took none (an
+    expert-parallel step's seven overflowing rounds' at every layer, row 17642). Its largest magnitudes take
+    no derivative (`moe.admitted_amax`'s); its forward mode and every order past the first are the loop over
+    `most_rounds` rounds, each past the routing's skipped."""
+    def folded(wired, index, total, observed, send, leaves, wide, held):
+        sent, received, runs = runs_of(index * share)
+        arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                             updates=updates, wired=wired)
+        rows, more = projecting(arrived, leaves, wide, runs, *held)
+        return _exchanged(rows, total, received, sent, updates=updates), _largest(observed, more)
+
+    def looped(wired, total, observed, rounds, send, leaves, wide, held):
+        def round_of(carry):
+            index, total, observed = carry
+            return index + 1, *folded(wired, index, total, observed, send, leaves, wide, held)
+
+        _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
+                                                (jnp.int32(1), total, observed))
+        return total, observed
+
+    def value(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
+        del rebuilt_held
+        return looped(wired, total, observed, rounds, send, leaves, wide, held)
+
+    def forward(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
+        del rebuilt_held
+        return looped(None, total, observed, rounds, send, leaves, wide, held), ()
+
+    def meaning(total, observed, rounds, send, leaves, wide, held, rebuilt_held):
+        del rebuilt_held
+
+        def round_at(index, carry):
+            def taken(carry):
+                total, observed = carry
+                return folded(None, index, total, observed, send, leaves, wide, held)
+
+            return jax.lax.cond(index < rounds, taken, lambda carry: carry, carry)
+
+        return jax.lax.fori_loop(1, most_rounds, round_at, (total, observed))
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        _, _, rounds, _, leaves, wide, held, rebuilt_held = operands
+        send = rebuilt(*rebuilt_held)
+        # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
+        unread = jax.tree.map(lambda master: jnp.zeros(master.shape, master.dtype), wide)
+        given = (leaves, unread, held)
+        copies = [jax.tree.map(lambda _, master=master: master is not None, leaf)
+                  for leaf, master in zip(leaves, wide, strict=True)]
+        flags = (copies, jax.tree.map(lambda _: False, unread), jax.tree.map(lambda _: False, held))
+        moves = [not read_through and jnp.issubdtype(leaf.dtype, jnp.inexact)
+                 for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
+        moving, fill = holes(given, moves)
+
+        def round_of(carry):
+            index, d_send, sums = carry
+            sent, received, runs = runs_of(index * share)
+            arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                                 updates=updates)
+
+            def projected_at(arrived, *values):
+                leaves, wide, held = fill(values)
+                return projecting(arrived, leaves, wide, runs, *held)[0]
+
+            rows, pull = jax.vjp(projected_at, arrived, *moving)
+            back = _ragged(cotangent[0], jnp.zeros_like(rows), sent, received, updates=updates)
+            d_arrived, *each = pull(back)
+            # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
+            d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
+            return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
+
+        start = (jnp.int32(1), jnp.zeros(send.shape, send.dtype), [jnp.zeros_like(leaf) for leaf in moving])
+        _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of, start)
+        _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
+        # The total's own passes through every round; each operand no round reads past its value none.
+        cotangents = (cotangent[0], *(jax.tree.map(zero_from_primal, operand) for operand in operands[1:3]),
+                      d_send, *formed(sums), jax.tree.map(zero_from_primal, rebuilt_held))
+        flat = jax.tree.leaves(cotangents)
+        return tuple(flat[index] for index in live)
+
+    return bind(Statement("test_an_overflowing_expert_exchange_holds_every_order", meaning=meaning),
+                Realization(value, forward=forward, pulled=pulled))

@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from jax.experimental import multihost_utils
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew._accuracy import distance
@@ -75,10 +74,12 @@ def main() -> None:
             partials = partials_rounded_bound(rows, np.asarray(weights_), np.asarray(ids_), 2,
                                               jnp.finfo(dtype).eps / 2)
             # How far the experts' gradients move by the output's cotangent, the cosine of an output its
-            # rounded partials moved: the fp32 layer's pullback of the two outputs' cosines' difference.
+            # rounded partials move: the fp32 layer's pullback of the cosines' difference across the bound,
+            # the one-process dispatch's output and its partials' rounding alone (no tolerance reads the
+            # exchange's output, row 17669).
             with jax.default_device(jax.local_devices()[0]):
                 moved = moved_gradients(wide, parameters_, x_, weights_, ids_, out_,
-                                        np.asarray(multihost_utils.process_allgather(out, tiled=True)))
+                                        np.asarray(out_, np.float64) + partials)
         for at, (ours, theirs) in enumerate(compared):
             whole = np.asarray(theirs).astype(np.float64)
             allowed = 3e-5 + 3e-5 * np.abs(whole)

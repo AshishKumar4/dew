@@ -268,6 +268,36 @@ def test_a_dispatchs_tokens_sum_their_slots_after_an_initial_term_placed_apart(d
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("started", [True, False], ids=["its shared experts' term", "no initial term"])
+def test_an_exchange_whose_capacity_keeps_no_slot_returns_each_tokens_initial_term(started):
+    """An expert layer's exchange over four devices of a sequence of one token routed to two of 64 experts at
+    a capacity factor of a half, whose queues keep no slot (`moe.capacity_positions`: a half of a share of
+    one, truncated): each token's output its initial term (a mixture's shared experts'), or zero, as wide as
+    its projections' rows, and the step's gradients of the token and the experts none, the initial term's its
+    cotangent's (row 17671: an exchange of no admitted slot divided its rows by its empty share)."""
+    mesh = _exchange_mesh()
+    layer = ExpertMLP(64, 8, 8, dispatch="exchange", capacity_factor=0.5, dtype=jnp.float32)
+    rng = np.random.default_rng(17671)
+    x, initial = (jnp.asarray(rng.normal(size=(1, 8)), jnp.float32) for _ in range(2))
+    weights, indices = jnp.full((1, 2), 0.5, jnp.float32), jnp.asarray([[3, 40]], jnp.int32)
+    params = nn.unbox(layer.init(jax.random.key(0), x, weights, indices))
+    start = initial if started else None
+
+    def loss(params, x, start):
+        return jnp.sum(layer.apply(params, x, weights, indices, initial=start))
+
+    with jax.set_mesh(mesh):
+        out = jax.jit(lambda params, x, start: layer.apply(params, x, weights, indices, initial=start))(
+            params, x, start)
+        d_params, d_x, d_start = jax.jit(jax.grad(loss, argnums=(0, 1, 2)))(params, x, start)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(initial) if started else np.zeros((1, 8)))
+    untouched = [np.any(np.asarray(leaf)) for leaf in jax.tree.leaves((d_params, d_x))]
+    assert untouched and not any(untouched), "no slot reads the token or the experts"
+    if started:
+        np.testing.assert_array_equal(np.asarray(d_start), np.ones((1, 8)))
+
+
+@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("routing", sorted(EXCHANGE_ROUTINGS))
 def test_an_exchange_takes_the_rounds_its_routing_needs_and_lands_every_slot(routing):
     """A routing whose run from one device to one shard is a token past the balanced share (its slots over the
@@ -597,7 +627,8 @@ def test_an_exchange_that_may_overflow_holds_across_its_layers_what_one_that_can
     mesh = _exchange_mesh()
 
     def project(rows, sizes, ids, scales):
-        return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None], ()
+        # Each row by its expert's scale; the padding past the groups (the experts' count) by any.
+        return rows * scales[ids % scales.shape[0]][:, None], ()
 
     def stack(x, indices, scales, *, capacity):
         def layer(x, scale):

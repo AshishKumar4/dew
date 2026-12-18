@@ -1485,11 +1485,11 @@ def test_an_expert_exchange_holds_every_order():
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
-def test_a_wired_expert_exchange_holds_every_reverse_order(recipe):
+def test_a_wired_expert_exchange_holds_every_order(recipe):
     """`expert_exchange._exchanged` of rows moved as a recipe's quantization of them
-    (`expert_exchange.Wired`), bound with the reverse of the rows' own exchange (a surrogate, straight through
-    its rounding): no forward order, a reverse law having none; its operand's and its output's, whose rows it
-    writes are zeros."""
+    (`expert_exchange.Wired`), differentiated as the rows' own exchange, its value there that exchange's
+    (`Realization.differentiated_meaning`): every order, forward and reverse (row 17670: a reverse law alone
+    refused its forward mode); its operand's and its output's, whose rows it writes are zeros."""
     from jax.sharding import PartitionSpec as P
 
     from dew.nn import expert_exchange
@@ -1516,8 +1516,7 @@ def test_a_wired_expert_exchange_holds_every_reverse_order(recipe):
     output = jnp.zeros((4 * 4 * share, width), jnp.float32)
     plain = functools.partial(exchanged, wired=False)
     assert_contract(exchanged, (operand, output), (direction_operand, direction_output), cotangent,
-                    "a wired expert exchange", truth_fn=plain, plain_fn=plain, without=FORWARD_ORDERS,
-                    placement="local")
+                    "a wired expert exchange", truth_fn=plain, plain_fn=plain, placement="local")
 
 
 OVERFLOWED = {
