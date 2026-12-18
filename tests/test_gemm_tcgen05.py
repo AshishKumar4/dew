@@ -1166,10 +1166,11 @@ def test_a_tcgen05_epilogues_chunks_run_in_a_loop_as_one_chunks_program():
         closed = jax.make_jaxpr(launched(tile))(*draw(0))
         return sum(eqn.primitive is jax.lax.logistic_p for eqn in programs.equations(closed.jaxpr))
 
+    tile = TILES[0]  # two stages beside the sides' and two outputs' staging
     with generation.assumed("sm100"):
-        rolled, one = logistics(TILE), logistics(dataclasses.replace(TILE, block_n=64))
+        rolled, one = logistics(tile), logistics(dataclasses.replace(tile, block_n=64))
         assert rolled == one > 0, (rolled, one)
-        assert_as_exact(jax.jit(launched(TILE)), jax.jit(plain()), draw, "a pullback's chunks in a loop",
+        assert_as_exact(jax.jit(launched(tile)), jax.jit(plain()), draw, "a pullback's chunks in a loop",
                         seeds=SEEDS, truth_fn=plain(truth=True))
 
 
