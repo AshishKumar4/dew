@@ -192,8 +192,9 @@ SHARE_COUNTERS = "counters"
 (`PLAN`) and its Grain iterator."""
 
 SHARE_READ = "dew_share_read"
-"""The key every per-share or elastic read's cursor Dew writes marks itself by (`dew.data.readers`), its
-format's own whatever else it lost (`_dew_read`): a cursor that lost its plan is still Dew's (row 17824)."""
+"""The key a bare per-share read's cursor Dew writes marks itself by (`dew.data.readers`; an elastic read's
+envelope, `REPLICATED`, marks its own), its format's whatever else it lost (`_dew_read`): a cursor that lost
+its plan is still Dew's (row 17824)."""
 
 
 def replicated(position: bytes) -> Mapping[str, object] | None:
