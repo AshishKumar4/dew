@@ -541,9 +541,9 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
     partial offset (`looping._evaluation`, `attention_residuals.partial_offset`), lowered for a compile-only
     B300 at 256-wide streams: its unadapted reads walk the offset where they read it, a time's weights every
     row's (the anchored read's forward and reverse one row walk each, its reverse its walks' though the step
-    takes the row weights' cotangent, row 17742); adapted, no read is a walk, each XLA's arithmetic, which
-    fuses the offset and the adapters' products into the read where a walk's operands and fp32 departure
-    would be formed around it (row 17566: a looped 40-layer B300 step's XLA traffic 368.6 to 730.8 GB)."""
+    takes the row weights' cotangent, row 17742); adapted, its inputs one walk (`adapter_inputs`: its
+    shares and normalized stream) and its departure its adapters' second product's epilogue
+    (`attention_residuals._adapted_shift`, row 17674), no walk forming the departure."""
     from flax import linen as nn
     from test_loop import tiny
 
@@ -565,7 +565,7 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
         lowered = lowered_for(jax.grad(step), (params,), "sm103")
     walked = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)
               if call.name.startswith("mixed_")}
-    assert walked == (set() if adapters else SHARED_LAUNCHES), walked
+    assert walked == ({"mixed_anchored_adapted"} if adapters else SHARED_LAUNCHES), walked
 
 
 def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_rows():

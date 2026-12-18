@@ -1066,25 +1066,25 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
                          ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
 def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epilogue(block, layers):
     """A residual-read loop with low-rank adapters (`ResidualReads(adapter_rank=8)`, its time rows a batch
-    row's, `TimeReads`) differentiated, on an sm90 (its template interpreted), each launch its selector's:
-    each read's shift is its adapters' second product's launch (`kernels.adapted_read`), its epilogue reading
-    the stream it shifts, wherever the read runs: a read a layer (`DepthAttention.shifted`, a first layer's
-    of whole sources among them), a pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row)
-    and a sub-block's later layers one bank (`ReadBank`), forward and reverse (row 17674)."""
+    row's, `TimeReads`), its step lowered for H100s, each launch its selector's: each read's shift is its
+    adapters' second product's launch (`kernels.adapted_read`), its epilogue reading the stream it shifts,
+    wherever the read runs: a read a layer (`DepthAttention.shifted`, a first layer's of whole sources among
+    them), a pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row) and a sub-block's
+    later layers one bank (`ReadBank`), forward and reverse (row 17674)."""
+    from kernel_compile import lowered_for
+
     from dew.nn.kernels import generation, tuning
 
     rule = ResidualReads(block, TimeReads(3), adapter_rank=8)
     looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
         num_layers=8, emb_features=128, dtype=jnp.bfloat16, residual_in_fp32=False)
     tokens = ids(length=16)
-    tree = jax.eval_shape(looped.init, jax.random.key(0), tokens)
-
-    def loss(params):
-        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True))
-
+    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+    specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
+             jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
     # Each launch its selector's (no kernel named for the step's every product).
-    with generation.assumed("sm90", interpreted=True), tuning.seen() as launched:
-        jax.eval_shape(jax.grad(loss), tree["params"])
+    with generation.assumed("sm90"), tuning.seen() as launched:
+        lowered_for(_stepped(looped), specs, "sm90", None)
     _assert_shifts_launch(launched, tokens.size, 3 * 8, looped.emb_features, jnp.bfloat16)
 
 
