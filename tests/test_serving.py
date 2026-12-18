@@ -850,9 +850,12 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
                     for key, prompt in enumerate(PROMPTS[2:4]))
     paired.step()
     paired.step()
-    assert both.running() and (paired.occupancy, paired.queued) == (1, 2)
+    # One continuation of the first seated, its other and both of the second's waiting.
+    assert both.running() and (paired.occupancy, paired.queued) == (1, 3)
     paired.cancel(both)
     paired.step()
+    # Both of the first's retired, the second's two waiting for the slot its row left.
+    assert (paired.occupancy, paired.queued) == (0, 2)
     failure = RuntimeError("a device check failed")
     paired.fail(failure)
     with pytest.raises(CancelledError):
