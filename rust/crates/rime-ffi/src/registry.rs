@@ -17,6 +17,8 @@
 //!   compilation cache without invoking `ptxas`.
 
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 #[cfg(test)]
@@ -93,6 +95,14 @@ static REF_COMMITS: Mutex<()> = Mutex::new(());
 static PERSIST_BLOB_CALLS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static LAUNCH_RECORD_READS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next `install_schedule_ref`, between its snapshot of the active
+    /// cache and its commit.
+    static BEFORE_REF_COMMIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Fails this thread's next ref write after its rename, as a failed directory sync would.
+    static FAIL_AFTER_REF_WRITE: Cell<bool> = const { Cell::new(false) };
+}
 
 fn cubin_table() -> &'static RwLock<CubinMap> {
     CUBINS.get_or_init(|| RwLock::new(HashMap::new()))
@@ -185,6 +195,19 @@ fn mark_schedule_ref_backed(
         && cache.activation.epoch == activation.epoch
     {
         cache.backed.insert(schedule_key, image_digest);
+    }
+}
+
+/// Withdraws what the active activation counted for `schedule_key`. A ref write for it, from any
+/// activation into any location, may change what the active location holds; the count comes back
+/// only from a write that completes, or a read, in the active activation.
+fn withdraw_schedule_ref_backing(schedule_key: &[u8; 32]) {
+    if let Some(cache) = persistent_slot()
+        .write()
+        .expect("persistent cache dir lock poisoned")
+        .as_mut()
+    {
+        cache.backed.remove(schedule_key);
     }
 }
 
@@ -320,6 +343,27 @@ fn persist_schedule_ref_in(
     persist_blob_if_changed(loc, &fname, &encoded)
 }
 
+/// Writes `schedule_key`'s ref to `image_digest` durably into `activation`'s location, holding
+/// `REF_COMMITS`: the active activation's count for the key is withdrawn first, and counted again
+/// once the write completes, in `activation` if it is still the active one. A write that fails,
+/// even after its rename made the ref visible, leaves the key uncounted.
+fn commit_schedule_ref_in(
+    activation: &Activation,
+    schedule_key: &[u8; 32],
+    image_digest: &[u8; 32],
+) -> Result<(), FfiError> {
+    withdraw_schedule_ref_backing(schedule_key);
+    persist_schedule_ref_in(schedule_key, image_digest, &activation.loc)?;
+    #[cfg(test)]
+    if FAIL_AFTER_REF_WRITE.with(|fail| fail.replace(false)) {
+        return Err(FfiError::CachePersist(
+            "injected failure after the ref's rename".into(),
+        ));
+    }
+    mark_schedule_ref_backed(activation, *schedule_key, *image_digest);
+    Ok(())
+}
+
 /// Whether `fname` beneath `loc` is a regular file holding exactly `expected`, read only.
 fn holds_blob_in(
     loc: &PersistentCacheLocation,
@@ -383,10 +427,13 @@ pub fn install_schedule_ref(
     if let Some(ref activation) = activation {
         persist_entry_in(&entry, &activation.loc)?;
     }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_REF_COMMIT.with(RefCell::take) {
+        hook();
+    }
     let _commit = ref_commit();
     if let Some(ref activation) = activation {
-        persist_schedule_ref_in(schedule_key, image_digest, &activation.loc)?;
-        mark_schedule_ref_backed(activation, *schedule_key, *image_digest);
+        commit_schedule_ref_in(activation, schedule_key, image_digest)?;
     }
     map_schedule_ref(*schedule_key, *image_digest);
     Ok(())
@@ -437,11 +484,12 @@ pub fn lookup_schedule_ref_verified(
     if let Some(digest) = mapped_digest(schedule_key) {
         let entry = get_verified_in(&digest, Some(loc))?;
         if !is_schedule_ref_backed(&activation, schedule_key, &digest) {
-            if !holds_schedule_ref_in(loc, schedule_key, &entry)? {
+            if holds_schedule_ref_in(loc, schedule_key, &entry)? {
+                mark_schedule_ref_backed(&activation, *schedule_key, digest);
+            } else {
                 persist_entry_in(&entry, loc)?;
-                persist_schedule_ref_in(schedule_key, &digest, loc)?;
+                commit_schedule_ref_in(&activation, schedule_key, &digest)?;
             }
-            mark_schedule_ref_backed(&activation, *schedule_key, digest);
         }
         return Ok(Some(entry));
     }
@@ -1507,29 +1555,30 @@ mod tests {
 
     #[cfg(all(unix, not(miri)))]
     #[test]
-    fn a_held_image_is_compared_with_an_oversized_root_record_by_length() {
+    fn a_held_image_is_compared_with_a_grown_root_record_by_length() {
         let _guard = TEST_CACHE_LOCK.lock().unwrap();
         let prev = persistent_location();
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("rime_cache_sparse_{pid}"));
+        let dir = std::env::temp_dir().join(format!("rime_cache_grown_{pid}"));
         let _ = std::fs::remove_dir_all(&dir);
-        let cubin = minimal_elf_cubin_for_symbol("rime_sparse_kern");
+        let cubin = minimal_elf_cubin_for_symbol("rime_grown_kern");
         let sched = [0x6eu8; 32];
 
         clear();
         set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
-        let id = install_entry(image_of(&cubin, 0x0e, "rime_sparse_kern")).unwrap();
+        let id = install_entry(image_of(&cubin, 0x0e, "rime_grown_kern")).unwrap();
         install_schedule_ref(&sched, &id).unwrap();
         let bundle = export_bundle(&[id]).unwrap();
 
-        // The root's record becomes a sparse 64 GiB file. With the image restored in memory, the
-        // lookup refuses the root's record on its length alone, reading no record.
+        // The root's record grows one byte past its length. With the image restored in memory,
+        // the lookup refuses the root's record on its length alone, reading no record.
         let record = dir.join("rime_images").join(cache_entry_filename(&id));
+        let grown = std::fs::metadata(&record).unwrap().len() + 1;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&record)
             .unwrap()
-            .set_len(1 << 36)
+            .set_len(grown)
             .unwrap();
         clear();
         install_bundle(bundle).unwrap();
@@ -1539,6 +1588,96 @@ mod tests {
         install_schedule_ref(&sched, &id).unwrap();
         clear();
         assert_eq!(resolved(&sched), id);
+
+        clear();
+        activate(prev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_publisher_paused_across_root_switches_leaves_warm_and_cold_agreeing() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
+        let prev = persistent_location();
+        let pid = std::process::id();
+        let dir_a = std::env::temp_dir().join(format!("rime_cache_paused_a_{pid}"));
+        let dir_b = std::env::temp_dir().join(format!("rime_cache_paused_b_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let images = || Some(PathBuf::from("rime_images"));
+        let cubin = minimal_elf_cubin_for_symbol("rime_paused_kern");
+        let sched = [0x7bu8; 32];
+
+        // A holds and the process maps K -> D2.
+        clear();
+        set_persistent_cache_location(Some(dir_a.clone()), images());
+        let d1 = install_entry(image_of(&cubin, 0x21, "rime_paused_kern")).unwrap();
+        let d2 = install_entry(image_of(&cubin, 0x22, "rime_paused_kern")).unwrap();
+        install_schedule_ref(&sched, &d2).unwrap();
+
+        // P snapshots A to publish D1 and pauses before its commit. Meanwhile: switch to B, where
+        // Q snapshots B to publish D2 and pauses too; switch back to A, where a lookup counts
+        // K -> D2. Then P commits D1 into A, and Q commits D2 into B.
+        let (captured_tx, captured_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (q_tx, q_rx) = std::sync::mpsc::channel();
+        let (b, a) = (dir_b.clone(), dir_a.clone());
+        BEFORE_REF_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                set_persistent_cache_location(Some(b), images());
+                let q = std::thread::spawn(move || {
+                    BEFORE_REF_COMMIT.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            captured_tx.send(()).unwrap();
+                            go_rx.recv().unwrap();
+                        }))
+                    });
+                    install_schedule_ref(&sched, &d2).unwrap();
+                });
+                captured_rx.recv().unwrap();
+                set_persistent_cache_location(Some(a), images());
+                assert_eq!(resolved(&sched), d2);
+                q_tx.send(q).unwrap();
+            }))
+        });
+        install_schedule_ref(&sched, &d1).unwrap();
+        go_tx.send(()).unwrap();
+        q_rx.recv().unwrap().join().unwrap();
+
+        let warm = resolved(&sched);
+        clear();
+        assert_eq!(warm, resolved(&sched));
+
+        clear();
+        activate(prev);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_publication_failing_after_its_ref_is_visible_leaves_warm_and_cold_agreeing() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
+        let prev = persistent_location();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("rime_cache_failed_sync_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cubin = minimal_elf_cubin_for_symbol("rime_failed_kern");
+        let sched = [0x7cu8; 32];
+
+        clear();
+        set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
+        let d1 = install_entry(image_of(&cubin, 0x31, "rime_failed_kern")).unwrap();
+        let d2 = install_entry(image_of(&cubin, 0x32, "rime_failed_kern")).unwrap();
+        install_schedule_ref(&sched, &d1).unwrap();
+
+        // Publishing D2 renames its ref into place and then errs, as a failed directory sync
+        // would: the process still maps D1, and the root names D2.
+        FAIL_AFTER_REF_WRITE.with(|fail| fail.set(true));
+        assert!(install_schedule_ref(&sched, &d2).is_err());
+        let warm = resolved(&sched);
+        clear();
+        assert_eq!(warm, resolved(&sched));
 
         clear();
         activate(prev);
