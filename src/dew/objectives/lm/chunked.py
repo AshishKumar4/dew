@@ -1392,9 +1392,12 @@ class _Table(NamedTuple):
 def _read_table(head: OutputTable, states: jax.Array) -> _Table:
     """`head`'s table as its products over `states` read it (`_Table`): every head's one read of its table
     (row 17397: a distillation read the stored fp32 matrix past the narrow read and gathered it whole; its
-    review: the narrow read gathered, its ranks' cotangents rounded before they met)."""
+    review: the narrow read gathered, its ranks' cotangents rounded before they met), gathered in the dtype
+    its product takes its operands in (`_operand_dtype`), an untied fp32 table's under the bf16 algorithm
+    bf16 (row 17558: it read no narrow copy, and was gathered in fp32, twice the bytes its product reads)."""
     read, stored = head.product_matrix(states), head.scored_matrix()
-    narrow = read.dtype if narrower(read.dtype, stored.dtype) else None
+    gathered = jnp.dtype(_operand_dtype(_head_product(head, states), read.dtype))
+    narrow = gathered if narrower(gathered, stored.dtype) else None
     if not head.vocab_major:
         read, stored = read.T, stored.T
     return _Table(read, stored, narrow)
@@ -1423,7 +1426,12 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     hidden, reference = head.states(hidden), jax.lax.stop_gradient(reference_head.states(reference))
     if hidden.shape[:-1] != targets.shape or reference.shape[:-1] != targets.shape:
         raise ValueError(f"{hidden.shape[:-1]} and {reference.shape[:-1]} states for {targets.shape} targets")
-    held, other = _read_table(head, hidden), _read_table(reference_head, reference).read
+    held, reference_read = _read_table(head, hidden), _read_table(reference_head, reference)
+    # The frozen reference's table in the dtype its product reads it in, before a mesh's map gathers it: it
+    # takes no gradient, so no adjoint reads it wider (row 17558's review: an untied fp32 teacher gathered
+    # fp32 to be read in bf16).
+    other = (reference_read.read if reference_read.narrow is None
+             else reference_read.read.astype(reference_read.narrow))
     if held.read.shape[0] != other.shape[0]:
         raise ValueError(f"the KL compares two distributions column by column, and the head scores "
                          f"{held.read.shape[0]} ids where the reference's scores {other.shape[0]}")

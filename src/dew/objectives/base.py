@@ -1274,16 +1274,17 @@ class Objective(ABC, Generic[Loss, Effects]):
                                                                    *vars(klass).get("executed", ())))
 
     def training_record(self) -> dict[str, JSON]:
-        """What its loss computes beside its model, as a step records it (`dew.checkpoints.Checkpoints.save`'s
-        `training`), which a direct resume holds a run to (`dew.training.startup.computation_differs`; row
-        9020: an LM's `z_loss` changed and resumed): each public setting its trace key states by value
-        (`trace_key`) that is a number, a string, a truth value, None or a sequence of them, but those a
-        resume may change (`resumed_freely`). A setting of another kind, its modules and held trees among
+        """What its loss computes beside its model, as a step records it (`Checkpoints.save`'s `training`),
+        which a direct resume holds a run to (`startup.computation_differs`; row 9020): each public setting
+        its trace key states by value that is a number, a string, a truth value, None or a sequence of them,
+        but those a resume may change (`resumed_freely`), and an objective it holds by its own record (row
+        17556: a distillation's student's). A setting of another kind, its modules and held trees among
         them, which its model's record and its draw state, is left out: a record refuses by what it states."""
         left = {*type(self)._untraced(), *type(self).resumed_freely(), *HELD}
         settings: dict[str, JSON] = {}
         for name, value in sorted(vars(self).items()):
-            recorded = _setting_record(value)
+            recorded = (value.training_record() if isinstance(value, Objective)
+                        else _setting_record(value))
             if not name.startswith("_") and name not in left and not isinstance(recorded, _Unrecorded):
                 settings[name] = recorded
         return settings

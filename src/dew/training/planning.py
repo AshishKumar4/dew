@@ -2016,7 +2016,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         instead. Neither estimate admits a program. A saved gathered fit starts there directly."""
         fit, rung = self.fits_at.get(self.rung()), self.current()
         gathered = dataclasses.replace(start, loop_gathered=True)
-        if (fit is None or fit[0] != split or self.resumed is not None or start.loop_gathered
+        # A resume's rung that read its block gathered stands there (`start.loop_gathered`, as its record
+        # states it); one whose record states no gathered read, the plan's choice or a checkpoint's from
+        # before the read was recorded, is asked it as any start is (row 17557).
+        if (fit is None or fit[0] != split or start.loop_gathered
                 or gathered in self.asked or gathered in self.folded.values()):
             return split
         (candidate, executable, _), sampled = fit[1], fit[2]
@@ -2074,8 +2077,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         miss, candidate = self.misses.get((rung, missed)), self.lowered.get((missed, rung))
         gathered = dataclasses.replace(start, loop_gathered=True)
         asked = gathered in self.asked or gathered in self.folded.values()
-        copy = (None if miss is None or candidate is None or start.loop_gathered or self.resumed is not None
-                or asked else self.gathered_copy(candidate))
+        copy = (None if miss is None or candidate is None or start.loop_gathered or asked
+                else self.gathered_copy(candidate))
         room = None if copy is None or miss is None else miss.room_at(split)
         if all(self.gather(room is not None and copy is not None and room >= copy)):
             self.folded[split] = None
