@@ -13,11 +13,11 @@ from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
 from reference_error import assert_as_exact
-from serving_support import Served, assert_served_as_exact
+from serving_support import Served, assert_served_as_exact, assert_served_through_its_cache_as_exact
 from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
 
 from dew.inference import TextGeneration
-from dew.inference.serving import PagedKV
+from dew.inference.serving import DenseKV, PagedKV
 from dew.layout import Forks, coordinates
 from dew.nn import programs
 from dew.nn.kv_cache import KVCache, write_cache
@@ -39,7 +39,8 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 """A layer keeping two windows of two keys and its unfinished prefix: it discards a document's keys from six
 on."""
 
-SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
+SEEDS = {"served qsa, float8": 16, "served qsa, float8 over pages": 16,
+         "qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
          "qsa cached decode, longrope past its switch": 16, "qsa cached decode, 33 slots": 16,
          "qsa cached decode, 33 slots in pages of 3": 16, "qsa blocked decode": 16,
          "qsa blocked decode, gated and paged": 16, "qsa blocked decode of eight, packed": 16,
@@ -364,6 +365,23 @@ def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_a
     task = TextGeneration(model, initialized(model))
     assert_served_as_exact(task, requests, label, serving=serving, seeds=(SEEDS[label],) * 2,
                            **{"budget": 8, **given})
+
+
+@attending("reference")
+@pytest.mark.parametrize("label", ["served qsa, float8", "served qsa, float8 over pages"])
+def test_a_server_of_qsa_layers_scores_its_draws_over_a_float8_cache_as_its_rounding_does(label):
+    """A server of two rows over a QSA decoder whose cache stores its keys and values as float8 codes and
+    scales, dense or a pool of pages of 4: its draws score on par with the decoder's own cached decode of them
+    through a cache of the same format, each held to the float64 forward that reads the codes and scales its
+    cache held (check 1, `assert_served_through_its_cache_as_exact`); its indexer's keys, places and windows
+    kept beside the codes at their own width, its kept keys read dequantized (`KVStore.gather`)."""
+    layout = KVCache(quantized="float8_e4m3fn", **({"page_size": 4, "pages": 24} if "pages" in label else {}))
+    cache = PagedKV(layout=layout, prefix_cache=False) if "pages" in label else DenseKV(layout)
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=64)
+    assert_served_through_its_cache_as_exact(TextGeneration(model, initialized(model)),
+                                             (Served(7), Served(5), Served(9)), label,
+                                             serving={"slots": 2, "capacity": 64, "cache": cache}, budget=8,
+                                             seeds=SEEDS[label])
 
 
 def test_a_qsa_cache_keeps_window_state_only_where_its_rows_merge_into_a_cache_discarding_windows():
