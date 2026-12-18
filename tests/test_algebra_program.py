@@ -272,21 +272,28 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
 
 
 def test_a_marked_span_called_twice_where_a_block_reads_its_calls_bindings_binds_at_each_call():
-    """A marked span holding a product (`gemm.gemm`, an H100's launch interpreted) called at two sites of one
-    trace, within a block reading the calls its traces bind (`grouped_matmul.weighed`: their templates'
-    bindings, values of the trace that made them, which no held trace replays), binds at each: the block
-    reads two calls, each held trace made afresh there (`_cache.binding`)."""
+    """A marked span holding a product (`gemm.gemm`, an H100's launch interpreted) whose epilogue closes over
+    a scalar the span makes (held across weighings: the fixture of the test above), called at two sites of
+    one trace over different operands, within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`: their templates' bindings, values of the trace that made them, which no held
+    trace replays), binds at each: the block reads one call for each site, each held trace made afresh
+    there (`_cache.binding`), where the second site took the first's held trace and bound nothing."""
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
     from dew.nn.kernels import gemm, generation, grouped_matmul
+    from dew.nn.kernels.templates.hooks import Hook
 
     def spanned(x, w):
-        return gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True)
+        # A scalar of the span's own trace, no constant of the span's, closed over by the epilogue.
+        scale = jnp.sum(x.astype(jnp.float32))
+        return gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True,
+                         epilogue=Hook(lambda tile: tile * scale))
 
     span = derivatives.marked(Algebra(), spanned)
-    operands = (jnp.ones((128, 64), jnp.bfloat16), jnp.ones((64, 128), jnp.bfloat16))
+    operands = tuple(jnp.full(shape, value, jnp.bfloat16)
+                     for shape, value in (((128, 64), 1), ((64, 128), 1), ((128, 64), 2), ((64, 128), 3)))
     with generation.assumed("sm90", interpreted=True), grouped_matmul.weighed() as calls:
-        jax.jit(lambda x, w: span(x, w) + span(x, w)).trace(*operands)
+        jax.jit(lambda x, w, y, v: span(x, w) + span(y, v)).trace(*operands)
         bound = len(calls)
     assert bound == 2, bound
 
