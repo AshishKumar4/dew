@@ -548,9 +548,11 @@ class NativeRolloutServer:
             settled(future, draw)
 
         def withdrawn(done: Future[Draw]) -> None:
-            # Cancelled by its caller (a rollout its scheduler cancelled, `PromptSource.cancel`): its request
-            # withdrawn from the server, which no later step settles here.
+            # Cancelled by its caller (a rollout its scheduler cancelled, `PromptSource.cancel`): this owner
+            # of the future tells its waiters (`concurrent.futures.wait` counts a cancelled future done once
+            # told), and withdraws its request from the server, which no later step settles here.
             if done.cancelled() and self._claimed(done):
+                done.set_running_or_notify_cancel()
                 server.cancel(ticket)
 
         ticket.add_done_callback(resolve)

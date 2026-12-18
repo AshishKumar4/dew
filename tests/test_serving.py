@@ -822,8 +822,11 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     slot and its pages to its budget's end): the next step retires it, its ticket settled cancelled, and the
     request waiting for its pages seats in them and draws what it draws alone, no later call writing the
     withdrawn row's keys there; the server steps none of the budget the withdrawn row no longer draws. A
-    request withdrawn as it waits never seats."""
-    from concurrent.futures import CancelledError
+    request withdrawn as it waits never seats, and a wait on every ticket ends (its review: a cancelled
+    future's waiters were never told). A request of two continuations withdrawn with one seated retires both;
+    a failure after it settles every other request and leaves the withdrawn one's outcome (its review: the
+    waiting continuation's ticket was settled twice, the sweep raising)."""
+    from concurrent.futures import CancelledError, wait
 
     sampling = Sampling(temperature=0.0)
     lone = task(sampling)
@@ -838,16 +841,33 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     server.run()
     with pytest.raises(CancelledError):
         running.result()
-    assert dropped.cancelled()
+    assert dropped.cancelled() and not wait([running, waiting, dropped], timeout=0).not_done
     assert_same_draws(waiting.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
     assert server.steps < 2 * WITHDRAWN_BUDGET, server.steps
+
+    paired = Server.from_task(dataclasses.replace(lone, n=2), slots=1, capacity=128)
+    both, behind = (paired.submit(prompt, WITHDRAWN_BUDGET, key=key)
+                    for key, prompt in enumerate(PROMPTS[2:4]))
+    paired.step()
+    paired.step()
+    assert both.running() and (paired.occupancy, paired.queued) == (1, 2)
+    paired.cancel(both)
+    paired.step()
+    failure = RuntimeError("a device check failed")
+    paired.fail(failure)
+    with pytest.raises(CancelledError):
+        both.result()
+    assert behind.exception() is failure
 
 
 def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
     """A prompt rollout its scheduler cancels (`PromptSource.cancel`, as a lookahead batch drawn again at
     another count is, row 17628) withdraws its draw from Dew's own server (`NativeRolloutServer`), whose
     pages a rollout submitted after it then draws in: the server steps none of the cancelled draw's budget
-    past its withdrawal, where the draw had run on unscored, holding them to its budget's end."""
+    past its withdrawal, where the draw had run on unscored, holding them to its budget's end; a wait on the
+    cancelled rollout, or on a draw cancelled on the server, ends."""
+    from concurrent.futures import wait
+
     from dew.data.prompts import PromptRecord
     from dew.inference.rollouts import NativeRolloutServer
     from dew.objectives.rl.sessions import Status, Task
@@ -859,10 +879,15 @@ def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
     cancelled, later = (Task(name, {"prompt": prompt, "record": PromptRecord()})
                         for name, prompt in (("cancelled", (1, 2, 3, 4, 5, 6, 7)), ("later", (9, 8))))
     try:
-        source.cancel(source.submit(cancelled, 1, version=0, key=jax.random.key(0)))
+        rollouts = source.submit(cancelled, 1, version=0, key=jax.random.key(0))
+        source.cancel(rollouts)
         (drawn,) = source.submit(later, 1, version=0, key=jax.random.key(1))
         # Drawn to its budget, no policy's EOS ending it.
         assert drawn.result().status is Status.TRUNCATED
+        # A cancelled rollout's waiters, and a cancelled draw's, are told.
+        draw = server.submit((1, 2, 3), WITHDRAWN_BUDGET, key=2)
+        draw.cancel()
+        assert not wait([*rollouts, draw], timeout=60).not_done
     finally:
         source.close()
         server.close()

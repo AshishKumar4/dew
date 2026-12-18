@@ -1747,9 +1747,6 @@ class Server:
         """Whether the row runs as it is seated: a request's first seated continuation claims its ticket,
         which can no longer be cancelled. One cancelled while it waited is dropped, its slot free and its
         reservation back, and so is each of its continuations, its ticket told once."""
-        if row.ticket.done():
-            # A request withdrawn while it ran (`_retired`): its continuations still waiting never seat.
-            return False
         if row.ticket not in self._dropped and (row.ticket.running()
                                                 or row.ticket.set_running_or_notify_cancel()):
             return True
@@ -1799,16 +1796,19 @@ class Server:
                          "retired": retired}
 
     def _retired(self) -> list[int]:
-        """Retire each request withdrawn while it ran (`cancel`): each of its seated rows leaves its slot,
-        held unseated until the draws a call in flight made there are read (`_holding`), its pages back
-        (`release`); its continuations still waiting never seat (`_claimed`); its ticket settled with
-        `CancelledError`. The slots its rows left, which no call after drives (`step`)."""
+        """Retire each request withdrawn while it ran (`cancel`), every continuation of it at once: each of
+        its seated rows leaves its slot, held unseated until the draws a call in flight made there are read
+        (`_holding`), its pages back (`release`); each still waiting leaves the queue, holding none yet; its
+        ticket settled with `CancelledError`. The slots its rows left, which no call after drives (`step`)."""
         with self._withdrawal:
             withdrawn, self._withdrawing = self._withdrawing, set()
+        if not withdrawn:
+            return []
         left = [slot for slot, row in self._rows.items() if row.ticket in withdrawn]
         for slot in left:
             self.rows.release(self._rows.pop(slot))
             self._holding.add(slot)
+        self._waiting.withdrawn(lambda row: row.ticket in withdrawn)
         for ticket in withdrawn:
             self._gathering.pop(ticket, None)
             # One whose rows all finished before the step read its withdrawal keeps its generation.
@@ -1990,7 +1990,9 @@ class Server:
         told = set(self._dropped)
         self._dropped.clear()
         for ticket in dict.fromkeys(row.ticket for row in waiting):
-            if ticket not in told:
+            # One settled already (a withdrawn request's, `_retired`) keeps its outcome; a cancelled one's
+            # waiters are told (`settled`).
+            if ticket not in told and not (ticket.done() and not ticket.cancelled()):
                 settled(ticket, failure)
 
     def _finish(self, row: _Row, *, terminated: bool) -> None:

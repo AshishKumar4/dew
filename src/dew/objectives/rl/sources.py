@@ -303,7 +303,9 @@ class PromptSource:
         scored: Future[Session] = Future()
 
         def score() -> None:
-            if scored.cancelled():
+            # Claimed for its reward, or cancelled (`cancel`) and its waiters told: `concurrent.futures.wait`
+            # counts a cancelled future done once told.
+            if not scored.set_running_or_notify_cancel():
                 return
             try:
                 rollout = self._rollout(task, prompt, version, drawn)
