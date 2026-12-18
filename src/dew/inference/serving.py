@@ -1546,8 +1546,8 @@ class Server:
         self._pending = (error, draws)
 
     def _finished_said(self) -> JSON:
-        """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)` each, as
-        every process agrees on them (`_agreed`)."""
+        """This process's finished rows whose states a capture keeps (`_kept_history`), `(slot, entry)`
+        each, as every process agrees on them (`_agreed`)."""
         return [[slot, entry] for slot, entry in self._finished]
 
     def _kept_states(self, finished: list[tuple[int, int]]) -> None:
