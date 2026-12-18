@@ -395,13 +395,13 @@ class _ScaledTgmm(MosaicTgmm):
     K_MAJOR: ClassVar[bool] = True
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array, prologue_operands: tuple = (),
-             gather: tuple | None = None, beside: tuple = (), *, out_dtype: str, interpret: bool,
-             hooks: Hooks = NO_HOOKS, exact_sums: bool = False, dense: bool = False, step_scales: tuple = (),
-             mx_scales: tuple = (), config: tiling.Tiles, return_residuals: bool = False,
-             whole_steps: bool = False):
+             gather: tuple | None = None, beside: tuple = (), epilogue_operands: tuple = (), *,
+             out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS, exact_sums: bool = False,
+             dense: bool = False, step_scales: tuple = (), mx_scales: tuple = (), config: tiling.Tiles,
+             return_residuals: bool = False, whole_steps: bool = False):
         from .templates.gemm import mosaic_tgmm
 
-        del prologue_operands, gather, beside, hooks, return_residuals, whole_steps
+        del prologue_operands, gather, beside, epilogue_operands, hooks, return_residuals, whole_steps
         target = generation.gpu_target()
         bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret,
                           exact_sums=exact_sums, dense=dense, step_scales=step_scales, mx_scales=mx_scales)
