@@ -669,9 +669,10 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     launch laying its rows by none. The write's streams and their squares (`formed_statistics`, the mix
     written once beside each token's sum of its rounded streams' squares), its launch interpreted and XLA's
     arm, the latter too over a mesh splitting the tokens (Auto, no axes stated: XLA's program partitions
-    itself, no map of whole rows), chosen or named: the streams bitwise the mix's, the squares within the fp32
-    reduction bound of float64's; of no tokens, empty streams and squares (XLA's arm, the rows' extents
-    stated, none inferred from an empty row)."""
+    itself, no map of whole rows), chosen or named, and over an Explicit mesh splitting the streams' features,
+    named (row 17621: its sides read on their own axes, no stream's parts merged with its split features):
+    the streams bitwise the mix's, the squares within the fp32 reduction bound of float64's; of no tokens,
+    empty streams and squares (XLA's arm, the rows' extents stated, none inferred from an empty row)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.selection import KernelRefused
@@ -743,6 +744,16 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
                                    for side in formed.sides))
         split = [norm_swiglu.formed_statistics(placed, dtype=bf16, implementation=each)
                  for each in ("auto", "xla")]
+    features = Mesh(np.asarray(jax.devices()[:2]), ("model",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(features):
+        # Each side its features split where it holds a row's columns, replicated elsewhere.
+        def featured(side):
+            spec = (*(None,) * (side.value.ndim - 1), "model") if side.axes[-1] == "columns" else ()
+            return Side(jax.device_put(side.value, NamedSharding(features, PartitionSpec(*spec))), side.axes)
+
+        featured_sides = tuple(map(featured, formed.sides))
+        split.append(norm_swiglu.formed_statistics(Hook(mixed, featured_sides), dtype=bf16,
+                                                   implementation="xla"))
     for written, summed in (norm_swiglu._written_statistics(formed, 0, bf16, kernel="pallas", interpret=True),
                             norm_swiglu.formed_statistics(formed, dtype=bf16), *split):
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))

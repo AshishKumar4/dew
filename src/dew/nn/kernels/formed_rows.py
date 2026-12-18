@@ -12,6 +12,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable, Sequence
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -51,24 +52,63 @@ def kinds_of(hook: Hook, refused: Callable[[str], Exception]) -> tuple[str, ...]
     return tuple(kinds)
 
 
+def _extents(kind: str, parts: int, width: int) -> tuple[int, ...]:
+    """A side of `kind`'s extents past the rows over `parts` streams `width` wide."""
+    return {"rows": (parts, width), "values": (parts,), "pairs": (parts, parts), "tile": (width,),
+            "value": ()}[kind]
+
+
+def _placed(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, width: int,
+            refused: Callable[[str], Exception]) -> None:
+    """`refused(why)` raised where a side of `hook` of its kind (`kinds`) lies on none of the rows `lead` of
+    `parts` streams `width` wide at its kind's extents."""
+    for side, kind in zip(hook.sides, kinds, strict=True):
+        if tuple(side.value.shape) != (*lead, *_extents(kind, parts, width)):
+            raise refused(f"a {kind} side of shape {side.value.shape} lies on none of the rows {lead} of "
+                          f"{parts} streams {width} wide")
+
+
 def laid(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, width: int,
          refused: Callable[[str], Exception]) -> tuple[tuple[jax.Array, ...], ...]:
     """Each of `hook`'s sides of `kinds` laid on the rows `lead` of `parts` streams `width` wide, a tuple of
     laid operands a side: a stream's parts side by side `[rows, parts * width]`, a value a row a part `[rows,
     parts]` (a pair's `parts` such, its `j`th part's values one), a row's columns `[rows, width]`, a value a
-    row `[rows]`; `refused(why)` raised where a side lies on none of the rows at its kind's extents."""
-    extents = {"rows": (parts, width), "values": (parts,), "pairs": (parts, parts), "tile": (width,),
-               "value": ()}
+    row `[rows]`; `refused(why)` raised where a side lies on none of the rows at its kind's extents
+    (`_placed`). A launch's operands, a shard's whole rows: a stream's parts merged with its features, which
+    a mesh splitting the features leaves no shard of (`whole` reads the sides as they lie)."""
+    _placed(hook, kinds, lead, parts, width, refused)
     rows, groups = math.prod(lead), []
     for side, kind in zip(hook.sides, kinds, strict=True):
-        value = side.value
-        if tuple(value.shape) != (*lead, *extents[kind]):
-            raise refused(f"a {kind} side of shape {value.shape} lies on none of the rows {lead} of {parts} "
-                          f"streams {width} wide")
+        value, extents = side.value, _extents(kind, parts, width)
         groups.append(tuple(value[..., j, :].reshape(rows, parts) for j in range(parts)) if kind == "pairs"
-                      else (value.reshape(rows, math.prod(extents[kind])) if extents[kind] else
-                            value.reshape(rows),))
+                      else (value.reshape(rows, math.prod(extents)) if extents else value.reshape(rows),))
     return tuple(groups)
+
+
+def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
+    """The streams `[..., parts, width]` `hook` forms (`fn(*reads)` the streams' `parts` tiles) of its sides
+    read whole on their own axes, as a launch's tiles read them (`Formed.whole`): a stream's parts each
+    `[..., width]`, a value a row a part `[..., 1]` each (a pair's `tiles[j][k]`), a row's columns as they
+    lie, a value a row `[..., 1]`. XLA's program of the sides as they lie, merging none of their axes (a
+    mesh may split a stream's features apart from its parts, row 17621); `refused(why)` raised where a side
+    follows no kind's axes, lies on none of the rows at its kind's extents, or none holds a stream's parts."""
+    if hook.fn is None:
+        raise refused("streams formed by no function")
+    kinds, first = kinds_of(hook, refused), anchor(hook, refused)
+    *lead, parts, width = hook.sides[first].value.shape
+    _placed(hook, kinds, tuple(lead), parts, width, refused)
+
+    def read(value, kind: str):
+        if kind == "rows":
+            return tuple(value[..., j, :] for j in range(parts))
+        if kind == "values":
+            return tuple(value[..., j, None] for j in range(parts))
+        if kind == "pairs":
+            return tuple(tuple(value[..., j, k, None] for k in range(parts)) for j in range(parts))
+        return value if kind == "tile" else value[..., None]
+
+    return jnp.stack(hook.fn(*(read(side.value, kind) for side, kind in zip(hook.sides, kinds, strict=True))),
+                     axis=-2)
 
 
 def grouped(kinds: Sequence[str], parts: int, reads: Sequence) -> tuple:
@@ -92,59 +132,102 @@ def reads(kinds: Sequence[str], parts: int, tile: tuple[int, int], dtypes: Seque
 
 
 @dataclasses.dataclass(frozen=True)
-class Row:
+class Tile:
+    """How a hooked row launch stores one of its consumers' outputs (`stored_as`' layout, `layout`): its
+    hook's tiles a part as they are, in `dtype`, the streams' shape. The one description its write
+    (`written`), its tiles' reduction (`laid`), its slot among the launch's outputs (`along`: a sum along
+    the row, else a written output) and its logical shape (`shape`) are read from."""
+
+    dtype: str
+    along: ClassVar[bool] = False
+    """Whether the launch sums it along each part's row (`rows.reduce_rows`' `along`), else writes it."""
+
+    def written(self, parted: bool, parts: int):
+        """How the launch writes it (`rows.reduce_rows`' `dtypes`, or its `along`'s `rows.Along`): a dtype's
+        tile a part (`rows.Parted`) where its rows are `parted` of `parts` streams."""
+        from .templates import rows
+
+        del parts
+        return rows.Parted(jnp.dtype(self.dtype)) if parted else jnp.dtype(self.dtype)
+
+    def laid(self, tiles: tuple):
+        """Its hook's `tiles` a part as the launch writes or sums them."""
+        return tiles
+
+    def shape(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
+        """Its logical shape over streams `[*lead, parts, width]`."""
+        return (*lead, parts, width)
+
+
+@dataclasses.dataclass(frozen=True)
+class Row(Tile):
     """A hooked row launch's output summed over a row's parts (a write's input cotangent, its streams'
     cotangents times their weights): the hook's tiles a part summed in fp32, rounded once to `dtype` as the
     launch stores it, one tile a row."""
 
-    dtype: str
+    def written(self, parted: bool, parts: int):
+        del parted, parts
+        return jnp.dtype(self.dtype)
+
+    def laid(self, tiles: tuple):
+        return functools.reduce(jnp.add, (tile.astype(jnp.float32) for tile in tiles))
+
+    def shape(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
+        return (*lead, width)
 
 
 @dataclasses.dataclass(frozen=True)
-class RowSums:
+class RowSums(Tile):
     """A hooked row launch's output summed along each part's row (a write's weights' cotangents, each
     stream's cotangent against its branch): the hook's tiles a part, each summed in fp32 as the launch walks
     the row (`rows.reduce_rows`' `along`), rounded once to `dtype`, a value a row a part."""
 
-    dtype: str
+    along: ClassVar[bool] = True
+
+    def written(self, parted: bool, parts: int):
+        from .templates import rows
+
+        del parted
+        return rows.Along(jnp.dtype(self.dtype), parts)
+
+    def shape(self, lead: tuple[int, ...], parts: int, width: int) -> tuple[int, ...]:
+        return (*lead, parts)
 
 
-type Stored = str | Row | RowSums
-"""How a hooked row launch stores one of its consumers' outputs: a dtype's tile a part, or a `Row`'s or
-a `RowSums`' reduction of the hook's tiles a part."""
+type Stored = str | Tile
+"""How a hooked row launch stores one of its consumers' outputs: a dtype's tile a part (its `Tile`), or a
+`Row`'s or a `RowSums`' reduction of the hook's tiles a part."""
+
+
+def layout(stored: Stored) -> Tile:
+    """`stored` as its layout: a dtype's its `Tile`."""
+    return stored if isinstance(stored, Tile) else Tile(jnp.dtype(stored).name)
 
 
 def stored_dtypes(stored_as: Sequence[Stored], *, parted: bool, parts: int) -> tuple[tuple, tuple]:
-    """A hooked row launch's stored outputs as it writes them: their dtypes (`rows.reduce_rows`' `dtypes`), a
-    dtype's tile a part (`rows.Parted`) where its rows are `parted`, a `Row`'s one tile, none of a
-    `RowSums`'; and each `RowSums`' sums along the row (its `along`, `rows.Along`), its `parts` a row side by
-    side in its own dtype, as the launch writes them."""
-    from .templates import rows
-
-    dtypes = tuple(jnp.dtype(layout.dtype) if isinstance(layout, Row)
-                   else rows.Parted(jnp.dtype(layout)) if parted else jnp.dtype(layout)
-                   for layout in stored_as if not isinstance(layout, RowSums))
-    return dtypes, tuple(rows.Along(jnp.dtype(layout.dtype), parts) for layout in stored_as
-                         if isinstance(layout, RowSums))
+    """A hooked row launch's stored outputs as it writes them (each `Tile.written`): those it writes
+    (`rows.reduce_rows`' `dtypes`), and each sum along the row (its `along`, `rows.Along`), its `parts` a row
+    side by side in its own dtype."""
+    layouts = tuple(map(layout, stored_as))
+    return (tuple(each.written(parted, parts) for each in layouts if not each.along),
+            tuple(each.written(parted, parts) for each in layouts if each.along))
 
 
 def laid_outputs(made: tuple, stored_as: Sequence[Stored]) -> tuple[list, list]:
-    """A hook's outputs at a tile (`made`, each a tuple of its tiles a part) as the launch writes them: those
-    it stores (a part's tiles, or a `Row`'s summed over the parts in fp32) and the summands it sums along
-    the row (each `RowSums`' tiles), in their order."""
-    stored = [functools.reduce(jnp.add, (tile.astype(jnp.float32) for tile in tiles))
-              if isinstance(layout, Row) else tiles
-              for tiles, layout in zip(made, stored_as, strict=True) if not isinstance(layout, RowSums)]
-    summed = [tile for tiles, layout in zip(made, stored_as, strict=True) if isinstance(layout, RowSums)
-              for tile in tiles]
+    """A hook's outputs at a tile (`made`, each a tuple of its tiles a part) as the launch writes them
+    (`Tile.laid`): those it stores, and the summands it sums along the row, in their order."""
+    layouts = tuple(map(layout, stored_as))
+    stored = [each.laid(tiles) for tiles, each in zip(made, layouts, strict=True) if not each.along]
+    summed = [tile for tiles, each in zip(made, layouts, strict=True) if each.along
+              for tile in each.laid(tiles)]
     return stored, summed
 
 
 def stored_outputs(written: Sequence, summed: Sequence, stored_as: Sequence[Stored]) -> tuple:
-    """A hooked launch's outputs in `stored_as`' order: each written one (`written`) and each `RowSums`' (its
-    parts' sums along the row, `[rows, parts]` in its dtype, `summed`), each as the launch wrote it."""
+    """A hooked launch's outputs in `stored_as`' order: each written one (`written`) and each sum along the
+    row (its parts' sums, `[rows, parts]` in its dtype, `summed`), each as the launch wrote it."""
     outputs, sums = iter(written), iter(summed)
-    return tuple(next(sums) if isinstance(layout, RowSums) else next(outputs) for layout in stored_as)
+    return tuple(next(sums) if layout(each).along else next(outputs) for each in stored_as)
 
 
 @dataclasses.dataclass(frozen=True)
