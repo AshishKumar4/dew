@@ -22,7 +22,7 @@ from dew.nn.inputs import ModelInputs, local_rows, mesh_of
 from dew.nn.inspection import component, in_parts
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
-from dew.nn.protocols import BankedStacks, ForkedCalls, HiddenStates, LoopGathering, OutputTable
+from dew.nn.protocols import BankedStacks, ForkedCalls, HiddenStates, OutputTable
 from dew.objectives.base import (
     OMITTED,
     Aux,
@@ -185,9 +185,9 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     passes_progress = True
     _model_part = "policy"
     undelegated: ClassVar[Mapping[str, str]] = dict.fromkeys(
-        ("real_lengths", "scored_tokens", "model_flops", "training_flops"),
-        "its actor's geometry reads a text batch, which a rollout's packed ids are not: its work is refused "
-        "by name (`MissingFlopsCount`) until its actor states a rollout's")
+        ("real_lengths", "scored_tokens", "model_flops", "training_flops", "loop_input_shape", "looped"),
+        "its actor's geometry reads a text batch, which a rollout's packed ids are not, until its actor "
+        "states a rollout's: its work refused by name (`MissingFlopsCount`), its loop gathered by none")
     """The capabilities its actor states that it answers by no delegation, each with its reason (row
     17565)."""
 
@@ -262,14 +262,6 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         critic = (nested_sites("critic", self.critic.bank_sites(part(store, "critic")))
                   if isinstance(self.critic, BankedStacks) else ())
         return (*nested_sites("policy", self.actor.bank_sites(part(store, "policy"))), *critic)
-
-    def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
-        """The actor's decoder's rows and tokens a microbatch."""
-        return self.actor.loop_input_shape(batch)
-
-    def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
-        """The actor's one-block loop over the policy's tree, the critic's run whole."""
-        return self.actor.looped(part(variables, "policy"))
 
     def reads_pass_counts(self) -> bool:
         """Whether the actor's loss runs its loop at the count a batch gives its rows; the critic runs its
