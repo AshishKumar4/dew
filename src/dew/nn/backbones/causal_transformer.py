@@ -119,16 +119,8 @@ from .decoder_stack import DecoderBank, Loop, StackView, StageSplit, banked_coll
 from .embeddings import prepared_embeddings
 from .layer_names import group_layers, layer_index, stacked_by_stage, stage_count
 from .layer_plan import LayerKind, LayerSpec, ResolvedKind, layer_streams
-from .looping import (
-    gathered_reads,
-    gathered_span,
-    loop_gathers,
-    refined,
-    residual_reads,
-    run_loop,
-    summed_reads,
-    walks_fixed,
-)
+from .loop_gathering import gathered_reads, gathered_span, loop_gathers, summed_reads
+from .looping import refined, residual_reads, run_loop, walks_fixed
 
 _INTERMEDIATES = "intermediates"
 """The collection flax's `capture_intermediates` fills."""
@@ -2000,19 +1992,21 @@ class CausalTransformer(LinearProducts):
 
     @nn.nowrap
     def gathered_span(self) -> tuple[int, int]:
-        """`LoopGathering.gathered_span`: its loop's (`looping.gathered_span`)."""
+        """`LoopGathering.gathered_span`: its loop's (`loop_gathering.gathered_span`)."""
         return gathered_span(self._one_block_loop(), self.num_layers)
 
     @nn.nowrap
     def gathered_reads(self, path: tuple[str, ...], ndim: int) -> bool:
-        """`LoopGathering.gathered_reads`: as its passes gather (`looping.gathered_reads`), but what they read
+        """`LoopGathering.gathered_reads`: as its passes gather (`loop_gathering.gathered_reads`), but what
+        they read
         where it lies (`reads_in_place`)."""
         return gathered_reads(self._one_block_loop(), self.gathered_span(), path) and not self.reads_in_place(
             path, ndim)
 
     @nn.nowrap
     def summed_reads(self, path: tuple[str, ...], ndim: int) -> bool:
-        """`LoopGathering.summed_reads`: as its passes sum (`looping.summed_reads`), never a table its layer
+        """`LoopGathering.summed_reads`: as its passes sum (`loop_gathering.summed_reads`), never a table its
+        layer
         looks rows up in (`sharding.looked_up`)."""
         return (summed_reads(self._one_block_loop(), self.gathered_span(), path, ndim)
                 and not self.reads_in_place(path, ndim))

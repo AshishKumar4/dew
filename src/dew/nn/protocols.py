@@ -863,10 +863,10 @@ between them; and a fixed walk's `before`, the estimate its last evaluation read
 
 GATHERED_COPY = "gathered_copy"
 """The collection a caller hands a gathered loop's step copies of its block's matrices in
-(`looping.handed_copy`), each at its parameter's path, stacked `[n, *leaf]` whole on each of the gathered
-axes' `n` devices: the passes read them in place of gathering their own (`Loop.gathered`), and the step's
-gradient of each is every device's own partial sum, stacked as the copy is, for the caller to add up over
-its steps and reduce once (`sharding.handed_over`)."""
+(`loop_gathering.handed_copy`), each at its parameter's path, stacked `[n, *leaf]` whole on each of the
+gathered axes' `n` devices: the passes read them in place of gathering their own (`Loop.gathered`), and the
+step's gradient of each is every device's own partial sum, stacked as the copy is, for the caller to add up
+over its steps and reduce once (`sharding.handed_over`)."""
 
 EXIT_PASSES = "exit_passes"
 """The collection a looped decoder under an exit threshold (`Loop.exit_threshold`) writes each token's
