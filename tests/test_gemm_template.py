@@ -1231,6 +1231,40 @@ def test_a_depth_split_grouped_kernel_gradients_epilogue_runs_each_groups_matrix
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_kernel_gradients_epilogue_side_split_by_its_type_takes_no_launch_reading_it_whole():
+    """A grouped kernel gradient (`gemm.gemm_t`) on an sm90's launch interpreted, its rows and cotangent
+    whole on each device and the momentum its epilogue updates split across an Explicit mesh by its columns:
+    the launch is placed as every operand it reads lies, the epilogue's sides among them (`launched_whole`,
+    as the forward's), so no Mosaic launch reads the split momentum as if whole (XLA gathering it to every
+    device, or refusing), XLA's program running the update where it lies (row 17801); bitwise the update of
+    the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(17801)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), DEPTH, WIDTH)), jnp.float32)
+    decay, scale = (jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32) for _ in range(2))
+    rows = jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32)
+    want = _momentum(_kernel_gradient(x, dy, SIZES), momentum, decay, scale, rows)
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), generation.assumed("sm90"), tuning.seen() as launched:
+        momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+
+        @jax.jit
+        def updated(x, dy, momentum):
+            sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                     Side(scale, ("columns",)), Side(rows, ("rows",)))
+            return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32,
+                               epilogue=Hook(_momentum, sides), interpret_on_cpu=True)
+
+        got = updated(x, dy, momentum)
+    whole = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert not whole, whole
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @INTERPRETS
 @pytest.mark.parametrize("named", [True, False], ids=["the template named", "by default"])
 @pytest.mark.parametrize("column", [False, True], ids=["mapped rows", "a matrix's own column"])

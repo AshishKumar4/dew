@@ -828,7 +828,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays, *, interpret):
         group_sizes = held(group_sizes)
         tabled = any(table is not None for table in tables)
-        whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
+        # Every operand the launch reads, the epilogue's sides too, as the forward's (`_gemm`).
+        whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
         fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
         sides, axes, broadcast = hook_sides.launchable(ops, along)
         # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
