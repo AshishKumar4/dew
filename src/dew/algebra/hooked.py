@@ -372,7 +372,9 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[_Step]
         if any(isinstance(var, jcore.Var) and var in fenced for var in equation.invars):
             fenced.update(equation.outvars)
         if step.view:
-            viewed[equation.outvars[0]], laying = invars[0], equation
+            if isinstance(source := invars[0], jcore.Var):
+                viewed[equation.outvars[0]] = source
+            laying = equation
         elif step.fence is not None:
             tie = step.fence
             passed = tie.passing(made)
@@ -710,12 +712,14 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
     from jax._src import shard_map
 
     count = len(body.invars)
+    # The call's own view of the result's rows (`_Reached.viewed`): its sides handed in it, merged here.
+    viewed = any(step.primitive is jax.lax.reshape_p for step in path)
 
     def local(*arrays):
         values = dict(zip(body.invars, arrays[:count], strict=True))
         stages_bound(body.eqns[:place], values)
         given = arrays[count:count + len(sides)]
-        laid = tuple(value if side.merged is None else _merged(value, *side.merged)
+        laid = tuple(_merged(value, *side.merged) if viewed and side.merged is not None else value
                      for value, side in zip(given, sides, strict=True))
         made = inner.call(chain, first, sides, outputs, formed, *(values[var] for var in inner.inputs), *laid,
                           *arrays[count + len(sides):])
@@ -743,9 +747,8 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
     spec = params["out_specs"][out]
     entries = (*spec, *(None,) * (len(shape_of(first)) - len(spec)))
     others = tuple(each for index, each in enumerate(params["out_specs"]) if index != out)
-    split = tuple(PartitionSpec(*(None if dim is None else entries[dim]
-                                  for dim in (side.spans if side.in_view is None else side.in_view)))
-                  for side in sides)
+    split = tuple(PartitionSpec(*(None if dim is None else entries[dim] for dim in (
+        side.in_view if viewed and side.in_view is not None else side.spans))) for side in sides)
     # A formed side's region's sides split by their rows, as the result's are.
     split += tuple(PartitionSpec(*entries[:forming.rows], *(None,) * (len(shape_of(var)) - forming.rows))
                    for forming in (() if formed is None else formed.formed) for var in forming.sides)

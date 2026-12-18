@@ -377,11 +377,11 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
     # The weight whole on each device, every other operand split by its rows.
     placed = tuple(jax.device_put(each, jax.sharding.NamedSharding(mesh, whole if at == 1 else rows))
                    for at, each in enumerate(operands))
-    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
-        with jax.set_mesh(mesh):
-            written = jax.jit(step)(*placed)
-            with tuning.seen() as launches:
-                hooked = dew.jit(step)(*placed)
+    chosen = generation.chosen(grouped_matmul="mosaic")
+    with generation.assumed("sm90", interpreted=True), chosen, jax.set_mesh(mesh):
+        written = jax.jit(step)(*placed)
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*placed)
     epilogues = {each.arguments.arguments["tokens"].shape[0] for each in launches
                  if isinstance(each.op, grouped_matmul.MosaicGmm)
                  and len(each.arguments.arguments.get("epilogue_operands", ())) == 2}
