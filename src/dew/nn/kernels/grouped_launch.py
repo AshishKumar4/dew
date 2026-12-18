@@ -144,7 +144,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                 ba.arguments['tokens'], *ba.arguments.get('prologue_operands', ()))),
             epilogue_dtypes=hooks.epilogue_dtypes or (() if hooks.epilogue is None else (
                 'float32', *named(*ba.arguments.get('epilogue_operands', ())))),
-            accumulators=1 if ba.arguments.get('paired') is None else 2, group_tiles=self.GROUP_TILES)
+            accumulators=1 if ba.arguments.get('paired') is None else 2,
+            # Its epilogue's sides by group read at a tile's one group (`Hooks.group_tiles`): stated of an
+            # epilogue alone, so a call of no hooks binds `NO_HOOKS` as it is, which its plans compare with.
+            group_tiles=self.GROUP_TILES and hooks.epilogue is not None)
         if self.name == 'mosaic' and (stated.prologue is not None or stated.epilogue is not None):
             from .templates.gemm.locality import bound
             # Its epilogue bound too, a grouped call's alike (row 15311): eligibility, derivation, tuning and
