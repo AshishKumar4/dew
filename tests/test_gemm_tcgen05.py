@@ -595,22 +595,22 @@ def _pulled_sides():
 def _adapted_shift(sources: int, *, named: bool = True):
     """An adapted anchored read's shift (row 17674) at a looped decoder's shapes: two batch rows of 4096
     tokens of 2048, the adapters' three rows of rank 32 (`[8192, 96] @ [96, 2048]`, grouped by batch row),
-    its epilogue reading the state, `sources` sources and each one's row weight and scale and batch row's
-    columns (`kernels.adapted_read.shifted`), the template `named` or chosen by default: six a looped read's
-    sources, seventeen a long loop's."""
+    its epilogue reading the state, `sources` sources, each one's share and batch row's `c_s`, its starts
+    the site's own (`kernels.adapted_read.shifted`), the template `named` or chosen by default: six a looped
+    read's sources, seventeen a long loop's."""
     from dew.nn.kernels import adapted_read
 
     tokens, width, depth, groups = 8192, 2048, 96, 2
 
-    def shifted(low, matrix, state, rowed, scales, columns, *values):
+    def shifted(low, matrix, state, shares, betas, *values):
         with generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext():
-            return adapted_read.shifted(values, rowed, low, matrix, scales=scales, columns=columns,
+            return adapted_read.shifted(values, shares, low, matrix, starts=(1.0,) * sources, betas=betas,
                                         state=state)
 
     bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
                  for dtype in (jnp.bfloat16, jnp.float32))
     return shifted, (bf16((tokens, depth)), bf16((depth, width)), bf16((tokens, width)),
-                     f32((tokens, sources)), f32((tokens, sources)), f32((groups, sources, width)),
+                     f32((tokens, sources)), f32((groups, sources, width)),
                      *(bf16((tokens, width)),) * sources)
 
 

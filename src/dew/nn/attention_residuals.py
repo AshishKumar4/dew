@@ -55,6 +55,7 @@ from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn, struct
 
 from .dense import watched_or_owned
@@ -813,12 +814,18 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     if adapted and _batch_rows(at, _leaf(values[0])) is not None:
         formed = tuple(_formed(value) for value in values)
+        # Its starts a constant of the shift's program where the read states them, else (a scan's traced
+        # layer row) operands of its map.
+        folded = _concrete(starts)
         read = functools.partial(_adapted_shift, norm_eps=norm_eps, scaled=scaled)
+
+        def shifting(values, at, state, tables, valid, *traced):
+            return (read(values, at, state, folded if folded is not None else traced[0], tables, valid),)
         # Each shard's own rows, as a mixed read's (`mixed_sources.rows_per_shard`): its batch rows its
         # product's groups, its one output a row's features.
-        operands = (formed, jnp.asarray(at), state, jnp.asarray(starts), tables, valid)
-        return mixed_sources.rows_per_shard(lambda *operands: (read(*operands),), operands,
-                                            residual_axes(formed[0]), (True,), rowed=1)[0]
+        operands = (formed, jnp.asarray(at), state, tables, valid,
+                    *(() if folded is not None else (jnp.asarray(starts),)))
+        return mixed_sources.rows_per_shard(shifting, operands, residual_axes(formed[0]), (True,), rowed=1)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted or not mixed_sources.walks(values):
         formed = tuple(_formed(value) for value in values)
@@ -903,16 +910,25 @@ def _batch_rows(at, value) -> int | None:
     return weights[0]
 
 
+def _concrete(starts) -> tuple[float, ...] | None:
+    """A read's starts as the floats it states (a site's own, `DepthAttention.anchored`), None where a scan
+    reads them as data (a layer row of its starts, traced)."""
+    if any(isinstance(start, jax.core.Tracer) for start in jax.tree.leaves(starts)):
+        return None
+    return tuple(float(start) for start in np.ravel(np.asarray(starts)))
+
+
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
                    valid: jax.Array | None, *, norm_eps: float, scaled: bool, interpret=None) -> jax.Array:
-    """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`,
-    row 17674): its shares and the adapters' first product of the stream the starts weigh in XLA's arithmetic
+    """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`, row
+    17674): its shares and the adapters' first product of the stream the starts weigh in XLA's arithmetic
     (`mixed_sources.adapter_inputs`, `_adapted_low`), then the second product, its epilogue forming the
-    departure and the
-    state's shift (`state`, None for the departure alone in the read's wide dtype) from the sources and each
-    one's weight, `share_s·β_s + ω_s·(share_s - 1)` (`β_s = at @ bias_s` each batch row's), a mixture's
-    `share_s - ω_s`, rounded once: no wide departure or second product's output written. `interpret`, its
-    row walk and its product interpreted in a CPU process as the GPU it emulates (their own seams)."""
+    departure and the state's shift (`state`, None for the departure alone in the read's wide dtype) from the
+    sources and each one's weight, `share_s·c_s - ω_s` (`c_s = ω_s + β_s`, `β_s = at @ bias_s` each batch
+    row's), a mixture's `share_s - ω_s` (`kernels.adapted_read`: `starts` concrete floats a constant of its
+    program, or an array a scan traces its rows' data), rounded once: no wide departure or second product's
+    output written. `interpret`, its row walk and its product interpreted in a CPU process as the GPU it
+    emulates (their own seams)."""
     from .kernels import mixed_sources
     from .kernels.adapted_read import shifted as adapted_shifted
 
@@ -926,19 +942,17 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
         norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(values[0]), interpret=interpret)
     low = _adapted_low(normed, at, tables, values[0]).astype(compute)
     rows, rank = tables.adapter_b.shape[0], tables.adapter_b.shape[1]
-    shares, starts = shares.reshape(-1, len(values)), jnp.asarray(starts, wide)
-    # A mixture's weight a row's, `share_s - ω_s`; an anchored read's `share_s·β_s + ω_s·(share_s - 1)`,
-    # `β_s` its batch row's (`c_s = ω_s + β_s`).
-    rowed, scales, columns = shares - starts, None, None
+    # Each batch row's `β_s = at @ bias_s` (`c_s = ω_s + β_s`); a mixture none.
+    betas = None
     if tables.bias is not None:
         weights = jnp.reshape(jnp.asarray(at, wide), (-1, rows))
-        columns = jnp.einsum('ar,rnd->and', weights, tables.bias.astype(wide))
-        rowed, scales = starts * (shares - 1), shares
+        betas = jnp.einsum('ar,rnd->and', weights, tables.bias.astype(wide))
     held = None if state is None else state.reshape(-1, width)
-    shifted = adapted_shifted(tuple(value.reshape(-1, width) for value in values), rowed,
-                              low.reshape(-1, rows * rank), tables.adapter_b.reshape(rows * rank, width),
-                              scales=scales, columns=columns, state=held,
-                              interpret_on_cpu=interpret is not None)
+    shifted = adapted_shifted(tuple(value.reshape(-1, width) for value in values),
+                              shares.reshape(-1, len(values)), low.reshape(-1, rows * rank),
+                              tables.adapter_b.reshape(rows * rank, width),
+                              starts=starts if isinstance(starts, tuple) else jnp.asarray(starts, wide),
+                              betas=betas, state=held, interpret_on_cpu=interpret is not None)
     return shifted.reshape(shape)
 
 

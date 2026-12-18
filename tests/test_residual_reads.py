@@ -984,9 +984,14 @@ def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
     assert sorted([cotangent, *held]) in barriers, (held, barriers)
 
 
+STARTS = (1.0, 0.5, 0.5, 1.0)
+"""An adapted read's starts (`ω`): its anchor and its stream's whole, two halves between."""
+
+
+@pytest.mark.parametrize("traced", [False, True], ids=["its site's starts", "a scan's starts"])
 @pytest.mark.parametrize("offset", [True, False], ids=["its stream's partial offset", "whole sources"])
 @pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
-def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset):
+def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset, traced):
     """An adapted anchored read's shift (`attention_residuals._adapted_shift`, row 17674) of the stream
     `state` it departs from, its last source that stream's partial offset (a later layer's read) or its
     sources whole beside it (a first layer's), its starts operands as a scan's layer row is (traced), on an
@@ -1009,7 +1014,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
         # The sources but the last, then the stream and the last source (its anchor, where an offset).
         streams = tuple(rng.standard_normal((batch, tokens, width)).astype(jnp.bfloat16)
                         for _ in range(count + 1))
-        starts = np.asarray([1.0, 0.5, 0.5, 1.0], np.float32)
+        starts = np.asarray(STARTS, np.float32)
         at = np.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), np.float32)
         queries, bias = ((0.5 * rng.standard_normal(shape)).astype(np.float32)
                          for shape in ((rows, width), (rows, count, width)))
@@ -1024,8 +1029,10 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
         return tuple(attention_residuals._formed(each) for each in sources), state
 
     def read(sources, state, starts, at, tables):
-        return attention_residuals._adapted_shift(sources, at, state, starts, tables, None, norm_eps=1e-6,
-                                                  scaled=True, interpret=True)
+        # A site's starts the floats it states, a constant of the shift's program; a scan's its data.
+        stated = tuple(float(start) for start in STARTS)
+        return attention_residuals._adapted_shift(sources, at, state, starts if traced else stated, tables,
+                                                  None, norm_eps=1e-6, scaled=True, interpret=True)
 
     def apart(sources, state, starts, at, tables):
         departure = attention_residuals._formed_departure(sources, starts, at, tables, norm_eps=1e-6)
@@ -1054,17 +1061,18 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     hooked = [each.arguments.arguments["epilogue_operands"] for each in launched
               if isinstance(each.op, grouped_matmul.MosaicGmm) and each.arguments.arguments["hooks"].epilogue
               is not None]
-    # The shifted read's one launch and the departure's: each source's tile and its row's weight, and an
-    # anchored read's row's scale and batch row's columns, beside the shifted read's state.
-    assert sorted(map(len, hooked)) == [(4 - 2 * mixture) * count + shifted for shifted in (False, True)], (
-        launched)
+    # The shifted read's one launch and the departure's: each source's tile and its row's share (a mixture's
+    # weight), an anchored read's batch row's columns, a scan's starts its anchored rows' second values,
+    # beside the shifted read's state.
+    sides = count * (2 + (not mixture) * (1 + traced))
+    assert sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched
     assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",
                     seeds=8)
 
 
-@pytest.mark.parametrize("block, layers", [(1, None), (4, None), (4, (4, 8))],
+@pytest.mark.parametrize("block, layers, depth", [(1, None, 4), (4, None, 8), (4, (4, 8), 8)],
                          ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
-def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epilogue(block, layers):
+def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epilogue(block, layers, depth):
     """A residual-read loop with low-rank adapters (`ResidualReads(adapter_rank=8)`, its time rows a batch
     row's, `TimeReads`), its step lowered for H100s, each launch its selector's: each read's shift is its
     adapters' second product's launch (`kernels.adapted_read`), its epilogue reading the stream it shifts,
@@ -1077,7 +1085,7 @@ def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epil
 
     rule = ResidualReads(block, TimeReads(3), adapter_rank=8)
     looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
-        num_layers=8, emb_features=128, dtype=jnp.bfloat16, residual_in_fp32=False)
+        num_layers=depth, emb_features=128, dtype=jnp.bfloat16, residual_in_fp32=False)
     tokens = ids(length=16)
     variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
     specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
