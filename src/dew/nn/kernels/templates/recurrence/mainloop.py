@@ -1429,14 +1429,6 @@ def _walk_laid(call: Call, scope: Callable[[int], resources.Scope], registers: i
     return found, programs, planning, registers
 
 
-def _tile_at(index, grid: tuple, grid_names: tuple) -> dict:
-    """`grid`'s indices by name of a persistent loop's tile `index` (its first axis the slowest)."""
-    flat, indices = index[0], {}
-    for axis, extent in reversed(tuple(zip(grid_names, grid, strict=True))):
-        flat, indices[axis] = flat // extent, flat % extent
-    return indices
-
-
 def _product_widths(blocks: dict, staging: tuple, chunk: int) -> tuple[int, ...]:
     """Each width a launch's products may take: a row or column count of a tile it streams or stages (a
     product's right operand, as it is or transposed), the chunk's or a sub-chunk's (`algebra.SUB`, the
@@ -1574,7 +1566,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
 
     A `persistent` launch runs `grid`'s tiles on as many programs as the device's multiprocessors hold at
     once, its streams' rings running on across them (`_planned_launch`): the family's `persist` takes each
-    tile's walk from its program at the tile's indices (`_tile_at`). A program that `reduces` none takes no
+    tile's walk from its program at the tile's indices (`unravelled`). A program that `reduces` none takes no
     reduction scratch (`_scope`; the compile gate holds its plan's shared memory to at least the compiled
     kernel's).
     `after` are the `(shape, dtype)` tiles its program scopes after its walks (`final_memory_landing`), which
@@ -1710,7 +1702,7 @@ def _recorded(collected: list, record: "Launch", out_type, *arrays):
 def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple, grid_names: tuple,
                interpret: bool, producer: int | None, *, once=None, claimed: tuple = ()) -> None:
     """A persistent launch's program (`launch_kernel`'s): `grid`'s tiles' walks, each its program's at the
-    tile's indices (`given`, `_tile_at`) where `live` holds, on the family's persist, its rings running on
+    tile's indices (`given`, `unravelled`) where `live` holds, on the family's persist, its rings running on
     across them, its once streams (`mosaic.Walk.once`) its launch's `once` blocks a tile's, its producer
     lowered to `producer` (the floor its launch plans with): each tile's whole walk, its segments, prologue
     and read among it (`mosaic.Walk.persisted`). Its tiles in a fixed order over its programs, or claimed
@@ -1722,7 +1714,8 @@ def _persisted(family: mosaic.Family, streams, given, live, arrays, grid: tuple,
         return walked
 
     def schedule(index):
-        at = dict(zip(grid_names, index, strict=True)) if claimed else _tile_at(index, grid, grid_names)
+        at = (dict(zip(grid_names, index, strict=True)) if claimed
+              else unravelled(index[0], dict(zip(grid_names, grid, strict=True))))
         walked = tile(at)
         return Scheduled(live(at, arrays, family.entry_of), walked.steps, walked.views, at, walked.once)
 
@@ -2216,7 +2209,8 @@ def lane_walks(table, lane, lanes: int, tiles: dict[str, int], entry: Callable, 
 
 
 def unravelled(index, sizes: dict[str, int]) -> dict:
-    """`index` into a grid of `sizes` (by name, the last the fastest) as each name's index."""
+    """`index` into a grid of `sizes` (by name, the last the fastest) as each name's index: a persistent
+    loop's tile's (`_planned_launch`) and a walk's pair's (`lane_walks`)."""
     found = {}
     for name, size in reversed(sizes.items()):
         found[name], index = index % size, index // size
@@ -2267,11 +2261,12 @@ def memory_walking(call: Call, once, name: str, given: Operand, given_ref, out_r
 def walk_lanes(call: Call, name: str, held: Held, tiles: dict[str, int], sequences: int, laying: Laying, *,
                loops: bool) -> tuple[dict, Laid, int | None]:
     """A states or reverse walk's grid, its launch laid over it (`laid_launch`, `laying` the rest of its
-    description) and, where its programs loop, their count: as many as the device holds at once at the
-    plan's residency (`cost.wave`), at most the table's pairs of a sequence and a tile of `tiles` (its heads,
-    value and key blocks), each program taking its turns of the live ones (`lane_walks`); where it `loops`
-    none (a forked or kept walk) a program a sequence and tile. A grid a sequence each, sized by the
-    documents' bound, launched every empty sequence's programs (a 32k-token row's walks without a bound:
+    description) and, where its programs loop, their count: where the table's pairs of a laid sequence and a
+    tile of `tiles` (its heads, value and key blocks) pass the programs the device holds at once at the
+    plan's residency (`cost.wave`), a wave of them, each taking its turns of the live ones (`lane_walks`);
+    else, or where it `loops` none (a forked or kept walk), a program a pair, which walks its one where it is
+    live (`sequence_live`), no turn of its own to take. A grid a sequence each, sized by the documents'
+    bound, launched every empty sequence's programs past a wave (a 32k-token row's walks without a bound:
     65,536 programs a row for a few dozen documents' few thousand); a tile's sequences in lanes, as many as
     whole tiles fill a wave, left the rest of the wave idle and each program its tile's share (a B300's
     gated delta net's reverse walk: 256 programs of a wave of 296, its idlest multiprocessor's active cycles
@@ -2279,12 +2274,12 @@ def walk_lanes(call: Call, name: str, held: Held, tiles: dict[str, int], sequenc
     count = math.prod(tiles.values())
     rest = {key: value for key, value in laying.items() if key not in ("blocks", "stages")}
     laid = laid_launch(call, name, held, laying["blocks"], (count,), laying["stages"], **rest)
-    if not loops:
-        return {"sequences": sequences, **tiles}, laid._replace(programs=sequences * count), None
-    wave = cost.wave(call.target.multiprocessors or None, laid.plan.programs if laid.plan else 1)
-    # Its plan its residency's alone, whatever its grid.
-    programs = max(1, min(sequences * count, wave))
-    return {"sequences": programs}, laid._replace(programs=programs), programs
+    if loops:
+        # Its plan its residency's alone, whatever its grid.
+        wave = cost.wave(call.target.multiprocessors or None, laid.plan.programs if laid.plan else 1)
+        if sequences * count > wave:
+            return {"sequences": wave}, laid._replace(programs=wave), wave
+    return {"sequences": sequences, **tiles}, laid._replace(programs=sequences * count), None
 
 
 def sequence_walk(call: Call, memory: Operand, name: str, walks: Walks, bv: int, *, landing, walkers: int = 1,

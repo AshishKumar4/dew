@@ -2139,14 +2139,16 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
     assert bodies and all(len(found) <= 2 and not found[-1].refused for found in bodies.values()), bodies
 
 
+@pytest.mark.parametrize('packed', [True, False], ids=['packed', 'one row'])
 @pytest.mark.parametrize('target', ['sm103', 'sm90'])
-def test_a_packed_rows_walks_fill_the_device_whatever_its_documents_bound(target):
-    """A gated delta net's training call over a packed 32,768-token row (16 key and 32 value heads of 128),
-    its documents unbounded (`max_segments` None: a sequence a chunk laid, 512): its states and reverse
-    walks each launch one wave of programs (`mainloop.walk_lanes`), each taking its turns of the pairs of a
-    live sequence and a head's value block (`mainloop.lane_walks`): not a program a laid sequence, head and
-    value block, which launched 65,536 programs to walk a few dozen documents' few thousand tiles, nor a lane
-    of a tile's sequences, whose whole tiles left the rest of a wave idle."""
+def test_a_rows_walks_fill_the_device_or_take_a_program_a_pair(target, packed):
+    """A gated delta net's training call over a 32,768-token row (16 key and 32 value heads of 128). Packed,
+    its documents unbounded (`max_segments` None: a sequence a chunk laid, 512), its states and reverse walks
+    each launch one wave of programs (`mainloop.walk_lanes`), each taking its turns of the pairs of a live
+    sequence and a head's value block (`mainloop.lane_walks`): not a program a laid sequence, head and value
+    block, which launched 65,536 programs to walk a few dozen documents' few thousand tiles, nor a lane of a
+    tile's sequences, whose whole tiles left the rest of a wave idle. Unpacked, its one sequence's pairs fewer
+    than a wave, a program a pair, which takes no turns: no loop over them, no live count read."""
     shape = jax.ShapeDtypeStruct
     length = 32768
     keyed = shape((1, length, 16, 128), jnp.bfloat16)
@@ -2154,14 +2156,14 @@ def test_a_packed_rows_walks_fill_the_device_whatever_its_documents_bound(target
         facts = template.Mosaic.launched()
         gates = shape((1, length, 32), jnp.float32), shape((1, length, 32), jnp.bfloat16)
         bound = template.MOSAIC.bind(keyed, keyed, shape((1, length, 32, 128), jnp.bfloat16), *gates, None,
-                                     shape((1, length), jnp.bool_), max_segments=None, bound=1.0,
-                                     rounded=True)
+                                     shape((1, length), jnp.bool_) if packed else None, max_segments=None,
+                                     bound=1.0, rounded=True)
         tiles = template.MOSAIC.derived(bound, facts)
         walks = {launch.name.split("__")[0]: (launch.programs, launch.resident * facts.multiprocessors)
                  for launch in template.MOSAIC.launches(bound, tiles, facts, backward=True)
                  if launch.name.split("__")[0] in mainloop.WALKS}
     assert set(walks) == set(mainloop.WALKS), walks
-    assert all(programs == wave for programs, wave in walks.values()), walks
+    assert all((programs == wave) == packed and programs <= wave for programs, wave in walks.values()), walks
 
 
 def test_a_waves_walks_take_each_live_pair_once_and_as_many_chunks_as_each_other():
