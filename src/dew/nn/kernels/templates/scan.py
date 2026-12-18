@@ -195,8 +195,9 @@ def _ranked(held: fa.FragmentedArray, base: fa.FragmentedArray, bound: fa.Fragme
     warp = arith.divui(native.warpgroup_thread(), native.i32(WARP))
     for slot, word in enumerate(words):
         total = utils.redux(word, native.i32(-1), fa.ReductionKind.ADD)
-        # Every lane of a warp holds its total; each writes it, the same word.
-        memref.store(total, exchanged, native.indexed(decision.parity, slot, warp))
+        # Every lane of a warp holds its total; one of them writes it, the word's one writer.
+        with utils.single_thread(utils.ThreadSubset.WARP):
+            memref.store(total, exchanged, native.indexed(decision.parity, slot, warp))
     utils.warpgroup_barrier()
     met = native.i32(0)
     for slot in range(len(words)):
@@ -557,7 +558,7 @@ def summed_together(values: Iterable[jax.Array], exchanged, *, interpret: bool =
 class WarpStaged:
     """`summed_together`'s staging of one sum (`plgpu.inline_mgpu`'s): each thread's positions summed in
     turn, its warp's lanes by their butterfly (`utils.warp_tree_reduce`), the warp's sum stored at its row
-    `slot` of the exchange with no barrier."""
+    `slot` of the exchange by one of its lanes (every lane holds it), with no barrier."""
 
     slot: int
 
@@ -569,7 +570,8 @@ class WarpStaged:
             own = arith.addf(own, vector.extract(held, [], [position]))
         warp = arith.divui(native.warpgroup_thread(), native.i32(WARP))
         total = utils.warp_tree_reduce(own, arith.addf, WARP)
-        memref.store(total, exchanged, native.indexed(self.slot, warp))
+        with utils.single_thread(utils.ThreadSubset.WARP):
+            memref.store(total, exchanged, native.indexed(self.slot, warp))
 
 
 @dataclasses.dataclass(frozen=True)

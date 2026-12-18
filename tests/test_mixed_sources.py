@@ -344,6 +344,31 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
                          "partial offset", scaled=8e-3)
 
 
+def _anchored_launches(sources: int, shared: bool, width: int = WIDTH) -> list[tuple[str, object, str]]:
+    """An anchored read's forward and its reverse over `sources` 64 bf16 rows of `width` compiled for a
+    compile-only B300 (its every row's weights where `shared`): each launch's name, binary and SASS."""
+    from dew.nn.kernels.templates import sass
+
+    values, at, operands = _operands("anchored", lead=(64,), width=width, sources=sources, shared=shared)
+    specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
+    read = _read("anchored", at, operands, stream=False, interpret=None)
+
+    def step(*sources):
+        def loss(sources, queries):
+            out, = read(sources, queries, operands["starts"], operands["bias"], operands["known"])
+            return jnp.sum(out)
+        return jax.value_and_grad(loss, argnums=(0, 1))(sources, operands["queries"])
+
+    with generation.assumed("sm103"), refusals.scope():
+        executable = lowered_for(step, specs, "sm103").compile()
+    found = []
+    for binary, elf in assembled.carried_entries(assembled.executable_thunks(executable)):
+        listing = sass.sass_listing(elf)
+        assert listing is not None
+        found.append((binary.kernel.split("__")[0], binary, listing))
+    return found
+
+
 @pytest.mark.parametrize("shared", [False, True], ids=["a batch row's weights", "every row's weights"])
 def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(shared):
     """An anchored read's forward and reverse compiled for a compile-only B300: its forward one row walk
@@ -352,26 +377,9 @@ def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(s
     dot, and their cotangents' sums) exchanged together (`scan.summed_together`): its warpgroup barriers
     (`BAR.SYNC`) as many over four sources as over two, where a barrier pair a sum grew with them (row
     17647)."""
-    from dew.nn.kernels.templates import sass
-
     def barriers(sources: int) -> dict[str, int]:
-        values, at, operands = _operands("anchored", lead=(64,), width=WIDTH, sources=sources, shared=shared)
-        specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
-        read = _read("anchored", at, operands, stream=False, interpret=None)
-
-        def step(*sources):
-            def loss(sources, queries):
-                out, = read(sources, queries, operands["starts"], operands["bias"], operands["known"])
-                return jnp.sum(out)
-            return jax.value_and_grad(loss, argnums=(0, 1))(sources, operands["queries"])
-
-        with generation.assumed("sm103"), refusals.scope():
-            executable = lowered_for(step, specs, "sm103").compile()
         counted: dict[str, int] = {}
-        for binary, elf in assembled.carried_entries(assembled.executable_thunks(executable)):
-            listing = sass.sass_listing(elf)
-            assert listing is not None
-            name = binary.kernel.split("__")[0]
+        for name, _, listing in _anchored_launches(sources, shared):
             counted[name] = counted.get(name, 0) + listing.count("BAR.SYNC")
         return counted
 
@@ -380,6 +388,20 @@ def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(s
     launched = {"mixed_anchored", "mixed_anchored_reverse"} if shared else ROW_LAUNCHES
     assert set(two) == set(four) == launched, (two, four)
     assert {name: two[name] for name in summing} == {name: four[name] for name in summing}, (two, four)
+
+
+def test_an_anchored_reads_reverse_past_a_row_walks_shared_memory_takes_its_column_walks():
+    """A 16-layer looped model's later read (`ResidualReads(2, TimeReads(8), core_read=True)`: 17 sources)
+    of 4096-wide rows under every row's weights, compiled for a compile-only B300: its reverse's row walk
+    would sum each source's bias gradient and the query's over its rows in 18 x 4096 fp32 of shared memory,
+    past a multiprocessor's, so the walk is not admitted (`rows.row_walked`) and the reverse takes its sums
+    and map column walks; every launch within the shared memory a CTA holds."""
+    from dew.nn.kernels import targets
+
+    found = _anchored_launches(17, shared=True, width=4096)
+    budget = targets.shared_budget(generation.gpu_target("sm103"))
+    assert {name for name, _, _ in found} == ROW_LAUNCHES, [name for name, _, _ in found]
+    assert all(binary.shared <= budget for _, binary, _ in found), [(n, b.shared) for n, b, _ in found]
 
 
 def test_a_mixed_reads_walk_counts_every_row_it_walks():

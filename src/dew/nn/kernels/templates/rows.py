@@ -1284,16 +1284,41 @@ def column_tiles() -> int:
     return _held(_target(), scan.THREADS)
 
 
-def row_walked(width: int, walk: ColumnWalk, *, mosaic: bool = True) -> int | None:
-    """The columns a row walk's tile (`row_walk`) takes on the call's target, `walk`'s tiles and its sums'
-    accumulators in a thread's registers beside its scalars; None where no warpgroup walks it (no Mosaic
-    family, or no power-of-two tile of a warpgroup's threads divides `width`)."""
+class _RowPlan(NamedTuple):
+    """A row walk's launch on the call's target (`row_walk`): its column tile, its shared memory (its sums'
+    exchange, its accumulated rows) and the programs a multiprocessor holds of it at once."""
+
+    columns: int
+    scratch: tuple
+    held: int
+
+
+def _row_plan(width: int, walk: ColumnWalk, *, kept: int, mosaic: bool) -> _RowPlan | None:
+    """`row_walk`'s launch: the widest warpgroup tile dividing `width` (`_dividing`) whose tiles and sums'
+    accumulators a thread's registers hold beside its scalars and `kept` values, its scratch, and the
+    programs a multiprocessor holds by its registers and its shared memory (`held_programs`); None where no
+    warpgroup walks it (no Mosaic family, no such tile, or no multiprocessor holds one program: its
+    accumulated rows past its shared memory, as a 17-source read's 4096-wide ones past a B300's)."""
     target = _target()
     if not warpgroups(target, mosaic):
         return None
-    capacity = _capacity(target, walk.vectors + walk.sums, walk.registers)
-    columns = max(scan.THREADS, min(pl.next_power_of_2(width), capacity))
-    return columns if width % columns == 0 else None
+    capacity = _capacity(target, walk.vectors + walk.sums, walk.registers + kept)
+    columns = _dividing(width, min(pl.next_power_of_2(width), capacity))
+    if columns is None:
+        return None
+    rows_summed = sum(walk.accumulated)
+    scratch = (scan.together_scratch(walk.sums),
+               *((gpu.SMEM((rows_summed, width), jnp.float32),) if rows_summed else ()))
+    held = held_programs(target, columns, walk.vectors + walk.sums, scalars=walk.registers + kept,
+                         scratch=scratch)
+    return _RowPlan(columns, scratch, held) if held else None
+
+
+def row_walked(width: int, walk: ColumnWalk, *, kept: int = 0, mosaic: bool = True) -> int | None:
+    """The columns a row walk's tile (`row_walk`, keeping `kept` values a row) takes on the call's target,
+    None where no warpgroup walks it (`_row_plan`): the one admission its launch takes."""
+    plan = _row_plan(width, walk, kept=kept, mosaic=mosaic)
+    return None if plan is None else plan.columns
 
 
 def _each_tile(tiles: int, body: Callable) -> None:
@@ -1343,7 +1368,7 @@ class _HeldRows:
 
 def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable, walk: ColumnWalk, *,
              width: int, name: str, interpret, keeping: tuple[int, Callable] | None = None,
-             mosaic: bool = True) -> tuple:
+             per_row: Callable | None = None, mosaic: bool = True) -> tuple:
     """A row reduction and its map in one launch on Mosaic GPU's warpgroups, its programs each walking whole
     rows (every `G`-th from their own, the first ones a row more) twice over a row's column tiles: its sums'
     pass, `summed(rows, scalars)` giving `walk.sums` summand tiles each summed along the row, every one of a
@@ -1352,6 +1377,8 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
     output) and its accumulated tables' contributions (a tile a row of each in turn, `walk.accumulated`, an
     iterable), from the row's sums, its tiles read again (the row's, where it is one tile: none read twice);
     and, `keeping` (`(count, kept)`), `kept(totals, scalars)`'s `count` values a row, from its sums alone.
+    With `per_row`, `per_row(totals, scalars)` made once a row stands for its totals in both (a softmax's
+    shares, read by each of its tiles).
     Where `column_walk`'s programs each own a column tile, a row's sums are the row's own here, so a map
     needing them (a softmax's shares) runs in the same launch, its row read once from device memory.
 
@@ -1359,22 +1386,17 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
     row's query, every row's one: a few rows' tiles, which the walk finds in L1 again), read a tile a part
     as `column_walk`'s; `scalars` as `column_walk`'s. Each accumulated table's rows are summed over the
     program's rows in shared memory, each thread its own positions (no barrier), and its kept values in
-    its registers. Takes the tile `row_walked` gives (a caller asks it first: no tile, no walk). Returns
+    its registers. Takes the plan `row_walked` admits (a caller asks it first: no plan, no walk). Returns
     its outputs (a tuple), each accumulated table's partials `[G, t, width]` (fp32, a program's each; a
     tuple) and, `keeping`, the kept values' `[G, count]` (fp32, a program's sums)."""
     kept = 0 if keeping is None else keeping[0]
-    columns = row_walked(width, walk, mosaic=mosaic)
-    if columns is None:
+    plan = _row_plan(width, walk, kept=kept, mosaic=mosaic)
+    if plan is None:
         raise ValueError(f"no warpgroup walks a {width}-wide row of {walk}")
-    size = rowed[0].shape[0]
-    target = _target()
-    tiles = width // columns
-    rows_summed = sum(walk.accumulated)
-    scratch = (scan.together_scratch(walk.sums),
-               *((gpu.SMEM((rows_summed, width), jnp.float32),) if rows_summed else ()))
-    # A wave of programs: those its multiprocessors hold at once, its tiles and accumulators their registers.
-    held = held_programs(target, columns, walk.vectors + walk.sums, scalars=walk.registers + kept,
-                         scratch=scratch)
+    size, target = rowed[0].shape[0], _target()
+    columns, scratch, held = plan
+    tiles, rows_summed = width // columns, sum(walk.accumulated)
+    # A wave of programs: those its multiprocessors hold at once (`_row_plan`'s, at least one each).
     programs = max(1, min(size, (target.multiprocessors or 1) * held))
     rpers = tuple(size // array.shape[0] for array in rowed)
     pers = tuple(size // array.shape[0] for array in scalars)
@@ -1419,6 +1441,8 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
             accumulated = (summed(single, values) if single is not None
                            else lax.fori_loop(0, tiles, summing_tile, (zero,) * walk.sums))
             totals = scan.summed_together(accumulated, exchanged, interpret=bool(interpret))
+            if per_row is not None:
+                totals = per_row(totals, values)
             # Its kept values from the row's sums alone, summed in registers.
             kept_sums = (() if keeping is None
                          else tuple(s + k for s, k in zip(sums, keeping[1](totals, values), strict=True)))
