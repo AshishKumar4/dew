@@ -247,7 +247,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
         def program(name: str, tiles: int = 1, extent: int = TRACED_TILE) -> str | None:
             hook = value.after() if name == 'epilogue' else value.before()
-            if hook is None:
+            if not callable(hook):
                 return None
             if not tile_callable(hook):
                 # A user's hook not yet restricted to a tile (a grouped epilogue before its route binds it)
