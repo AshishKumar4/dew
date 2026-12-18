@@ -828,12 +828,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
             return departure
         return (state.astype(departure.dtype) + departure).astype(state.dtype)
     leaf = _leaf(values[0])
-    wide = at_least_fp32(leaf.dtype)
-    # Each row's identity query against each source's key, `[rows, n]`, the token's rows weighing them.
-    known = None
-    if tables.identities is not None:
-        assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
-        known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
+    known = _known(tables, at_least_fp32(leaf.dtype))
     return mixed_sources.mixed_sources(
         values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
         bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled,
@@ -912,17 +907,23 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
                    valid: jax.Array | None, *, norm_eps: float, scaled: bool) -> jax.Array:
     """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`,
     row 17674): its shares and the adapters' first product of the stream the starts weigh in XLA's arithmetic
-    (`_formed_shares`, `_adapters_low`), then the second product, its epilogue forming the departure and the
+    (`mixed_sources.adapter_inputs`, `_adapted_low`), then the second product, its epilogue forming the
+    departure and the
     state's shift (`state`, None for the departure alone in the read's wide dtype) from the sources and each
     one's weight, `share_s·β_s + ω_s·(share_s - 1)` (`β_s = at @ bias_s` each batch row's), a mixture's
     `share_s - ω_s`, rounded once: no wide departure or second product's output written."""
+    from .kernels import mixed_sources
     from .kernels.adapted_read import shifted as adapted_shifted
 
     assert tables.adapter_b is not None  # an adapted read's (its caller's)
     wide, compute = at_least_fp32(values[0].dtype), values[0].dtype
     shape, width = values[0].shape, values[0].shape[-1]
-    shares = _formed_shares(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
-    low = _adapters_low(values, starts, at, tables, norm_eps=norm_eps).astype(compute)
+    # Its shares and normalized stream in one pass over the sources where a GPU walks them, else XLA's
+    # arithmetic of the same (`mixed_sources.adapter_inputs`), then the adapters' first product.
+    shares, normed = mixed_sources.adapter_inputs(
+        values, at, tables.queries, starts=starts, bias=tables.bias, known=_known(tables, wide), valid=valid,
+        norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(values[0]))
+    low = _adapted_low(normed, at, tables, values[0]).astype(compute)
     rows, rank = tables.adapter_b.shape[0], tables.adapter_b.shape[1]
     shares, starts = shares.reshape(-1, len(values)), jnp.asarray(starts, wide)
     # A mixture's weight a row's, `share_s - ω_s`; an anchored read's `share_s·β_s + ω_s·(share_s - 1)`,
@@ -963,16 +964,32 @@ def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float
 
 
 def _adapters_low(values, starts, at, tables: ReadTables, *, norm_eps: float) -> jax.Array:
-    """An adapted read's first adapter product of the stream its `starts` weigh (`Σ_s ω_s v_s`, normalized),
-    each row's `[..., rows, k]` weighed by its time rows `at` (the low-rank maps' results interpolated: their
-    factors interpolated instead would cross neighbouring rows' terms), in at least float32: the one producer
-    of the adapters' input both finishes read (`_formed_departure`'s, `_adapted_shift`'s)."""
+    """An adapted read's first adapter product (`_adapted_low`) of the stream its `starts` weigh
+    (`Σ_s ω_s v_s`, normalized as `mixed_sources.adapter_inputs` normalizes it) in XLA's arithmetic
+    (`_formed_departure`'s)."""
+    wide = at_least_fp32(values[0].dtype)
+    stream = sum(jnp.asarray(start, wide) * value.astype(wide) for value, start in zip(values, starts,
+                                                                                       strict=True))
+    return _adapted_low(residual_rmsnorm(stream, norm_eps), at, tables, values[0])
+
+
+def _adapted_low(normed, at, tables: ReadTables, source) -> jax.Array:
+    """An adapted read's first adapter product of its normalized stream `normed` in its sources' compute
+    dtype (`source`'s, a bf16 run's Tensor Cores, summed in float32), each row's `[..., rows, k]` weighed by
+    its time rows `at` (the low-rank maps' results interpolated: their factors interpolated instead would
+    cross neighbouring rows' terms), in at least float32: the one product both finishes read
+    (`_formed_departure`'s, `_adapted_shift`'s)."""
     from .pass_rules import over_streams
 
     assert tables.adapter_a is not None  # an adapted read's (its callers')
-    wide, compute = at_least_fp32(values[0].dtype), values[0].dtype
-    stream = sum(jnp.asarray(start, wide) * value.astype(wide) for value, start in zip(values, starts,
-                                                                                       strict=True))
-    low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
-                          dtype=compute)
-    return low * over_streams(at, values[0].ndim).astype(wide)[..., None]
+    low = computed_einsum('...d,rdk->...rk', normed, tables.adapter_a, dtype=source.dtype)
+    return low * over_streams(at, source.ndim).astype(at_least_fp32(source.dtype))[..., None]
+
+
+def _known(tables: ReadTables, wide) -> jax.Array | None:
+    """Each row's identity query against each source's key, `[rows, n]` (a token's rows weighing them), where
+    the read holds identity queries; None, none."""
+    if tables.identities is None:
+        return None
+    assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
+    return jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
