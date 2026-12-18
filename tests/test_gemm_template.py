@@ -1209,7 +1209,8 @@ def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch()
         jax.eval_shape(jax.vmap(one), x, dy, momentum)
     templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
                  and each.arguments.arguments.get("epilogue_operands")]
-    assert len(templated) == 1 and templated[0].arguments.arguments["tokens"].shape[0] == batch * ROWS, launched
+    assert len(templated) == 1, launched
+    assert templated[0].arguments.arguments["tokens"].shape[0] == batch * ROWS, templated
     def truth(x, dy, momentum):
         return _momentum(_kernel_gradient(x, dy, None), momentum[None], decay, scale, rows)
 
