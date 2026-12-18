@@ -226,24 +226,23 @@ class GpuTarget:
         if name in views:
             return views[name]
         if name == "dense_peaks":
-            val: object = _frozen(handle.dense_peaks)
+            views[name] = _frozen(handle.dense_peaks)
         elif name == "measured":
-            val = _frozen({k: Measured(**v) for k, v in handle.measured.items()})
+            views[name] = _frozen({k: Measured(**v) for k, v in handle.measured.items()})
         elif name == "clocked":
-            val = _frozen({k: Clocked(**v) for k, v in handle.clocked.items()})
+            views[name] = _frozen({k: Clocked(**v) for k, v in handle.clocked.items()})
         elif name == "host_links":
-            val = _frozen(handle.host_links)
+            views[name] = _frozen(handle.host_links)
         elif name == "clocks":
-            val = Clocked(**handle.clocks())
+            views[name] = Clocked(**handle.clocks())
         else:
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
-        views[name] = val
-        return val
+        return views[name]
 
     def __reduce__(self) -> tuple:
         return (GpuTarget._from_handle, (self._native_target,))
 
-    def __eq__(self, other: object) -> bool:
+    def __eq__(self, other) -> bool:
         if not isinstance(other, GpuTarget):
             return NotImplemented
         return self._native_target == other._native_target
