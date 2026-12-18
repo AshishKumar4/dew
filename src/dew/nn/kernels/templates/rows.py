@@ -1474,7 +1474,8 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
         # Every program's row steps (each marked, `row_step`), a row a step a column tile and share.
         stated = walked_rows(size * tiles * walk.groups, pl.cdiv(size, programs))
         launched = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
-                              vectors=walk.vectors, scalars=walk.registers, interpret=interpret, stated=stated)
+                              vectors=walk.vectors, scalars=walk.registers, interpret=interpret,
+                              stated=stated)
     else:
         launched = _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(),
                            interpret=interpret)
