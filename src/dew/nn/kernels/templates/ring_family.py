@@ -67,14 +67,15 @@ class Fenced:
         nvvm.fence_proxy(nvvm.ProxyKind.async_global)
 
 
-def _staged_swizzle(shape: tuple, dtype, consumers: int) -> int | None:
+def staged_swizzle(shape: tuple, dtype, consumers: int) -> int | None:
     """A block's swizzle where its rows are wider than the widest swizzle but no whole number of them (160
     bf16 columns: 320 bytes), the widest its columns take, and each of its `consumers`' even share of them,
     where it divides them (`swizzling.swizzle_for`: 32 bytes for 160 among two; a 96-column block two walkers
     slice 48 each at 32 bytes, where 64 bytes' 32-column tiles took no 48-column slice); inference's own
     (None) for every block it staged before, a row of whole widest swizzles or one narrower than one. Chosen
     only where the launch states no block's swizzle (`streams`' `swizzles`): a product's partner a launch
-    stages at its own swizzle may need this one's (row 14431)."""
+    stages at its own swizzle may need this one's (row 14431); and its partner block the same, which
+    `gemm.mosaic_gpu.partial_runs` reads."""
     widest = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES)
     columns = shape[-1]
     if columns <= widest or columns % widest == 0:
@@ -171,7 +172,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                      if name in gathered else
                      ring(shape, dtype, depth[name], consumers=consumers, multicast=name in multicast,
                           swizzle=(swizzles or {}).get(name, None if swizzles else
-                                                       _staged_swizzle(shape, dtype, consumers)),
+                                                       staged_swizzle(shape, dtype, consumers)),
                           copies=(copies or {}).get(name, 1))
                      for name, (shape, dtype) in blocks.items()}
         # The streams `joined` names, one barrier pair between them (`rings.joined`), in the place of its

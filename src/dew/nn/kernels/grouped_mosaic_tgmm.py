@@ -51,6 +51,10 @@ class MosaicTgmm(_Mosaic):
     CLAIMS: ClassVar[bool] = False
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
+        return self._allocated(ba, config, family, None)
+
+    def _allocated(self, ba, config: tiling.Tiles, family, scale_loads) -> allocations.Allocations:
+        """`_allocations` with its epilogue's scale loads as `scale_loads` plans them (none of its own)."""
         from .templates.gemm import allocations
 
         return allocations.tgmm_allocations(
@@ -64,7 +68,8 @@ class MosaicTgmm(_Mosaic):
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
             parts=self._parts(ba, config, family), formed=self._formed(ba),
             ranges=ba.arguments['hooks'].ranges, epilogue_axes=ba.arguments['hooks'].epilogue_axes,
-            epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())))
+            epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
+            scale_loads=scale_loads)
 
     def _merging_dense(self, ba) -> bool:
         # A tile its epilogue reads side tiles of is stored by one program (`mosaic_tgmm.tgmm`): no tail.

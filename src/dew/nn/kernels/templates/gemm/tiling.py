@@ -108,6 +108,9 @@ class Tiles:
                              "(`mosaic.Family.turned`)")
         if family.spanned(self.scale_span, (self.block_m, self.block_n)) is None:
             raise ValueError(f"{self}: a scale span its bundle takes (`mosaic.Family.spanned`)")
+        if not family.holds_columns(self.block_n):
+            # Every tile a launch derives, a pin or a stored pick states, or a direct call takes.
+            raise ValueError(f"{self}: no wider than its bundle issues a tile (`Issuer.holds_columns`)")
         wide = family.widest_product is not None and self.block_n > family.widest_product
         if self.warpgroups > 1 and (self.share % family.role_rows or wide):
             # Each consumer's share of the rows is whole roles, and its columns at most one product's

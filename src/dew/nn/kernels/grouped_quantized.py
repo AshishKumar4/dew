@@ -8,15 +8,16 @@ step at a time
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import jax
 import jax.numpy as jnp
 
-from . import generation
+from . import generation, targets
 from .formats import Bf16Window, TernaryWeights
 from .grouped_launch import INTERPRETED
-from .grouped_mosaic import MosaicGmm, _beside, _stored_dtypes
+from .grouped_mosaic import MosaicGmm, _beside, _Mosaic, _stored_dtypes
 from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates.gemm import packed, tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
@@ -270,12 +271,57 @@ class _ScaledGmm(MosaicGmm):
                              config=config, formats={self.SCALES: tuple(scales)})
 
 
+class _ScaleLoaded(_Mosaic):
+    """A step-scaled launch's plan of its epilogue's scale loads where it scales each window
+    (`step_scales.windowed`: a tcgen05 launch's, whose persist promotes each window, row 17541): planned
+    once (`_scale_loads`), staged by its allocations (`_allocated`) and stated to its launch (`_stated`), its
+    walks no balanced tail (an epilogue scaling its windows walks each tile's steps from its first)."""
+
+    _allocated: Callable  # its template's allocations at a scale-load plan (`MosaicGmm`'s, `MosaicTgmm`'s)
+
+    def _scale_steps(self, ba) -> int:
+        """Its walk's most steps a tile: its contraction's 128-deep steps (`step_scales.takes`)."""
+        raise NotImplementedError
+
+    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family):
+        return self._allocated(ba, config, family, self._scale_loads(ba, config, family))
+
+    def _scale_loads(self, ba, config: tiling.Tiles, family: mosaic.Family):
+        """Its epilogue's scale loads where it scales each window: the latency's plan over its steps
+        (`step_scales.loads_of`), its windows past one a load held where the program's block leaves room
+        beside every allocation its planner counts at one a load (`step_scales.within`, `_scope`: its ring at
+        `config`'s depth, its epilogue's scratch), none taking a stage of the ring; the one plan its
+        allocations and its emission read (`_stated`)."""
+        from .templates import resources
+        from .templates.gemm import pricing, step_scales
+
+        if not step_scales.windowed(family):
+            return None
+        target = generation.gpu_target()
+        planned = step_scales.loads_of(config, family, self._scale_steps(ba), target)
+        if planned.windows == 1:
+            return planned
+        one = dataclasses.replace(planned, windows=1)
+        scope = self._scope(ba, config, family, self._steps(ba, config, family, tailed=False), target,
+                            allocated=lambda ba, tile, family: self._allocated(ba, tile, family, one))
+        spare = (resources.program_shared(targets.shared_budget(target), config.programs)
+                 - resources.shared_bytes(family, scope(config.stages)))
+        return step_scales.within(planned, spare, config, pricing.tile_columns(config, family))
+
+    def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
+        from .templates.gemm import pricing, step_scales
+
+        family = pricing.family_of(config, self._operand_dtype(ran), target)
+        return None if step_scales.windowed(family) else super()._tail_plan(ba, ran, config, target)
+
+
 @dataclasses.dataclass(frozen=True)
-class MosaicStepScaledGmm(_ScaledGmm):
+class MosaicStepScaledGmm(_ScaleLoaded, _ScaledGmm):
     """`MosaicGmm` of a blockwise-scaled FP8 product (`gemm.blockwise_fp8_product`, row 4518), planned on the
     call it is: each exactly summed `SCALE_DEPTH`-deep step's partial times its rows' and
     columns' scales before its add (`mosaic_gpu.gmm`'s `step_scales`), its rows' scales streamed beside its
-    ring (`gmm_allocations`' `step_scaled`), a column tile within one weight block's columns, and no split,
+    ring (`gmm_allocations`' `step_scaled`), or on tcgen05 each window's scaled as its epilogue promotes it
+    (`step_scales.persisted`, row 17541), a column tile within one weight block's columns, and no split,
     swap, prologue or pair (an epilogue reads its sums)."""
 
     STEPS: ClassVar[tuple[int, ...] | None] = (SCALE_DEPTH,)
@@ -292,6 +338,11 @@ class MosaicStepScaledGmm(_ScaledGmm):
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         within = SCALE_DEPTH % config.block_n == 0
         return config.splits == 1 and not config.swapped and within and super().candidate(ba, config, target)
+
+    def _scale_steps(self, ba) -> int:
+        # A row of scales each 128-deep step of its binding's depth: a launch binds its scales apart from its
+        # call (`_ScaledGmm._fwd`'s formats).
+        return -(-ba.arguments['tokens'].shape[1] // SCALE_DEPTH)
 
     def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
         # Beside the exact product's live set, a step's column scales.
@@ -366,21 +417,28 @@ class _ScaledTgmm(MosaicTgmm):
         return out[:, :tokens.shape[1], :cotangent.shape[1]], None
 
 
-class MosaicStepScaledTgmm(_ScaledTgmm):
+class MosaicStepScaledTgmm(_ScaleLoaded, _ScaledTgmm):
     """`MosaicTgmm` of a blockwise FP8 recipe's kernel gradient (`gemm.blockwise_fp8_kernel_gradient`, row
     4518), planned on the call it is: FP8 operands rows-contiguous (`mosaic_tgmm.tgmm`'s `k_major`, as
     Hopper's FP8 tensor cores read both), each exactly summed 128-row step's partial times its depth rows' and
-    columns' scales, its rows' scales streamed beside its ring, groups of whole steps, no split or hook."""
+    columns' scales, its rows' scales streamed beside its ring, or on tcgen05 each window's scaled as its
+    epilogue promotes it, a window a group's step (`_ScaleLoaded`, row 17619), groups of whole steps, no split
+    or hook."""
 
     FP8: ClassVar[bool] = True
 
     def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
-        # Its operands lie rows-contiguous, as Hopper's FP8 tensor cores read both.
-        return (jnp.dtype(dtype) in family.fp8_formats
-                and ba.arguments['hooks'] == NO_HOOKS and bool(ba.arguments.get('exact_sums')))
+        # Its operands lie rows-contiguous, as Hopper's FP8 tensor cores read both; its walk scales each step,
+        # or on a family whose persist promotes its windows its epilogue each window (`_ScaleLoaded`).
+        return (jnp.dtype(dtype) in family.fp8_formats and ba.arguments['hooks'] == NO_HOOKS
+                and bool(ba.arguments.get('exact_sums')))
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         return config.splits == 1 and super().candidate(ba, config, target)
+
+    def _scale_steps(self, ba) -> int:
+        # A row of scales each 128-row step of its rows (each group's whole steps).
+        return -(-ba.arguments['tokens'].shape[0] // SCALE_DEPTH)
 
     def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
         # Beside the exact gradient's live set, a step's column scales.
