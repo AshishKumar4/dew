@@ -90,14 +90,20 @@ def test_chunked_linear_ce_non_gated_cases_take_existing_path_untouched():
     np.testing.assert_array_equal(np.asarray(got_def), np.asarray(ref_def))
 
 
-@pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
-                                 pytest.param("sm90", marks=lowers("sm90")),
-                                 pytest.param("sm100", marks=lowers("sm100"))])
+HALF_LANE = Tiles(64, 128, 64, 2, 1, family="tcgen05.64")
+"""One CTA's 64-row tcgen05 tile (`mosaic_sm100.Tcgen05Rings64`): half-lane tensor memory's accumulators."""
+
+
+@pytest.mark.parametrize(("gpu", "tile"), [pytest.param("sm80", None, marks=lowers("sm80")),
+                                           pytest.param("sm90", None, marks=lowers("sm90")),
+                                           pytest.param("sm100", None, marks=lowers("sm100")),
+                                           pytest.param("sm100", HALF_LANE, marks=lowers("sm100"),
+                                                        id="sm100-64-rows")])
 @pytest.mark.parametrize("with_bias", [False, True])
-def test_linear_cross_entropy_compiles_spill_free(gpu: str, with_bias: bool):
+def test_linear_cross_entropy_compiles_spill_free(gpu: str, tile, with_bias: bool):
     """`chunked.chunked_cross_entropy(..., predict=False)` compiles spill-free through `MOSAIC_LINEAR_CE`
     on sm80, sm90 and sm100, a biased head's on sm100 reading its bias in tensor memory's own layout (rows
-    6103, 12136)."""
+    6103, 12136), and on one CTA's 64-row tcgen05 tile, its half-lane tile read whole (row 17329)."""
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
     t = jax.ShapeDtypeStruct((256,), jnp.int32)
@@ -105,7 +111,8 @@ def test_linear_cross_entropy_compiles_spill_free(gpu: str, with_bias: bool):
 
     def fn(a, weight, targets, *rest):
         bias = rest[0] if rest else None
-        with generation.chosen(linear_ce="mosaic"):
+        with (generation.chosen(linear_ce="mosaic"),
+              tuning.pinned({} if tile is None else {linear_ce.MosaicLinearCE: tile})):
             loss, _, _ = chunked.chunked_cross_entropy(
                 a, OutputTable(weight, vocab_major=True, bias=bias, precision=chunked.BF16), targets,
                 chunks=2, tile=(256, 256), predict=False)
@@ -232,19 +239,22 @@ def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
     assert (d_hidden.shape, d_table.shape) == (hidden.shape, table.shape)
 
 
-@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
+@pytest.mark.parametrize(("gpu", "tile"), [("sm90", None), ("sm100", None), ("sm100", HALF_LANE)],
+                         ids=["sm90", "sm100", "sm100-64-rows"])
 @pytest.mark.parametrize("vocab", [97, 256], ids=["padded", "whole"])
-def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab, gpu):
+def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab, gpu, tile):
     """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
     (`linear_ce.head_terms`, `MOSAIC_LINEAR_CE`'s `logits`), an sm90's launch and an sm100's interpreted (the
-    latter's rows reduced in tensor memory's own layout), on par with XLA's bf16 head (check 1) against the
-    float64 head whose logits round to bf16 (`rounded_to`): the logits as stored, each token's loss and log
-    partition, and the share of its row's mass off its target, over a vocabulary its tiles pad and one they
-    hold whole. Operands of eighths, so every product's sum is exact in any order."""
+    latter's rows reduced in tensor memory's own layout; on a 64-row tcgen05 tile, its half-lane tile read
+    whole as its chunks give it, `Tcgen05Issuer.native_reads`, row 17329), on par with XLA's bf16 head
+    (check 1) against the float64 head whose logits round to bf16 (`rounded_to`): the logits as stored, each
+    token's loss and log partition, and the share of its row's mass off its target, over a vocabulary its
+    tiles pad and one they hold whole. Operands of eighths, so every product's sum is exact in any order."""
     draw = functools.partial(_drawn_head, tokens=96, features=64, vocab=vocab)
 
     def fused(states, table, targets):
-        with generation.assumed(gpu), generation.chosen(linear_ce="mosaic"):
+        with (generation.assumed(gpu), generation.chosen(linear_ce="mosaic"),
+              tuning.pinned({} if tile is None else {linear_ce.MosaicLinearCE: tile})):
             terms = linear_ce.head_terms(states, table, targets, best=False)
         assert terms is not None
         loss, peak, mass, rest, _, logits = terms
@@ -266,6 +276,7 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
         jax.eval_shape(fused, *draw(0))
     [stored] = launched
     assert isinstance(stored.op, linear_ce.MosaicLinearCE) and stored.arguments.arguments["logits"], stored
+    assert tile is None or stored.config == tile, stored.config
     assert_as_exact(jax.jit(fused), jax.jit(whole), draw, "bf16 head's terms and stored logits", seeds=32,
                     truth_fn=as_given(truth))
 

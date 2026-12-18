@@ -178,6 +178,84 @@ def test_a_dense_product_on_tcgen05_fixes_its_balanced_tail_up_in_tensor_memory(
     np.testing.assert_array_equal(np.asarray(got, np.float32).reshape(expected.shape), expected)
 
 
+@INTERPRETS
+@pytest.mark.parametrize(("generation_name", "tiles"), [
+    ("sm90", tiling.Tiles(64, 64, 64, 2, 1, family="wgmma")),
+    ("sm90", tiling.Tiles(128, 64, 64, 2, 1, family="wgmma")),
+    ("sm100", tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05")),
+    ("sm100", tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))],
+    ids=["wgmma-64", "wgmma-128", "tcgen05-128", "tcgen05-64"])
+def test_a_grouped_decodes_tiles_read_their_groups_live_rows_and_compute_every_group(generation_name, tiles):
+    """Row 17329: a decode step's skinny groups (1, 0, 3, 16, 0, 5, 9 and 0 rows, two rows past them all)
+    on a grouped launch whose tiles read their group's live rows alone (`mosaic_gpu.reads_live_rows`: the
+    least rung of whole 8-row tiles holding them, `rings.live_rungs`), each slot's other rows whatever it
+    last held, one CTA's 64-row tcgen05 tiles among them (`mosaic_sm100.RINGS_64`: half-lane tensor memory
+    read out whole): each group's rows times its matrix as numpy's, the rows past every group zero.
+    Integers, so every product and sum is exact."""
+    sizes = (1, 0, 3, 16, 0, 5, 9, 0)
+    rows = sum(sizes) + 2
+    rng = np.random.default_rng(41)
+    x = jnp.asarray(rng.integers(-3, 4, size=(rows, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.integers(-3, 4, size=(len(sizes), 128, 64)), jnp.bfloat16)
+    product = functools.partial(mosaic_gpu.gmm, tiles=tiles, transpose_rhs=False, out_dtype=jnp.float32,
+                                multiprocessors=2, interpret=grouped_launch.INTERPRETED)
+    with generation.assumed(generation_name):
+        got = jax.jit(product)(x, w, jnp.asarray(sizes, jnp.int32))
+    expected = np.zeros((rows, 64))
+    for group, (end, size) in enumerate(zip(np.cumsum(sizes), sizes, strict=True)):
+        held = np.asarray(x, np.float64)[end - size:end]
+        expected[end - size:end] = held @ np.asarray(w[group], np.float64)
+    np.testing.assert_array_equal(np.asarray(got, np.float64), expected)
+
+
+def test_a_64_row_tcgen05_tile_is_at_most_one_product_wide_however_it_is_stated():
+    """Row 17329 review: one CTA's 64-row tcgen05 tile issues its whole tile as one product
+    (`mosaic_sm100.Tcgen05Rings64.holds_columns`), at most tcgen05's 256 columns (Mosaic GPU lowers none
+    wider but 512; a B200's 64 x 384 tile did not lower): no 64 x 384 tile is made, so neither a derivation,
+    a pin, a stored pick nor a direct product or gradient takes one; a decode step's grouped launch on a B200
+    takes a pin of a 64 x 256 one."""
+    experts, depth, width = 8, 256, 768
+    sizes = np.full((experts,), 2, np.int32)
+    shapes = (jax.ShapeDtypeStruct((2 * experts, depth), jnp.bfloat16),
+              jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16))
+    with pytest.raises(ValueError):
+        tiling.Tiles(64, 384, 64, 2, 1, family="tcgen05.64")
+    with generation.assumed("sm100"):
+        with tuning.seen() as seen:
+            jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16), *shapes)
+        [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        pinned = launch.op.completed(launch.arguments, tiling.Tiles(64, 256, 64, 2, 1, family="tcgen05.64"))
+        assert launch.op.pinnable(launch.arguments, pinned), pinned
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize(("depth", "width", "transpose_rhs"), [(144, 192, False), (256, 144, False),
+                                                              (144, 256, True)],
+                         ids=["depth", "width", "depth of a matrix lying width by depth"])
+def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_its_matrix_stages_narrower(
+        depth, width, transpose_rhs):
+    """Row 17329 review: a B200 decode step's grouped product on one CTA's 64 x 64 tcgen05 tile, whose
+    blocks stage at its products' halves' swizzle (`halves_swizzle`: 64 bytes, narrower than the widest),
+    both operands' at one: the matrix's copy two tiles wide and the rows' block's a step two tiles deep, or
+    a matrix lying `[width, depth]` (`transpose_rhs`, a frontier step's reverse) its step two tiles deep too:
+    a partial last step or column tile no copy's untiled view takes, so the launch pads the extent its tile
+    does not divide (`partial_runs`), a 144-deep product's or a 144-wide one's. Its kernel compiles within
+    the B200's resources, where it ran the last one partial and did not lower ("a multiple of its tiling
+    32, but got 144")."""
+    from test_kernel_configs import _compile_tiles
+
+    sizes = np.full((2,), 8, np.int32)
+    shapes = (jax.ShapeDtypeStruct((16, depth), jnp.bfloat16),
+              jax.ShapeDtypeStruct((2, width, depth) if transpose_rhs else (2, depth, width), jnp.bfloat16))
+    with generation.assumed("sm100"), tuning.seen() as seen:
+        jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, transpose_rhs=transpose_rhs,
+                                              out_dtype=jnp.bfloat16), *shapes)
+    [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    _compile_tiles("sm100", launch.op, launch.arguments,
+                   [(f"{depth} deep, {width} wide at 64 x 64",
+                     tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))])
+
+
 def _nvfp4_chain_up():
     from test_gemm_nvfp4_chain import _finished_up_projection
 
