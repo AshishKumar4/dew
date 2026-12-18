@@ -853,6 +853,13 @@ impl ResidualCalibrator {
             validate_cell(&format!("{s}/{f}"), cell)?;
         }
         if let Some(ref ensemble) = gbdt {
+            if ensemble.feature_dim != crate::gbdt::RESIDUAL_FEATURE_DIM {
+                return Err(BoundsError::InvalidModel(format!(
+                    "residual calibrator gbdt feature_dim must be {}, got {}",
+                    crate::gbdt::RESIDUAL_FEATURE_DIM,
+                    ensemble.feature_dim
+                )));
+            }
             GbdtEnsemble::from_parts(
                 ensemble.feature_dim,
                 ensemble.oob_var,
@@ -1717,5 +1724,43 @@ mod tests {
             .predict_with_features(1.0e-4, Some("b300"), Some("gemm"), Some(&high_f), true)
             .unwrap();
         assert_eq!(unseen_high, unseen_l1);
+
+        // Standalone generic `GbdtEnsemble` supports arbitrary feature widths (e.g. 2), while
+        // `ResidualCalibrator::from_cells_with_gbdt` rejects any width != `RESIDUAL_FEATURE_DIM`.
+        let small_gbdt = GbdtEnsemble::from_parts(
+            2,
+            0.01,
+            -1.0,
+            1.0,
+            vec![crate::gbdt::GbdtMember {
+                base_score: 0.0,
+                trees: vec![crate::gbdt::RegressionTree {
+                    nodes: vec![crate::gbdt::TreeNode {
+                        feature: u16::MAX,
+                        left: 0,
+                        right: 0,
+                        value: 0.0,
+                    }],
+                }],
+            }],
+        )
+        .expect("standalone GbdtEnsemble remains generic over feature_dim");
+        let bad_restore = ResidualCalibrator::from_cells_with_gbdt(
+            gated_cal.global_bias,
+            gated_cal.global_var,
+            gated_cal.global_count,
+            gated_cal.min_log_residual,
+            gated_cal.max_log_residual,
+            gated_cal.sku_cells.clone(),
+            gated_cal.family_cells.clone(),
+            gated_cal.pair_cells.clone(),
+            gated_cal.feature_cell_counts.clone(),
+            gated_cal.min_gbdt_cell_rows,
+            Some(small_gbdt),
+        );
+        assert!(
+            matches!(bad_restore, Err(BoundsError::InvalidModel(_))),
+            "ResidualCalibrator restore must reject non-23-feature GBDT ensembles"
+        );
     }
 }

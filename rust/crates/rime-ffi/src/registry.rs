@@ -17,8 +17,10 @@
 //!   compilation cache without invoking `ptxas`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rime_canon::framing::{blake3_domain, to_hex};
@@ -31,7 +33,7 @@ const SCHEDULE_REF_MAGIC: &[u8; 8] = b"RIMEREF1";
 const SCHEDULE_REF_DOMAIN: &[u8] = b"dew.rime.sched_ref.v1";
 const SCHEDULE_REF_LEN: usize = 8 + 32 + 32 + 32;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PersistentCacheLocation {
     root: PathBuf,
     subdir: Option<PathBuf>,
@@ -60,11 +62,15 @@ impl PersistentCacheLocation {
 type CubinMap = HashMap<[u8; 32], Arc<[u8]>>;
 type RegistryMap = HashMap<[u8; 32], Arc<ImageEntry>>;
 type ScheduleRefMap = HashMap<[u8; 32], [u8; 32]>;
+type BackedScheduleRefSet = HashSet<(PersistentCacheLocation, [u8; 32], [u8; 32])>;
 
 static CUBINS: OnceLock<RwLock<CubinMap>> = OnceLock::new();
 static REGISTRY: OnceLock<RwLock<RegistryMap>> = OnceLock::new();
 static SCHEDULE_REFS: OnceLock<RwLock<ScheduleRefMap>> = OnceLock::new();
+static BACKED_SCHEDULE_REFS: OnceLock<RwLock<BackedScheduleRefSet>> = OnceLock::new();
 static PERSISTENT_DIR: OnceLock<RwLock<Option<PersistentCacheLocation>>> = OnceLock::new();
+#[cfg(test)]
+static PERSIST_BLOB_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn cubin_table() -> &'static RwLock<CubinMap> {
     CUBINS.get_or_init(|| RwLock::new(HashMap::new()))
@@ -87,6 +93,32 @@ fn intern_cubin(cubin_digest: [u8; 32], cubin: Arc<[u8]>) -> Arc<[u8]> {
 
 fn schedule_ref_table() -> &'static RwLock<ScheduleRefMap> {
     SCHEDULE_REFS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn backed_schedule_refs() -> &'static RwLock<BackedScheduleRefSet> {
+    BACKED_SCHEDULE_REFS.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn is_schedule_ref_backed(
+    loc: &PersistentCacheLocation,
+    schedule_key: &[u8; 32],
+    image_digest: &[u8; 32],
+) -> bool {
+    backed_schedule_refs()
+        .read()
+        .expect("backed schedule refs lock poisoned")
+        .contains(&(loc.clone(), *schedule_key, *image_digest))
+}
+
+fn mark_schedule_ref_backed(
+    loc: &PersistentCacheLocation,
+    schedule_key: [u8; 32],
+    image_digest: [u8; 32],
+) {
+    backed_schedule_refs()
+        .write()
+        .expect("backed schedule refs lock poisoned")
+        .insert((loc.clone(), schedule_key, image_digest));
 }
 
 fn persistent_slot() -> &'static RwLock<Option<PersistentCacheLocation>> {
@@ -155,6 +187,8 @@ fn persist_blob_if_changed(
     fname: &str,
     expected: &[u8],
 ) -> Result<(), FfiError> {
+    #[cfg(test)]
+    PERSIST_BLOB_CALLS.fetch_add(1, Ordering::Relaxed);
     let rel = loc.entry_rel(fname);
     let display = loc.entry_display(fname);
     rime_fs::ensure_regular_durable_under(&loc.root, &rel, expected)
@@ -245,6 +279,7 @@ pub fn install_schedule_ref(
     if let Some(ref loc) = loc {
         persist_entry_in(&entry, loc)?;
         persist_schedule_ref_in(schedule_key, image_digest, loc)?;
+        mark_schedule_ref_backed(loc, *schedule_key, *image_digest);
     }
     let mut guard = schedule_ref_table()
         .write()
@@ -255,9 +290,11 @@ pub fn install_schedule_ref(
 
 /// Resolves a verified `ImageEntry` from a compiler-free `schedule_key` without invoking `ptxas`.
 ///
-/// Pins one `persistent_location()` snapshot for the entire logical lookup/write-through so a
-/// concurrent cache-directory switch `A -> B` never splits `.rimekb` and `.rimeref` across
-/// different directories.
+/// Ordinary lookups on an unchanged persistent cache remain read-only (zero writes, zero `fsync`
+/// barriers). Only when a schedule ref already present in memory has not yet been backed in the
+/// active persistent cache location (for example, after switching persistent cache roots `A -> B`
+/// or installing into memory before configuring a cache dir) does this path durably write through
+/// `.rimecubin -> .rimekb -> .rimeref` under one pinned location snapshot.
 ///
 /// Returns `Ok(None)` on a clean cache miss (no `.rimeref` recorded).
 /// Returns `Err(...)` loudly if a recorded `.rimeref` is corrupted or its referenced `.rimekb`
@@ -273,9 +310,12 @@ pub fn lookup_schedule_ref_verified(
         if let Some(digest) = guard.get(schedule_key).copied() {
             drop(guard);
             let entry = get_verified_in(&digest, loc.as_ref())?;
-            if let Some(ref loc) = loc {
+            if let Some(ref loc) = loc
+                && !is_schedule_ref_backed(loc, schedule_key, &digest)
+            {
                 persist_entry_in(&entry, loc)?;
                 persist_schedule_ref_in(schedule_key, &digest, loc)?;
+                mark_schedule_ref_backed(loc, *schedule_key, digest);
             }
             return Ok(Some(entry));
         }
@@ -298,6 +338,7 @@ pub fn lookup_schedule_ref_verified(
     };
     let digest = decode_schedule_ref(schedule_key, &bytes)?;
     let entry = get_verified_in(&digest, Some(&loc))?;
+    mark_schedule_ref_backed(&loc, *schedule_key, digest);
     let mut guard = schedule_ref_table()
         .write()
         .expect("schedule ref lock poisoned");
@@ -306,13 +347,14 @@ pub fn lookup_schedule_ref_verified(
 }
 
 fn insert_verified_bundle(bundle: KernelBundle) -> usize {
-    let count = bundle.entries.len();
-    let mut interned: HashMap<[u8; 32], Arc<[u8]>> = HashMap::with_capacity(bundle.cubins.len());
-    for (digest, cubin) in bundle.cubins {
+    let (cubins, entries) = bundle.into_parts();
+    let count = entries.len();
+    let mut interned: HashMap<[u8; 32], Arc<[u8]>> = HashMap::with_capacity(cubins.len());
+    for (digest, cubin) in cubins {
         interned.insert(digest, intern_cubin(digest, cubin));
     }
     let mut guard = table().write().expect("image registry lock poisoned");
-    for (digest, mut entry) in bundle.entries {
+    for (digest, mut entry) in entries {
         entry.cubin = Arc::clone(
             interned
                 .get(&entry.record.cubin_digest)
@@ -416,15 +458,11 @@ pub fn get_verified(digest: &[u8; 32]) -> Result<Arc<ImageEntry>, FfiError> {
 pub fn export_bundle(digests: &[[u8; 32]]) -> Result<KernelBundle, FfiError> {
     let mut bundle = KernelBundle::new();
     for digest in digests {
-        if bundle.entries.contains_key(digest) {
+        if bundle.entries().contains_key(digest) {
             continue;
         }
         let entry = get_verified(digest)?;
-        bundle
-            .cubins
-            .entry(entry.record.cubin_digest)
-            .or_insert_with(|| Arc::clone(&entry.cubin));
-        bundle.entries.insert(*digest, (*entry).clone());
+        bundle.insert_already_verified((*entry).clone());
     }
     Ok(bundle)
 }
@@ -441,6 +479,11 @@ pub fn clear() {
         .write()
         .expect("schedule ref lock poisoned");
     sguard.clear();
+    drop(sguard);
+    let mut bguard = backed_schedule_refs()
+        .write()
+        .expect("backed schedule refs lock poisoned");
+    bguard.clear();
 }
 
 /// Returns whether a verified image with `digest` is currently installed in memory.
@@ -731,15 +774,25 @@ mod tests {
 
         // Exported KernelBundle also deduplicates the CUBIN once across all 3 launch records.
         let bundle = export_bundle(&[id_a1, id_b, id_a2]).unwrap();
-        assert_eq!(bundle.cubins.len(), 1);
-        assert_eq!(bundle.entries.len(), 3);
+        assert_eq!(bundle.cubins().len(), 1);
+        assert_eq!(bundle.entries().len(), 3);
         let wire = bundle.encode();
         let roundtrip = KernelBundle::decode_and_verify(&wire).unwrap();
-        assert_eq!(roundtrip.cubins.len(), 1);
-        assert_eq!(roundtrip.entries.len(), 3);
+        assert_eq!(roundtrip.cubins().len(), 1);
+        assert_eq!(roundtrip.entries().len(), 3);
+
+        // `KernelBundle::default()` installs directly and round-trips through wire bytes cleanly.
+        let mut default_bundle = KernelBundle::default();
+        default_bundle.insert_verified(e_a1.clone()).unwrap();
+        clear();
+        assert_eq!(install_bundle(default_bundle.clone()).unwrap(), 1);
+        assert!(get_verified(&id_a1).is_ok());
+        clear();
+        assert_eq!(install_bundle_bytes(&default_bundle.encode()).unwrap(), 1);
+        assert!(get_verified(&id_a1).is_ok());
 
         // Direct `install_bundle` and serialized `install_bundle_bytes` restore identically,
-        // and an invalid orphan-CUBIN bundle is rejected atomically without interning the orphan.
+        // and an invalid orphan-CUBIN wire bundle is rejected atomically without interning it.
         clear();
         assert_eq!(install_bundle(bundle.clone()).unwrap(), 3);
         let direct_a1 = get_verified(&id_a1).unwrap();
@@ -753,6 +806,7 @@ mod tests {
         assert_eq!(direct_b.record, wire_b.record);
         assert!(Arc::ptr_eq(&wire_a1.cubin, &wire_b.cubin));
 
+        // Craft wire bytes with CUBIN A (orphan) and launch record referencing CUBIN B (absent).
         let orphan_cubin = minimal_elf_cubin_for_symbol("rime_orphan_only");
         let orphan_entry = ImageEntry::new(
             orphan_cubin,
@@ -765,20 +819,20 @@ mod tests {
             32,
             0,
         );
-        let mut bad_bundle = KernelBundle::new();
-        bad_bundle
-            .cubins
-            .insert(orphan_entry.record.cubin_digest, Arc::clone(&orphan_entry.cubin));
-        bad_bundle
-            .entries
-            .insert(e_a1.record.image_digest, e_a1.clone());
+        let mut orphan_wire = Vec::new();
+        orphan_wire.extend_from_slice(b"RIMEKBN1");
+        orphan_wire.extend_from_slice(&crate::bundle::BUNDLE_SCHEMA_VERSION.to_le_bytes());
+        orphan_wire.extend_from_slice(&1u32.to_le_bytes());
+        orphan_wire.extend_from_slice(&orphan_entry.record.cubin_digest);
+        orphan_wire.extend_from_slice(&(orphan_entry.cubin.len() as u32).to_le_bytes());
+        orphan_wire.extend_from_slice(&orphan_entry.cubin);
+        orphan_wire.extend_from_slice(&1u32.to_le_bytes());
+        // Record frame for `e_a1` (strip 8-byte RIMEREC1 file header + 4-byte record version).
+        let rec_file = e_a1.encode_record_file();
+        orphan_wire.extend_from_slice(&rec_file[12..]);
         clear();
         assert!(matches!(
-            install_bundle(bad_bundle.clone()),
-            Err(FfiError::InvalidBundle(_))
-        ));
-        assert!(matches!(
-            install_bundle_bytes(&bad_bundle.encode()),
+            install_bundle_bytes(&orphan_wire),
             Err(FfiError::InvalidBundle(_))
         ));
         assert!(cubin_table().read().unwrap().is_empty());
@@ -973,5 +1027,103 @@ mod tests {
         clear();
         *persistent_slot().write().unwrap() = prev;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn cold_and_warm_lookup_on_readonly_cache_performs_no_writes_and_switches_root_durably() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
+        let prev = persistent_location();
+        let pid = std::process::id();
+        let dir_a = std::env::temp_dir().join(format!("rime_cache_ro_a_{pid}"));
+        let dir_b = std::env::temp_dir().join(format!("rime_cache_ro_b_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        clear();
+        set_persistent_cache_location(Some(dir_a.clone()), Some(PathBuf::from("rime_images")));
+        let cubin = minimal_elf_cubin_for_symbol("rime_ro_kern");
+        let entry = ImageEntry::new(
+            cubin,
+            [0x55; 32],
+            TargetSm::Sm90a,
+            "rime_ro_kern".into(),
+            0,
+            false,
+            0,
+            32,
+            0,
+        );
+        let id = install_entry(entry).unwrap();
+        let sched = [0x99u8; 32];
+        install_schedule_ref(&sched, &id).unwrap();
+
+        // Simulate a fresh read-only consumer opening an unchanged cache directory.
+        clear();
+        let sub_a = dir_a.join("rime_images");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for ent in std::fs::read_dir(&sub_a).unwrap() {
+                let p = ent.unwrap().path();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+            }
+            std::fs::set_permissions(&sub_a, std::fs::Permissions::from_mode(0o555)).unwrap();
+            std::fs::set_permissions(&dir_a, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let before = PERSIST_BLOB_CALLS.load(Ordering::Relaxed);
+        let first = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(first.record.image_digest, id);
+        let second = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(second.record.image_digest, id);
+        assert_eq!(
+            PERSIST_BLOB_CALLS.load(Ordering::Relaxed),
+            before,
+            "cold and subsequent warm lookups on unchanged cache must perform zero publish/sync calls"
+        );
+
+        // Switching to a new writable cache root `dir_b` still writes through durably once,
+        // and subsequent warm lookups on `dir_b` perform zero additional publish/sync calls.
+        set_persistent_cache_location(Some(dir_b.clone()), Some(PathBuf::from("rime_images")));
+        let switched = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(switched.record.image_digest, id);
+        let after_switch = PERSIST_BLOB_CALLS.load(Ordering::Relaxed);
+        assert_eq!(
+            after_switch,
+            before + 3,
+            "switching cache root must durably write through .rimecubin, .rimekb, and .rimeref"
+        );
+        let warm_b = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(warm_b.record.image_digest, id);
+        assert_eq!(
+            PERSIST_BLOB_CALLS.load(Ordering::Relaxed),
+            after_switch,
+            "warm lookup after root switch must perform zero additional publish/sync calls"
+        );
+
+        clear();
+        let cold_b = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(cold_b.record.image_digest, id);
+        assert_eq!(cold_b.record.entry_symbol, "rime_ro_kern");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir_a, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&sub_a, std::fs::Permissions::from_mode(0o755));
+            if let Ok(rd) = std::fs::read_dir(&sub_a) {
+                for ent in rd.flatten() {
+                    let _ = std::fs::set_permissions(
+                        ent.path(),
+                        std::fs::Permissions::from_mode(0o644),
+                    );
+                }
+            }
+        }
+        clear();
+        *persistent_slot().write().unwrap() = prev;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
