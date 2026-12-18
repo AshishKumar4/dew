@@ -21,7 +21,7 @@ from contract_support import (
     normal_draw,
 )
 from generation_support import interprets
-from reference_error import Followed, Rounded, as_given, assert_as_exact, widened
+from reference_error import Followed, Rounded, as_given, assert_as_exact, assert_rows_near, widened
 
 from dew.nn import precision
 from dew.nn.blocks import table_rows
@@ -1576,8 +1576,13 @@ def test_an_overflowing_expert_exchange_holds_every_order(exchange):
     out = jax.eval_shape(exchanged, x, scales, weights)
     (cotangent,) = normal_draw(17334, out.shape)
     assert_contract(exchanged, (x, scales, weights), (direction_x, direction_scales, direction_weights),
-                    cotangent, f"an overflowing expert exchange, {exchange}", truth_fn=plain, plain_fn=plain,
-                    placement="local")
+                    cotangent, f"an overflowing expert exchange, {exchange}", placement="local")
+    # Its value and every gradient, the replicated scales' among them, the formula's own.
+    value, pulled = jax.vjp(exchanged, x, scales, weights)
+    truth, truth_pulled = jax.vjp(plain, x, scales, weights)
+    for label, got, held in (("value", value, truth), *zip(("tokens", "scales", "weights"), pulled(cotangent),
+                                                         truth_pulled(cotangent), strict=True)):
+        assert_rows_near(np.atleast_1d(got), np.atleast_1d(held), f"{exchange}'s {label}", scaled=1e-5)
 
 
 def test_the_fused_router_holds_every_order():

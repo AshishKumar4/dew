@@ -23,7 +23,7 @@ from .derivatives import Realization, Statement, bind
 from .expert_routes import _inverted, expert_order
 from .kernels import formats, generation, projections
 from .programs import holes
-from .sharding import summed_to, varying_like
+from .sharding import varying_like
 
 
 def exchange_share(slots: int, shards: int) -> int:
@@ -447,11 +447,6 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     moves = [not read_through and jnp.issubdtype(jnp.result_type(leaf), jnp.inexact)
              for read_through, leaf in zip(jax.tree.leaves(flags), jax.tree.leaves(given), strict=True)]
     moving, fill = holes(given, moves)
-    # Each operand read varying as the rows it meets (`varying_like`), so a round's pullback of it is that
-    # device's own share, the rounds' summed to the operand's type once after them (`summed_to`): a pullback
-    # of a replicated operand sums the devices itself, which summing again counted each device's share once a
-    # device (its review: a replicated scale's cotangent the expert count times its own).
-    varied = [varying_like(leaf, send) for leaf in moving]
     total_cotangent = cotangent[0]
 
     def round_of(carry):
@@ -464,21 +459,22 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
             leaves, wide, held = fill(values)
             return projecting(held, arrived, leaves, wide, runs_read)[0]
 
-        rows, pull = jax.vjp(projected_at, arrived, *varied)
+        rows, pull = jax.vjp(projected_at, arrived, *moving)
         back = _ragged(total_cotangent, jnp.zeros_like(rows), sent, received, updates=updates)
         d_arrived, *each = pull(back)
         # The landed rows' cotangent sent back into the rows this round sent, which no other round wrote.
         d_send = _ragged(d_arrived.astype(d_send.dtype), d_send, received, sent, updates=updates)
         return index + 1, d_send, [summed + one for summed, one in zip(sums, each, strict=True)]
 
-    # Each sum typed as its varied operand, a round's share; the sent rows' as they are.
+    # Each sum typed as its operand, as a round's pullback gives its share: a replicated operand's summed over
+    # the devices by the pullback itself, each round once, and never again after the rounds, which counted
+    # each device's share once a device; the sent rows' as they are.
     zeros = (varying_like(jnp.zeros(send.shape, send.dtype), send),
-             [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in varied])
+             [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
     _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
                                          (jnp.int32(1), *zeros))
     _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
-    d_leaves, d_wide, d_projected = formed([summed_to(summed, leaf)
-                                            for summed, leaf in zip(sums, moving, strict=True)])
+    d_leaves, d_wide, d_projected = formed(sums)
     # The total's own passes through every round; each operand no round reads past its value none.
     held_still = [jax.tree.map(zero_from_primal, operand) for operand in operands]
     cotangents = (total_cotangent, *held_still[1:3], d_send, d_leaves, d_wide, *held_still[6:8],
