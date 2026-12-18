@@ -88,11 +88,11 @@ def written(index: Index, held: set[int], base, *, products: bool = False) -> li
     """Each pullback span of `index`'s body stating its call with a hook (`KernelGlue.hooked`), none of its
     equations `held`, its hooked result's consumers in its hook (`_hooked`), where the program lowers as
     rewritten (`LOWERED_AS_REWRITTEN`: the hook's call states no derivative of its own) and the launch lays
-    the hook (`fusion._held_trace`): each operand's candidate in turn (`_hooked`'s), one the launch refuses
-    (`KernelRefused`) passed for the next, the program kept as written where it refuses all; with `products`,
-    only those forming a side of the hook (`_formed`) or the pullback's operand (`_operand`) from a product,
-    which the pass takes before XLA's products (`xla_dots.written`, whose dot written to the value's dtype
-    would leave the launch its result to read)."""
+    the hook (`fusion._held_trace`): every candidate of every operand in turn (`_hooked`'s, the largest
+    first), one the launch refuses (`KernelRefused`) passed for the next, the program kept as written where
+    it refuses all; with `products`, only those forming a side of the hook (`_formed`) or the pullback's
+    operand (`_operand`) from a product, which the pass takes before XLA's products (`xla_dots.written`, whose
+    dot written to the value's dtype would leave the launch its result to read)."""
     from dew.algebra import fusion
     from dew.nn.kernels.selection import KernelRefused
 
@@ -357,8 +357,9 @@ class _Step(NamedTuple):
 
 
 def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Iterator[Written]:
-    """Each region of the pullback at `place` (`_reached`), one for each operand its hook may take, in their
-    order, and its hooked result's consumers (`written`, which admits the first its launch lays):
+    """Each region of the pullback at `place` (`_reached`), for each operand its hook may take, the regions
+    taking the most equations first whichever operand's they hook (an operand's first in a tie), and its
+    hooked result's consumers (`written`, which admits the first its launch lays):
     each equation after it, entrywise, of that result's shape or of its rows' one view (`views.row_view`, the
     reshape laying it so among them, and a call of the identity they read it through, `views.fence`, each
     its `_Step`), reading it or a value the region made and otherwise a literal, a value of its shape or a
@@ -367,14 +368,16 @@ def _hooked(index: Index, place: int, held: set[int], *, forming: bool) -> Itera
     results waits for them); with `forming`, only where a side of them its hook forms (`_formed`); and the
     region making its first operand where its launch forms that (`_operand`), then none of them where none
     is."""
-    for pullback in _reached(index.jaxpr.eqns[place]):
-        if (region := _hooked_on(index, place, pullback, held, forming=forming)) is not None:
-            yield region
+    found = [region for pullback in _reached(index.jaxpr.eqns[place])
+             for region in _hooked_on(index, place, pullback, held, forming=forming)]
+    yield from sorted(found, key=lambda region: -len(region.places))
 
 
 def _hooked_on(index: Index, place: int, pullback: _Reached, held: set[int], *,
-               forming: bool) -> Written | None:
-    """`_hooked`'s region of the pullback at `place` with its hook on `pullback`'s result."""
+               forming: bool) -> Iterator[Written]:
+    """`_hooked`'s regions of the pullback at `place` with its hook on `pullback`'s result: its consumers as
+    many as a region takes, then fewer (a launch storing one result takes a moment's update alone where the
+    step also returns the weight it updates)."""
     jaxpr = index.jaxpr
     first = pullback.first
     shape, view = shape_of(first), None
@@ -429,8 +432,7 @@ def _hooked_on(index: Index, place: int, pullback: _Reached, held: set[int], *,
                                                                  pullback)
         for each in dict.fromkeys((operand, None) if count else (operand,)):
             if (region := _region(index, place, pullback, taken, formed, each)) is not None:
-                return region
-    return None
+                yield region
 
 
 def _taken(index: Index, equation: jcore.JaxprEqn, made: set[jcore.Var], others: set[jcore.Var],

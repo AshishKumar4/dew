@@ -1792,6 +1792,44 @@ def test_a_products_input_gradient_scaled_by_a_broadcast_takes_its_hook_beside_a
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
+def test_a_products_moment_update_runs_in_its_kernel_gradients_launch_beside_the_weight_it_steps():
+    """A product (`gemm.gemm`, an H100's launch interpreted) differentiated for its matrix through its compile
+    point (`dew.jit`), the step returning both a moment's update of the matrix's gradient and the matrix
+    stepped by it: the launch stores one result, so the region taking every consumer (two results) is refused
+    and the next one walked (`hooked.written`) takes the moment's update alone, the moment its side, as the
+    kernel gradient's epilogue, the matrix's step after it as written; the step computes as written
+    (`jax.jit`), bit for bit."""
+    import dew
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth, width = 256, 128, 192
+    rng = np.random.default_rng(17753)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    operands = (small((rows, depth), bf16), small((depth, width), bf16), small((rows, width), bf16),
+                small((depth, width), f32))
+
+    def step(x, w, dy, moment):
+        _, pull = jax.vjp(lambda w: gemm.gemm(x, w, out_dtype=bf16, interpret_on_cpu=True), w)
+        (dw,) = pull(dy)
+        updated = moment * 0.875 + dw.astype(f32) * 0.125
+        return updated, (w.astype(f32) - updated * 0.5).astype(bf16)
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+    read = [sorted((str(each.dtype), each.ndim) for each in launch.arguments.arguments["epilogue_operands"])
+            for launch in launches if isinstance(launch.op, grouped_matmul.MosaicTgmm)
+            and launch.arguments.arguments.get("epilogue_operands")]
+    assert read and all(each == [("float32", 2)] for each in read), (read, launches)
+    for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("first", ["auto mesh", "no mesh"])
 def test_a_regions_trace_under_one_mesh_serves_no_other(first):
