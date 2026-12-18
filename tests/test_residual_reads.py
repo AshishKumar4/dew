@@ -1268,9 +1268,9 @@ def test_a_cut_residual_read_loop_holds_its_window_where_a_step_hands_streams_no
     a count of its passes given per call under a cut (`Loop.backprop_steps`), handed a dropout and a
     stochastic-rounding stream no layer of it draws from (no dropout rate, no quantizer): its later passes run
     as held passes and a window (`loop_window.window_taken`), as the same step handed no stream does, its
-    compiled temporaries within a tenth of theirs, its loss and every gradient theirs (row 17641: the span's draw of a key a
-    row of each stream it held counted as its passes' draw, and the step ran one scan of every pass, keeping
-    each pass's residuals)."""
+    compiled temporaries within a tenth of theirs, its loss and every gradient theirs (row 17641: the span's
+    draw of a key a row of each stream it held counted as its passes' draw, and the step ran one scan of every
+    pass, keeping each pass's residuals)."""
     from test_loop import tiny, tokens
 
     loop = Loop(8, layers=(0, 6), step_norm=False, backprop_steps=1, rule=ResidualReads(3, TimeReads(3)))
