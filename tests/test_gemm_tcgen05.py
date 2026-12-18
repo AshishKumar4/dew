@@ -276,8 +276,8 @@ def _mx_gradient():
                       jax.ShapeDtypeStruct((8192, 768), jnp.bfloat16))
 
 
-def _column_local_gradient():
-    """A dense kernel gradient (8192 rows of 2048 by 2048) through a column-local momentum update (a
+def _column_local_gradient(depth: int = 2048, width: int = 2048):
+    """A dense kernel gradient (8192 rows of `depth` by `width`) through a column-local momentum update (a
     momentum tile, decay and scale columns, a depth row's scale, `test_gemm_template._momentum`) at a
     three-stage tile staged 32 columns wide: its finish reads tensor memory out 32 columns at a time, each
     side tile's same columns beside it, the read-out its pricing plans (row 17765)."""
@@ -292,9 +292,9 @@ def _column_local_gradient():
             return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32,
                                epilogue=Hook(ColumnLocal(_momentum), sides))
 
-    rows = jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16)
-    f32 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
-    return gradient, (rows, rows, f32((1, 2048, 2048)), f32((2048,)), f32((2048,)), f32((2048,)))
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype) for dtype in (jnp.bfloat16, jnp.float32))
+    return gradient, (bf16((8192, depth)), bf16((8192, width)), f32((1, depth, width)), f32((width,)),
+                      f32((width,)), f32((depth,)))
 
 
 def _mxfp8_pair():
@@ -796,18 +796,22 @@ pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
 
 def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out():
     """A B300's kernel gradient through a column-local update at a tile staged 32 columns wide
-    (`_column_local_gradient`, row 17765): every tensor-memory load its native launch traces is a consumer's
-    128 rows by the 32 columns its read-out plans (`hooks.read_out`, which its pricing traces its hook at and
-    its register model holds), never tcgen05's 64-column chunk an emitter of its own read."""
+    (`_column_local_gradient`, row 17765), its 4736 by 512 gradient 148 tiles, one wave of the B300's
+    multiprocessors and no balanced tail's partials moved: every tensor-memory load its native launch traces
+    is a consumer's 128 rows by the 32 columns its read-out plans (`hooks.read_out`, which its pricing traces
+    its hook at and its register model holds), never tcgen05's 64-column chunk an emitter of its own read."""
     from jax._src.pallas.mosaic_gpu import primitives as gpu_prims
 
     from dew.nn import programs
 
-    gradient, shapes = _column_local_gradient()
+    gradient, shapes = _column_local_gradient(depth=37 * 128, width=4 * 128)
     with generation.assumed("sm103"):
         traced = jax.make_jaxpr(gradient)(*shapes)
-    loads = {eqn.outvars[0].aval.shape for eqn in programs.equations(traced.jaxpr, distinct=True)
-             if eqn.primitive is gpu_prims.async_load_tmem_p}
+    loads = set()
+    for eqn in programs.equations(traced.jaxpr, distinct=True):
+        aval = eqn.outvars[0].aval if eqn.outvars else None
+        if eqn.primitive is gpu_prims.async_load_tmem_p and isinstance(aval, jax.core.ShapedArray):
+            loads.add(aval.shape)
     assert loads == {(128, 32)}, loads
 
 
