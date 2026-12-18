@@ -1616,9 +1616,9 @@ def _base(config: mainloop.Tiles) -> mainloop.Tiles:
 
 
 def _ungridded(launch: mainloop.Launch) -> mainloop.Launch:
-    """`launch` as planned but its grid (`Launch.programs`), which no thread's registers or shared memory
-    read: what a compile of its kernel spills at."""
-    return dataclasses.replace(launch, programs=0)
+    """`launch` as planned but its grid (`Launch.programs`, a walk's `walks` and `walk`), which no thread's
+    registers or shared memory read: what a compile of its kernel spills at."""
+    return dataclasses.replace(launch, programs=0, walks=None, walk=None)
 
 
 def _owners(kernels: Iterable[str], launches: Iterable[mainloop.Launch]) -> frozenset[str]:
