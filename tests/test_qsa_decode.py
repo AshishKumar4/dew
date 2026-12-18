@@ -716,7 +716,7 @@ def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_ca
     np.testing.assert_array_equal(last, plain)
 
 
-@pytest.mark.parametrize("hidden", [False, True], ids=["every key", "a key hidden"])
+@pytest.mark.parametrize("hidden", [False, True], ids=["every-key", "a-key-hidden"])
 @pytest.mark.parametrize("cached", [True, False], ids=["cached", "uncached"])
 def test_qsa_forks_of_a_prefix_pool_their_windows_apart(cached, hidden):
     """Row 17744: a QSA decoder keeping one window of two (budget 2, ratio 2) over forks (`dew.batch.Forks`)
