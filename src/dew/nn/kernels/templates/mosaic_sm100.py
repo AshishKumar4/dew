@@ -814,7 +814,10 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         # `pending`.
         del pending
         rows, width = acc.shape
-        count = width - first if columns is None else columns
+        if columns is None:
+            assert isinstance(first, int), "a read from a traced column states its columns"
+            columns = width - first
+        count = columns
         if acc.ref is None:
             return self.zeros((rows, count))
         if acc.whole is not None:
@@ -1614,7 +1617,10 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
         # `wait_load_tmem` (`Tensor.release`); zeros for a tile that multiplies nothing.
         del pending, layout
         rows, width = acc.shape
-        count = width - first if columns is None else columns
+        if columns is None:
+            assert isinstance(first, int), "a read from a traced column states its columns"
+            columns = width - first
+        count = columns
         if acc.ref is None:
             return self.zeros((rows, count))
         if (first, count) != (0, width):
