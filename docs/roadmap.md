@@ -35,6 +35,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15464]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
+- Other findings. [17749]
 
 ## Models and interop
 
@@ -70,7 +71,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709, 17694, 17695, 17697, 17700, 17708]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17578]
 - P1 findings. [17699]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
