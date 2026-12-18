@@ -515,22 +515,39 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         loss(centering, params, {key: value for key, value in batch.items() if key != HEAD_IDS_KEY})
 
 
-def test_a_packed_rollout_batch_counts_its_chains_and_sampled_ids_as_its_scorer_lays_them_out():
-    """A packed rollout batch (`pack`), which holds no text field, counts its tokens as the scorer lays its
-    rows out (`packed_coordinates`): each chain's real inputs (`real_lengths`, a chain's prompt and sampled
-    ids, as a step's work counts them) and each row's sampled ids, the targets its loss scores
-    (`scored_tokens`), none of a prompt's (row 17565: both read a text field, refusing a PPO actor's step)."""
-    from dew.objectives.rl.sessions import Call, Session, Status, pack
+def test_a_packed_rollout_batch_counts_its_work_as_its_scorer_lays_it_out():
+    """A packed rollout batch (`pack`), which holds no text field, counts its work as the scorer lays its
+    rows out (`packed_coordinates`): each chain's real inputs (`real_lengths`), each row's sampled ids, the
+    targets its loss scores (`scored_tokens`), none of a prompt's, and a counted actor's step's work over
+    them (`prepare_counts`), the more the more of a chain's ids its loss scores (row 17565: each read a
+    text field, refusing a PPO actor's count)."""
+    from reference_error import assert_within_roundings
 
+    from dew.batch import TRAINING_FLOPS
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.rl.sessions import Call, Session, Status, pack
+    from dew.training.model_flops import prepare_counts
+
+    def packed(*calls):
+        return pack([Session("t", str(group), group, 0, (call,), Status.COMPLETED, 1.0)
+                     for group, call in enumerate(calls)], 16, rows=2)
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
+                              mlp_features=32, max_seq_len=16, dtype="float32")
+    objective = GRPOObjective(model, 15)
     calls = (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0),
              Call((4, 5), (6, 7, 1), (-0.5,) * 3, "stop", 0), Call((1, 2), (3,), (-1.5,), "stop", 0))
-    packed = pack([Session("t", str(group), group, 0, (call,), Status.COMPLETED, 1.0)
-                   for group, call in enumerate(calls)], 16, rows=2)
-    objective = GRPOObjective(TinyHead(vocab_size=VOCAB), 15)
-    lengths = sorted(len(call.prompt) + len(call.tokens) for call in calls)
-    np.testing.assert_array_equal(np.sort(objective.real_lengths(packed)), lengths)
-    scored = objective.scored_tokens(packed)
-    assert scored.shape == (2,) and int(scored.sum()) == sum(len(call.tokens) for call in calls), scored
+    batch = packed(*calls)
+    np.testing.assert_array_equal(np.sort(objective.real_lengths(batch)),
+                                  sorted(len(call.prompt) + len(call.tokens) for call in calls))
+    assert int(objective.scored_tokens(batch).sum()) == sum(len(call.tokens) for call in calls)
+    counted = prepare_counts(objective, batch, count_model=True)[TRAINING_FLOPS]
+    assert_within_roundings(np.sum(counted, dtype=np.float64), objective.training_flops(None, batch),
+                            roundings=2, dtype=np.float32)
+    # Two chains alike long, one scoring three sampled ids and the other one.
+    scoring = (packed(Call((1, 2), (5, 2, 3), (-0.5,) * 3, "stop", 0)),
+               packed(Call((1, 2, 3, 4), (5,), (-0.5,), "stop", 0)))
+    assert objective.training_flops(None, scoring[0]) > objective.training_flops(None, scoring[1])
 
 
 def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():

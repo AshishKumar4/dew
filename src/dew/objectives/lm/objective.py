@@ -940,8 +940,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         (`CrossAttending.cross_flops`), each row's real tokens reading its context's, or with `held`
         the part of it done by the decoder's own matrices (`held_cross_flops`); none without
         conditioning. Media needs its own count, which raises `MissingFlopsCount`."""
-        raw = batch[TEXT_KEY]
-        conditioning = raw.conditioning if isinstance(raw, ModelInputs) else {}
+        conditioning = self._batch_conditioning(batch)
         if not conditioning:
             return 0.0
         if (set(conditioning) - {CONTEXT, CONTEXT_LENGTHS} or not isinstance(model, CrossAttending)
@@ -956,6 +955,13 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         counted = model.held_cross_flops if held else model.cross_flops
         inputs = valid[:, :-_finals(fields)]
         return float(counted(np.sum(inputs, axis=-1, dtype=np.int64), lengths))
+
+    def _batch_conditioning(self, batch: Batch) -> Mapping[str, object]:
+        """What the batch's rows are conditioned on (`ModelInputs.conditioning`: a cross-attention's
+        context), none for a batch of bare tokens: the host's count of its work reads it
+        (`_context_flops`)."""
+        raw = batch[TEXT_KEY]
+        return raw.conditioning if isinstance(raw, ModelInputs) else {}
 
     def _prediction_lengths(self, batch: Batch, depth: int = 0) -> np.ndarray:
         """Each row's targets the loss scores at `depth` (`scored_targets`)."""
