@@ -935,9 +935,11 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
         rows = (*specs.pop(formed_at), *(None,) * operand.rows)[:operand.rows]
         split += tuple(PartitionSpec(*rows, *(None,) * (len(shape_of(var)) - operand.rows))
                        for var in operand.sides)
-    # A sum along a row (`_summed`) split by its rows alone, as the result's are.
+    # A sum along a row (`_summed`) split by its rows alone, as the result's are; every other output (the
+    # result's or its rows' view's, `_viewed`) as the result is.
     led = PartitionSpec(*entries[:len(shape_of(first)) - 2])
-    stored = tuple(spec if shape_of(var) == shape_of(first) else led for var in outputs)
+    summed = {equation.outvars[0] for equation in chain if _summed(equation, shape_of(first)) is not None}
+    stored = tuple(led if var in summed else spec for var in outputs)
     mapped = jax.shard_map(local, mesh=params["mesh"], check_vma=params["check_vma"],
                            axis_names=set(params["newly_manual_axes"]),
                            in_specs=(*specs, *split), out_specs=stored + others)
