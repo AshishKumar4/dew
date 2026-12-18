@@ -633,7 +633,7 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 state: unsafe { (*ext_ptr).state },
                 kernel_spec: &spec,
                 uses_pdl: i32::from(state.image.record.uses_pdl),
-                required_features: state.image.required_features,
+                required_features: state.image.record.required_features,
                 existing_kernel: cached,
                 result: &mut result,
             };
