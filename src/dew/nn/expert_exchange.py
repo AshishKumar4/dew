@@ -23,6 +23,7 @@ from .derivatives import Realization, Statement, bind
 from .expert_routes import _inverted, expert_order
 from .kernels import formats, generation, projections
 from .programs import holes
+from .sharding import varying_like
 
 
 def exchange_share(slots: int, shards: int) -> int:
@@ -377,7 +378,7 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
             return index + 1, *folded(payload, index, total, observed, send, leaves, wide, runs_held,
                                       projected_held)
 
-        carry = (jnp.int32(1), *_varying((total, observed), send))
+        carry = (jnp.int32(1), *jax.tree.map(lambda leaf: varying_like(leaf, send), (total, observed)))
         _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of, carry)
         return total, observed
 
@@ -399,7 +400,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
             return jax.lax.cond(index < rounds, taken, lambda carry: carry, carry)
 
-        return jax.lax.fori_loop(1, most_rounds, round_at, _varying((total, observed), send))
+        return jax.lax.fori_loop(1, most_rounds, round_at,
+                                 jax.tree.map(lambda leaf: varying_like(leaf, send), (total, observed)))
 
     def pulled(saved, operands, cotangent, live):
         del saved
@@ -435,8 +437,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
         # Each sum typed as its operand is, which each round's pullback returns its share as (the rows' own
         # varying axes summed away); the sent rows' as they are.
-        zeros = (_varying(jnp.zeros(send.shape, send.dtype), send),
-                 [_varying(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
+        zeros = (varying_like(jnp.zeros(send.shape, send.dtype), send),
+                 [varying_like(jnp.zeros(leaf.shape, leaf.dtype), leaf) for leaf in moving])
         _, d_send, sums = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
                                              (jnp.int32(1), *zeros))
         _, formed = holes(jax.tree.map(zero_from_primal, given), moves)
@@ -467,22 +469,3 @@ def _staged(function: Callable, *example) -> tuple[Callable, list]:
         return jax.tree.unflatten(structure, eval_jaxpr(closed.jaxpr, held, *jax.tree.leaves(arguments)))
 
     return call, list(closed.consts)
-
-
-def _varying[Tree](tree: Tree, like: jax.Array) -> Tree:
-    """`tree`'s arrays varying over every manual axis `like` varies over (`jax.lax.pcast`), as a loop's
-    carry is typed where its body returns it from `like`'s rows; as they are where a map checks no such
-    type."""
-    axes = _varying_axes(like)
-
-    def varied(leaf):
-        missing = tuple(sorted(axes - _varying_axes(leaf)))
-        return jax.lax.pcast(leaf, missing, to="varying") if missing else leaf
-
-    return jax.tree.map(varied, tree)
-
-
-def _varying_axes(value: jax.Array) -> frozenset:
-    """The manual axes `value` varies over (its type's `manual_axis_type`), none outside a map."""
-    manual = jax.typeof(value).manual_axis_type
-    return frozenset(() if manual is None else manual.varying)
