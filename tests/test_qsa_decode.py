@@ -67,6 +67,54 @@ CALLS = (
 from a call taking none (its slots -1)."""
 
 
+def test_a_qsa_decoders_gathered_loop_over_packed_documents_traces_in_its_explicit_region():
+    """A two-layer QSA decoder (windows of two, a budget of four) looped twice over both layers, gathered
+    (`Loop.gathered`: its passes inside a region where every mesh axis is Explicit, its rows on fsdp), over
+    rows of packed documents (`segment_ids`), its training step traced for four assumed H100s as a run's step
+    traces: it traces, where the documents' runs, their windows and each query's last complete window
+    (`document_windows`, `qsa._tail_starts`) formed their row constants unplaced beside the region's
+    row-placed ids and refused to."""
+    from test_frontier_composition import SEQ, SHAPE
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout, MeshSpec
+
+    mixer = mixers.build("qsa_attention", **QSA_FIELDS)
+    model = CausalTransformer(**{**SHAPE, "num_layers": 2, "mixer": mixer,
+                                 "loop": Loop(2, layers=(0, 2), gathered=True)})
+    mesh = MeshSpec(fsdp=4).build(compile_only_gpus("sm90", 4)).abstract_mesh
+    ids = jax.ShapeDtypeStruct((4, SEQ), jnp.int32)
+    drawn = jax.eval_shape(model.init, jax.random.key(0), ids)
+    tree = nn.unbox(drawn)
+    rest = {name: value for name, value in tree.items() if name != "params"}
+
+    def loss(params, rest, ids, segments):
+        logits = jnp.asarray(model.apply({**rest, "params": params}, ids, segment_ids=segments, train=True))
+        return jnp.mean(logits.astype(jnp.float32))
+
+    contexts = (jax.sharding.use_abstract_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
+                boxed(boxed_axes(drawn)), placing(Layout(min_shard=1)), generation.assumed("sm90"))
+    with contextlib.ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context)
+        traced = jax.jit(jax.grad(loss)).trace(tree["params"], rest, ids, ids)
+    assert jax.tree.leaves(traced.out_info)
+
+
+def test_a_one_token_rows_packed_run_is_its_token():
+    """A row of one token holds one run, its token (`packed_runs`: its offset 0 and length 1, the run past it
+    -1), as a packed one-token call's kernels read it, where the run's first token had been formed from the
+    row's id changes, none in a row of one."""
+    from dew.nn.documents import packed_runs
+
+    offsets, lengths = packed_runs(jnp.asarray([[1], [3]], jnp.int32), 1)
+    np.testing.assert_array_equal(np.asarray(offsets), [[0, -1], [0, -1]])
+    np.testing.assert_array_equal(np.asarray(lengths), [[1], [1]])
 def cached(spec: QSA, blocks, firsts, starts, keys, documents, slots, turn, indexer: QSAIndexer):
     """A dense cache's window keys (`window_keys`, turned by `turn`), their first slots and its slots'
     documents' first slots, as a store keeps them (`KVStore.put_entries`), after a call writing keys at
