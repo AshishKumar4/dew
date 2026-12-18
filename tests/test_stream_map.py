@@ -41,19 +41,19 @@ def _truth(streams, scaled, coeff, table):
 
 
 def _held_to_truth(lead, parts: int, width: int, mixes: int, *, mesh=None, gradient: bool = True,
-                   walked: bool = True, split: tuple[int, ...] = (1, 1, 1, 0)):
+                   walked: bool = True, split: tuple = (("data",), ("data",), ("data",), ())):
     """The reverse interpreted on Mosaic GPU's warpgroups (`walked`; else XLA's arithmetic of it, a CPU's)
-    (on `mesh` where given, the tokens of the operands `split` marks split over its data axis, the others
-    whole), its streams' cotangent (in fp32) and, where `gradient`, the map's gradient held to their float64
-    truth (`_truth`) within a float32 sum's rounding, a row at a time; without it, no gradient made."""
+    (on `mesh` where given, each operand placed by its `split` entries: the tokens over its data axis), its
+    streams' cotangent (in fp32) and, where `gradient`, the map's gradient held to their float64 truth
+    (`_truth`) within a float32 sum's rounding, a row at a time; without it, no gradient made."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     operands = _operands(lead, parts, width, mixes)
 
-    def placed(x, split: bool):
+    def placed(x, entries: tuple):
         if mesh is None:
             return jnp.asarray(x)
-        return jax.device_put(x, NamedSharding(mesh, PartitionSpec("data" if split else None)))
+        return jax.device_put(x, NamedSharding(mesh, PartitionSpec(*entries)))
 
     with generation.assumed("sm90", interpreted=True), (
             contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
@@ -97,14 +97,17 @@ def test_a_maps_reverse_along_its_streams_alone_makes_their_cotangent_and_no_gra
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("walked", "split"), [
-    (True, (1, 1, 1, 0)), (False, (1, 1, 1, 0)), (False, (0, 1, 1, 0))],
-    ids=["walked", "XLA's arithmetic", "XLA's arithmetic, its cotangents alone split"])
+    (True, (("data",), ("data",), ("data",), ())), (False, (("data",), ("data",), ("data",), ())),
+    (False, ((), ("data",), ("data",), ())), (False, ((None, None, None, "data"), (), (), ()))],
+    ids=["walked", "XLA's arithmetic", "XLA's arithmetic, its cotangents alone split",
+         "XLA's arithmetic, the streams' features split"])
 def test_a_maps_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(walked, split):
     """A map's reverse on two devices whose Explicit data axis splits its batch of tokens: each shard walks
     its own rows; or XLA's arithmetic over the batch as the mesh places it, the streams with their
     cotangents' scalars or whole beside them (no merge of a split batch with its sequence, which JAX
-    refuses); the map's gradient summed over the shards, both within a float32 sum's rounding of the float64
-    truth."""
+    refuses), or over the streams' split features (the map's gradient whole, no merge of its parts with its
+    split features); the map's gradient summed over the shards, both within a float32 sum's rounding of the
+    float64 truth."""
     from jax.sharding import AxisType, Mesh
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
