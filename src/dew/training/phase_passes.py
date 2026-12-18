@@ -16,6 +16,7 @@ import functools
 import inspect
 import itertools
 import math
+import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, Protocol
@@ -31,6 +32,7 @@ from dew.objectives.base import Objective
 
 if TYPE_CHECKING:
     from dew.data.pipeline import DeviceStep
+    from dew.state import TrainState
 
 
 class Holding[L, E](Protocol):
@@ -114,6 +116,27 @@ def key_words(key: jax.Array) -> tuple[int, ...]:
     """The words of `key`'s data, read off this process's copy of it: a run's key, whole on every device it
     lies on (a trainer's own, a placed state's `key`)."""
     return tuple(int(word) for word in np.asarray(jax.random.key_data(key).addressable_data(0)).ravel())
+
+
+class DrawBindings:
+    """The key each state a placement or a compiled step made draws its run's pass counts under, held by the
+    state itself while it lives (`bind`, `words`): a placement binds the state it returns, a drawing step
+    the state each of its calls returns (`dew.training.compiler.DrawingStep`), so a state's descendants draw
+    as its placement bound it, whichever placement came after (row 17806: one key held for the trainer was
+    the last placement's, and one run key can name two placements' streams)."""
+
+    def __init__(self) -> None:
+        self._held: dict[int, tuple[int, ...]] = {}
+
+    def bind(self, state: "TrainState", words: tuple[int, ...]) -> None:
+        """`state` drawing under `words` while it lives: its id, which no other object takes meanwhile, kept
+        until it is collected."""
+        self._held[id(state)] = words
+        weakref.finalize(state, self._held.pop, id(state), None)
+
+    def words(self, state: "TrainState") -> tuple[int, ...] | None:
+        """The words `state` was bound to (`bind`), None for a state no placement or step made."""
+        return self._held.get(id(state))
 
 
 def recorded_words(record: JSON) -> tuple[int, ...] | None:

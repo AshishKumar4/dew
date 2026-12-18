@@ -298,13 +298,19 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     for directory in ("drawn", "earlier"):
         placing.checkpoints = Checkpoints(str(tmp_path / directory))
         placed[directory] = placing.place()[0]
-    # Each placed state's step draws as its own placement bound it, the later one's binding none of the
-    # earlier's (row 17806: a second placement's key was drawn under by the first's state).
+    # Each placed state's step draws as its own placement bound it, and so does the step of the state it
+    # steps to, the two runs' one run key binding neither to the other's (row 17806: a second placement's
+    # key was drawn under by the first's state).
+    held = {**batch, LOOP_PASSES: np.ones(batch["text"].shape[0], np.int32)}
     for directory, key in (("drawn", 0), ("earlier", 7)):
+        expected = [law.count(words(jax.random.key(key)), position) for position in range(16)]
         step = placing.compile(placed[directory], batch)
         assert isinstance(step, DrawingStep)
-        expected = [law.count(words(jax.random.key(key)), position) for position in range(16)]
-        assert [step.draw(position) for position in range(16)] == expected, directory
+        stepped = step(placed[directory], held)[0]
+        again = placing.compile(stepped, batch)
+        assert isinstance(again, DrawingStep)
+        for each in (step, again):
+            assert [each.draw(position) for position in range(16)] == expected, directory
 
 
 def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):

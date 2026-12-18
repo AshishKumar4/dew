@@ -696,6 +696,9 @@ class DrawingStep:
     pending: bool = False
     position: int | None = None
     """The global position of the next draw's first microbatch; None until a fit or the first call sets it."""
+    bound: Callable[[TrainState], None] | None = None
+    """What binds each state a call returns to the key its counts draw under (`phase_passes.DrawBindings`), so
+    a state this step made draws on as it drew (row 17806)."""
 
     def drawn(self, interval: Interval, step: int) -> StepFlops | None:
         """The counts of the next call's microbatches at the run's dispatched microbatches
@@ -728,7 +731,10 @@ class DrawingStep:
             self._draw()
         self.pending = False
         # A batch a rollout drew at its own count (`dew.training.rollout.PassDrawing`) trains at it.
-        return self.run(state, batch if LOOP_PASSES in batch else loop_passes(batch, self.counts), sampled)
+        out = self.run(state, batch if LOOP_PASSES in batch else loop_passes(batch, self.counts), sampled)
+        if self.bound is not None:
+            self.bound(out[0])
+        return out
 
 
 def loop_passes(batch: Batch, counts: Sequence[int]) -> Batch:
@@ -1192,14 +1198,15 @@ class StepCompiler[L, E](Ladder[L, E]):
         keep()
         return planned, compiled
 
-    def drawing(self, compiled: Compiled, words: tuple[int, ...]) -> CompiledStep:
+    def drawing(self, compiled: Compiled, words: tuple[int, ...],
+                bound: Callable[[TrainState], None] | None = None) -> CompiledStep:
         """`compiled`'s step, or where the run draws its pass count per microbatch (`PhasePasses.sampled`)
         its every count's step at its cap's plan, drawing under the key `words` its state's placement draws
-        under (`sampled_step`)."""
+        under, each state it returns `bound` to them (`sampled_step`)."""
         assert compiled.step is not None
         if self.phase_passes.sampled is None:
             return compiled.step
-        return self.sampled_step(compiled, words)
+        return self.sampled_step(compiled, words, bound)
 
     @staticmethod
     def drawn(held: tuple[CompiledStep, StepFlops | None], interval: Interval,
@@ -1211,7 +1218,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             flops = compiled.drawn(interval, step)
         return compiled, flops
 
-    def sampled_step(self, cap: Compiled, words: tuple[int, ...]) -> DrawingStep:
+    def sampled_step(self, cap: Compiled, words: tuple[int, ...],
+                     bound: Callable[[TrainState], None] | None = None) -> DrawingStep:
         """The step of a run that draws its pass count per microbatch (`PhasePasses.sampled`): `cap`, the one
         program at its cap (`compile`, which plans it with a count a microbatch, `_plan`), drawing under the
         key `words` its state's placement draws under. A window that replays its microbatches replays each at
@@ -1221,7 +1229,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         rows 7884 and 10770)."""
         draw, planned = self.phase_passes.draw(words), cap.planned
         assert draw is not None and planned is not None and cap.step is not None
-        return DrawingStep(planned.split, draw, cap.step_flops, run=cap.step)
+        return DrawingStep(planned.split, draw, cap.step_flops, run=cap.step, bound=bound)
 
     def whole_program(self) -> OuterProgram:
         """The program a split step's whole runs on its microbatches' outputs (`whole_step_program`), each
