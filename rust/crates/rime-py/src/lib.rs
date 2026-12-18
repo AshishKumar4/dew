@@ -551,7 +551,9 @@ fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py
     Ok(out)
 }
 
-/// Installs a verified compiled kernel image into the process `ImageRegistry`.
+/// Installs a verified compiled kernel launch record into the process `ImageRegistry`, returning
+/// its canonical launch-record digest (`image_digest`, distinct from raw CUBIN binary identity so
+/// multiple exported kernels or recipes sharing one CUBIN deduplicate cleanly without collision).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0))]
@@ -567,19 +569,17 @@ fn install_verified_image(
     required_features: u32,
 ) -> PyResult<String> {
     let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
-    let image_digest = *blake3::hash(cubin).as_bytes();
-    let entry = ImageEntry {
-        image_digest,
-        recipe_key: parse_hash32(recipe_key_hex)?,
-        target_sm: sm,
+    let entry = ImageEntry::new(
+        cubin.to_vec(),
+        parse_hash32(recipe_key_hex)?,
+        sm,
         entry_symbol,
         smem_bytes,
         uses_pdl,
         required_features,
         reg_count,
         frame_bytes,
-        cubin: cubin.to_vec(),
-    };
+    );
     let installed = registry::install_entry(entry).map_err(val_err)?;
     Ok(to_hex(&installed))
 }
@@ -697,6 +697,7 @@ fn lookup_schedule_ref_verified<'py>(
     };
     let ed = PyDict::new(py);
     ed.set_item("image_digest", to_hex(&entry.image_digest))?;
+    ed.set_item("cubin_digest", to_hex(&entry.cubin_digest))?;
     ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
     ed.set_item("target_sm", entry.target_sm.to_string())?;
     ed.set_item("entry_symbol", &entry.entry_symbol)?;
@@ -748,6 +749,7 @@ fn inspect_kernel_bundle_entries<'py>(
     for entry in bundle.entries.values() {
         let ed = PyDict::new(py);
         ed.set_item("image_digest", to_hex(&entry.image_digest))?;
+        ed.set_item("cubin_digest", to_hex(&entry.cubin_digest))?;
         ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
         ed.set_item("target_sm", entry.target_sm.to_string())?;
         ed.set_item("entry_symbol", &entry.entry_symbol)?;

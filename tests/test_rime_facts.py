@@ -295,23 +295,60 @@ def _assert_gated_gbdt_calibrator() -> None:
     }
     lean_s, feat_vec = facts.extract_residual_features("b300", [launch], rime_seconds=1.2e-4)
     assert lean_s > 0.0 and len(feat_vec) == 23 and all(math.isfinite(v) for v in feat_vec)
+    # Canonical Work counters (pure TF32, NVFP4_K96, unsupported demand refusal, per-launch ratios).
+    tf32_s, tf32_f = facts.extract_residual_features(
+        "b300",
+        [{"work": facts.Work(tf32_flops=1.0e14, device_bytes=1.0e6), "programs": 148, "resident": 1}],
+    )
+    assert tf32_s > 0.0 and tf32_f[3] == 0.0 and tf32_f[5] > 0.999 and tf32_f[8] > 0.0
+    k96_s, k96_f = facts.extract_residual_features(
+        "b300",
+        [{"work": facts.Work(nvfp4_k96_flops=1.0e15), "programs": 148, "resident": 1}],
+    )
+    assert k96_s > 0.0 and k96_f[4] > 0.999 and k96_f[16] > 0.999
+    with pytest.raises(ValueError):
+        facts.extract_residual_features(
+            "a100-80", [{"work": facts.Work(fp8_flops=1.0e12), "programs": 108, "resident": 1}]
+        )
+    with pytest.raises(ValueError):
+        facts.extract_residual_features(
+            "b200", [{"work": facts.Work(nvfp4_k96_flops=1.0e12), "programs": 148, "resident": 1}]
+        )
+    _, het_f = facts.extract_residual_features(
+        "b300",
+        [
+            {"work": facts.Work(device_bytes=1.0e8), "programs": 148, "resident": 1, "warps": 32.0},
+            {"work": facts.Work(device_bytes=1.0e8), "programs": 148, "resident": 8, "warps": 4.0},
+        ],
+    )
+    assert het_f[12] == 0.5
+
     low_f = [0.0] * 23
     low_f[13] = 0.18
     high_f = [0.0] * 23
     high_f[13] = 0.92
-    gbdt_obs: list[tuple[str, str, float, float, list[float]]] = (
-        [("b200", "gemm", 1.0e-4, 0.85e-4, low_f) for _ in range(10)]
-        + [("b200", "gemm", 1.0e-4, 1.65e-4, high_f) for _ in range(10)]
-        + [("b200", "recurrence", 1.0e-4, 1.2e-4, low_f) for _ in range(3)]
+    gbdt_obs: list[tuple[str, str, float, float, list[float], bool]] = (
+        [("b200", "gemm", 1.0e-4, 0.85e-4, low_f, True) for _ in range(10)]
+        + [("b200", "gemm", 1.0e-4, 1.65e-4, high_f, True) for _ in range(10)]
+        + [("b200", "recurrence", 1.0e-4, 1.2e-4, low_f, True) for _ in range(3)]
+        + [("b200", "rows", 1.0e-4, 1.5e-4, high_f, False) for _ in range(10)]
     )
     gated = facts.ResidualCalibrator.fit(gbdt_obs)
     assert gated.has_gbdt and gated.feature_dim == 23
     assert gated.gbdt_active_for("b200", "gemm")
+    assert not gated.gbdt_active_for("b200", "gemm", base_is_rime=False)
     assert not gated.gbdt_active_for("b200", "recurrence")
+    assert not gated.gbdt_active_for("b200", "rows")
     assert not gated.gbdt_active_for("b300", "gemm")
-    g_low = gated.predict(1.0e-4, "b200", "gemm", low_f)
-    g_high = gated.predict(1.0e-4, "b200", "gemm", high_f)
+    g_low = gated.predict(1.0e-4, "b200", "gemm", low_f, base_is_rime=True)
+    g_high = gated.predict(1.0e-4, "b200", "gemm", high_f, base_is_rime=True)
     assert g_high.mu_seconds > g_low.mu_seconds * 1.4
+    assert gated.predict(1.0e-4, "b200", "gemm", high_f, base_is_rime=False) == gated.predict(
+        1.0e-4, "b200", "gemm"
+    )
+    assert gated.predict(1.0e-4, "b200", "rows", high_f, base_is_rime=True) == gated.predict(
+        1.0e-4, "b200", "rows"
+    )
     assert gated.predict(1.0e-4, "b200", "recurrence", high_f) == gated.predict(
         1.0e-4, "b200", "recurrence"
     )

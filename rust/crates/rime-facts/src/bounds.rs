@@ -659,8 +659,8 @@ impl ResidualEstimate {
     }
 }
 
-/// One labeled timing observation `(sku, family, physics_seconds, observed_seconds, features)`
-/// used to fit `ResidualCalibrator::fit`.
+/// One labeled timing observation `(sku, family, physics_seconds, observed_seconds, features,
+/// base_is_rime)` used to fit `ResidualCalibrator::fit`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResidualObservation {
     pub sku: String,
@@ -668,6 +668,10 @@ pub struct ResidualObservation {
     pub physics_seconds: f64,
     pub observed_seconds: f64,
     pub features: Option<Vec<f64>>,
+    /// Whether `physics_seconds` came from Rime's family/emission price (`true`) rather than a
+    /// lean-only fallback (`false`). Layer 2 GBDT counts and trains strictly on `base_is_rime`
+    /// feature-bearing rows; lean-only observations stay in Layer 1.
+    pub base_is_rime: bool,
 }
 
 /// Shrunk log-residual mean, calibrated variance, and observation count for one hierarchy cell.
@@ -968,9 +972,11 @@ impl ResidualCalibrator {
                     None => expected_dim = Some(feats.len()),
                     _ => {}
                 }
-                *feature_cell_counts
-                    .entry((obs.sku.clone(), obs.family.clone()))
-                    .or_insert(0) += 1;
+                if obs.base_is_rime {
+                    *feature_cell_counts
+                        .entry((obs.sku.clone(), obs.family.clone()))
+                        .or_insert(0) += 1;
+                }
             }
             let r = (obs.observed_seconds / obs.physics_seconds).ln();
             min_r = min_r.min(r);
@@ -1034,7 +1040,9 @@ impl ResidualCalibrator {
             let mut feat_rows = Vec::new();
             let mut deltas = Vec::new();
             for (obs, &r) in observations.iter().zip(all_r.iter()) {
-                if let Some(ref feats) = obs.features {
+                if obs.base_is_rime
+                    && let Some(ref feats) = obs.features
+                {
                     let cell_bias = pair_cells
                         .get(&(obs.sku.clone(), obs.family.clone()))
                         .map_or(global_bias, |c| c.bias);
@@ -1102,17 +1110,20 @@ impl ResidualCalibrator {
     }
 
     /// Evaluates calibrated `(mu_seconds, sigma_seconds)` for a physics runtime estimate, optional
-    /// `(sku, family)` context, and optional dimensionless feature vector.
+    /// `(sku, family)` context, optional dimensionless feature vector, and `base_is_rime`
+    /// provenance flag.
     ///
-    /// Layer 2 GBDT activates strictly when `features` is `Some`, a fitted `gbdt` exists, and
-    /// `(sku, family)` has `>= min_gbdt_cell_rows` feature-bearing observations; all sparse and
-    /// unseen cells use Layer 1 hierarchical backoff with precomputed between-cell bias variance.
+    /// Layer 2 GBDT activates strictly when `base_is_rime` is `true`, `features` is `Some`, a
+    /// fitted `gbdt` exists, and `(sku, family)` has `>= min_gbdt_cell_rows` Rime-priced
+    /// feature-bearing observations; lean-only candidates and sparse/unseen cells use Layer 1
+    /// hierarchical backoff with precomputed between-cell bias variance.
     pub fn predict_with_features(
         &self,
         physics_seconds: f64,
         sku: Option<&str>,
         family: Option<&str>,
         features: Option<&[f64]>,
+        base_is_rime: bool,
     ) -> Result<ResidualEstimate, BoundsError> {
         if !physics_seconds.is_finite() || physics_seconds <= 0.0 {
             return Err(BoundsError::InvalidModel(
@@ -1167,7 +1178,7 @@ impl ResidualCalibrator {
         };
 
         let (bias, pred_var) = match (self.gbdt.as_ref(), features) {
-            (Some(ensemble), Some(x)) if self.gbdt_active_for(sku, family) => {
+            (Some(ensemble), Some(x)) if base_is_rime && self.gbdt_active_for(sku, family) => {
                 let (delta_mu, gbdt_var) = ensemble.predict_mean_and_var(x)?;
                 let (support_lo, support_hi) = self.prior_support();
                 let total_bias = (l1_bias + delta_mu).clamp(support_lo - 0.5, support_hi + 0.5);
@@ -1189,7 +1200,7 @@ impl ResidualCalibrator {
         sku: Option<&str>,
         family: Option<&str>,
     ) -> Result<ResidualEstimate, BoundsError> {
-        self.predict_with_features(physics_seconds, sku, family, None)
+        self.predict_with_features(physics_seconds, sku, family, None, false)
     }
 }
 
@@ -1437,6 +1448,7 @@ mod tests {
                 physics_seconds: 1.0e-4,
                 observed_seconds: 1.24e-4,
                 features: None,
+                base_is_rime: false,
             },
             ResidualObservation {
                 sku: "b200".into(),
@@ -1444,6 +1456,7 @@ mod tests {
                 physics_seconds: 2.0e-4,
                 observed_seconds: 2.50e-4,
                 features: None,
+                base_is_rime: false,
             },
             ResidualObservation {
                 sku: "b200".into(),
@@ -1451,6 +1464,7 @@ mod tests {
                 physics_seconds: 4.0e-4,
                 observed_seconds: 4.92e-4,
                 features: None,
+                base_is_rime: false,
             },
             ResidualObservation {
                 sku: "gh200".into(),
@@ -1458,6 +1472,7 @@ mod tests {
                 physics_seconds: 1.0e-4,
                 observed_seconds: 0.76e-4,
                 features: None,
+                base_is_rime: false,
             },
             ResidualObservation {
                 sku: "gh200".into(),
@@ -1465,6 +1480,7 @@ mod tests {
                 physics_seconds: 2.0e-4,
                 observed_seconds: 1.54e-4,
                 features: None,
+                base_is_rime: false,
             },
             ResidualObservation {
                 sku: "b200".into(),
@@ -1472,6 +1488,7 @@ mod tests {
                 physics_seconds: 1.0e-4,
                 observed_seconds: 1.45e-4,
                 features: None,
+                base_is_rime: false,
             },
         ];
         let cal = ResidualCalibrator::fit(&obs, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
@@ -1502,6 +1519,7 @@ mod tests {
                 physics_seconds: 1.0,
                 observed_seconds: 2.0,
                 features: None,
+                base_is_rime: false,
             }],
             1.0,
             3.0,
@@ -1559,9 +1577,10 @@ mod tests {
                 physics_seconds: 1.0e-4,
                 observed_seconds: 1.0e-4 * mult,
                 features: Some(f),
+                base_is_rime: true,
             });
         }
-        // Sparse cell (< 8 rows) on ("b200", "recurrence").
+        // Sparse cell (< 8 Rime-priced rows) on ("b200", "recurrence").
         for i in 0..3 {
             let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
             f[13] = 0.2 * (i as f64 + 1.0);
@@ -1571,12 +1590,28 @@ mod tests {
                 physics_seconds: 1.0e-4,
                 observed_seconds: 1.2e-4,
                 features: Some(f),
+                base_is_rime: true,
+            });
+        }
+        // Cell with >= 8 feature-bearing rows that are ALL lean-only fallbacks (`base_is_rime = false`):
+        // stays in Layer 1 and must NOT activate Layer 2 GBDT.
+        for i in 0..10 {
+            let mut f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
+            f[13] = if i >= 5 { 0.90 } else { 0.15 };
+            feat_obs.push(ResidualObservation {
+                sku: "b200".into(),
+                family: "rows".into(),
+                physics_seconds: 1.0e-4,
+                observed_seconds: if i >= 5 { 1.7e-4 } else { 0.9e-4 },
+                features: Some(f),
+                base_is_rime: false,
             });
         }
         let gated_cal = ResidualCalibrator::fit(&feat_obs, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
         assert!(gated_cal.gbdt.is_some());
         assert!(gated_cal.gbdt_active_for(Some("b200"), Some("gemm")));
         assert!(!gated_cal.gbdt_active_for(Some("b200"), Some("recurrence")));
+        assert!(!gated_cal.gbdt_active_for(Some("b200"), Some("rows")));
         assert!(!gated_cal.gbdt_active_for(Some("b300"), Some("gemm")));
 
         let mut low_f = vec![0.0f64; crate::gbdt::RESIDUAL_FEATURE_COUNT];
@@ -1586,28 +1621,55 @@ mod tests {
         high_f[13] = 0.95;
         high_f[10] = 1.5;
 
-        // Inside the >= 8-row cell: identical physics_seconds yields distinct distributions.
+        // Inside the >= 8-row Rime-priced cell: identical physics_seconds yields distinct distributions.
         let est_low = gated_cal
-            .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&low_f))
+            .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&low_f), true)
             .unwrap();
         let est_high = gated_cal
-            .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&high_f))
+            .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&high_f), true)
             .unwrap();
         assert!(est_high.mu_seconds > est_low.mu_seconds * 1.4);
+
+        // Lean-only candidate (`base_is_rime = false`) queried inside an otherwise eligible cell
+        // keeps the gate strictly OFF and matches Layer 1 identically.
+        let gemm_l1 = gated_cal.predict(1.0e-4, Some("b200"), Some("gemm")).unwrap();
+        let gemm_fallback = gated_cal
+            .predict_with_features(1.0e-4, Some("b200"), Some("gemm"), Some(&high_f), false)
+            .unwrap();
+        assert_eq!(gemm_fallback, gemm_l1);
+
+        // Cell populated only by >= 8 fallback receipts keeps the gate strictly OFF even if queried
+        // with `base_is_rime = true`.
+        let rows_l1 = gated_cal.predict(1.0e-4, Some("b200"), Some("rows")).unwrap();
+        let rows_with_feat = gated_cal
+            .predict_with_features(1.0e-4, Some("b200"), Some("rows"), Some(&high_f), true)
+            .unwrap();
+        assert_eq!(rows_with_feat, rows_l1);
+
+        // Fallback-only dataset (>= 8 fallback rows, 0 Rime-priced rows) fits no GBDT at all.
+        let fallback_only: Vec<ResidualObservation> = feat_obs
+            .iter()
+            .filter(|o| !o.base_is_rime)
+            .cloned()
+            .collect();
+        let fallback_cal =
+            ResidualCalibrator::fit(&fallback_only, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
+        assert!(fallback_cal.gbdt.is_none());
+        assert!(!fallback_cal.gbdt_active_for(Some("b200"), Some("rows")));
 
         // Sparse cell (< 8 rows) and unseen SKU: gate is strictly OFF -> identical to Layer 1.
         let sparse_l1 = gated_cal.predict(1.0e-4, Some("b200"), Some("recurrence")).unwrap();
         let sparse_low = gated_cal
-            .predict_with_features(1.0e-4, Some("b200"), Some("recurrence"), Some(&low_f))
+            .predict_with_features(1.0e-4, Some("b200"), Some("recurrence"), Some(&low_f), true)
             .unwrap();
         let sparse_high = gated_cal
-            .predict_with_features(1.0e-4, Some("b200"), Some("recurrence"), Some(&high_f))
+            .predict_with_features(1.0e-4, Some("b200"), Some("recurrence"), Some(&high_f), true)
             .unwrap();
         assert_eq!(sparse_low, sparse_l1);
         assert_eq!(sparse_high, sparse_l1);
         let unseen_l1 = gated_cal.predict(1.0e-4, Some("b300"), Some("gemm")).unwrap();
         let unseen_high = gated_cal
-            .predict_with_features(1.0e-4, Some("b300"), Some("gemm"), Some(&high_f))
+            .predict_with_features(1.0e-4, Some("b300"), Some("gemm"), Some(&high_f), true)
             .unwrap();
         assert_eq!(unseen_high, unseen_l1);
     }

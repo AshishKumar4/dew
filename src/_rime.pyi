@@ -138,6 +138,7 @@ class LaunchDescriptorDict(TypedDict):
 
 class BundleEntryDict(TypedDict):
     image_digest: str
+    cubin_digest: str
     recipe_key: str
     target_sm: str
     entry_symbol: str
@@ -627,6 +628,7 @@ class ResidualCalibrator:
         observations: Sequence[
             tuple[str, str, float, float]
             | tuple[str, str, float, float, Sequence[float] | None]
+            | tuple[str, str, float, float, Sequence[float] | None, bool]
         ],
         prior_weight: float = 1.0,
         family_shrinkage: float = 3.0,
@@ -645,7 +647,10 @@ class ResidualCalibrator:
         gbdt_seed: int = 0,
     ) -> ResidualCalibrator: ...
     def gbdt_active_for(
-        self, sku: str | None = None, family: str | None = None
+        self,
+        sku: str | None = None,
+        family: str | None = None,
+        base_is_rime: bool = True,
     ) -> bool: ...
     def predict(
         self,
@@ -653,6 +658,7 @@ class ResidualCalibrator:
         sku: str | None = None,
         family: str | None = None,
         features: Sequence[float] | None = None,
+        base_is_rime: bool = True,
     ) -> ResidualEstimate: ...
     def to_dict(self) -> ResidualCalibratorDict: ...
     @staticmethod

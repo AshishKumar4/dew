@@ -75,33 +75,42 @@ pub fn extract_residual_features_from_facts(
     let bounds = SkuBounds::from_facts(facts)?;
     let sms = f64::from(bounds.sms);
     let clock_hz = (bounds.clock_mhz as f64) * 1e6;
-    let res_per_s = |res: Option<&RatedResource>, label: &str| -> Result<f64, BoundsError> {
+    let opt_res_per_s = |res: Option<&RatedResource>| -> Option<f64> {
         res.map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
             .filter(|&v| v.is_finite() && v > 0.0)
-            .ok_or_else(|| {
-                BoundsError::InvalidModel(format!("SKU {:?} missing positive {label} rate", facts.part))
-            })
     };
-    let dram_per_s = res_per_s(bounds.dram.as_ref(), "DRAM")?;
-    let l2_per_s = res_per_s(bounds.l2.as_ref(), "L2 slices")?;
-    let shared_per_s = res_per_s(bounds.l1.as_ref(), "L1/shared")?;
-    let fma16_per_s = res_per_s(bounds.tensor_macs_16.as_ref(), "16-bit tensor")?;
-    let fma8_per_s = bounds
-        .tensor_macs_8
-        .as_ref()
-        .map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
+    let req_res_per_s = |res: Option<&RatedResource>, label: &str| -> Result<f64, BoundsError> {
+        opt_res_per_s(res).ok_or_else(|| {
+            BoundsError::InvalidModel(format!("SKU {:?} missing positive {label} rate", facts.part))
+        })
+    };
+    let dram_per_s = req_res_per_s(bounds.dram.as_ref(), "DRAM")?;
+    let l2_per_s = opt_res_per_s(bounds.l2.as_ref());
+    let shared_per_s = opt_res_per_s(bounds.l1.as_ref());
+    let tensor16_flops_per_s = 2.0 * req_res_per_s(bounds.tensor_macs_16.as_ref(), "16-bit tensor")?;
+    let tensor8_flops_per_s = opt_res_per_s(bounds.tensor_macs_8.as_ref()).map(|v| 2.0 * v);
+    let tensor_tf32_flops_per_s = opt_res_per_s(bounds.tensor_macs_tf32.as_ref()).map(|v| 2.0 * v);
+    let arch = facts
+        .target
+        .as_deref()
+        .and_then(crate::catalog::architecture_for);
+    let arch_tensor_flops_per_s = |mode: &str| -> Option<f64> {
+        let per_sm_clk = arch
+            .as_ref()
+            .and_then(|a| a.rates.tensor_rates.get(mode).copied())
+            .filter(|&v| v > 0)?;
+        Some((per_sm_clk as f64) * sms * clock_hz)
+    };
+    let nvfp4_flops_per_s = arch_tensor_flops_per_s("nvfp4");
+    let nvfp4_k96_flops_per_s = arch_tensor_flops_per_s("nvfp4_k96");
+    // Canonical exponential throughput uses `MUFU.EX2` when present (e.g. B300 interval 4 -> 32/clk),
+    // falling back to `MUFU` (interval 8 -> 16/clk) via `NvgpuLeanFacts::exponentials_per_clock`.
+    let exp_per_s = facts
+        .exponentials_per_clock()
+        .map(|per_sm_clk| per_sm_clk * sms * clock_hz)
         .filter(|&v| v.is_finite() && v > 0.0);
-    let fma_tf32_per_s = bounds
-        .tensor_macs_tf32
-        .as_ref()
-        .map(|r| r.capacity.aggregate_per_cycle_f64() * clock_hz)
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .unwrap_or(fma16_per_s);
-    let mufu_pipe = bounds.pipes.get("MUFU").ok_or_else(|| {
-        BoundsError::InvalidModel(format!("SKU {:?} missing MUFU pipe interval", facts.part))
-    })?;
-    let mufu_per_s = (mufu_pipe.instances as f64 / mufu_pipe.interval as f64) * clock_hz;
-    let issue_per_s = (bounds.issue.instances as f64 / bounds.issue.interval as f64) * clock_hz;
+    let issue_ops_per_s =
+        (bounds.issue.instances as f64 / bounds.issue.interval as f64) * 32.0 * clock_hz;
     let threads_per_sm = facts
         .max_threads_per_sm
         .map(|v| v as f64)
@@ -127,36 +136,78 @@ pub fn extract_residual_features_from_facts(
         .launch_kernel_gap_ps
         .map_or(0.0, |ps| (ps as f64) * 1e-12);
 
+    let check_nonneg = |val: f64, label: &str| -> Result<f64, BoundsError> {
+        if !val.is_finite() || val < 0.0 {
+            return Err(BoundsError::InvalidModel(format!(
+                "work counter {label} must be finite and non-negative, got {val}"
+            )));
+        }
+        Ok(val)
+    };
+    let demand_time = |amount: f64, rate: Option<f64>, label: &str| -> Result<f64, BoundsError> {
+        let amt = check_nonneg(amount, label)?;
+        if amt == 0.0 {
+            return Ok(0.0);
+        }
+        let r = rate.filter(|&v| v.is_finite() && v > 0.0).ok_or_else(|| {
+            BoundsError::InvalidModel(format!(
+                "SKU {:?} does not support nonzero {label} demand ({amt})",
+                facts.part
+            ))
+        })?;
+        Ok(amt / r)
+    };
+
     let mut term_sums = [0.0f64; 8];
     let mut lean_total = 0.0f64;
     let mut max_waves = 0.0f64;
     let mut max_tail = 1.0f64;
 
     let mut total_flops = 0.0f64;
-    let mut total_fp8_flops = 0.0f64;
+    let mut total_narrow_flops = 0.0f64;
     let mut total_device_bytes = 0.0f64;
     let mut total_exponentials = 0.0f64;
     let mut total_reductions = 0.0f64;
-    let mut max_live_regs = 0.0f64;
-    let mut max_warps = 0.0f64;
-    let mut max_resident = 1u64;
-    let mut max_shared_cta = 0u64;
+    let mut max_occ_threads = 0.0f64;
+    let mut max_regs_pressure = 0.0f64;
+    let mut max_regs_per_thread = 0.0f64;
+    let mut max_smem_pressure = 0.0f64;
 
     for launch in launches {
         let w = &launch.work;
-        let t_dram = w.device_bytes.max(0.0) / dram_per_s;
-        let t_l2 = w.l2_bytes.max(0.0) / l2_per_s;
-        let t_shared = w.shared_bytes.max(0.0) / shared_per_s;
-        let t_tensor16 = (w.flops - w.tf32_flops).max(0.0) / (2.0 * fma16_per_s);
-        let t_tensor8 = match fma8_per_s {
-            Some(rate) => w.fp8_flops.max(0.0) / (2.0 * rate),
-            None => 0.0,
-        };
-        let t_tf32 = w.tf32_flops.max(0.0) / (2.0 * fma_tf32_per_s);
-        let t_mufu = w.exponentials.max(0.0) / (32.0 * mufu_per_s);
-        let t_issue = (w.operations + w.integer_operations).max(0.0) / (32.0 * issue_per_s);
+        let t_dram = demand_time(w.device_bytes, Some(dram_per_s), "device_bytes")?;
+        let t_l2 = demand_time(w.l2_bytes, l2_per_s, "l2_bytes")?;
+        let t_shared = demand_time(w.shared_bytes, shared_per_s, "shared_bytes")?;
+        // Canonical Work tensor counters (`flops`, `tf32_flops`, `fp8_flops`, `nvfp4_flops`,
+        // `nvfp4_k96_flops`) are distinct additive demands on the tensor unit (`work.rs:1302-1306`).
+        let t_tensor16 = demand_time(w.flops, Some(tensor16_flops_per_s), "flops")?;
+        let t_tf32 = demand_time(w.tf32_flops, tensor_tf32_flops_per_s, "tf32_flops")?;
+        let t_fp8 = demand_time(w.fp8_flops, tensor8_flops_per_s, "fp8_flops")?;
+        let t_nvfp4 = demand_time(w.nvfp4_flops, nvfp4_flops_per_s, "nvfp4_flops")?;
+        let t_nvfp4_k96 =
+            demand_time(w.nvfp4_k96_flops, nvfp4_k96_flops_per_s, "nvfp4_k96_flops")?;
+        let t_tensor_narrow = t_fp8 + t_nvfp4 + t_nvfp4_k96;
+        let t_tensor_total = t_tensor16 + t_tensor_narrow + t_tf32;
+        let t_mufu = demand_time(w.exponentials, exp_per_s, "exponentials")?;
+
+        let _ = check_nonneg(w.operations, "operations")?;
+        let _ = check_nonneg(w.conversions, "conversions")?;
+        let _ = check_nonneg(w.integer_operations, "integer_operations")?;
+        let _ = check_nonneg(w.integer_multiply_adds, "integer_multiply_adds")?;
+        let _ = check_nonneg(w.shuffles, "shuffles")?;
+        let _ = check_nonneg(w.control, "control")?;
+        let _ = check_nonneg(w.issue_excess, "issue_excess")?;
+        let issued = w.scalars().issued().max(0.0);
+        let t_issue = demand_time(issued, Some(issue_ops_per_s), "issued")?;
         let terms = [
-            t_dram, t_l2, t_shared, t_tensor16, t_tensor8, t_tf32, t_mufu, t_issue,
+            t_dram,
+            t_l2,
+            t_shared,
+            t_tensor16,
+            t_tensor_narrow,
+            t_tf32,
+            t_mufu,
+            t_issue,
         ];
 
         let programs = launch.programs.max(1) as f64;
@@ -168,7 +219,9 @@ pub fn extract_residual_features_from_facts(
         } else {
             1.0
         };
-        let launch_bound = terms.iter().copied().fold(0.0f64, f64::max);
+        let launch_bound = [t_dram, t_l2, t_shared, t_tensor_total, t_mufu, t_issue]
+            .into_iter()
+            .fold(0.0f64, f64::max);
         lean_total += launch_bound * tail + kernel_gap_s;
 
         for i in 0..8 {
@@ -177,19 +230,32 @@ pub fn extract_residual_features_from_facts(
         max_waves = max_waves.max(waves);
         max_tail = max_tail.max(tail);
 
-        total_flops += w.flops.max(0.0) + w.fp8_flops.max(0.0);
-        total_fp8_flops += w.fp8_flops.max(0.0);
-        total_device_bytes += w.device_bytes.max(0.0);
-        total_exponentials += w.exponentials.max(0.0);
-        total_reductions += w.global_reductions.max(0.0) + w.whole_reductions.max(0.0);
-        if launch.live_regs.is_finite() && launch.live_regs > max_live_regs {
-            max_live_regs = launch.live_regs;
-        }
-        if launch.warps.is_finite() && launch.warps > max_warps {
-            max_warps = launch.warps;
-        }
-        max_resident = max_resident.max(resident);
-        max_shared_cta = max_shared_cta.max(launch.shared_bytes_cta);
+        total_flops += w.flops + w.tf32_flops + w.fp8_flops + w.nvfp4_flops + w.nvfp4_k96_flops;
+        total_narrow_flops += w.fp8_flops + w.nvfp4_flops + w.nvfp4_k96_flops;
+        total_device_bytes += w.device_bytes;
+        total_exponentials += w.exponentials;
+        total_reductions +=
+            check_nonneg(w.global_reductions, "global_reductions")?
+            + check_nonneg(w.whole_reductions, "whole_reductions")?;
+
+        // Compute every physical occupancy / register / shared-memory ratio per launch before
+        // aggregating across launches so heterogeneous launches never combine incompatible maxima.
+        let warps = check_nonneg(launch.warps, "warps")?;
+        let live_regs = check_nonneg(launch.live_regs, "live_regs")?;
+        let resident_f = resident as f64;
+        let threads = warps * 32.0;
+        let occ_threads = (resident_f * threads) / threads_per_sm;
+        let regs_pressure = if threads > 0.0 {
+            (live_regs * threads * resident_f) / regs_per_sm
+        } else {
+            0.0
+        };
+        let regs_per_thread = live_regs / 255.0;
+        let smem_pressure = ((launch.shared_bytes_cta as f64) * resident_f) / smem_per_sm;
+        max_occ_threads = max_occ_threads.max(occ_threads);
+        max_regs_pressure = max_regs_pressure.max(regs_pressure);
+        max_regs_per_thread = max_regs_per_thread.max(regs_per_thread);
+        max_smem_pressure = max_smem_pressure.max(smem_pressure);
     }
 
     if !lean_total.is_finite() || lean_total <= 0.0 {
@@ -198,15 +264,20 @@ pub fn extract_residual_features_from_facts(
         ));
     }
 
-    let bound = term_sums
-        .iter()
-        .copied()
-        .fold(0.0f64, f64::max)
-        .max(1e-30);
+    let total_tensor_sum = term_sums[3] + term_sums[4] + term_sums[5];
+    let bound = [
+        term_sums[0],
+        term_sums[1],
+        term_sums[2],
+        total_tensor_sum,
+        term_sums[6],
+        term_sums[7],
+    ]
+    .into_iter()
+    .fold(0.0f64, f64::max)
+    .max(1e-30);
     let bytes_denom = total_device_bytes + 1.0;
-    let balance = (fma16_per_s * 2.0) / dram_per_s;
-    let threads = max_warps * 32.0;
-    let resident_f = max_resident as f64;
+    let balance = tensor16_flops_per_s / dram_per_s;
     let clock_ratio = match sm_clock_mhz {
         Some(mhz) if mhz.is_finite() && mhz > 0.0 => (mhz * 1e6) / clock_hz,
         _ => 1.0,
@@ -229,15 +300,11 @@ pub fn extract_residual_features_from_facts(
         max_waves.max(1e-3).ln(),
         max_tail,
         (launches.len().max(1) as f64).ln(),
-        (resident_f * threads) / threads_per_sm,
-        if threads > 0.0 {
-            (max_live_regs * threads * resident_f) / regs_per_sm
-        } else {
-            0.0
-        },
-        max_live_regs / 255.0,
-        ((max_shared_cta as f64) * resident_f) / smem_per_sm,
-        total_fp8_flops / (total_flops + 1.0),
+        max_occ_threads,
+        max_regs_pressure,
+        max_regs_per_thread,
+        max_smem_pressure,
+        total_narrow_flops / (total_flops + 1.0),
         ((total_exponentials / (total_flops + 1.0)) * 1e3).ln_1p(),
         ((total_reductions / bytes_denom) * 1e3).ln_1p(),
         clock_ratio,
@@ -860,10 +927,9 @@ mod tests {
 
     #[test]
     fn feature_extractor_produces_23_finite_dimensionless_features_on_all_pinned_skus() {
-        let launch = LaunchFeatureInput {
+        let base_launch = LaunchFeatureInput {
             work: Work {
                 flops: 1.0e12,
-                fp8_flops: 2.0e11,
                 device_bytes: 3.2e8,
                 l2_bytes: 6.4e8,
                 shared_bytes: 1.6e9,
@@ -880,15 +946,28 @@ mod tests {
             shared_bytes_cta: 65_536,
         };
         for sku in ["a100-40", "a100-80", "h100", "h200", "gh200", "b200", "b300"] {
+            let mut launch = base_launch.clone();
+            if !sku.starts_with("a100") {
+                launch.work.fp8_flops = 2.0e11;
+            }
             let (lean_s, feats) =
                 extract_residual_features(sku, std::slice::from_ref(&launch), Some(1.2e-4), None)
                     .unwrap_or_else(|e| panic!("SKU {sku} failed feature extraction: {e}"));
             assert!(lean_s > 0.0 && lean_s.is_finite(), "SKU {sku} lean_s={lean_s}");
             assert_eq!(feats.len(), RESIDUAL_FEATURE_COUNT);
             assert!(feats.iter().all(|v| v.is_finite()));
-            // Resource shares stay in [0, 1] with at least one binding share == 1.0.
-            let max_share = feats[0..8].iter().copied().fold(0.0f64, f64::max);
-            assert!((max_share - 1.0).abs() < 1e-12, "SKU {sku} max_share={max_share}");
+            // Aggregate unit shares stay in [0, 1] with the binding unit == 1.0.
+            let unit_max = [
+                feats[0],
+                feats[1],
+                feats[2],
+                feats[3] + feats[4] + feats[5],
+                feats[6],
+                feats[7],
+            ]
+            .into_iter()
+            .fold(0.0f64, f64::max);
+            assert!((unit_max - 1.0).abs() < 1e-12, "SKU {sku} unit_max={unit_max}");
             assert_eq!(feats[21], 1.0); // rime_priced == 1.0
         }
         // Verify exact NV.Bounds L2 slice rates (matching nvgpu-lean resources, not l2Partitions).
@@ -906,6 +985,199 @@ mod tests {
                 "SKU {sku} L2 rate {l2_bps} != {expected_l2_bps}"
             );
         }
+    }
+
+    #[test]
+    fn feature_extractor_matches_canonical_work_counters_rates_refusals_and_per_launch_ratios() {
+        let b300_facts = pinned_facts_for("b300").unwrap();
+        let b200_facts = pinned_facts_for("b200").unwrap();
+        let b300_sms = f64::from(b300_facts.sms.unwrap().get());
+        let b300_clk = b300_facts.clock_mhz.unwrap() * 1e6;
+        let b300_gap = b300_facts.launch_kernel_gap_ps.unwrap_or(0) as f64 * 1e-12;
+        let b200_sms = f64::from(b200_facts.sms.unwrap().get());
+        let b200_clk = b200_facts.clock_mhz.unwrap() * 1e6;
+        let b200_gap = b200_facts.launch_kernel_gap_ps.unwrap_or(0) as f64 * 1e-12;
+        let b300_arch = crate::catalog::architecture_for("sm_103a").unwrap();
+
+        // 1. Pure TF32 product (flops == 0, tf32_flops > 0): exact TF32 tensor time & positive AI.
+        let tf32_flops = 1.0e14;
+        let pure_tf32 = LaunchFeatureInput {
+            work: Work {
+                tf32_flops,
+                device_bytes: 1.0e6,
+                ..Work::default()
+            },
+            programs: 148,
+            resident: 1,
+            warps: 8.0,
+            live_regs: 64.0,
+            shared_bytes_cta: 0,
+        };
+        let (tf32_s, tf32_f) = extract_residual_features("b300", &[pure_tf32], None, None).unwrap();
+        let tf32_rate =
+            (b300_arch.rates.tensor_rates["tf32"] as f64) * b300_sms * b300_clk;
+        let expected_tf32_s = tf32_flops / tf32_rate + b300_gap;
+        assert!((tf32_s - expected_tf32_s).abs() / expected_tf32_s < 1e-12);
+        assert_eq!(tf32_f[3], 0.0); // share_tensor16
+        assert!((tf32_f[5] - 1.0).abs() < 1e-12); // share_tf32
+        assert!(tf32_f[8] > 0.0, "pure TF32 must have high arithmetic intensity, got {}", tf32_f[8]);
+
+        // 2. Mixed BF16 + TF32 launch: separate additive counters (neither drops the other).
+        let bf16_rate =
+            (b300_arch.rates.tensor_rates["16bit"] as f64) * b300_sms * b300_clk;
+        let mixed_bf16_tf32 = LaunchFeatureInput {
+            work: Work {
+                flops: bf16_rate * 1.0e-3,
+                tf32_flops: tf32_rate * 1.0e-3,
+                ..Work::default()
+            },
+            programs: 148,
+            resident: 1,
+            warps: 8.0,
+            live_regs: 64.0,
+            shared_bytes_cta: 0,
+        };
+        let (mixed_s, mixed_f) =
+            extract_residual_features("b300", &[mixed_bf16_tf32], None, None).unwrap();
+        let expected_mixed_s = 2.0e-3 + b300_gap;
+        assert!((mixed_s - expected_mixed_s).abs() / expected_mixed_s < 1e-12);
+        assert!((mixed_f[3] - 0.5).abs() < 1e-12);
+        assert!((mixed_f[5] - 0.5).abs() < 1e-12);
+
+        // 3. B300 NVFP4 and NVFP4_K96 match canonical architecture tensor rates.
+        for (mode, is_k96) in [("nvfp4", false), ("nvfp4_k96", true)] {
+            let amt = 1.0e15;
+            let rate = (b300_arch.rates.tensor_rates[mode] as f64) * b300_sms * b300_clk;
+            let work = if is_k96 {
+                Work { nvfp4_k96_flops: amt, ..Work::default() }
+            } else {
+                Work { nvfp4_flops: amt, ..Work::default() }
+            };
+            let inp = LaunchFeatureInput {
+                work,
+                programs: 148,
+                resident: 1,
+                warps: 8.0,
+                live_regs: 64.0,
+                shared_bytes_cta: 0,
+            };
+            let (s, f) = extract_residual_features("b300", &[inp], None, None).unwrap();
+            let exp_s = amt / rate + b300_gap;
+            assert!((s - exp_s).abs() / exp_s < 1e-12, "{mode}: {s} != {exp_s}");
+            assert!((f[4] - 1.0).abs() < 1e-12, "{mode} share_tensor8={}", f[4]);
+            assert!(f[16] > 0.999, "{mode} narrow share={}", f[16]);
+        }
+
+        // 4. Unsupported nonzero precision demand fails loudly rather than substituting zero.
+        let fp8_work = LaunchFeatureInput {
+            work: Work { fp8_flops: 1.0e12, ..Work::default() },
+            programs: 108,
+            resident: 1,
+            warps: 4.0,
+            live_regs: 32.0,
+            shared_bytes_cta: 0,
+        };
+        assert!(extract_residual_features("a100-80", &[fp8_work], None, None).is_err());
+        let fp4_work = LaunchFeatureInput {
+            work: Work { nvfp4_flops: 1.0e12, ..Work::default() },
+            programs: 132,
+            resident: 1,
+            warps: 4.0,
+            live_regs: 32.0,
+            shared_bytes_cta: 0,
+        };
+        assert!(extract_residual_features("h100", &[fp4_work], None, None).is_err());
+        let k96_work = LaunchFeatureInput {
+            work: Work { nvfp4_k96_flops: 1.0e12, ..Work::default() },
+            programs: 148,
+            resident: 1,
+            warps: 4.0,
+            live_regs: 32.0,
+            shared_bytes_cta: 0,
+        };
+        assert!(extract_residual_features("b200", &[k96_work], None, None).is_err());
+
+        // 5. B300 exponential rate uses MUFU.EX2 interval 4 (32/clk) vs B200 MUFU interval 8 (16/clk).
+        let exp_amt = 1.0e12;
+        let exp_launch = LaunchFeatureInput {
+            work: Work { exponentials: exp_amt, ..Work::default() },
+            programs: 148,
+            resident: 1,
+            warps: 4.0,
+            live_regs: 32.0,
+            shared_bytes_cta: 0,
+        };
+        let (b300_exp_s, _) =
+            extract_residual_features("b300", std::slice::from_ref(&exp_launch), None, None).unwrap();
+        let (b200_exp_s, _) =
+            extract_residual_features("b200", std::slice::from_ref(&exp_launch), None, None).unwrap();
+        let exp_b300 = exp_amt / (32.0 * b300_sms * b300_clk) + b300_gap;
+        let exp_b200 = exp_amt / (16.0 * b200_sms * b200_clk) + b200_gap;
+        assert!((b300_exp_s - exp_b300).abs() / exp_b300 < 1e-12);
+        assert!((b200_exp_s - exp_b200).abs() / exp_b200 < 1e-12);
+
+        // 6. Issue term uses full `Work::issued()` including conversions, IMAD, shuffles, control,
+        //    and `-issue_excess`.
+        let issue_work = Work {
+            operations: 1.0e10,
+            conversions: 2.0e10,
+            integer_operations: 3.0e10,
+            integer_multiply_adds: 4.0e10,
+            shuffles: 5.0e10,
+            control: 6.0e10,
+            issue_excess: 1.0e10,
+            ..Work::default()
+        };
+        assert_eq!(issue_work.scalars().issued(), 2.0e11);
+        let issue_launch = LaunchFeatureInput {
+            work: issue_work,
+            programs: 148,
+            resident: 1,
+            warps: 4.0,
+            live_regs: 32.0,
+            shared_bytes_cta: 0,
+        };
+        let (issue_s, issue_f) =
+            extract_residual_features("b300", &[issue_launch], None, None).unwrap();
+        let issue_rate = (b300_facts.smsps.unwrap() as f64) * 32.0 * b300_sms * b300_clk;
+        let exp_issue_s = 2.0e11 / issue_rate + b300_gap;
+        assert!((issue_s - exp_issue_s).abs() / exp_issue_s < 1e-12);
+        assert!((issue_f[7] - 1.0).abs() < 1e-12);
+
+        // 7. Heterogeneous multi-launch occupancy & pressure compute ratios per launch before
+        //    taking the aggregate max (never cross-multiplying maxima from different launches).
+        let wide_low_res = LaunchFeatureInput {
+            work: Work { device_bytes: 1.0e8, ..Work::default() },
+            programs: 148,
+            resident: 1,
+            warps: 32.0,       // 1024 threads * 1 resident = 1024/2048 = 0.5 occupancy
+            live_regs: 64.0,   // 64 * 1024 * 1 / 65536 = 1.0 reg pressure
+            shared_bytes_cta: 100_000, // 100_000 * 1 / smem_per_sm
+        };
+        let narrow_high_res = LaunchFeatureInput {
+            work: Work { device_bytes: 1.0e8, ..Work::default() },
+            programs: 148 * 8,
+            resident: 8,
+            warps: 4.0,        // 128 threads * 8 resident = 1024/2048 = 0.5 occupancy
+            live_regs: 32.0,   // 32 * 128 * 8 / 65536 = 0.5 reg pressure
+            shared_bytes_cta: 8_000, // 8_000 * 8 = 64_000 / smem_per_sm
+        };
+        let (_, het_f) = extract_residual_features(
+            "b300",
+            &[wide_low_res, narrow_high_res],
+            None,
+            None,
+        )
+        .unwrap();
+        let smem_per_sm = b300_facts.smem_per_sm.unwrap() as f64;
+        assert!((het_f[12] - 0.5).abs() < 1e-12, "occupancy_threads={}", het_f[12]);
+        assert!((het_f[13] - 1.0).abs() < 1e-12, "regs_pressure={}", het_f[13]);
+        assert!((het_f[14] - (64.0 / 255.0)).abs() < 1e-12, "regs_per_thread={}", het_f[14]);
+        assert!(
+            (het_f[15] - (100_000.0 / smem_per_sm)).abs() < 1e-12,
+            "smem_pressure={}",
+            het_f[15]
+        );
     }
 
     #[test]

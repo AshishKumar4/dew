@@ -2,11 +2,11 @@
 //! publication, and exclusively-created private temporary directories.
 //!
 //! Single audited OS boundary shared by `rime-algebra::store` (`RIMEDER1` derivation records and
-//! `RIMEMLP1`/JSON verdicts), `rime-ffi::registry` (`.rimekb`/`.rimeref` persistent image cache),
-//! and `rime-ptx` (`ptxas`/`nvdisasm` scratch directories) so every store pins its configured root
-//! first, walks managed subdirectories handle-relative without following symlinks/reparse points,
-//! preserves existing file permissions/DACLs on overwrite, and publishes atomically while compiler
-//! crates remain `#![forbid(unsafe_code)]`.
+//! `RIMEMLP1`/JSON verdicts), `rime-ffi::registry` (`.rimecubin`/`.rimekb`/`.rimeref` persistent
+//! image cache), and `rime-ptx` (`ptxas`/`nvdisasm` scratch directories) so every store pins its
+//! configured root first, walks managed subdirectories handle-relative without following
+//! symlinks/reparse points, preserves existing file permissions/DACLs on overwrite, and publishes
+//! atomically while compiler crates remain `#![forbid(unsafe_code)]`.
 
 #[cfg(not(any(unix, windows)))]
 compile_error!(
@@ -240,6 +240,42 @@ pub fn read_regular_file(
     }
 }
 
+/// Compares an already-opened regular file handle against `expected` bytes using a fixed stack
+/// buffer without allocating a copy of the file contents.
+///
+/// Refuses non-regular files. Returns `Ok(true)` iff the file is a regular file with exact byte
+/// length `expected.len()` and identical contents; returns `Ok(false)` on any length or byte
+/// mismatch (including files larger than `expected.len()`, checked via metadata before reading).
+pub fn file_matches_bytes(mut file: std::fs::File, expected: &[u8]) -> Result<bool, FsError> {
+    let open_meta = file.metadata().map_err(|err| FsError::Io(err.to_string()))?;
+    if !open_meta.is_file() {
+        return Err(FsError::Refused("entry path is not a regular file".into()));
+    }
+    if open_meta.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut buf = [0u8; 16 * 1024];
+    let mut offset = 0usize;
+    while offset < expected.len() {
+        let want = (expected.len() - offset).min(buf.len());
+        let n = file
+            .read(&mut buf[..want])
+            .map_err(|err| FsError::Io(err.to_string()))?;
+        if n == 0 {
+            return Ok(false);
+        }
+        if buf[..n] != expected[offset..offset + n] {
+            return Ok(false);
+        }
+        offset += n;
+    }
+    let mut extra = [0u8; 1];
+    let n = file
+        .read(&mut extra)
+        .map_err(|err| FsError::Io(err.to_string()))?;
+    Ok(n == 0)
+}
+
 /// Pins `root` with no-follow and walks every managed subdirectory component in `subdirs`
 /// handle-relative without following symlinks or reparse points.
 ///
@@ -292,6 +328,18 @@ pub fn read_regular_under(
 pub fn exists_regular_under(root: &Path, rel: &Path) -> Result<bool, FsError> {
     match open_regular_under(root, rel) {
         Ok(_) => Ok(true),
+        Err(FsError::NotFound(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Returns `Ok(true)` iff `rel` beneath `root` exists as a regular file inside a non-symlink chain
+/// rooted at `root` with bytes identical to `expected`, comparing in a fixed stack buffer without
+/// allocating a copy of the file. Returns `Ok(false)` on a miss or any length/content mismatch;
+/// propagates `FsError::Refused` (symlinks/non-regular) and `FsError::Io`.
+pub fn matches_regular_under(root: &Path, rel: &Path, expected: &[u8]) -> Result<bool, FsError> {
+    match open_regular_under(root, rel) {
+        Ok(file) => file_matches_bytes(file, expected),
         Err(FsError::NotFound(_)) => Ok(false),
         Err(err) => Err(err),
     }

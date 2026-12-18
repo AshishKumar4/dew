@@ -1890,24 +1890,29 @@ fn parse_residual_observations(
     let mut parsed = Vec::new();
     for item in observations.try_iter()? {
         let item = item?;
-        let mut elems = Vec::with_capacity(5);
+        let mut elems = Vec::with_capacity(6);
         for field in item.try_iter()? {
             elems.push(field?);
         }
         let len = elems.len();
-        if len != 4 && len != 5 {
+        if !(4..=6).contains(&len) {
             return Err(PyValueError::new_err(format!(
-                "each observation must be a 4-tuple (sku, family, physics_s, observed_s) or 5-tuple with features; got length {len}"
+                "each observation must be a 4-tuple (sku, family, physics_s, observed_s), 5-tuple with features, or 6-tuple with base_is_rime; got length {len}"
             )));
         }
         let sku: String = elems[0].extract()?;
         let family: String = elems[1].extract()?;
         let physics_seconds: f64 = elems[2].extract()?;
         let observed_seconds: f64 = elems[3].extract()?;
-        let features: Option<Vec<f64>> = if len == 5 {
+        let features: Option<Vec<f64>> = if len >= 5 {
             elems[4].extract()?
         } else {
             None
+        };
+        let base_is_rime: bool = if len == 6 {
+            elems[5].extract()?
+        } else {
+            features.is_some()
         };
         parsed.push(ResidualObservation {
             sku,
@@ -1915,6 +1920,7 @@ fn parse_residual_observations(
             physics_seconds,
             observed_seconds,
             features,
+            base_is_rime,
         });
     }
     Ok(parsed)
@@ -2092,22 +2098,34 @@ impl PyResidualCalibrator {
             .collect()
     }
 
-    #[pyo3(signature = (sku=None, family=None))]
-    fn gbdt_active_for(&self, sku: Option<&str>, family: Option<&str>) -> bool {
-        self.inner.gbdt_active_for(sku, family)
+    #[pyo3(signature = (sku=None, family=None, base_is_rime=true))]
+    fn gbdt_active_for(
+        &self,
+        sku: Option<&str>,
+        family: Option<&str>,
+        base_is_rime: bool,
+    ) -> bool {
+        base_is_rime && self.inner.gbdt_active_for(sku, family)
     }
 
-    #[pyo3(signature = (physics_seconds, sku=None, family=None, features=None))]
+    #[pyo3(signature = (physics_seconds, sku=None, family=None, features=None, base_is_rime=true))]
     fn predict(
         &self,
         physics_seconds: f64,
         sku: Option<&str>,
         family: Option<&str>,
         features: Option<Vec<f64>>,
+        base_is_rime: bool,
     ) -> PyResult<PyResidualEstimate> {
         let est = self
             .inner
-            .predict_with_features(physics_seconds, sku, family, features.as_deref())
+            .predict_with_features(
+                physics_seconds,
+                sku,
+                family,
+                features.as_deref(),
+                base_is_rime,
+            )
             .map_err(val_err)?;
         Ok(PyResidualEstimate { inner: est })
     }

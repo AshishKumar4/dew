@@ -1242,34 +1242,98 @@ L_base:
     st.global.u32 [%rd0], %r0;
     ret;
 }
+.visible .entry rime_second_kernel_ (.param .u64 out_ptr, .param .u32 n_in) {
+    .reg .u64 %rd0;
+    .reg .u32 %r0;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u32 %r0, [n_in];
+    add.u32 %r0, %r0, 7;
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
 """
-    # 1. Linked executable CUBIN (`ET_EXEC`, no `--compile-only`): inspect both symbols, accept the
-    # exported kernel entry on install/export/restore, and reject the device-only callee.
+    # 1. Linked executable CUBIN (`ET_EXEC`, no `--compile-only`): inspect all three symbols,
+    # accept both exported kernel entries + multiple recipes sharing ONE deduplicated CUBIN across
+    # cold reopen and bundle restore, and reject the device-only callee at install and restore.
     linked_cubin = _rime.assemble_and_inspect(
         multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), []
     )["cubin"]
     linked_callee = "$rime_entry_kernel_$rime_device_callee"
     linked_by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(linked_cubin)["kernels"]}
     assert linked_by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
+    assert linked_by_name["rime_second_kernel_"]["is_kernel_entry"] is True
     assert linked_by_name[linked_callee]["is_kernel_entry"] is False
 
-    linked_recipe = "22" * 32
-    linked_digest = _rime.install_verified_image(
-        linked_cubin, linked_recipe, "sm_90a", "rime_entry_kernel_", 0, 16, 0
-    )
-    linked_bundle = _rime.export_kernel_bundle([linked_digest])
-    assert _rime.install_kernel_bundle(linked_bundle) == 1
+    shared_cache = tmp_path / "shared_cubin_cache"
+    prev_loc = _rime.persistent_cache_location()
+    try:
+        _rime.set_persistent_cache_dir(str(shared_cache), "rime_images")
+        recipe_a1, recipe_b, recipe_a2 = "22" * 32, "44" * 32, "55" * 32
+        sched_a1, sched_b, sched_a2 = "a1" * 32, "b1" * 32, "a2" * 32
+        id_a1 = _rime.install_verified_image(
+            linked_cubin, recipe_a1, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+        )
+        id_b = _rime.install_verified_image(
+            linked_cubin, recipe_b, "sm_90a", "rime_second_kernel_", 0, 16, 0
+        )
+        id_a2 = _rime.install_verified_image(
+            linked_cubin, recipe_a2, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+        )
+        assert len({id_a1, id_b, id_a2}) == 3
+        _rime.install_schedule_ref(sched_a1, id_a1)
+        _rime.install_schedule_ref(sched_b, id_b)
+        _rime.install_schedule_ref(sched_a2, id_a2)
+
+        img_dir = shared_cache / "rime_images"
+        assert len(list(img_dir.glob("*.rimecubin"))) == 1
+        assert len(list(img_dir.glob("*.rimekb"))) == 3
+        assert len(list(img_dir.glob("*.rimeref"))) == 3
+
+        # Exported bundle stores the shared CUBIN ONCE across all 3 launch records.
+        shared_bundle = _rime.export_kernel_bundle([id_a1, id_b, id_a2])
+        assert len(shared_bundle) < len(linked_cubin) * 2
+        _rime.clear_image_registry()
+        refs = _rime.install_bundle_refs(shared_bundle)
+        assert {(r.image_digest, r.entry_symbol, r.recipe_key) for r in refs} == {
+            (id_a1, "rime_entry_kernel_", recipe_a1),
+            (id_b, "rime_second_kernel_", recipe_b),
+            (id_a2, "rime_entry_kernel_", recipe_a2),
+        }
+
+        # Cold reopen from disk preserves each schedule's exact symbol and recipe without collision.
+        _rime.clear_image_registry()
+        cold_a1 = _rime.lookup_schedule_ref_verified(sched_a1)
+        cold_b = _rime.lookup_schedule_ref_verified(sched_b)
+        cold_a2 = _rime.lookup_schedule_ref_verified(sched_a2)
+        assert cold_a1 is not None and cold_b is not None and cold_a2 is not None
+        assert (cold_a1["entry_symbol"], cold_a1["recipe_key"]) == ("rime_entry_kernel_", recipe_a1)
+        assert (cold_b["entry_symbol"], cold_b["recipe_key"]) == ("rime_second_kernel_", recipe_b)
+        assert (cold_a2["entry_symbol"], cold_a2["recipe_key"]) == ("rime_entry_kernel_", recipe_a2)
+        assert cold_a1["cubin_digest"] == cold_b["cubin_digest"] == cold_a2["cubin_digest"]
+
+        linked_bundle = _rime.export_kernel_bundle([id_a1])
+        assert _rime.install_kernel_bundle(linked_bundle) == 1
+    finally:
+        _restore_persistent_cache(prev_loc)
 
     with pytest.raises(ValueError):
         _rime.install_verified_image(
-            linked_cubin, linked_recipe, "sm_90a", linked_callee, 0, 16, 0
+            linked_cubin, recipe_a1, "sm_90a", linked_callee, 0, 16, 0
         )
-    # Rewrite the u64-length-prefixed entry_symbol field so bundle framing and image_digest
-    # stay valid and restore must reject specifically for missing STO_CUDA_ENTRY.
+    # 1a. Mutating entry_symbol alone breaks the authenticated launch-record digest.
     old_field = len("rime_entry_kernel_").to_bytes(8, "little") + b"rime_entry_kernel_"
     new_field = len(linked_callee).to_bytes(8, "little") + linked_callee.encode("ascii")
     assert old_field in linked_bundle
-    callee_bundle = linked_bundle.replace(old_field, new_field, 1)
+    tampered_sym_bundle = linked_bundle.replace(old_field, new_field, 1)
+    with pytest.raises(ValueError):
+        _rime.install_kernel_bundle(tampered_sym_bundle)
+    # 1b. Recomputing the launch-record digest for the device-only callee keeps framing and digests
+    # valid so restore must reject specifically for missing STO_CUDA_ENTRY.
+    old_id_bytes = bytes.fromhex(id_a1)
+    rec_off = linked_bundle.index(old_id_bytes)
+    new_meta = linked_bundle[rec_off + 32 :].replace(old_field, new_field, 1)
+    callee_id_bytes = bytes.fromhex(_rime.blake3_domain_bytes("dew.rime.launch_record.v1", new_meta))
+    callee_bundle = linked_bundle[:rec_off] + callee_id_bytes + new_meta
     with pytest.raises(ValueError):
         _rime.install_kernel_bundle(callee_bundle)
     with pytest.raises(ValueError):
@@ -1298,12 +1362,15 @@ def _assert_bundle_and_legacy_abi_refusal(
     with pytest.raises(ValueError):
         _rime.install_kernel_bundle(bytes(tampered))
 
-    # Legacy v1 bundle (schema_version == 1) must be rejected on both install_bundle_refs and restore,
+    # Legacy v1 & v2 bundles must be rejected on both install_bundle_refs and restore,
     # and a legacy-symbol KernelImageRef must be rejected on explicit gemm_bf16_leaf(compiled_image=...).
     v1_bundle = bytearray(exec_pkg.kernel_bundle)
     v1_bundle[8:12] = (1).to_bytes(4, "little")
-    with pytest.raises(ValueError):
-        _rime.install_bundle_refs(bytes(v1_bundle))
+    v2_bundle = bytearray(exec_pkg.kernel_bundle)
+    v2_bundle[8:12] = (2).to_bytes(4, "little")
+    for legacy_raw in (bytes(v1_bundle), bytes(v2_bundle)):
+        with pytest.raises(ValueError):
+            _rime.install_bundle_refs(legacy_raw)
     v1_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(v1_bundle))
     legacy_ref = dataclasses.replace(img_a.ref, entry_symbol="rime_gemm_bf16_leaf")
     with pytest.raises(ValueError):
@@ -1512,7 +1579,24 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
 
     cached_img_file = pcache / "rime_images" / f"{prod_res['digest']}.rimekb"
     sched_ref_file = pcache / "rime_images" / f"{prod_res['schedule_key']}.rimeref"
-    assert cached_img_file.is_file() and sched_ref_file.is_file()
+    cubin_files = list((pcache / "rime_images").glob("*.rimecubin"))
+    assert len(cubin_files) == 1 and cached_img_file.is_file() and sched_ref_file.is_file()
+    cached_cubin_file = cubin_files[0]
+    orig_cubin_bytes = cached_cubin_file.read_bytes()
+    tampered_cubin = bytearray(orig_cubin_bytes)
+    tampered_cubin[-1] ^= 0x01
+    cached_cubin_file.write_bytes(bytes(tampered_cubin))
+    tamper_cubin_res = fresh(
+        _PERSISTENT_CACHE_FAIL_CONSUMER,
+        "sm_90a",
+        str(a_file),
+        str(b_file),
+        platforms="cpu",
+        cache_dir=pcache,
+    )
+    assert tamper_cubin_res["failed"] is True and tamper_cubin_res["execute_calls"] == 0
+    assert tamper_cubin_res["compile_attempts"] == 0
+    cached_cubin_file.write_bytes(orig_cubin_bytes)
     orig_cached_bytes = cached_img_file.read_bytes()
     tampered_cached = bytearray(orig_cached_bytes)
     tampered_cached[-1] ^= 0x01

@@ -79,6 +79,25 @@ fn open_existing_ancestor(dir: &Path) -> Result<PinnedDir, FsError> {
     }
 }
 
+/// Syncs `path`'s parent directory when `path` names a directory entry (not `/`, `.`, or `..`).
+/// Establishes the concurrent-writer durability handoff on the observer-success path: if writer A
+/// created `path` via `mkdirat` and has not yet synced its parent, writer B syncing that parent
+/// before publishing inside `path` ensures B's acknowledged publication survives power loss.
+fn sync_parent_dir_if_named(path: &Path) -> Result<(), FsError> {
+    if path.file_name().is_none() {
+        return Ok(());
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_dir = open_existing_ancestor(parent)?;
+    parent_dir
+        .file
+        .sync_all()
+        .map_err(|err| FsError::Io(err.to_string()))
+}
+
 pub(crate) fn pin_dir_root(
     root: &Path,
     create: bool,
@@ -86,7 +105,12 @@ pub(crate) fn pin_dir_root(
     missing_display: &Path,
 ) -> Result<PinnedDir, FsError> {
     match open_root_nofollow(root, missing_display) {
-        Ok(dir) => return Ok(dir),
+        Ok(dir) => {
+            if create {
+                sync_parent_dir_if_named(root)?;
+            }
+            return Ok(dir);
+        }
         Err(FsError::NotFound(_)) if create => {}
         Err(err) => return Err(err),
     }
@@ -115,9 +139,14 @@ pub(crate) fn pin_dir_root(
         }
     }
     if missing.is_empty() {
-        return open_root_nofollow(root, missing_display);
+        let dir = open_root_nofollow(root, missing_display)?;
+        sync_parent_dir_if_named(root)?;
+        return Ok(dir);
     }
     missing.reverse();
+    // Ensure `base` itself is durable in its parent before creating any child beneath `base`,
+    // preserving the inductive invariant when a peer created `base` and paused before syncing.
+    sync_parent_dir_if_named(base)?;
     let mut cur = open_existing_ancestor(base)?;
     for seg in &missing {
         let c_seg = c_component(seg)?;
@@ -178,7 +207,17 @@ impl PinnedDir {
     ) -> Result<PinnedDir, FsError> {
         let c_name = c_component(name)?;
         match self.open_child_dir_raw(&c_name, missing_display) {
-            Ok(dir) => return Ok(dir),
+            Ok(dir) => {
+                if create {
+                    // Observer-success durability handoff: if another writer just created this
+                    // child via `mkdirat` and paused before syncing `self.file`, sync `self.file`
+                    // before returning `dir` so any write published inside `dir` survives crash.
+                    self.file
+                        .sync_all()
+                        .map_err(|err| FsError::Io(err.to_string()))?;
+                }
+                return Ok(dir);
+            }
             Err(FsError::NotFound(_)) if create => {}
             Err(err) => return Err(err),
         }
@@ -362,8 +401,8 @@ impl PinnedDir {
             let _ = unsafe { libc::unlinkat(self.file.as_raw_fd(), c_name.as_ptr(), 0) };
             return Err(FsError::Io(err.to_string()));
         }
-        // Sync the pinned directory entry so dependent publishes (such as `.rimekb` before
-        // `.rimeref`) preserve durable rename ordering across power loss.
+        // Sync the pinned directory entry so dependent publishes (such as `.rimecubin` before
+        // `.rimekb` before `.rimeref`) preserve durable rename ordering across power loss.
         self.file
             .sync_all()
             .map_err(|err| FsError::Io(err.to_string()))

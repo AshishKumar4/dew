@@ -325,6 +325,15 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         );
         return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
     }
+    if image.recipe_key != desc.recipe_key {
+        return unsafe {
+            make_error(
+                api,
+                XLA_FFI_ERR_FAILED_PRECONDITION,
+                "recipe_key mismatch between launch descriptor and verified launch record",
+            )
+        };
+    }
 
     let mut type_id = match unsafe { ensure_state_type_id(api) } {
         Ok(tid) => tid,
@@ -1032,19 +1041,18 @@ mod tests {
 
     fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
         let cubin = minimal_elf_cubin_for_symbol(GEMM_BF16_LEAF_SYMBOL);
-        let digest = *blake3::hash(&cubin).as_bytes();
-        let image = Arc::new(ImageEntry {
-            image_digest: digest,
-            recipe_key: [0x11; 32],
-            target_sm: TargetSm::Sm90a,
-            entry_symbol: GEMM_BF16_LEAF_SYMBOL.into(),
-            smem_bytes: GEMM_LEAF_SMEM_BYTES,
-            uses_pdl: false,
-            required_features: 0,
-            reg_count: 32,
-            frame_bytes: 0,
+        let image = Arc::new(ImageEntry::new(
             cubin,
-        });
+            [0x11; 32],
+            TargetSm::Sm90a,
+            GEMM_BF16_LEAF_SYMBOL.into(),
+            GEMM_LEAF_SMEM_BYTES,
+            false,
+            0,
+            32,
+            0,
+        ));
+        let digest = image.image_digest;
         let desc = LaunchDescriptor {
             abi_version: crate::bundle::LAUNCH_ABI_VERSION,
             image_digest: digest,

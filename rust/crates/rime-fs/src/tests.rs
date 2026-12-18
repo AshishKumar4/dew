@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crate::{
-    FsError, PrivateTempDir, TMP_SEQ, normalize_root_anchor, read_regular_file,
+    FsError, PrivateTempDir, TMP_SEQ, file_matches_bytes, normalize_root_anchor, read_regular_file,
     split_relative_entry_path,
 };
 #[cfg(not(miri))]
 use crate::{
-    exists_regular_under, read_regular_nofollow, read_regular_under, write_atomic_nofollow,
-    write_atomic_under,
+    exists_regular_under, matches_regular_under, read_regular_nofollow, read_regular_under,
+    write_atomic_nofollow, write_atomic_under,
 };
 
 pub(crate) fn test_root(tag: &str) -> PathBuf {
@@ -84,6 +84,25 @@ fn read_regular_file_enforces_size_bounds_and_private_temp_dir_drops_cleanly() {
             read_regular_file(f2, Some(payload.len() - 1)),
             Err(FsError::Refused(_))
         ));
+        // Streaming byte-match checks exact equality, interior mismatch, shorter, and longer
+        // payloads across multiple stack-buffer chunks without allocating a full-file copy.
+        let large: Vec<u8> = (0..(40 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        let large_path = p.join("large.bin");
+        std::fs::write(&large_path, &large).unwrap();
+        assert!(file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &large).unwrap());
+        let mut flipped = large.clone();
+        flipped[20_000] ^= 0x01;
+        assert!(!file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &flipped).unwrap());
+        assert!(
+            !file_matches_bytes(
+                std::fs::File::open(&large_path).unwrap(),
+                &large[..large.len() - 1]
+            )
+            .unwrap()
+        );
+        let mut longer = large.clone();
+        longer.push(0x55);
+        assert!(!file_matches_bytes(std::fs::File::open(&large_path).unwrap(), &longer).unwrap());
         p
     };
     assert!(
@@ -109,8 +128,11 @@ fn roundtrip_bounds_existence_and_non_regular_refusal() {
     ));
 
     let payload = b"rime-fs-atomic-payload-0123456789";
+    assert!(!matches_regular_under(&root, rel, payload).unwrap());
     write_atomic_under(&root, rel, payload).unwrap();
     assert!(exists_regular_under(&root, rel).unwrap());
+    assert!(matches_regular_under(&root, rel, payload).unwrap());
+    assert!(!matches_regular_under(&root, rel, b"different").unwrap());
     assert_eq!(read_regular_under(&root, rel, None).unwrap(), payload);
     assert_eq!(
         read_regular_under(&root, rel, Some(payload.len())).unwrap(),
