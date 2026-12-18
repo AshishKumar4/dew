@@ -549,33 +549,53 @@ class ResidualEstimate:
     sigma_seconds: float
     log_mu: float
     log_sigma: float
+    @staticmethod
+    def from_lognormal(
+        physics_seconds: float, log_mu: float, log_sigma: float
+    ) -> ResidualEstimate: ...
+
+class CandidateSelection:
+    prob_best: list[float]
+    expected_regret: list[float]
+    best_regret_index: int
+    shortlist: list[int]
 
 class ResidualCalibrator:
-    feature_dim: int
-    feature_means: list[float]
-    feature_scales: list[float]
-    bias: float
-    weights: list[float]
-    noise_var: float
-    posterior_cov: list[float]
+    global_bias: float
+    global_var: float
+    global_count: int
+    min_log_residual: float
+    max_log_residual: float
+    sku_cells: dict[str, tuple[float, float, int]]
+    family_cells: dict[str, tuple[float, float, int]]
+    pair_cells: dict[tuple[str, str], tuple[float, float, int]]
     def __init__(
         self,
-        feature_means: Sequence[float] = (),
-        feature_scales: Sequence[float] = (),
-        bias: float = 0.0,
-        weights: Sequence[float] = (),
-        noise_var: float = 0.0,
-        posterior_cov: Sequence[float] | None = None,
+        global_bias: float = 0.0,
+        global_var: float = 0.0,
+        global_count: int = 0,
+        min_log_residual: float = 0.0,
+        max_log_residual: float = 0.0,
+        sku_cells: Sequence[tuple[str, float, float, int]] = (),
+        family_cells: Sequence[tuple[str, float, float, int]] = (),
+        pair_cells: Sequence[tuple[str, str, float, float, int]] = (),
     ) -> None: ...
     @staticmethod
     def pure_physics() -> ResidualCalibrator: ...
     @staticmethod
-    def fit_ridge(
-        samples: Sequence[tuple[float, float, Sequence[float]]],
-        ridge_lambda: float = 1.0,
+    def fit(
+        observations: Sequence[tuple[str, str, float, float]],
+        prior_weight: float = 1.0,
+        family_shrinkage: float = 3.0,
+        sku_shrinkage: float = 3.0,
+        cell_shrinkage: float = 5.0,
+        var_prior_weight: float = 4.0,
     ) -> ResidualCalibrator: ...
     def predict(
-        self, physics_seconds: float, features: Sequence[float] = ()
+        self,
+        physics_seconds: float,
+        sku: str | None = None,
+        family: str | None = None,
     ) -> ResidualEstimate: ...
 
 class TargetHandle:
@@ -797,6 +817,12 @@ def facts_sku_roofline_bound(
     pipe_warps: Mapping[str, int] = ...,
     chain_latencies: Sequence[int] = (),
 ) -> SkuRooflineBoundDict: ...
+def facts_select_candidates(
+    estimates: Sequence[ResidualEstimate],
+    min_prob_best: float = 0.05,
+    num_draws: int = 256,
+    seed: int = 0,
+) -> CandidateSelection: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
 def facts_operation_prim_names() -> list[str]: ...
 def facts_reduction_prim_names() -> list[str]: ...

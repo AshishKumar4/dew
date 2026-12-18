@@ -581,7 +581,7 @@ impl SkuBounds {
     }
 }
 
-/// Probabilistic runtime estimate combining physics lower/roofline time with a regularized
+/// Probabilistic runtime estimate combining physics time with a hierarchical empirical-Bayes
 /// log-space residual distribution `log(t) ~ N(log_mu, log_sigma^2)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResidualEstimate {
@@ -592,309 +592,286 @@ pub struct ResidualEstimate {
     pub log_sigma: f64,
 }
 
-/// One labeled timing observation used to fit `ResidualCalibrator::fit_ridge`.
+/// One labeled timing observation `(sku, family, physics_seconds, observed_seconds)` used to fit
+/// `ResidualCalibrator::fit`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ResidualSample {
+pub struct ResidualObservation {
+    pub sku: String,
+    pub family: String,
     pub physics_seconds: f64,
     pub observed_seconds: f64,
-    pub features: Vec<f64>,
 }
 
-/// Regularized Bayesian linear log-residual calibrator hosting `(mu_seconds, sigma_seconds)` over
-/// physics-derived runtime estimates.
+/// Shrunk log-residual mean, calibrated variance, and observation count for one hierarchy cell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResidualCell {
+    pub bias: f64,
+    pub variance: f64,
+    pub count: u64,
+}
+
+/// Hierarchical empirical-Bayes log-residual calibrator over `(sku, family)` cells hosting
+/// `(mu_seconds, sigma_seconds)` on top of `rime-facts` physics runtime estimates.
 ///
-/// With zero features and zero variance (`ResidualCalibrator::pure_physics`), `predict` reduces
-/// identically to exact physics (`mu_seconds == physics_seconds`, `sigma_seconds == 0.0`).
+/// Shrunk per-SKU, per-family, and per-`(sku, family)` log-biases stay strictly bounded within the
+/// observed log-residual support so unseen SKUs or kernel families never suffer linear/MLP
+/// extrapolation blowups. With zero observations (`ResidualCalibrator::pure_physics`), `predict`
+/// reduces identically to exact physics (`mu_seconds == physics_seconds`, `sigma_seconds == 0.0`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResidualCalibrator {
-    pub feature_means: Vec<f64>,
-    pub feature_scales: Vec<f64>,
-    pub bias: f64,
-    pub weights: Vec<f64>,
-    pub noise_var: f64,
-    /// Flattened `(d + 1) x (d + 1)` posterior parameter covariance `sigma^2 (X^T X + Lambda)^{-1}`
-    /// in standardized `[1, z_0, ..., z_{d-1}]` coordinates.
-    pub posterior_cov: Vec<f64>,
+    pub global_bias: f64,
+    pub global_var: f64,
+    pub global_count: u64,
+    pub min_log_residual: f64,
+    pub max_log_residual: f64,
+    pub sku_cells: BTreeMap<String, ResidualCell>,
+    pub family_cells: BTreeMap<String, ResidualCell>,
+    pub pair_cells: BTreeMap<(String, String), ResidualCell>,
 }
 
-fn invert_spd_or_pivoted(mut a: Vec<f64>, n: usize) -> Result<Vec<f64>, BoundsError> {
-    let mut inv = vec![0.0; n * n];
-    for i in 0..n {
-        inv[i * n + i] = 1.0;
+fn validate_cell(label: &str, cell: ResidualCell) -> Result<(), BoundsError> {
+    if !cell.bias.is_finite() || !cell.variance.is_finite() || cell.variance < 0.0 {
+        return Err(BoundsError::InvalidModel(format!(
+            "residual cell {label} must have finite bias and non-negative finite variance"
+        )));
     }
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut pivot_abs = a[col * n + col].abs();
-        for r in (col + 1)..n {
-            let v = a[r * n + col].abs();
-            if v > pivot_abs {
-                pivot_abs = v;
-                pivot_row = r;
-            }
-        }
-        if !pivot_abs.is_finite() || pivot_abs <= 1e-15 {
-            return Err(BoundsError::InvalidModel(
-                "singular normal equations while fitting residual calibrator".into(),
-            ));
-        }
-        if pivot_row != col {
-            for k in 0..n {
-                a.swap(col * n + k, pivot_row * n + k);
-                inv.swap(col * n + k, pivot_row * n + k);
-            }
-        }
-        let diag = a[col * n + col];
-        for k in 0..n {
-            a[col * n + k] /= diag;
-            inv[col * n + k] /= diag;
-        }
-        for r in 0..n {
-            if r == col {
-                continue;
-            }
-            let factor = a[r * n + col];
-            if factor == 0.0 {
-                continue;
-            }
-            for k in 0..n {
-                a[r * n + k] -= factor * a[col * n + k];
-                inv[r * n + k] -= factor * inv[col * n + k];
-            }
-        }
+    Ok(())
+}
+
+fn shrunk_cell(
+    residuals: &[f64],
+    prior_bias: f64,
+    bias_shrinkage: f64,
+    prior_var: f64,
+    var_prior_weight: f64,
+) -> ResidualCell {
+    let n = residuals.len() as f64;
+    let sum: f64 = residuals.iter().sum();
+    let bias = (sum + bias_shrinkage * prior_bias) / (n + bias_shrinkage).max(1.0);
+    let ss: f64 = residuals.iter().map(|&r| (r - bias) * (r - bias)).sum();
+    let variance = ((ss + var_prior_weight * prior_var) / (n + var_prior_weight).max(1.0)).max(0.0);
+    ResidualCell {
+        bias,
+        variance,
+        count: residuals.len() as u64,
     }
-    Ok(inv)
 }
 
 impl ResidualCalibrator {
     /// Zero-residual pure-physics baseline (`mu == physics_seconds`, `sigma == 0.0`).
     pub fn pure_physics() -> Self {
         Self {
-            feature_means: Vec::new(),
-            feature_scales: Vec::new(),
-            bias: 0.0,
-            weights: Vec::new(),
-            noise_var: 0.0,
-            posterior_cov: vec![0.0],
+            global_bias: 0.0,
+            global_var: 0.0,
+            global_count: 0,
+            min_log_residual: 0.0,
+            max_log_residual: 0.0,
+            sku_cells: BTreeMap::new(),
+            family_cells: BTreeMap::new(),
+            pair_cells: BTreeMap::new(),
         }
     }
 
-    /// Constructs a validated calibrator from explicit fitted parameters.
-    pub fn from_params(
-        feature_means: Vec<f64>,
-        feature_scales: Vec<f64>,
-        bias: f64,
-        weights: Vec<f64>,
-        noise_var: f64,
-        posterior_cov: Vec<f64>,
+    /// Constructs a validated hierarchical calibrator from explicit fitted cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_cells(
+        global_bias: f64,
+        global_var: f64,
+        global_count: u64,
+        min_log_residual: f64,
+        max_log_residual: f64,
+        sku_cells: BTreeMap<String, ResidualCell>,
+        family_cells: BTreeMap<String, ResidualCell>,
+        pair_cells: BTreeMap<(String, String), ResidualCell>,
     ) -> Result<Self, BoundsError> {
-        let d = weights.len();
-        if feature_means.len() != d || feature_scales.len() != d {
-            return Err(BoundsError::InvalidModel(format!(
-                "feature normalization lengths ({}, {}) must match weights length {d}",
-                feature_means.len(),
-                feature_scales.len()
-            )));
-        }
-        let dim = d + 1;
-        if posterior_cov.len() != dim * dim {
-            return Err(BoundsError::InvalidModel(format!(
-                "posterior_cov length {} must equal {}x{}",
-                posterior_cov.len(),
-                dim,
-                dim
-            )));
-        }
-        if !bias.is_finite()
-            || !noise_var.is_finite()
-            || noise_var < 0.0
-            || feature_means.iter().any(|v| !v.is_finite())
-            || feature_scales.iter().any(|v| !v.is_finite() || *v <= 0.0)
-            || weights.iter().any(|v| !v.is_finite())
-            || posterior_cov.iter().any(|v| !v.is_finite())
+        if !global_bias.is_finite()
+            || !global_var.is_finite()
+            || global_var < 0.0
+            || !min_log_residual.is_finite()
+            || !max_log_residual.is_finite()
+            || min_log_residual > max_log_residual
         {
             return Err(BoundsError::InvalidModel(
-                "residual calibrator parameters must be finite with positive scales and non-negative variance".into(),
+                "residual calibrator global parameters must be finite with non-negative variance and ordered residual bounds".into(),
             ));
         }
+        for (k, &cell) in &sku_cells {
+            validate_cell(k, cell)?;
+        }
+        for (k, &cell) in &family_cells {
+            validate_cell(k, cell)?;
+        }
+        for ((s, f), &cell) in &pair_cells {
+            validate_cell(&format!("{s}/{f}"), cell)?;
+        }
         Ok(Self {
-            feature_means,
-            feature_scales,
-            bias,
-            weights,
-            noise_var,
-            posterior_cov,
+            global_bias,
+            global_var,
+            global_count,
+            min_log_residual,
+            max_log_residual,
+            sku_cells,
+            family_cells,
+            pair_cells,
         })
     }
 
-    /// Fits an L2-regularized (ridge) Bayesian log-residual model on observed timings.
-    ///
-    /// Regularizes feature weights with `ridge_lambda > 0` (leaving the intercept unpenalized),
-    /// computes exact effective degrees of freedom `tr(H)`, unbiased residual variance `noise_var`,
-    /// and posterior covariance `noise_var * (X^T X + Lambda)^{-1}` so predictive `sigma_seconds`
-    /// widens automatically on out-of-distribution shapes.
-    pub fn fit_ridge(samples: &[ResidualSample], ridge_lambda: f64) -> Result<Self, BoundsError> {
-        if samples.is_empty() {
+    /// Fits a hierarchical empirical-Bayes shrunk per-`(sku, family)` log-bias and calibrated
+    /// log-spread model on observed kernel timings.
+    pub fn fit(
+        observations: &[ResidualObservation],
+        prior_weight: f64,
+        family_shrinkage: f64,
+        sku_shrinkage: f64,
+        cell_shrinkage: f64,
+        var_prior_weight: f64,
+    ) -> Result<Self, BoundsError> {
+        if observations.is_empty() {
             return Err(BoundsError::InvalidModel(
-                "residual calibration requires at least one sample".into(),
+                "residual calibration requires at least one observation".into(),
             ));
         }
-        if !ridge_lambda.is_finite() || ridge_lambda <= 0.0 {
-            return Err(BoundsError::InvalidModel(
-                "ridge_lambda must be strictly positive and finite".into(),
-            ));
-        }
-        let d = samples[0].features.len();
-        let n = samples.len();
-        let mut residuals = Vec::with_capacity(n);
-        for (idx, s) in samples.iter().enumerate() {
-            if s.features.len() != d {
+        for (name, val) in [
+            ("prior_weight", prior_weight),
+            ("family_shrinkage", family_shrinkage),
+            ("sku_shrinkage", sku_shrinkage),
+            ("cell_shrinkage", cell_shrinkage),
+            ("var_prior_weight", var_prior_weight),
+        ] {
+            if !val.is_finite() || val < 0.0 {
                 return Err(BoundsError::InvalidModel(format!(
-                    "sample {idx} has {} features, expected {d}",
-                    s.features.len()
+                    "{name} must be finite and non-negative"
                 )));
             }
-            if !s.physics_seconds.is_finite()
-                || s.physics_seconds <= 0.0
-                || !s.observed_seconds.is_finite()
-                || s.observed_seconds <= 0.0
-                || s.features.iter().any(|v| !v.is_finite())
+        }
+
+        let mut all_r = Vec::with_capacity(observations.len());
+        let mut by_sku: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        let mut by_family: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        let mut by_pair: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+        let mut min_r = f64::INFINITY;
+        let mut max_r = f64::NEG_INFINITY;
+
+        for (idx, obs) in observations.iter().enumerate() {
+            if !obs.physics_seconds.is_finite()
+                || obs.physics_seconds <= 0.0
+                || !obs.observed_seconds.is_finite()
+                || obs.observed_seconds <= 0.0
             {
                 return Err(BoundsError::InvalidModel(format!(
-                    "sample {idx} must have positive finite timings and finite features"
+                    "observation {idx} must have strictly positive finite timings"
                 )));
             }
-            residuals.push((s.observed_seconds / s.physics_seconds).ln());
+            let r = (obs.observed_seconds / obs.physics_seconds).ln();
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            all_r.push(r);
+            by_sku.entry(obs.sku.clone()).or_default().push(r);
+            by_family.entry(obs.family.clone()).or_default().push(r);
+            by_pair
+                .entry((obs.sku.clone(), obs.family.clone()))
+                .or_default()
+                .push(r);
         }
 
-        let mut feature_means = vec![0.0; d];
-        for s in samples {
-            for (j, &f) in s.features.iter().enumerate() {
-                feature_means[j] += f;
-            }
-        }
-        for m in &mut feature_means {
-            *m /= n as f64;
-        }
-        let mut feature_scales = vec![0.0; d];
-        for s in samples {
-            for (j, &f) in s.features.iter().enumerate() {
-                let diff = f - feature_means[j];
-                feature_scales[j] += diff * diff;
-            }
-        }
-        for sc in &mut feature_scales {
-            let sd = (*sc / n as f64).sqrt();
-            *sc = if sd > 1e-12 { sd } else { 1.0 };
-        }
+        let n = all_r.len();
+        let sum_all: f64 = all_r.iter().sum();
+        let global_bias = sum_all / (n as f64 + prior_weight).max(1.0);
+        let global_var = if n > 1 {
+            let ss: f64 = all_r.iter().map(|&r| (r - global_bias) * (r - global_bias)).sum();
+            (ss / (n - 1) as f64).max(0.0)
+        } else {
+            0.0
+        };
 
-        let dim = d + 1;
-        let mut xtx = vec![0.0; dim * dim];
-        let mut xtr = vec![0.0; dim];
-        let mut z_row = vec![0.0; dim];
-        for (i, s) in samples.iter().enumerate() {
-            z_row[0] = 1.0;
-            for j in 0..d {
-                z_row[j + 1] = (s.features[j] - feature_means[j]) / feature_scales[j];
-            }
-            let r = residuals[i];
-            for a in 0..dim {
-                xtr[a] += z_row[a] * r;
-                for b in 0..dim {
-                    xtx[a * dim + b] += z_row[a] * z_row[b];
-                }
-            }
-        }
-        // Ridge penalty on non-intercept weights; tiny numerical floor on intercept only when n == 0 (unreachable).
-        let mut reg = xtx.clone();
-        for j in 1..dim {
-            reg[j * dim + j] += ridge_lambda;
-        }
-        let reg_inv = invert_spd_or_pivoted(reg, dim)?;
-        let mut beta = vec![0.0; dim];
-        for a in 0..dim {
-            let mut sum = 0.0;
-            for b in 0..dim {
-                sum += reg_inv[a * dim + b] * xtr[b];
-            }
-            beta[a] = sum;
-        }
+        let sku_cells: BTreeMap<String, ResidualCell> = by_sku
+            .into_iter()
+            .map(|(sku, rs)| {
+                (
+                    sku,
+                    shrunk_cell(&rs, global_bias, sku_shrinkage, global_var, var_prior_weight),
+                )
+            })
+            .collect();
+        let family_cells: BTreeMap<String, ResidualCell> = by_family
+            .into_iter()
+            .map(|(fam, rs)| {
+                (
+                    fam,
+                    shrunk_cell(&rs, global_bias, family_shrinkage, global_var, var_prior_weight),
+                )
+            })
+            .collect();
+        let pair_cells: BTreeMap<(String, String), ResidualCell> = by_pair
+            .into_iter()
+            .map(|((sku, fam), rs)| {
+                let s_cell = sku_cells[&sku];
+                let f_cell = family_cells[&fam];
+                let prior_bias = (s_cell.bias + f_cell.bias - global_bias).clamp(min_r, max_r);
+                let prior_var = 0.5 * (s_cell.variance + f_cell.variance);
+                let cell = shrunk_cell(&rs, prior_bias, cell_shrinkage, prior_var, var_prior_weight);
+                ((sku, fam), cell)
+            })
+            .collect();
 
-        let mut rss = 0.0;
-        for (i, s) in samples.iter().enumerate() {
-            let mut pred = beta[0];
-            for j in 0..d {
-                let z = (s.features[j] - feature_means[j]) / feature_scales[j];
-                pred += beta[j + 1] * z;
-            }
-            let err = residuals[i] - pred;
-            rss += err * err;
-        }
-        // Effective degrees of freedom tr((X^T X + Lambda)^{-1} X^T X).
-        let mut df = 0.0;
-        for a in 0..dim {
-            for b in 0..dim {
-                df += reg_inv[a * dim + b] * xtx[b * dim + a];
-            }
-        }
-        let denom = (n as f64 - df).max(1.0);
-        let noise_var = (rss / denom).max(0.0);
-        let posterior_cov = reg_inv.into_iter().map(|v| v * noise_var).collect();
-
-        Self::from_params(
-            feature_means,
-            feature_scales,
-            beta[0],
-            beta[1..].to_vec(),
-            noise_var,
-            posterior_cov,
+        Self::from_cells(
+            global_bias,
+            global_var,
+            n as u64,
+            min_r,
+            max_r,
+            sku_cells,
+            family_cells,
+            pair_cells,
         )
     }
 
-    pub fn feature_dim(&self) -> usize {
-        self.weights.len()
-    }
-
     /// Evaluates calibrated `(mu_seconds, sigma_seconds)` for a physics runtime estimate and
-    /// feature vector.
-    pub fn predict(&self, physics_seconds: f64, features: &[f64]) -> Result<ResidualEstimate, BoundsError> {
+    /// optional `(sku, family)` context using hierarchical backoff.
+    pub fn predict(
+        &self,
+        physics_seconds: f64,
+        sku: Option<&str>,
+        family: Option<&str>,
+    ) -> Result<ResidualEstimate, BoundsError> {
         if !physics_seconds.is_finite() || physics_seconds <= 0.0 {
             return Err(BoundsError::InvalidModel(
                 "physics_seconds must be strictly positive and finite".into(),
             ));
         }
-        let d = self.weights.len();
-        if features.len() != d {
-            return Err(BoundsError::InvalidModel(format!(
-                "expected {d} residual features, got {}",
-                features.len()
-            )));
-        }
-        if features.iter().any(|v| !v.is_finite()) {
-            return Err(BoundsError::InvalidModel(
-                "residual features must be finite".into(),
-            ));
-        }
-        let dim = d + 1;
-        let mut z = Vec::with_capacity(dim);
-        z.push(1.0);
-        let mut delta = self.bias;
-        for j in 0..d {
-            let zj = (features[j] - self.feature_means[j]) / self.feature_scales[j];
-            z.push(zj);
-            delta += self.weights[j] * zj;
-        }
-        let mut leverage = 0.0;
-        for a in 0..dim {
-            let mut row_dot = 0.0;
-            for b in 0..dim {
-                row_dot += self.posterior_cov[a * dim + b] * z[b];
-            }
-            leverage += z[a] * row_dot;
-        }
-        let pred_var = (self.noise_var + leverage.max(0.0)).max(0.0);
+        let (bias, pred_var) = if self.global_count == 0
+            && self.sku_cells.is_empty()
+            && self.family_cells.is_empty()
+            && self.pair_cells.is_empty()
+        {
+            (self.global_bias, self.global_var)
+        } else {
+            let pair_hit = match (sku, family) {
+                (Some(s), Some(f)) => self.pair_cells.get(&(s.to_string(), f.to_string())).copied(),
+                _ => None,
+            };
+            let sku_hit = sku.and_then(|s| self.sku_cells.get(s).copied());
+            let fam_hit = family.and_then(|f| self.family_cells.get(f).copied());
+
+            let (raw_bias, raw_var, n_eff) = match (pair_hit, sku_hit, fam_hit) {
+                (Some(cell), _, _) => (cell.bias, cell.variance, cell.count),
+                (None, Some(sc), Some(fc)) => (
+                    (sc.bias + fc.bias - self.global_bias)
+                        .clamp(self.min_log_residual, self.max_log_residual),
+                    0.5 * (sc.variance + fc.variance),
+                    sc.count.min(fc.count),
+                ),
+                (None, None, Some(fc)) => (fc.bias, fc.variance, fc.count),
+                (None, Some(sc), None) => (sc.bias, sc.variance, sc.count),
+                (None, None, None) => (self.global_bias, self.global_var, self.global_count),
+            };
+            let scale = 1.0 + 1.0 / (n_eff as f64 + 1.0);
+            (raw_bias, (raw_var * scale).max(0.0))
+        };
+
         let log_sigma = pred_var.sqrt();
-        let log_mu = physics_seconds.ln() + delta;
-        let mu_seconds = physics_seconds * (delta + 0.5 * pred_var).exp();
+        let log_mu = physics_seconds.ln() + bias;
+        let mu_seconds = physics_seconds * (bias + 0.5 * pred_var).exp();
         let sigma_seconds = if pred_var == 0.0 {
             0.0
         } else {
@@ -908,6 +885,159 @@ impl ResidualCalibrator {
             log_sigma,
         })
     }
+}
+
+/// Candidate ranking and pruning summary under lognormal runtime uncertainty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateSelection {
+    /// Monte Carlo probability `P(T_j == min_k T_k)` for each candidate `j`.
+    pub prob_best: Vec<f64>,
+    /// Expected relative regret `E[(T_j - min_k T_k) / min_k T_k]` for each candidate `j`.
+    pub expected_regret: Vec<f64>,
+    /// Index of the candidate minimizing expected relative regret.
+    pub best_regret_index: usize,
+    /// Candidate indices with `prob_best >= min_prob_best` (always including `best_regret_index`),
+    /// ordered by ascending `expected_regret`.
+    pub shortlist: Vec<usize>,
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_unit_open(&mut self) -> f64 {
+        // Strictly inside (0, 1) so ln(u1) is always finite.
+        const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
+        (((self.next_u64() >> 11) as f64) + 0.5) * SCALE
+    }
+
+    fn next_normal_pair(&mut self) -> (f64, f64) {
+        let u1 = self.next_unit_open();
+        let u2 = self.next_unit_open();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f64::consts::TAU * u2;
+        (r * theta.cos(), r * theta.sin())
+    }
+}
+
+/// Evaluates minimum expected relative regret and `P(best) >= min_prob_best` candidate pruning
+/// deterministically over independent lognormal candidate distributions.
+pub fn select_candidates(
+    estimates: &[ResidualEstimate],
+    min_prob_best: f64,
+    num_draws: usize,
+    seed: u64,
+) -> Result<CandidateSelection, BoundsError> {
+    if estimates.is_empty() {
+        return Err(BoundsError::InvalidModel(
+            "candidate selection requires at least one estimate".into(),
+        ));
+    }
+    if !min_prob_best.is_finite() || !(0.0..=1.0).contains(&min_prob_best) {
+        return Err(BoundsError::InvalidModel(
+            "min_prob_best must be finite and in [0.0, 1.0]".into(),
+        ));
+    }
+    if num_draws == 0 {
+        return Err(BoundsError::InvalidModel(
+            "num_draws must be positive".into(),
+        ));
+    }
+    for (idx, e) in estimates.iter().enumerate() {
+        if !e.log_mu.is_finite() || !e.log_sigma.is_finite() || e.log_sigma < 0.0 {
+            return Err(BoundsError::InvalidModel(format!(
+                "estimate {idx} must have finite log_mu and non-negative finite log_sigma"
+            )));
+        }
+    }
+
+    let k = estimates.len();
+    let all_deterministic = estimates.iter().all(|e| e.log_sigma == 0.0);
+    let (prob_best, expected_regret) = if all_deterministic {
+        let mut best_idx = 0usize;
+        let mut best_log = estimates[0].log_mu;
+        for (j, e) in estimates.iter().enumerate().skip(1) {
+            if e.log_mu < best_log {
+                best_log = e.log_mu;
+                best_idx = j;
+            }
+        }
+        let mut probs = vec![0.0; k];
+        probs[best_idx] = 1.0;
+        let regrets: Vec<f64> = estimates
+            .iter()
+            .map(|e| (e.log_mu - best_log).exp_m1().max(0.0))
+            .collect();
+        (probs, regrets)
+    } else {
+        let mut rng = SplitMix64(seed ^ 0x517C_C1B7_2722_0A95);
+        let mut wins = vec![0u64; k];
+        let mut regret_sum = vec![0.0f64; k];
+        let mut sampled = vec![0.0f64; k];
+        let mut spare: Option<f64> = None;
+
+        for _ in 0..num_draws {
+            let mut best_idx = 0usize;
+            let mut best_log = f64::INFINITY;
+            for (j, e) in estimates.iter().enumerate() {
+                let z = if e.log_sigma == 0.0 {
+                    0.0
+                } else if let Some(cached) = spare.take() {
+                    cached
+                } else {
+                    let (z0, z1) = rng.next_normal_pair();
+                    spare = Some(z1);
+                    z0
+                };
+                let t_log = e.log_mu + e.log_sigma * z;
+                sampled[j] = t_log;
+                if t_log < best_log {
+                    best_log = t_log;
+                    best_idx = j;
+                }
+            }
+            wins[best_idx] += 1;
+            for j in 0..k {
+                regret_sum[j] += (sampled[j] - best_log).exp_m1().max(0.0);
+            }
+        }
+        let denom = num_draws as f64;
+        let probs = wins.into_iter().map(|w| (w as f64) / denom).collect();
+        let regrets = regret_sum.into_iter().map(|s| s / denom).collect();
+        (probs, regrets)
+    };
+
+    let mut best_regret_index = 0usize;
+    let mut best_regret = expected_regret[0];
+    for (j, &reg) in expected_regret.iter().enumerate().skip(1) {
+        if reg < best_regret {
+            best_regret = reg;
+            best_regret_index = j;
+        }
+    }
+
+    let mut shortlist: Vec<usize> = (0..k)
+        .filter(|&j| prob_best[j] >= min_prob_best || j == best_regret_index)
+        .collect();
+    shortlist.sort_by(|&a, &b| {
+        expected_regret[a]
+            .total_cmp(&expected_regret[b])
+            .then_with(|| a.cmp(&b))
+    });
+
+    Ok(CandidateSelection {
+        prob_best,
+        expected_regret,
+        best_regret_index,
+        shortlist,
+    })
 }
 
 #[cfg(test)]
@@ -986,47 +1116,72 @@ mod tests {
     }
 
     #[test]
-    fn residual_calibrator_matches_pure_physics_and_widens_ood_sigma() {
+    fn hierarchical_calibrator_shrinks_by_sku_family_and_prunes_by_regret() {
         let pure = ResidualCalibrator::pure_physics();
-        let est = pure.predict(2.5e-6, &[]).unwrap();
+        let est = pure.predict(2.5e-6, Some("b300"), Some("gemm")).unwrap();
         assert_eq!(est.mu_seconds, 2.5e-6);
         assert_eq!(est.sigma_seconds, 0.0);
 
-        // Fit on synthetic kernels with ~10% positive overhead + mild feature slope.
-        let samples = vec![
-            ResidualSample {
-                physics_seconds: 1.0e-5,
-                observed_seconds: 1.08e-5,
-                features: vec![0.0],
+        let obs = vec![
+            ResidualObservation {
+                sku: "b200".into(),
+                family: "gemm".into(),
+                physics_seconds: 1.0e-4,
+                observed_seconds: 1.24e-4,
             },
-            ResidualSample {
-                physics_seconds: 2.0e-5,
-                observed_seconds: 2.26e-5,
-                features: vec![1.0],
+            ResidualObservation {
+                sku: "b200".into(),
+                family: "gemm".into(),
+                physics_seconds: 2.0e-4,
+                observed_seconds: 2.50e-4,
             },
-            ResidualSample {
-                physics_seconds: 4.0e-5,
-                observed_seconds: 4.72e-5,
-                features: vec![2.0],
+            ResidualObservation {
+                sku: "b200".into(),
+                family: "gemm".into(),
+                physics_seconds: 4.0e-4,
+                observed_seconds: 4.92e-4,
             },
-            ResidualSample {
-                physics_seconds: 8.0e-5,
-                observed_seconds: 9.80e-5,
-                features: vec![3.0],
+            ResidualObservation {
+                sku: "gh200".into(),
+                family: "gemm".into(),
+                physics_seconds: 1.0e-4,
+                observed_seconds: 0.76e-4,
             },
-            ResidualSample {
-                physics_seconds: 3.0e-5,
-                observed_seconds: 3.30e-5,
-                features: vec![1.0],
+            ResidualObservation {
+                sku: "gh200".into(),
+                family: "gemm".into(),
+                physics_seconds: 2.0e-4,
+                observed_seconds: 1.54e-4,
+            },
+            ResidualObservation {
+                sku: "b200".into(),
+                family: "recurrence".into(),
+                physics_seconds: 1.0e-4,
+                observed_seconds: 1.45e-4,
             },
         ];
-        let cal = ResidualCalibrator::fit_ridge(&samples, 1.0).unwrap();
-        let in_dist = cal.predict(2.0e-5, &[1.5]).unwrap();
-        let ood = cal.predict(2.0e-5, &[10.0]).unwrap();
-        assert!(in_dist.mu_seconds > 2.0e-5);
-        assert!(in_dist.sigma_seconds > 0.0);
-        assert!(ood.log_sigma > in_dist.log_sigma);
-        assert!(cal.predict(0.0, &[1.0]).is_err());
-        assert!(cal.predict(1.0e-5, &[1.0, 2.0]).is_err());
+        let cal = ResidualCalibrator::fit(&obs, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
+        let b200_gemm = cal.predict(1.0e-4, Some("b200"), Some("gemm")).unwrap();
+        let gh200_gemm = cal.predict(1.0e-4, Some("gh200"), Some("gemm")).unwrap();
+        let unseen = cal.predict(1.0e-4, Some("b300"), Some("attention")).unwrap();
+        // B200 under-prices (observed > physics) while GH200 over-prices (observed < physics).
+        assert!(b200_gemm.mu_seconds > 1.0e-4);
+        assert!(gh200_gemm.mu_seconds < 1.0e-4);
+        assert!(b200_gemm.sigma_seconds > 0.0);
+        // Unseen (sku, family) stays bounded within observed log-residual support without blowup.
+        assert!(unseen.log_mu >= (1.0e-4f64).ln() + cal.min_log_residual - 1e-12);
+        assert!(unseen.log_mu <= (1.0e-4f64).ln() + cal.max_log_residual + 1e-12);
+        assert!(cal.predict(0.0, Some("b200"), Some("gemm")).is_err());
+
+        // Candidate selection: clear fast pair stays in shortlist, slow candidate gets pruned.
+        let fast = cal.predict(1.0e-4, Some("b200"), Some("gemm")).unwrap();
+        let close = cal.predict(1.03e-4, Some("b200"), Some("gemm")).unwrap();
+        let slow = cal.predict(3.0e-4, Some("b200"), Some("gemm")).unwrap();
+        let sel = select_candidates(&[slow, close, fast], 0.05, 512, 7).unwrap();
+        assert_eq!(sel.best_regret_index, 2);
+        assert!(sel.shortlist.contains(&2));
+        assert!(sel.shortlist.contains(&1));
+        assert!(!sel.shortlist.contains(&0));
+        assert_eq!(sel, select_candidates(&[slow, close, fast], 0.05, 512, 7).unwrap());
     }
 }

@@ -31,6 +31,7 @@ RegisterRaises = _rime.RegisterRaises
 Control = _rime.Control
 Multiprocessor = _rime.Multiprocessor
 Architecture = _rime.Architecture
+CandidateSelection = _rime.CandidateSelection
 ResidualEstimate = _rime.ResidualEstimate
 ResidualCalibrator = _rime.ResidualCalibrator
 Chain = _rime.Chain
@@ -62,6 +63,7 @@ catalog_skus = _rime.facts_catalog_skus
 target_by_sku = _rime.facts_target_by_sku
 sku_bounds_summary = _rime.facts_sku_bounds_summary
 sku_roofline_bound = _rime.facts_sku_roofline_bound
+select_candidates = _rime.facts_select_candidates
 is_free_primitive_name = _rime.facts_is_free_primitive
 reconcile_nvgpu_lean_facts = _rime.reconcile_nvgpu_lean_facts
 

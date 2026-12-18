@@ -560,13 +560,18 @@ fn arch_ada() -> Architecture {
     }
 }
 
+/// Sustained SXM5 pricing clock for Hopper (document-backed calibration over 1980 MHz boost).
+const H100_SUSTAINED_CLOCK_HZ: f64 = 1830e6;
+
 fn arch_hopper() -> Architecture {
     let facts = require_pinned_facts("h100");
     let (portable_cluster, nonportable_cluster) = facts.cluster_limits();
+    let h100_sms = f64::from(facts.sms.expect("pinned h100 facts must carry sms").get());
     let mut rates = rates_from_facts(facts);
-    rates.global_reduction_requests_per_clock = Some(2.23e9 / (33.2e-3 * 132.0 * 1.83e9));
+    rates.global_reduction_requests_per_clock =
+        Some(2.23e9 / (33.2e-3 * h100_sms * H100_SUSTAINED_CLOCK_HZ));
     rates.whole_reduction_requests_per_clock = None;
-    rates.pair_reduction_requests_per_clock = Some(1.1157e9 / (35.76e6 * 132.0));
+    rates.pair_reduction_requests_per_clock = Some(1.1157e9 / (35.76e6 * h100_sms));
     rates.l2_reduction_bytes_per_clock = Some(11.8);
     rates.l2_shares_reductions = true;
     let mut mp = facts.multiprocessor_limits();
@@ -778,6 +783,22 @@ fn peaks_map(entries: &[(&str, &[(&str, f64)])]) -> BTreeMap<String, BTreeMap<St
         .collect()
 }
 
+fn derived_peaks_for_clock(facts: &NvgpuLeanFacts, clock_hz: f64) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    let Some(sms) = facts.sms else {
+        return out;
+    };
+    let rates = facts.tensor_flop_rates();
+    let sm_clock = f64::from(sms.get()) * clock_hz;
+    if let Some(&r16) = rates.get("16bit") {
+        out.insert("bf16".into(), (r16 as f64) * sm_clock);
+    }
+    if let Some(&r8) = rates.get("8bit") {
+        out.insert("fp8".into(), (r8 as f64) * sm_clock);
+    }
+    out
+}
+
 fn links_map(entries: &[(&str, f64)]) -> BTreeMap<String, f64> {
     entries.iter().map(|&(k, v)| (k.to_string(), v)).collect()
 }
@@ -912,7 +933,10 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
     match sku.as_str() {
         "a100-40" => {
             spec.device_kind = "NVIDIA A100-SXM4-40GB".into();
-            spec.dense_peaks = peaks_map(&[("NVIDIA A100", &[("bf16", 312e12)])]);
+            if let Some(clock_hz) = spec.clock_hz {
+                spec.dense_peaks
+                    .insert("NVIDIA A100".into(), derived_peaks_for_clock(facts, clock_hz));
+            }
             spec.memory = Some(40 * 1_000_000_000);
             spec.dot_merger = true;
             spec.host_links = links_map(&[("NVIDIA A100", 32e9)]);
@@ -947,7 +971,10 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
         }
         "a100-80" => {
             spec.device_kind = "NVIDIA A100-SXM4-80GB".into();
-            spec.dense_peaks = peaks_map(&[("NVIDIA A100", &[("bf16", 312e12)])]);
+            if let Some(clock_hz) = spec.clock_hz {
+                spec.dense_peaks
+                    .insert("NVIDIA A100".into(), derived_peaks_for_clock(facts, clock_hz));
+            }
             spec.memory = Some(80 * 1_000_000_000);
             spec.dot_merger = true;
             spec.host_links = links_map(&[("NVIDIA A100", 32e9)]);
@@ -968,18 +995,19 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             )]);
         }
         "h100" => {
+            let sxm_peaks = derived_peaks_for_clock(facts, H100_SUSTAINED_CLOCK_HZ);
             spec.device_kind = "NVIDIA H100 80GB HBM3".into();
             spec.dense_peaks = peaks_map(&[
-                ("NVIDIA H100", &[("bf16", 989e12), ("fp8", 1979e12)]),
                 ("NVIDIA H100 PCIe", &[("bf16", 756e12), ("fp8", 1513e12)]),
                 ("NVIDIA H100 NVL", &[("bf16", 835e12), ("fp8", 1670.5e12)]),
-                ("NVIDIA H200", &[("bf16", 989e12), ("fp8", 1979e12)]),
                 ("NVIDIA H200 NVL", &[("bf16", 835e12), ("fp8", 1670.5e12)]),
-                ("NVIDIA GH200", &[("bf16", 989e12), ("fp8", 1979e12)]),
             ]);
-            // Sustained SXM5 datasheet pricing clock & bandwidth override boost clock (1980 MHz).
-            spec.clock_hz = Some(1830e6);
-            spec.memory_bandwidth = Some(3350e9);
+            spec.dense_peaks.insert("NVIDIA H100".into(), sxm_peaks.clone());
+            spec.dense_peaks.insert("NVIDIA H200".into(), sxm_peaks.clone());
+            spec.dense_peaks.insert("NVIDIA GH200".into(), sxm_peaks);
+            // Sustained SXM5 datasheet pricing clock override over boost clock (1980 MHz);
+            // memory_bandwidth comes directly from pinned facts (`mem.dramBytesPerSec`).
+            spec.clock_hz = Some(H100_SUSTAINED_CLOCK_HZ);
             spec.memory = Some(80 * 1_000_000_000);
             spec.l2_partitions = None;
             spec.dot_merger = true;
@@ -1104,7 +1132,10 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
         }
         "h200" => {
             spec.device_kind = "NVIDIA H200".into();
-            spec.dense_peaks = peaks_map(&[("NVIDIA H200", &[("bf16", 989e12), ("fp8", 1979e12)])]);
+            spec.dense_peaks.insert(
+                "NVIDIA H200".into(),
+                derived_peaks_for_clock(facts, H100_SUSTAINED_CLOCK_HZ),
+            );
             spec.memory = Some(141 * 1_000_000_000);
             spec.dot_merger = true;
             spec.host_links = links_map(&[("NVIDIA H200", 64e9)]);
@@ -1124,7 +1155,10 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
         }
         "gh200" => {
             spec.device_kind = "NVIDIA GH200 480GB".into();
-            spec.dense_peaks = peaks_map(&[("NVIDIA GH200", &[("bf16", 989e12), ("fp8", 1979e12)])]);
+            spec.dense_peaks.insert(
+                "NVIDIA GH200".into(),
+                derived_peaks_for_clock(facts, H100_SUSTAINED_CLOCK_HZ),
+            );
             spec.memory = Some(96 * 1_000_000_000);
             spec.dot_merger = true;
             spec.host_links = links_map(&[("NVIDIA GH200", 450e9)]);
@@ -1160,8 +1194,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
         "b200" => {
             spec.device_kind = "NVIDIA B200".into();
             spec.dense_peaks = peaks_map(&[("NVIDIA B200", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]);
-            // Deployment datasheet peak bandwidth & driver-captured L2 bytes.
-            spec.memory_bandwidth = Some(8e12);
+            // Driver-captured HBM capacity & L2 bytes; memory_bandwidth comes directly from pinned facts.
             spec.memory = Some(180 * 1_000_000_000);
             spec.l2_bytes = Some(132_644_864);
             spec.l2_partitions = None;
@@ -1203,8 +1236,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             let b200_clocks = b200_to_b300_clock_scale();
             spec.device_kind = "NVIDIA B300".into();
             spec.dense_peaks = peaks_map(&[("NVIDIA B300", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]);
-            // Exact HGX B300 HBM3e bandwidth and capacity (clock_hz comes directly from pinned facts: 2032 MHz).
-            spec.memory_bandwidth = Some(7.67232e12);
+            // clock_hz (2032 MHz) and memory_bandwidth (7.672 TB/s) come directly from pinned facts.
             spec.memory = Some(287_428_640_768);
             spec.l2_bytes = None;
             spec.l2_partitions = None;

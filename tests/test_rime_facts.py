@@ -72,7 +72,7 @@ def test_target_catalog_strict_legality_and_sku_selectors() -> None:
     b300 = targets.TARGETS["sm103"]
     assert b300.clock_hz == 2_032_000_000.0
     assert b300.multiprocessors == 148
-    assert b300.memory_bandwidth == 7_672_320_000_000.0
+    assert b300.memory_bandwidth == 7_672_000_000_000.0
     assert b300.memory == 287_428_640_768
 
     skus = facts.catalog_skus()
@@ -268,21 +268,34 @@ def test_nvgpu_lean_rtx_operating_point_and_h100_pcie_reconciliation() -> None:
 
 
 def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
-    cal = facts.ResidualCalibrator.fit_ridge(
+    cal = facts.ResidualCalibrator.fit(
         [
-            (1.0e-5, 1.08e-5, [0.0]),
-            (2.0e-5, 2.24e-5, [1.0]),
-            (4.0e-5, 4.68e-5, [2.0]),
-            (8.0e-5, 9.72e-5, [3.0]),
-        ],
-        ridge_lambda=1.0,
+            ("b200", "gemm", 1.0e-4, 1.24e-4),
+            ("b200", "gemm", 2.0e-4, 2.50e-4),
+            ("gh200", "gemm", 1.0e-4, 0.76e-4),
+            ("b200", "recurrence", 1.0e-4, 1.45e-4),
+        ]
     )
-    pure_est = facts.ResidualCalibrator.pure_physics().predict(2.5e-6)
+    pure_est = facts.ResidualCalibrator.pure_physics().predict(2.5e-6, "b300", "gemm")
     assert pure_est.mu_seconds == 2.5e-6 and pure_est.sigma_seconds == 0.0
-    in_est = cal.predict(2.0e-5, [1.5])
-    ood_est = cal.predict(2.0e-5, [10.0])
-    assert in_est.mu_seconds > 2.0e-5 and in_est.sigma_seconds > 0.0
-    assert ood_est.log_sigma > in_est.log_sigma
+    b200_est = cal.predict(1.0e-4, "b200", "gemm")
+    gh200_est = cal.predict(1.0e-4, "gh200", "gemm")
+    unseen_est = cal.predict(1.0e-4, "b300", "attention")
+    assert b200_est.mu_seconds > 1.0e-4 and gh200_est.mu_seconds < 1.0e-4
+    assert b200_est.sigma_seconds > 0.0
+    assert unseen_est.mu_seconds > 0.0
+    sel = facts.select_candidates(
+        [
+            cal.predict(3.0e-4, "b200", "gemm"),
+            cal.predict(1.03e-4, "b200", "gemm"),
+            b200_est,
+        ],
+        min_prob_best=0.05,
+        num_draws=256,
+        seed=7,
+    )
+    assert sel.best_regret_index == 2
+    assert 2 in sel.shortlist and 1 in sel.shortlist and 0 not in sel.shortlist
 
     b300_summary = facts.sku_bounds_summary("b300")
     assert b300_summary["clock_mhz"] == 2032 and b300_summary["sms"] == 148

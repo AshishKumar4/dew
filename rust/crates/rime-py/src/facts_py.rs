@@ -10,7 +10,10 @@ use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
-use rime_facts::bounds::{ResidualCalibrator, ResidualEstimate, ResidualSample, SkuBounds, WorkloadDemands};
+use rime_facts::bounds::{
+    select_candidates, CandidateSelection, ResidualCalibrator, ResidualCell, ResidualEstimate,
+    ResidualObservation, SkuBounds, WorkloadDemands,
+};
 use rime_facts::catalog::{
     self, Architecture, ArchitectureRates, Clocked, Control, IsaLegality, Measured, Multiprocessor,
     RegisterRaises, SETMAXNREG, TargetSpec,
@@ -1757,6 +1760,36 @@ pub struct PyResidualEstimate {
 
 #[pymethods]
 impl PyResidualEstimate {
+    #[staticmethod]
+    fn from_lognormal(physics_seconds: f64, log_mu: f64, log_sigma: f64) -> PyResult<Self> {
+        if !physics_seconds.is_finite()
+            || physics_seconds <= 0.0
+            || !log_mu.is_finite()
+            || !log_sigma.is_finite()
+            || log_sigma < 0.0
+        {
+            return Err(val_err(
+                "ResidualEstimate requires positive finite physics_seconds, finite log_mu, and non-negative finite log_sigma",
+            ));
+        }
+        let var = log_sigma * log_sigma;
+        let mu_seconds = (log_mu + 0.5 * var).exp();
+        let sigma_seconds = if var == 0.0 {
+            0.0
+        } else {
+            mu_seconds * var.exp_m1().sqrt()
+        };
+        Ok(Self {
+            inner: ResidualEstimate {
+                physics_seconds,
+                mu_seconds,
+                sigma_seconds,
+                log_mu,
+                log_sigma,
+            },
+        })
+    }
+
     #[getter] fn physics_seconds(&self) -> f64 { self.inner.physics_seconds }
     #[getter] fn mu_seconds(&self) -> f64 { self.inner.mu_seconds }
     #[getter] fn sigma_seconds(&self) -> f64 { self.inner.sigma_seconds }
@@ -1774,6 +1807,30 @@ impl PyResidualEstimate {
     }
 }
 
+#[pyclass(name = "CandidateSelection", module = "_rime", frozen)]
+#[derive(Clone)]
+pub struct PyCandidateSelection {
+    pub inner: CandidateSelection,
+}
+
+#[pymethods]
+impl PyCandidateSelection {
+    #[getter] fn prob_best(&self) -> Vec<f64> { self.inner.prob_best.clone() }
+    #[getter] fn expected_regret(&self) -> Vec<f64> { self.inner.expected_regret.clone() }
+    #[getter] fn best_regret_index(&self) -> usize { self.inner.best_regret_index }
+    #[getter] fn shortlist(&self) -> Vec<usize> { self.inner.shortlist.clone() }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyRef<'_, PyCandidateSelection>>()
+            .is_ok_and(|o| self.inner == o.inner)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+}
+
 #[pyclass(name = "ResidualCalibrator", module = "_rime", frozen)]
 #[derive(Clone)]
 pub struct PyResidualCalibrator {
@@ -1783,31 +1840,48 @@ pub struct PyResidualCalibrator {
 #[pymethods]
 impl PyResidualCalibrator {
     #[new]
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
-        feature_means=vec![],
-        feature_scales=vec![],
-        bias=0.0,
-        weights=vec![],
-        noise_var=0.0,
-        posterior_cov=None
+        global_bias=0.0,
+        global_var=0.0,
+        global_count=0,
+        min_log_residual=0.0,
+        max_log_residual=0.0,
+        sku_cells=vec![],
+        family_cells=vec![],
+        pair_cells=vec![]
     ))]
     fn new(
-        feature_means: Vec<f64>,
-        feature_scales: Vec<f64>,
-        bias: f64,
-        weights: Vec<f64>,
-        noise_var: f64,
-        posterior_cov: Option<Vec<f64>>,
+        global_bias: f64,
+        global_var: f64,
+        global_count: u64,
+        min_log_residual: f64,
+        max_log_residual: f64,
+        sku_cells: Vec<(String, f64, f64, u64)>,
+        family_cells: Vec<(String, f64, f64, u64)>,
+        pair_cells: Vec<(String, String, f64, f64, u64)>,
     ) -> PyResult<Self> {
-        let dim = weights.len() + 1;
-        let cov = posterior_cov.unwrap_or_else(|| vec![0.0; dim * dim]);
-        let inner = ResidualCalibrator::from_params(
-            feature_means,
-            feature_scales,
-            bias,
-            weights,
-            noise_var,
-            cov,
+        let skus = sku_cells
+            .into_iter()
+            .map(|(k, bias, variance, count)| (k, ResidualCell { bias, variance, count }))
+            .collect();
+        let families = family_cells
+            .into_iter()
+            .map(|(k, bias, variance, count)| (k, ResidualCell { bias, variance, count }))
+            .collect();
+        let pairs = pair_cells
+            .into_iter()
+            .map(|(s, f, bias, variance, count)| ((s, f), ResidualCell { bias, variance, count }))
+            .collect();
+        let inner = ResidualCalibrator::from_cells(
+            global_bias,
+            global_var,
+            global_count,
+            min_log_residual,
+            max_log_residual,
+            skus,
+            families,
+            pairs,
         )
         .map_err(val_err)?;
         Ok(Self { inner })
@@ -1821,31 +1895,84 @@ impl PyResidualCalibrator {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (samples, ridge_lambda=1.0))]
-    fn fit_ridge(samples: Vec<(f64, f64, Vec<f64>)>, ridge_lambda: f64) -> PyResult<Self> {
-        let parsed: Vec<ResidualSample> = samples
+    #[pyo3(signature = (
+        observations,
+        prior_weight=1.0,
+        family_shrinkage=3.0,
+        sku_shrinkage=3.0,
+        cell_shrinkage=5.0,
+        var_prior_weight=4.0
+    ))]
+    fn fit(
+        observations: Vec<(String, String, f64, f64)>,
+        prior_weight: f64,
+        family_shrinkage: f64,
+        sku_shrinkage: f64,
+        cell_shrinkage: f64,
+        var_prior_weight: f64,
+    ) -> PyResult<Self> {
+        let parsed: Vec<ResidualObservation> = observations
             .into_iter()
-            .map(|(physics_seconds, observed_seconds, features)| ResidualSample {
+            .map(|(sku, family, physics_seconds, observed_seconds)| ResidualObservation {
+                sku,
+                family,
                 physics_seconds,
                 observed_seconds,
-                features,
             })
             .collect();
-        let inner = ResidualCalibrator::fit_ridge(&parsed, ridge_lambda).map_err(val_err)?;
+        let inner = ResidualCalibrator::fit(
+            &parsed,
+            prior_weight,
+            family_shrinkage,
+            sku_shrinkage,
+            cell_shrinkage,
+            var_prior_weight,
+        )
+        .map_err(val_err)?;
         Ok(Self { inner })
     }
 
-    #[getter] fn feature_dim(&self) -> usize { self.inner.feature_dim() }
-    #[getter] fn feature_means(&self) -> Vec<f64> { self.inner.feature_means.clone() }
-    #[getter] fn feature_scales(&self) -> Vec<f64> { self.inner.feature_scales.clone() }
-    #[getter] fn bias(&self) -> f64 { self.inner.bias }
-    #[getter] fn weights(&self) -> Vec<f64> { self.inner.weights.clone() }
-    #[getter] fn noise_var(&self) -> f64 { self.inner.noise_var }
-    #[getter] fn posterior_cov(&self) -> Vec<f64> { self.inner.posterior_cov.clone() }
+    #[getter] fn global_bias(&self) -> f64 { self.inner.global_bias }
+    #[getter] fn global_var(&self) -> f64 { self.inner.global_var }
+    #[getter] fn global_count(&self) -> u64 { self.inner.global_count }
+    #[getter] fn min_log_residual(&self) -> f64 { self.inner.min_log_residual }
+    #[getter] fn max_log_residual(&self) -> f64 { self.inner.max_log_residual }
+    #[getter]
+    fn sku_cells(&self) -> BTreeMap<String, (f64, f64, u64)> {
+        self.inner
+            .sku_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect()
+    }
+    #[getter]
+    fn family_cells(&self) -> BTreeMap<String, (f64, f64, u64)> {
+        self.inner
+            .family_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect()
+    }
+    #[getter]
+    fn pair_cells(&self) -> BTreeMap<(String, String), (f64, f64, u64)> {
+        self.inner
+            .pair_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .collect()
+    }
 
-    #[pyo3(signature = (physics_seconds, features=vec![]))]
-    fn predict(&self, physics_seconds: f64, features: Vec<f64>) -> PyResult<PyResidualEstimate> {
-        let est = self.inner.predict(physics_seconds, &features).map_err(val_err)?;
+    #[pyo3(signature = (physics_seconds, sku=None, family=None))]
+    fn predict(
+        &self,
+        physics_seconds: f64,
+        sku: Option<&str>,
+        family: Option<&str>,
+    ) -> PyResult<PyResidualEstimate> {
+        let est = self
+            .inner
+            .predict(physics_seconds, sku, family)
+            .map_err(val_err)?;
         Ok(PyResidualEstimate { inner: est })
     }
 
@@ -1861,13 +1988,33 @@ impl PyResidualCalibrator {
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let cls = py.get_type::<PyResidualCalibrator>();
+        let skus: Vec<(String, f64, f64, u64)> = self
+            .inner
+            .sku_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), c.bias, c.variance, c.count))
+            .collect();
+        let fams: Vec<(String, f64, f64, u64)> = self
+            .inner
+            .family_cells
+            .iter()
+            .map(|(k, c)| (k.clone(), c.bias, c.variance, c.count))
+            .collect();
+        let pairs: Vec<(String, String, f64, f64, u64)> = self
+            .inner
+            .pair_cells
+            .iter()
+            .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
+            .collect();
         let args = (
-            self.inner.feature_means.clone(),
-            self.inner.feature_scales.clone(),
-            self.inner.bias,
-            self.inner.weights.clone(),
-            self.inner.noise_var,
-            self.inner.posterior_cov.clone(),
+            self.inner.global_bias,
+            self.inner.global_var,
+            self.inner.global_count,
+            self.inner.min_log_residual,
+            self.inner.max_log_residual,
+            skus,
+            fams,
+            pairs,
         );
         (cls, args).into_pyobject(py)
     }
@@ -2256,6 +2403,19 @@ fn facts_sku_roofline_bound<'py>(
     out.set_item("binding", binding)?;
     out.set_item("terms", terms)?;
     Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (estimates, min_prob_best=0.05, num_draws=256, seed=0))]
+fn facts_select_candidates(
+    estimates: Vec<PyResidualEstimate>,
+    min_prob_best: f64,
+    num_draws: usize,
+    seed: u64,
+) -> PyResult<PyCandidateSelection> {
+    let raw: Vec<ResidualEstimate> = estimates.into_iter().map(|e| e.inner).collect();
+    let inner = select_candidates(&raw, min_prob_best, num_draws, seed).map_err(val_err)?;
+    Ok(PyCandidateSelection { inner })
 }
 
 #[pyfunction]
@@ -2831,6 +2991,7 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMultiprocessor>()?;
     m.add_class::<PyArchitecture>()?;
     m.add_class::<PyResidualEstimate>()?;
+    m.add_class::<PyCandidateSelection>()?;
     m.add_class::<PyResidualCalibrator>()?;
     m.add_class::<PyChain>()?;
     m.add_class::<PyWork>()?;
@@ -2847,6 +3008,7 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_target_by_sku, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_select_candidates, m)?)?;
     m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
     m.add_function(wrap_pyfunction!(facts_operation_prim_names, m)?)?;
     m.add_function(wrap_pyfunction!(facts_reduction_prim_names, m)?)?;
