@@ -1455,8 +1455,9 @@ class Plan:
                 if "shares" not in record(saved.get("topology", {}), "saved data plan topology"):
                     raise PlanChanged((f"derived.{name}",), (
                         "the saved data position states no count of shares its balance dealt a step's rows "
-                        "among microbatches over (WorkBalance.split), and nothing it was read from states one: "
-                        "resume it from the checkpoint holding it, or relaxed, which starts the data again"))
+                        "among microbatches over (WorkBalance.split), and nothing it was read from states "
+                        "one: resume it from the checkpoint holding it, or relaxed, which starts the data "
+                        "again"))
             elif previous.get(name) != self.derived.get(name):
                 raise PlanChanged((f"derived.{name}",), f"saved data plan derived order {name} changed")
         if self.lowering == "per-share":
