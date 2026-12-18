@@ -63,7 +63,7 @@ from dew.nn.scatter import DROPPED
 from dew.sampling import decoding
 from dew.sampling.decoding import LogitsTransform, StepState
 from dew.sampling.guided import Grammar
-from dew.sampling.strategies import DecoderState, Speculative, block_step, row_step
+from dew.sampling.strategies import DecoderState, Speculative, block_step, drafting_state, row_step
 from dew.sampling.text import (
     adapter_field,
     counted,
@@ -208,9 +208,10 @@ def rows_prefilled(model: nn.Module, params: Variables, pad_id: int, admission: 
     narrow = merge_sized(model, admission.prompts.tokens.shape[1])
     ops = decode_ops(narrow, params, pad_id, drafting_depths(model, plan), progress)
     rounding = rounding_keys(jax.random.wrap_key_data(admission.keys, impl=prng))
-    return prefill_state(narrow, params, admission.prompts, ops, rounding=rounding, progress=progress,
-                         adapters=_rows_of(model, admission),
-                         passes=_checked(model, plan, admission.passes) if counted else None)
+    state, real = prefill_state(narrow, params, admission.prompts, ops, rounding=rounding, progress=progress,
+                                adapters=_rows_of(model, admission),
+                                passes=_checked(model, plan, admission.passes) if counted else None)
+    return drafting_state(state, plan), real
 
 
 def _checked(model: nn.Module, plan: Speculative | None, counts: jax.Array) -> CheckedPasses:
@@ -236,8 +237,9 @@ def admitted_types(model: nn.Module, params: Variables, pad_id: int, admission: 
                                   progress)[0]
         ops = decode_ops(model, params, pad_id, drafting_depths(model, placement.plan), progress)
         rounding = rounding_keys(jax.random.wrap_key_data(admission.keys, impl=placement.prng))
-        return prefill_state(model, params, admission.prompts, ops, rounding=rounding, progress=progress,
-                             adapters=_rows_of(model, admission))[0]
+        return drafting_state(prefill_state(model, params, admission.prompts, ops, rounding=rounding,
+                                            progress=progress, adapters=_rows_of(model, admission))[0],
+                              placement.plan)
 
     _, state = jax.eval_shape(checkify.checkify(prefilled, errors=checkify.user_checks), params, admission)
     return StateTypes.of(state)
@@ -447,6 +449,7 @@ class Paged:
         counts = _checked(model, self.plan, admission.passes) if self.counted else None
         fresh, real = prefill_state(model, params, admission.prompts, ops, cache=cache, progress=progress,
                                     adapters=adapters, passes=counts)
+        fresh = drafting_state(fresh, self.plan)
 
         def merged(path: tuple[jax.tree_util.KeyEntry, ...], resident: jax.Array,
                    updated: jax.Array) -> jax.Array:
