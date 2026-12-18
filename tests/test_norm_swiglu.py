@@ -656,6 +656,7 @@ def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_eac
     assert_fp32_reduction_bound(dpost, exact, magnitudes, terms=branch.shape[-1])
 
 
+@pytest.mark.mesh(devices=4)
 def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_mixed_streams():
     """Row 15739: a collapsed norm's forward and reverse forming its streams in their launches from a
     hyper-connection's mix (`_collapsed_with_mean_square`'s and `_collapsed_backward_call`'s `formed`,
@@ -812,7 +813,37 @@ def _split_statistics(formed) -> list:
     branch = any(side.axes == ("rows", "columns") for side in formed.sides)
     branched = split[-1][0]
     assert _spec(branched)[-1] == ("model" if branch else None), _spec(branched)
+    split.append(_overlapped_statistics(formed, held, branch))
     return split
+
+
+def _overlapped_statistics(formed, held, branch: bool) -> tuple:
+    """`formed`'s streams and squares on XLA's arm over a 2 x 2 Explicit mesh, its parts split over both
+    axes and a branch of a row's columns its features over one: the streams' parts split again over the
+    other alone, their features the branch's (row 17677)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("fsdp", "tensor"),
+                axis_types=(AxisType.Explicit,) * 2)
+    with jax.set_mesh(mesh):
+        def overlapped(side):
+            if side is held:
+                at = side.value.ndim - len(side.axes) + side.axes.index("parts")
+                spec = PartitionSpec(*(None,) * at, ("fsdp", "tensor"))
+            elif side.axes == ("rows", "columns"):
+                spec = PartitionSpec(*(None,) * (side.value.ndim - 1), "tensor")
+            else:
+                return side
+            return Side(jax.device_put(side.value, NamedSharding(mesh, spec)), side.axes)
+
+        sides = tuple(map(overlapped, formed.sides))
+        written, summed = norm_swiglu.formed_statistics(Hook(formed.fn, sides), dtype=jnp.bfloat16,
+                                                        implementation="xla")
+    want = ("fsdp", "tensor") if branch else (("fsdp", "tensor"), None)
+    assert _spec(written)[-2:] == want, _spec(written)
+    return written, summed
 
 
 def _spec(x) -> tuple:

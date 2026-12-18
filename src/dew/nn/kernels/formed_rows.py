@@ -128,8 +128,8 @@ def whole(hook: Hook, refused: Callable[[str], Exception]) -> jax.Array:
 def _parts_placed(streams: jax.Array, held: Side) -> jax.Array:
     """`streams`, formed of sides read a part whole (`_parts_whole`), their parts axis split again as `held`
     (the side holding their parts) split it, as a launch's streams are each device's own parts
-    (`_per_shard`'s kept parts); their other axes as their forming placed them (a branch's features split,
-    say), and wholly so where those mesh axes place another of their axes already."""
+    (`_per_shard`'s kept parts): over each of its mesh axes, in their order, that no other axis of the
+    streams took as their forming placed them (a branch's features split, say)."""
     from dew.mesh import mesh_axes
     from dew.nn.sharding import explicit_spec
 
@@ -138,9 +138,12 @@ def _parts_placed(streams: jax.Array, held: Side) -> jax.Array:
     split = placed.spec[held.value.ndim - len(held.axes) + held.axes.index("parts")]
     formed = explicit_spec(streams)
     entries = [None] * streams.ndim if formed is None else list(formed.spec)
-    if split is None or set(mesh_axes(split)) & {axis for entry in entries for axis in mesh_axes(entry)}:
+    used = {axis for entry in entries for axis in mesh_axes(entry)}
+    # Each of the parts' mesh axes no other axis of the streams took, in its order.
+    free = tuple(axis for axis in mesh_axes(split) if axis not in used)
+    if not free:
         return streams
-    entries[-2] = split
+    entries[-2] = free[0] if len(free) == 1 else free
     return jax.sharding.reshard(streams, jax.sharding.NamedSharding(placed.mesh,
                                                                    jax.sharding.PartitionSpec(*entries)))
 
