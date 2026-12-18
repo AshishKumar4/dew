@@ -105,6 +105,7 @@ from .sharding import (
     on_shards,
     placed_for_map,
     resharded_as,
+    whole_along,
 )
 
 # 'softmax' normalizes a token's affinities over the experts (Mixtral,
@@ -913,7 +914,10 @@ class Router(nn.Module):
         `[..., S]` numbers each row's blocks from 0 (`numbered_blocks`); a padding token, numbered -1,
         is a block of its own beside them, so it moves no real block's score. A row holds at most as
         many blocks as tokens, so its blocks' scores take the selection's own size, and each block's
-        shortlist is written by index, never as a one-hot of its experts."""
+        shortlist is written by index, never as a one-hot of its experts. Each row's tokens are read whole
+        along the sequence (`whole_along`: an Explicit sequence axis's split gathered, row 17681's review), a
+        block's tokens wherever along it they lie."""
+        selection = whole_along(selection, selection.ndim - 2)
         *rows, length, count = selection.shape
 
         def row(scores, ids):
