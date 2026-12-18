@@ -371,7 +371,9 @@ class RolloutServer(Protocol):
     """Samples continuations of token prompts under a versioned policy whose weights can be reloaded.
 
     `submit` returns a future without waiting for generation, at a looped
-    model's `loop_passes` where given (`Draw.loop_passes`). `load`
+    model's `loop_passes` where given (`Draw.loop_passes`); cancelling it
+    withdraws the draw where the server can (Dew's own, `NativeRolloutServer`,
+    frees its slot and its pages). `load`
     replaces the served weights and sets `version`, and draws submitted
     after it report that version.
     """
@@ -502,7 +504,8 @@ class NativeRolloutServer:
     def submit(self, prompt: Sequence[int], max_new_tokens: int, *, key: int | jax.Array,
                loop_passes: int | None = None) -> Future[Draw]:
         """Queue one draw and return its future, at a looped model's `loop_passes` where given
-        (`Server.submit`'s).
+        (`Server.submit`'s). Cancelling the future withdraws the draw (`Server.cancel`): one waiting never
+        seats, and one running gives its slot and its pages back at the server's next step.
 
         A request the server refuses raises here, and the other requests keep
         running.
@@ -544,7 +547,14 @@ class NativeRolloutServer:
                 return
             settled(future, draw)
 
+        def withdrawn(done: Future[Draw]) -> None:
+            # Cancelled by its caller (a rollout its scheduler cancelled, `PromptSource.cancel`): its request
+            # withdrawn from the server, which no later step settles here.
+            if done.cancelled() and self._claimed(done):
+                server.cancel(ticket)
+
         ticket.add_done_callback(resolve)
+        future.add_done_callback(withdrawn)
         return future
 
     def _claimed(self, future: Future[Draw]) -> bool:

@@ -807,6 +807,68 @@ def test_a_rollout_server_serves_its_policys_eos_ids_however_many_criteria_hold_
         served(3)
 
 
+WITHDRAWN_BUDGET = 40
+"""The tokens a request draws that another withdraws as it draws: three pages of 16 with its prompt, which a
+pool of four holds once."""
+
+
+def withdrawing_server(sampling: Sampling) -> Server:
+    """A server of three slots over a pool of four pages of 16, which holds one request's pages at a time."""
+    return Server.from_task(task(sampling), slots=3, capacity=128, cache=PagedKV(page_size=16, pages=4))
+
+
+def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
+    """A request withdrawn as it draws (`Server.cancel`; row 17628: a rollout its scheduler cancelled kept its
+    slot and its pages to its budget's end): the next step retires it, its ticket settled cancelled, and the
+    request waiting for its pages seats in them and draws what it draws alone, no later call writing the
+    withdrawn row's keys there; the server steps none of the budget the withdrawn row no longer draws. A
+    request withdrawn as it waits never seats."""
+    from concurrent.futures import CancelledError
+
+    sampling = Sampling(temperature=0.0)
+    lone = task(sampling)
+    server = withdrawing_server(sampling)
+    running, waiting, dropped = (server.submit(prompt, WITHDRAWN_BUDGET, key=key)
+                                 for key, prompt in enumerate(PROMPTS[2:5]))
+    server.step()
+    server.step()
+    assert running.running() and (server.occupancy, server.queued) == (1, 2)
+    server.cancel(dropped)
+    server.cancel(running)
+    server.run()
+    with pytest.raises(CancelledError):
+        running.result()
+    assert dropped.cancelled()
+    assert_same_draws(waiting.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
+    assert server.steps < 2 * WITHDRAWN_BUDGET, server.steps
+
+
+def test_a_cancelled_prompt_rollout_withdraws_its_draw_from_dews_server():
+    """A prompt rollout its scheduler cancels (`PromptSource.cancel`, as a lookahead batch drawn again at
+    another count is, row 17628) withdraws its draw from Dew's own server (`NativeRolloutServer`), whose
+    pages a rollout submitted after it then draws in: the server steps none of the cancelled draw's budget
+    past its withdrawal, where the draw had run on unscored, holding them to its budget's end."""
+    from dew.data.prompts import PromptRecord
+    from dew.inference.rollouts import NativeRolloutServer
+    from dew.objectives.rl.sessions import Status, Task
+    from dew.objectives.rl.sources import PromptSource
+
+    served = withdrawing_server(Sampling(temperature=0.0))
+    server = NativeRolloutServer(served)
+    source = PromptSource(server, lambda text, record: 0.0, decode=str, max_new_tokens=WITHDRAWN_BUDGET)
+    cancelled, later = (Task(name, {"prompt": prompt, "record": PromptRecord()})
+                        for name, prompt in (("cancelled", (1, 2, 3, 4, 5, 6, 7)), ("later", (9, 8))))
+    try:
+        source.cancel(source.submit(cancelled, 1, version=0, key=jax.random.key(0)))
+        (drawn,) = source.submit(later, 1, version=0, key=jax.random.key(1))
+        # Drawn to its budget, no policy's EOS ending it.
+        assert drawn.result().status is Status.TRUNCATED
+    finally:
+        source.close()
+        server.close()
+    assert served.steps < 2 * WITHDRAWN_BUDGET, served.steps
+
+
 def test_a_greedy_openai_request_takes_the_truncations_its_argmax_never_runs():
     """A greedy request (temperature 0) takes its argmax, which no top-k or min-p truncation moves, so an
     OpenAI completion takes a policy naming them and sends neither; a sampled request, which they would
