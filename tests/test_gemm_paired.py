@@ -555,6 +555,14 @@ def _nested_width_scaled(gradient):
     return jax.jit(_width_scaled)(gradient)
 
 
+def _selected_beside(found) -> list[str]:
+    """The launches a selected GPU arm chose (`grouped_matmul.weighed`'s calls, those `case_launch` ran) for
+    the calls holding cotangents side by side (`beside`), none of the traced portable arm's calls apart."""
+    name = grouped_matmul.MosaicTgmm.name
+    return [kernel for call, kernel in found
+            if name in call.bound and call.bound[name][1].arguments.get("beside")]
+
+
 def _hooked_beside(tokens, cotangents: tuple, hook: Callable, *, declared: bool = False):
     """`gemm_route.kernel_gradients_beside` of `tokens` with `cotangents` over two groups (96 and 160 rows),
     each gradient stored through `hook` (`MatrixCotangent`; `declared` column-local, `ColumnLocal`),
@@ -591,8 +599,10 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (128, 64))
     for declared in (True, False):
-        with generation.assumed("sm90"):
+        with generation.assumed("sm90"), grouped_matmul.weighed() as selected:
             got = _hooked_beside(tokens, cotangents, _round_trip, declared=declared)
+        # One grouped launch over both cotangents, never the hook run on each gradient apart.
+        assert _selected_beside(selected) == [grouped_matmul.MosaicTgmm.name], selected
         for found, cotangent in zip(got, cotangents, strict=True):
             want = _round_trip(_grouped_sums(tokens, cotangent))
             np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
@@ -645,9 +655,11 @@ def test_a_vmapped_pairs_hooked_kernel_gradients_run_each_items_one_launch():
     draw = np.random.default_rng(1965)
     tokens = jnp.asarray(draw.integers(-2, 3, (2, 256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (2, 256, 128)), jnp.bfloat16) for _ in range(2))
-    with generation.assumed("sm90"):
+    with generation.assumed("sm90"), grouped_matmul.weighed() as selected:
         got = jax.vmap(lambda tokens, *cotangents: _hooked_beside(tokens, cotangents, _round_trip))(
             tokens, *cotangents)
+    # Each item's one grouped launch (its loop's body traced once), never the hook run on each apart.
+    assert _selected_beside(selected) == [grouped_matmul.MosaicTgmm.name], selected
     for found, cotangent in zip(got, cotangents, strict=True):
         for item in range(2):
             want = _round_trip(_grouped_sums(tokens[item], cotangent[item]))

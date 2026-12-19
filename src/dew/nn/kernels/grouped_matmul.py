@@ -532,7 +532,16 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
         untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)
         return XLA if untiled else None
     implementation, bound = case.call.bound[route.kernel]
-    return functools.partial(implementation, *bound.args, **bound.kwargs)
+
+    def launch():
+        # The selected binding run as bound, its hooks prepared once and its launch observed
+        # (`KernelOp.run_bound`), where calling the op binds and prepares them again; an op a gradient's
+        # trace runs pulled (`KernelOp.moded`) binds the call as its own.
+        if (op := implementation.moded()) is not implementation:
+            return op(*bound.args, **bound.kwargs)
+        return tuning.one_call(implementation.run_bound)(bound)
+
+    return launch
 
 
 def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
