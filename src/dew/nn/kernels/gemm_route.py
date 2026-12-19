@@ -180,8 +180,9 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, g
                    epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike
                    ) -> jax.Array | None:
     """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
-    times `rhs`'s through `epilogue`, mapped over each device's columns (`sharding.on_shards`) where the
-    context's mesh splits them alone: `rhs`'s columns and those of every epilogue side spanning them, each
+    times `rhs`'s through `epilogue`, mapped over each device's columns (`sharding.on_shards`) where a mesh
+    splits them alone, the context's or, outside any, the one the operand splitting them is placed on
+    (`sharding.typed_mesh`): `rhs`'s columns and those of every epilogue side spanning them, each
     split by the one set of mesh axes or whole (an Explicit tensor axis's: a column-parallel projection's
     cotangent and the momentum its update reads), and the rows, their prologue's sides, their tables
     (`gather`'s), the group sizes and every side spanning no columns whole. Each device's columns are its own
@@ -192,40 +193,60 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, g
     sides and their axes. The split read from the operands' types, the Explicit axes': a mesh's Auto axes
     the map holds manual too, every operand replicated over them (`sharding.manual_map`: a data axis beside
     an Explicit tensor one, row 17871). None where no such split holds (the call whole, its rows or tables
-    split, another split, no mesh in context) or no cell computes the bound epilogue, or a device's columns
-    hold no whole cells of it (`locality.cell_columns`: a hook needing its whole output, or one reading
-    32-column blocks split at 48 columns, keeps its whole-output path, row 17897): the call placed as its
-    operands lie (`launched_whole`)."""
-    from dew.nn.kernels.templates.gemm.locality import cell_columns
-    from dew.nn.sharding import explicit_spec, on_shards
+    split, another split) or no cell computes the bound epilogue, or a device's columns hold no whole cells
+    of it (`locality.cell_columns`: a hook needing its whole output, or one reading 32-column blocks split
+    at 48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
+    (`launched_whole`)."""
+    from dew.nn.sharding import explicit_spec, typed_mesh
 
     prologue, prologue_arrays, prologue_axes = prologue
     epilogue_arrays, epilogue_axes = epilogue_sides
-    mesh = jax.sharding.get_abstract_mesh()
     tables, structure = jax.tree.flatten(gather)
     head = 3 + len(prologue_arrays) + len(tables)
     columns = {1: 1, **{head + place: axes.index('columns')
                         for place, axes in enumerate(epilogue_axes) if 'columns' in axes}}
     operands = (lhs, rhs, group_sizes, *prologue_arrays, *tables, *epilogue_arrays)
-    splits = set()
+    splits: dict = {}
     for place, operand in enumerate(operands):
         placed = None if operand is None else explicit_spec(operand)
         entries = () if placed is None else tuple(placed.spec)
         along = columns.get(place)
         if any(entry is not None for at, entry in enumerate(entries) if at != along):
             return None
-        if along is not None:
-            splits.add(entries[along] if along < len(entries) else None)
-    split = (splits - {None}).pop() if len(splits - {None}) == 1 else None
-    # Its axes the context's mesh's, none held manual already: else no map takes them (traced outside the
-    # mesh its operands' types name), the call placed as they lie.
-    if split is None or not all(axis in mesh.axis_names and axis not in mesh.manual_axes
-                                for axis in ((split,) if isinstance(split, str) else split)):
+        if along is not None and along < len(entries) and entries[along] is not None:
+            splits.setdefault(entries[along], operand)
+    if len(splits) != 1:
+        return None
+    ((split, splitting),) = splits.items()
+    # The mesh its split names: the context's, else the one the operand splitting its columns is placed on
+    # (`sharding.typed_mesh`: a momentum placed by its sharding outside any mesh's context, row 17871).
+    with typed_mesh(splitting):
+        return _columns_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
+                               (tables, structure), epilogue, epilogue_sides, columns, split,
+                               out_dtype=out_dtype, precision=precision)
+
+
+def _columns_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,
+                    epilogue_sides, columns: dict, split, *, out_dtype,
+                    precision: PrecisionLike) -> jax.Array | None:
+    """`columns_mapped`'s map over `split`'s devices' columns on the mesh in context: None where its axes are
+    not the mesh's or held manual already, or no cell computes the bound epilogue."""
+    from dew.nn.kernels.templates.gemm.locality import cell_columns
+    from dew.nn.sharding import on_shards
+
+    lhs, rhs, group_sizes = operands[:3]
+    prologue, prologue_arrays, prologue_axes = prologue
+    tables, structure = gather
+    epilogue_axes = epilogue_sides[1]
+    mesh = jax.sharding.get_abstract_mesh()
+    if not all(axis in mesh.axis_names and axis not in mesh.manual_axes
+               for axis in ((split,) if isinstance(split, str) else split)):
         return None
     bound = None
     if epilogue is not None:
-        bound = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes), gather,
-                             epilogue, epilogue_sides, out_dtype=out_dtype, precision=precision)
+        bound = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
+                             jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
+                             out_dtype=out_dtype, precision=precision)
         unit = None if bound is None else cell_columns(bound)
         shards = math.prod(mesh.shape[axis] for axis in ((split,) if isinstance(split, str) else split))
         if unit is None or rhs.shape[-1] % (shards * unit):
