@@ -33,7 +33,7 @@ from dew.nn.kernels import formed_rows, generation
 from dew.nn.kernels.norm_swiglu import whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import float32_dot_general
-from dew.nn.sharding import automatic_axes, explicit_spec, manual_map, whole_spec
+from dew.nn.sharding import automatic_axes, explicit_spec, manual_map, typed_mesh, whole_spec
 
 
 def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradient: bool = True,
@@ -45,18 +45,23 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradi
 
     `streams` `[..., parts, width]`; `scaled` `[..., mixes]` and `coeff` `[...]` a token's (the module
     docstring's); `table` `[mixes, parts * width]`. On a GPU with a supported row backend
-    (`rows.has_gpu_backend`), its walks (`_plan`), elsewhere XLA's arithmetic of the same. On a mesh, each
-    shard walks its whole rows, those the streams' logical `axes` and their own placement place
-    (`norm_swiglu.whole_rows`); the streams' cotangent placed as the streams are, the gradient whole. XLA's
-    arithmetic runs over the mesh as it is (`_arithmetic`)."""
+    (`rows.has_gpu_backend`), its walks (`_plan`), elsewhere XLA's arithmetic of the same. On a mesh, the
+    context's or, outside any, the one the streams' type places them on, each shard walks its whole rows,
+    those the streams' logical `axes` and their own placement place (`norm_swiglu.whole_rows`); the streams'
+    cotangent placed as the streams are, the gradient whole. XLA's arithmetic runs over the mesh as it is
+    (`_arithmetic`)."""
     parts, width = streams.shape[-2:]
     out = jnp.dtype(streams.dtype if dtype is None else dtype)
     walked = interpret is not None or (generation.backend() == "gpu" and rows.has_gpu_backend())
     reverse = functools.partial(_reverse, parts=parts, width=width, out=out, walked=walked,
                                 gradient=gradient, interpret=interpret)
-    if not walked or not automatic_axes():
+    if not walked:
         return reverse(streams, scaled, coeff, table)
-    return _per_shard(reverse, (streams, scaled, coeff, table), axes, gradient)
+    # The context's mesh, else the one the streams' type places them on (`sharding.typed_mesh`).
+    with typed_mesh(streams):
+        if not automatic_axes():
+            return reverse(streams, scaled, coeff, table)
+        return _per_shard(reverse, (streams, scaled, coeff, table), axes, gradient)
 
 
 def _per_shard(reverse, operands, axes, gradient: bool) -> tuple[jax.Array, jax.Array | None]:

@@ -114,6 +114,20 @@ def test_a_maps_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_trut
     _held_to_truth((4, 8), 4, 256, 24, mesh=mesh, walked=walked, split=split)
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_maps_reverse_beside_an_auto_axis_walks_each_shards_rows_by_their_placement():
+    """A map's reverse walked on four devices, an Explicit data axis of two splitting its batch of tokens
+    beside an Auto tensor axis of two, no logical axes named: each shard walks its own rows as their
+    placement places them (`norm_swiglu.whole_rows`, the Auto axis holding them whole), where the Auto axis
+    refused them (row 17873); the map's gradient summed over the shards, both within a float32 sum's
+    rounding of their float64 truth."""
+    from jax.sharding import AxisType, Mesh
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                axis_types=(AxisType.Explicit, AxisType.Auto))
+    _held_to_truth((4, 8), 4, 256, 24, mesh=mesh)
+
+
 @pytest.mark.parametrize("chip", ["sm100", "sm103"])
 @pytest.mark.parametrize(("streams", "mixes"), [(4, 24), (8, 80), (10, 120)],
                          ids=["four streams", "eight streams", "ten streams"])

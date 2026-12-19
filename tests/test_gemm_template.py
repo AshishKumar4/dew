@@ -1276,9 +1276,10 @@ def test_a_kernel_gradients_epilogue_side_split_by_its_type_takes_no_launch_read
     context, its rows and cotangent whole on each of an Explicit mesh's two devices and the momentum its
     epilogue updates replicated or split across them by its columns, its placement its type's alone: the
     launch is placed as every operand it reads lies, the epilogue's sides among them (`launched_whole`, as
-    the forward's), so the replicated side's call takes Mosaic's launch and the split side's alone none,
-    which would read it as if whole (XLA gathering it to every device, or refusing), XLA's program running
-    the update where it lies (row 17801); bitwise the update of the gradient XLA sums."""
+    the forward's), so the replicated side's call takes Mosaic's launch over its whole width and the split
+    side's none reading it as if whole (row 17801): each device's columns their own launch, on the mesh the
+    momentum's type names (`gemm_route.columns_mapped`, `sharding.typed_mesh`: row 17871, where it took
+    none, XLA's program running the update); bitwise the update of the gradient XLA sums."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     x, dy, momentum, decay, scale, rows, want = _momentum_drawn(17801)
@@ -1298,8 +1299,9 @@ def test_a_kernel_gradients_epilogue_side_split_by_its_type_takes_no_launch_read
         with tuning.seen() as launched:
             jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
         got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
-    mosaic = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
-    assert bool(mosaic) is not split, mosaic
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert widths == {WIDTH // 2 if split else WIDTH}, widths
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
@@ -1374,13 +1376,38 @@ def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_o
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_kernel_gradients_columns_split_beside_an_auto_data_axis_run_each_devices_own_launch():
+    """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch on four devices, an Auto
+    data axis of two beside an Explicit tensor axis of two (`MeshSpec(tensor=2, explicit=('tensor',))`'s),
+    its rows and cotangent whole and the momentum its epilogue updates split by its columns over the tensor
+    axis: each device's columns its own Mosaic launch (`gemm_route.columns_mapped`), the data axis held by
+    the map too, every operand whole over it (`sharding.manual_map`), where the Auto axis alone kept the call
+    off the template (row 17871); bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    x, dy, momentum, decay, scale, rows, want = _momentum_drawn(17871)
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Explicit))
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+        x, dy = (jax.device_put(each, NamedSharding(mesh, PartitionSpec())) for each in (x, dy))
+        updated = functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows)
+        with tuning.seen() as launched:
+            jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
+        got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert widths == {WIDTH // 2}, widths
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @pytest.mark.mesh(devices=2)
 def test_an_fp32_kernel_gradients_part_launches_read_no_split_side_of_its_epilogue():
-    """An fp32 grouped kernel gradient above the default precision (`gemm.gemm_t`, its bf16 parts each a
-    launch, `_in_parts`) traced for an sm90 outside its mesh's context, its momentum split by its type: the
-    part launches read no epilogue side (it runs once on the parts' sum), so each is placed as the rows and
-    cotangent it reads lie, whole, and takes Mosaic's launch, where the split side refused them too (row
-    17833)."""
+    """An fp32 grouped kernel gradient above the default precision (`gemm.gemm_t`) traced for an sm90 outside
+    its mesh's context, its momentum split by its type: each device's columns their own Mosaic launch, on
+    the mesh the momentum's type names (`gemm_route.columns_mapped`, `sharding.typed_mesh`, row 17871), none
+    reading the split side as if whole, where the split side refused every launch (row 17833)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     x, dy, momentum, decay, scale, rows, _ = _momentum_drawn(17834)
@@ -1392,9 +1419,9 @@ def test_an_fp32_kernel_gradients_part_launches_read_no_split_side_of_its_epilog
         jax.make_jaxpr(functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows,
                                          interpret=False,
                                          precision=jax.lax.Precision.HIGHEST))(x, dy, momentum)
-    parts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
-             and jnp.dtype(each.arguments.arguments["tokens"].dtype) == jnp.bfloat16]
-    assert parts, [type(each.op).__name__ for each in launched]
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert widths == {WIDTH // 2}, [type(each.op).__name__ for each in launched]
 
 
 @INTERPRETS

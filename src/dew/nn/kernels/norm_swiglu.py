@@ -49,7 +49,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
 from jax.extend import core
 
-from dew.mesh import logical_spec, mesh_axes
+from dew.mesh import explicit_placement, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
@@ -344,15 +344,20 @@ def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
 
 def shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
     """How a split mesh places the `first` operand: as its own type states where every axis splitting it is
-    explicit (`jax.typeof(first).sharding`), else as the logical `axes` the caller names, None where no
-    mesh splits it or an automatic axis XLA's partitioner places leaves it unplaced."""
+    explicit (`jax.typeof(first).sharding`), else as the logical `axes` the caller names, else, no axes
+    named beside an automatic axis, as its type places it by its Explicit axes, each automatic one whole in
+    a map (row 17873: an Explicit data split beside an Auto tensor axis); None where no mesh splits it or
+    neither places it (an automatic mesh's, no axes named)."""
     split = automatic_axes()
     if not split:
         return None
     mesh = jax.sharding.get_abstract_mesh()
     if all(mesh.axis_types[mesh.axis_names.index(name)] == jax.sharding.AxisType.Explicit for name in split):
         return jax.typeof(first).sharding.spec
-    return None if axes is None else logical_spec(axes, first.shape)
+    if axes is not None:
+        return logical_spec(axes, first.shape)
+    typed = explicit_placement(jax.typeof(first))
+    return None if typed is None else typed.spec
 
 
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
@@ -383,10 +388,10 @@ def whole_rows(first, axes, whole: int) -> tuple:
     leading dimension it divides together with the axes already splitting it (the Auto ones `axes` name
     among them), else gathers (`whole_along`); each leading dimension is then split by its Explicit axes
     and, where together they divide it, its Auto ones too (row 17036: one device's rows apart from
-    another's). Refused (ValueError) where an automatic axis splits `first` that no logical `axes` or
-    Explicit placement states."""
-    lead, placed = first.ndim - whole, explicit_spec(first)
-    spec = shard_spec(axes, first)
+    another's). With no `axes` beside an Auto axis, its rows as its type places them, each Auto axis whole
+    in a map (`shard_spec`, row 17873); refused (ValueError) where neither places it (an Auto mesh's, no axes
+    named)."""
+    lead, placed, spec = first.ndim - whole, explicit_spec(first), shard_spec(axes, first)
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")

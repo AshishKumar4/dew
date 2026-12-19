@@ -1054,6 +1054,19 @@ def auto_part(spec: jax.sharding.PartitionSpec,
     return kept_axes(spec, auto.__contains__)
 
 
+def typed_mesh(value) -> contextlib.AbstractContextManager:
+    """The mesh a kernel's map over `value`'s rows runs on (`norm_swiglu.whole_rows`): the context's, else,
+    where it holds none, the one `value`'s type places it on with an Explicit axis (its devices', an array
+    run eagerly: `concrete_mesh`), so each device's launch reads its own rows, not every row on each device
+    before its outputs are placed back (row 17873)."""
+    typed = explicit_placement(jax.typeof(value))
+    if jax.sharding.get_abstract_mesh().axis_names or typed is None:
+        return contextlib.nullcontext()
+    concrete = concrete_mesh(value)
+    return (jax.set_mesh(concrete) if concrete is not None
+            else jax.sharding.use_abstract_mesh(typed.mesh.abstract_mesh))
+
+
 def concrete_mesh(value) -> jax.sharding.Mesh | None:
     """The named mesh of devices placing `value` where it is an array this process holds, run eagerly; None
     for a tracer, None, or an array placed otherwise: the devices an eager allocation beside it is made on,
