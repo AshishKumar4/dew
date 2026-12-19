@@ -71,7 +71,7 @@ from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import accumulated, accurate_exp, at_least_fp32, broadcast_summed, float32_dot_general
 from dew.nn.residuals import Residual, recurrence_output
-from dew.nn.sharding import explicit_spec, rows_like, varying_like
+from dew.nn.sharding import explicit_spec, rows_like, spec_partitions, varying_like
 from dew.nn.ssm import UNROLLED, affine_states
 
 CHUNK_SIZE = UNROLLED
@@ -113,7 +113,7 @@ def _readout(channels: int, states: jax.Array, C: jax.Array, *, precision: jax.l
     spread = _spread(C, channels)
     placed = explicit_spec(states)
     if placed is not None:
-        batch = jax.sharding.PartitionSpec(*tuple(placed.spec)[:3], None)
+        batch = jax.sharding.PartitionSpec(*spec_partitions(placed.spec, states.ndim)[:3], None)
         spread = jax.sharding.reshard(spread, jax.sharding.NamedSharding(placed.mesh, batch))
     precision = recurrence_algebra.state_precision() if precision is None else precision
     return jnp.einsum('bcdn,bcdn->bcd', states, spread, precision=precision,

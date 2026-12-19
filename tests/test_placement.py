@@ -323,6 +323,8 @@ def _check_sharding_transform_specs(mesh, P, uk_max) -> None:
     """Verify sharding-transform helpers across Training, Distributed, Checkpoints, Inference, and NN
     accept Explicit `PartitionSpec`s carrying `reduced`/`unreduced` metadata and preserve it."""
     from dew.checkpoints._legacy import row_free
+    from dew.checkpoints._state_trees import _planes_sharding
+    from dew.decision.walking import _placing
     from dew.inference.banks import bank_sharding, row_sharding
     from dew.nn.backbones.layer_names import StoredRow
     from dew.nn.projections import _leading_whole
@@ -347,6 +349,11 @@ def _check_sharding_transform_specs(mesh, P, uk_max) -> None:
         mesh, P(None, "fsdp", None, reduced={"data"}))), (0,))
     assert spec_of(stored_row.sharding) == reduced_spec
     assert spec_of(row_free(s_unred, axis=0)) == P(None, None, unreduced={"data"}, unreduced_kind=uk_max)
+    assert spec_of(_planes_sharding(s_unred)) == P(
+        None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+    _, put_offsets = _placing(s_red)
+    assert spec_of(put_offsets(jax.ShapeDtypeStruct((2, 4, 8), jnp.float32)).sharding) == P(
+        None, "fsdp", None, reduced={"data"})
     banked = bank_sharding(s_unred, memory_kind=None)
     assert banked.spec == P(None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
     assert row_sharding(banked).spec == unreduced_spec
@@ -383,8 +390,13 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
     from jax.sharding import AxisType, Mesh, PartitionSpec as P, UnreducedKind
 
     from dew.nn.aligned import _may_split
+    from dew.nn.attention_masks import whole_beside
     from dew.nn.backbones.loop_stopping import _placed_groups, _slots_as
+    from dew.nn.fake_quant import _held_codes
     from dew.nn.linear import _row_split
+    from dew.nn.mixers.mamba import _readout
+    from dew.nn.norms import _cuts_groups
+    from dew.nn.precision import _spread
     from dew.nn.scatter import token_placed
     from dew.quantization import _resident_window
     from dew.sampling.decoding import _vocabulary_axes, top_k_top_p_kept
@@ -437,6 +449,41 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
         jax.eval_shape(lambda a, b: (seen_split.extend([_may_split([a]), _may_split([b])]), a)[1],
                        red_limb, unred_limb)
         assert seen_split == [False, True], seen_split
+
+        # Sibling NN consumers (`attention_masks`, `fake_quant`, `norms`, `precision`, `mamba`).
+        q_red = jax.ShapeDtypeStruct(
+            (2, 4, 2, 4),
+            jnp.float32,
+            sharding=NamedSharding(mesh, P(None, "fsdp", None, None, reduced={"data"})),
+        )
+        k_unred = jax.ShapeDtypeStruct(
+            (2, 4, 2, 4),
+            jnp.float32,
+            sharding=NamedSharding(
+                mesh, P(None, "fsdp", None, None, unreduced={"data"}, unreduced_kind=uk_max)
+            ),
+        )
+        k_whole = jax.eval_shape(whole_beside, q_red, k_unred)
+        assert isinstance(k_whole.sharding, NamedSharding)
+        assert k_whole.sharding.spec == P(
+            None, None, None, None, unreduced={"data"}, unreduced_kind=uk_max)
+
+        fp8_codes = jax.ShapeDtypeStruct(
+            (4, 8), jnp.float8_e4m3fn, sharding=NamedSharding(mesh, P("fsdp", None, reduced={"data"}))
+        )
+        assert jax.eval_shape(_held_codes, fp8_codes).shape == (4, 8)
+        assert jax.eval_shape(lambda x: jnp.asarray(_cuts_groups(x, -2, 2)), row_x) is not None
+        spread_in = jax.ShapeDtypeStruct(
+            (4, 1), jnp.float32, sharding=NamedSharding(mesh, P("fsdp", None, reduced={"data"}))
+        )
+        assert jax.eval_shape(lambda x: _spread(x, (4, 8), None), spread_in).shape == (4, 8)
+        states_red = jax.ShapeDtypeStruct(
+            (2, 4, 4, 2),
+            jnp.float32,
+            sharding=NamedSharding(mesh, P("fsdp", None, None, None, reduced={"data"})),
+        )
+        c_plain = jax.ShapeDtypeStruct((2, 4, 2), jnp.float32, sharding=NamedSharding(mesh, P()))
+        assert jax.eval_shape(lambda s, c: _readout(4, s, c), states_red, c_plain).shape == (2, 4, 4)
 
         # Live multi-device Explicit sampling over vocabulary split + reduced data axis.
         raw_scores = jnp.asarray([[0.1, 2.0, 0.5, 1.5], [1.2, 0.3, 2.5, 0.4]], jnp.float32)

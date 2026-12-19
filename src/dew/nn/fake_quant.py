@@ -166,11 +166,15 @@ def _held_codes(codes):
     shifts and ors (`algebra.bits.packed`'s, the one packing of codes into words) keep the words its
     output."""
     from dew.algebra.bits import E4M3, packed  # it imports this module's constants
-    from dew.nn.sharding import explicit_spec
+    from dew.nn.sharding import explicit_spec, spec_partitions
 
     shape = codes.shape
     placed = explicit_spec(codes)
-    if not shape or shape[-1] % E4M3.codes_per_word or (placed is not None and placed.spec[-1] is not None):
+    if (
+        not shape
+        or shape[-1] % E4M3.codes_per_word
+        or (placed is not None and spec_partitions(placed.spec, len(shape))[-1] is not None)
+    ):
         # A last axis of no whole words, or one an Explicit axis splits (its shards' words a reshape of the
         # split axis JAX may refuse to place, the head review of 38e98e841), as codes.
         return jax.lax.optimization_barrier(codes)

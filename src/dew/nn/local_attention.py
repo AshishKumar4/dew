@@ -26,7 +26,16 @@ from .documents import with_documents
 from .inputs import sequence_blocks
 from .residuals import Residual
 from .scatter import gather_positions
-from .sharding import HEADS, KV_HEADS, explicit_spec, manual_map, rows_like, rows_spec, sequence_shards
+from .sharding import (
+    HEADS,
+    KV_HEADS,
+    explicit_spec,
+    manual_map,
+    rows_like,
+    rows_spec,
+    sequence_shards,
+    spec_partitions,
+)
 from .visibility import same_chunk, visible
 
 
@@ -276,7 +285,9 @@ def _local_over_sequence(kernel, query, key, value, shards: int, *, window, chun
     # Each `[B, S]` field split as the queries' rows and sequence are, where an Explicit axis splits them.
     placed = explicit_spec(query)
     if placed is not None:
-        split = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*placed.spec[:2]))
+        split = jax.sharding.NamedSharding(
+            placed.mesh, jax.sharding.PartitionSpec(*spec_partitions(placed.spec, query.ndim)[:2])
+        )
         fields = {name: jax.sharding.reshard(field, split) for name, field in fields.items()}
     specs = [query_split(("activation_batch", "activation_length"), field, queries, query.shape)
              for field in fields.values()]
