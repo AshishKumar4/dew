@@ -733,6 +733,34 @@ def test_a_swiglu_split_by_its_type_beside_logical_features_runs_each_devices_ro
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
+def test_a_swiglus_map_keeps_its_rows_in_the_batch_rules_order(packed):
+    """A bf16 SwiGLU's `[tokens, features]` operands split along their tokens by an Explicit data axis of two
+    beside an Auto fsdp axis of two, the logical axes naming the batch rule's `('data', 'fsdp')` on their
+    tokens, traced for an H100: its map splits each device's tokens in the rule's order, the data axis
+    first as their type already places them (`sharding.ordered_axes`), the packed pair as its gate and up
+    do, where it put the fsdp axis first, an exchange of every shard of rows already placed (row 17940)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"),
+                axis_types=(AxisType.Explicit, AxisType.Auto))
+    gate, up = (jnp.ones((32, 256), jnp.bfloat16) for _ in range(2))
+    axes = ("activation_batch", "activation_mlp")
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        if packed:
+            pair = jax.device_put(jnp.stack([gate, up], axis=-2),
+                                  NamedSharding(mesh, PartitionSpec("data", None, None)))
+            program = jax.make_jaxpr(fused_packed(axes=axes))(pair)
+        else:
+            split = NamedSharding(mesh, PartitionSpec("data"))
+            gate, up = (jax.device_put(each, split) for each in (gate, up))
+            program = jax.make_jaxpr(fused_swiglu(axes=axes))(gate, up)
+    rows = [each.params["in_specs"][0].partitions[0] for each in equations(program)
+            if each.primitive.name == "shard_map"]
+    assert rows and all(entry == ("data", "fsdp") for entry in rows), rows
+
+
+@pytest.mark.mesh(devices=4)
 def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_mixed_streams():
     """Row 15739: a collapsed norm's forward and reverse forming its streams in their launches from a
     hyper-connection's mix (`_collapsed_with_mean_square`'s and `_collapsed_backward_call`'s `formed`,

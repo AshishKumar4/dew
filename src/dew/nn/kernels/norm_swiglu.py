@@ -71,6 +71,7 @@ from ..sharding import (
     explicit_spec,
     manual_map,
     on_shards,
+    ordered_axes,
     summed_to,
     typed_mesh,
     whole_along,
@@ -391,14 +392,14 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
 def whole_rows(first, axes, whole: int) -> tuple:
     """`(first, entries, placed)`: `first` with its last `whole` dimensions whole on every device (a row's
     features its mean square reads, a token's streams, a matrix of Sinkhorn's), the spec entries of its
-    leading ones (its rows) each shard of a map holds, and its own Explicit placement (None where no
-    Explicit axis splits it). An Explicit split of a whole dimension moves, the last first, onto the last
-    leading dimension it divides together with the axes already splitting it (the Auto ones `axes` name
-    among them), else gathers (`whole_along`); each leading dimension is then split by its Explicit axes
-    and, where together they divide it, its Auto ones too (row 17036: one device's rows apart from
-    another's). With no `axes` beside an Auto axis, its rows as its type places them, each Auto axis whole
-    in a map (`shard_spec`, row 17873); refused (ValueError) where neither places it (an Auto mesh's, no axes
-    named)."""
+    leading ones (its rows) each shard of a map holds, and its own Explicit placement (None where no Explicit
+    axis splits it). An Explicit split of a whole dimension moves, the last first, onto the last leading
+    dimension it divides together with the axes already splitting it (the Auto ones `axes` name among them),
+    else gathers (`whole_along`); each leading dimension is then split by its Explicit axes and, where
+    together they divide it, its Auto ones too (row 17036: each device its own rows), in its layout's order
+    where that keeps its Explicit ones' (`sharding.ordered_axes`, row 17940). With no `axes` beside an Auto
+    axis, its rows as its type places them, each Auto axis whole in a map (`shard_spec`, row 17873); refused
+    (ValueError) where neither places it (an Auto mesh's, no axes named)."""
     lead, placed, spec = first.ndim - whole, explicit_spec(first), shard_spec(axes, first)
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
@@ -423,7 +424,8 @@ def whole_rows(first, axes, whole: int) -> tuple:
                      if divides(dim, (*auto[dim], *now[dim], *now[axis]))), None)
         first = whole_along(first, axis, onto=onto)
     now = held()
-    joined = [(*auto[dim], *now[dim]) if divides(dim, (*auto[dim], *now[dim])) else now[dim]
+    joined = [ordered_axes(now[dim], mesh_axes(entries[dim]),
+                           auto[dim] if divides(dim, (*auto[dim], *now[dim])) else ())
               for dim in range(lead)]
     entries = tuple(None if not named else named[0] if len(named) == 1 else named for named in joined)
     return first, entries, placed
