@@ -77,16 +77,16 @@ from dew.nn.kernels.templates.gemm import (
     as_groups,
     epilogue_vjp,
     gather_rows,
+    gradient_groups,
     grouped_shape,
     grouped_spec,
     launched_whole,
+    layer_matrices,
     quantized,
-    routed_group,
     routed_rows,
     rows_gathered_wide,
     rows_permuted,
     scattered,
-    shares_matrix,
     sides as hook_sides,
 )
 from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_row
@@ -971,7 +971,7 @@ def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, g
     from dew.nn.kernels.gemm_route import kernel_gradients_beside
 
     outs = kernel_gradients_beside(
-        rows.astype(compute), tuple(d_products), _gradient_sizes(matrices[0], group_sizes, plain)[0], table,
+        rows.astype(compute), tuple(d_products), gradient_groups(matrices[0], group_sizes, plain)[0], table,
         out_dtype=matrices[0].dtype if out_dtype is None else out_dtype, precision=plain['precision'],
         interpret_on_cpu=plain['interpret_on_cpu'], epilogue=epilogue)
     return [as_given(out, own) for out, own in zip(outs, given, strict=True)]
@@ -2183,7 +2183,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
                'gather': None if all(table is None for table in tables) else tables, 'epilogue': epilogue,
                'epilogue_sides': epilogue_sides,
                'out_dtype': matrix.dtype if out_dtype is None else out_dtype}
-    sizes, shared = _gradient_sizes(matrix, group_sizes, plain)
+    sizes, shared = gradient_groups(matrix, group_sizes, plain)
     # A shared matrix's one group reads no group's side: a prologue of any its rows are formed first.
     by_group = shared and any(GROUPS in axes for axes in prologue_axes)
     if work is None and (prologue is None or (not by_group and _prologue_keeps_launch(
@@ -2206,17 +2206,6 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
         return gradient
     return jax.lax.dynamic_update_slice_in_dim(jnp.zeros(matrix.shape, gradient.dtype), gradient,
                                                plain['first'], 0)
-
-
-def _gradient_sizes(matrix, group_sizes, plain: dict) -> tuple:
-    """The groups a kernel gradient of `matrix` sums over and whether its groups share it
-    (`shares_matrix`, a stack's layer never: `_shared_layer`): none a dense call's, one of the routed rows
-    where they share it, else the call's."""
-    if plain['dense']:
-        return None, False
-    if shares_matrix(matrix.shape[0], group_sizes.shape[0], stacked=plain['first'] is not None):
-        return routed_group(group_sizes), True
-    return group_sizes, False
 
 
 def _in_dtype(prologue, dtype, rows, *sides):
@@ -2462,16 +2451,10 @@ def _grouped(lhs, rhs, paired, group_sizes, layer=None) -> tuple:
     """A call's matrix and its pair's as its launches read them, its group sizes (a dense product's one group
     of every row) and the matrix of its matrices (`as_groups`, `rhs` held as given across its derivative) the
     first group reads, None for the first: a stack's at `layer` (`gemm`) the layer's first, its stored groups
-    a layer apart; a layer of one matrix its groups share the layer's matrix itself (`_shared_layer`). Spread
+    a layer apart; a layer of one matrix its groups share the layer's matrix itself (`layer_matrices`). Spread
     over every layer's groups, a launch tiled the stack's, most empty: Qwen3-30B-A3B's 128 experts over 8
-    layers on an H100 took a decode step longer over 1024 groups than summing offsets. Refused where a
-    layer's (or the bank's) matrices are neither one a group nor one its groups share, as XLA's product is."""
-    if group_sizes is not None:
-        held = rhs.shape[1] if layer is not None else grouped_shape(rhs.shape)[0]
-        if held != group_sizes.shape[0] and not shares_matrix(held, group_sizes.shape[0]):
-            raise ValueError(f"a grouped call of {group_sizes.shape[0]} groups reads a matrix a group or one "
-                             f"they share, not {held}")
-    rhs, paired, layer = _shared_layer(rhs, paired, group_sizes, layer)
+    layers on an H100 took a decode step longer over 1024 groups than summing offsets."""
+    rhs, paired, layer = layer_matrices(rhs, paired, group_sizes, layer)
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
     stored = 1 if group_sizes is None else rhs.shape[1]
     return rhs, paired, sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
@@ -2486,19 +2469,6 @@ def _held(group_sizes) -> Callable:
     if isinstance(group_sizes, np.ndarray):
         return lambda traced: group_sizes
     return lambda traced: traced
-
-
-def _shared_layer(rhs, paired, group_sizes, layer) -> tuple:
-    """A stack's `layer` (`gemm`'s) of one matrix its groups all share (`shares_matrix`: `[layers, 1, depth,
-    width]` read by several groups) as that matrix's call, its pair's alike: the layer's one matrix (a slice
-    of one matrix, its gradient the stack's at the layer, zero at every other), no layer left, so every
-    launch, price and pullback reads the layer's geometry from its operand, none a next layer's matrix for
-    its next group. Every other call as it is."""
-    if layer is None or group_sizes is None or not shares_matrix(rhs.shape[1], group_sizes.shape[0]):
-        return rhs, paired, layer
-    layers = (None if matrix is None else jax.lax.dynamic_index_in_dim(matrix, layer, 0, keepdims=False)
-              for matrix in (rhs, paired))
-    return (*layers, None)
 
 
 def _matrices_grouped(rhs, paired, beside: tuple) -> tuple:

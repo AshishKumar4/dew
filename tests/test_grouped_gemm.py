@@ -281,16 +281,17 @@ def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_grouped_call_of_a_bank_neither_a_matrix_a_group_nor_shared_is_refused(kernel):
     """A grouped call of three groups over a bank of two matrices or of four, or a stack's layer of two, is
-    refused on every route before any launch reads it (`gemm._grouped`: a matrix a group, or one they share);
-    one matrix is the groups' shared one (row 17847)."""
+    refused on every route before any route is taken for it (`templates.gemm.layer_matrices`: a matrix a
+    group, or one they share); one matrix is the groups' shared one (row 17847)."""
     sizes = np.asarray([2, 3, 3], np.int32)
     rows = jax.ShapeDtypeStruct((8, 16), jnp.bfloat16)
     for bank, layer in (((2, 16, 32), None), ((4, 16, 32), None), ((2, 2, 16, 32), 0)):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel), pytest.raises(
-                ValueError, match="a matrix a group or one they share"):
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
+              generation.routes() as found, pytest.raises(ValueError)):
             jax.eval_shape(lambda x, w, layer=layer: gemm.gemm(
                 x, w, sizes, layer=None if layer is None else jnp.int32(layer), out_dtype=jnp.bfloat16),
                 rows, jax.ShapeDtypeStruct(bank, jnp.bfloat16))
+        assert not found, (bank, found)
 
 
 def test_a_shared_matrixs_kernel_gradient_keeps_a_prologue_of_rows_on_its_launch():
