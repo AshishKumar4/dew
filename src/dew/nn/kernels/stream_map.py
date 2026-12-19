@@ -44,13 +44,14 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradi
     alone), whose walks then plan none of its sums, partial rows or writes (`_plan`).
 
     `streams` `[..., parts, width]`; `scaled` `[..., mixes]` and `coeff` `[...]` a token's (the module
-    docstring's); `table` `[mixes, parts * width]`. On a GPU its walks (`_plan`), elsewhere XLA's arithmetic
-    of the same. On a mesh, each shard walks its whole rows, those the streams' logical `axes` and their own
-    placement place (`norm_swiglu.whole_rows`); the streams' cotangent placed as the streams are, the
-    gradient whole. XLA's arithmetic runs over the mesh as it is (`_arithmetic`)."""
+    docstring's); `table` `[mixes, parts * width]`. On a GPU with a supported row backend
+    (`rows.has_gpu_backend`), its walks (`_plan`), elsewhere XLA's arithmetic of the same. On a mesh, each
+    shard walks its whole rows, those the streams' logical `axes` and their own placement place
+    (`norm_swiglu.whole_rows`); the streams' cotangent placed as the streams are, the gradient whole. XLA's
+    arithmetic runs over the mesh as it is (`_arithmetic`)."""
     parts, width = streams.shape[-2:]
     out = jnp.dtype(streams.dtype if dtype is None else dtype)
-    walked = interpret is not None or generation.backend() == "gpu"
+    walked = interpret is not None or (generation.backend() == "gpu" and rows.has_gpu_backend())
     reverse = functools.partial(_reverse, parts=parts, width=width, out=out, walked=walked,
                                 gradient=gradient, interpret=interpret)
     if not walked or not automatic_axes():
