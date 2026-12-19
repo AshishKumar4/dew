@@ -742,9 +742,13 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 if recipe is not None:
                     return tuning.prepared_as(recipe)
             rule = RowProgram(hook, tuple(inputs), tuple(axes), unit)
+            # Column-local as declared, or an epilogue's as derived: a cell of a row and its unit of columns
+            # computes it (`RowProgram.cell`), so any whole units of a tile's columns compute theirs, and a
+            # launch reads its tile out a chunk at a time, each side tile's same columns beside it.
+            local = column_local(hook) or (name == 'epilogue' and rule.cell is not None)
             if ba.get('dense'):
                 rule = DenseProgram(rule)
-            return tuning.prepared_as(ColumnLocal(rule, rows_local=True) if column_local(hook) else rule)
+            return tuning.prepared_as(ColumnLocal(rule, rows_local=True) if local else rule)
         return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
 
     before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)

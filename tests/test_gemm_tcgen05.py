@@ -883,6 +883,23 @@ PULLBACK_TILES = (dataclasses.replace(PAIRED, stages=3), tiling.Tiles(128, 64, 6
 the stated tiles' register model took, and mma.sync's two consumers its derivation took beside them."""
 
 
+def test_a_b300s_plain_two_sided_epilogue_reads_its_tile_out_a_chunk_at_a_time():
+    """A mixture's down projection's input gradient through a plain hook of two side tiles and two outputs
+    (`_pulled_sides`: no `ColumnLocal` declared) on a B300: its launch binds the epilogue column-local, as its
+    whole program's cell of a row and a column computes it (`locality.bound`), and derives a tile that reads
+    its accumulator and each side's same columns out a chunk at a time, where its sides staged whole spilled
+    a one-CTA 128 x 64 tile's registers and stepped the launch down to mma.sync (row 17762)."""
+    from dew.nn.kernels.templates.gemm.hooks import column_local
+
+    step, shapes = _pulled_sides()
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.eval_shape(step, *shapes)
+    launches = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert launches and all(column_local(each.arguments.arguments["hooks"].epilogue) for each in launches)
+    tiles = {each.config for each in launches}
+    assert all(tile is not None and tile.family.startswith("tcgen05") and tile.staging for tile in tiles), tiles
+
+
 @COMPILES_ON_CPU
 def test_a_gated_prologues_pullback_compiles_within_its_registers_at_every_tile_its_model_admits():
     """A mixture's down projection's input gradient through its SwiGLU prologue's pullback, bound as
