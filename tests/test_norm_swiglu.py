@@ -703,6 +703,34 @@ def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_ro
     assert rows == {16}, rows
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_swiglu_of_partial_sums_takes_xlas_program():
+    """A SwiGLU's gate and up and a packed pair, each a product contracting features an Explicit axis of two
+    splits and left unreduced over it (`out_sharding`'s `unreduced`: each device's partial sums): their
+    kernels' admission hands them to XLA's program, whose arithmetic reduces them first, on a GPU that would
+    run the kernel, where reading their spec's entries raised (`PartitionSpec.__iter__`, row 17929)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    x = jax.device_put(jnp.ones((16, 256), jnp.bfloat16), NamedSharding(mesh, PartitionSpec(None, "data")))
+    w = jax.device_put(jnp.ones((256, 2, 128), jnp.bfloat16),
+                       NamedSharding(mesh, PartitionSpec("data", None, None)))
+    taken = {}
+
+    def admitted(x, w):
+        pair = jnp.einsum("tk,kph->tph", x, w,
+                          out_sharding=PartitionSpec(None, None, None, unreduced={"data"}))
+        gate, up = (jnp.einsum("tk,kh->th", x, w[:, at],
+                               out_sharding=PartitionSpec(None, None, unreduced={"data"})) for at in (0, 1))
+        taken["packed"] = norm_swiglu.packed_swiglu_kernel("pallas", pair)
+        taken["pair"] = norm_swiglu.swiglu_kernel("pallas", gate, up)
+        return pair
+
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        jax.make_jaxpr(admitted)(x, w)
+    assert taken == {"packed": "xla", "pair": "xla"}, taken
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_mixed_streams():
     """Row 15739: a collapsed norm's forward and reverse forming its streams in their launches from a

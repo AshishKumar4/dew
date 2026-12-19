@@ -143,7 +143,8 @@ def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: boo
     if out_dtype.itemsize >= wide.itemsize or count * side * side * wide.itemsize < CHUNKED_FROM:
         return _poly_whole(operand)
     placed = explicit_spec(operand)
-    batch_sharded = placed is not None and any(entry is not None for entry in placed.spec[:len(batch)])
+    batch_sharded = placed is not None and any(entry is not None
+                                               for entry in placed.spec.partitions[:len(batch)])
     if count > 1 and not batch_sharded:
         batch_size = max(1, count * out_dtype.itemsize // (2 * wide.itemsize))
         step_fn = _poly_rows if batch_size == 1 else _poly_whole

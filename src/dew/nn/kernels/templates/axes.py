@@ -175,9 +175,8 @@ def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows:
     axis = list(axes).index(GROUPS)
     groups = _rows_groups(whole_along(group_sizes.astype(jnp.int32), 0), rows)
     placed = explicit_spec(array)
-    whole = None if placed is None else jax.sharding.NamedSharding(
-        placed.mesh, jax.sharding.PartitionSpec(*(None if at == axis else entry
-                                                  for at, entry in enumerate(placed.spec))))
+    whole = None if placed is None else jax.sharding.NamedSharding(placed.mesh, placed.spec.update(
+        partitions=tuple(None if at == axis else entry for at, entry in enumerate(placed.spec.partitions))))
     stated = [["rows" if at == axis else [[0, at]] for at in range(array.ndim)]]
     with set_xla_metadata(**{OUTPUT_DIMS: json.dumps(stated)}):
         return array.at[(WHOLE,) * axis + (groups,)].get(

@@ -261,7 +261,7 @@ def ragged_placement(sources: tuple) -> jax.sharding.NamedSharding | None:
     spec, used = [], set()
     for source, each in zip(sources, shardings, strict=True):
         axis = 0 if source is None else source[1] % source[0].ndim
-        entry = None if each is None or axis >= len(each.spec) else each.spec[axis]
+        entry = None if each is None or axis >= len(each.spec) else each.spec.partitions[axis]
         axes = set(mesh_axes(entry)) if entry is not None else set()
         spec.append(entry if axes and not axes & used else None)
         used |= axes if spec[-1] is not None else set()
