@@ -79,8 +79,9 @@ class _UpForward(NamedTuple):
 
 
 class _Producer(NamedTuple):
-    """Matched forward producer of `_gated_read(ways, up_proj(gates), normed)`: full (`read` not None) when
-    the forward read lives in the body, or rematerialized (`read` None) when DCE removed the forward read."""
+    """Matched forward producer of `_gated_read(ways, up_proj(gates), normed)`: full (`forward_read` not
+    None) when the forward read lives in the body, or rematerialized (`forward_read` None) when DCE removed
+    the forward read."""
 
     up_fwd: _UpForward
     places: tuple[int, ...]
@@ -94,11 +95,13 @@ class _Producer(NamedTuple):
     gate_flat: jcore.Var
     gate_s: jcore.Var
     slope: jcore.Var | None
-    read: jcore.Var | None
     up_dtype: jnp.dtype
-    out_dtype: jnp.dtype
     widened_sum: bool | None = None
     forward_read: NarrowedRead | None = None
+
+    @property
+    def out_dtype(self) -> jnp.dtype:
+        return self.up_dtype if self.forward_read is None else forms.aval(self.forward_read.final).dtype
 
 
 class _UpBackward(NamedTuple):
@@ -341,7 +344,7 @@ def _match_up_forward(index: Index, up: jcore.Var) -> _UpForward | None:
 
 def _match_read_tail(index: Index, gate_s: jcore.Var, ways: int, rows: tuple[int, ...], width: int,
                      up_dtype: jnp.dtype
-                     ) -> tuple[jcore.Var, jcore.Var, jcore.Var, list[int], int, bool] | None:
+                     ) -> tuple[jcore.Var, jcore.Var, list[int], int, bool] | None:
     """Match `mul(gate_s, normed_s) -> [cast to f32] -> reduce_sum(axis=-2) -> div(ways) -> [narrow] -> read`,
     leaving any downstream widening cast after a narrow mean outside the forward region."""
     jaxpr = index.jaxpr
@@ -391,7 +394,7 @@ def _match_read_tail(index: Index, gate_s: jcore.Var, ways: int, rows: tuple[int
                 and isinstance(n_in := jaxpr.eqns[np_place].invars[0], jcore.Var)
                 and shape_of(n_in) == (*rows, ways * width)):
             normed = n_in
-        return normed, normed_s, read_var, tail_places, total_place, widened_sum
+        return normed, normed_s, tail_places, total_place, widened_sum
     return None
 
 
@@ -450,7 +453,7 @@ def _match_producers(index: Index, *, allow_dce_read: bool = False) -> list[_Pro
         up_dtype = forms.aval(up_var).dtype
         tail = _match_read_tail(index, gate_s, ways, tuple(rows), width, up_dtype)
         if tail is not None:
-            normed, normed_s, read_var, tail_places, total_place, widened_sum = tail
+            normed, normed_s, tail_places, total_place, widened_sum = tail
             places = tuple(sorted({*up_fwd.places, lp, gp, *tail_places}))
             forward_read = NarrowedRead(
                 up_fwd.up, (_logistic_primal_eqn(jaxpr, lp, up_fwd.up, gflat),), jaxpr.eqns[gp],
@@ -461,8 +464,7 @@ def _match_producers(index: Index, *, allow_dce_read: bool = False) -> list[_Pro
             found.append(_Producer(
                 up_fwd=up_fwd, places=places, logistic_place=lp, gate_reshape=gp, ways=ways, width=width,
                 rows=tuple(rows), normed=normed, normed_s=normed_s, gate_flat=gflat, gate_s=gate_s,
-                slope=slope, read=read_var, up_dtype=up_dtype, out_dtype=forms.aval(read_var).dtype,
-                widened_sum=widened_sum, forward_read=forward_read))
+                slope=slope, up_dtype=up_dtype, widened_sum=widened_sum, forward_read=forward_read))
         elif allow_dce_read:
             normed_s = _remat_normed_s(index, gate_s, gs_shape, up_dtype)
             if normed_s is None:
@@ -471,7 +473,7 @@ def _match_producers(index: Index, *, allow_dce_read: bool = False) -> list[_Pro
             found.append(_Producer(
                 up_fwd=up_fwd, places=places, logistic_place=lp, gate_reshape=gp, ways=ways, width=width,
                 rows=tuple(rows), normed=normed_s, normed_s=normed_s, gate_flat=gflat, gate_s=gate_s,
-                slope=slope, read=None, up_dtype=up_dtype, out_dtype=up_dtype, widened_sum=None))
+                slope=slope, up_dtype=up_dtype, widened_sum=None))
     return found
 
 
@@ -978,16 +980,15 @@ def _apply_splice(jaxpr: jcore.Jaxpr, removed: set[int], insert_at: Mapping[int,
     return with_equations(replaced, live_equations(rebuilt, final_out))
 
 
-def _flat_mapped(prod: _Producer) -> shards.Shards | None:
+def _flat_mapped(prod: _Producer, plan: NarrowedRead) -> shards.Shards | None:
     """Per-shard map plan for a flat narrowed forward whose rows are split on an Auto/Explicit mesh."""
     from dew.algebra.fusion import LaidRows, Region
 
-    assert prod.read is not None
     spec = shards.row_split(prod.up_fwd.product_eq)
     if spec is None:
         return None
     inputs = (prod.up_fwd.gates, prod.up_fwd.w_up, prod.normed)
-    outputs = (prod.up_fwd.up, prod.read)
+    outputs = (prod.up_fwd.up, plan.final)
     laid = LaidRows(prod.rows, frozenset((prod.up_fwd.gates, prod.normed)), flattened=False)
     region = Region(prod.places, inputs, outputs, prod.places[-1] + 1, prod.up_fwd.places[0], FORWARD,
                     laid=laid)
@@ -1004,30 +1005,31 @@ def _rewrite_flat(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     for prod in _match_producers(index, allow_dce_read=True):
         if any(p in removed for p in prod.places):
             continue
+        plan = prod.forward_read
         residuals = {prod.up_fwd.up} | ({prod.slope} if prod.slope is not None else set())
         bwd = _match_backward(
             index, ways=prod.ways, width=prod.width, rows=prod.rows, gate_s=prod.gate_s,
             normed_s=prod.normed_s, residuals=residuals, w_shape=shape_of(prod.up_fwd.w_up),
-            w_dtype=prod.up_dtype, out_dtype=None if prod.read is None else prod.out_dtype,
+            w_dtype=prod.up_dtype, out_dtype=None if plan is None else prod.out_dtype,
             widened_sum=prod.widened_sum, w_up=prod.up_fwd.w_up, gates_2d=prod.up_fwd.gates_2d)
         if bwd is None or any(p in removed for p in (*bwd.places, *bwd.up_bwd.places)):
             continue
         if not _private_confined(index, prod, set(prod.places) | set(bwd.places), set()):
             continue
-        mapped = None if prod.read is None else _flat_mapped(prod)
+        mapped = None if plan is None else _flat_mapped(prod, plan)
         if not _admitted(prod, mapped=mapped):
             continue
         first_up_bwd = min(bwd.up_bwd.places)
         other_plan = _find_independent_other(index, bwd.d_normed, {bwd.d_up}, before_place=first_up_bwd,
                                              removed=removed)
         w_inter: jcore.Var | None = None
-        if prod.read is not None and prod.forward_read is not None:
-            fwd_call = _narrowed_interleaved_call(prod, prod.forward_read)
+        if plan is not None:
+            fwd_call = _narrowed_interleaved_call(prod, plan)
             if mapped is not None:
                 fwd_call = shards.mapped(mapped, fwd_call)
             up_inter = jcore.Var(prod.up_fwd.up.aval)
             fwd_eqns = _trace_eqns(fwd_call, (prod.up_fwd.gates, prod.up_fwd.w_up, prod.normed),
-                                   (up_inter, prod.read))
+                                   (up_inter, plan.final))
             removed.update(prod.places)
             insert_at.setdefault(prod.places[-1], []).extend(fwd_eqns)
         else:
@@ -1094,8 +1096,8 @@ def _try_rewrite_shard_pair(index: Index, fwd_eq: jcore.JaxprEqn, removed: set[i
     if len(prods) != 1:
         return None
     prod = prods[0]
-    if (prod.read is None or prod.forward_read is None or prod.read not in fwd_body.outvars
-            or prod.gate_s not in fwd_body.outvars):
+    plan = prod.forward_read
+    if plan is None or plan.final not in fwd_body.outvars or prod.gate_s not in fwd_body.outvars:
         return None
     res_inner = prod.slope if prod.slope is not None and prod.slope in fwd_body.outvars else (
         prod.up_fwd.up if prod.up_fwd.up in fwd_body.outvars else None)
@@ -1145,9 +1147,9 @@ def _try_rewrite_shard_pair(index: Index, fwd_eq: jcore.JaxprEqn, removed: set[i
                                          removed=removed)
     # Rebuild `smap_fwd` emitting `up_inter` in `res_out_i`'s slot and dropping `gate_out_i`.
     up_inter_inner = jcore.Var(prod.up_fwd.up.aval)
-    fwd_call = _narrowed_interleaved_call(prod, prod.forward_read)
+    fwd_call = _narrowed_interleaved_call(prod, plan)
     fwd_eqns = _trace_eqns(fwd_call, (prod.up_fwd.gates, prod.up_fwd.w_up, prod.normed),
-                           (up_inter_inner, prod.read), manual_mesh=manual_mesh)
+                           (up_inter_inner, plan.final), manual_mesh=manual_mesh)
     new_fwd_out = [up_inter_inner if pos == res_out_i else v
                    for pos, v in enumerate(fwd_body.outvars) if pos != gate_out_i]
     new_fwd_body = _apply_splice(fwd_body, set(prod.places), {prod.places[-1]: fwd_eqns},
