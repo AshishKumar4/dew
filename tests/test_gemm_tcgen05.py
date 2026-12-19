@@ -959,6 +959,7 @@ def test_a_b300s_adapted_shift_derives_its_side_stagings_with_its_tile():
         [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in launches
                             if isinstance(each.op, grouped_matmul.MosaicGmm)
                             and each.arguments.arguments["hooks"].epilogue is not None]
+        assert isinstance(tile, tiling.Tiles), tile
         single = op._refined(ba, op._derived(ba, target), target)
         seconds = op._walk_seconds(ba, tile, target), op._walk_seconds(ba, single, target)
     assert tile.side_slots == 2 and seconds[0] < seconds[1], (tile, single, seconds)
