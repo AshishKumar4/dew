@@ -2,6 +2,7 @@
 XLA's arithmetic against its float64 truth, at least as near it as XLA's own reverse of the read, and
 compiled for the Blackwell GPUs a hyper-connected model's step runs on."""
 
+import contextlib
 import functools
 
 import jax
@@ -80,17 +81,19 @@ def test_a_gated_reads_reverse_holds_to_its_float64_truth(walked, lead, ways, wi
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("walked", [True, False], ids=["interpreted", "XLA's arithmetic"])
+@pytest.mark.parametrize(("walked", "context"), [(True, True), (False, True), (False, False)],
+                         ids=["interpreted", "XLA's arithmetic", "XLA's arithmetic outside its mesh"])
 @pytest.mark.parametrize("split", [(("data",),) * 4, ((), ("data",), ("data",), ())],
                          ids=["every operand's tokens split",
                               "the up product and other cotangent replicated"])
-def test_a_gated_reads_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(walked, split):
+def test_a_gated_reads_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(walked, context,
+                                                                                         split):
     """A gated read's reverse on two devices whose Explicit data axis splits its batch of tokens (each
     operand placed by its `split` entry: every one, or the streams and the read's cotangent alone, the up
     product and the other cotangent replicated): each device's launch reads its own rows
-    (`gated_read._per_shard`), or XLA's arithmetic over the batch as the mesh places it; both cotangents
-    within a float32 rounding of their float64 truth, each placed as its operand is, a replicated one's
-    replicated."""
+    (`gated_read._per_shard`), or XLA's arithmetic over the batch as the mesh places it, in the mesh's
+    context or outside it (one token axis: no reshape moves a placement); both cotangents within a float32
+    rounding of their float64 truth, each placed as its operand is, a replicated one's replicated."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     def held(spec) -> tuple:
@@ -101,10 +104,11 @@ def test_a_gated_reads_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float
         return entries
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    operands = _operands((4, 8), 4, 256, jnp.float32, other=True)
-    with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh):
-        placed = tuple(jax.device_put(each, NamedSharding(mesh, PartitionSpec(*entry)))
-                       for each, entry in zip(operands, split, strict=True))
+    operands = _operands((4, 8) if context else (32,), 4, 256, jnp.float32, other=True)
+    placed = tuple(jax.device_put(each, NamedSharding(mesh, PartitionSpec(*entry)))
+                   for each, entry in zip(operands, split, strict=True))
+    with generation.assumed("sm90", interpreted=True), (
+            jax.set_mesh(mesh) if context else contextlib.nullcontext()):
         got = gated_read.read_reverse(*placed, interpret=True if walked else None)
     for found, given in zip(got, placed[:2], strict=True):
         assert isinstance(found.sharding, NamedSharding) and isinstance(given.sharding, NamedSharding)
