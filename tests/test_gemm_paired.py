@@ -402,43 +402,6 @@ def test_a_chained_launchs_bounded_walk_states_its_common_walk():
     assert counted is not None and (counted.unsized, counted.hardware) == (1, flagged.flops)
 
 
-def _round_trip(acc):
-    """A kernel gradient's consumer at each of its columns alike: its value through bf16 and back."""
-    return acc.astype(jnp.bfloat16).astype(jnp.float32)
-
-
-def _over_width(acc):
-    """A kernel gradient's consumer reading its domain: its value over its own width."""
-    return acc / acc.shape[-1]
-
-
-def test_side_by_side_kernel_gradients_of_unequal_widths_take_the_hook_each_width_computes_alike():
-    """A grouped-query projection's query and key kernel gradients side by side (`gemm_route.
-    kernel_gradients_beside`: 128 and 64 columns, one launch over both cotangents) through one consumer of
-    each (`_matrix_hooked`'s hook of no side), on an H100's launch interpreted: a round trip through bf16,
-    which its binding at each width computes alike at a common tile (`locality._computes_alike`), runs as
-    the one launch's epilogue, where the two bindings' identity refused it (row 17883), bitwise each
-    gradient's round trip as XLA sums it; a consumer reading its width binds another program at each, which
-    the launch refuses (`KernelRefused`) rather than run either on the other's columns."""
-    from dew.nn.kernels import selection
-
-    draw = np.random.default_rng(17883)
-    x = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
-    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (128, 64))
-
-    def gradients(epilogue):
-        return gemm_route.kernel_gradients_beside(x, cotangents, None, out_dtype=jnp.float32, precision=None,
-                                                  interpret_on_cpu=True, epilogue=epilogue)
-
-    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
-        got = gradients(_round_trip)
-        with pytest.raises(selection.KernelRefused):
-            gradients(_over_width)
-    wanted = [_round_trip(jnp.dot(x.astype(jnp.float32).T, each.astype(jnp.float32))) for each in cotangents]
-    for found, want in zip(got, wanted, strict=True):
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
-
-
 @runs("sm90")
 @pytest.mark.parametrize("width", [256, 200], ids=["whole column tiles", "padded columns"])
 def test_a_pairs_kernel_gradients_take_one_launch_where_their_cotangents_sit_side_by_side(width):
@@ -619,22 +582,24 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     """`gemm_route.kernel_gradients_beside` of a query's and a key's cotangents (128 and 64 columns, a
     grouped-query projection's) through one epilogue (row 17770): bound at each gradient's own width
     (`locality.bound`), one launch runs a hook declared local (`ColumnLocal`, bound as it is at every
-    width), each gradient exactly the hook of its sums; a plain hook binds each width's own program, which
-    no launch shares, so it refuses (`KernelRefused`), never the first width's program run on the other's
-    gradient: the round trip itself, and hooks reading their width by a branch or by a constant they
-    capture (in a nested program too)."""
+    width) and a plain one whose binding at each width computes alike at a common tile, its constants
+    among it (`locality._computes_alike`: the round trip through bf16, row 17883), each gradient exactly
+    the hook of its sums; a hook reading its width binds another program at each, which no launch shares,
+    so it refuses (`KernelRefused`), never the first width's program run on the other's gradient: by a
+    branch or by a constant it captures (in a nested program too)."""
     from dew.nn.kernels import selection
 
     draw = np.random.default_rng(1964)
     tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (128, 64))
-    with generation.assumed("sm90"), tuning.seen() as launches:
-        got = _hooked_beside(tokens, cotangents, _round_trip, declared=True)
-    assert _hooked_apart_as_portable(launches), launches
-    for found, cotangent in zip(got, cotangents, strict=True):
-        want = _round_trip(_grouped_sums(tokens, cotangent))
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
-    for reading in (_round_trip, _wide_doubled, _width_scaled, _nested_width_scaled):
+    for declared in (True, False):
+        with generation.assumed("sm90"), tuning.seen() as launches:
+            got = _hooked_beside(tokens, cotangents, _round_trip, declared=declared)
+        assert _hooked_apart_as_portable(launches), (declared, launches)
+        for found, cotangent in zip(got, cotangents, strict=True):
+            want = _round_trip(_grouped_sums(tokens, cotangent))
+            np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
+    for reading in (_wide_doubled, _width_scaled, _nested_width_scaled):
         with generation.assumed("sm90"), pytest.raises(selection.KernelRefused):
             _hooked_beside(tokens, cotangents, reading)
 
