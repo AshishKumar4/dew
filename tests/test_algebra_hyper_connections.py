@@ -569,3 +569,377 @@ def test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_r
     stored = [kind for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)
               for kind in each.arguments.arguments.get("stored_as", ())]
     assert {type(kind) for kind in stored} >= {formed_rows.Row, formed_rows.RowSums}, stored
+
+
+def _dot_gated_read(hc: int, dtype):
+    """Plain `dot_general` up-projection feeding `hyper_connections._gated_read` at `dtype`."""
+    from dew.nn import hyper_connections
+
+    def fwd(g, w, n):
+        up = jax.lax.dot_general(g, w, (((2,), (0,)), ((), ())),
+                                 preferred_element_type=jnp.float32).astype(dtype)
+        return hyper_connections._gated_read(hc, up, n)
+
+    return fwd
+
+
+def _check_gated_read_boundaries(o_args, b300, hc: int, width: int, rank: int, bf16) -> None:
+    """Verify constant-add `gemm` epilogues are never dropped and `sm75` Turing stays off Triton."""
+    import numpy as np
+    from jax.sharding import Mesh
+    from kernel_compile import compiling_for
+    from reference_error import assert_rows_near
+
+    import dew
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import gated_read as kernel_gated_read, gemm
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates.hooks import Hook
+    from dew.nn.numerics import Numerics
+
+    wide_dim = hc * width
+
+    def epilogued_up(gates, w_up, normed, d_read):
+        def fwd(g, w, n):
+            up = gemm.gemm(g.reshape(-1, rank), w, None, epilogue=Hook(lambda acc: acc + 1.0),
+                           out_dtype=bf16, interpret_on_cpu=True).reshape(g.shape[0], g.shape[1], wide_dim)
+            return hyper_connections._gated_read(hc, up, n)
+
+        out, pull = jax.vjp(fwd, gates, w_up, normed)
+        return out, pull(d_read)
+
+    with generation.assumed("sm90", interpreted=True):
+        ep_got = dew.jit(epilogued_up)(*o_args[:4])
+        ep_ref = jax.jit(epilogued_up)(*o_args[:4])
+    for g, r in zip(jax.tree.leaves(ep_got), jax.tree.leaves(ep_ref), strict=True):
+        g_arr, r_arr = np.asarray(g, np.float64), np.asarray(r, np.float64)
+        assert_rows_near(g_arr.reshape(-1, g_arr.shape[-1]), r_arr.reshape(-1, r_arr.shape[-1]),
+                         "epilogued up gemm", scaled=2e-2)
+
+    # Turing (`sm75`) lacks Triton: neither remat FP16 gated read nor direct `read_reverse` launches it.
+    t4 = Mesh(compile_only_gpus("sm75", 1), ("data",))
+    fp16 = jnp.float16
+    fp16_specs = (jax.ShapeDtypeStruct((2, 8, rank), fp16), jax.ShapeDtypeStruct((rank, wide_dim), fp16),
+                  jax.ShapeDtypeStruct((2, 8, wide_dim), fp16), jax.ShapeDtypeStruct((2, 8, width), fp16))
+    fp16_fwd = _dot_gated_read(hc, fp16)
+
+    def remat_fp16(gates, w_up, normed, d_read):
+        out, pull = jax.vjp(jax.checkpoint(fp16_fwd), gates, w_up, normed)
+        return out, pull(d_read)
+
+    rev_specs = (jax.ShapeDtypeStruct((2, 8, wide_dim), fp16), jax.ShapeDtypeStruct((2, 8, hc, width), fp16),
+                 jax.ShapeDtypeStruct((2, 8, width), fp16))
+    with compiling_for("sm75", t4):
+        t4_remat = dew.jit(remat_fp16).trace(*fp16_specs).lower()
+        t4_direct = jax.jit(kernel_gated_read.read_reverse).trace(*rev_specs).lower()
+        t4_calls = [call.name.split("__")[0]
+                    for low in (t4_remat, t4_direct) for call in kernel_calls(low, unrun=True)]
+    assert "gated_read_reverse" not in t4_calls, t4_calls
+    with compiling_for("sm103", b300):
+        b300_remat = dew.jit(remat_fp16).trace(*fp16_specs).lower()
+        b300_calls = [call.name.split("__")[0] for call in kernel_calls(b300_remat, unrun=True)]
+    assert "gated_read_reverse" in b300_calls, b300_calls
+
+    # Inner `Numerics(forms="accurate")` under ambient fast `dew.jit` preserves nonzero slope at bf16 up=20.
+    bf16_fwd = _dot_gated_read(hc, bf16)
+
+    def inner_accurate(gates, w_up, normed, d_read):
+        def fwd(g, w, n):
+            with generation.run_precision(Numerics(forms="accurate")):
+                return bf16_fwd(g, w, n)
+
+        _, pull = jax.vjp(fwd, gates, w_up, normed)
+        return pull(d_read)
+
+    acc_args = (jnp.ones((1, 8, rank), bf16), jnp.full((rank, wide_dim), 20.0 / rank, bf16),
+                jnp.ones((1, 8, wide_dim), bf16), jnp.ones((1, 8, width), bf16))
+    with generation.assumed("sm90", interpreted=True):
+        _, acc_dw_got, _ = dew.jit(inner_accurate)(*acc_args)
+        _, acc_dw_ref, _ = jax.jit(inner_accurate)(*acc_args)
+    assert float(np.abs(np.asarray(acc_dw_got, np.float64)).min()) > 0.0, acc_dw_got
+    assert_rows_near(np.asarray(acc_dw_got, np.float64), np.asarray(acc_dw_ref, np.float64),
+                     "inner accurate logistic slope", scaled=1e-2)
+
+    # Genuine narrow bf16 reduce/divide followed by `.astype(f32)` keeps the outer widening cast outside
+    # `wide.Narrowed` while still launching `gated_read_reverse`; widened `mean(..., dtype=f32)` with a
+    # bf16-widened cotangent keeps the fp32 cotangent and launches `gated_read_reverse`.
+    _check_gated_read_dtypes(b300, hc, width, rank, bf16)
+
+
+def _check_gated_read_dtypes(b300, hc: int, width: int, rank: int, bf16) -> None:
+    """Verify narrow reduce/divide + `.astype(f32)` and widened `mean(dtype=f32)` + cast cotangent."""
+    import numpy as np
+    from kernel_compile import compiling_for
+    from reference_error import assert_rows_near
+
+    import dew
+    from dew.nn import activations
+    from dew.nn.kernels.lowered import kernel_calls
+
+    wide_dim = hc * width
+
+    def gated_prod(g, w, n):
+        up = jax.lax.dot_general(g, w, (((2,), (0,)), ((), ())),
+                                 preferred_element_type=jnp.float32).astype(bf16)
+        streams = (*up.shape[:-1], hc, width)
+        return activations.logistic(up).reshape(streams) * n.reshape(streams)
+
+    def narrow_mean_f32(gates, w_up, normed, d_read):
+        out, pull = jax.vjp(
+            lambda g, w, n: (jax.lax.reduce_sum(gated_prod(g, w, n), (2,)) / bf16(hc)).astype(jnp.float32),
+            gates, w_up, normed)
+        return out, pull(d_read)
+
+    nm_streams = (jnp.zeros((1, 8, hc, width), bf16).at[:, :, 0, :].set(bf16(2.0))
+                  .at[:, :, 1, :].set(bf16(1.0 / 128.0)).reshape(1, 8, wide_dim))
+    nm_args = (jnp.zeros((1, 8, rank), bf16), jnp.zeros((rank, wide_dim), bf16), nm_streams,
+               jnp.ones((1, 8, width), jnp.float32))
+    with generation.assumed("sm90", interpreted=True):
+        nm_got, nm_grads_got = dew.jit(narrow_mean_f32)(*nm_args)
+        nm_ref, nm_grads_ref = jax.jit(narrow_mean_f32)(*nm_args)
+    assert float(np.asarray(nm_got, np.float64).flat[0]) == 0.25, nm_got
+    assert float(np.asarray(nm_ref, np.float64).flat[0]) == 0.25, nm_ref
+    for g, r in zip(nm_grads_got, nm_grads_ref, strict=True):
+        g_arr, r_arr = np.asarray(g, np.float64), np.asarray(r, np.float64)
+        assert_rows_near(g_arr.reshape(-1, g_arr.shape[-1]), r_arr.reshape(-1, r_arr.shape[-1]),
+                         "narrow mean cast f32", scaled=2e-2)
+    nm_specs = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in nm_args)
+    with compiling_for("sm103", b300):
+        nm_calls = [call.name.split("__")[0]
+                    for call in kernel_calls(dew.jit(narrow_mean_f32).trace(*nm_specs).lower(), unrun=True)]
+    assert "gated_read_reverse" in nm_calls, nm_calls
+
+    def wide_mean_f32(gates, w_up, normed, d_read_bf16):
+        out, pull = jax.vjp(lambda g, w, n: jnp.mean(gated_prod(g, w, n), axis=-2, dtype=jnp.float32),
+                            gates, w_up, normed)
+        return out, pull(d_read_bf16.astype(jnp.float32))
+
+    wm_args = (jnp.ones((1, 8, rank), bf16), jnp.full((rank, wide_dim), 1.0 / rank, bf16),
+               nm_streams, jnp.ones((1, 8, width), bf16))
+    with generation.assumed("sm90", interpreted=True):
+        wm_got, wm_grads_got = dew.jit(wide_mean_f32)(*wm_args)
+        wm_ref, wm_grads_ref = jax.jit(wide_mean_f32)(*wm_args)
+    for g, r in zip((wm_got, *wm_grads_got), (wm_ref, *wm_grads_ref), strict=True):
+        g_arr, r_arr = np.asarray(g, np.float64), np.asarray(r, np.float64)
+        assert_rows_near(g_arr.reshape(-1, g_arr.shape[-1]), r_arr.reshape(-1, r_arr.shape[-1]),
+                         "wide mean f32 with cast cotangent", scaled=2e-2)
+    wm_specs = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in wm_args)
+    with compiling_for("sm103", b300):
+        wm_calls = [call.name.split("__")[0]
+                    for call in kernel_calls(dew.jit(wide_mean_f32).trace(*wm_specs).lower(), unrun=True)]
+    assert "gated_read_reverse" in wm_calls, wm_calls
+
+
+def _check_gated_read_extras(step, typed, b300, hc: int, width: int, rank: int, bf16) -> None:
+    """Verify `gemm_epilogue='xla'` stays off `read_reverse`, standalone bf16 `logistic` saves no fp32 slope,
+    and `other` fusion applies strictly to autodiff `add_jaxvals_p` under fast numerics."""
+    import numpy as np
+    from flax import linen as nn
+    from kernel_compile import compiling_for
+    from reference_error import assert_rows_near
+
+    import dew
+    from dew import algebra
+    from dew.algebra import forms
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import activations
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.numerics import Numerics
+
+    wide_dim = hc * width
+    with compiling_for("sm103", b300), generation.chosen(gemm_epilogue="xla"), nn.logical_axis_rules(
+            DEFAULT_RULES):
+        xla_low = dew.jit(step).trace(*typed).lower()
+        xla_calls = [call.name.split("__")[0] for call in kernel_calls(xla_low, unrun=True)]
+    assert "gated_read_reverse" not in xla_calls, xla_calls
+
+    x_spec = jax.ShapeDtypeStruct((2, 32, wide_dim), bf16)
+    log_jaxpr = jax.make_jaxpr(lambda x, dy: jax.vjp(activations.logistic, x)[1](dy))(x_spec, x_spec)
+    saved_f32 = [v for eq in log_jaxpr.jaxpr.eqns if eq.primitive.name != "remat2"
+                 for v in eq.outvars if forms.is_array(v)
+                 and forms.aval(v).dtype == jnp.float32 and forms.aval(v).shape == (2, 32, wide_dim)]
+    assert not saved_f32, saved_f32
+
+    bf16_fwd = _dot_gated_read(hc, bf16)
+
+    def with_other(gates, w_up, normed, d_read, other_scale):
+        out, pull = jax.vjp(lambda g, w, n: (bf16_fwd(g, w, n), n * other_scale), gates, w_up, normed)
+        return out, pull((d_read, jnp.ones_like(normed)))
+
+    keys = jax.random.split(jax.random.key(177690), 5)
+    o_args = ((jax.random.normal(keys[0], (2, 8, rank)) * 0.5).astype(bf16),
+              (jax.random.normal(keys[1], (rank, wide_dim)) * 0.1).astype(bf16),
+              (jax.random.normal(keys[2], (2, 8, wide_dim)) * 0.5).astype(bf16),
+              (jax.random.normal(keys[3], (2, 8, width)) * 0.5).astype(bf16),
+              (jax.random.normal(keys[4], (2, 8, wide_dim)) * 0.5).astype(bf16))
+    with generation.assumed("sm90", interpreted=True):
+        got_out, got_grads = dew.jit(with_other)(*o_args)
+        ref_out, ref_grads = jax.jit(with_other)(*o_args)
+        rew_other = algebra.rewritten_program(jax.make_jaxpr(with_other)(*o_args).jaxpr)
+    assert not any(eq.primitive.name == "add_any" for eq in rew_other.eqns), rew_other.eqns
+    for g, r in zip(jax.tree.leaves((got_out, got_grads)), jax.tree.leaves((ref_out, ref_grads)),
+                    strict=True):
+        g_arr, r_arr = np.asarray(g, np.float64), np.asarray(r, np.float64)
+        assert_rows_near(g_arr.reshape(-1, g_arr.shape[-1]), r_arr.reshape(-1, r_arr.shape[-1]),
+                         "gated_read with other", scaled=2e-2)
+
+    # Exact cancellation probe (`up=1, d_read=4, ways=4, other=-0.73046875`): default autodiff `add_jaxvals_p`
+    # rounds its fp32 sum once (matching float64 truth ~0.00059), while explicit post-VJP `lax.add` and
+    # accurate numerics keep the traced narrow rounding (cancelling to 0.0 identically to `jax.jit`).
+    def with_explicit_add(gates, w_up, normed, d_read, other):
+        out, pull = jax.vjp(bf16_fwd, gates, w_up, normed)
+        dg, dw, dn = pull(d_read)
+        return out, (dg, dw, dn + other)
+
+    c_args = (jnp.ones((1, 8, rank), bf16), jnp.full((rank, wide_dim), 1.0 / rank, bf16),
+              jnp.ones((1, 8, wide_dim), bf16), jnp.full((1, 8, width), 4.0, bf16),
+              jnp.full((1, 8, wide_dim), -0.73046875, bf16))
+    truth_dn = 1.0 / (1.0 + np.exp(-1.0)) - 0.73046875
+    with generation.assumed("sm90", interpreted=True):
+        _, (_, _, dn_fast) = dew.jit(with_other)(*c_args)
+        _, (_, _, dn_explicit) = dew.jit(with_explicit_add)(*c_args)
+        with generation.run_precision(Numerics(forms="accurate")):
+            _, (_, _, dn_acc) = dew.jit(with_other)(*c_args)
+    assert_rows_near(np.asarray(dn_fast, np.float64).reshape(-1, width),
+                     np.full((8 * hc, width), truth_dn, np.float64),
+                     "gated_read single-rounded other", scaled=1e-2)
+    assert float(np.asarray(dn_explicit, np.float64).flat[0]) == 0.0, dn_explicit
+    assert float(np.asarray(dn_acc, np.float64).flat[0]) == 0.0, dn_acc
+    _check_gated_read_boundaries(o_args, b300, hc, width, rank, bf16)
+
+
+def _check_gated_read_sm103(make_step, mode: str, hc: int, width: int, rank: int, bf16) -> None:
+    """Compile a B300 (`sm103`) `GatedResidual` step for `mode`, verifying `gated_read_reverse` runs without
+    spills, no saved fp32 slope residual stands in HLO, and extras hold on the unsharded arm."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import hyper_connections
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled, refusals
+    from dew.nn.sharding import placing
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    aot_width, aot_rank = 256, 128
+    aot_spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=aot_rank, head="gated")
+    aot_site = hyper_connections.GatedResidual(aot_spec, aot_width, dtype=bf16)
+    aot_step = make_step(aot_site, remat=(mode == "remat"))
+    aot_vars = nn.unbox(jax.eval_shape(aot_site.init, jax.random.key(0),
+                                       jax.ShapeDtypeStruct((2, 32, hc, aot_width), bf16)))
+    sharded = mode in ("auto", "explicit")
+    axis_type = AxisType.Explicit if mode == "explicit" else AxisType.Auto
+    b300 = Mesh(compile_only_gpus("sm103", 2 if sharded else 1), ("data",), axis_types=(axis_type,))
+    rows_b = NamedSharding(b300, P("data") if sharded else P())
+    rep_b = NamedSharding(b300, P())
+    typed = (jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=rep_b), aot_vars),
+             jax.ShapeDtypeStruct((2, 32, hc, aot_width), bf16, sharding=rows_b),
+             jax.ShapeDtypeStruct((2, 32, aot_width), bf16, sharding=rows_b),
+             jax.ShapeDtypeStruct((2, 32, hc), bf16, sharding=rows_b))
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(compiling_for("sm103", b300))
+        stack.enter_context(nn.logical_axis_rules(DEFAULT_RULES))
+        if sharded:
+            stack.enter_context(jax.set_mesh(b300))
+            stack.enter_context(placing(Layout(min_shard=1)))
+        stack.enter_context(refusals.scope())
+        lowered = dew.jit(aot_step).trace(*typed).lower()
+        calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
+        exe = lowered.compile()
+        assert not refusals.misses()
+        bins = [(b.kernel.split("__")[0], b.frame) for b in assembled.binaries(exe)]
+    assert "gated_read_reverse" in calls, calls
+    assert not [(k, f) for k, f in bins if k == "gated_read_reverse" and f], bins
+    wide_dim = hc * aot_width
+    f32_slopes = [name for name, inst in hlo_instructions(exe).items()
+                  if any("f32[" in s and f",{wide_dim}]" in s for s in inst.shapes)
+                  and inst.op in ("fusion", "multiply", "logistic", "exponential")]
+    assert not f32_slopes, f32_slopes
+    if mode == "unsharded":
+        _check_gated_read_extras(aot_step, typed, b300, hc, width, rank, bf16)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("mode", ["unsharded", "auto", "explicit", "remat"],
+                         ids=["one device", "Auto data split", "Explicit data split", "rematerialized"])
+def test_a_gated_sites_backward_reaches_read_reverse_without_saving_an_f32_slope(mode):
+    """Row 17769(3): a bf16 `GatedResidual` site (unsharded, rematerialized, or split over two devices on
+    an Auto or Explicit data mesh) differentiated through `dew.jit` rewrites its forward narrowed read and
+    its reverse together (`algebra.gated_read`): `wide.Narrowed` returns the interleaved bf16 up-projection
+    residual beside the read with no de-interleave transpose, `gated_read.read_reverse` runs the reverse in
+    one launch (and absorbs an independent `other` cotangent of the streams where available before `d_up`),
+    the compiled `sm103` module holds zero saved fp32 slope residual and zero spills, `gemm_epilogue='xla'`
+    stays on XLA, and every parameter and stream gradient (including `down_proj`/`inject_proj` cotangents)
+    holds check 1 against `jax.jit` and float64 truth."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding
+    from reference_error import assert_as_exact
+
+    import dew
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import hyper_connections
+    from dew.nn.sharding import placing
+
+    hc, width, rank, bf16 = 4, 128, 64, jnp.bfloat16
+    spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
+    site = hyper_connections.GatedResidual(spec, width, dtype=bf16)
+    f64_site = hyper_connections.GatedResidual(spec, width, dtype=jnp.float64)
+
+    def make_step(module, *, remat: bool = False):
+        def step(variables, streams, d_read, d_inj):
+            def fwd(v, s):
+                out = module.apply(v, s)
+                assert isinstance(out, hyper_connections.GatedRead)
+                return out.read, out.injection
+
+            out, pull = jax.vjp(jax.checkpoint(fwd) if remat else fwd, variables, streams)
+            return out, pull((d_read, d_inj))
+
+        return step
+
+    step = make_step(site, remat=(mode == "remat"))
+    truth = make_step(f64_site, remat=(mode == "remat"))
+    streams_spec = jax.ShapeDtypeStruct((2, 8, hc, width), bf16)
+    init_vars = nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams_spec))
+    n_leaves = len(jax.tree.leaves(init_vars))
+    var_tree = jax.tree.structure(init_vars)
+
+    def draw(seed: int):
+        keys = jax.random.split(jax.random.key(17769 + seed), 5)
+        pkeys = jax.tree.unflatten(var_tree, list(jax.random.split(keys[0], n_leaves)))
+        params = jax.tree.map(lambda leaf, k: jax.random.normal(k, leaf.shape, leaf.dtype) * 0.1,
+                              init_vars, pkeys)
+        s = (jax.random.normal(keys[1], (2, 8, hc, width)) * 0.5).astype(bf16)
+        dr = (jax.random.normal(keys[2], (2, 8, width)) * 0.5).astype(bf16)
+        di = (jax.random.normal(keys[3], (2, 8, hc)) * 0.5).astype(bf16)
+        return (params, s, dr, di)
+
+    axis_type = AxisType.Explicit if mode == "explicit" else AxisType.Auto
+    sharded = mode in ("auto", "explicit")
+    mesh = Mesh(jax.devices()[:2], ("data",), axis_types=(axis_type,)) if sharded else None
+
+    def drawn_placed(seed: int):
+        args = draw(seed)
+        if mesh is None:
+            return args
+        rows_sh, rep_sh = NamedSharding(mesh, P("data")), NamedSharding(mesh, P())
+        return (jax.tree.map(lambda x: jax.device_put(x, rep_sh), args[0]),
+                jax.device_put(args[1], rows_sh), jax.device_put(args[2], rows_sh),
+                jax.device_put(args[3], rows_sh))
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(generation.assumed("sm90", interpreted=True))
+        stack.enter_context(nn.logical_axis_rules(DEFAULT_RULES))
+        if mesh is not None:
+            stack.enter_context(jax.set_mesh(mesh))
+            stack.enter_context(placing(Layout(min_shard=1)))
+        assert_as_exact(dew.jit(step), jax.jit(step), drawn_placed, f"gated read reverse ({mode})",
+                        seeds=8, truth_fn=truth)
+
+    _check_gated_read_sm103(make_step, mode, hc, width, rank, bf16)
