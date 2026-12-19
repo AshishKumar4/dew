@@ -122,10 +122,16 @@ def test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_
                 "    progress_of.touch()\n    time.sleep(0.5)\np.write_text('{}')")
 
     def jax_marking(out: Path, steps: int) -> str:
+        ready = out.with_name(out.name + ".ready")
+        go = out.with_name(out.name + ".go")
         return (
             f"import pathlib, sys, time\nsys.path.insert(0, {str(REPO_ROOT / 'tests')!r})\n"
             "import jax, jax.numpy as jnp\nfrom process_support import join_pool, progress_of\n"
             f"out = pathlib.Path({str(out)!r})\njoin_pool(0, 1, '', out)\n"
+            "assert not progress_of(out).exists()\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            f"go = pathlib.Path({str(go)!r})\n"
+            "while not go.exists():\n    time.sleep(0.02)\n"
             "assert not progress_of(out).exists()\n"
             f"for n in range({steps}):\n"
             "    jax.jit(lambda x, k=n: x + k)(jnp.ones((n + 1,))).block_until_ready()\n"
@@ -133,17 +139,33 @@ def test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_
             "assert progress_of(out).exists()\nout.write_text('{}')"
         )
 
+    measured_start = [0.0]
+
     def start(mode, out, *, processes, process_id, coordinator):
         sleeping = "import time; time.sleep(120)"
         codes = {"failed": (sleeping, "raise SystemExit(1)"), "slow": (marking(out, 6), marking(out, 0)),
                  "jax_slow": (jax_marking(out, 4), marking(out, 0)),
                  "stalled": (sleeping, marking(out, 120))}[case]
-        return start_process([sys.executable, "-c", codes[process_id]], devices=1)
+        proc = start_process([sys.executable, "-c", codes[process_id]], devices=1)
+        if case == "jax_slow" and process_id == 0:
+            # Wait for cold JAX import + listener registration before starting the 3s watchdog so loaded
+            # CI hosts cannot kill the worker during import; `.ready`/`.go` never touch `.progress`.
+            ready = out.with_name(out.name + ".ready")
+            go = out.with_name(out.name + ".go")
+            deadline = time.monotonic() + 60.0
+            while not ready.exists():
+                assert proc.poll() is None, f"jax_slow worker exited early ({proc.returncode})"
+                assert time.monotonic() < deadline, "jax_slow worker did not become ready within 60s"
+                time.sleep(0.05)
+            assert not out.with_name(out.name + ".progress").exists()
+            measured_start[0] = time.monotonic()
+            go.touch()
+        return proc
 
     began = time.monotonic()
     if case in ("slow", "jax_slow"):
         assert run_pool("none", tmp_path, 2, timeout=3, start=start) == [{}, {}]
-        assert time.monotonic() - began > 3
+        assert time.monotonic() - (measured_start[0] if case == "jax_slow" else began) > 3
         return
     with pytest.raises(Stuck if case == "stalled" else AssertionError):
         run_pool("none", tmp_path, 2, timeout=3 if case == "stalled" else 60, start=start)
