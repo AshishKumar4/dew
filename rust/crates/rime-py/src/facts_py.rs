@@ -15,9 +15,10 @@ use rime_facts::bounds::{
     ResidualObservation, SkuBounds, WorkloadDemands,
 };
 use rime_facts::catalog::{
-    self, Architecture, ArchitectureRates, Clocked, Control, IsaLegality, Measured, Multiprocessor,
-    RegisterRaises, SETMAXNREG, TargetSpec,
+    self, Architecture, ArchitectureRates, Clocked, Control, FactProvenance, IsaLegality, Measured,
+    Multiprocessor, RegisterRaises, SETMAXNREG, TargetSpec,
 };
+use rime_facts::{Provenance, ProvenanceKind, UnitKind};
 use rime_facts::gbdt::{
     self, GbdtConfig, GbdtEnsemble, GbdtMember, LaunchFeatureInput, RegressionTree, TreeNode,
 };
@@ -2443,7 +2444,8 @@ impl PyTargetHandle {
         dot_merger=false,
         vmem_rate=None,
         compile_topology=None,
-        host_links=None
+        host_links=None,
+        provenance=None
     ))]
     fn new(
         generation: String,
@@ -2465,6 +2467,7 @@ impl PyTargetHandle {
         vmem_rate: Option<f64>,
         compile_topology: Option<String>,
         host_links: Option<&Bound<'_, PyAny>>,
+        provenance: Option<Vec<(String, String, String, String, String)>>,
     ) -> PyResult<Self> {
         let dense_peaks_map = extract_named_map(dense_peaks, |inner| {
             extract_named_map(Some(inner), |v| v.extract::<f64>())
@@ -2472,6 +2475,23 @@ impl PyTargetHandle {
         let measured_map = extract_named_map(measured, extract_measured)?;
         let clocked_map = extract_named_map(clocked, extract_clocked)?;
         let host_links_map = extract_named_map(host_links, |v| v.extract::<f64>())?;
+        let mut parsed_prov = Vec::new();
+        if let Some(entries) = provenance {
+            parsed_prov.reserve(entries.len());
+            for (field, kind_s, subject_sku, units_s, source) in entries {
+                let kind = ProvenanceKind::parse_exact(&kind_s).map_err(val_err)?;
+                let units = UnitKind::parse_exact(&units_s).map_err(val_err)?;
+                parsed_prov.push(FactProvenance {
+                    field,
+                    provenance: Provenance {
+                        kind,
+                        subject_sku,
+                        units,
+                        source,
+                    },
+                });
+            }
+        }
         let spec = TargetSpec {
             generation,
             device_kind,
@@ -2492,7 +2512,7 @@ impl PyTargetHandle {
             vmem_rate,
             compile_topology,
             host_links: host_links_map,
-            provenance: Vec::new(),
+            provenance: parsed_prov,
         };
         Ok(Self {
             priced: PricedTarget::new(spec).map_err(val_err)?,
@@ -2508,41 +2528,139 @@ impl PyTargetHandle {
             return Ok(self.clone());
         }
         let mut spec = self.priced.spec().clone();
-        spec.provenance.clear();
+        let mut any_changed = false;
         for (k, v) in kw.iter() {
             let name: String = k.extract()?;
-            match name.as_str() {
-                "generation" => spec.generation = v.extract()?,
-                "device_kind" => spec.device_kind = v.extract()?,
-                "shared_limit" => spec.shared_limit = v.extract()?,
+            let changed = match name.as_str() {
+                "generation" => {
+                    let next: String = v.extract()?;
+                    let diff = next != spec.generation;
+                    spec.generation = next;
+                    diff
+                }
+                "device_kind" => {
+                    let next: String = v.extract()?;
+                    let diff = next != spec.device_kind;
+                    spec.device_kind = next;
+                    diff
+                }
+                "shared_limit" => {
+                    let next: Option<i64> = v.extract()?;
+                    let diff = next != spec.shared_limit;
+                    spec.shared_limit = next;
+                    diff
+                }
                 "dense_peaks" => {
-                    spec.dense_peaks = extract_named_map(Some(&v), |inner| {
+                    let next = extract_named_map(Some(&v), |inner| {
                         extract_named_map(Some(inner), |x| x.extract::<f64>())
                     })?;
+                    let diff = next != spec.dense_peaks;
+                    spec.dense_peaks = next;
+                    diff
                 }
-                "aliases" => spec.aliases = v.extract()?,
-                "multiprocessors" => spec.multiprocessors = v.extract()?,
-                "clock_hz" => spec.clock_hz = v.extract()?,
-                "memory_bandwidth" => spec.memory_bandwidth = v.extract()?,
-                "memory" => spec.memory = v.extract()?,
-                "l2_bytes" => spec.l2_bytes = v.extract()?,
-                "l2_partitions" => spec.l2_partitions = v.extract()?,
-                "measured" => spec.measured = extract_named_map(Some(&v), extract_measured)?,
-                "clocked" => spec.clocked = extract_named_map(Some(&v), extract_clocked)?,
-                "int8_triton_gemm" => spec.int8_triton_gemm = v.extract()?,
-                "triton_gemm_fusions" => spec.triton_gemm_fusions = v.extract()?,
-                "dot_merger" => spec.dot_merger = v.extract()?,
-                "vmem_rate" => spec.vmem_rate = v.extract()?,
-                "compile_topology" => spec.compile_topology = v.extract()?,
+                "aliases" => {
+                    let next: Vec<String> = v.extract()?;
+                    let diff = next != spec.aliases;
+                    spec.aliases = next;
+                    diff
+                }
+                "multiprocessors" => {
+                    let next: Option<NonZeroU32> = v.extract()?;
+                    let diff = next != spec.multiprocessors;
+                    spec.multiprocessors = next;
+                    diff
+                }
+                "clock_hz" => {
+                    let next: Option<f64> = v.extract()?;
+                    let diff = next != spec.clock_hz;
+                    spec.clock_hz = next;
+                    diff
+                }
+                "memory_bandwidth" => {
+                    let next: Option<f64> = v.extract()?;
+                    let diff = next != spec.memory_bandwidth;
+                    spec.memory_bandwidth = next;
+                    diff
+                }
+                "memory" => {
+                    let next: Option<i64> = v.extract()?;
+                    let diff = next != spec.memory;
+                    spec.memory = next;
+                    diff
+                }
+                "l2_bytes" => {
+                    let next: Option<i64> = v.extract()?;
+                    let diff = next != spec.l2_bytes;
+                    spec.l2_bytes = next;
+                    diff
+                }
+                "l2_partitions" => {
+                    let next: Option<i64> = v.extract()?;
+                    let diff = next != spec.l2_partitions;
+                    spec.l2_partitions = next;
+                    diff
+                }
+                "measured" => {
+                    let next = extract_named_map(Some(&v), extract_measured)?;
+                    let diff = next != spec.measured;
+                    spec.measured = next;
+                    diff
+                }
+                "clocked" => {
+                    let next = extract_named_map(Some(&v), extract_clocked)?;
+                    let diff = next != spec.clocked;
+                    spec.clocked = next;
+                    diff
+                }
+                "int8_triton_gemm" => {
+                    let next: bool = v.extract()?;
+                    let diff = next != spec.int8_triton_gemm;
+                    spec.int8_triton_gemm = next;
+                    diff
+                }
+                "triton_gemm_fusions" => {
+                    let next: bool = v.extract()?;
+                    let diff = next != spec.triton_gemm_fusions;
+                    spec.triton_gemm_fusions = next;
+                    diff
+                }
+                "dot_merger" => {
+                    let next: bool = v.extract()?;
+                    let diff = next != spec.dot_merger;
+                    spec.dot_merger = next;
+                    diff
+                }
+                "vmem_rate" => {
+                    let next: Option<f64> = v.extract()?;
+                    let diff = next != spec.vmem_rate;
+                    spec.vmem_rate = next;
+                    diff
+                }
+                "compile_topology" => {
+                    let next: Option<String> = v.extract()?;
+                    let diff = next != spec.compile_topology;
+                    spec.compile_topology = next;
+                    diff
+                }
                 "host_links" => {
-                    spec.host_links = extract_named_map(Some(&v), |x| x.extract::<f64>())?;
+                    let next = extract_named_map(Some(&v), |x| x.extract::<f64>())?;
+                    let diff = next != spec.host_links;
+                    spec.host_links = next;
+                    diff
                 }
                 other => {
                     return Err(PyTypeError::new_err(format!(
                         "TargetHandle.replace() got unexpected keyword argument {other:?}"
                     )));
                 }
+            };
+            if changed {
+                any_changed = true;
+                spec.invalidate_provenance_for(&name);
             }
+        }
+        if !any_changed {
+            return Ok(self.clone());
         }
         Ok(Self {
             priced: PricedTarget::new(spec).map_err(val_err)?,
@@ -2696,6 +2814,10 @@ impl PyTargetHandle {
         self.priced.spec().tensor_rate(mode)
     }
 
+    fn semantic_key(&self) -> String {
+        self.priced.spec().semantic_key()
+    }
+
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
         other
             .extract::<PyRef<'_, PyTargetHandle>>()
@@ -2703,24 +2825,10 @@ impl PyTargetHandle {
     }
 
     fn __hash__(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let s = self.priced.spec();
-        s.generation.hash(&mut h);
-        s.device_kind.hash(&mut h);
-        s.shared_limit.hash(&mut h);
-        s.aliases.hash(&mut h);
-        s.multiprocessors.hash(&mut h);
-        hash_opt_f64(&mut h, s.clock_hz);
-        hash_opt_f64(&mut h, s.memory_bandwidth);
-        s.memory.hash(&mut h);
-        s.l2_bytes.hash(&mut h);
-        s.l2_partitions.hash(&mut h);
-        s.int8_triton_gemm.hash(&mut h);
-        s.triton_gemm_fusions.hash(&mut h);
-        s.dot_merger.hash(&mut h);
-        hash_opt_f64(&mut h, s.vmem_rate);
-        s.compile_topology.hash(&mut h);
-        h.finish()
+        let digest = self.priced.spec().semantic_key_digest();
+        u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ])
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
@@ -2750,6 +2858,7 @@ impl PyTargetHandle {
             s.vmem_rate.into_pyobject(py)?.into_any().unbind(),
             s.compile_topology.as_deref().into_pyobject(py)?.into_any().unbind(),
             self.host_links(py)?.into_any().unbind(),
+            self.provenance(py)?.into_any().unbind(),
         ];
         let args = PyTuple::new(py, items)?;
         (cls, args).into_pyobject(py)

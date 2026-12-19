@@ -44,6 +44,8 @@ def stated(value) -> Hashable:
     def state(value) -> Hashable:
         if isinstance(value, jax.Array):
             return Same(value)
+        if getattr(type(value), "_rime_handle", None) is not None:
+            return value._rime_handle
         if not isinstance(value, Mapping | list | tuple | set | frozenset) and (
                 not dataclasses.is_dataclass(value) or isinstance(value, type)):
             return value if isinstance(value, Hashable) else Same(value)

@@ -699,14 +699,67 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert h100.tensor_rate("16bit") == handle.tensor_rate("16bit")
     assert generation.gpu_facts("sm90").dense_peaks == h100.peaks
     assert targets.shared_budget(h100) == handle.shared_budget()
-    # Native-backed view does not eagerly reconstruct Python dicts on _from_handle or unpickle,
-    # and supports both `target.replace(...)` and `dataclasses.replace(target, ...)`.
+    # Native-backed view does not eagerly reconstruct Python dicts on _from_handle, unpickle, or
+    # `generation.assumed`, preserves legacy field-dict pickles, and supports both `target.replace`
+    # and `dataclasses.replace`.
     fresh_view = targets.GpuTarget._from_handle(handle)
+    assert object.__getattribute__(fresh_view, "_views") == {}
+    with generation.assumed(fresh_view):
+        assert generation.gpu_target() == fresh_view
     assert object.__getattribute__(fresh_view, "_views") == {}
     assert fresh_view == h100 and hash(fresh_view) == hash(h100)
     unpickled = pickle.loads(pickle.dumps(fresh_view))
     assert unpickled == h100 and hash(unpickled) == hash(h100)
     assert object.__getattribute__(unpickled, "_views") == {}
+    assert h100._rime_handle.semantic_key() != h100.replace(multiprocessors=114)._rime_handle.semantic_key()
+
+    # Existing AheadOfTime pickles written by parent GpuTarget.__getstate__ (copyreg._reconstructor
+    # + BUILD(field_dict) with Frozen maps and Measured/Clocked instances) must still load cleanly.
+    import copyreg
+
+    class _LegacyGpuTarget:
+        def __reduce__(self):
+            legacy_state = {
+                "generation": h100.generation,
+                "device_kind": h100.device_kind,
+                "shared_limit": h100.shared_limit,
+                "dense_peaks": h100.dense_peaks,
+                "aliases": h100.aliases,
+                "multiprocessors": h100.multiprocessors,
+                "clock_hz": h100.clock_hz,
+                "memory_bandwidth": h100.memory_bandwidth,
+                "memory": h100.memory,
+                "l2_bytes": h100.l2_bytes,
+                "l2_partitions": h100.l2_partitions,
+                "measured": h100.measured,
+                "clocked": h100.clocked,
+                "int8_triton_gemm": h100.int8_triton_gemm,
+                "triton_gemm_fusions": h100.triton_gemm_fusions,
+                "dot_merger": h100.dot_merger,
+                "vmem_rate": h100.vmem_rate,
+                "compile_topology": h100.compile_topology,
+                "host_links": h100.host_links,
+                "clocks": h100.clocks,
+            }
+            return (copyreg._reconstructor, (targets.GpuTarget, object, None), legacy_state)
+
+    legacy_loaded = pickle.loads(pickle.dumps(_LegacyGpuTarget()))
+    assert isinstance(legacy_loaded, targets.GpuTarget)
+    assert legacy_loaded == h100 and hash(legacy_loaded) == hash(h100)
+    assert legacy_loaded._rime_handle.semantic_key() == h100._rime_handle.semantic_key()
+
+    # Native target provenance survives built_target() overrides and pickling, and replace()
+    # invalidates only provenance entries for fields whose value actually changed.
+    b300_built = generation.built_target("sm103")
+    b300_prov = {row[0]: row for row in b300_built._rime_handle.provenance}
+    assert "clocked.gather" in b300_prov and b300_prov["clocked.gather"][2] == "NVIDIA B200"
+    b300_unpickled = pickle.loads(pickle.dumps(b300_built))
+    assert b300_unpickled._rime_handle.provenance == b300_built._rime_handle.provenance
+    b300_reclocked = b300_built.replace(clock_hz=1.9e9)
+    reclocked_fields = {row[0] for row in b300_reclocked._rime_handle.provenance}
+    assert "clocked.gather" not in reclocked_fields and "clockMHz" not in reclocked_fields
+    assert "memory" in reclocked_fields
+
     zero_limit = h100.replace(shared_limit=0)
     assert zero_limit == dataclasses.replace(h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET

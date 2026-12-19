@@ -480,10 +480,8 @@ def _call_signature(observed: Observed) -> str:
 def _placement_facts(placed: Placement) -> str:
     """The facts of the GPU a launch traced at `placed` was chosen for (`_placed_in`: its assumed target's
     and its concrete devices' own), stated as a pool's processes compare them (`_agreed_reach`)."""
-    from dew import _facts
-
     with _placed_in(placed):
-        return repr(_facts.stated(generation.gpu_target()))
+        return generation.gpu_target()._rime_handle.semantic_key()
 
 
 def _usable(timings: Timings, calls: Sequence[Observed]) -> Timings | None:

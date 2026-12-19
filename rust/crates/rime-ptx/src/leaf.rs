@@ -985,14 +985,24 @@ mod tests {
                     );
                 }
             }
-            // Negative barrier-participation mutations:
-            // (a) mutating one `bar.sync 0;` to `bar.sync 0, 32;` triggers a conflicting
+            // Negative barrier-participation mutations on the parsed instruction stream (independent
+            // of PTX spelling):
+            // (a) mutating the first `bar.sync` to 32 participants triggers a conflicting
             //     barrier-0 participant count race when warp 0 advances to the second barrier;
-            // (b) mutating both `bar.sync 0;` sites to `bar.sync 0, 32;` releases warp 0 before
+            // (b) mutating all `bar.sync` instructions to 32 participants releases warp 0 before
             //     warps 1..7 populate SMEM, corrupting the partial-tile GEMM output.
             if !acc && !trans_a && !trans_b {
-                let single_mut = p90.replacen("bar.sync 0;", "bar.sync 0, 32;", 1);
-                assert_ne!(single_mut, p90);
+                let mut single_prog = ParsedPtx {
+                    instrs: prog.instrs.clone(),
+                    labels: prog.labels.clone(),
+                };
+                let first_bar = single_prog
+                    .instrs
+                    .iter_mut()
+                    .find(|ins| ins.op == "bar.sync")
+                    .expect("emitted PTX must contain bar.sync");
+                let bar_id = first_bar.args[0].clone();
+                first_bar.args = vec![bar_id.clone(), "32".into()];
                 let mut single_c = c_init.clone();
                 let mut single_gmem = GlobalMem {
                     a: &a_buf,
@@ -1005,13 +1015,23 @@ mod tests {
                     virtual_stores: None,
                 };
                 assert!(
-                    run_cta(&parse_ptx_body(&single_mut), (0, 0), (1, 1), &meta, &mut single_gmem)
-                        .is_err(),
+                    run_cta(&single_prog, (0, 0), (1, 1), &meta, &mut single_gmem).is_err(),
                     "single-site bar.sync 0, 32 mutation must fail barrier participation check"
                 );
 
-                let all_mut = p90.replace("bar.sync 0;", "bar.sync 0, 32;");
-                assert_ne!(all_mut, single_mut);
+                let mut all_prog = ParsedPtx {
+                    instrs: prog.instrs.clone(),
+                    labels: prog.labels.clone(),
+                };
+                let mut bar_count = 0usize;
+                for ins in &mut all_prog.instrs {
+                    if ins.op == "bar.sync" {
+                        let id = ins.args[0].clone();
+                        ins.args = vec![id, "32".into()];
+                        bar_count += 1;
+                    }
+                }
+                assert!(bar_count >= 2, "expected at least two bar.sync instructions");
                 let mut mutated_c = c_init.clone();
                 let mut mutated_gmem = GlobalMem {
                     a: &a_buf,
@@ -1023,8 +1043,7 @@ mod tests {
                     virtual_loads: None,
                     virtual_stores: None,
                 };
-                run_cta(&parse_ptx_body(&all_mut), (0, 0), (1, 1), &meta, &mut mutated_gmem)
-                    .unwrap();
+                run_cta(&all_prog, (0, 0), (1, 1), &meta, &mut mutated_gmem).unwrap();
                 assert_ne!(
                     mutated_c, c_out,
                     "under-counted bar.sync 0, 32 mutation must not match exact partial-tile output"
@@ -1137,7 +1156,11 @@ mod tests {
                 if threads.iter().all(|t| t.pc == loop_k_end_pc) {
                     break;
                 }
-                assert!(threads.iter().all(|t| t.barrier_wait == Some((0, None))));
+                assert!(
+                    threads
+                        .iter()
+                        .all(|t| matches!(t.barrier_wait, Some((0, None | Some(256)))))
+                );
                 for t in &mut threads {
                     t.barrier_wait = None;
                 }
@@ -1147,7 +1170,10 @@ mod tests {
                         step_thread(&prog, t, &meta_bytes, &mut smem, &mut gmem);
                     }
                 }
-                if threads.iter().all(|t| t.barrier_wait == Some((0, None))) {
+                if threads
+                    .iter()
+                    .all(|t| matches!(t.barrier_wait, Some((0, None | Some(256)))))
+                {
                     for t in &mut threads {
                         t.barrier_wait = None;
                         while t.pc != loop_k_pc && t.pc != loop_k_end_pc {

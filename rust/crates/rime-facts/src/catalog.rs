@@ -283,6 +283,198 @@ impl TargetSpec {
             && self.host_links == other.host_links
     }
 
+    /// Deterministic BLAKE3 digest across all 19 semantic target fields (excluding provenance
+    /// metadata so identical hardware specs share one canonical key across processes).
+    pub fn semantic_key_digest(&self) -> [u8; 32] {
+        fn update_str(h: &mut blake3::Hasher, s: &str) {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        fn update_opt_str(h: &mut blake3::Hasher, s: Option<&str>) {
+            match s {
+                None => {
+                    h.update(&[0u8]);
+                }
+                Some(v) => {
+                    h.update(&[1u8]);
+                    update_str(h, v);
+                }
+            }
+        }
+        fn update_opt_i64(h: &mut blake3::Hasher, v: Option<i64>) {
+            match v {
+                None => {
+                    h.update(&[0u8]);
+                }
+                Some(x) => {
+                    h.update(&[1u8]);
+                    h.update(&x.to_le_bytes());
+                }
+            }
+        }
+        fn update_f64(h: &mut blake3::Hasher, v: f64) {
+            let bits = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+            h.update(&bits.to_le_bytes());
+        }
+        fn update_opt_f64(h: &mut blake3::Hasher, v: Option<f64>) {
+            match v {
+                None => {
+                    h.update(&[0u8]);
+                }
+                Some(x) => {
+                    h.update(&[1u8]);
+                    update_f64(h, x);
+                }
+            }
+        }
+        fn update_opt_pair(h: &mut blake3::Hasher, v: Option<(f64, f64)>) {
+            match v {
+                None => {
+                    h.update(&[0u8]);
+                }
+                Some((a, b)) => {
+                    h.update(&[1u8]);
+                    update_f64(h, a);
+                    update_f64(h, b);
+                }
+            }
+        }
+
+        let mut h = blake3::Hasher::new();
+        h.update(b"dew.facts.target_spec.v1\0");
+        update_str(&mut h, &self.generation);
+        update_str(&mut h, &self.device_kind);
+        update_opt_i64(&mut h, self.shared_limit);
+
+        h.update(&(self.dense_peaks.len() as u64).to_le_bytes());
+        for (part, modes) in &self.dense_peaks {
+            update_str(&mut h, part);
+            h.update(&(modes.len() as u64).to_le_bytes());
+            for (mode, &rate) in modes {
+                update_str(&mut h, mode);
+                update_f64(&mut h, rate);
+            }
+        }
+
+        h.update(&(self.aliases.len() as u64).to_le_bytes());
+        for alias in &self.aliases {
+            update_str(&mut h, alias);
+        }
+
+        update_opt_i64(&mut h, self.multiprocessors.map(|n| i64::from(n.get())));
+        update_opt_f64(&mut h, self.clock_hz);
+        update_opt_f64(&mut h, self.memory_bandwidth);
+        update_opt_i64(&mut h, self.memory);
+        update_opt_i64(&mut h, self.l2_bytes);
+        update_opt_i64(&mut h, self.l2_partitions);
+
+        h.update(&(self.measured.len() as u64).to_le_bytes());
+        for (part, m) in &self.measured {
+            update_str(&mut h, part);
+            update_opt_f64(&mut h, m.fixed);
+            update_opt_f64(&mut h, m.bytes_per_second);
+            update_opt_f64(&mut h, m.launch);
+            update_opt_f64(&mut h, m.handoff);
+            update_opt_f64(&mut h, m.loaded_clock);
+            update_opt_f64(&mut h, m.l2_bytes_per_second);
+            update_opt_pair(&mut h, m.copy);
+            h.update(&[u8::from(m.summed_walks)]);
+        }
+
+        h.update(&(self.clocked.len() as u64).to_le_bytes());
+        for (part, c) in &self.clocked {
+            update_str(&mut h, part);
+            update_opt_f64(&mut h, c.step);
+            update_opt_f64(&mut h, c.kernel_step);
+            update_opt_pair(&mut h, c.product);
+            update_opt_f64(&mut h, c.barrier);
+            update_opt_pair(&mut h, c.copy);
+            update_opt_pair(&mut h, c.mma);
+            update_opt_f64(&mut h, c.fence);
+            update_opt_pair(&mut h, c.store);
+            update_opt_pair(&mut h, c.store_reduce);
+            update_opt_pair(&mut h, c.gather);
+        }
+
+        h.update(&[
+            u8::from(self.int8_triton_gemm),
+            u8::from(self.triton_gemm_fusions),
+            u8::from(self.dot_merger),
+        ]);
+        update_opt_f64(&mut h, self.vmem_rate);
+        update_opt_str(&mut h, self.compile_topology.as_deref());
+
+        h.update(&(self.host_links.len() as u64).to_le_bytes());
+        for (part, &rate) in &self.host_links {
+            update_str(&mut h, part);
+            update_f64(&mut h, rate);
+        }
+
+        *h.finalize().as_bytes()
+    }
+
+    /// Canonical cross-process string key covering all 19 semantic target fields.
+    pub fn semantic_key(&self) -> String {
+        let digest = self.semantic_key_digest();
+        let mut hex = String::with_capacity(7 + 64);
+        hex.push_str("target:");
+        for b in digest {
+            const LUT: &[u8; 16] = b"0123456789abcdef";
+            hex.push(char::from(LUT[(b >> 4) as usize]));
+            hex.push(char::from(LUT[(b & 0x0f) as usize]));
+        }
+        hex
+    }
+
+    /// Drops provenance entries invalidated when `changed_field` is replaced on this target while
+    /// retaining all unaffected hardware fact attributions.
+    pub fn invalidate_provenance_for(&mut self, changed_field: &str) {
+        if matches!(changed_field, "generation" | "device_kind") {
+            self.provenance.clear();
+            return;
+        }
+        self.provenance.retain(|entry| {
+            let f = entry.field.as_str();
+            let invalidated = match changed_field {
+                "shared_limit" => matches!(
+                    f,
+                    "shared_limit" | "smemPerSM" | "smemPerCtaMax" | "smemReservedPerCta"
+                ),
+                "dense_peaks" => {
+                    f == "dense_peaks"
+                        || f.starts_with("dense_peaks.")
+                        || f.starts_with("tensor.")
+                }
+                "multiprocessors" => matches!(f, "multiprocessors" | "sms"),
+                "clock_hz" => {
+                    matches!(f, "clock_hz" | "clockMHz")
+                        || f.starts_with("clocked.")
+                        || f.starts_with("clocks.")
+                }
+                "memory_bandwidth" => matches!(
+                    f,
+                    "memory_bandwidth" | "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec"
+                ),
+                "memory" => f == "memory",
+                "l2_bytes" => matches!(f, "l2_bytes" | "mem.l2Bytes"),
+                "l2_partitions" => matches!(f, "l2_partitions" | "mem.l2Partitions"),
+                "measured" => {
+                    f == "measured"
+                        || f.starts_with("measured.")
+                        || f.starts_with("launch.")
+                        || matches!(f, "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec")
+                }
+                "clocked" => {
+                    f == "clocked" || f.starts_with("clocked.") || f.starts_with("clocks.")
+                }
+                "vmem_rate" => f == "vmem_rate",
+                "host_links" => f == "host_links" || f.starts_with("host_links."),
+                _ => false,
+            };
+            !invalidated
+        });
+    }
+
     pub fn is_tpu(&self) -> bool {
         is_tpu_kind(&self.device_kind)
     }

@@ -1403,7 +1403,8 @@ class Displayed:
 
 def test_a_rung_key_states_its_modules_configuration_not_their_display():
     """Equal settings share a record. A changed value, precision or forced route must search separately."""
-    from dew.nn.kernels.generation import chosen, run_precision
+    from dew.nn.kernels.generation import assumed, chosen, run_precision
+    from dew.nn.kernels.targets import TARGETS
     from dew.nn.numerics import MXFP8, NVFP4, Numerics
     from dew.training.rungs import rung_key
 
@@ -1431,6 +1432,14 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
     assert zeros is not None and zeros == key(Displayed(4, held=jnp.zeros(2))) != ones
     first, second = (key(Displayed(4, held=jax.random.key(seed))) for seed in (0, 1))
     assert first is not None and first == key(Displayed(4, held=jax.random.key(0))) != second
+
+    h100_full = TARGETS["sm90"]
+    h100_114 = h100_full.replace(multiprocessors=114)
+    with assumed(h100_full):
+        key_full = key(Displayed(4))
+    with assumed(h100_114):
+        key_114 = key(Displayed(4))
+    assert key_full is not None and key_114 is not None and key_full["program"] != key_114["program"]
 
 
 HELD_KEY = """
