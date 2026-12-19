@@ -621,10 +621,10 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
 
     # Hooked, admitted only where the launch each item runs takes it (`together`), as it decides, unreported
     # (`grouped_matmul.takes_launch`: the call counted where it runs alone).
-    call, whole, route = routed(lhs, sizes, table, *cotangents, interpret=False)
-    if epilogue is not None and not (route and grouped_matmul.takes_launch(
-            *call, product=product, whole=whole, selected=route)):
-        raise _matrix_refused()
+    if epilogue is not None:
+        call, whole, route = routed(lhs, sizes, table, *cotangents, interpret=False)
+        if not (route and grouped_matmul.takes_launch(*call, product=product, whole=whole, selected=route)):
+            raise _matrix_refused()
 
     def together(lhs, sizes, table, *cotangents, interpret):
         # Mosaic GPU's launch refusing the cotangents side by side, or another route chosen, runs them apart

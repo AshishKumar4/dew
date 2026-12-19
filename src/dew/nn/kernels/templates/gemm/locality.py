@@ -780,8 +780,8 @@ def _alike(first, other) -> bool:
     """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
     every tile: the same binding (a hook declared local, or one domain's), or restrictions each computed by a
     cell (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are
-    one (`_same_closed`: its equations and every constant they capture), so any tile of either is that
-    cell's map."""
+    one (`tuning_evidence.fingerprint`'s structural walk: every equation, its parameters and context, every
+    nested program, each captured constant by `_unread`), so any tile of either is that cell's map."""
     if other is first:
         return True
     cells = []
@@ -799,25 +799,23 @@ def _alike(first, other) -> bool:
 
         closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
         cells.append(((rule.axes, rule.unit, tuple(shape.dtype for shape in shapes)), closed))
+    from dew.nn.kernels.tuning_evidence import fingerprint
+
     (context, closed), (other_context, other_closed) = cells
-    return context == other_context and _same_closed(closed, other_closed)
+    return context == other_context and (fingerprint(closed, held=_unread)
+                                         == fingerprint(other_closed, held=_unread))
 
 
-def _same_closed(closed, other) -> bool:
-    """Whether two closed programs are one: their equations alike and each constant they capture the same
-    value, the same array or host values equal (a device array not the same one counts as differing: none
-    is read back to compare)."""
-    def same(constant, other_constant) -> bool:
-        if constant is other_constant:
-            return True
-        if isinstance(constant, jax.Array) or isinstance(other_constant, jax.Array):
-            return False
-        return (np.shape(constant) == np.shape(other_constant)
-                and np.asarray(constant).dtype == np.asarray(other_constant).dtype
-                and bool(np.array_equal(constant, other_constant)))
-
-    return (str(closed.jaxpr) == str(other.jaxpr) and len(closed.consts) == len(other.consts)
-            and all(same(*pair) for pair in zip(closed.consts, other.consts, strict=True)))
+def _unread(constant) -> tuple:
+    """A captured constant's part of a program's fingerprint (`_alike`'s), none read back from a device: a
+    device array by its identity (another array differs, whatever it holds), a traced value by its type, a
+    host value by its bits (a signed zero apart from its other)."""
+    if isinstance(constant, jax.core.Tracer):
+        return "traced", constant.shape, str(constant.dtype)
+    if isinstance(constant, jax.Array):
+        return "device", id(constant), constant.shape, str(constant.dtype)
+    value = np.asarray(constant)
+    return "host", value.shape, str(value.dtype), np.ascontiguousarray(value).tobytes()
 
 
 def _restricts_whole(epilogue) -> bool:
