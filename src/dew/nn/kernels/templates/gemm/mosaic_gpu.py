@@ -1169,8 +1169,8 @@ class _StagedSides:
     def __init__(self, family: mosaic.Family, sides: tuple, width: int, read: int | None, *, origins: dict,
                  group, wg):
         plan = side_plan(family, width, read, tuple(side_axes for _, side_axes, _, _ in sides))
-        self.family, self.sides, self.plan, self.origins, self.group, self.wg = (family, sides, plan, origins,
-                                                                                 group, wg)
+        self.family, self.sides, self.plan, self.width = family, sides, plan, width
+        self.origins, self.group, self.wg = origins, group, wg
         self.chunked = tuple(side for side, chunked in zip(sides, plan.chunked, strict=True) if chunked)
         self.whole = tuple(side for side, chunked in zip(sides, plan.chunked, strict=True) if not chunked)
         self.slots = _staged_slots(self.chunked[0]) if self.chunked else 1
@@ -1209,15 +1209,15 @@ class _StagedSides:
     def _slot(self, start) -> jax.Array | int | None:
         return start // self.plan.staged % self.slots if self.slots > 1 else None
 
-    def taken(self, start, width: int) -> None:
+    def taken(self, start) -> None:
         """The chunk from column `start`'s side tiles awaited: in two slots, the next chunk's copies issued
         into the other first (its last reader, two chunks back, past its stores); in one, its own issued
         here; at the first chunk, its whole sides' too."""
         if not self.chunked:
             return
         ahead = start + self.plan.staged
-        if self.slots > 1 and (not isinstance(ahead, int) or ahead < width):
-            self._copies(ahead, issued=ahead < width)
+        if self.slots > 1 and (not isinstance(ahead, int) or ahead < self.width):
+            self._copies(ahead, issued=ahead < self.width)
         self._copies(start, issued=self.slots == 1)()
         if self.first is None:
             return
@@ -1287,7 +1287,7 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     def finish(start, chunk: tuple, nonfinite_seen):
         # A chunk's side tiles (`_StagedSides.taken`), its epilogue and each output's store at the chunk's
         # columns from `start`, the chunk's non-finite entries flagged beside the rest's.
-        staged.taken(start, width)
+        staged.taken(start)
         # The epilogue and each output's store in the accumulator's layout: a form's write reads it (a
         # packed output's pairs, `quantized.paired`).
         with quantized.epilogue_layout(layout):
