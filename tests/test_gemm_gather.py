@@ -826,6 +826,52 @@ def test_a_grouped_products_price_stores_the_unrouted_tile_its_padded_table_lays
     assert walk is not None and walk.stores * routed == walk.output * (routed + unrouted), (walk, routed)
 
 
+def test_an_amperes_shifted_last_windows_issue_every_share_holding_their_groups_rows():
+    """An A100's grouped product of 136 rows in groups of 68, 56 and 12 (64 to 64) at a 128-row tile of two
+    consumers, 64 rows each: its loads may not read past its rows (cp.async's, `mosaic_gpu.windowed`), so
+    its second and third groups' tiles read their window shifted back within them (`row_tiles.windows`),
+    where both consumers hold rows of the second and the second consumer the third's: its launch states the
+    five shares that issue products as its schedule places them, where its census read the windows before
+    the shift and counted four (row 17903's review)."""
+    bf16, depth, width = jnp.bfloat16, 64, 64
+    counts = np.asarray([68, 56, 12], np.int32)
+    tile = tiling.Tiles(128, 64, 32, 3, 1, warpgroups=2, family="mma.sync")
+    shapes = (jax.ShapeDtypeStruct((136, depth), bf16), jax.ShapeDtypeStruct((3, depth, width), bf16))
+    flops, _ = _stated_work(lambda x, w: gemm.gemm(x, w, counts, out_dtype=bf16), shapes, "sm80", tile)
+    assert flops == 2 * 5 * 64 * depth * width, flops
+
+
+@pytest.mark.parametrize(("generation_name", "tile", "cells"), [
+    ("sm80", tiling.Tiles(64, 64, 32, 3, 1, warpgroups=1, family="mma.sync"), ((120, 8), (64, 64))),
+    ("sm100", tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05"), ((64, 64), (3, 3))),
+], ids=["an A100's last window past its table", "a B200's decode rows' live rungs"])
+def test_a_scattered_products_statement_reads_the_rows_its_loads_reach(generation_name, tile, cells):
+    """A scattered grouped product (64 to 64) of 128 rows' slots states the rows its loads reach: an A100's
+    groups of 120 and 8 at 64-row tiles read their last window through the rows its launch lays past its
+    table's 128 (`mosaic_gpu._walked_rows`' extent, cp.async's loads reading them unpredicated), 56 rows
+    more than groups of 64 and 64 read; a B200's decode step of two groups of 3 rows at one CTA's 128-row
+    tile reads their live rows' least rung alone (`mosaic_gpu.reads_live_rows`, 8 rows), 120 fewer than
+    groups of 64 and 64 read. Their statements apart by those rows' bytes alone, where the census clipped
+    its windows at the table's rows and read every tile's window whole (row 17903's review)."""
+    bf16, depth, width = jnp.bfloat16, 64, 64
+    stated = {}
+    for counts in cells:
+        counts = np.asarray(counts, np.int32)
+
+        def down(x, w, slots, counts=counts):
+            return gemm.gemm(x, w, counts, out_dtype=bf16, scatter=slots)
+
+        shapes = (jax.ShapeDtypeStruct((int(counts.sum()), depth), bf16),
+                  jax.ShapeDtypeStruct((2, depth, width), bf16),
+                  jax.ShapeDtypeStruct((int(counts.sum()),), jnp.int32))
+        stated[tuple(counts)] = _stated_work(down, shapes, generation_name, tile)[1]
+    with generation.assumed(generation_name):
+        unit = row_tiles.row_unit(pricing.family_of(tile, bf16, generation.gpu_target()), bf16)
+    more, less = stated.values()
+    rows = row_tiles.row_extent(128, tile.block_m, unit) - 128 if generation_name == "sm80" else 120
+    assert more - less == rows * depth * 2, (stated, unit)
+
+
 @pytest.mark.parametrize("joined", [False, True], ids=["its rows", "its rows and joined rows"])
 def test_a_pairs_last_routed_tile_states_its_whole_window_read(joined):
     """A B200 pair's grouped product (256-row tiles, 1024 to 1024) in a 16384-row buffer, 32 experts of a
