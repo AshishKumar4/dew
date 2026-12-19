@@ -2876,7 +2876,7 @@ impl PyTargetHandle {
         let s = self.priced.spec();
         let deps = PyList::empty(py);
         for dep in self.provenance_deps.iter() {
-            deps.append(dep.as_str())?;
+            deps.append(dep.as_str().as_ref())?;
         }
         let items: Vec<Py<PyAny>> = vec![
             s.generation.as_str().into_pyobject(py)?.into_any().unbind(),

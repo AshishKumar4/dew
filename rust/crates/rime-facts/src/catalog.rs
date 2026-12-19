@@ -4,6 +4,7 @@
 //! 3. `Measured` + `Clocked` + `DeploymentTelemetry` (part-specific telemetry, peaks, host links),
 //! 4. Target-qualified `FactProvenance` (native driver captures vs documented vs borrowed rows).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::OnceLock;
@@ -228,7 +229,7 @@ pub struct Clocked {
 
 /// Exact leaf `TargetSpec` dependency (or source-only catalog observation) that a
 /// [`FactProvenance`] row attests to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProvenanceDep {
     /// Source-only catalog observation not projected into a mutable `TargetSpec` leaf;
     /// invalidated only when `generation` or `device_kind` changes.
@@ -241,8 +242,11 @@ pub enum ProvenanceDep {
     L2Bytes,
     L2Partitions,
     DensePeaks,
+    DensePeaksDevice(String),
+    DensePeaksEntry(String, String),
     VmemRate,
     HostLinks,
+    HostLinkEntry(String),
     CompileTopology,
     Aliases,
     Int8TritonGemm,
@@ -273,49 +277,86 @@ pub enum ProvenanceDep {
 }
 
 impl ProvenanceDep {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> Cow<'static, str> {
         match self {
-            Self::CatalogSource => "catalog_source",
-            Self::ClockHz => "clock_hz",
-            Self::MemoryBandwidth => "memory_bandwidth",
-            Self::Memory => "memory",
-            Self::Multiprocessors => "multiprocessors",
-            Self::SharedLimit => "shared_limit",
-            Self::L2Bytes => "l2_bytes",
-            Self::L2Partitions => "l2_partitions",
-            Self::DensePeaks => "dense_peaks",
-            Self::VmemRate => "vmem_rate",
-            Self::HostLinks => "host_links",
-            Self::CompileTopology => "compile_topology",
-            Self::Aliases => "aliases",
-            Self::Int8TritonGemm => "int8_triton_gemm",
-            Self::TritonGemmFusions => "triton_gemm_fusions",
-            Self::DotMerger => "dot_merger",
-            Self::MeasuredAll => "measured",
-            Self::MeasuredFixed => "measured.fixed",
-            Self::MeasuredBytesPerSecond => "measured.bytes_per_second",
-            Self::MeasuredLaunch => "measured.launch",
-            Self::MeasuredHandoff => "measured.handoff",
-            Self::MeasuredLoadedClock => "measured.loaded_clock",
-            Self::MeasuredL2BytesPerSecond => "measured.l2_bytes_per_second",
-            Self::MeasuredCopy => "measured.copy",
-            Self::MeasuredSummedWalks => "measured.summed_walks",
-            Self::ClockedAll => "clocked",
-            Self::ClockedStep => "clocked.step",
-            Self::ClockedKernelStep => "clocked.kernel_step",
-            Self::ClockedProduct => "clocked.product",
-            Self::ClockedBarrier => "clocked.barrier",
-            Self::ClockedCopy => "clocked.copy",
-            Self::ClockedMma => "clocked.mma",
-            Self::ClockedFence => "clocked.fence",
-            Self::ClockedStore => "clocked.store",
-            Self::ClockedStoreReduce => "clocked.store_reduce",
-            Self::ClockedGather => "clocked.gather",
-            Self::ClockedGatherScaledByClock => "clocked.gather_scaled_by_clock",
+            Self::CatalogSource => Cow::Borrowed("catalog_source"),
+            Self::ClockHz => Cow::Borrowed("clock_hz"),
+            Self::MemoryBandwidth => Cow::Borrowed("memory_bandwidth"),
+            Self::Memory => Cow::Borrowed("memory"),
+            Self::Multiprocessors => Cow::Borrowed("multiprocessors"),
+            Self::SharedLimit => Cow::Borrowed("shared_limit"),
+            Self::L2Bytes => Cow::Borrowed("l2_bytes"),
+            Self::L2Partitions => Cow::Borrowed("l2_partitions"),
+            Self::DensePeaks => Cow::Borrowed("dense_peaks"),
+            Self::DensePeaksDevice(dev) => Cow::Owned(format!("dense_peaks.{dev}")),
+            Self::DensePeaksEntry(dev, dtype) => Cow::Owned(format!("dense_peaks.{dev}.{dtype}")),
+            Self::VmemRate => Cow::Borrowed("vmem_rate"),
+            Self::HostLinks => Cow::Borrowed("host_links"),
+            Self::HostLinkEntry(dev) => Cow::Owned(format!("host_links.{dev}")),
+            Self::CompileTopology => Cow::Borrowed("compile_topology"),
+            Self::Aliases => Cow::Borrowed("aliases"),
+            Self::Int8TritonGemm => Cow::Borrowed("int8_triton_gemm"),
+            Self::TritonGemmFusions => Cow::Borrowed("triton_gemm_fusions"),
+            Self::DotMerger => Cow::Borrowed("dot_merger"),
+            Self::MeasuredAll => Cow::Borrowed("measured"),
+            Self::MeasuredFixed => Cow::Borrowed("measured.fixed"),
+            Self::MeasuredBytesPerSecond => Cow::Borrowed("measured.bytes_per_second"),
+            Self::MeasuredLaunch => Cow::Borrowed("measured.launch"),
+            Self::MeasuredHandoff => Cow::Borrowed("measured.handoff"),
+            Self::MeasuredLoadedClock => Cow::Borrowed("measured.loaded_clock"),
+            Self::MeasuredL2BytesPerSecond => Cow::Borrowed("measured.l2_bytes_per_second"),
+            Self::MeasuredCopy => Cow::Borrowed("measured.copy"),
+            Self::MeasuredSummedWalks => Cow::Borrowed("measured.summed_walks"),
+            Self::ClockedAll => Cow::Borrowed("clocked"),
+            Self::ClockedStep => Cow::Borrowed("clocked.step"),
+            Self::ClockedKernelStep => Cow::Borrowed("clocked.kernel_step"),
+            Self::ClockedProduct => Cow::Borrowed("clocked.product"),
+            Self::ClockedBarrier => Cow::Borrowed("clocked.barrier"),
+            Self::ClockedCopy => Cow::Borrowed("clocked.copy"),
+            Self::ClockedMma => Cow::Borrowed("clocked.mma"),
+            Self::ClockedFence => Cow::Borrowed("clocked.fence"),
+            Self::ClockedStore => Cow::Borrowed("clocked.store"),
+            Self::ClockedStoreReduce => Cow::Borrowed("clocked.store_reduce"),
+            Self::ClockedGather => Cow::Borrowed("clocked.gather"),
+            Self::ClockedGatherScaledByClock => Cow::Borrowed("clocked.gather_scaled_by_clock"),
         }
     }
 
+    fn parse_qualified_map_dep(raw: &str) -> Result<Option<Self>, FactsError> {
+        if let Some(key) = raw.strip_prefix("host_links.") {
+            if key.is_empty() {
+                return Err(FactsError::InvalidJson(format!(
+                    "empty host_links entry key in provenance dependency {raw:?}"
+                )));
+            }
+            return Ok(Some(Self::HostLinkEntry(key.to_string())));
+        }
+        if let Some(rest) = raw.strip_prefix("dense_peaks.") {
+            if rest.is_empty() {
+                return Err(FactsError::InvalidJson(format!(
+                    "empty dense_peaks entry key in provenance dependency {raw:?}"
+                )));
+            }
+            if let Some((dev, dtype)) = rest.split_once('.') {
+                if dev.is_empty() || dtype.is_empty() || dtype.contains('.') {
+                    return Err(FactsError::InvalidJson(format!(
+                        "invalid dense_peaks entry path {raw:?}"
+                    )));
+                }
+                return Ok(Some(Self::DensePeaksEntry(
+                    dev.to_string(),
+                    dtype.to_string(),
+                )));
+            }
+            return Ok(Some(Self::DensePeaksDevice(rest.to_string())));
+        }
+        Ok(None)
+    }
+
     pub fn parse_exact(raw: &str) -> Result<Self, FactsError> {
+        if let Some(mapped) = Self::parse_qualified_map_dep(raw)? {
+            return Ok(mapped);
+        }
         match raw {
             "catalog_source" => Ok(Self::CatalogSource),
             "clock_hz" => Ok(Self::ClockHz),
@@ -364,6 +405,9 @@ impl ProvenanceDep {
     /// `provenance_deps` is omitted. Rejects unrecognized fields rather than silently binding
     /// them as `CatalogSource`.
     pub fn infer_for_custom_field(field: &str) -> Result<Self, FactsError> {
+        if let Some(mapped) = Self::parse_qualified_map_dep(field)? {
+            return Ok(mapped);
+        }
         match field {
             "clock_hz" | "clockMHz" => Ok(Self::ClockHz),
             "memory_bandwidth" | "mem.dramBytesPerSec" => Ok(Self::MemoryBandwidth),
@@ -400,8 +444,6 @@ impl ProvenanceDep {
             "clocked.store" | "clocks.store" => Ok(Self::ClockedStore),
             "clocked.store_reduce" | "clocks.store_reduce" => Ok(Self::ClockedStoreReduce),
             "clocked.gather" | "clocks.gather" => Ok(Self::ClockedGather),
-            f if f.starts_with("dense_peaks.") => Ok(Self::DensePeaks),
-            f if f.starts_with("host_links.") => Ok(Self::HostLinks),
             f if pinned_row_unit(f).is_some() => Ok(Self::CatalogSource),
             other => Err(FactsError::InvalidJson(format!(
                 "unrecognized provenance field {other:?}; pass explicit provenance_deps"
@@ -648,8 +690,18 @@ impl TargetSpec {
                 ProvenanceDep::L2Bytes => self.l2_bytes == old.l2_bytes,
                 ProvenanceDep::L2Partitions => self.l2_partitions == old.l2_partitions,
                 ProvenanceDep::DensePeaks => self.dense_peaks == old.dense_peaks,
+                ProvenanceDep::DensePeaksDevice(ref dev) => {
+                    self.dense_peaks.get(dev) == old.dense_peaks.get(dev)
+                }
+                ProvenanceDep::DensePeaksEntry(ref dev, ref dtype) => {
+                    self.dense_peaks.get(dev).and_then(|m| m.get(dtype))
+                        == old.dense_peaks.get(dev).and_then(|m| m.get(dtype))
+                }
                 ProvenanceDep::VmemRate => self.vmem_rate == old.vmem_rate,
                 ProvenanceDep::HostLinks => self.host_links == old.host_links,
+                ProvenanceDep::HostLinkEntry(ref dev) => {
+                    self.host_links.get(dev) == old.host_links.get(dev)
+                }
                 ProvenanceDep::CompileTopology => self.compile_topology == old.compile_topology,
                 ProvenanceDep::Aliases => self.aliases == old.aliases,
                 ProvenanceDep::Int8TritonGemm => self.int8_triton_gemm == old.int8_triton_gemm,
@@ -1368,10 +1420,22 @@ fn pinned_row_unit(name: &str) -> Option<UnitKind> {
 
 fn provenance_from_facts(
     facts: &NvgpuLeanFacts,
-    subject: &str,
-    clock_mhz_dep: ProvenanceDep,
-    l2_partitions_projected: bool,
+    spec: &TargetSpec,
 ) -> (Vec<FactProvenance>, Vec<ProvenanceDep>) {
+    let pinned_clock_hz = facts.clock_mhz.map(|mhz| mhz * 1e6);
+    let clock_mhz_dep = match pinned_clock_hz {
+        Some(hz) if spec.clock_hz == Some(hz) => ProvenanceDep::ClockHz,
+        Some(hz) if spec.part().and_then(|m| m.loaded_clock) == Some(hz) => {
+            ProvenanceDep::MeasuredLoadedClock
+        }
+        _ => ProvenanceDep::CatalogSource,
+    };
+    let sms_projected = facts.sms.is_some() && spec.multiprocessors == facts.sms;
+    let smem_projected = facts.smem_per_cta_max.is_some() && spec.shared_limit == facts.smem_per_cta_max;
+    let bw_projected = facts.dram_bytes_per_sec.is_some() && spec.memory_bandwidth == facts.dram_bytes_per_sec;
+    let l2_bytes_projected = facts.l2_bytes.is_some() && spec.l2_bytes == facts.l2_bytes;
+    let l2_parts_projected = facts.l2_partitions.is_some() && spec.l2_partitions == facts.l2_partitions;
+
     let mut out = Vec::new();
     let mut deps = Vec::new();
     for row in &facts.rows {
@@ -1379,18 +1443,18 @@ fn provenance_from_facts(
             continue;
         };
         let dep = match row.name.as_str() {
-            "clockMHz" => clock_mhz_dep,
-            "sms" => ProvenanceDep::Multiprocessors,
-            "smemPerCtaMax" => ProvenanceDep::SharedLimit,
-            "mem.dramBytesPerSec" => ProvenanceDep::MemoryBandwidth,
-            "mem.l2Bytes" => ProvenanceDep::L2Bytes,
-            "mem.l2Partitions" if l2_partitions_projected => ProvenanceDep::L2Partitions,
+            "clockMHz" => clock_mhz_dep.clone(),
+            "sms" if sms_projected => ProvenanceDep::Multiprocessors,
+            "smemPerCtaMax" if smem_projected => ProvenanceDep::SharedLimit,
+            "mem.dramBytesPerSec" if bw_projected => ProvenanceDep::MemoryBandwidth,
+            "mem.l2Bytes" if l2_bytes_projected => ProvenanceDep::L2Bytes,
+            "mem.l2Partitions" if l2_parts_projected => ProvenanceDep::L2Partitions,
             _ => ProvenanceDep::CatalogSource,
         };
         let sku = row
             .measured_on
             .as_deref()
-            .unwrap_or(subject)
+            .unwrap_or(&spec.device_kind)
             .to_string();
         let src = if row.source_loc.is_empty() {
             row.source_ref.clone()
@@ -1792,23 +1856,24 @@ fn build_sku_from_pinned_facts(
         _ => {}
     }
 
-    // Bind pinned-facts provenance rows directly to the leaves where their values were projected.
-    let clock_mhz_dep = match sku.as_str() {
-        "rtxpro6000" => ProvenanceDep::MeasuredLoadedClock,
-        "h100" => ProvenanceDep::CatalogSource,
-        _ => ProvenanceDep::ClockHz,
-    };
-    let (mut provenance, mut provenance_deps) = provenance_from_facts(
-        facts,
-        &spec.device_kind,
-        clock_mhz_dep,
-        spec.l2_partitions.is_some(),
-    );
+    // Bind pinned-facts provenance rows directly to the leaves whose final values match them.
+    let (mut provenance, mut provenance_deps) = provenance_from_facts(facts, &spec);
     let mut push_bound = |entry: FactProvenance, dep: ProvenanceDep| {
         provenance.push(entry);
         provenance_deps.push(dep);
     };
-    if sku == "b300" {
+    if sku == "b200" {
+        push_bound(
+            prov(
+                "l2_bytes",
+                ProvenanceKind::Measured,
+                "NVIDIA B200",
+                UnitKind::Bytes,
+                "NVIDIA B200 driver L2 capacity capture (132,644,864 B)",
+            ),
+            ProvenanceDep::L2Bytes,
+        );
+    } else if sku == "b300" {
         push_bound(
             prov(
                 "memory",
@@ -2409,8 +2474,33 @@ mod tests {
         assert!(!has(&gather_changed, "clocked.gather"));
         assert!(has(&gather_changed, "clockMHz"));
 
-        // Custom unrecognized provenance fields are refused when deps are omitted.
+        // B200 documented mem.l2Bytes (132,120,576) differs from driver-captured l2_bytes
+        // (132,644,864) -> overriding l2_bytes drops driver l2_bytes and keeps CatalogSource
+        // mem.l2Bytes; on B300 where mem.l2Bytes IS projected, overriding l2_bytes drops it.
+        let b200 = target_with_deps_by_generation("sm100").unwrap();
+        let mut b200_l2 = b200.spec.clone();
+        let mut b200_deps = b200.provenance_deps.clone();
+        b200_l2.l2_bytes = Some(100_000_000);
+        b200_l2.retain_valid_provenance(&mut b200_deps, &b200.spec);
+        assert!(!has(&b200_l2, "l2_bytes"));
+        assert!(has(&b200_l2, "mem.l2Bytes"));
+
+        let mut b300_l2 = b300.spec.clone();
+        let mut b300_l2_deps = b300.provenance_deps.clone();
+        b300_l2.l2_bytes = Some(100_000_000);
+        b300_l2.retain_valid_provenance(&mut b300_l2_deps, &b300.spec);
+        assert!(!has(&b300_l2, "mem.l2Bytes"));
+        assert!(has(&b300_l2, "memory"));
+
+        // Custom unrecognized provenance fields are refused when deps are omitted, while
+        // qualified map entries track their referenced keys independently.
         assert!(ProvenanceDep::infer_for_custom_field("clocked.store").is_ok());
         assert!(ProvenanceDep::infer_for_custom_field("unknown.custom_metric").is_err());
+        assert!(ProvenanceDep::parse_exact("host_links.").is_err());
+        assert!(ProvenanceDep::parse_exact("dense_peaks.DevA.bf16.extra").is_err());
+        let hl_dep = ProvenanceDep::infer_for_custom_field("host_links.DevA").unwrap();
+        assert_eq!(ProvenanceDep::parse_exact(&hl_dep.as_str()).unwrap(), hl_dep);
+        let dp_dep = ProvenanceDep::infer_for_custom_field("dense_peaks.DevA.bf16").unwrap();
+        assert_eq!(ProvenanceDep::parse_exact(&dp_dep.as_str()).unwrap(), dp_dep);
     }
 }

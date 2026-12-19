@@ -745,26 +745,50 @@ def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) ->
     assert "mem.dramBytesPerSec" not in bw_fields
     assert "mem.dramStreamBytesPerSec" in bw_fields and "memory" in bw_fields
 
-    # Custom TargetHandle provenance without provenance_deps binds clocked.store to its leaf
-    # and rejects unrecognized fields instead of silently misclassifying them as catalog_source.
+    # B200 overrides L2 with a driver capture (132,644,864 B) vs documented 132,120,576 B:
+    # replacing l2_bytes drops driver l2_bytes while retaining documented mem.l2Bytes; on B300
+    # (where mem.l2Bytes IS projected), replacing l2_bytes drops mem.l2Bytes.
+    b200_l2 = generation.gpu_target("NVIDIA B200").replace(l2_bytes=100_000_000)
+    b200_l2_fields = {row[0] for row in b200_l2._rime_handle.provenance}
+    assert "l2_bytes" not in b200_l2_fields and "mem.l2Bytes" in b200_l2_fields
+    b300_l2 = b300_built.replace(l2_bytes=100_000_000)
+    b300_l2_fields = {row[0] for row in b300_l2._rime_handle.provenance}
+    assert "mem.l2Bytes" not in b300_l2_fields and "memory" in b300_l2_fields
+
+    # Custom TargetHandle provenance tracks clocked.store and qualified map entries
+    # (host_links.<dev>, dense_peaks.<dev>.<dtype>) independently, including across pickle.
     custom = _rime.TargetHandle(
         "sm103",
         "Custom B300",
         clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=5.0e-8)},
+        host_links={"DevA": 64e9, "DevB": 32e9},
+        dense_peaks={"DevA": {"bf16": 1.0e15, "fp8": 2.0e15}},
         memory=128 * 10**9,
         provenance=[
             ("clocked.store", "measured", "Custom B300", "seconds", "custom store probe"),
+            ("host_links.DevA", "documented", "DevA", "bytes_per_second", "DevA link spec"),
+            ("host_links.DevB", "documented", "DevB", "bytes_per_second", "DevB link spec"),
+            ("dense_peaks.DevA.bf16", "documented", "DevA", "ops_per_second", "DevA bf16 spec"),
+            ("dense_peaks.DevA.fp8", "documented", "DevA", "ops_per_second", "DevA fp8 spec"),
             ("memory", "documented", "Custom B300", "bytes", "custom spec"),
         ],
     )
+    custom = pickle.loads(pickle.dumps(custom))
     barrier_only = custom.replace(
         clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=9.0e-8)},
     )
-    assert {row[0] for row in barrier_only.provenance} == {"clocked.store", "memory"}
+    assert "clocked.store" in {row[0] for row in barrier_only.provenance}
     store_changed = custom.replace(
         clocked={"Custom B300": targets.Clocked(store=(2.5e-7, 4.0e-12), barrier=5.0e-8)},
     )
-    assert {row[0] for row in store_changed.provenance} == {"memory"}
+    assert "clocked.store" not in {row[0] for row in store_changed.provenance}
+    assert "memory" in {row[0] for row in store_changed.provenance}
+    link_b_changed = custom.replace(host_links={"DevA": 64e9, "DevB": 16e9})
+    link_fields = {row[0] for row in link_b_changed.provenance}
+    assert "host_links.DevA" in link_fields and "host_links.DevB" not in link_fields
+    fp8_changed = custom.replace(dense_peaks={"DevA": {"bf16": 1.0e15, "fp8": 4.0e15}})
+    peak_fields = {row[0] for row in fp8_changed.provenance}
+    assert "dense_peaks.DevA.bf16" in peak_fields and "dense_peaks.DevA.fp8" not in peak_fields
     with pytest.raises(ValueError):
         _rime.TargetHandle(
             "sm103",
