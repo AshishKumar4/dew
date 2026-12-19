@@ -935,7 +935,7 @@ def test_whole_sides_reach_every_route_as_their_entries(case):
     axes_of = (("whole", "columns"), ("whole", "rows"), ("whole", "rows"),
                *((("rows", None),) if scaled else ()), ("rows", "columns"), ("rows", "columns"))
 
-    def dew(*operands):
+    def dew(*operands, fn=fn, axes_of=axes_of):
         hook = Hook(ColumnLocal(fn, rows_local=True), tuple(map(Side, operands, axes_of)))
         return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
 
@@ -950,11 +950,7 @@ def test_whole_sides_reach_every_route_as_their_entries(case):
         # own outputs of no depth (`mosaic_gpu._no_depth_outputs`): its hook's on zero accumulators, the
         # tables' six entries and the shares' two (their rows as many as the columns) joined.
         joined, joined_axes = (sides[0], sides[2]), (("whole", "columns"), ("whole", "columns"))
-
-        def joined_dew(*operands):
-            hook = Hook(ColumnLocal(_entries_joined, rows_local=True),
-                        tuple(map(Side, operands, joined_axes)))
-            return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+        joined_dew = functools.partial(dew, fn=_entries_joined, axes_of=joined_axes)
 
         def joined_plain(tables, more):
             zeros = jnp.zeros((x.shape[0], w.shape[1]), jnp.float32)
