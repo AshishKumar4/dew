@@ -362,3 +362,18 @@ def test_cargo_keys_include_highs_license_and_exclude_lean_across_gates_build_an
     assert match is not None, key_expr
     listed = [tok.strip().strip("'\"") for tok in match.group(1).split(",")]
     assert listed == expected_globs, (listed, expected_globs)
+    # Cold rust/ builds run once in shards-plan and hand off via a workflow artifact to every shards-run job.
+    plan_job = workflow["jobs"]["shards-plan"]
+    run_job = workflow["jobs"]["shards-run"]
+    assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
+    assert any(
+        s.get("uses", "").startswith("actions/upload-artifact@")
+        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
+        for s in plan_job["steps"]
+    )
+    assert any(
+        s.get("uses", "").startswith("actions/download-artifact@")
+        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
+        and "needs.shards-plan.outputs.rust_artifact == 'true'" in str(s.get("if", ""))
+        for s in run_job["steps"]
+    )

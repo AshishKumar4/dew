@@ -531,10 +531,11 @@ jobs:
   shards-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     outputs:
       shard_ids: ${{ steps.plan.outputs.shard_ids }}
       expected: ${{ steps.plan.outputs.expected }}
+      rust_artifact: ${{ steps.rust.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -581,6 +582,31 @@ jobs:
             fh.write(f"shard_ids={json.dumps(shard_ids, separators=(',', ':'))}\n")
             fh.write(f"expected={json.dumps(expected, separators=(',', ':'))}\n")
           PY
+      # On a cold rust/ key, build _rime.abi3.so ONCE here and hand the ~4 MB extension to every shard via
+      # a workflow artifact so 32 parallel shard runners never slam external sources or recompile 32x.
+      - id: restore-rust
+        if: hashFiles('rust/**') != ''
+        uses: actions/cache/restore@v4
+        with: *rust-artifacts
+      - id: rust
+        name: Build rust/'s extension once on cache miss
+        if: hashFiles('rust/**') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.restore-rust.outputs.cache-hit }}" = "true" ]; then
+            echo "artifact=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sh tools/build_rust.sh
+          rm -rf ~/.cache/dew/rust-artifacts/.tmp
+          echo "artifact=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.rust.outputs.artifact == 'true'
+        with:
+          name: rust-artifacts-${{ inputs.nonce }}
+          path: ~/.cache/dew/rust-artifacts
+          retention-days: 1
 
   shards-run:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
@@ -638,8 +664,13 @@ jobs:
           restore-keys: |
             fixtures-
       - uses: actions/cache/restore@v4
-        if: hashFiles('rust/**') != ''
+        if: hashFiles('rust/**') != '' && needs.shards-plan.outputs.rust_artifact != 'true'
         with: *rust-artifacts
+      - uses: actions/download-artifact@v4
+        if: needs.shards-plan.outputs.rust_artifact == 'true'
+        with:
+          name: rust-artifacts-${{ inputs.nonce }}
+          path: ~/.cache/dew/rust-artifacts
       - id: pythons
         name: Choose the shard's Pythons
         env:
