@@ -264,17 +264,19 @@ def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, d
 
 
 def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
-                tail: tail_of.Tail | None = None) -> tuple[float, int | None]:
+                turns: int, tail: tail_of.Tail | None = None) -> tuple[float, int | None]:
     """The seconds a consumer's tile waits on its epilogue side tiles' copies past its products and the tiles
     of a program that wait so (`SplitWalk.awaited`, `awaited_tiles`), `sides` each side operand's axes and
     dtype, staged at its `part` of a tile at its read-out's `read` columns (`allocations.side_shapes`): each
     staged piece of every side copied and awaited in turn, at the target's measured seconds of a copy and of
     its bytes (`copy_latency`), on every tile where they are copied as it finishes (staged a read-out chunk
-    at a time), else on the tiles of its balanced `tail` that several programs walk, which the one combining
-    them loads as it finishes (`allocations.copied_early`), one each a program at most as its partitions
-    spread them; none where the target measures no copy. A B300's gated read beside its four streams, which
-    tcgen05's epilogue loaded only once the products were done, took its one-program tile half again as long
-    as its price, its copies' wait the cause (row 17645)."""
+    at a time), and where they are copied before its products are awaited (`allocations.copied_early`) but
+    its walk takes its accumulators in two `turns`: its finish, behind the last tile's, finds the products
+    done, its copies' wait its own still (a B300's gated read at a one-CTA 128 x 64 tile, its sides copied
+    so: 327 us against 329 us copied as it finished, wave 26). At one turn its next products wait on its
+    finish, its copies under them: none, but on the tiles of its balanced `tail` that several programs walk,
+    which the one combining them loads as it finishes, one each a program at most as its partitions spread
+    them. None where the target measures no copy (row 17645)."""
     from dew.nn.kernels.templates.gemm import allocations
 
     if not sides or target.copy_latency is None:
@@ -284,7 +286,7 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
     moved = sum(math.prod(shape) * jnp.dtype(dtype).itemsize
                 for shape, (_, dtype) in zip(shapes, sides, strict=True))
     seconds = -(-part[1] // staged) * (fixed + per_byte * moved)
-    if not allocations.copied_early(family, whole=staged >= part[1]):
+    if turns > 1 or not allocations.copied_early(family, whole=staged >= part[1]):
         return seconds, None
     if tail is None:
         return 0.0, None

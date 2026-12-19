@@ -1899,6 +1899,7 @@ class MosaicGmm(_Mosaic):
                            awaited=pricing.side_awaits(
                                family, (unswapped.share, pricing.tile_columns(unswapped, family)),
                                self._read(ba, unswapped, family), _epilogue_sides(ba), target,
+                               turns=pricing.walk_turns(unswapped, family),
                                tail=None if tail is None else tail.tail))
 
     def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,

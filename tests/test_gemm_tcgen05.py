@@ -772,49 +772,46 @@ def test_a_tcgen05_epilogue_copies_its_whole_side_tiles_before_it_awaits_the_pro
 
 def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wait():
     """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048) at its derived
-    pair tile and at a one-program pair 128 x 128 pinned, its side tiles staged a 64-column read-out chunk at
-    a time, so copied as each tile finishes, past its products: each walk prices every tile's wait on its
-    consumers' chain (`pricing.side_awaits`, `SplitWalk.awaited`), at least a copy's measured seconds, and
-    the pinned tile's quote, finishing-bound, more than without them; at a one-CTA 128 x 64 tile its sides
-    staged whole are copied under its products, priced none, as are the gated pullback's at its derived tile
-    (`allocations.copied_early`). A balanced tail's tiles one program each walks wait on none; its tiles
-    several programs walk on their combiner's copies, each program combining one (row 17645)."""
+    pair tile, a one-program pair 128 x 128 and a one-CTA 128 x 64 tile pinned, each walking its tiles'
+    accumulators in two turns: each walk prices every tile's wait on its side tiles' copies on its
+    consumers' chain (`pricing.side_awaits`, `SplitWalk.awaited`), at least a copy's measured seconds, the
+    one-program tile's quote, finishing-bound, more than without them; its finish behind the last tile's
+    finds the products done, whether its copies were issued before them (the one-CTA tile's, staged whole:
+    wave 26 measured it 327 us against 329 us copied as it finished) or after. At one turn, where its next
+    products wait on its finish, the one-CTA tile's copies run under them, priced none, but on a balanced
+    tail's tiles several programs walk, each program combining one (row 17645)."""
     from dew.nn.kernels.templates import tail
     from dew.nn.kernels.templates.gemm import pricing
 
-    def walked(build, pins: dict) -> dict:
-        step, shapes = build()
-        with generation.assumed("sm103"), tuning.seen() as seen:
-            target = generation.gpu_target()
-            jax.eval_shape(step, *shapes)
-            (op, ba), = [(each.op, each.arguments) for each in seen
-                         if isinstance(each.op, grouped_matmul.MosaicGmm)
-                         and each.arguments.arguments["hooks"].epilogue is not None]
-            derived = op.derived(ba, target)
-            return {name: op._priced(ba, derived if tile is None else dataclasses.replace(derived, **tile),
-                                     target) for name, tile in pins.items()}
-
-    pair, one = "tcgen05.pair", "tcgen05"
-    read = walked(lambda: _streams_read(rows=32768), {
-        "derived": None,
-        "pair 128 one program": dict(block_n=128, stages=4, cluster=2, family=pair, programs=1),
-        "one-CTA 64": dict(block_n=64, stages=3, cluster=1, family=one, programs=2)})
-    with generation.assumed("sm103"):
+    step, shapes = _streams_read(rows=32768)
+    with generation.assumed("sm103"), tuning.seen() as seen:
         target = generation.gpu_target()
+        jax.eval_shape(step, *shapes)
+        (op, ba), = [(each.op, each.arguments) for each in seen
+                     if isinstance(each.op, grouped_matmul.MosaicGmm)
+                     and each.arguments.arguments["hooks"].epilogue is not None]
+        derived = op.derived(ba, target)
+        pair, one = "tcgen05.pair", "tcgen05"
+        pins = {"derived": {},
+                "pair 128 one program": dict(block_n=128, stages=4, cluster=2, family=pair, programs=1),
+                "one-CTA 64": dict(block_n=64, stages=3, cluster=1, family=one, programs=2),
+                "one-CTA 64 one turn": dict(block_n=64, stages=3, cluster=1, family=one, programs=2, turns=1)}
+        read = {name: op._priced(ba, dataclasses.replace(derived, **tile), target)
+                for name, tile in pins.items()}
+        family = pricing.family_of(tiling.Tiles(128, 64, 64, 3, 1, family=one), jnp.bfloat16, target)
     fixed, _ = target.copy_latency
-    for name in ("derived", "pair 128 one program"):
+    for name in ("derived", "pair 128 one program", "one-CTA 64"):
         assert read[name].awaited * read[name].step_seconds >= fixed, (name, read[name])
     pinned = read["pair 128 one program"]
     assert pinned.seconds(1) > dataclasses.replace(pinned, awaited=0.0).seconds(1), pinned
-    assert read["one-CTA 64"].awaited == 0, read["one-CTA 64"]
-    under = walked(_pulled_sides, {"derived": None})["derived"]
-    assert under.awaited == 0, under
+    assert read["one-CTA 64 one turn"].awaited == 0, read["one-CTA 64 one turn"]
 
-    family = pricing.family_of(tiling.Tiles(128, 64, 64, 3, 1, family=one), jnp.bfloat16, target)
     sides = (("rows", "columns"), jnp.bfloat16), (("rows", "columns"), jnp.bfloat16)
     with generation.assumed("sm103"):
-        waits = {partitions: pricing.side_awaits(family, (128, 64), 64, sides, target, tail=tail.Tail(
-            waves=1, iterations=8, partitions=partitions, steps=4)) for partitions in (2, 3)}
+        waits = {partitions: pricing.side_awaits(family, (128, 64), 64, sides, target, turns=1,
+                                                 tail=tail.Tail(waves=1, iterations=8, partitions=partitions,
+                                                                steps=4))
+                 for partitions in (2, 3)}
     assert waits[2][1] == 0 and waits[3][1] == 1 and waits[3][0] >= fixed, waits
 
 

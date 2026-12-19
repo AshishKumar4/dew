@@ -381,7 +381,8 @@ class MosaicTgmm(_Mosaic):
                            partial_bytes=self._slice_bytes(ba, tile, target),
                            serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
                            else 0.0, tail=tail,
-                           awaited=pricing.side_awaits(family, part, None, _epilogue_sides(ba), target))
+                           awaited=pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
+                                                       turns=pricing.walk_turns(tile, family)))
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a
