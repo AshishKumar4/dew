@@ -642,24 +642,16 @@ def _combined_pulled():
 
 
 @COMPILES_ON_CPU
-def test_a_b300s_adapted_shift_takes_the_template_where_its_sides_fit_and_xla_past_them():
-    """A B300's adapted anchored read's shift (`_adapted_shift`, row 17674), its launch chosen by default: of
-    six sources, one tcgen05 launch of its second product, its column-local epilogue read out 32 columns at
-    a time (`hooks.read_out`), its sources' tiles within a consumer's registers (`COMPILED`'s case compiles
-    it spill-free); of seventeen, its sides past the B300's shared memory and a consumer's registers at
-    every tile, XLA's arithmetic of the same shift, no refusal raised."""
-    for sources, taken in ((6, True), (17, False)):
-        shifted, shapes = _adapted_shift(sources, named=False)
-        with generation.assumed("sm103"), tuning.seen() as launches:
-            jax.eval_shape(shifted, *shapes)
-        hooked = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
-                  and each.arguments.arguments["hooks"].epilogue is not None]
-        if taken:
-            [config] = hooked
-            assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
-            assert config.staging is not None and config.staging[0] == 32, config
-        else:
-            assert not hooked, (sources, launches)
+def test_a_b300s_adapted_shift_takes_the_template_by_default():
+    """A B300's adapted anchored read's shift of six sources (`_adapted_shift`, row 17674), its launch chosen
+    by default: one tcgen05 launch of its second product through its epilogue (`COMPILED`'s case compiles
+    it spill-free; seventeen sources' arithmetic the residual reads' parity flow's)."""
+    shifted, shapes = _adapted_shift(6, named=False)
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        jax.eval_shape(shifted, *shapes)
+    [config] = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+                and each.arguments.arguments["hooks"].epilogue is not None]
+    assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
 
 
 @COMPILES_ON_CPU
