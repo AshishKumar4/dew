@@ -694,7 +694,7 @@ def _assert_target_handle_legacy_pickle_and_provenance(h100: targets.GpuTarget) 
                 "host_links": h100.host_links,
                 "clocks": h100.clocks,
             }
-            return (copyreg._reconstructor, (targets.GpuTarget, object, None), legacy_state)
+            return (copyreg.__newobj__, (targets.GpuTarget,), legacy_state)
 
     legacy_loaded = pickle.loads(pickle.dumps(_LegacyGpuTarget()))
     assert isinstance(legacy_loaded, targets.GpuTarget)
