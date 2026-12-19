@@ -47,8 +47,8 @@ output dtype.
 
 import dataclasses
 import functools
-from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple, overload
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import jax
 from jax import lax, numpy as jnp
@@ -132,6 +132,7 @@ from dew.nn.kernels.templates.product import (
     formed as formed_of,
     terms,
 )
+from dew.nn.programs import on_first_read
 
 APPROX_MATH = False
 """Whether a GEMM launch compiles its special functions in the hardware's approximate forms
@@ -1172,33 +1173,6 @@ def _side_staging(smem, wg, slot: jax.Array | int | None = None, side_axes: tupl
     return staging.at[axes.placed(held, axes.run_columns({'columns': slice(0, columns)}, side_axes))]
 
 
-class _Entries(Sequence[jax.Array]):
-    """A side held whole along its leading axis as a launch's epilogue hook takes it (`axes.entries`): its
-    entries' tiles in order, each read from the side's staging where the hook reads it, so a hook walking
-    them holds the entries it is using, as its traced live set counts them (`hooks.epilogue_live_registers`),
-    not every entry from its start: 256 column tables read before the hook walked them spilled 8 KiB a
-    thread."""
-
-    def __init__(self, read: Callable[[int], jax.Array], count: int):
-        self._read, self._count = read, count
-
-    def __len__(self) -> int:
-        return self._count
-
-    @overload
-    def __getitem__(self, index: int) -> jax.Array: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> tuple[jax.Array, ...]: ...
-
-    def __getitem__(self, index: int | slice) -> jax.Array | tuple[jax.Array, ...]:
-        if isinstance(index, slice):
-            return tuple(map(self._read, range(*index.indices(self._count))))
-        if not -self._count <= index < self._count:
-            raise IndexError(f"entry {index} of a side held whole of {self._count}")
-        return self._read(index % self._count)
-
-
 class _StagedSides:
     """Dew: a consumer's epilogue side tiles as its finish takes them (`_finished`), staged by their plan at
     its tile's `width` and read-out `read` (`allocations.side_plan`, as its launch allocates and prices
@@ -1273,9 +1247,9 @@ class _StagedSides:
 
     def tiles(self, start, columns: int, rows) -> tuple:
         """Each side's tile at the chunk of `columns` from `start`, by rows (`axes.by_rows`): a chunked one's
-        in its slot, another's at the chunk's own columns of its whole staging; one held whole along its
-        leading axis its entries' (`axes.entries`), each read as a side of its other axes where the hook reads
-        it (`_Entries`)."""
+        in its slot, another's at the chunk's own columns of its whole staging, each read here; one held whole
+        along its leading axis the tuple of its entries' (`axes.entries`), each a side of its other axes as
+        `(aval, load)`, read where the epilogue first uses it (`called`)."""
         own = {'columns': slice(start, start + columns)}
         at = {'columns': slice(0, _spanned(start, self.plan.staged, self.width))}
         views = []
@@ -1284,14 +1258,46 @@ class _StagedSides:
             entry_axes = axes.entry_axes(side_axes)
             held = axes.held(entry_axes)
 
-            def tile(entry, entry_axes=entry_axes, held=held, chunked=chunked):
-                view = entry.at[axes.placed(held, axes.run_columns(at if chunked else own, entry_axes))]
-                return axes.by_rows(self.family.side_tile(view, held), entry_axes, rows)
+            def view(entry, entry_axes=entry_axes, held=held, chunked=chunked):
+                return entry.at[axes.placed(held, axes.run_columns(at if chunked else own, entry_axes))]
+
+            def read(ref, entry_axes=entry_axes, held=held):
+                return axes.by_rows(self.family.side_tile(ref, held), entry_axes, rows)
+
+            def laid(ref, entry_axes=entry_axes):
+                return jax.eval_shape(lambda tile: axes.by_rows(tile, entry_axes, rows),
+                                      jax.ShapeDtypeStruct(ref.shape, ref.dtype))
 
             whole = axes.whole_of(side_axes[0])
-            views.append(tile(staging) if whole is None
-                         else _Entries(lambda i, staging=staging, tile=tile: tile(staging.at[i]), whole))
+            refs = None if whole is None else [view(staging.at[i]) for i in range(whole)]
+            views.append(read(view(staging)) if refs is None
+                         else tuple((laid(ref), functools.partial(read, ref)) for ref in refs))
         return tuple(views)
+
+    def called(self, epilogue, chunk: tuple, start, rows) -> tuple:
+        """`epilogue(*chunk, *its side tiles)` at the chunk from `start` (`tiles`), its outputs a tuple: a
+        side held whole along its leading axis the tuple of its entries' tiles, each read from its staging
+        where the epilogue's program first uses it (`programs.on_first_read`, as a prologue's sides are,
+        `hooks.lazily_called`), so a hook walking many entries holds those it is using, as its traced live
+        set counts them (`hooks.epilogue_live_registers`: a packed shift's 256 column tables, read before its
+        hook ran, spilled 8 KiB a thread); the epilogue traced on their abstract tiles, as every hook takes
+        arrays (a rewritten hook's program, `tuning.Prepared`)."""
+        sides = self.tiles(start, chunk[0].shape[-1], rows)
+        if not any(isinstance(side, tuple) for side in sides):
+            values = epilogue(*chunk, *sides)
+            return values if isinstance(values, tuple) else (values,)
+        given = (*chunk, *(side for side in sides if not isinstance(side, tuple)))
+        loads = [entry for side in sides if isinstance(side, tuple) for entry in side]
+
+        def program(*values):
+            read, entries = iter(values[len(chunk):len(given)]), iter(values[len(given):])
+            laid = [tuple(next(entries) for _ in side) if isinstance(side, tuple) else next(read)
+                    for side in sides]
+            out = epilogue(*values[:len(chunk)], *laid)
+            return out if isinstance(out, tuple) else (out,)
+
+        closed = jax.make_jaxpr(program)(*given, *(aval for aval, _ in loads))
+        return tuple(on_first_read(closed.jaxpr, closed.consts, given, [load for _, load in loads]))
 
 
 def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict, jax.Array]:
@@ -1345,9 +1351,7 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
         # The epilogue and each output's store in the accumulator's layout: a form's write reads it (a
         # packed output's pairs, `quantized.paired`).
         with quantized.epilogue_layout(layout):
-            values = chunk if epilogue is None else epilogue(
-                *chunk, *staged.tiles(start, chunk[0].shape[-1], rows))
-            values = values if isinstance(values, tuple) else (values,)
+            values = chunk if epilogue is None else staged.called(epilogue, chunk, start, rows)
             for output, (o_gmem, value) in enumerate(zip(o_gmems, values, strict=True)):
                 value = value.astype(_stored_dtype(o_gmem))
                 if nonfinite is not None:
