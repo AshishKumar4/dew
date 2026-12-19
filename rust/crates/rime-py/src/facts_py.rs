@@ -2759,6 +2759,7 @@ fn facts_sku_roofline_bound<'py>(
             let name: String = k.extract()?;
             match name.as_str() {
                 "dram_bytes" => demands.dram_bytes = v.extract()?,
+                "l2_bytes" => demands.l2_bytes = v.extract()?,
                 "l1_bytes" => demands.l1_bytes = v.extract()?,
                 "sm_in_bytes" => demands.sm_in_bytes = v.extract()?,
                 "tma_bytes" => demands.tma_bytes = v.extract()?,

@@ -327,6 +327,7 @@ fn verdict_telemetry_to_py<'py>(
     d.set_item("solved", tel.solved)?;
     d.set_item("refused", tel.refused)?;
     d.set_item("unkeyable", tel.unkeyable)?;
+    d.set_item("write_failed", tel.write_failed)?;
     Ok(d)
 }
 

@@ -855,6 +855,7 @@ def install_schedule_ref(schedule_key_hex: str, image_digest_hex: str) -> None: 
 def lookup_schedule_ref_verified(schedule_key_hex: str) -> BundleEntryDict | None: ...
 def export_kernel_bundle(digest_hexes: Sequence[str]) -> bytes: ...
 def install_kernel_bundle(bundle_bytes: bytes) -> int: ...
+def install_kernel_bundle_entries(bundle_bytes: bytes) -> tuple[int, list[BundleEntryDict]]: ...
 def inspect_kernel_bundle(bundle_bytes: bytes) -> tuple[int, list[str]]: ...
 def inspect_kernel_bundle_entries(bundle_bytes: bytes) -> tuple[int, list[BundleEntryDict]]: ...
 def has_verified_image(digest_hex: str) -> bool: ...
@@ -876,6 +877,7 @@ def facts_sku_roofline_bound(
     spec: str,
     *,
     dram_bytes: int = 0,
+    l2_bytes: int = 0,
     l1_bytes: int = 0,
     sm_in_bytes: int = 0,
     tma_bytes: int = 0,
@@ -1160,6 +1162,7 @@ class VerdictTelemetryDict(TypedDict):
     solved: int
     refused: int
     unkeyable: int
+    write_failed: int
 
 class NativeExtractedRegionDict(TypedDict):
     report: SaturationReportDict

@@ -50,7 +50,7 @@ pub struct GemmLeafMeta {
     pub ldb: u64,
     pub ldc: u64,
     pub flags: u32,
-    pub _pad: u32,
+    pub _pad: [u32; 3],
 }
 
 const _: () = {
@@ -63,6 +63,11 @@ const _: () = {
     assert!(std::mem::offset_of!(GemmLeafMeta, ldb) == 32);
     assert!(std::mem::offset_of!(GemmLeafMeta, ldc) == 40);
     assert!(std::mem::offset_of!(GemmLeafMeta, flags) == 48);
+    assert!(std::mem::offset_of!(GemmLeafMeta, _pad) == 52);
+    assert!(
+        std::mem::offset_of!(GemmLeafMeta, _pad) + std::mem::size_of::<[u32; 3]>()
+            == std::mem::size_of::<GemmLeafMeta>()
+    );
 };
 
 /// Derives legal CUDA grid dimensions `[grid_x, grid_y, 1]` for an `(m, n)` BF16 GEMM output
@@ -516,7 +521,10 @@ mod tests {
         out[32..40].copy_from_slice(&meta.ldb.to_le_bytes());
         out[40..48].copy_from_slice(&meta.ldc.to_le_bytes());
         out[48..52].copy_from_slice(&meta.flags.to_le_bytes());
-        out[52..56].copy_from_slice(&meta._pad.to_le_bytes());
+        for (i, word) in meta._pad.iter().enumerate() {
+            let off = 52 + i * 4;
+            out[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
         out
     }
 
@@ -900,7 +908,7 @@ mod tests {
                 ldb: if trans_b { k as u64 } else { n as u64 },
                 ldc: n as u64,
                 flags,
-                _pad: 0,
+                _pad: [0; 3],
             };
             let mut gmem = GlobalMem {
                 a: &a_buf,
@@ -946,7 +954,7 @@ mod tests {
             ldb: 1,
             ldc: 1,
             flags: 0,
-            _pad: 0,
+            _pad: [0; 3],
         };
         let mut empty_c = [];
         let mut gmem_skinny = GlobalMem {
@@ -995,7 +1003,7 @@ mod tests {
                 ldb: 0,
                 ldc: 1,
                 flags: 0,
-                _pad: 0,
+                _pad: [0; 3],
             };
             let meta_bytes = meta_to_bytes(&meta);
             let mut smem = vec![0u8; GEMM_LEAF_SMEM_BYTES as usize];

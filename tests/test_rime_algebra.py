@@ -276,36 +276,118 @@ def _pack_traced_region(fn, avals, target):
     return reg, roots, leaves, params, lits, exp, nodes, seeds, root_bindings
 
 
-def _assert_gil_detach_overlap(job, admitted, target):
-    import threading
+_LINUX_GIL_FIFO_CHILD = """
+import fcntl
+import os
+import pickle
+import sys
+import threading
 
-    started = threading.Event()
-    done = threading.Event()
-    worker_errors: list[BaseException] = []
-    nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
+import _rime
+from dew._rime.algebra import decode_checked_dag
+from dew.nn.kernels import targets
 
-    def _bg_saturate() -> None:
-        try:
-            started.set()
-            for _ in range(16):
-                _rime.native_algebra_saturate_and_extract(
-                    nodes, seeds, root_bindings, eqs, depth, admitted, target, "fused",
-                    leaves, params, root_name="main", literals=lits, expected_roots=exp,
-                )
-        except BaseException as exc:
-            worker_errors.append(exc)
-        finally:
-            done.set()
+with open(sys.argv[1], "rb") as fh:
+    (
+        nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp,
+        admitted, target_gen, device_kind, fifo_path,
+    ) = pickle.load(fh)
 
-    worker = threading.Thread(target=_bg_saturate)
+target = targets.sku_target(device_kind) or targets.TARGETS[target_gen]
+os.mkfifo(fifo_path)
+read_chunk = 256
+fd_r = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+fd_pin: int | None = os.open(fifo_path, os.O_WRONLY)
+f_setpipe_sz = getattr(fcntl, "F_SETPIPE_SZ", 1031)
+f_getpipe_sz = getattr(fcntl, "F_GETPIPE_SZ", 1032)
+fcntl.fcntl(fd_r, f_setpipe_sz, 4096)
+pipe_cap = int(fcntl.fcntl(fd_r, f_getpipe_sz))
+os.set_blocking(fd_r, True)
+
+done = threading.Event()
+worker_out: list[dict[str, object]] = []
+worker_errors: list[BaseException] = []
+
+
+def _bg_exact_extract() -> None:
+    global fd_pin
+    try:
+        worker_out.append(
+            _rime.native_algebra_saturate_and_extract(
+                nodes, seeds, root_bindings, eqs, depth, admitted, target, "carry",
+                leaves, params, root_name="main", exact=True, exact_step_budget=0,
+                also_extract_stable=True, literals=lits, expected_roots=exp,
+                oracle_options=[("output_flag", True), ("log_file", fifo_path)],
+            )
+        )
+    except BaseException as exc:
+        worker_errors.append(exc)
+    finally:
+        done.set()
+        if fd_pin is not None:
+            os.close(fd_pin)
+            fd_pin = None
+
+
+worker = threading.Thread(target=_bg_exact_extract)
+total_bytes = 0
+mid_call_bytes = 0
+try:
     worker.start()
-    assert started.wait(timeout=5.0)
-    fg_ticks = 0
-    while not done.is_set():
-        fg_ticks += 1
-    worker.join(timeout=30.0)
-    assert not worker_errors, worker_errors
-    assert fg_ticks > 0
+    while True:
+        chunk = os.read(fd_r, read_chunk)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if not done.is_set():
+            mid_call_bytes += len(chunk)
+finally:
+    os.close(fd_r)
+
+worker.join()
+assert not worker_errors, worker_errors
+assert len(worker_out) == 1
+assert decode_checked_dag(worker_out[0]["dag"]) is not None
+assert total_bytes > pipe_cap + read_chunk and mid_call_bytes > 0, (
+    f"FIFO backpressure did not exceed pipe capacity ({pipe_cap}+{read_chunk}): "
+    f"total={total_bytes}, mid_call={mid_call_bytes}"
+)
+"""
+
+
+def _assert_gil_detach_overlap(job, admitted, target, tmp_path):
+    """Supervises the Linux 4096-byte FIFO kernel backpressure GIL-detach witness in a terminable
+    child with a hard parent deadline so any GIL deadlock or pre-write stall fails boundedly."""
+    import pickle
+    import subprocess
+
+    nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp = job
+    fifo_path = tmp_path / "highs_gil_handshake.fifo"
+    payload_path = tmp_path / "gil_handshake_payload.pkl"
+    payload_path.write_bytes(
+        pickle.dumps((
+            nodes, seeds, root_bindings, eqs, depth, leaves, params, lits, exp,
+            admitted, target.generation, target.device_kind, str(fifo_path),
+        ))
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _LINUX_GIL_FIFO_CHILD, str(payload_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=15.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        pytest.fail(
+            "bounded GIL-detach child exceeded 15s parent deadline "
+            f"(GIL held across native HiGHS FIFO backpressure or worker stalled):\n{out}\n{err}"
+        )
+    assert proc.returncode == 0, (
+        f"GIL-detach child failed (rc={proc.returncode}):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    )
 
 
 def _z3_answer(script: str) -> z3.CheckSatResult:
@@ -1018,7 +1100,7 @@ def _assert_native_scan_and_session(target) -> None:
         assert sess.node_count() > 0
 
 
-def test_native_egraph_end_to_end_pipeline_and_gil_detach():
+def test_native_egraph_end_to_end_pipeline_and_gil_detach(tmp_path):
     """End-to-end behavioral verification of native `TypedJobBuilder`, `RimeNativeSession`,
     `decode_checked_dag`, scan token/chunk derivation, unified lossless-cast table, and GIL detach."""
     target = setting.target("sm90")
@@ -1089,7 +1171,8 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
     ) == [True, False]
 
     _assert_native_scan_and_session(target)
-    _assert_gil_detach_overlap(built_jobs[1], admitted, target)
+    if sys.platform == "linux":
+        _assert_gil_detach_overlap(built_jobs[2], admitted, target, tmp_path)
 
 
 def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
@@ -1123,6 +1206,7 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
         literals=lits, expected_roots=exp, verdict_writable_dir=str(store_root),
     )
     assert solved["verdict_telemetry"]["solved"] >= 1
+    assert solved["verdict_telemetry"]["write_failed"] == 0
     bin_files = sorted(verdicts_dir.glob("*.bin"))
     assert len(bin_files) == solved["verdict_telemetry"]["solved"]
     assert all(_rime.algebra_store_verify_verdict_file(p.stem, str(p)) for p in bin_files)
@@ -1154,6 +1238,7 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
         literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_sub_root),
     )
     assert res_linked_sub["verdict_telemetry"]["refused"] >= 1
+    assert res_linked_sub["verdict_telemetry"]["write_failed"] >= 1
     assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_bin))
     # 2) Linked configured store root ABOVE a real `verdicts/` subdir is also refused consistently.
     linked_store_root = tmp_path / "linked_store_root"
@@ -1165,6 +1250,7 @@ def _assert_bin_verdict_and_linked_dir(tmp_path):
         literals=lits, expected_roots=exp, verdict_writable_dir=str(linked_store_root),
     )
     assert res_linked_root["verdict_telemetry"]["refused"] >= 1
+    assert res_linked_root["verdict_telemetry"]["write_failed"] >= 1
     assert not _rime.algebra_store_verify_verdict_file(bin_stem, str(linked_root_bin))
     assert sentinel_file.read_bytes() == bin_raw
     assert sorted(p.name for p in sentinel_dir.iterdir()) == [bin_path.name]

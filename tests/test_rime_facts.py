@@ -453,6 +453,9 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
     )
     assert b300_bound["binding"] == "DRAM"
     assert b300_bound["cycles"] > 0 and b300_bound["seconds"] > 0.0
+    b300_l2 = facts.sku_roofline_bound("b300", "l2-tile", l2_bytes=64 * 1024 * 1024)
+    assert b300_l2["binding"] == "L2 slices"
+    assert b300_l2["cycles"] > 0 and b300_l2["seconds"] > 0.0
     return cal
 
 
