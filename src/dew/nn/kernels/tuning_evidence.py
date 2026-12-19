@@ -20,7 +20,7 @@ from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
 
 
-def fingerprint(closed, *, held: Callable[[object], tuple] | None = None) -> str:
+def fingerprint(closed, *, held: Callable[[jax.Array | np.ndarray], tuple] | None = None) -> str:
     """The structural fingerprint of a program that is already traced, with its captured constants, every
     nested program's too: each constant by its values on the host, or as `held` gives its parts (two
     programs compared live, their constants apart from their structure: `locality._alike`)."""

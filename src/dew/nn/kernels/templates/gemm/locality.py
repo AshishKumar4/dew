@@ -17,7 +17,7 @@ from typing import Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import ShapedArray
+from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import core
@@ -789,10 +789,10 @@ def _alike(first, other) -> bool:
     128 query and 64 key columns)."""
     if other is first:
         return True
-    cells = (_cell(first), _cell(other))
-    if cells[0] is None or cells[1] is None:
+    mine, theirs = _cell(first), _cell(other)
+    if mine is None or theirs is None:
         return False
-    (context, captured), (other_context, other_captured) = cells
+    (context, captured), (other_context, other_captured) = mine, theirs
     return context == other_context and all(
         _same(constant, theirs) for constant, theirs in zip(captured, other_captured, strict=True))
 
@@ -818,7 +818,7 @@ def _cell(binding) -> tuple[tuple, list] | None:
 
     captured: list = []
 
-    def held(constant) -> tuple:
+    def held(constant: jax.Array | np.ndarray) -> tuple:
         captured.append(constant)
         return ()
 
@@ -833,7 +833,7 @@ def _same(constant, other) -> bool:
     programs, and none is read back to compare."""
     if constant is other:
         return True
-    if any(isinstance(each, (jax.core.Tracer, jax.Array)) for each in (constant, other)):
+    if any(isinstance(each, (Tracer, jax.Array)) for each in (constant, other)):
         return False
     constant, other = np.asarray(constant), np.asarray(other)
     return (constant.shape == other.shape and constant.dtype == other.dtype
