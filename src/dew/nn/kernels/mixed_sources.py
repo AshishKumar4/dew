@@ -34,8 +34,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.norm_swiglu import DTYPES, whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import rms_statistics
-from dew.nn.sharding import (automatic_axes, explicit_spec, holds_partials, manual_map, spec_partitions,
-                             typed_mesh)
+from dew.nn.sharding import automatic_axes, explicit_spec, holds_sum, manual_map, spec_partitions, typed_mesh
 
 KINDS = ("anchored", "mixture")
 """The reads a call takes (`mixed_sources`' `kind`)."""
@@ -477,9 +476,9 @@ def walks(values, interpret=None) -> bool:
     (`rows.has_gpu_backend`, excluding T4/`sm75`, row 17799) or interpreted (`interpret`), its sources each
     of a dtype the walks compute (`norm_swiglu.DTYPES`: each load widened to float32, each store rounded).
     Any other read is its meaning (`_reference`): a CPU's, a TPU's, a T4's, a float64 read's at its own
-    width (row 17743), and a read of sources holding partial sums (`sharding.holds_partials`, row 17929)."""
+    width (row 17743), and a read of sources holding a sum still to take (`sharding.holds_sum`, row 17929)."""
     placed = interpret is not None or (generation.backend() == "gpu" and rows.has_gpu_backend())
-    return placed and all(jnp.dtype(leaf.dtype) in DTYPES and not holds_partials(leaf)
+    return placed and all(jnp.dtype(leaf.dtype) in DTYPES and not holds_sum(leaf)
                           for leaf in _rowed(values))
 
 

@@ -1165,14 +1165,6 @@ def spec_partitions(spec: jax.sharding.PartitionSpec, ndim: int | None = None) -
     return (*parts, *(None,) * (ndim - len(parts)))
 
 
-def holds_partials(value) -> bool:
-    """Whether `value`'s type states unreduced or reduced mesh axes (each device's partial sums of it, or a
-    value its transpose sums over them): a kernel's arithmetic on a shard is no shard of the value's, so
-    XLA's program takes it, as JAX's own operations do (row 17929)."""
-    spec = jax.typeof(value).sharding.spec
-    return bool(spec.unreduced or spec.reduced)
-
-
 def leading_row(stacked, index: tuple[int, ...]):
     """`stacked`'s row at `index`, the indices of its leading (stacked) axes, taken where it lies: a JAX array
     an Explicit axis splits (a stage-local store's leaf on its `stage` axis, `StageLocal`) placed as its own
