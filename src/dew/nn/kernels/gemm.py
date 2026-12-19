@@ -252,12 +252,12 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
-    # Bound by its meaning, the portable program, its launch the realization stating its own pullback (the
-    # templates' products, `_pulled`, hooked too) and its forward, a named residual the forward's (`nested`).
+    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`, either operand hooked).
     pulled = _grouped_bound(backward)
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
-        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, zero_cotangents=True,
-        unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
+        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, hooked_operands=(0, 1),
+        hooked_scalars=(1,), zero_cotangents=True, unread=(9,) if retained is None else (),
+        nested=not any(named), primal=primal))
     outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside, gathered)
     return outs[0] if formed_alone else outs
