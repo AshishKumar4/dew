@@ -277,6 +277,213 @@ def _assert_prunes_and_aborts_on_helper_failure(
     assert res.returncode != 0 and not bad_seen.exists() and not bad_kept.exists()
 
 
+def _assert_shards_plan_handoff(
+    workflow: dict, tmp_path: Path, real_so: Path,
+) -> tuple[Path, Path, Path, dict[str, str], str, str, str]:
+    """Execute the real `shards-plan` Rust-build step from `train-gha.yml`: warm corrupt cache is detected
+    via `_rime` import, rebuilt once, staged with exact key (excluding stale keys), and writes `artifact=true`;
+    an unusable build fails closed without writing `artifact=true` (row 17986)."""
+    plan_job = workflow["jobs"]["shards-plan"]
+    run_job = workflow["jobs"]["shards-run"]
+    assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
+    assert any(
+        s.get("uses", "").startswith("actions/upload-artifact@")
+        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
+        and (s.get("with") or {}).get("path") == "${{ runner.temp }}/rust-handoff"
+        for s in plan_job["steps"]
+    )
+    assert any(
+        s.get("uses", "").startswith("actions/download-artifact@")
+        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
+        and (s.get("with") or {}).get("path") == "${{ runner.temp }}/rust-handoff"
+        and "needs.shards-plan.outputs.rust_artifact == 'true'" in str(s.get("if", ""))
+        for s in run_job["steps"]
+    )
+    assert not any(
+        str(s.get("uses", "")).startswith("actions/cache/")
+        and (s.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
+        for s in run_job["steps"]
+    )
+
+    plan_script_raw = next(s for s in plan_job["steps"] if s.get("id") == "rust")["run"]
+    orig_toolchain = (
+        'echo "cargo ran" >> "$CARGO_LOG"\n'
+        'mkdir -p "$CARGO_TARGET_DIR/release"\n'
+        f'cp {str(real_so)!r} "$CARGO_TARGET_DIR/release/lib_rime.so"\n'
+    )
+    repo = tmp_path / "handoff-repo"
+    laid(repo, {
+        "rust/Cargo.toml": "[workspace]\n",
+        "rust/crates/demo/src/lib.rs": "pub fn f() {}\n",
+        "rust-toolchain.toml": '[toolchain]\nchannel = "1.90"\n',
+        "licenses/highs-LICENSE": "MIT\n",
+        "src/__init__.py": "",
+        "tools/rust_toolchain.sh": orig_toolchain,
+        "tools/armada/ci.py": (
+            "import json, pathlib, sys\n"
+            "out = pathlib.Path(next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--out=')))\n"
+            "sys.path.insert(0, 'tools/armada')\n"
+            "import session\n"
+            "session.rust_built(30.0)\n"
+            "out.write_text(json.dumps({'rows': []}))\n"
+        ),
+    })
+    for name in ("build_rust.sh", "sync_tree.py", "rust_inputs.py"):
+        shutil.copy(TOOL.parent / name, repo / "tools" / name)
+    for name in ("capabilities.json", "invocation.py", "session.py", "shard_task.py"):
+        shutil.copy(TOOL.parent / "armada" / name, repo / "tools/armada" / name)
+    for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
+                ["git", "config", "user.name", "t"], ["git", "add", "."], ["git", "commit", "-qm", "modern"]):
+        subprocess.run(cmd, cwd=repo, check=True)
+
+    py_bin = str(Path(sys.executable).parent)
+    plan_home, runner_tmp = tmp_path / "plan-home", tmp_path / "runner-tmp"
+    runner_tmp.mkdir()
+    cargo_log, gh_out = tmp_path / "cargo.log", tmp_path / "plan-gh-out"
+    gh_out.write_text("")
+    cleared = ("CARGO_TARGET_DIR", "DEW_RUST_KEPT", "DEW_RUST_PREBUILT", "DEW_RUST_HOME", "DEW_RUST_READY")
+    plan_env = {
+        **{k: v for k, v in os.environ.items() if k not in cleared},
+        "HOME": str(plan_home), "PATH": f"{py_bin}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), "CARGO_LOG": str(cargo_log),
+    }
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=repo, env=plan_env, check=True)
+    real_key = next((plan_home / ".cache/dew/rust-artifacts").iterdir()).name
+    (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").write_bytes(b"corrupt-cache")
+    stale_dir = plan_home / ".cache/dew/rust-artifacts" / ("f" * 32)
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "_rime.abi3.so").write_bytes(b"stale-entry")
+    (repo / "src/_rime.abi3.so").unlink()
+    cargo_log.write_text("")
+
+    plan_script_hit = plan_script_raw.replace("${{ steps.restore-rust.outputs.cache-hit }}", "true")
+    subprocess.run(["bash", "-c", plan_script_hit], cwd=repo, env=plan_env, check=True)
+    assert "artifact=true" in gh_out.read_text().splitlines()
+    assert cargo_log.read_text().splitlines() == ["cargo ran"]
+    assert [p.name for p in (runner_tmp / "rust-handoff/prebuilt").iterdir()] == [real_key]
+    assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
+
+    bad_out, bad_tmp = tmp_path / "plan-gh-out-bad", tmp_path / "runner-tmp-bad"
+    bad_out.write_text("")
+    bad_tmp.mkdir()
+    (repo / "tools/rust_toolchain.sh").write_text(
+        'mkdir -p "$CARGO_TARGET_DIR/release" && echo bad-elf > "$CARGO_TARGET_DIR/release/lib_rime.so"\n',
+    )
+    (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").unlink()
+    plan_script_miss = plan_script_raw.replace("${{ steps.restore-rust.outputs.cache-hit }}", "false")
+    bad_plan = subprocess.run(
+        ["bash", "-c", plan_script_miss], cwd=repo, capture_output=True, text=True,
+        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out)},
+    )
+    assert bad_plan.returncode != 0 and bad_out.read_text() == ""
+    (repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
+    return repo, runner_tmp, cargo_log, plan_env, plan_script_miss, orig_toolchain, real_key
+
+
+def _assert_shards_run_handoff(
+    workflow: dict, tmp_path: Path, repo: Path, runner_tmp: Path, cargo_log: Path,
+    plan_env: dict[str, str], plan_script_miss: str, orig_toolchain: str,
+) -> None:
+    """Execute the real `shards-run` driver from `train-gha.yml` with Cargo trapped: modern (`gang_rust_ready=1`)
+    and legacy pre-helper shards consume the verified handoff with zero Cargo; missing handoff fails before
+    launching tasks and wrong-key legacy handoff fails closed without invoking Cargo (row 17986)."""
+    import base64
+    import gzip
+
+    run_script = next(
+        s for s in workflow["jobs"]["shards-run"]["steps"] if s.get("name") == "Run shard CPU tasks"
+    )["run"]
+    (repo / "tools/rust_toolchain.sh").write_text('echo "unexpected-shard-cargo" >> "$CARGO_LOG"\nexit 99\n')
+    subprocess.run(["git", "add", "tools/rust_toolchain.sh"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "trap cargo on shards"], cwd=repo, check=True)
+    modern_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    shards_payload = base64.b64encode(gzip.compress(json.dumps({
+        "mainline": modern_sha,
+        "shards": [{"id": 0, "tasks": [{"idx": 0, "name": "t0", "python": "3.12", "tests": "tests/t.py"}]}],
+    }).encode())).decode("ascii")
+
+    def run_shard(target_repo: Path, sha: str, rtmp: Path) -> subprocess.CompletedProcess[str]:
+        shard_env = {
+            **plan_env, "RUNNER_TEMP": str(rtmp), "INPUT_SHA": sha,
+            "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0",
+            "RUST_ARTIFACT": "true", "DEW_SHARD_WORKERS": "1",
+        }
+        return subprocess.run(
+            ["bash", "-c", run_script], cwd=target_repo, capture_output=True, text=True, env=shard_env,
+        )
+
+    cargo_log.write_text("")
+    mod_tmp = tmp_path / "shard-modern"
+    shutil.copytree(runner_tmp / "rust-handoff", mod_tmp / "rust-handoff")
+    res_mod = run_shard(repo, modern_sha, mod_tmp)
+    assert res_mod.returncode == 0, res_mod.stdout + res_mod.stderr
+    assert json.loads((mod_tmp / "shard-out/shard-0.json").read_text())["0"]["exit"] == 0
+    assert cargo_log.read_text() == ""
+
+    miss_tmp = tmp_path / "shard-missing"
+    miss_tmp.mkdir()
+    res_miss = run_shard(repo, modern_sha, miss_tmp)
+    assert res_miss.returncode != 0 and not (miss_tmp / "shard-out/shard-0.json").exists()
+    assert cargo_log.read_text() == ""
+
+    legacy_repo = tmp_path / "legacy-handoff-repo"
+    shutil.copytree(repo, legacy_repo)
+    (legacy_repo / "tools/armada/capabilities.json").unlink()
+    (legacy_repo / "tools/rust_inputs.py").unlink()
+    (legacy_repo / "tools/build_rust.sh").write_text(
+        '#!/bin/sh\nset -eu\n'
+        'key=$(sha256sum rust/Cargo.toml | cut -c1-32)\n'
+        'dest="${DEW_RUST_DESTINATION:-src}/_rime.abi3.so"\n'
+        'prebuilt="${DEW_RUST_PREBUILT:+$DEW_RUST_PREBUILT/$key/_rime.abi3.so}"\n'
+        'mkdir -p "$(dirname "$dest")"\n'
+        'if [ -n "$prebuilt" ] && [ -s "$prebuilt" ]; then cp "$prebuilt" "$dest"; exit 0; fi\n'
+        'mkdir -p "${DEW_RUST_HOME:-$HOME/.cache/dew/rust}/src" "$CARGO_TARGET_DIR/release"\n'
+        'sh tools/rust_toolchain.sh\n'
+        'if [ -n "$prebuilt" ]; then mkdir -p "$(dirname "$prebuilt")"; cp "$CARGO_TARGET_DIR/release/lib_rime.so" "$prebuilt"; fi\n'
+        'cp "$CARGO_TARGET_DIR/release/lib_rime.so" "$dest"\n',
+    )
+    (legacy_repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
+    subprocess.run(["git", "add", "-A"], cwd=legacy_repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "legacy build"], cwd=legacy_repo, check=True)
+    leg_tmp, leg_out = tmp_path / "legacy-plan-tmp", tmp_path / "legacy-plan-out"
+    leg_tmp.mkdir()
+    leg_out.write_text("")
+    subprocess.run(
+        ["bash", "-c", plan_script_miss], cwd=legacy_repo, check=True,
+        env={**plan_env, "RUNNER_TEMP": str(leg_tmp), "GITHUB_OUTPUT": str(leg_out)},
+    )
+    assert "artifact=true" in leg_out.read_text().splitlines()
+    (legacy_repo / "tools/rust_toolchain.sh").write_text('echo "unexpected-legacy-cargo" >> "$CARGO_LOG"\nexit 99\n')
+    subprocess.run(["git", "add", "tools/rust_toolchain.sh"], cwd=legacy_repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "trap legacy cargo"], cwd=legacy_repo, check=True)
+    legacy_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=legacy_repo, text=True).strip()
+
+    cargo_log.write_text("")
+    res_leg_ok = run_shard(legacy_repo, legacy_sha, leg_tmp)
+    assert res_leg_ok.returncode == 0, res_leg_ok.stdout + res_leg_ok.stderr
+    assert json.loads((leg_tmp / "shard-out/shard-0.json").read_text())["0"]["exit"] == 0
+    assert cargo_log.read_text() == ""
+
+    wrong_tmp = tmp_path / "legacy-wrong-key"
+    shutil.copytree(leg_tmp / "rust-handoff", wrong_tmp / "rust-handoff")
+    only_key = next((wrong_tmp / "rust-handoff/prebuilt").iterdir())
+    only_key.rename(only_key.with_name("0" * 32))
+    res_leg_wrong = run_shard(legacy_repo, legacy_sha, wrong_tmp)
+    assert res_leg_wrong.returncode == 0, res_leg_wrong.stdout + res_leg_wrong.stderr
+    assert json.loads((wrong_tmp / "shard-out/shard-0.json").read_text())["0"]["exit"] != 0
+    assert cargo_log.read_text() == ""
+
+
+def _assert_shards_plan_and_run_handoff(workflow: dict, tmp_path: Path) -> None:
+    real_so = TOOL.parents[1] / "src/_rime.abi3.so"
+    assert real_so.is_file() and real_so.stat().st_size > 0
+    repo, runner_tmp, cargo_log, plan_env, plan_script_miss, orig_toolchain, _ = _assert_shards_plan_handoff(
+        workflow, tmp_path, real_so,
+    )
+    _assert_shards_run_handoff(workflow, tmp_path, repo, runner_tmp, cargo_log, plan_env, plan_script_miss,
+                               orig_toolchain)
+
+
 def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Path) -> None:
     import yaml
 
@@ -308,10 +515,6 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
         for step in rust_cache_steps:
             assert step["with"]["key"] == "${{ steps.rust-key.outputs.key }}", (job_name, step)
             assert "steps.rust-key.outputs.key != ''" in str(step.get("if", "")), (job_name, step)
-    # Execute the actual `rust-key` step script on (a) a modern checkout with `tools/rust_inputs.py`,
-    # (b) a pre-helper Rust-bearing checkout without `tools/rust_inputs.py` (must exit 0 with empty output
-    # so legacy pins still reach their gates and single-build artifact handoff), and (c) a broken helper
-    # (must fail closed).
     key_script = next(
         s for s in workflow["jobs"]["warm-cache"]["steps"] if s.get("id") == "rust-key"
     )["run"].replace("${{ runner.os }}", "Linux")
@@ -337,8 +540,6 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
                             env={**os.environ, "GITHUB_OUTPUT": str(gh_out_broken)})
     assert broken.returncode != 0 and gh_out_broken.read_text() == ""
 
-    # `MANIFEST.in`'s Rust block is generated by `rust_inputs.py sync-manifest` (row 17987) so source
-    # packaging cannot drift from `EXTENSION_BUILD` or `CARGO_EXCLUDED_SUBDIRS`.
     manifest_text = (TOOL.parents[1] / "MANIFEST.in").read_text()
     assert gates.rust_inputs.render_manifest(manifest_text) == manifest_text
     stale_manifest = tmp_path / "stale-MANIFEST.in"
@@ -348,33 +549,7 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
         check=True,
     )
     assert stale_manifest.read_text() == manifest_text
-
-    # `shards-plan` always verifies and publishes a workflow-owned artifact on both cache hits and misses
-    # (failing closed if `_rime.abi3.so` is missing), and `shards-run` consumes that artifact directly with
-    # no separate evictable Actions cache restore (row 17986).
-    plan_job = workflow["jobs"]["shards-plan"]
-    run_job = workflow["jobs"]["shards-run"]
-    assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
-    plan_rust_step = next(s for s in plan_job["steps"] if s.get("id") == "rust")
-    assert "sh tools/build_rust.sh" in plan_rust_step["run"]
-    assert "artifact=false" not in plan_rust_step["run"]
-    assert "[ -s src/_rime.abi3.so ]" in plan_rust_step["run"]
-    assert any(
-        s.get("uses", "").startswith("actions/upload-artifact@")
-        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
-        for s in plan_job["steps"]
-    )
-    assert any(
-        s.get("uses", "").startswith("actions/download-artifact@")
-        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
-        and "needs.shards-plan.outputs.rust_artifact == 'true'" in str(s.get("if", ""))
-        for s in run_job["steps"]
-    )
-    assert not any(
-        str(s.get("uses", "")).startswith("actions/cache/")
-        and (s.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
-        for s in run_job["steps"]
-    )
+    _assert_shards_plan_and_run_handoff(workflow, tmp_path)
 
 
 def test_cargo_keys_include_highs_license_and_exclude_lean_across_gates_build_and_workflow(gates, tmp_path):
