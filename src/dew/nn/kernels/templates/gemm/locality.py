@@ -17,7 +17,7 @@ from typing import Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import ShapedArray
+from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import core
@@ -806,11 +806,11 @@ def _alike(first, other) -> bool:
                                          == fingerprint(other_closed, held=_unread))
 
 
-def _unread(constant) -> tuple:
+def _unread(constant: jax.Array | np.ndarray) -> tuple:
     """A captured constant's part of a program's fingerprint (`_alike`'s), none read back from a device: a
     device array by its identity (another array differs, whatever it holds), a traced value by its type, a
     host value by its bits (a signed zero apart from its other)."""
-    if isinstance(constant, jax.core.Tracer):
+    if isinstance(constant, Tracer):
         return "traced", constant.shape, str(constant.dtype)
     if isinstance(constant, jax.Array):
         return "device", id(constant), constant.shape, str(constant.dtype)
