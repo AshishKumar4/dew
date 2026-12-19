@@ -32,7 +32,7 @@ from dew.distributed.placement import Placement
 from dew.mesh import DILOCO_AXIS
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import spec_partitions
+from dew.nn.sharding import spec_partitions, with_partitions
 from dew.state import REPLICA_FIELDS, Replicas, ReplicaState, TrainState
 from dew.training.transaction import example_groups, window_dropped
 
@@ -260,12 +260,9 @@ def shared_by_groups(sharding: NamedSharding, leaf) -> NamedSharding:
         names = () if spec[dim] is None else spec[dim] if isinstance(spec[dim], tuple) else (spec[dim],)
         if groups > 1 and size % (groups * math.prod(sharding.mesh.shape[name] for name in names)) == 0:
             spec[dim] = (DILOCO_AXIS, *names)
-            updated = sharding.spec.update(
-                partitions=tuple(spec),
-                reduced=sharding.spec.reduced - {DILOCO_AXIS},
-                unreduced=sharding.spec.unreduced - {DILOCO_AXIS},
+            return NamedSharding(
+                sharding.mesh, with_partitions(sharding.spec, tuple(spec)), memory_kind=sharding.memory_kind
             )
-            return NamedSharding(sharding.mesh, updated, memory_kind=sharding.memory_kind)
     return sharding
 
 
@@ -276,11 +273,7 @@ def on_groups(sharding: NamedSharding) -> NamedSharding:
         names = entry if isinstance(entry, tuple) else (entry,)
         inside = tuple(name for name in names if name not in (None, DILOCO_AXIS))
         return inside if len(inside) > 1 else inside[0] if inside else None
-    updated = sharding.spec.update(
-        partitions=(DILOCO_AXIS, *map(kept, spec_partitions(sharding.spec))),
-        reduced=sharding.spec.reduced - {DILOCO_AXIS},
-        unreduced=sharding.spec.unreduced - {DILOCO_AXIS},
-    )
+    updated = with_partitions(sharding.spec, (DILOCO_AXIS, *map(kept, spec_partitions(sharding.spec))))
     return NamedSharding(sharding.mesh, updated, memory_kind=sharding.memory_kind)
 
 

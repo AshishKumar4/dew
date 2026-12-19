@@ -166,17 +166,20 @@ def _held_codes(codes):
     shifts and ors (`algebra.bits.packed`'s, the one packing of codes into words) keep the words its
     output."""
     from dew.algebra.bits import E4M3, packed  # it imports this module's constants
-    from dew.nn.sharding import explicit_spec, spec_partitions
+    from dew.nn.sharding import explicit_placement, explicit_spec, spec_partitions
 
     shape = codes.shape
     placed = explicit_spec(codes)
+    raw = explicit_placement(jax.typeof(codes))
     if (
         not shape
         or shape[-1] % E4M3.codes_per_word
         or (placed is not None and spec_partitions(placed.spec, len(shape))[-1] is not None)
+        or (raw is not None and bool(raw.spec.reduced or raw.spec.unreduced))
     ):
-        # A last axis of no whole words, or one an Explicit axis splits (its shards' words a reshape of the
-        # split axis JAX may refuse to place, the head review of 38e98e841), as codes.
+        # A last axis of no whole words, one an Explicit axis splits (its shards' words a reshape of the
+        # split axis JAX may refuse to place, the head review of 38e98e841), or an unreduced/reduced leaf
+        # (bitcast_convert_type has no unreduced/reduced Explicit rule), as codes.
         return jax.lax.optimization_barrier(codes)
     held = jax.lax.optimization_barrier(packed(jax.lax.bitcast_convert_type(codes, jnp.uint8), E4M3))
     return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(held, jnp.uint8).reshape(shape),

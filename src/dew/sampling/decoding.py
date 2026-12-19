@@ -43,7 +43,7 @@ from dew.layout import valid_order
 from dew.mesh import explicit_placement, row_axes, spec_axes
 from dew.nn import categorical
 from dew.nn.scatter import DROPPED, gather_positions
-from dew.nn.sharding import spec_partitions
+from dew.nn.sharding import spec_partitions, with_partitions
 from dew.sampling.vocabulary import (
     Referencing,
     Tokenizing,
@@ -388,7 +388,7 @@ def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
         rows = tuple(kept) if kept else None
     if placed is None or (rows is None and vocab is None):
         return filtered(scores, None)
-    split = placed.spec.update(partitions=(rows, vocab))
+    split = with_partitions(placed.spec, (rows, vocab))
     axes = frozenset(spec_axes(split)) | split.reduced | split.unreduced
     return jax.shard_map(lambda values: filtered(values, vocab), mesh=placed.mesh, in_specs=split,
                          out_specs=split, axis_names=axes, check_vma=False)(scores)

@@ -673,7 +673,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     from dew._coordination import agreed
     from dew.nn.kernels.formats import Bf16Window, window_planes
     from dew.nn.kernels.templates.gemm.packed import WINDOW
-    from dew.nn.sharding import spec_partitions
+    from dew.nn.sharding import spec_partitions, with_partitions
 
     depth, width = kernel.shape
     rows, columns = spec_partitions(sharding.spec, 2)[:2]
@@ -685,7 +685,7 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
                          "whole for each column: window it split by its columns alone")
     # The planes placed by the columns alone: a depth name of one device, kept on them, would mark the
     # axis the window's decode permutes as split (an Explicit one's gather refuses it).
-    planes = NamedSharding(sharding.mesh, sharding.spec.update(partitions=(columns, None)),
+    planes = NamedSharding(sharding.mesh, with_partitions(sharding.spec, (columns, None)),
                            memory_kind=sharding.memory_kind)
 
     def encoded() -> tuple[list[jax.Array], list[jax.Array]]:

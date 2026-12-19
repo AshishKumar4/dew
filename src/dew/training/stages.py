@@ -61,7 +61,7 @@ from dew.nn import programs
 from dew.nn.kernels.options import owned_program, program
 from dew.nn.kernels.templates.layout import entrywise
 from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_counts
-from dew.nn.sharding import held_by_stage, spec_partitions
+from dew.nn.sharding import held_by_stage, spec_partitions, with_partitions
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -127,11 +127,19 @@ def _stacked_rows(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Arra
 
 
 def _sharded(sharding: NamedSharding, mesh: Mesh, spec: Sequence) -> NamedSharding:
+    base = with_partitions(sharding.spec, tuple(spec))
     axes = frozenset(mesh.axis_names)
-    updated = sharding.spec.update(
-        partitions=tuple(spec),
-        reduced=sharding.spec.reduced & axes,
-        unreduced=sharding.spec.unreduced & axes,
+    reduced = base.reduced & axes
+    unreduced = base.unreduced & axes
+    updated = (
+        base
+        if reduced == base.reduced and unreduced == base.unreduced
+        else P(
+            *base.partitions,
+            reduced=reduced,
+            unreduced=unreduced,
+            **({"unreduced_kind": base.unreduced_kind} if unreduced else {}),
+        )
     )
     return NamedSharding(mesh, updated, memory_kind=sharding.memory_kind)
 
