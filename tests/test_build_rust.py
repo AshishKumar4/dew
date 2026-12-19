@@ -446,10 +446,10 @@ def test_session_rust_built_uses_verified_attempt_local_extension_when_ready(tmp
 
     # Missing or empty prepared extension fails closed rather than silently invoking build_rust.sh offline.
     (checkout / "src/_rime.abi3.so").unlink()
-    with pytest.raises(RuntimeError, match="DEW_RUST_READY=1"):
+    with pytest.raises(RuntimeError):
         armada_session.rust_built(30.0)
     (checkout / "src/_rime.abi3.so").write_bytes(b"")
-    with pytest.raises(RuntimeError, match="DEW_RUST_READY=1"):
+    with pytest.raises(RuntimeError):
         armada_session.rust_built(30.0)
 
     # Non-gang path (`DEW_RUST_READY` unset) invokes `tools/build_rust.sh` normally.

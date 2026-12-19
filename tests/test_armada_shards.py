@@ -1374,6 +1374,7 @@ def test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finishe
     zombies), and accounted in full subtree CPU (row 17701)."""
     import concurrent.futures
     import os
+    import subprocess
     import time
 
     shard_task = load("shard_task", "tools/armada")

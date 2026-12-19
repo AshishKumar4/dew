@@ -301,7 +301,8 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
         assert "tools/rust_inputs.py extension-digest" in key_step["run"], (job_name, key_step)
         rust_cache_steps = [
             step for step in steps
-            if (step.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
+            if str(step.get("uses", "")).startswith("actions/cache/")
+            and (step.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
         ]
         assert rust_cache_steps, job_name
         for step in rust_cache_steps:
