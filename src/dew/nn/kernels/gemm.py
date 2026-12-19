@@ -75,6 +75,7 @@ from dew.nn.kernels.templates.gemm import (
     Gather,
     as_given,
     as_groups,
+    banks_shared,
     epilogue_vjp,
     gather_rows,
     gradient_groups,
@@ -207,10 +208,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     before = _prologued(before, prologue_meaning, prologue_tiling)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
-    # Matrices side by side read the call's groups as its own does: one group of them only where each is one
-    # matrix they share too (row 17888).
-    groups_read = (any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
-                   or any(grouped_shape(each.shape)[0] != 1 for each in beside))
+    groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
     rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
@@ -651,8 +649,6 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
     if not _packed_takes(refused):
         raise ValueError("a packed matrix's product takes no prologue, pair, transposed matrix or several "
                          "outputs")
-    # Each product takes a bank its groups share as one group of the routed rows (`product_sizes`, row
-    # 17892); its epilogue reads each logical group's sides.
     if isinstance(matrix, NvFp4):
         summed = nvfp4_product(lhs, matrix, group_sizes, gather=gather, layer=layer, out_dtype=jnp.float32,
                                interpret_on_cpu=interpret_on_cpu)
@@ -1028,7 +1024,7 @@ where a receipt measured it faster (a decode-sized call on an A100 or an H100: `
 named (`generation.chosen(nvfp4='packed')`), and it plans a tile."""
 
 
-def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None = None,
+def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | np.ndarray | None = None,
                   gather: jax.Array | Gather | None = None, *, layer: jax.Array | None = None, out_dtype,
                   interpret_on_cpu: bool = False) -> jax.Array:
     """`lhs · W` of an NVFP4 matrix `W` (`NvFp4`), its weights frozen (a quantized checkpoint's): `lhs`
@@ -1050,8 +1046,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
 
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
-    if group_sizes is not None:
-        # A bank its groups share, one group of the routed rows on every route (row 17892).
+    if group_sizes is not None:  # a bank its groups share one group of the routed rows (row 17892)
         group_sizes = product_sizes(group_sizes, grouped_shape(matrix.shape)[0], stacked=layer is not None)
     # The packed launch reads a plain table: a `Gather`'s rows formed in XLA.
     gather = None if gather is None else gather_rows(gather)

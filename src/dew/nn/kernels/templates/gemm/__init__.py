@@ -249,6 +249,12 @@ def routed_group(group_sizes: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
     return jnp.sum(group_sizes, keepdims=True, dtype=jnp.int32)
 
 
+def banks_shared(matrices: tuple) -> bool:
+    """Whether each of a call's matrices side by side (`gemm.gemm`'s `beside`) is one matrix its groups share,
+    so the call's groups are one of its routed rows with theirs (`product_sizes`, row 17888)."""
+    return all(grouped_shape(each.shape)[0] == 1 for each in matrices)
+
+
 def product_sizes(group_sizes: jax.Array | np.ndarray, matrices: int, *, stacked: bool = False,
                   read: bool = False) -> jax.Array | np.ndarray:
     """`group_sizes` as a call's products take them: one group of every routed row where its groups share its
