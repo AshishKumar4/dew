@@ -38,3 +38,8 @@ case "$fixtures" in
   skip)   ;;
   *)      echo "unknown ARMADA_FIXTURES=$fixtures (expected fetch|absent|skip)" >&2; exit 2 ;;
 esac
+# Pre-build rust/'s extension while the environment install has outbound network, seeding the HiGHS
+# archive cache and kept extension before offline multi-host gang namespaces run (tools/build_rust.sh).
+if [ -d rust ]; then
+  sh tools/build_rust.sh
+fi

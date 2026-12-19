@@ -1813,12 +1813,12 @@ def _decided(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype
     and dtypes, the product and whether each is seen whole, in the context a kernel is chosen in
     (`fusion.choice_context`: the target, the kernels a block names or pins, a draw's, the refused launches),
     the facts it read recorded again wherever it is taken (row 12134: a hand-kept subset of that context
-    missed a draw's). Its routes are collected apart (`generation.routes`' `alone`),
+    missed a draw's). Traced as a probe, its routes collected apart (`generation.probing`),
     `launched` reporting them at every call."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
     def made() -> tuple[bool, tuple[generation.Route, ...]]:
-        with generation.routes(alone=True) as found:
+        with generation.probing() as found:
             taken = _launched_once(rows, matrix, out_dtype, product, whole)
         return taken, tuple(found)
 

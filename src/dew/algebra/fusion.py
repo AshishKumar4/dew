@@ -278,7 +278,9 @@ def _joined(program: jcore.Jaxpr, laid: frozenset[int], written: Sequence[frozen
     if sum(not form.transpose_lhs for form in shaped.values()) > 1:
         return False
     products = set(shaped)
-    if products and not all(_free(program.eqns[place]) for place in laid - products):
+    replayed = set().union(*replays)
+    if products and not all(_free(program.eqns[place], replayed=place in replayed)
+                            for place in laid - products):
         return False
     return (all(any(place in region for region in replays) for place in products)
             and any(not region <= laid for region in replays))
@@ -291,13 +293,14 @@ broadcast, a copy and a transpose (a kernel gradient's, which a product's dimens
 neighbours, and a barrier orders no work of its own."""
 
 
-def _free(equation: jcore.JaxprEqn) -> bool:
+def _free(equation: jcore.JaxprEqn, *, replayed: bool = True) -> bool:
     """Whether `equation`, beside an opened launch's products, costs nothing a launch saved: an entrywise
-    operation (a cast among them), a layout or barrier of `_FREE`, or a sum over axes of one entry (a
-    broadcast's transpose, a reshape in effect)."""
+    operation (a cast among them) that a written region replays (`replayed`, not orphaned before an opaque
+    product as a prologued kernel gradient's rows would be), a layout or barrier of `_FREE`, or a sum over
+    axes of one entry (a broadcast's transpose, a reshape in effect)."""
     if equation.primitive is jax.lax.reduce_sum_p:
         return all(shape_of(equation.invars[0])[axis] == 1 for axis in equation.params["axes"])
-    return entrywise(equation.primitive) or equation.primitive in _FREE
+    return (replayed and entrywise(equation.primitive)) or equation.primitive in _FREE
 
 
 def _launched_meaning(equation: jcore.JaxprEqn
@@ -2291,7 +2294,10 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
     from dew.algebra import setting
     from dew.nn.kernels.options import trace_context
 
-    return setting.context(), trace_context(facts_apart=True)
+    # Whether a block around it collects what its traces select or price, never which collection: a held
+    # decision or trace collects again where taken (`_cache.collecting`), each weighing a collection apart.
+    with _cache.collecting_as_stated():
+        return setting.context(), trace_context(facts_apart=True)
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
@@ -2359,22 +2365,24 @@ def _xla_whatever_its_prologue(launch) -> bool:
 
 
 class Recorded(NamedTuple):
-    """What a trace of Dew's reported as it ran (`recorded`): its routes, its launches (each its op, keyed
-    arguments and config, `tuning.Observed`) and what it collected for a block around it
-    (`_cache.collected_apart`). A program written from that trace, never traced again, reports and collects
-    them again (`replay`), as its trace did; the facts it read go with its held value (`_cache.holding`)."""
+    """What a trace of Dew's reported as it ran (`recorded`): its routes, its launches (`tuning.Observed`),
+    what it collected for a block around it (`_cache.collected_apart`) and the calls it bound
+    (`_cache.bound_apart`). A program written from that trace reports, collects and binds them again
+    (`replay`), only there: a trace taken for its types binds nothing; its facts go with its held value."""
 
     routes: tuple
     launches: tuning.Seen
     collected: tuple = ()
+    bound: tuple = ()
 
     def replay(self) -> None:
-        """The trace's routes, launches and collections reported where its program is written."""
+        """The trace's routes, launches, collections and bindings reported where its program is written."""
         from dew.nn.kernels.tuning import noted
 
         generation.reported(self.routes)
         noted(self.launches)
         _cache.collect_again(self.collected)
+        _cache.bind_again(self.bound)
 
 
 def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
@@ -2384,9 +2392,10 @@ def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
     # Imported where used: tuning imports the algebra's terms, which this module's package imports.
     from dew.nn.kernels.tuning import seen as launched
 
-    with generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected:
+    with (generation.routes(alone=True) as routes, launched() as seen, _cache.collected_apart() as collected,
+          _cache.bound_apart() as bound):
         made = make()
-    return made, Recorded(tuple(routes), seen, tuple(collected))
+    return made, Recorded(tuple(routes), seen, tuple(collected), tuple(bound))
 
 
 class _Trace(NamedTuple):

@@ -580,8 +580,13 @@ def valid_order(valid: jax.Array, *, xp=jnp) -> tuple[jax.Array, jax.Array]:
     physical slot behind each compact column `[rows, slots]`, and how many
     slots of each row are real `[rows]`. A stable sort of the validity, so a
     row's tokens keep their order; a caller says what its columns past the
-    count hold (decoding's -1 history tokens, a convolution's zero column). `xp` is the array module."""
+    count hold (decoding's -1 history tokens, a convolution's zero column). `xp` is the array module.
+    A row an Explicit axis splits is sorted whole on its device (`_whole_rows`), its order and count placed
+    by rows alone, whole along the row, which a gather by them reads whole too and a gather back by each
+    slot's rank lays as the slots lie (`dew.nn.scatter.gather_positions`; row 17787)."""
     valid = xp.asarray(valid, bool)
+    if xp is not np:
+        (valid,), _ = _whole_rows(valid)
     return xp.argsort(~valid, axis=-1, stable=True), xp.sum(valid, axis=-1, dtype=np.int32)
 
 

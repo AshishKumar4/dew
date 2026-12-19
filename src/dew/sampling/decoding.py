@@ -42,7 +42,7 @@ from dew.batch import token_ids
 from dew.layout import valid_order
 from dew.mesh import explicit_placement, row_axes, spec_axes
 from dew.nn import categorical
-from dew.nn.scatter import DROPPED
+from dew.nn.scatter import DROPPED, gather_positions
 from dew.sampling.vocabulary import (
     Referencing,
     Tokenizing,
@@ -127,7 +127,7 @@ class StepState:
 def _compact(tokens: jax.Array, valid: jax.Array) -> tuple[jax.Array, jax.Array]:
     order, lengths = valid_order(valid)
     kept = jnp.arange(tokens.shape[1])[None, :] < lengths[:, None]
-    return jnp.where(kept, jnp.take_along_axis(tokens, order, axis=-1), -1), lengths
+    return jnp.where(kept, gather_positions(tokens, order), -1), lengths
 
 
 def _suffix(tokens: jax.Array, lengths: jax.Array, width: int) -> jax.Array:

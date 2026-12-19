@@ -16,12 +16,13 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
+import operator
 import struct
 import threading
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from typing import ClassVar, Protocol, Self, TypedDict
+from typing import ClassVar, NamedTuple, Protocol, Self, SupportsIndex, TypedDict
 
 import jax
 import numpy as np
@@ -32,12 +33,16 @@ from dew._rime import algebra_proofs as _rime_proofs, op_work as _rime_op_work
 from dew._rime.facts import Work
 from dew.nn.kernels.targets import GpuTarget
 
-type ScalarArg = int | float | str | bool | tuple[int, ...] | tuple[AlgebraNode, ...]
+type ScalarArg = (
+    int | float | str | bool | SupportsIndex | tuple[SupportsIndex, ...] | tuple[AlgebraNode, ...]
+)
 type NodeArg = AlgebraNode | ScalarArg | type
 type ArenaValue = AlgebraNode | int | float | str | tuple[ArenaValue, ...]
 type SortClass = type[AlgebraNode] | type
 type ConstructorRef = Callable[..., AlgebraNode] | str
-type PatternExpr = AlgebraNode | FactCall | int | float | str | bool | tuple[PatternExpr, ...]
+type PatternExpr = (
+    AlgebraNode | FactCall | int | float | str | bool | SupportsIndex | tuple[PatternExpr, ...]
+)
 type RuleFactClause = EqFact | FactCall | AlgebraNode
 type RuleActionClause = UnionAction | SetAction | FactCall | AlgebraNode
 type TypedNodeEntry = (
@@ -91,20 +96,61 @@ class CheckedDagPayload(TypedDict):
     nodes: list[tuple[object, ...]]
 
 
+class _Schema(NamedTuple):
+    ctors: dict[str, int]
+    ctor_sorts: dict[str, str]
+    funcs: dict[str, int]
+    rels: dict[str, int]
+    node_tags: dict[str, int]
+    seed_tags: dict[str, int]
+    dag_tags: dict[str, int]
+
+
 @functools.cache
-def _schema_ids() -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+def _schema() -> _Schema:
     raw = _rime.algebra_schema_ids()
-    return dict(raw["ctors"]), dict(raw["funcs"]), dict(raw["rels"])
+    return _Schema(
+        ctors=dict(raw["ctors"]),
+        ctor_sorts=dict(raw["ctor_sorts"]),
+        funcs=dict(raw["funcs"]),
+        rels=dict(raw["rels"]),
+        node_tags=dict(raw["node_tags"]),
+        seed_tags=dict(raw["seed_tags"]),
+        dag_tags=dict(raw["dag_tags"]),
+    )
 
 
 def func_id(name: str) -> int:
     """Returns the closed `FuncId` byte tag for `name` directly from `rime_algebra::schema`."""
-    return _schema_ids()[1][name]
+    return _schema().funcs[name]
 
 
 def rel_id(name: str) -> int:
     """Returns the closed `RelId` byte tag for `name` directly from `rime_algebra::schema`."""
-    return _schema_ids()[2][name]
+    return _schema().rels[name]
+
+
+_SORT_NAMES: frozenset[str] = frozenset(("Term", "Token", "Affine", "Chunk"))
+_BOUND_CTORS: dict[object, str] = {}
+"""Native Rust schema op name directly bound to each Python constructor function."""
+
+
+def _ctor[NodeT: AlgebraNode, **P](
+    op: str,
+) -> Callable[[Callable[P, tuple[type[NodeT], tuple[NodeArg, ...]]]], Callable[P, NodeT]]:
+    """Binds an arg-normalizing constructor factory once to its native Rust `CtorId` in `ALL_CTORS`."""
+    _ = _schema().ctors[op]
+
+    def wrap(normalize: Callable[P, tuple[type[NodeT], tuple[NodeArg, ...]]]) -> Callable[P, NodeT]:
+        @functools.wraps(normalize)
+        def factory(*args: P.args, **kwargs: P.kwargs) -> NodeT:
+            cls, normalized = normalize(*args, **kwargs)
+            return cls(op, normalized)
+
+        _BOUND_CTORS[factory] = op
+        return factory
+
+    return wrap
 
 
 _INTERN_LOCK = threading.Lock()
@@ -125,18 +171,47 @@ class AlgebraNode:
     """Hash-consed immutable DAG node for `Term`, `Token`, `Affine`, and `Chunk`.
 
     Structurally equal nodes share one Python object via `_INTERN`, so equality is `is` and
-    hashing is an O(1) cached integer read without recursive traversal.
+    hashing is an O(1) cached integer read without recursive traversal. Every non-pattern node
+    holds its native Rust `CtorId` directly (`ctor_id`).
     """
 
-    __slots__ = ("__weakref__", "_hash", "args", "op")
+    __slots__ = ("__weakref__", "_hash", "args", "ctor_id", "op")
 
     op: str
+    ctor_id: int
     args: tuple[NodeArg, ...]
     _hash: int
 
     _CONSTRUCTOR_OPS: ClassVar[dict[str, str]] = {}
 
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        if cls.__name__ not in _SORT_NAMES:
+            return
+        schema = _schema()
+        ops: dict[str, str] = {}
+        for name, member in cls.__dict__.items():
+            raw = member.__func__ if isinstance(member, classmethod) else member
+            op = _BOUND_CTORS.get(raw)
+            if op is not None:
+                if schema.ctor_sorts[op] != cls.__name__:
+                    raise ValueError(
+                        f"{cls.__name__}.{name} bound to {op!r} of sort {schema.ctor_sorts[op]!r}"
+                    )
+                ops[name] = op
+        cls._CONSTRUCTOR_OPS = ops
+
     def __new__(cls, op: str, args: tuple[NodeArg, ...]) -> Self:
+        if op == "$var":
+            ctor_id = -1
+        else:
+            schema = _schema()
+            ctor_id = schema.ctors[op]
+            expected_sort = schema.ctor_sorts[op]
+            if cls.__name__ != "AlgebraNode" and cls.__name__ != expected_sort:
+                raise TypeError(
+                    f"constructor {op!r} belongs to sort {expected_sort!r}, not {cls.__name__!r}"
+                )
         cache_key = (cls, op, tuple(_arg_key(arg) for arg in args))
         with _INTERN_LOCK:
             existing = _INTERN.get(cache_key)
@@ -144,6 +219,7 @@ class AlgebraNode:
                 return existing
             made = object.__new__(cls)
             object.__setattr__(made, "op", op)
+            object.__setattr__(made, "ctor_id", ctor_id)
             object.__setattr__(made, "args", args)
             object.__setattr__(made, "_hash", hash(cache_key))
             _INTERN[cache_key] = made
@@ -214,63 +290,90 @@ class Term(AlgebraNode):
     __slots__ = ()
 
     @classmethod
-    def leaf(cls, index: int | PatternVar) -> Term:
-        return cls("TermLeaf", (_int_arg(index),))
+    @_ctor("TermLeaf")
+    def leaf(cls, index: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return cls, (_int_arg(index),)
 
     @classmethod
-    def literal(cls, index: int | PatternVar) -> Term:
-        return cls("TermLiteral", (_int_arg(index),))
+    @_ctor("TermLiteral")
+    def literal(cls, index: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return cls, (_int_arg(index),)
 
     @classmethod
-    def bundle(cls, roots: Iterable[Term] | PatternVar) -> Term:
+    @_ctor("TermBundle")
+    def bundle(cls, roots: Iterable[Term] | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
         if isinstance(roots, PatternVar):
-            return cls("TermBundle", (roots,))
-        return cls("TermBundle", (tuple(_term_arg(r) for r in roots),))
+            return cls, (roots,)
+        return cls, (tuple(_term_arg(r) for r in roots),)
 
-    def binary(self, name: str | PatternVar, other: Term, params: int | PatternVar) -> Term:
-        return Term("TermBinary", (_term_arg(self), _str_arg(name), _term_arg(other), _int_arg(params)))
+    @_ctor("TermBinary")
+    def binary(
+        self, name: str | PatternVar, other: Term, params: int | PatternVar
+    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _str_arg(name), _term_arg(other), _int_arg(params))
 
-    def compare(self, name: str | PatternVar, other: Term, params: int | PatternVar) -> Term:
-        return Term("TermCompare", (_term_arg(self), _str_arg(name), _term_arg(other), _int_arg(params)))
+    @_ctor("TermCompare")
+    def compare(
+        self, name: str | PatternVar, other: Term, params: int | PatternVar
+    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _str_arg(name), _term_arg(other), _int_arg(params))
 
-    def unary(self, name: str | PatternVar, params: int | PatternVar) -> Term:
-        return Term("TermUnary", (_term_arg(self), _str_arg(name), _int_arg(params)))
+    @_ctor("TermUnary")
+    def unary(
+        self, name: str | PatternVar, params: int | PatternVar
+    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _str_arg(name), _int_arg(params))
 
-    def select(self, false_val: Term, true_val: Term) -> Term:
-        return Term("TermSelect", (_term_arg(self), _term_arg(false_val), _term_arg(true_val)))
+    @_ctor("TermSelect")
+    def select(self, false_val: Term, true_val: Term) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _term_arg(false_val), _term_arg(true_val))
 
-    def clamp(self, operand: Term, upper: Term) -> Term:
-        return Term("TermClamp", (_term_arg(self), _term_arg(operand), _term_arg(upper)))
+    @_ctor("TermClamp")
+    def clamp(self, operand: Term, upper: Term) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _term_arg(operand), _term_arg(upper))
 
-    def convert(self, params: int | PatternVar) -> Term:
-        return Term("TermConvert", (_term_arg(self), _int_arg(params)))
+    @_ctor("TermConvert")
+    def convert(self, params: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _int_arg(params))
 
-    def shaped(self, name: str | PatternVar, params: int | PatternVar) -> Term:
-        return Term("TermShaped", (_term_arg(self), _str_arg(name), _int_arg(params)))
+    @_ctor("TermShaped")
+    def shaped(
+        self, name: str | PatternVar, params: int | PatternVar
+    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _str_arg(name), _int_arg(params))
 
+    @_ctor("TermReduce")
     def reduce(
         self, monoid: str | PatternVar, axes: Sequence[int] | PatternVar, params: int | PatternVar
-    ) -> Term:
-        return Term("TermReduce", (_term_arg(self), _str_arg(monoid), _axes_arg(axes), _int_arg(params)))
+    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _str_arg(monoid), _axes_arg(axes), _int_arg(params))
 
-    def dot(self, other: Term, params: int | PatternVar) -> Term:
-        return Term("TermDot", (_term_arg(self), _term_arg(other), _int_arg(params)))
+    @_ctor("TermDot")
+    def dot(self, other: Term, params: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _term_arg(other), _int_arg(params))
 
     @classmethod
-    def state(cls, index: int | PatternVar, side: int | PatternVar) -> Term:
-        return cls("TermState", (_int_arg(index), _int_arg(side)))
+    @_ctor("TermState")
+    def state(
+        cls, index: int | PatternVar, side: int | PatternVar
+    ) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return cls, (_int_arg(index), _int_arg(side))
 
-    def held(self, side: int | PatternVar) -> Term:
-        return Term("TermHeld", (_term_arg(self), _int_arg(side)))
+    @_ctor("TermHeld")
+    def held(self, side: int | PatternVar) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self), _int_arg(side))
 
-    def stepped(self) -> Term:
-        return Term("TermStepped", (_term_arg(self),))
+    @_ctor("TermStepped")
+    def stepped(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self),)
 
-    def merged(self) -> Term:
-        return Term("TermMerged", (_term_arg(self),))
+    @_ctor("TermMerged")
+    def merged(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self),)
 
-    def finished(self) -> Term:
-        return Term("TermFinished", (_term_arg(self),))
+    @_ctor("TermFinished")
+    def finished(self) -> tuple[type[Term], tuple[NodeArg, ...]]:
+        return Term, (_term_arg(self),)
 
 
 class PatternVar(Term):
@@ -318,62 +421,77 @@ class Token(AlgebraNode):
     __slots__ = ()
 
     @classmethod
-    def state(cls) -> Token:
-        return cls("TokenState", ())
+    @_ctor("TokenState")
+    def state(cls) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, ()
 
     @classmethod
-    def second(cls) -> Token:
-        return cls("TokenSecond", ())
+    @_ctor("TokenSecond")
+    def second(cls) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, ()
 
     @classmethod
-    def pair(cls, first: Token, second: Token) -> Token:
-        return cls("TokenPair", (first, second))
+    @_ctor("TokenPair")
+    def pair(cls, first: Token, second: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (first, second)
 
     @classmethod
-    def value(cls, index: int) -> Token:
-        return cls("TokenValue", (int(index),))
+    @_ctor("TokenValue")
+    def value(cls, index: int) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (int(index),)
 
     @classmethod
-    def literal(cls, value: float) -> Token:
-        return cls("TokenLiteral", (float(value),))
+    @_ctor("TokenLiteral")
+    def literal(cls, value: float) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (float(value),)
 
     @classmethod
-    def zero(cls) -> Token:
-        return cls("TokenZero", ())
+    @_ctor("TokenZero")
+    def zero(cls) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, ()
 
     @classmethod
-    def scalar(cls, value: Token) -> Token:
-        return cls("TokenScalar", (value,))
+    @_ctor("TokenScalar")
+    def scalar(cls, value: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (value,)
 
     @classmethod
-    def column(cls, vector: Token) -> Token:
-        return cls("TokenColumn", (vector,))
+    @_ctor("TokenColumn")
+    def column(cls, vector: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (vector,)
 
     @classmethod
-    def row(cls, vector: Token) -> Token:
-        return cls("TokenRow", (vector,))
+    @_ctor("TokenRow")
+    def row(cls, vector: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (vector,)
 
-    def times(self, other: Token) -> Token:
-        return Token("TokenTimes", (self, other))
+    @_ctor("TokenTimes")
+    def times(self, other: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return Token, (self, other)
 
-    def plus(self, other: Token) -> Token:
-        return Token("TokenPlus", (self, other))
-
-    @classmethod
-    def read(cls, vector: Token, matrix: Token) -> Token:
-        return cls("TokenRead", (vector, matrix))
-
-    @classmethod
-    def applied(cls, matrix: Token, vector: Token) -> Token:
-        return cls("TokenApplied", (matrix, vector))
+    @_ctor("TokenPlus")
+    def plus(self, other: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return Token, (self, other)
 
     @classmethod
-    def exp(cls, value: Token) -> Token:
-        return cls("TokenExp", (value,))
+    @_ctor("TokenRead")
+    def read(cls, vector: Token, matrix: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (vector, matrix)
 
     @classmethod
-    def exp2(cls, value: Token) -> Token:
-        return cls("TokenExp2", (value,))
+    @_ctor("TokenApplied")
+    def applied(cls, matrix: Token, vector: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (matrix, vector)
+
+    @classmethod
+    @_ctor("TokenExp")
+    def exp(cls, value: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (value,)
+
+    @classmethod
+    @_ctor("TokenExp2")
+    def exp2(cls, value: Token) -> tuple[type[Token], tuple[NodeArg, ...]]:
+        return cls, (value,)
 
 
 class Affine(AlgebraNode):
@@ -382,22 +500,28 @@ class Affine(AlgebraNode):
     __slots__ = ()
 
     @classmethod
-    def decayed(cls, base2: int, per_key: int, exponent: Token, left: Token, right: Token) -> Affine:
-        return cls("AffineDecayed", (int(base2), int(per_key), exponent, left, right))
+    @_ctor("AffineDecayed")
+    def decayed(
+        cls, base2: int, per_key: int, exponent: Token, left: Token, right: Token
+    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
+        return cls, (int(base2), int(per_key), exponent, left, right)
 
     @classmethod
+    @_ctor("AffineDecayedAcross")
     def decayed_across(
         cls, base2: int, per_key: int, exponent: Token, across: Token, left: Token, right: Token
-    ) -> Affine:
-        return cls("AffineDecayedAcross", (int(base2), int(per_key), exponent, across, left, right))
+    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
+        return cls, (int(base2), int(per_key), exponent, across, left, right)
 
     @classmethod
+    @_ctor("AffineCorrected")
     def corrected(
         cls, base2: int, per_key: int, exponent: Token, left: Token, right: Token, correction: Token
-    ) -> Affine:
-        return cls("AffineCorrected", (int(base2), int(per_key), exponent, left, right, correction))
+    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
+        return cls, (int(base2), int(per_key), exponent, left, right, correction)
 
     @classmethod
+    @_ctor("AffineErasedBefore")
     def erased_before(
         cls,
         base2: int,
@@ -407,19 +531,18 @@ class Affine(AlgebraNode):
         correction: Token,
         left: Token,
         right: Token,
-    ) -> Affine:
-        return cls(
-            "AffineErasedBefore",
-            (int(base2), int(per_key), exponent, erase, correction, left, right),
-        )
+    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
+        return cls, (int(base2), int(per_key), exponent, erase, correction, left, right)
 
     @classmethod
+    @_ctor("AffineCorrectedBefore")
     def corrected_before(
         cls, base2: int, per_key: int, exponent: Token, left: Token, right: Token, correction: Token
-    ) -> Affine:
-        return cls("AffineCorrectedBefore", (int(base2), int(per_key), exponent, left, right, correction))
+    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
+        return cls, (int(base2), int(per_key), exponent, left, right, correction)
 
     @classmethod
+    @_ctor("AffineCoupled")
     def coupled(
         cls,
         base2: int,
@@ -429,16 +552,18 @@ class Affine(AlgebraNode):
         left: Token,
         right: Token,
         correction: Token,
-    ) -> Affine:
-        return cls("AffineCoupled", (int(base2), first, lam, second, left, right, correction))
+    ) -> tuple[type[Affine], tuple[NodeArg, ...]]:
+        return cls, (int(base2), first, lam, second, left, right, correction)
 
     @classmethod
-    def readout(cls, reader: Token, free: Token) -> Affine:
-        return cls("AffineReadout", (reader, free))
+    @_ctor("AffineReadout")
+    def readout(cls, reader: Token, free: Token) -> tuple[type[Affine], tuple[NodeArg, ...]]:
+        return cls, (reader, free)
 
     @classmethod
-    def applied(cls, reader: Token, free: Token) -> Affine:
-        return cls("AffineApplied", (reader, free))
+    @_ctor("AffineApplied")
+    def applied(cls, reader: Token, free: Token) -> tuple[type[Affine], tuple[NodeArg, ...]]:
+        return cls, (reader, free)
 
 
 class Chunk(AlgebraNode):
@@ -447,145 +572,155 @@ class Chunk(AlgebraNode):
     __slots__ = ()
 
     @classmethod
-    def token(cls, name: str) -> Chunk:
-        return cls("ChunkToken", (str(name),))
+    @_ctor("ChunkToken")
+    def token(cls, name: str) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (str(name),)
 
     @classmethod
-    def entering(cls) -> Chunk:
-        return cls("ChunkEntering", ())
+    @_ctor("ChunkEntering")
+    def entering(cls) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, ()
 
     @classmethod
-    def prefix(cls) -> Chunk:
-        return cls("ChunkPrefix", ())
+    @_ctor("ChunkPrefix")
+    def prefix(cls) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, ()
 
     @classmethod
-    def decay(cls, part: str, prefix: Chunk) -> Chunk:
-        return cls("ChunkDecay", (str(part), prefix))
+    @_ctor("ChunkDecay")
+    def decay(cls, part: str, prefix: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (str(part), prefix)
 
     @classmethod
-    def across_prefix(cls) -> Chunk:
-        return cls("ChunkAcrossPrefix", ())
+    @_ctor("ChunkAcrossPrefix")
+    def across_prefix(cls) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, ()
 
     @classmethod
-    def across(cls, part: str, prefix: Chunk) -> Chunk:
-        return cls("ChunkAcross", (str(part), prefix))
+    @_ctor("ChunkAcross")
+    def across(cls, part: str, prefix: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (str(part), prefix)
 
     @classmethod
-    def loop(cls, values: Chunk) -> Chunk:
-        return cls("ChunkLoop", (values,))
+    @_ctor("ChunkLoop")
+    def loop(cls, values: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (values,)
 
     @classmethod
-    def plain(cls, values: Chunk) -> Chunk:
-        return cls("ChunkPlain", (values,))
+    @_ctor("ChunkPlain")
+    def plain(cls, values: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (values,)
 
     @classmethod
-    def pair(cls, outputs: Chunk, state: Chunk) -> Chunk:
-        return cls("ChunkPair", (outputs, state))
+    @_ctor("ChunkPair")
+    def pair(cls, outputs: Chunk, state: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (outputs, state)
 
-    def outputs(self) -> Chunk:
-        return Chunk("ChunkOutputs", (self,))
+    @_ctor("ChunkOutputs")
+    def outputs(self) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return Chunk, (self,)
 
-    def state(self) -> Chunk:
-        return Chunk("ChunkState", (self,))
-
-    @classmethod
-    def gram(cls, left: Chunk, right: Chunk, apart: int, between: Chunk) -> Chunk:
-        return cls("ChunkGram", (left, right, int(apart), between))
-
-    def rows(self, scale: Chunk) -> Chunk:
-        return Chunk("ChunkRows", (self, scale))
-
-    def times(self, other: Chunk) -> Chunk:
-        return Chunk("ChunkTimes", (self, other))
-
-    def matmul(self, other: Chunk) -> Chunk:
-        return Chunk("ChunkMatmul", (self, other))
-
-    def plus(self, other: Chunk) -> Chunk:
-        return Chunk("ChunkPlus", (self, other))
-
-    def minus(self, other: Chunk) -> Chunk:
-        return Chunk("ChunkMinus", (self, other))
+    @_ctor("ChunkState")
+    def state(self) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return Chunk, (self,)
 
     @classmethod
-    def spread(cls, readers: Chunk, values: Chunk, keys: Chunk, between: Chunk) -> Chunk:
-        return cls("ChunkSpread", (readers, values, keys, between))
+    @_ctor("ChunkGram")
+    def gram(
+        cls, left: Chunk, right: Chunk, apart: int, between: Chunk
+    ) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (left, right, int(apart), between)
+
+    @_ctor("ChunkRows")
+    def rows(self, scale: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return Chunk, (self, scale)
+
+    @_ctor("ChunkTimes")
+    def times(self, other: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return Chunk, (self, other)
+
+    @_ctor("ChunkMatmul")
+    def matmul(self, other: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return Chunk, (self, other)
+
+    @_ctor("ChunkPlus")
+    def plus(self, other: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return Chunk, (self, other)
+
+    @_ctor("ChunkMinus")
+    def minus(self, other: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return Chunk, (self, other)
 
     @classmethod
-    def weighed(cls, scores: Chunk, values: Chunk, between: Chunk) -> Chunk:
-        return cls("ChunkWeighed", (scores, values, between))
+    @_ctor("ChunkSpread")
+    def spread(
+        cls, readers: Chunk, values: Chunk, keys: Chunk, between: Chunk
+    ) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (readers, values, keys, between)
 
     @classmethod
-    def columns(cls, state: Chunk, whole: Chunk) -> Chunk:
-        return cls("ChunkColumns", (state, whole))
+    @_ctor("ChunkWeighed")
+    def weighed(
+        cls, scores: Chunk, values: Chunk, between: Chunk
+    ) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (scores, values, between)
 
     @classmethod
-    def applied(cls, state: Chunk, readers: Chunk) -> Chunk:
-        return cls("ChunkApplied", (state, readers))
+    @_ctor("ChunkColumns")
+    def columns(cls, state: Chunk, whole: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (state, whole)
 
     @classmethod
-    def decayed(cls, state: Chunk, whole: Chunk) -> Chunk:
-        return cls("ChunkDecayed", (state, whole))
+    @_ctor("ChunkApplied")
+    def applied(cls, state: Chunk, readers: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (state, readers)
 
     @classmethod
-    def written(cls, keys: Chunk, values: Chunk, to_last: Chunk) -> Chunk:
-        return cls("ChunkWritten", (keys, values, to_last))
+    @_ctor("ChunkDecayed")
+    def decayed(cls, state: Chunk, whole: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (state, whole)
 
     @classmethod
-    def solve(cls, lower: Chunk, given: Chunk) -> Chunk:
-        return cls("ChunkSolve", (lower, given))
+    @_ctor("ChunkWritten")
+    def written(
+        cls, keys: Chunk, values: Chunk, to_last: Chunk
+    ) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (keys, values, to_last)
 
     @classmethod
-    def doubled(cls, lower: Chunk) -> Chunk:
-        return cls("ChunkDoubled", (lower,))
+    @_ctor("ChunkSolve")
+    def solve(cls, lower: Chunk, given: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (lower, given)
 
     @classmethod
-    def substituted(cls, lower: Chunk, given: Chunk) -> Chunk:
-        return cls("ChunkSubstituted", (lower, given))
+    @_ctor("ChunkDoubled")
+    def doubled(cls, lower: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (lower,)
+
+    @classmethod
+    @_ctor("ChunkSubstituted")
+    def substituted(cls, lower: Chunk, given: Chunk) -> tuple[type[Chunk], tuple[NodeArg, ...]]:
+        return cls, (lower, given)
 
 
-_SORT_CLASSES: tuple[type[AlgebraNode], ...] = (Term, Token, Affine, Chunk)
-
-
-def _derived_ops(cls: type[AlgebraNode]) -> dict[str, str]:
-    prefix = cls.__name__
-    valid = _schema_ids()[0]
-    ops: dict[str, str] = {}
-    for name in cls.__dict__:
-        if name.startswith("_"):
-            continue
-        op = f"{prefix}{''.join(part.capitalize() for part in name.split('_'))}"
-        if op in valid:
-            ops[name] = op
-    return ops
-
-
-for _cls in _SORT_CLASSES:
-    _cls._CONSTRUCTOR_OPS = _derived_ops(_cls)
-
+_SORT_BY_NAME: dict[str, type[AlgebraNode]] = {
+    cls.__name__: cls for cls in (Term, Token, Affine, Chunk)
+}
 _OP_TO_CLS: dict[str, type[AlgebraNode]] = {
-    op: cls for cls in _SORT_CLASSES for op in cls._CONSTRUCTOR_OPS.values()
+    op: _SORT_BY_NAME[sort]
+    for op, sort in _schema().ctor_sorts.items()
+    if sort in _SORT_BY_NAME
 }
 
 
 def ref_of(constructor: ConstructorRef) -> str:
-    """Canonical constructor op tag derived from `rime-algebra`'s schema."""
+    """Canonical constructor op tag directly bound on `constructor`."""
     if isinstance(constructor, str):
         return constructor
-    if isinstance(constructor, types.MethodType):
-        owner = constructor.__self__
-        if isinstance(owner, type) and issubclass(owner, AlgebraNode):
-            op = owner._CONSTRUCTOR_OPS.get(constructor.__name__)
-            if op is not None:
-                return op
-    if isinstance(constructor, types.FunctionType):
-        qualname = constructor.__qualname__
-        method_name = constructor.__name__
-        for cls in _SORT_CLASSES:
-            if qualname.startswith(f"{cls.__name__}."):
-                op = cls._CONSTRUCTOR_OPS.get(method_name)
-                if op is not None:
-                    return op
+    raw = constructor.__func__ if isinstance(constructor, types.MethodType) else constructor
+    op = _BOUND_CTORS.get(raw)
+    if op is not None:
+        return op
     raise KeyError(f"unknown algebra constructor {constructor!r}")
 
 
@@ -636,7 +771,21 @@ class TypedJobBuilder:
     """
 
     def __init__(self) -> None:
-        self._ctor_ids, self._func_ids, self._rel_ids = _schema_ids()
+        schema = _schema()
+        self._ctor_ids = schema.ctors
+        self._func_ids = schema.funcs
+        self._rel_ids = schema.rels
+        nt = schema.node_tags
+        self._tag_int = nt["Int"]
+        self._tag_float = nt["Float"]
+        self._tag_str = nt["Str"]
+        self._tag_int_vec = nt["IntVec"]
+        self._tag_term_vec = nt["TermVec"]
+        self._tag_ctor = nt["Ctor"]
+        st = schema.seed_tags
+        self._seed_set = st["Set"]
+        self._seed_fact = st["Fact"]
+        self._seed_union = st["Union"]
         self._nodes: list[TypedNodeEntry] = []
         self._seeds: list[TypedSeedEntry] = []
         self._roots: list[tuple[str, int]] = []
@@ -672,21 +821,21 @@ class TypedJobBuilder:
 
     def _bind_int(self, value: int) -> int:
         v = int(value)
-        return self._intern_scalar(self._int_ids, v, 0, v)
+        return self._intern_scalar(self._int_ids, v, self._tag_int, v)
 
     def _bind_float(self, value: float) -> int:
         f = float(value)
         key = b"nan" if math.isnan(f) else struct.pack(">d", f)
-        return self._intern_scalar(self._float_ids, key, 1, f)
+        return self._intern_scalar(self._float_ids, key, self._tag_float, f)
 
     def _bind_str(self, value: str) -> int:
-        return self._intern_scalar(self._str_ids, value, 2, value)
+        return self._intern_scalar(self._str_ids, value, self._tag_str, value)
 
     def _bind_int_vec(self, values: Sequence[int]) -> int:
-        return self._intern_vec(self._ivec_ids, tuple(int(v) for v in values), 3)
+        return self._intern_vec(self._ivec_ids, tuple(int(v) for v in values), self._tag_int_vec)
 
     def _bind_term_vec(self, child_ids: Sequence[int]) -> int:
-        return self._intern_vec(self._tvec_ids, tuple(child_ids), 4)
+        return self._intern_vec(self._tvec_ids, tuple(child_ids), self._tag_term_vec)
 
     def bind(self, node: AlgebraNode) -> int:
         """Emits postorder typed node definitions for `node` and returns its dense node index."""
@@ -715,19 +864,37 @@ class TypedJobBuilder:
                 elems = cur.args[0]
                 if not isinstance(elems, tuple):
                     raise TypeError(f"TermBundle expects tuple of Terms, got {elems!r}")
-                tvec_id = self._bind_term_vec(
-                    [self._node_ids[m] for m in elems if isinstance(m, AlgebraNode)]
-                )
-                child_ids = [tvec_id]
+                child_ids = [self._bind_term_tuple(elems, already_traversed=True)]
             else:
-                child_ids = [self._bind_arg_already_traversed(arg) for arg in cur.args]
-            ctor_id = self._ctor_ids[cur.op]
-            self._node_ids[cur] = self._emit_node((5, ctor_id, child_ids))
+                child_ids = [self._bind_arg(arg, already_traversed=True) for arg in cur.args]
+            if cur.ctor_id < 0:
+                raise KeyError(cur.op)
+            self._node_ids[cur] = self._emit_node((self._tag_ctor, cur.ctor_id, child_ids))
         return self._node_ids[node]
 
-    def _bind_arg_already_traversed(self, arg: NodeArg) -> int:
+    def _bind_term_tuple(
+        self, members: Sequence[AlgebraNode | SupportsIndex], *, already_traversed: bool
+    ) -> int:
+        ids: list[int] = []
+        for member in members:
+            if not isinstance(member, Term):
+                raise TypeError(f"expected Term element in TermVec, got {member!r} ({type(member).__name__})")
+            ids.append(self._node_ids[member] if already_traversed else self.bind(member))
+        return self._bind_term_vec(ids)
+
+    def _bind_int_tuple(self, members: Sequence[AlgebraNode | SupportsIndex]) -> int:
+        ints: list[int] = []
+        for member in members:
+            if isinstance(member, bool) or not isinstance(member, SupportsIndex):
+                raise TypeError(
+                    f"expected integer element in IntVec, got {member!r} ({type(member).__name__})"
+                )
+            ints.append(operator.index(member))
+        return self._bind_int_vec(ints)
+
+    def _bind_arg(self, arg: NodeArg, *, already_traversed: bool) -> int:
         if isinstance(arg, AlgebraNode):
-            return self._node_ids[arg]
+            return self._node_ids[arg] if already_traversed else self.bind(arg)
         if isinstance(arg, bool):
             return self._bind_int(1 if arg else 0)
         if isinstance(arg, int):
@@ -738,45 +905,31 @@ class TypedJobBuilder:
             return self._bind_str(arg)
         if isinstance(arg, tuple):
             if arg and isinstance(arg[0], AlgebraNode):
-                return self._bind_term_vec(
-                    [self._node_ids[m] for m in arg if isinstance(m, AlgebraNode)]
-                )
-            return self._bind_int_vec([int(m) for m in arg if isinstance(m, int)])
+                return self._bind_term_tuple(arg, already_traversed=already_traversed)
+            return self._bind_int_tuple(arg)
+        if isinstance(arg, SupportsIndex):
+            return self._bind_int(operator.index(arg))
         raise TypeError(f"unsupported typed algebra argument {arg!r} of type {type(arg).__name__}")
 
     def bind_value(self, arg: NodeArg) -> int:
         """Binds any `AlgebraNode`, scalar, or `I64Vec`/`TermVec` tuple to its dense node index."""
-        if isinstance(arg, AlgebraNode):
-            return self.bind(arg)
-        if isinstance(arg, bool):
-            return self._bind_int(1 if arg else 0)
-        if isinstance(arg, int):
-            return self._bind_int(arg)
-        if isinstance(arg, float):
-            return self._bind_float(arg)
-        if isinstance(arg, str):
-            return self._bind_str(arg)
-        if isinstance(arg, tuple):
-            if arg and isinstance(arg[0], AlgebraNode):
-                return self._bind_term_vec([self.bind(m) for m in arg if isinstance(m, AlgebraNode)])
-            return self._bind_int_vec([int(m) for m in arg if isinstance(m, int)])
-        raise TypeError(f"unsupported typed fact argument {arg!r} of type {type(arg).__name__}")
+        return self._bind_arg(arg, already_traversed=False)
 
     def bind_form_of(self, token: Token) -> int:
         """Emits the search-only `(form_of token)` Affine root node for scan token recognition."""
         tok_id = self.bind(token)
-        return self._emit_node((5, self._ctor_ids["form_of"], [tok_id]))
+        return self._emit_node((self._tag_ctor, self._ctor_ids["form_of"], [tok_id]))
 
     def emit_relation(self, name: str, *args: NodeArg) -> None:
-        self._seeds.append((1, self._rel_ids[name], [self.bind_value(a) for a in args]))
+        self._seeds.append((self._seed_fact, self._rel_ids[name], [self.bind_value(a) for a in args]))
 
     def emit_set(self, func: str, args: Sequence[NodeArg], rhs: NodeArg) -> None:
         self._seeds.append(
-            (0, self._func_ids[func], [self.bind_value(a) for a in args], self.bind_value(rhs))
+            (self._seed_set, self._func_ids[func], [self.bind_value(a) for a in args], self.bind_value(rhs))
         )
 
     def emit_union(self, lhs: AlgebraNode, rhs: AlgebraNode) -> None:
-        self._seeds.append((2, self.bind(lhs), self.bind(rhs)))
+        self._seeds.append((self._seed_union, self.bind(lhs), self.bind(rhs)))
 
     def emit_root(self, name: str, target: AlgebraNode | int) -> None:
         target_id = self.bind(target) if isinstance(target, AlgebraNode) else int(target)
@@ -814,30 +967,33 @@ def decode_checked_dag(payload: CheckedDagPayload | Mapping[str, object]) -> Are
     root_index = payload["root"]
     if not isinstance(raw_nodes, list) or not isinstance(root_index, int):
         raise TypeError("malformed CheckedDag payload")
+    dt = _schema().dag_tags
+    scalar_tags = (dt["Int"], dt["Float"], dt["Str"])
+    tag_empty, tag_vec, tag_ctor, tag_prim = dt["VecEmpty"], dt["VecOf"], dt["Ctor"], dt["PrimCtor"]
     decoded: list[ArenaValue] = [0] * len(raw_nodes)
     for node_pos, entry in enumerate(raw_nodes):
         if not isinstance(entry, tuple) or not entry:
             raise TypeError(f"malformed CheckedDag entry at index {node_pos}: {entry!r}")
         tag = entry[0]
-        if tag in (0, 1, 2):
+        if tag in scalar_tags:
             atom = entry[1]
             if not isinstance(atom, (int, float, str)):
                 raise TypeError(f"malformed CheckedDag atom at index {node_pos}: {atom!r}")
             decoded[node_pos] = atom
-        elif tag == 3:
+        elif tag == tag_empty:
             decoded[node_pos] = ()
-        elif tag == 4:
+        elif tag == tag_vec:
             child_ids = entry[1]
             if not isinstance(child_ids, list):
                 raise TypeError(f"malformed CheckedDag VecOf children at index {node_pos}: {child_ids!r}")
             decoded[node_pos] = tuple(decoded[int(c)] for c in child_ids)
-        elif tag == 5:
+        elif tag == tag_ctor:
             op = entry[1]
             child_ids = entry[2]
             if not isinstance(op, str) or not isinstance(child_ids, list):
                 raise TypeError(f"malformed CheckedDag ctor at index {node_pos}: {entry!r}")
             decoded[node_pos] = _OP_TO_CLS[op](op, tuple(_as_node_arg(decoded[int(c)]) for c in child_ids))
-        elif tag == 6:
+        elif tag == tag_prim:
             op = entry[1]
             prim = entry[2]
             child_ids = entry[3]
@@ -1162,6 +1318,8 @@ def _expr_to_ast(expr: PatternExpr) -> AstDict:
         return {"kind": "int", "value": 1 if expr else 0}
     if isinstance(expr, int):
         return {"kind": "int", "value": int(expr)}
+    if isinstance(expr, SupportsIndex):
+        return {"kind": "int", "value": operator.index(expr)}
     if isinstance(expr, float):
         return {"kind": "float", "value": float(expr)}
     if isinstance(expr, str):

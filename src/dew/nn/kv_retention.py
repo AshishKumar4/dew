@@ -9,22 +9,18 @@ from collections.abc import Mapping
 import jax
 import jax.numpy as jnp
 
-from dew.nn.kv_cache import POOLED, TABLE, leaf_name, row_axis
+from dew.nn.kv_cache import POOLED, leaf_name, row_axis
 
 
 def kept_rows(held: Mapping, latest: Mapping, exited: jax.Array) -> dict:
     """`latest`, a decode cache's entries by name, with each `exited` row's (`[B]`) as `held` holds them, a
-    leaf by its rows (`row_axis`); a paged store's pool (`POOLED`), which holds no row, as `latest` holds
-    it: the passes after a row's last wrote none of its entries there (`kv_cache.holding`), and a leaf
-    `held` holds as `latest` does as it is (row 17480: a pool of pages kept no row's own, so a count over a
-    cache its passes share, or an exit, was refused over one; rows 17667 and 17668: a restore after the
-    passes placed a compressed window where its writer placed none, and moved an offloaded pool's every
-    entry a token)."""
+    leaf by its rows (`row_axis`); every KV store's positional leaves (`POOLED`, dense and paged alike) stay
+    as `latest` holds them because `kv_cache.holding` already drops held rows' writes, so only per-row state
+    and cursors need row selection."""
     leaves, structure = jax.tree_util.tree_flatten_with_path(dict(latest))
-    stores = {path[:-1] for path, _ in leaves if leaf_name(path) == TABLE}
     kept = []
     for (path, last), old in zip(leaves, structure.flatten_up_to(dict(held)), strict=True):
-        if last is old or (path[:-1] in stores and leaf_name(path) in POOLED):
+        if last is old or leaf_name(path) in POOLED:
             kept.append(last)
         else:
             kept.append(_row_kept(last, old, exited, row_axis(path)))

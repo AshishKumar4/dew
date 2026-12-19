@@ -314,18 +314,18 @@ def holding(rows: jax.Array | None) -> Iterator[None]:
 
 
 def pooled_as(entering: Mapping, current: Mapping | None) -> dict:
-    """`entering`, a layer's (or a run's) cache entries, with every paged store's pool (`POOLED`, a store's
-    leaves beside its `TABLE`) as `current` holds it: a later pass over one cache its passes share starts
-    from its entries as the step entered them (`decoder_stack.SharedPassView`), its pool as the pass before
-    left it, whose writes lie at the step's own slots alone, which the pass writes again, so each row the
-    pass holds (`holding`) keeps its last pass's (row 17667)."""
+    """`entering`, a layer's (or a run's) cache entries, with every KV store's positional leaves (`POOLED`,
+    dense and paged alike) as `current` holds them: a later pass over one cache its passes share starts from
+    its row state and cursors as the step entered them (`decoder_stack.SharedPassView`), while keeping
+    positional payloads as the pass before left them so `holding` drops held rows' writes without resetting
+    or re-selecting full KV buffers."""
     if not isinstance(current, Mapping):
         return dict(entering)
-    if TABLE in entering:
-        return {name: current[name] if name in POOLED and name in current else value
-                for name, value in entering.items()}
-    return {name: pooled_as(value, current.get(name)) if isinstance(value, Mapping) else value
-            for name, value in entering.items()}
+    return {
+        name: (current[name] if name in POOLED and name in current
+               else pooled_as(value, current.get(name)) if isinstance(value, Mapping) else value)
+        for name, value in entering.items()
+    }
 
 
 def is_staged() -> bool:

@@ -260,11 +260,13 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
     microbatches, resumed by a trainer of another key draws the counts it drew, so it ends where its run
     uninterrupted ends, bit for bit (row 17696: the resumed run drew them under its own trainer's key); and
     that trainer placing a checkpoint an earlier Dew wrote, which records no key, after it draws under its
-    own again (its review: a placement kept the last one's key)."""
+    own again for that state, and still under the first's for the first's (its review: a placement kept the
+    last one's key; row 17806: a placement rebound the state another placed)."""
     import itertools
 
     from dew.data.dataset import Loader, replayed
     from dew.training import Checkpoints, Trainer
+    from dew.training.compiler import DrawingStep
 
     batch = token_batch()
     data = Loader(replayed(lambda partition: itertools.repeat(batch)), None, batch=batch["text"].shape[0],
@@ -283,26 +285,86 @@ def test_a_checkpoint_resumes_only_as_its_run_counted_its_passes(tmp_path, monke
             trainer(name, resumed).fit(data, steps=2, resume="require", log_every=100)
     assert int(trainer("fixed", None).fit(data, steps=2, resume="require", log_every=100).step) == 2
     whole = trainer("whole", law).fit(data, steps=4, log_every=100)
-    resumed_apart = trainer("drawn", law, key=7).fit(data, steps=4, resume="require", log_every=100)
+    resuming = trainer("drawn", law, key=7)
+    resumed_apart = resuming.fit(data, steps=4, resume="require", log_every=100)
     jax.tree.map(np.testing.assert_array_equal, jax.device_get(resumed_apart.variables),
                  jax.device_get(whole.variables))
     from dew.training.phase_passes import PhasePasses
 
     with monkeypatch.context() as patched:
-        patched.setattr(PhasePasses, "drawn_record", lambda self, key: {})
+        patched.setattr(PhasePasses, "drawn_record", lambda self, words: {})
         trainer("earlier", law).fit(data, steps=1, checkpoint_every=1, log_every=100)
     placing = trainer("drawn", law, key=7)
-
-    def drawn() -> list[int]:
-        draw = placing.phase_passes.draw(placing.key)
-        assert draw is not None
-        return [draw(position) for position in range(16)]
-
-    for directory, key in (("drawn", 0), ("earlier", 7)):
+    placed = {}
+    for directory in ("drawn", "earlier"):
         placing.checkpoints = Checkpoints(str(tmp_path / directory))
-        placing.place()
+        placed[directory] = placing.place()[0]
+    # Each placed state's step draws as its own placement bound it, and so does the step of the state it
+    # steps to, the two runs' one run key binding neither to the other's (row 17806: a second placement's
+    # key was drawn under by the first's state).
+    held = {**batch, LOOP_PASSES: np.ones(batch["text"].shape[0], np.int32)}
+    # The state a fit returns draws on as its run drew, its resumed checkpoint's key's.
+    returned = resuming.compile(resumed_apart, batch)
+    assert isinstance(returned, DrawingStep)
+    first = [law.count(words(jax.random.key(0)), position) for position in range(16)]
+    assert [returned.draw(position) for position in range(16)] == first
+    for directory, key in (("drawn", 0), ("earlier", 7)):
         expected = [law.count(words(jax.random.key(key)), position) for position in range(16)]
-        assert drawn() == expected, directory
+        step = placing.compile(placed[directory], batch)
+        assert isinstance(step, DrawingStep)
+        stepped = step(placed[directory], held)[0]
+        again = placing.compile(stepped, batch)
+        assert isinstance(again, DrawingStep)
+        for each in (step, again):
+            assert [each.draw(position) for position in range(16)] == expected, directory
+
+
+def test_a_cooldown_its_resume_runs_first_draws_as_its_run_drew(tmp_path, monkeypatch):
+    """A run drawing its looped model's pass count per microbatch, preempted inside a cooldown branch (the
+    branch pending at its saved step), resumed by a trainer of another key: the branch, run before the run's
+    own step compiles, draws as the run drew, and so does the run after it, which lands where the run nobody
+    stopped lands, bit for bit (row 17806's review: a branch's step drew under no key, and the run took it
+    after)."""
+    import itertools
+    import signal
+
+    import dew.training.trainer as fitting
+    from dew.data.dataset import Loader, replayed
+    from dew.training import Checkpoints, Cooldowns, Trainer
+    from dew.training.runtime import Preempted, PreemptionNotice
+
+    batch = token_batch()
+    law = SampledPasses(cap=CAP, law="discrete", choices=(1, CAP), weights=(1.0, 1.0))
+
+    def fit(name: str, key: int):
+        # A cooldown scales the rate its optimizer's state holds, and scores its branch on a validation split.
+        rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
+        trainer = Trainer(LMObjective(looped(steps=CAP), 16), rated, key=jax.random.key(key), split=2,
+                          checkpoints=Checkpoints(str(tmp_path / name)),
+                          advanced=TrainerAdvanced(sampled_passes=law))
+        data = Loader(replayed(lambda partition: itertools.repeat(batch)),
+                      lambda partition: iter([batch] * 2), batch=batch["text"].shape[0], records=None)
+        return trainer.fit(data, steps=4, log_every=100, checkpoint_every=1, eval_every=100,
+                           cooldowns=Cooldowns(at=(2,), length=2))
+
+    checks = itertools.count(1)
+
+    class Noticed(PreemptionNotice):
+        def reached(self) -> bool:
+            # Steps 1 and 2 check first; the third check is the branch's after its first step.
+            if next(checks) == 3:
+                signal.raise_signal(signal.SIGTERM)
+            return super().reached()
+
+    whole = fit("whole", 0)
+    with monkeypatch.context() as patched, pytest.raises(Preempted):
+        patched.setattr(fitting, "PreemptionNotice", Noticed)
+        fit("cut", 0)
+    assert Checkpoints(str(tmp_path / "cut")).cooldown(2) is not None
+    resumed = fit("cut", 7)
+    assert Checkpoints(str(tmp_path / "cut")).cooldown(2) is None
+    jax.tree.map(np.testing.assert_array_equal, jax.device_get(resumed.variables),
+                 jax.device_get(whole.variables))
 
 
 def test_a_multimodal_wrappers_looped_decoder_trains_at_its_drawn_counts_and_resumes(tmp_path):

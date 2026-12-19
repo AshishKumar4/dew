@@ -33,10 +33,11 @@ so they must share a tokenizer, and a vocabulary mismatch is refused.
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Self
 
 import jax
 import jax.numpy as jnp
@@ -91,14 +92,44 @@ Weight = float | optax.Schedule
 FeatureLoss = Literal["cosine", "l2"]
 
 
+TEACHER_RECIPE = "teacher_recipe"
+"""The training record's entry naming the low-precision recipe a distillation's frozen teacher computes in
+(`DistillationObjective.training_record`): the run's recipe's record, or None for none."""
+
+
+def saved_teacher_recipe(training: Mapping[str, JSON]) -> JSON:
+    """The recipe a step's frozen teacher computed in, as its training record states it (`TEACHER_RECIPE`):
+    the one it names; else, a record written before it named one, the run's own, as its numerics state
+    (`Numerics.low_precision`), which the teacher then computed in (row 17561)."""
+    if TEACHER_RECIPE in training:
+        return training[TEACHER_RECIPE]
+    numerics = training.get("numerics")
+    return numerics.get("low_precision") if isinstance(numerics, dict) else None
+
+
+def _run_recipe() -> JSON:
+    """The run's low-precision recipe as a training record states it (`dew.training.phase_passes.
+    numerics_record`'s `numerics.low_precision`), None for none."""
+    from dew.nn.kernels.generation import numerics
+    from dew.nn.numerics import Numerics
+    from dew.registry import to_record
+
+    recorded = to_record(numerics(), Numerics)
+    return recorded.get("low_precision") if isinstance(recorded, dict) else None
+
+
 @contextlib.contextmanager
-def _recipe_free() -> Iterator[None]:
-    """Within the block, the run's numerics without its low-precision recipe (`Numerics.low_precision`): the
-    frozen teacher's forward, which trains nothing, computes its targets at its own stated precision, the
-    recipe the student's alone (row 17561: a run's FP8 recipe quantized the teacher's projections, and moved
-    the KL's targets). Its record states it (`DistillationObjective.training_record`)."""
+def _teacher_numerics(*, in_recipe: bool) -> Iterator[None]:
+    """Within the block, the numerics the frozen teacher's forward computes in: the run's without its
+    low-precision recipe (`Numerics.low_precision`), the teacher, which trains nothing, computing its targets
+    at its own stated precision and the recipe the student's alone (row 17561: a run's FP8 recipe quantized
+    the teacher's projections and moved the KL's targets); the run's own where the teacher is `in_recipe`, as
+    a step a Dew saved before computed it (`DistillationObjective.resumed`, row 17612)."""
     from dew.nn.kernels.generation import numerics, run_precision
 
+    if in_recipe:
+        yield
+        return
     with run_precision(replace(numerics(), low_precision=None)):
         yield
 
@@ -138,6 +169,20 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
     untraced: ClassVar[Mapping[str, str]] = {
         "_projection_shapes": "a function of its feature pairs and the modules its programs run, which the "
                               "key holds"}
+    undelegated: ClassVar[Mapping[str, str]] = {
+        "complete_variables": "its draw (`init`) is each model's own, the student's and the teacher's `init`",
+        "fresh_variables": "its draw (`init`) is each model's own, the student's and the teacher's `init`",
+        "predict": "it scores through both models inside its own loss, and no run reads it as a model",
+        "final_states": "it scores through both models inside its own loss, and no run reads it as a model",
+        "output_table": "it scores through both models inside its own loss, and no run reads it as a model",
+        "predicts_by_head": "it scores through both models inside its own loss, and no run reads it as one",
+        "scored_units": "its loss mixes two models' terms, which credit no unit of the student's alone",
+        "task_settings": "its record is the student's own (`inference_record`), its task's settings among it",
+        "unfuse_head": "its loss scores the student through `predict` and a tiled full KL through "
+                       "`head_distillation`, neither taking a head's gradient in its forward: no rung of it "
+                       "moves a program"}
+    """The capabilities of the objective protocol its student or teacher states that it answers by no
+    delegation, each with the reason, every other one delegated or composed (row 17565)."""
 
     def __init__(
         self,
@@ -226,6 +271,8 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         # The student's loss runs as its own (`predict`), passing the run's progress as it does; the
         # frozen teacher reads the run's end.
         self.passes_progress = student.passes_progress
+        # A new teacher computes in no recipe; a resume takes the one its step's did (`resumed`).
+        self._teacher_in_recipe = False
         averaged = student.ema
         # The EMA follows what moves, on the student's own clock; the teacher never does.
         self.ema = None if averaged is None else replace(
@@ -306,6 +353,11 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         count = len(self.student.program_key())
         self.student.substitute(modules[:count])
         self.teacher.substitute(modules[count:])
+
+    def tiles_first(self, templated: Callable[[], bool]) -> bool:
+        """Whether a cold fit search starts its heads at their tile: as its student's does, which `tile_head`
+        moves the teacher's beside (row 17565: none, and its search climbed a rung its student's skips)."""
+        return self.student.tiles_first(templated)
 
     def tile_head(self, tile: tuple[int, int] | None = None) -> str | None:
         """Tile the student's head, the vocabulary head this objective trains, and the teacher's alike, so
@@ -406,9 +458,24 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
 
     def training_record(self) -> dict[str, JSON]:
         """`Objective.training_record`, its student's and teacher's records among it, and the recipe its
-        teacher's forward computes in, none whatever the run's (`_recipe_free`): the student's is the run's
-        numerics' record, which a resume reads beside it (row 17561)."""
-        return {**super().training_record(), "teacher_recipe": None}
+        teacher's forward computes in (`TEACHER_RECIPE`, `_teacher_numerics`): none, or the run's where its
+        resume took it (`resumed`); the student's is the run's numerics' record, which a resume reads beside
+        it (row 17561)."""
+        recipe = _run_recipe() if self._teacher_in_recipe else None
+        return {**super().training_record(), TEACHER_RECIPE: recipe}
+
+    def resumed(self, training: JSON) -> Self:
+        """`Objective.resumed`: a copy whose teacher computes in a recipe where the step's did
+        (`saved_teacher_recipe`), one a Dew saved before the record named the teacher's recipe computed under
+        one among them, so a run resumed as it was configured continues its computation, its record stating
+        that recipe again (row 17612); this one where the step's teacher computed as its does, a new run's
+        in none."""
+        in_recipe = isinstance(training, dict) and saved_teacher_recipe(training) is not None
+        if in_recipe == self._teacher_in_recipe:
+            return self
+        variant = copy.copy(self)
+        variant._teacher_in_recipe = in_recipe
+        return variant
 
     def model_variables(self, variables: Variables) -> Variables:
         """Return the student's model tree, without the teacher or the feature projections."""
@@ -447,7 +514,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             statistics, aux, student = self.student.predict(
                 student_variables, batch, student_step, train=step.training, layers=student_layers,
                 logits=whole)
-            with _recipe_free():
+            with _teacher_numerics(in_recipe=self._teacher_in_recipe):
                 _, _, teacher = self.teacher.predict(params[TEACHER], taught, teacher_step, train=False,
                                                      layers=layers, logits=whole)
             if (student.logits is not None and teacher.logits is not None
@@ -462,7 +529,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         # language model's.
         from dew.objectives.lm.chunked import head_distillation
 
-        with _recipe_free():
+        with _teacher_numerics(in_recipe=self._teacher_in_recipe):
             final, states = self.teacher.final_states(params[TEACHER], taught, teacher_step, layers=layers)
         # Where its final or a paired layer's states are not finite the teacher gives nothing there.
         kept = functools.reduce(jnp.logical_and, (jnp.all(jnp.isfinite(state), axis=-1) for state in states),
@@ -506,7 +573,9 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         # mass, the teacher's reported loss included (MaxText's
         # distillation_utils.py:492-547 and :562-566).
         weights = student.weights.astype(dtype)
-        mass = statistics.mass
+        # The teacher's terms over the student's targets' count, whatever mass its own loss holds (a loss that
+        # weighs its targets by their probability over those weights, `ProbabilityWeights.normalized`).
+        counted = jax.lax.stop_gradient(self.row_mean(weights, batch).total)
         # A position where anything the teacher gives is non-finite, its scores or a paired layer's
         # states, is left out of every term, each made finite before any arithmetic so no NaN reaches a
         # gradient through the masked branch.
@@ -536,13 +605,15 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             soft = self.row_mean(jax.lax.stop_gradient(ratio) * -student.losses.astype(dtype), batch,
                                  weights=scored).total
             estimate = self.row_mean(jax.lax.stop_gradient(ratio), batch, weights=scored).total
-        total = (1 - alpha) * statistics.total + alpha * temperature ** 2 * soft
+        anchored = alpha * temperature ** 2 * soft
         # The student's own metrics with their statistics, and each term the ratio its mean is over the
-        # student's mass, which a split step pools.
+        # student's targets, which a split step pools.
         reported: dict[str, jax.Array | Pooled] = {
             **aux.metrics, **aux.pooled, "distill/alpha": alpha, "distill/temperature": temperature,
-            "distill/kl": Ratio(estimate, mass), "distill/soft_loss": Ratio(temperature ** 2 * soft, mass),
-            "distill/teacher_loss": Ratio(self.row_mean(teacher_losses, batch, weights=scored).total, mass),
+            "distill/kl": Ratio(estimate, counted),
+            "distill/soft_loss": Ratio(temperature ** 2 * soft, counted),
+            "distill/teacher_loss": Ratio(self.row_mean(teacher_losses, batch, weights=scored).total,
+                                          counted),
             "distill/teacher_nonfinite": jnp.sum(weights * ~finite)}
         if self.features:
             projections = variables["params"].get(PROJECTIONS, {})
@@ -555,10 +626,16 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
                 distances.append(self._distance(own, jnp.where(finite[..., None], other, 0)))
             feature = (self.row_mean(jnp.stack(distances), batch, rows=1, weights=scored).total
                        / len(self.features))
-            total = total + beta * feature
-            reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, mass)})
-        mixed = (replace(routed, prediction=Ratio(total, mass)) if isinstance(routed, RoutedStatistics)
-                 else replace(routed, total=total, mass=mass))
+            anchored = anchored + beta * feature
+            reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, counted)})
+        if isinstance(routed, RoutedStatistics):
+            # The teacher's terms a term of their own over the student's targets' count, beside its loss of
+            # its own mass, whatever that is (its targets' probability weights: `ProbabilityWeights`).
+            own = replace(statistics, total=(1 - alpha) * statistics.total)
+            mixed = replace(routed, prediction=own, auxiliary=(*routed.auxiliary, Ratio(anchored, counted)))
+        else:
+            # One mass, the student's targets' count, for its own loss and the teacher's terms.
+            mixed = replace(routed, total=(1 - alpha) * statistics.total + anchored)
         return mixed, replace(aux, metrics=reported)
 
     def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:

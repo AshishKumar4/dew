@@ -22,13 +22,16 @@ from flax import linen as nn
 from lm_support import token_batch_of
 from model_support import attending
 from recording import RecordingTracker
-from reference_error import as_given, assert_as_exact, summed_as_run, widened
+from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, summed_as_run, widened
 
 from dew.batch import TEXT_KEY
 from dew.data.chat import ROLES_KEY, Role
 from dew.nn.backbones.causal_transformer import CausalTransformer
+from dew.nn.backbones.decoder_block import Mixture
+from dew.nn.backbones.decoder_stack import Loop
 from dew.objectives.base import Step
-from dew.objectives.lm import LMObjective, Perplexity
+from dew.objectives.lm import LMObjective, Perplexity, ProbabilityWeights
+from dew.objectives.routing import ExpertBalance
 from dew.training import Checkpoints, Layout, MeshSpec, Trainer, TrainerAdvanced
 
 # Needs the eight simulated CPU devices conftest configures; the GPU lane skips it.
@@ -337,6 +340,137 @@ def test_z_loss_adds_the_squared_log_partition_of_the_counted_targets():
     np.testing.assert_array_equal(aux.metrics["ce"], plain_aux.metrics["ce"])
     assert "z_loss" not in plain_aux.metrics
     assert loss != without, "the term made no difference to check"
+
+
+WEIGHED_DRAWS = 2
+"""The drawn batches a probability-weighted loss is held to its formula at: one function or another is
+decided at the first, a difference of function orders past float64's rounding."""
+
+WEIGHED_ROUNDINGS = 4096
+"""The longest chain of float64 roundings a gradient leaf of the test decoder goes through, generously: its
+sums over tokens, features, the vocabulary and layers."""
+
+
+@pytest.mark.parametrize("head", ["whole", "tiled", "fused"])
+@pytest.mark.parametrize("weighting", [ProbabilityWeights(), ProbabilityWeights(floor=0.1, normalized=True)],
+                         ids=["paper", "floored-normalized"])
+def test_a_probability_weighted_loss_and_its_gradient_are_dynamic_fine_tunings(head, weighting):
+    """An LM loss weighing each target's cross entropy by its probability (`ProbabilityWeights`, dynamic
+    fine-tuning's `-sg(p) log p`, at least its floor, over the targets' count or, normalized, their weights
+    summed) computes its loss and gradient as that formula over the float64 twin's logits, the weights held
+    still, whatever head scores it: the whole logits, a tiled head, and a fused head that takes its gradient
+    in its forward; beside a z-loss it leaves unweighted, its `ce` the unweighted cross entropy; normalized,
+    a looped decoder's loss of its first pass alone that pass's own, its mass that pass's; and in a
+    distillation it weighs the student's own loss alone, the KL over the student's targets as it was (row
+    17658; its reviews: the mass was the last pass's, and a normalized student's moved the KL's, a routed
+    one's whose balance trains its routers' biases alone too)."""
+    from dew.objectives import DistillationObjective
+
+    def twin(layers: int) -> CausalTransformer:
+        # The test decoder in float64.
+        return CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=layers, num_heads=2,
+                                 head_dim=8, mlp_features=32, max_seq_len=64, dtype="float64")
+
+    pad_id, coefficient = 0, 1e-2
+    tile = None if head == "whole" else (8, 4)
+    with jax.enable_x64(new_val=True):
+        def objectives(decoder: CausalTransformer, **balance) -> tuple[LMObjective, LMObjective]:
+            unweighed, weighs = (make_objective(model=decoder, pad_id=pad_id, z_loss=coefficient,
+                                                head_tile=tile, token_weights=given, **balance)
+                                 for given in (None, weighting))
+            if head == "tiled":
+                unweighed.head_fused = weighs.head_fused = False
+            return unweighed, weighs
+
+        model = twin(2)
+        plain, weighed = objectives(model)
+        params = widened(nn.unbox(weighed.init(jax.random.key(0))))
+
+        def formula(params, tokens):
+            targets = tokens[:, 1:]
+            logits = model.apply(params, tokens[:, :-1])
+            log_p = jnp.take_along_axis(jax.nn.log_softmax(logits), targets[..., None], axis=-1)[..., 0]
+            counted = (targets != pad_id).astype(jnp.float64)
+            held = jnp.maximum(jax.lax.stop_gradient(jnp.exp(log_p)), weighting.floor)
+            mass = jnp.sum(counted * held) if weighting.normalized else jnp.sum(counted)
+            z_term = coefficient * jnp.sum(counted * jnp.square(jax.nn.logsumexp(logits, axis=-1)))
+            ce = jnp.sum(counted * -log_p) / jnp.sum(counted)
+            return (jnp.sum(counted * held * -log_p) + z_term) / jax.lax.stop_gradient(mass), ce
+
+        def dew(params, tokens):
+            loss, aux = weighed.scalar_loss(params, {TEXT_KEY: tokens}, step_at())
+            return loss, aux.metrics["ce"]
+
+        for seed in range(WEIGHED_DRAWS):
+            tokens = jnp.asarray(token_batch(seed=seed)[TEXT_KEY])
+            (loss, ce), gradient = jax.value_and_grad(dew, has_aux=True)(params, tokens)
+            (true_loss, true_ce), true_gradient = jax.value_and_grad(formula, has_aux=True)(params, tokens)
+            for name, taken, true in (("loss", loss, true_loss), ("ce", ce, true_ce)):
+                assert_computes_the_oracle(np.asarray(taken), np.asarray(true), f"the weighted {name}",
+                                           roundings=WEIGHED_ROUNDINGS)
+            for (path, taken), true in zip(jax.tree_util.tree_leaves_with_path(gradient),
+                                           jax.tree.leaves(true_gradient), strict=True):
+                assert_computes_the_oracle(np.asarray(taken), np.asarray(true),
+                                           f"the gradient at {jax.tree_util.keystr(path)}",
+                                           roundings=WEIGHED_ROUNDINGS)
+        if head != "whole":
+            return
+        tokens = jnp.asarray(token_batch(seed=0)[TEXT_KEY])
+        if weighting.normalized:
+            # A looped decoder's loss of its first pass alone is the first pass's own, its mass that pass's.
+            looped = model.clone(loop=Loop(2, layers=(0, 1)))
+            first, alone = (make_objective(model=each, pad_id=pad_id, token_weights=weighting, **given)
+                            for each, given in ((looped, {"pass_weights": (1.0, 0.0)}),
+                                                (looped.with_passes(1), {})))
+            held = widened(nn.unbox(first.init(jax.random.key(0))))
+            taken, true = (np.asarray(each.scalar_loss(held, {TEXT_KEY: tokens}, step_at())[0])
+                           for each in (first, alone))
+            assert_computes_the_oracle(taken, true, "the first pass's loss alone",
+                                       roundings=WEIGHED_ROUNDINGS)
+        # A distillation's loss moves by its student's own loss's move at its share, its teacher's term over
+        # the student's targets alike: normalized, with all of the share on the teacher, by none.
+        teacher_model = twin(1)
+        teacher = make_objective(model=teacher_model, variables=widened(nn.unbox(
+            make_objective(model=teacher_model).init(jax.random.key(1)))))
+        alpha = 1.0 if weighting.normalized else 0.25
+
+        def distills(unweighed: LMObjective, weighs: LMObjective) -> None:
+            distilled = {name: DistillationObjective(student, teacher, alpha=alpha)
+                         for name, student in (("plain", unweighed), ("weighed", weighs))}
+            joint = widened(nn.unbox(distilled["weighed"].init(jax.random.key(0))))
+
+            def loss(name: str, params):
+                return distilled[name].scalar_loss(params, {TEXT_KEY: tokens}, step_at())[0]
+
+            def moved(params):
+                # Normalized, all of the share on the teacher: the weighed one's loss, the plain one's.
+                return loss("weighed", params) - (0 if weighting.normalized else loss("plain", params))
+
+            def student_moved(params):
+                if weighting.normalized:
+                    return loss("plain", params)
+                student = distilled["weighed"].student_variables(params)
+                return (1 - alpha) * (weighs.scalar_loss(student, {TEXT_KEY: tokens}, step_at())[0]
+                                      - unweighed.scalar_loss(student, {TEXT_KEY: tokens}, step_at())[0])
+
+            (taken, gradient), (true, true_gradient) = (jax.value_and_grad(each)(joint)
+                                                        for each in (moved, student_moved))
+            assert_computes_the_oracle(np.asarray(taken), np.asarray(true), "the distillation's move",
+                                       roundings=WEIGHED_ROUNDINGS)
+            # The student's parameters, which its loss trains (the frozen teacher's sum to the same twice).
+            student_gradient, true_student = (distilled["weighed"].student_variables(each)
+                                              for each in (gradient, true_gradient))
+            for (path, step), true_step in zip(jax.tree_util.tree_leaves_with_path(student_gradient),
+                                               jax.tree.leaves(true_student), strict=True):
+                assert_computes_the_oracle(np.asarray(step), np.asarray(true_step),
+                                           f"the distillation's move at {jax.tree_util.keystr(path)}",
+                                           roundings=WEIGHED_ROUNDINGS)
+
+        distills(plain, weighed)
+        if weighting.normalized:
+            # A routed student whose balance trains its routers' biases alone, its statistics a bare ratio.
+            distills(*objectives(model.clone(mixture=Mixture(experts=2, top_k=1, bias=True)),
+                                 balance=ExpertBalance(balance_rate=0.05)))
 
 
 def test_a_decoder_whose_cache_outgrew_its_learned_positions_admits_rows_its_table_covers():
