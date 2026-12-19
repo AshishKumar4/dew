@@ -630,7 +630,7 @@ def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_i
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles(generation_name):
     """A scattered down projection (2048 to 2048) whose group sizes the call states (known on the host) is
-    priced by the tiles its table routes them (`row_tiles.stated_tiles`) and the matrices of its routed
+    priced by the tiles its table routes them (`row_tiles.census`) and the matrices of its routed
     groups alone, where both priced the call's rows split evenly over every group (row 17884): 128 experts'
     40960 rows even (320 each) and skewed onto 32 full experts of 1280, the rest empty, price apart, the
     derivation taking one CTA's tile for the even call and the pair's for the skewed one's full groups; one
@@ -721,13 +721,10 @@ def test_a_staged_calls_unrouted_rows_are_stored_and_finished_and_never_read(gen
 def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_its_planner_prices(
         generation_name):
     """A scattered down projection of 32 experts' 8192 rows (2048 to 2048) states its work as its planner
-    prices it (`row_tiles.table_census`, `mosaic_gpu._gmm_walk`): in a 128-expert bank its launches' work as
+    prices it (`row_tiles.census`, `mosaic_gpu._gmm_walk`): in a 128-expert bank its launches' work as
     their emission counts it (`emission.work_of`) reads the 32 routed experts' matrices alone and
     walks their tiles alone, as in a 32-expert bank but for its table's slots, where it stated all 128
     matrices and every group's most tiles (row 17903); both at the pair's one tile, unsplit."""
-    from dew.nn import programs
-    from dew.nn.kernels.templates import emission
-
     bf16, depth, width = jnp.bfloat16, 2048, 2048
     pair = tiling.Tiles(128, 128, 64, 6, 4, cluster=2, family="tcgen05.pair")
     estimates = {}
@@ -740,18 +737,111 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
         bank = jax.ShapeDtypeStruct((experts, depth, width), bf16)
         shapes = (jax.ShapeDtypeStruct((8192, depth), bf16), bank,
                   jax.ShapeDtypeStruct((8192,), jnp.int32))
-        with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
-              tuning.pinned({grouped_matmul.MosaicGmm: pair})):
-            traced = jax.make_jaxpr(down)(*shapes)
-        # Its counted launches' work (one costing counts none of states no walk, `emission.launched_of`).
-        kernels = [each for each in programs.equations(traced.jaxpr)
-                   if each.primitive in programs.NATIVE_KERNELS]
-        works = [work for each in kernels if (work := emission.work_of(each)) is not None]
-        assert works, traced
-        estimates[experts] = (sum(work.flops for work in works), sum(work.device_bytes for work in works))
+        estimates[experts] = _stated_work(down, shapes, generation_name, pair)
     (many_flops, many_bytes), (few_flops, few_bytes) = estimates[128], estimates[32]
     assert many_flops == few_flops, estimates
     assert 0 <= many_bytes - few_bytes < depth * width * 2, estimates
+
+
+def _stated_work(fn, shapes: tuple, generation_name: str, pin: tiling.Tiles | None = None) -> tuple:
+    """The flops and device bytes `fn`'s launches state on `generation_name`'s GPU as their emission counts
+    them (`emission.work_of`; a launch its costing counts none of states no walk, `emission.launched_of`),
+    its grouped products Mosaic's, at `pin` where given."""
+    from dew.nn import programs
+    from dew.nn.kernels.templates import emission
+
+    pinned = {} if pin is None else {grouped_matmul.MosaicGmm: pin}
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+          tuning.pinned(pinned)):
+        traced = jax.make_jaxpr(fn)(*shapes)
+    kernels = [each for each in programs.equations(traced.jaxpr) if each.primitive in programs.NATIVE_KERNELS]
+    works = [work for each in kernels if (work := emission.work_of(each)) is not None]
+    assert works, traced
+    return sum(work.flops for work in works), sum(work.device_bytes for work in works)
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_stacks_layer_at_a_traced_index_is_priced_and_stated_by_its_stated_groups_census(generation_name):
+    """A stack's layer (two layers of a 128-expert bank, 1024 to 1024) read at a traced index, its 32 routed
+    experts' sizes stated: its planner prices and its launch states its groups' census as at a constant
+    index (`row_tiles.census`, whatever its table: its first matrix an offset its counts don't read), where
+    a traced first matrix left both the call's rows split over every group (row 17903's review)."""
+    bf16, depth, width = jnp.bfloat16, 1024, 1024
+    counts = np.concatenate([np.full(32, 256, np.int32), np.zeros(96, np.int32)])
+    pair = tiling.Tiles(128, 128, 64, 4, 4, cluster=2, family="tcgen05.pair")
+    shapes = (jax.ShapeDtypeStruct((8192, depth), bf16), jax.ShapeDtypeStruct((2, 128, depth, width), bf16))
+    priced, stated = {}, {}
+    for name, called in (("traced", lambda x, w, layer: gemm.gemm(x, w, counts, out_dtype=bf16, layer=layer)),
+                         ("constant", lambda x, w, layer: gemm.gemm(x, w, counts, out_dtype=bf16,
+                                                                    layer=np.int32(1)))):
+        operands = (*shapes, jax.ShapeDtypeStruct((), jnp.int32))
+        stated[name] = _stated_work(called, operands, generation_name, pair)
+        op, call, _, target = _grouped_launch(called, operands, generation_name)
+        priced[name] = op._priced(call, pair, target)
+    walks = {name: (walk.output, walk.stores, walk.operand_bytes) for name, walk in priced.items()}
+    assert walks["traced"] == walks["constant"], walks
+    assert stated["traced"] == stated["constant"], stated
+
+
+def test_a_hopper_tiles_idle_consumers_issue_no_products_in_its_statement():
+    """A Hopper grouped product at a 128-row tile of two consumers (64 rows each), 32 routed experts of 256
+    rows in a 128-expert bank (1024 to 1024): its launch states exactly its routed rows' products, each
+    share of its routed tiles holding a routed row (`row_tiles.Census.shares`, `mosaic_gpu._idle`), where
+    every group's boundary's share counted (255 a column tile against its 128 walked, row 17903's review)."""
+    bf16, depth, width = jnp.bfloat16, 1024, 1024
+    counts = np.concatenate([np.full(32, 256, np.int32), np.zeros(96, np.int32)])
+    tile = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family="wgmma")
+    shapes = (jax.ShapeDtypeStruct((8192, depth), bf16), jax.ShapeDtypeStruct((128, depth, width), bf16))
+    flops, _ = _stated_work(lambda x, w: gemm.gemm(x, w, counts, out_dtype=bf16), shapes, "sm90", tile)
+    assert flops == 2 * 8192 * depth * width, flops
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_grouped_products_price_stores_the_unrouted_tile_its_padded_table_lays(generation_name):
+    """A grouped product of 8193 rows, every one routed (31 experts of 256 and one of 257, 1024 to 1024):
+    its launch walks its rows padded to whole 8-row units (`row_tiles.output_rows`), its table's last group
+    the 7 rows past its routed ones, one tile stored and finished; its price stores that tile too
+    (`row_tiles.census` over its launch's rows), where it counted the call's 8193 rows and none past them
+    (row 17902's review)."""
+    bf16, depth, width = jnp.bfloat16, 1024, 1024
+    counts = np.concatenate([np.full(31, 256, np.int32), [257]]).astype(np.int32)
+    shapes = (jax.ShapeDtypeStruct((8193, depth), bf16), jax.ShapeDtypeStruct((32, depth, width), bf16))
+    op, call, tile, target = _grouped_launch(lambda x, w: gemm.gemm(x, w, counts, out_dtype=bf16), shapes,
+                                             generation_name)
+    walk = op._priced(call, tile, target)
+    family = pricing.family_of(tile, bf16, target)
+    rows = row_tiles.output_rows(8193, tile, family, bf16)
+    group, _, start, end, _ = row_tiles.grouped_table(counts, rows, pricing.tile_rows(tile, family), None).T
+    laid = end > start
+    routed, unrouted = (int(np.count_nonzero(laid & (group < 32))),
+                        int(np.count_nonzero(laid & (group >= 32))))
+    assert rows > 8193 and unrouted > 0, (rows, unrouted)
+    assert walk is not None and walk.stores * routed == walk.output * (routed + unrouted), (walk, routed)
+
+
+@pytest.mark.parametrize("joined", [False, True], ids=["its rows", "its rows and joined rows"])
+def test_a_pairs_last_routed_tile_states_its_whole_window_read(joined):
+    """A B200 pair's grouped product (256-row tiles, 1024 to 1024) in a 16384-row buffer, 32 experts of a
+    128-expert bank routing 31 x 256 + 129 rows, states the rows of its operands it reads as one routing
+    32 x 256 does: its last routed tile reads its whole window, 127 rows past its routed ones
+    (`row_tiles.Census.reached`), its rows' and a joined call's joined rows' alike (`gmm`'s `joined`, its
+    paired matrix beside), where it took those rows unread and its joined rows all read (row 17903's
+    review)."""
+    bf16, depth, width = jnp.bfloat16, 1024, 1024
+    pair = tiling.Tiles(128, 128, 64, 2, 4, cluster=2, family="tcgen05.pair")
+    stated = {}
+    for name, last in (("short", 129), ("whole", 256)):
+        counts = np.concatenate([np.full(31, 256), [last], np.zeros(96)]).astype(np.int32)
+
+        def launched(x, w, *joins, counts=counts):
+            paired, rows = joins if joined else (None, None)
+            return mosaic_gpu.gmm(x, w, counts, tiles=pair, transpose_rhs=False, out_dtype=bf16,
+                                  multiprocessors=148, dense=False, paired=paired, joined=rows)
+
+        bank, buffer = (jax.ShapeDtypeStruct((128, depth, width), bf16),
+                        jax.ShapeDtypeStruct((16384, depth), bf16))
+        stated[name] = _stated_work(launched, (buffer, bank, *((bank, buffer) if joined else ())), "sm100")
+    assert stated["short"][1] == stated["whole"][1], stated
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])

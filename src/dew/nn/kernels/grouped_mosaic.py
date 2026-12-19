@@ -1875,13 +1875,15 @@ class MosaicGmm(_Mosaic):
         else:
             call = ba.arguments
             sizes, bank, dense = call['sizes'], call['kernel'], bool(call.get('dense'))
-            # Where its table is the host's (the call states its groups' lengths, `row_tiles.static`), its
-            # census, as its launch states it (rows 17884, 17902, 17903): the rows its groups route and the
-            # tiles its table lays for them, its unrouted rows' stored apart, and the matrices its routed
-            # groups read; else its rows split over every group.
+            # Where the call states its groups' lengths (`row_tiles.static`), their census over its launch's
+            # padded rows (`_output_rows`), as its launch states it (rows 17884, 17902, 17903), wherever a
+            # stack's layer's first matrix lies: the rows its groups route and the tiles its table lays for
+            # them, its unrouted rows' stored apart, and the matrices its routed groups read; else its rows
+            # split over every group.
             census = None if dense else row_tiles.census(
-                sizes, rows, pricing.tile_rows(unswapped, family), row_tiles.row_unit(
-                    family, self._operand_dtype(ba)), matrices=bank.shape[0], first=call.get('first'))
+                sizes, self._output_rows(ba, unswapped, family), pricing.tile_rows(unswapped, family),
+                row_tiles.row_unit(family, self._operand_dtype(ba)), matrices=bank.shape[0],
+                share=unswapped.share, first=call.get('first'))
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
                                     groups=None if dense else groups, stated=census)
             routed, active = (rows, groups) if census is None else (census.rows, census.groups)
