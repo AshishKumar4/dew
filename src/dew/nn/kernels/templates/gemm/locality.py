@@ -779,7 +779,9 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
 def _alike(first, other) -> bool:
     """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
     every tile: the same binding (a hook declared local, or one domain's), or restrictions each computed by a
-    cell (`RowProgram.cell`) whose bodies are one program, so any tile of either is that cell's map."""
+    cell (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are
+    one (`_same_closed`: its equations and every constant they capture), so any tile of either is that
+    cell's map."""
     if other is first:
         return True
     cells = []
@@ -788,11 +790,34 @@ def _alike(first, other) -> bool:
         rule = rule.row if isinstance(rule, DenseProgram) else rule
         if not isinstance(rule, RowProgram) or rule.cell is None:
             return False
-        cells.append(tiled_body(rule.cell, *(
-            jax.ShapeDtypeStruct(tuple(1 if axis is None else (1, rule.unit)[axis] for axis in dims),
-                                 full.dtype)
-            for dims, full in zip(rule.axes, rule.inputs, strict=True))))
-    return str(cells[0]) == str(cells[1])
+        shapes = tuple(jax.ShapeDtypeStruct(tuple(1 if axis is None else (1, rule.unit)[axis]
+                                                  for axis in dims), full.dtype)
+                       for dims, full in zip(rule.axes, rule.inputs, strict=True))
+        index = jax.ShapeDtypeStruct((), jnp.int32)
+        def cell_of(row, column, *tiles, cell=rule.cell):
+            return cell((row, column), (), *tiles)
+
+        closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
+        cells.append(((rule.axes, rule.unit, tuple(shape.dtype for shape in shapes)), closed))
+    (context, closed), (other_context, other_closed) = cells
+    return context == other_context and _same_closed(closed, other_closed)
+
+
+def _same_closed(closed: core.ClosedJaxpr, other: core.ClosedJaxpr) -> bool:
+    """Whether two closed programs are one: their equations alike and each constant they capture the same
+    value, the same array or host values equal (a device array not the same one counts as differing: none
+    is read back to compare)."""
+    def same(constant, other_constant) -> bool:
+        if constant is other_constant:
+            return True
+        if isinstance(constant, jax.Array) or isinstance(other_constant, jax.Array):
+            return False
+        return (np.shape(constant) == np.shape(other_constant)
+                and np.asarray(constant).dtype == np.asarray(other_constant).dtype
+                and bool(np.array_equal(constant, other_constant)))
+
+    return (str(closed.jaxpr) == str(other.jaxpr) and len(closed.consts) == len(other.consts)
+            and all(same(*pair) for pair in zip(closed.consts, other.consts, strict=True)))
 
 
 def _restricts_whole(epilogue) -> bool:

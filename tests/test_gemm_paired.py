@@ -533,6 +533,16 @@ def _wide_doubled(gradient):
     return gradient * 2 if gradient.shape[-1] == 128 else gradient
 
 
+_WIDTH_SCALES = {width: jnp.asarray(1 / width, jnp.float32) for width in (128, 64)}
+"""A scale a gradient's width, each an array its hook captures (`_width_scaled`)."""
+
+
+def _width_scaled(gradient):
+    """A gradient scaled by its width's captured scale: a hook whose program's constant reads its domain, its
+    equations alike at every width."""
+    return gradient * _WIDTH_SCALES[gradient.shape[-1]]
+
+
 def _hooked_beside(tokens, cotangents: tuple, hook: Callable):
     """`gemm_route.kernel_gradients_beside` of `tokens` with `cotangents` over two groups (96 and 160 rows),
     each gradient stored through `hook` (`MatrixCotangent`), interpreted."""
@@ -564,8 +574,9 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     """`gemm_route.kernel_gradients_beside` of a query's and a key's cotangents (128 and 64 columns, a
     grouped-query projection's) through one epilogue (row 17770): bound at each gradient's own width
     (`locality.bound`), one launch runs it where every width's binding is one cell's program, each gradient
-    exactly the hook of its sums; a hook reading its width binds two programs, which no launch shares, so it
-    refuses (`KernelRefused`), never the first width's program run on the other's gradient."""
+    exactly the hook of its sums; a hook reading its width, by its branch or by the constant it captures,
+    binds two programs, which no launch shares, so it refuses (`KernelRefused`), never the first width's
+    program run on the other's gradient."""
     from dew.nn.kernels import selection
 
     draw = np.random.default_rng(1964)
@@ -577,8 +588,9 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     for found, cotangent in zip(got, cotangents, strict=True):
         want = _round_trip(_grouped_sums(tokens, cotangent))
         np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
-    with generation.assumed("sm90"), pytest.raises(selection.KernelRefused):
-        _hooked_beside(tokens, cotangents, _wide_doubled)
+    for reading in (_wide_doubled, _width_scaled):
+        with generation.assumed("sm90"), pytest.raises(selection.KernelRefused):
+            _hooked_beside(tokens, cotangents, reading)
 
 
 @runs("sm90")
