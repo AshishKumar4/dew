@@ -550,10 +550,13 @@ def _grouped_sums(tokens, cotangent) -> jax.Array:
                                  for start, end in itertools.pairwise((0, 96, 256))]), jnp.float32)
 
 
-def _hooked_together(launches) -> list:
-    """The hooked kernel gradient launches `launches` saw, each with whether it reads cotangents beside."""
-    return [bool(seen.arguments.arguments.get("beside")) for seen in launches
-            if isinstance(seen.op, grouped_matmul.MosaicTgmm) and seen.arguments.arguments["hooks"].epilogue]
+def _hooked_apart_as_portable(launches) -> bool:
+    """Whether the hooked kernel gradient launches `launches` saw are launches side by side, each with its
+    portable branch's (`xla_products.dispatched`'s, traced beside it: one launch apart a cotangent) and no
+    other launch apart: the hook never run on each gradient apart in a side-by-side launch's place."""
+    beside = [bool(seen.arguments.arguments.get("beside")) for seen in launches
+              if isinstance(seen.op, grouped_matmul.MosaicTgmm) and seen.arguments.arguments["hooks"].epilogue]
+    return sum(beside) >= 1 and beside.count(False) == 2 * sum(beside)
 
 
 @runs("sm90")
@@ -570,7 +573,7 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (128, 64))
     with generation.assumed("sm90"), tuning.seen() as launches:
         got = _hooked_beside(tokens, cotangents, _round_trip)
-    assert _hooked_together(launches) and all(_hooked_together(launches)), _hooked_together(launches)
+    assert _hooked_apart_as_portable(launches), launches
     for found, cotangent in zip(got, cotangents, strict=True):
         want = _round_trip(_grouped_sums(tokens, cotangent))
         np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
@@ -589,7 +592,7 @@ def test_a_vmapped_pairs_hooked_kernel_gradients_run_each_items_one_launch():
     with generation.assumed("sm90"), tuning.seen() as launches:
         got = jax.vmap(lambda tokens, *cotangents: _hooked_beside(tokens, cotangents, _round_trip))(
             tokens, *cotangents)
-    assert _hooked_together(launches) and all(_hooked_together(launches)), _hooked_together(launches)
+    assert _hooked_apart_as_portable(launches), launches
     for found, cotangent in zip(got, cotangents, strict=True):
         for item in range(2):
             want = _round_trip(_grouped_sums(tokens[item], cotangent[item]))

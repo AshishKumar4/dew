@@ -651,9 +651,9 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
             axes = tuple(jax.tree.map(lambda batched: 0 if batched else None, each) for each in in_batched)
             return jax.vmap(apart, in_axes=axes)(lhs, sizes, table, *cotangents), (True,) * len(cotangents)
         # Hooked: each item its own one launch (`together`, as admitted), never the hook run on each apart.
-        items = jax.tree.map(lambda value, batched: value if batched else jnp.broadcast_to(
+        stacked = jax.tree.map(lambda value, batched: value if batched else jnp.broadcast_to(
             value, (axis_size, *jnp.shape(value))), (lhs, sizes, table, *cotangents), tuple(in_batched))
-        return jax.lax.map(lambda item: dispatched(*item), items), (True,) * len(cotangents)
+        return jax.lax.map(lambda operands: dispatched(*operands), stacked), (True,) * len(cotangents)
 
     differentiable = bind(
         Statement("test_a_paired_products_kernel_gradients_hold_every_order", meaning=apart),
