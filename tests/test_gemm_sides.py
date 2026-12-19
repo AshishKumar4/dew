@@ -829,6 +829,12 @@ def _interpolated(acc, tables, weights, shares, *values):
     return out
 
 
+def _entries_joined(acc, tables, more):
+    """A hook reading two whole sides' entries as one tuple (`tables + more`), each entry weighted by its
+    place in it: their entries handed as arrays, their sum raises."""
+    return acc + sum((place + 1) * entry for place, entry in enumerate(tables + more))
+
+
 def _interpolation_drawn(seed: int, *, depth: int = 64, scaled: bool = False) -> tuple:
     """An interpolation's operands (`_interpolated`'s), small integers: 256 rows of `depth` into 256
     columns, its packed tables of three knots of two sources, each row's knot weights and sources' shares (a
@@ -913,7 +919,8 @@ def test_whole_sides_reach_every_route_as_their_entries(case):
     """The interpolation of `_interpolated` (row 17972's review): its packed tables placed split on an
     Explicit axis along their whole axis, its entries taken off one gather of it on XLA's program and its
     derivatives (`sharding.whole_along`, where indexing the split axis raised); a call of no depth, its hook
-    on zero accumulators handed its whole sides' entries as every route hands them (`axes.entries`); or a
+    on zero accumulators joining two whole sides' entries into one tuple (`_entries_joined`), handed them as
+    every route hands them (`axes.entries`), where a launch's outputs of no depth handed the arrays; or a
     declared hook beside an ordinary side of a dimension of one (`[rows, 1]` on `('rows', None)`), bound as
     declared on a B200's launch, interpreted, that dimension given back as one (`locality._ones_restored`),
     where its broadcast refused the whole side. Each exactly the plain program's, its gradients too."""
@@ -940,14 +947,27 @@ def test_whole_sides_reach_every_route_as_their_entries(case):
             got = _interpolation_pulled(jax.jit(dew), (split, *sides[1:]), cotangent)
     elif case == "no depth":
         # XLA's program (a call of no depth launches no tile, `grouped_matmul`'s `extents`), and a launch's
-        # own outputs of no depth (`mosaic_gpu._no_depth_outputs`): its hook's on zero accumulators.
+        # own outputs of no depth (`mosaic_gpu._no_depth_outputs`): its hook's on zero accumulators, the
+        # tables' six entries and the shares' two (their rows as many as the columns) joined.
+        joined, joined_axes = (sides[0], sides[2]), (("whole", "columns"), ("whole", "columns"))
+
+        def joined_dew(*operands):
+            hook = Hook(ColumnLocal(_entries_joined, rows_local=True),
+                        tuple(map(Side, operands, joined_axes)))
+            return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+        def joined_plain(tables, more):
+            zeros = jnp.zeros((x.shape[0], w.shape[1]), jnp.float32)
+            return _entries_joined(zeros, tuple(tables), tuple(more))
+
+        want = _interpolation_pulled(joined_plain, joined, cotangent)
         with generation.assumed("sm100"):
-            got = _interpolation_pulled(dew, sides, cotangent)
+            got = _interpolation_pulled(joined_dew, joined, cotangent)
             launched = mosaic_gpu.gmm(
                 x, w[None], jnp.asarray([x.shape[0]], jnp.int32), tiles=tiling.Tiles(128, 128, 64, 2, 1,
                                                                                     family="tcgen05"),
                 transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=148, dense=True, interpret=True,
-                epilogue=fn, epilogue_operands=sides, epilogue_axes=axes_of)
+                epilogue=_entries_joined, epilogue_operands=joined, epilogue_axes=joined_axes)
         np.testing.assert_array_equal(np.asarray(launched), np.asarray(want[0]))
     else:
         with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
