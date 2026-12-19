@@ -761,15 +761,14 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         unit = math.lcm(*(form.unit for form in forms if form is not None))
         after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
         # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
-        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding
-        # computes what the first's does (`_computes_alike`: a hook declared local, bound as it is at every
-        # width, or one whose restriction at each width is the same program at a common tile), sideless;
-        # another width's own domain binds another program (a hook reading its width), which no launch
-        # shares, so none runs it.
-        others = [bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit)
-                  for width in set(beside) - {first}]
-        if others and (ba.get('epilogue_operands')
-                       or not all(_computes_alike(other, after, hooks) for other in others)):
+        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding runs
+        # the first's program (`_alike`: a hook declared local, bound as it is at every width, or one cell's
+        # program at every width, the same values captured), sideless; another width's own domain binds
+        # another program (a hook reading its width), which no launch shares, so none runs it.
+        widths = set(beside) - {first}
+        if widths and (ba.get('epilogue_operands') or not all(
+                _alike(after, bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit))
+                for width in widths)):
             after, handed = None, hooks.epilogue
         elif not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
@@ -780,22 +779,65 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
 
 
-def _computes_alike(other, first, hooks) -> bool:
-    """Whether `other`, a launch's epilogue bound at another width of its matrices side by side (`bound`),
-    computes what `first`, bound at the first's, does at every tile: the same binding, or both restricted to
-    a fragment (`tile_callable`) and one program at a common tile as the launch keys its hook
-    (`tuning.program` at `grouped_launch.hook_operands`' tile: their operations and the constants they
-    capture), so a grouped-query projection's 128 query and 64 key columns through one round trip in bf16
-    share it (row 17883) and a hook reading its width binds another at each."""
-    from dew.nn.kernels import grouped_launch, tuning
-
+def _alike(first, other) -> bool:
+    """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
+    every tile: the same binding (a hook declared local), or restrictions each computed by a cell
+    (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one:
+    their structure alike (`tuning_evidence.fingerprint`'s walk: every equation, its parameters and context,
+    every nested program) and each constant they capture, in the walk's order, one value (`_same`), so any
+    tile of either is that cell's map (row 17883: a grouped-query projection's round trip through bf16 at
+    128 query and 64 key columns)."""
     if other is first:
         return True
-    if not (tile_callable(other) and tile_callable(first)):
+    cells = (_cell(first), _cell(other))
+    if cells[0] is None or cells[1] is None:
         return False
-    tiles = grouped_launch.hook_operands(dataclasses.replace(hooks, epilogue=first), 'epilogue',
-                                         hooks.accumulators, grouped_launch.epilogue_extent(hooks))
-    return tuning.program(other, *tiles) == tuning.program(first, *tiles)
+    (context, captured), (other_context, other_captured) = cells
+    return context == other_context and all(
+        _same(constant, theirs) for constant, theirs in zip(captured, other_captured, strict=True))
+
+
+def _cell(binding) -> tuple[tuple, list] | None:
+    """A binding's cell (`RowProgram.cell`, at traced block indices and its unit's operands) as `_alike`
+    compares it: its context beside its closed program's structure, its constants apart in its walk's order
+    (each held live, never read back); None where no cell computes it."""
+    from dew.nn.kernels.tuning_evidence import fingerprint
+
+    rule = _program(binding)
+    rule = rule.row if isinstance(rule, DenseProgram) else rule
+    if not isinstance(rule, RowProgram) or rule.cell is None:
+        return None
+    cell = rule.cell
+    shapes = tuple(jax.ShapeDtypeStruct(tuple(1 if axis is None else (1, rule.unit)[axis] for axis in dims),
+                                        full.dtype)
+                   for dims, full in zip(rule.axes, rule.inputs, strict=True))
+    index = jax.ShapeDtypeStruct((), jnp.int32)
+
+    def cell_of(row, column, *tiles):
+        return cell((row, column), (), *tiles)
+
+    captured: list = []
+
+    def held(constant) -> tuple:
+        captured.append(constant)
+        return ()
+
+    structure = fingerprint(jax.make_jaxpr(cell_of)(index, index, *shapes), held=held)
+    return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes), structure), captured
+
+
+def _same(constant, other) -> bool:
+    """Whether two cells' captured constants are one value: the same object, or host values of one shape,
+    dtype and bits. A live value (an enclosing trace's, a device array) is its identity: two apart differ
+    whatever they hold, as a hook choosing between two of its trace's scalars by its width binds two
+    programs, and none is read back to compare."""
+    if constant is other:
+        return True
+    if any(isinstance(each, (jax.core.Tracer, jax.Array)) for each in (constant, other)):
+        return False
+    constant, other = np.asarray(constant), np.asarray(other)
+    return (constant.shape == other.shape and constant.dtype == other.dtype
+            and np.ascontiguousarray(constant).tobytes() == np.ascontiguousarray(other).tobytes())
 
 
 def _restricts_whole(epilogue) -> bool:

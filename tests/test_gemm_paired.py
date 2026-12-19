@@ -582,11 +582,12 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     """`gemm_route.kernel_gradients_beside` of a query's and a key's cotangents (128 and 64 columns, a
     grouped-query projection's) through one epilogue (row 17770): bound at each gradient's own width
     (`locality.bound`), one launch runs a hook declared local (`ColumnLocal`, bound as it is at every
-    width) and a plain one whose binding at each width computes alike at a common tile, its constants
-    among it (`locality._computes_alike`: the round trip through bf16, row 17883), each gradient exactly
-    the hook of its sums; a hook reading its width binds another program at each, which no launch shares,
-    so it refuses (`KernelRefused`), never the first width's program run on the other's gradient: by a
-    branch or by a constant it captures (in a nested program too)."""
+    width) and a plain one each width's binding of which is one cell's program, every value it captures the
+    same (`locality._alike`: the round trip through bf16, row 17883; a scale its trace holds), each
+    gradient exactly the hook of its sums; a hook reading its width binds another program at each, which no
+    launch shares, so it refuses (`KernelRefused`), never the first width's program run on the other's
+    gradient: by a branch, by a constant it captures (in a nested program too), or by which of its trace's
+    scalars it takes, alike in shape and dtype."""
     from dew.nn.kernels import selection
 
     draw = np.random.default_rng(1964)
@@ -602,6 +603,20 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     for reading in (_wide_doubled, _width_scaled, _nested_width_scaled):
         with generation.assumed("sm90"), pytest.raises(selection.KernelRefused):
             _hooked_beside(tokens, cotangents, reading)
+
+    def scaled(query_scale, key_scale, *, by_width: bool):
+        def hook(gradient):
+            return gradient * (key_scale if by_width and gradient.shape[-1] == 64 else query_scale)
+
+        return _hooked_beside(tokens, cotangents, hook)
+
+    scales = (jnp.float32(0.5), jnp.float32(0.25))
+    with generation.assumed("sm90"):
+        got = jax.jit(functools.partial(scaled, by_width=False))(*scales)
+        with pytest.raises(selection.KernelRefused):
+            jax.jit(functools.partial(scaled, by_width=True))(*scales)
+    for found, cotangent in zip(got, cotangents, strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(_grouped_sums(tokens, cotangent) * 0.5))
 
 
 @runs("sm90")
