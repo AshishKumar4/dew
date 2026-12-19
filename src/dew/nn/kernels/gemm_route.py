@@ -37,7 +37,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
     Hooks,
-    Parted,
     PulledCombined,
     PulledPrologue,
     column_local,
@@ -198,7 +197,7 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     17871). A mesh axis splitting both, the rows' alone (`ragged_placement`'s rule: an axis places the first
     dimension it splits), the columns gathered along it. The rows' columns split under a prologue only
     where it computes each device's share of them from that share alone (`_prologue_follows`: a cast, a
-    scale a column, declared or proven column-local), its sides along them split alike. None where no such
+    scale a column, declared column-local), its sides along them split alike. None where no such
     split holds (the call whole, its contracted rows or tables split, another split; a prologue reading the
     rows' columns whole) or no cell computes the bound epilogue, or a device's columns hold no whole cells
     of it (`locality.cell_columns`: a hook needing its whole output, or one reading 32-column blocks split at
@@ -308,11 +307,10 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
 
 def _prologue_follows(prologue, depth: int, shards: int) -> bool:
     """Whether a kernel gradient's `prologue` computes each of `shards` devices' share of its rows' `depth`
-    columns from that share alone, as its whole program does: its maker declares it column-local, or its
-    whole program's restriction proves it (`hooks.local_unit`: a cast, a scale a column; its extents read
-    nowhere), at a unit dividing each share, its rows in one range (a parted prologue's ranges read across
-    the shares, `hooks.Parted`)."""
-    unit = None if isinstance(prologue, Parted) else local_unit(prologue)
+    columns from that share alone, as its whole program does: its maker declares it so (`hooks.ColumnLocal`,
+    `local_unit`: a cast, a scale a column), at a unit dividing each share. A parted prologue, whose
+    ranges lie across the shares (`hooks.Parted`), or any undeclared one keeps the call whole."""
+    unit = local_unit(prologue)
     return unit is not None and depth % (shards * unit) == 0
 
 
