@@ -583,7 +583,8 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
                             epilogue: Callable | None = None) -> tuple:
     """`gemm_t` of `lhs` with each of `cotangents` (one dtype and count of rows): their kernel gradients from
     one launch over the cotangents side by side where Mosaic GPU's takes it (`tgmm_call`'s `beside`: a gated
-    MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is bound by (`derivatives.bind`), which a vmapped call and every reverse order run. The rows are `lhs`'s at
+    MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is bound by
+    (`derivatives.bind`), which a vmapped call and every reverse order run. The rows are `lhs`'s at
     `table`'s entries where given (`gemm_t`'s `gather` of the rows: a mixture's tokens where they lie), read
     there by the one launch. Each gradient stored through `epilogue` where given (one hook of every
     cotangent's, `_matrix_hooked`'s), which only the one launch takes: refused (`KernelRefused`) where Mosaic
