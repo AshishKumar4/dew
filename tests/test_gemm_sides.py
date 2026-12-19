@@ -830,6 +830,41 @@ def _interpolated(acc, tables, weights, shares, *values):
 
 
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
+def _interpolation_drawn(seed: int, *, depth: int = 64, scaled: bool = False) -> tuple:
+    """An interpolation's operands (`_interpolated`'s), small integers: 256 rows of `depth` into 256
+    columns, its packed tables of three knots of two sources, each row's knot weights and sources' shares (a
+    row's scale `[rows, 1]` beside them where `scaled`, `_scaled_interpolated`'s), its sources' values, and a
+    cotangent of its output."""
+    rows, width, knots, sources = 256, 256, 3, 2
+    draw = np.random.default_rng(seed)
+
+    def drawn(low, high, shape):
+        return jnp.asarray(draw.integers(low, high, shape), jnp.float32)
+
+    x = drawn(-2, 3, (rows, depth)).astype(jnp.bfloat16)
+    w = drawn(-2, 3, (depth, width)).astype(jnp.bfloat16)
+    sides = (drawn(-2, 3, (knots * sources, width)), drawn(0, 3, (knots, rows)),
+             drawn(-2, 3, (sources, rows)), *((drawn(1, 3, (rows, 1)),) if scaled else ()),
+             *(drawn(-3, 4, (rows, width)) for _ in range(sources)))
+    return x, w, sides, drawn(-2, 3, (rows, width))
+
+
+def _interpolation_plain(x, w, fn):
+    """The plain program of `fn` (`_interpolated`'s or `_scaled_interpolated`'s) on `x @ w`, its packed
+    sides' entries as tuples."""
+    def plain(tables, weights, shares, *rest):
+        acc = jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32))
+        return fn(acc, tuple(tables), tuple(weights), tuple(shares), *rest)
+
+    return plain
+
+
+def _interpolation_pulled(fn, sides: tuple, cotangent) -> tuple:
+    """`fn`'s output at `sides` and its pullback of `cotangent`."""
+    out, pull = jax.vjp(fn, *sides)
+    return out, pull(cotangent)
+
+
 def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate_as_their_slices(
         generation_name):
     """A product's epilogue reading an interpolation's packed tables (`[knots * sources, columns]` on
@@ -844,17 +879,7 @@ def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate
     from dew.nn.kernels.templates.gemm import tiling
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
-    rows, depth, width, knots, sources = 256, 64, 256, 3, 2
-    draw = np.random.default_rng(17972)
-
-    def drawn(low, high, shape):
-        return jnp.asarray(draw.integers(low, high, shape), jnp.float32)
-
-    x = drawn(-2, 3, (rows, depth)).astype(jnp.bfloat16)
-    w = drawn(-2, 3, (depth, width)).astype(jnp.bfloat16)
-    sides = (drawn(-2, 3, (knots * sources, width)), drawn(0, 3, (knots, rows)),
-             drawn(-2, 3, (sources, rows)), *(drawn(-3, 4, (rows, width)) for _ in range(sources)))
-    cotangent = drawn(-2, 3, (rows, width))
+    x, w, sides, cotangent = _interpolation_drawn(17972)
     pinned = {} if generation_name != "sm100" else {
         grouped_matmul.MosaicGmm: tiling.Tiles(128, 128, 64, 2, 1, family="tcgen05", side_slots=2)}
 
@@ -865,19 +890,12 @@ def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate
         with generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
             return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
 
-    def plain(tables, weights, shares, *values):
-        acc = jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32))
-        return _interpolated(acc, tuple(tables), tuple(weights), tuple(shares), *values)
-
-    def pulled(fn):
-        out, pull = jax.vjp(fn, *sides)
-        return out, pull(cotangent)
-
     with generation.assumed(generation_name), tuning.seen() as launches:
-        got = pulled(dew)
+        got = _interpolation_pulled(dew, sides, cotangent)
     assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launches), launches
-    for found, want in zip(jax.tree.leaves(got), jax.tree.leaves(pulled(plain)), strict=True):
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
+    want = _interpolation_pulled(_interpolation_plain(x, w, _interpolated), sides, cotangent)
+    for found, expected in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
     with pytest.raises(ValueError):
         gemm.gemm(x, w, None, epilogue=Hook(_interpolated, (Side(sides[1].T, ("rows", "whole")),)),
                   out_dtype=jnp.float32)
@@ -901,47 +919,38 @@ def test_whole_sides_reach_every_route_as_their_entries(case):
     where its broadcast refused the whole side. Each exactly the plain program's, its gradients too."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
-    rows, width, knots, sources = 256, 256, 3, 2
-    depth = 0 if case == "no depth" else 64
-    draw = np.random.default_rng(17973)
-
-    def drawn(low, high, shape):
-        return jnp.asarray(draw.integers(low, high, shape), jnp.float32)
-
-    x = drawn(-2, 3, (rows, depth)).astype(jnp.bfloat16)
-    w = drawn(-2, 3, (depth, width)).astype(jnp.bfloat16)
     scaled = case == "beside a side of a dimension of one"
-    sides = (drawn(-2, 3, (knots * sources, width)), drawn(0, 3, (knots, rows)),
-             drawn(-2, 3, (sources, rows)), *((drawn(1, 3, (rows, 1)),) if scaled else ()),
-             *(drawn(-3, 4, (rows, width)) for _ in range(sources)))
-    cotangent = drawn(-2, 3, (rows, width))
+    x, w, sides, cotangent = _interpolation_drawn(17973, depth=0 if case == "no depth" else 64, scaled=scaled)
     fn = _scaled_interpolated if scaled else _interpolated
+    axes_of = (("whole", "columns"), ("whole", "rows"), ("whole", "rows"),
+               *((("rows", None),) if scaled else ()), ("rows", "columns"), ("rows", "columns"))
 
-    def dew(tables, weights, shares, *rest):
-        hook = Hook(ColumnLocal(fn, rows_local=True), (
-            Side(tables, ("whole", "columns")), Side(weights, ("whole", "rows")),
-            Side(shares, ("whole", "rows")), *((Side(rest[0], ("rows", None)),) if scaled else ()),
-            *(Side(value, ("rows", "columns")) for value in rest[scaled:])))
+    def dew(*operands):
+        hook = Hook(ColumnLocal(fn, rows_local=True), tuple(map(Side, operands, axes_of)))
         return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
 
-    def plain(tables, weights, shares, *rest):
-        acc = jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32))
-        return fn(acc, tuple(tables), tuple(weights), tuple(shares), *rest)
-
-    def pulled(fn):
-        out, pull = jax.vjp(fn, *sides)
-        return out, pull(cotangent)
-
+    want = _interpolation_pulled(_interpolation_plain(x, w, fn), sides, cotangent)
     if case == "its tables split on a mesh axis":
         mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
-        with jax.set_mesh(mesh):
+        with jax.set_mesh(mesh), generation.assumed("sm100"), generation.chosen(grouped_matmul="xla"):
             split = jax.device_put(sides[0], NamedSharding(mesh, PartitionSpec("fsdp", None)))
-            out, pull = jax.vjp(jax.jit(dew), split, *sides[1:])
-            got = (out, pull(cotangent))
+            got = _interpolation_pulled(jax.jit(dew), (split, *sides[1:]), cotangent)
+    elif case == "no depth":
+        # XLA's program (a call of no depth launches no tile, `grouped_matmul`'s `extents`), and a launch's
+        # own outputs of no depth (`mosaic_gpu._no_depth_outputs`): its hook's on zero accumulators.
+        with generation.assumed("sm100"):
+            got = _interpolation_pulled(dew, sides, cotangent)
+            launched = mosaic_gpu.gmm(
+                x, w[None], jnp.asarray([x.shape[0]], jnp.int32), tiles=tiling.Tiles(128, 128, 64, 2, 1,
+                                                                                    family="tcgen05"),
+                transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=148, dense=True, interpret=True,
+                epilogue=fn, epilogue_operands=sides, epilogue_axes=axes_of)
+        np.testing.assert_array_equal(np.asarray(launched), np.asarray(want[0]))
     else:
         with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
-            got = pulled(dew)
-    for found, want in zip(jax.tree.leaves(got), jax.tree.leaves(pulled(plain)), strict=True):
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
+            got = _interpolation_pulled(dew, sides, cotangent)
+    for found, expected in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
