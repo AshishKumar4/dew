@@ -630,36 +630,40 @@ jobs:
           set -euo pipefail
           handoff="$RUNNER_TEMP/rust-handoff"
           cache_root="$HOME/.cache/dew/rust-artifacts"
-          verify_ext() {
-            [ -s src/_rime.abi3.so ] && python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("_rime", "src/_rime.abi3.so"); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)'
-          }
-          before_hashes=$(find "$cache_root" -mindepth 2 -maxdepth 2 -type f -name '_rime.abi3.so' -exec sha256sum {} + 2>/dev/null || true)
           rm -rf "$handoff"
           mkdir -p "$handoff/prebuilt"
-          DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
-          if ! verify_ext; then
-            built_prebuilt=$(find "$handoff/prebuilt" -mindepth 2 -maxdepth 2 -type f -name '_rime.abi3.so' | head -n 1 || true)
-            built_key=${built_prebuilt:+$(basename "$(dirname "$built_prebuilt")")}
-            cached_entry=${built_key:+$cache_root/$built_key/_rime.abi3.so}
-            built_sha=$([ -f src/_rime.abi3.so ] && sha256sum src/_rime.abi3.so | awk '{print $1}' || true)
-            # Invalidate ONLY a cached entry proven corrupt or unverified against the publisher's SHA-256
-            # receipt. If the cached bytes match the publisher's receipt, report the runner loader error
-            # directly without deleting the cache or rebuilding (row 18003).
-            if [ -n "$cached_entry" ] && [ -n "$built_sha" ] && printf '%s\n' "$before_hashes" | grep -Fxq "${built_sha}  ${cached_entry}"; then
-              receipt="$cached_entry.sha256"
-              receipt_sha=$([ -f "$receipt" ] && tr -dc '0-9a-fA-F' < "$receipt" || true)
-              if [ -n "$receipt_sha" ] && [ "$built_sha" = "$receipt_sha" ]; then
-                echo "shards-plan: verified cached extension $cached_entry failed to import (loader error)" >&2
-                exit 1
+          # Verify every restored cache entry against its publisher SHA-256 receipt at trusted
+          # ingress before any candidate checkout's build_rust.sh (current or older pin) can read
+          # it. Unreceipted, malformed, symlinked, or byte-mismatched entries are removed so the
+          # builder compiles once; verified entries stay intact and fail directly on loader errors.
+          if [ -d "$cache_root" ]; then
+            for dir in "$cache_root"/*; do
+              [ -e "$dir" ] || [ -L "$dir" ] || continue
+              [ "$(basename "$dir")" != ".tmp" ] || continue
+              ok=0
+              if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+                entry="$dir/_rime.abi3.so"
+                receipt="$entry.sha256"
+                if [ -f "$entry" ] && [ ! -L "$entry" ] && [ -s "$entry" ] && [ -f "$receipt" ] && [ ! -L "$receipt" ]; then
+                  expected=$(tr -d ' \t\r\n' < "$receipt" | tr 'A-F' 'a-f' || true)
+                  case "$expected" in
+                    ''|*[!0-9a-f]*) ;;
+                    *)
+                      if [ "${#expected}" -eq 64 ] && actual=$(sha256sum "$entry" | awk '{print $1}') && [ "$actual" = "$expected" ]; then
+                        ok=1
+                      fi
+                      ;;
+                  esac
+                fi
               fi
-              rm -rf "$(dirname "$cached_entry")" src/_rime.abi3.so "$handoff"
-              mkdir -p "$handoff/prebuilt"
-              DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
-              verify_ext
-            else
-              exit 1
-            fi
+              if [ "$ok" -ne 1 ]; then
+                rm -rf "$dir"
+              fi
+            done
           fi
+          DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
+          [ -s src/_rime.abi3.so ]
+          python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("_rime", "src/_rime.abi3.so"); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)'
           cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
           if [ -z "$(find "$handoff/prebuilt" -type f -name '_rime.abi3.so' -size +0c)" ] && [ -d "$cache_root" ]; then
             mkdir -p "$handoff/kept"
