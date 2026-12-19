@@ -390,7 +390,7 @@ impl TargetSpec {
             update_opt_f64(&mut h, c.barrier);
             update_opt_pair(&mut h, c.copy);
             update_opt_pair(&mut h, c.mma);
-            update_opt_f64(&mut h, c.fence);
+            update_opt_pair(&mut h, c.fence);
             update_opt_pair(&mut h, c.store);
             update_opt_pair(&mut h, c.store_reduce);
             update_opt_pair(&mut h, c.gather);
