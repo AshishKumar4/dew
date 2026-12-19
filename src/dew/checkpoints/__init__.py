@@ -161,6 +161,7 @@ from dew.checkpoints._step_records import (
     read_position,
     saved_under,
     step_header,
+    step_provenance,
     step_record,
 )
 from dew.checkpoints.averaging import (
@@ -2135,7 +2136,8 @@ class Checkpoints:
         recovery = self._recovering(step) if local else None
         table = (read() if recovery is None else _from_table_record(self._from_holder(
             recovery.holders, lambda: _table_record(read()))))
-        return read_position(table, self._local_source(step) if local else self.directory, share)
+        return read_position(table, self._local_source(step) if local else self.directory, share,
+                             provenance=step_provenance(self, step, snapshot=snapshot, local=local))
 
     def rollout_state(self, step: int, template: Mapping[str, object]) -> dict | None:
         """Restore the rollout alone at the template's placement when the step saved one."""
@@ -2272,7 +2274,8 @@ class Checkpoints:
         restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy,
                                    _fields_of(placed, restored))
         table = None if mapping else restored.pop('position', None)
-        saved = None if table is None or share is None else read_position(table, where, share)
+        saved = (None if table is None or share is None else read_position(
+            table, where, share, provenance=step_provenance(self, step, snapshot=snapshot, local=from_local)))
         if typed is not None:
             named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
             restored = _unstored(restored, {name: named[name] for name in restored})
