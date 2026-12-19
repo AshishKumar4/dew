@@ -281,7 +281,7 @@ def _assert_shards_plan_handoff(
     workflow: dict, tmp_path: Path, real_so: Path,
 ) -> tuple[Path, Path, Path, dict[str, str], str, str, str]:
     """Execute the real `shards-plan` Rust-build step from `train-gha.yml`: warm corrupt cache is detected
-    via `_rime` import, rebuilt once, staged with exact key (excluding stale keys), and writes `artifact=true`;
+    via `_rime` import, rebuilt once, staged with exact key (excluding stale keys), and emits `artifact=true`;
     an unusable build fails closed without writing `artifact=true` (row 17986)."""
     plan_job = workflow["jobs"]["shards-plan"]
     run_job = workflow["jobs"]["shards-run"]
@@ -379,7 +379,8 @@ def _assert_shards_plan_handoff(
     # A producer exit failure (even after writing a valid `src/_rime.abi3.so`) must abort immediately,
     # never masked by `if !` or retried on `cache-hit == true`.
     (repo / "tools/rust_toolchain.sh").write_text(
-        orig_toolchain + f'cp "$CARGO_TARGET_DIR/release/lib_rime.so" {str(repo / "src/_rime.abi3.so")!r}\nexit 1\n',
+        orig_toolchain
+        + f'cp "$CARGO_TARGET_DIR/release/lib_rime.so" {str(repo / "src/_rime.abi3.so")!r}\nexit 1\n',
     )
     bad_prod = subprocess.run(
         ["bash", "-c", plan_script_hit], cwd=repo, capture_output=True, text=True,
@@ -413,16 +414,19 @@ def _assert_historical_home_cache_handoff(
     (hist_repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
     subprocess.run(["git", "add", "-A"], cwd=hist_repo, check=True)
     subprocess.run(["git", "commit", "-qm", "historical home-cache build"], cwd=hist_repo, check=True)
-    hist_home, hist_tmp, hist_out = tmp_path / "hist-plan-home", tmp_path / "hist-plan-tmp", tmp_path / "hist-out"
+    hist_home = tmp_path / "hist-plan-home"
+    hist_tmp, hist_out = tmp_path / "hist-plan-tmp", tmp_path / "hist-out"
     hist_tmp.mkdir()
     hist_out.write_text("")
-    subprocess.run(
-        ["bash", "-c", plan_script_miss], cwd=hist_repo, check=True,
-        env={**plan_env, "HOME": str(hist_home), "RUNNER_TEMP": str(hist_tmp), "GITHUB_OUTPUT": str(hist_out)},
-    )
+    hist_plan_env = {
+        **plan_env, "HOME": str(hist_home), "RUNNER_TEMP": str(hist_tmp), "GITHUB_OUTPUT": str(hist_out),
+    }
+    subprocess.run(["bash", "-c", plan_script_miss], cwd=hist_repo, check=True, env=hist_plan_env)
     assert "artifact=true" in hist_out.read_text().splitlines()
     assert list((hist_tmp / "rust-handoff/kept").glob("*/_rime.abi3.so"))
-    (hist_repo / "tools/rust_toolchain.sh").write_text('echo "unexpected-hist-cargo" >> "$CARGO_LOG"\nexit 99\n')
+    (hist_repo / "tools/rust_toolchain.sh").write_text(
+        'echo "unexpected-hist-cargo" >> "$CARGO_LOG"\nexit 99\n',
+    )
     subprocess.run(["git", "add", "tools/rust_toolchain.sh"], cwd=hist_repo, check=True)
     subprocess.run(["git", "commit", "-qm", "trap hist cargo"], cwd=hist_repo, check=True)
     hist_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=hist_repo, text=True).strip()
@@ -447,7 +451,7 @@ def _assert_shards_run_handoff(
     workflow: dict, tmp_path: Path, repo: Path, runner_tmp: Path, cargo_log: Path,
     plan_env: dict[str, str], plan_script_miss: str, orig_toolchain: str,
 ) -> None:
-    """Execute the real `shards-run` driver from `train-gha.yml` with Cargo trapped: modern (`gang_rust_ready=1`)
+    """Execute the real `shards-run` driver from `train-gha.yml` with Cargo trapped: modern (`gang_rust_ready`)
     and legacy pre-helper shards consume the verified handoff with zero Cargo; missing handoff fails before
     launching tasks and wrong-key legacy handoff fails closed without invoking Cargo (row 17986)."""
     import base64
@@ -502,7 +506,10 @@ def _assert_shards_run_handoff(
         'if [ -n "$prebuilt" ] && [ -s "$prebuilt" ]; then cp "$prebuilt" "$dest"; exit 0; fi\n'
         'mkdir -p "${DEW_RUST_HOME:-$HOME/.cache/dew/rust}/src" "$CARGO_TARGET_DIR/release"\n'
         'sh tools/rust_toolchain.sh\n'
-        'if [ -n "$prebuilt" ]; then mkdir -p "$(dirname "$prebuilt")"; cp "$CARGO_TARGET_DIR/release/lib_rime.so" "$prebuilt"; fi\n'
+        'if [ -n "$prebuilt" ]; then\n'
+        '  mkdir -p "$(dirname "$prebuilt")"\n'
+        '  cp "$CARGO_TARGET_DIR/release/lib_rime.so" "$prebuilt"\n'
+        'fi\n'
         'cp "$CARGO_TARGET_DIR/release/lib_rime.so" "$dest"\n',
     )
     (legacy_repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
@@ -516,7 +523,9 @@ def _assert_shards_run_handoff(
         env={**plan_env, "RUNNER_TEMP": str(leg_tmp), "GITHUB_OUTPUT": str(leg_out)},
     )
     assert "artifact=true" in leg_out.read_text().splitlines()
-    (legacy_repo / "tools/rust_toolchain.sh").write_text('echo "unexpected-legacy-cargo" >> "$CARGO_LOG"\nexit 99\n')
+    (legacy_repo / "tools/rust_toolchain.sh").write_text(
+        'echo "unexpected-legacy-cargo" >> "$CARGO_LOG"\nexit 99\n',
+    )
     subprocess.run(["git", "add", "tools/rust_toolchain.sh"], cwd=legacy_repo, check=True)
     subprocess.run(["git", "commit", "-qm", "trap legacy cargo"], cwd=legacy_repo, check=True)
     legacy_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=legacy_repo, text=True).strip()
@@ -528,7 +537,8 @@ def _assert_shards_run_handoff(
     assert cargo_log.read_text() == ""
 
     _assert_historical_home_cache_handoff(
-        tmp_path, legacy_repo, cargo_log, plan_env, plan_script_miss, run_script, orig_toolchain, shards_payload,
+        tmp_path, legacy_repo, cargo_log, plan_env, plan_script_miss, run_script,
+        orig_toolchain, shards_payload,
     )
 
     wrong_tmp = tmp_path / "legacy-wrong-key"
@@ -554,16 +564,20 @@ def _assert_shards_plan_and_run_handoff(workflow: dict, tmp_path: Path) -> None:
 def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Path) -> None:
     import yaml
 
-    workflow_text = (TOOL.parents[1] / ".github/workflows/train-gha.yml").read_text()
-    assert gates.rust_inputs.render_workflow_paths(workflow_text) == workflow_text
-    stale_workflow = tmp_path / "stale-train-gha.yml"
-    stale_workflow.write_text(workflow_text.replace("      - licenses/highs-LICENSE\n", ""))
-    subprocess.run(
-        [sys.executable, str(root / "tools/rust_inputs.py"), "sync-workflow", str(stale_workflow)],
-        check=True,
-    )
-    assert stale_workflow.read_text() == workflow_text
-    workflow = yaml.safe_load(workflow_text)
+    synced_texts: dict[str, str] = {}
+    for rel, cmd, renderer, drop in (
+        (".github/workflows/train-gha.yml", "sync-workflow", gates.rust_inputs.render_workflow_paths,
+         "      - licenses/highs-LICENSE\n"),
+        ("MANIFEST.in", "sync-manifest", gates.rust_inputs.render_manifest, " tools/rust_inputs.py"),
+    ):
+        text = (TOOL.parents[1] / rel).read_text()
+        assert renderer(text) == text
+        stale = tmp_path / f"stale-{Path(rel).name}"
+        stale.write_text(text.replace(drop, ""))
+        subprocess.run([sys.executable, str(root / "tools/rust_inputs.py"), cmd, str(stale)], check=True)
+        assert stale.read_text() == text
+        synced_texts[rel] = text
+    workflow = yaml.safe_load(synced_texts[".github/workflows/train-gha.yml"])
     expected_globs = list(gates.rust_inputs.gha_extension_globs())
     on_block = workflow.get("on") or workflow.get(True)
     push_paths = on_block["push"]["paths"]
@@ -606,16 +620,6 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
     broken = subprocess.run(["bash", "-c", key_script], cwd=legacy_root, capture_output=True, text=True,
                             env={**os.environ, "GITHUB_OUTPUT": str(gh_out_broken)})
     assert broken.returncode != 0 and gh_out_broken.read_text() == ""
-
-    manifest_text = (TOOL.parents[1] / "MANIFEST.in").read_text()
-    assert gates.rust_inputs.render_manifest(manifest_text) == manifest_text
-    stale_manifest = tmp_path / "stale-MANIFEST.in"
-    stale_manifest.write_text(manifest_text.replace(" tools/rust_inputs.py", ""))
-    subprocess.run(
-        [sys.executable, str(root / "tools/rust_inputs.py"), "sync-manifest", str(stale_manifest)],
-        check=True,
-    )
-    assert stale_manifest.read_text() == manifest_text
     _assert_shards_plan_and_run_handoff(workflow, tmp_path)
 
 
