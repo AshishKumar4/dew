@@ -166,7 +166,10 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue_arrays: t
         if along is not None:
             splits.add(entries[along] if along < len(entries) else None)
     split = (splits - {None}).pop() if len(splits - {None}) == 1 else None
-    if split is None:
+    # Its axes the context's mesh's, none held manual already: else no map takes them (traced outside the
+    # mesh its operands' types name), the call placed as they lie.
+    if split is None or not all(axis in mesh.axis_names and axis not in mesh.manual_axes
+                                for axis in ((split,) if isinstance(split, str) else split)):
         return None
     prologues = len(prologue_arrays)
 
