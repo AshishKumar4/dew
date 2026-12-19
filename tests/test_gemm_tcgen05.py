@@ -902,21 +902,39 @@ def test_a_b300s_plain_two_sided_epilogue_reads_its_tile_out_a_chunk_at_a_time()
                for tile in tiles), tiles
 
 
-def test_a_b200s_nvfp4_up_projections_codec_reads_its_activation_column_local_as_proven():
-    """A gated MLP's NVFP4 up projection on a B200 (`_nvfp4_chain_up`: SwiGLU of its gate's rounded product
-    then quantization, `quantized.QuantizedRows` of a plain activation, none declared): its launch binds the
-    codec column-local, its activation's whole program restricted to a cell of a row and a column
-    (`locality.proven`), as a declared activation's is, so its read-out may narrow by whole blocks where a
-    wider one spilled (`pricing.hook_stagings`); proven, not declared, it read its tile out at its issuer's
-    own width (row 17762's review)."""
+def test_a_b200s_nvfp4_up_projections_codec_reads_its_plain_activation_column_local_as_proven():
+    """A gated MLP's NVFP4 up projection on a B200 (`test_gemm_nvfp4_chain._finished_up_projection`'s: SwiGLU
+    of its gate's rounded product then quantization, `quantized.QuantizedRows`) of a plain activation, its
+    SwiGLU undeclared: its launch binds the codec column-local, its activation's whole program restricted to
+    a cell of a row and a column (`locality.proven`), as the declared SwiGLU's is, and reads its tile out by
+    whole blocks a chunk at a time, where read out at its issuer's own width it spilled
+    (`pricing.hook_stagings`; row 17762's review)."""
+    from test_gemm_nvfp4_chain import _swiglu
+
+    from dew.nn.kernels import formats
+    from dew.nn.kernels.templates.gemm import quantized
     from dew.nn.kernels.templates.gemm.hooks import column_local
 
-    product, shapes = _nvfp4_chain_up()
+    def product(x, gate, w_up):
+        with generation.chosen(nvfp4_block="mosaic"):
+            rows = formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -6))
+            return gemm.nvfp4_block_finished(
+                rows, formats.NvFp4Block.quantized(w_up), jnp.asarray([8], jnp.int32),
+                epilogue=Hook(quantized.QuantizedRows(_swiglu.hook, recipe="nvfp4"),
+                              (Side(gate, ("rows", "columns")),)),
+                out_dtypes=(jnp.bfloat16, jnp.uint8, jnp.uint8), epilogue_scalars=(jnp.float32(2.0 ** -9),),
+                dense=True,
+                out_forms=(None, quantized.Form(2, packed=True), quantized.Form(16, transposed=True)))
+
+    shapes = (jax.ShapeDtypeStruct((1024, 4096), jnp.float32),
+              jax.ShapeDtypeStruct((1024, 14336), jnp.bfloat16),
+              jax.ShapeDtypeStruct((1, 14336, 4096), jnp.float32))
     with generation.assumed("sm100"), tuning.seen() as seen:
         jax.eval_shape(product, *shapes)
-    epilogues = [each.arguments.arguments["hooks"].epilogue for each in seen
-                 if getattr(each.arguments.arguments.get("hooks"), "epilogue", None) is not None]
-    assert epilogues and all(column_local(epilogue) for epilogue in epilogues), epilogues
+    launches = [each for each in seen if getattr(each.arguments.arguments.get("hooks"), "epilogue", None)]
+    assert launches and all(column_local(each.arguments.arguments["hooks"].epilogue) for each in launches)
+    tiles = {each.config for each in launches}
+    assert all(isinstance(tile, tiling.Tiles) and tile.staging for tile in tiles), tiles
 
 
 @COMPILES_ON_CPU
