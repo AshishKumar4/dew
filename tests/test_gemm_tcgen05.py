@@ -1155,6 +1155,28 @@ def _ragged_gradient():
                       jax.ShapeDtypeStruct((1024, 320), jnp.bfloat16))
 
 
+def _biased_gated(acc, bias, up):
+    """A column-local epilogue of a column vector and a tile beside the product: biased, then gated."""
+    return (acc + bias[None, :]) * up.astype(jnp.float32)
+
+
+def _ragged_product():
+    """A dense product (1024 rows of 256 into 320) at one CTA's 128 x 160 tile through a column-local
+    epilogue of a column bias and a gate tile (`_biased_gated`), read out 64, 64 and 32 columns at a time,
+    each chunk's side tiles copied as it is read out, the last chunk's 32 columns of them into its 64-column
+    staging (`mosaic_gpu._spanned`, row 17930's review: its last chunk's sides copied and handed 64 wide)."""
+    tile = tiling.Tiles(128, 160, 64, 3, 4, family="tcgen05")
+
+    def product(x, w, bias, up):
+        hook = Hook(ColumnLocal(_biased_gated), (Side(bias, ("columns",)), Side(up, ("rows", "columns"))))
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32)
+
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+    return product, (bf16((1024, 256)), bf16((256, 320)), f32((320,)), bf16((1024, 320)))
+
+
 def _blockwise_gradient():
     """DeepSeek-V3's blockwise FP8 routed kernel gradient (`gemm.blockwise_fp8_kernel_gradient`: fp32 scales
     of 128-row steps of each operand's rows) of 8192 routed rows over eight experts of whole 128-row steps,
@@ -1234,6 +1256,7 @@ COMPILED = {
     "blockwise fp8 kernel gradient windows, B300": ("sm103", _blockwise_gradient),
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
     "a kernel gradient's ragged read-out, B300": ("sm103", _ragged_gradient),
+    "a product's ragged read-out of its chunked sides, B300": ("sm103", _ragged_product),
     "adapted read's shift of six sources, B300": ("sm103", lambda: _adapted_shift(6)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);

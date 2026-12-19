@@ -1130,19 +1130,38 @@ def _fixed_loaded(family: mosaic.Family, prologue_gmems, prologue_axes: tuple, f
                   axes=tuple(axes.held(prologue_axes[i]) for i in fixed))
 
 
-def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int | None = None
-                 ) -> tuple[list, dict]:
+def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int | None = None,
+                 columns: int | None = None) -> tuple[list, dict]:
     """Dew: a consumer's side tiles' copies (`Family.loaded`'s and `loading`'s): each side's global ref at
     `origins`, a side operand by group at the tile's `group`, a run's at its narrowed output's columns of its
     run (`axes.run_origins`), into its staging and barrier at `wg`, at its `slot` of them where it holds
-    several (`allocations.side_slots`: a consumer's barriers its slots' in a row), and the axes its tile
-    holds."""
+    several (`allocations.side_slots`: a consumer's barriers its slots' in a row), its first `columns` where
+    a chunk reads fewer than it stages (a ragged width's last, `_spanned`), and the axes its tile holds."""
     return ([(gmem.at[axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
                                  | axes.at_group(side_axes, gmem.shape, group))],
-              _side_staging(smem, wg, slot),
+              _side_staging(smem, wg, slot, side_axes, columns),
               barrier.at[wg] if slot is None else barrier.at[wg * smem.shape[1] + slot])
              for gmem, side_axes, smem, barrier in sides],
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
+
+
+def _chunk_copies(family: mosaic.Family, sides: tuple, origins: dict, group, wg, chunking: tuple, start, *,
+                  issued: jax.Array | bool) -> Callable[[], None]:
+    """Dew: a consumer's side tiles' copies of a tile's chunk from column `start` (`_finished`'s, its
+    `chunking` the columns staged at a time, the tile's width and its slots), into its slot, the chunk's own
+    columns (`_spanned`), issued where `issued`; their await (`Family.loading`)."""
+    staged, width, slots = chunking
+    span = _spanned(start, staged, width)
+    copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start, span)},
+                                group, wg, start // staged % slots if slots > 1 else None, span)
+    return family.loading(copies, **held, issued=issued)
+
+
+def _spanned(start, staged: int, width: int) -> int:
+    """Dew: the columns of a `width`-wide tile's side tiles staged `staged` at a time a chunk from column
+    `start` reads: `staged`, a ragged width's last chunk what is left (`stores.column_spans`, row 17930); a
+    chunk at a traced column a whole one (`Issuer.rolled_chunks` rolls no ragged width)."""
+    return staged if not isinstance(start, int) else min(staged, width - start)
 
 
 def _staged_slots(sides: tuple) -> int:
@@ -1152,10 +1171,15 @@ def _staged_slots(sides: tuple) -> int:
     return smem.shape[1] if len(smem.shape) == len(axes.held(side_axes)) + 2 else 1
 
 
-def _side_staging(smem, wg, slot: jax.Array | int | None = None):
-    """Dew: consumer `wg`'s staging of a side operand, at its `slot` where it holds several
-    (`allocations.side_slots`)."""
-    return smem.at[wg] if slot is None else smem.at[wg].at[slot]
+def _side_staging(smem, wg, slot: jax.Array | int | None = None, side_axes: tuple = (),
+                  columns: int | None = None):
+    """Dew: consumer `wg`'s staging of a side operand on `side_axes`, at its `slot` where it holds several
+    (`allocations.side_slots`), its first `columns` where given (`_spanned`)."""
+    staging = smem.at[wg] if slot is None else smem.at[wg].at[slot]
+    if columns is None:
+        return staging
+    held = axes.held(side_axes)
+    return staging.at[axes.placed(held, axes.run_columns({'columns': slice(0, columns)}, side_axes))]
 
 
 def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict, jax.Array]:
@@ -1203,12 +1227,7 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     staged = side_columns(family, width, reading.columns, tuple(side_axes for _, side_axes, _, _ in sides))
     slots = _staged_slots(sides) if sides else 1
 
-    def chunk_copies(start, *, issued: jax.Array | bool) -> Callable[[], None]:
-        # The side tiles' copies of the chunk from column `start` into its slot, issued where `issued`.
-        copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
-                                                                         staged)},
-                                    group, wg, start // staged % slots if slots > 1 else None)
-        return family.loading(copies, **held, issued=issued)
+    chunk_copies = functools.partial(_chunk_copies, family, sides, origins, group, wg, (staged, width, slots))
 
     if staged < width:
         assert awaited is None, "a side tile staged in chunks is copied as each chunk is read out"
@@ -1239,7 +1258,8 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
             if slots > 1 and (not isinstance(ahead, int) or ahead < width):
                 chunk_copies(ahead, issued=ahead < width)
             chunk_copies(start, issued=slots == 1)()
-            columns, slot = {'columns': slice(0, staged)}, start // staged % slots if slots > 1 else None
+            columns = {'columns': slice(0, _spanned(start, staged, width))}
+            slot = start // staged % slots if slots > 1 else None
         # The epilogue and each output's store in the accumulator's layout: a form's write reads it (a
         # packed output's pairs, `quantized.paired`).
         with quantized.epilogue_layout(layout):
