@@ -1133,12 +1133,13 @@ def test_a_b200s_gated_mlp_pullback_named_apart_interprets_as_its_products_do_on
 def test_a_b300s_gated_read_derives_two_programs_to_issue_its_read_out():
     """A B300 gated site's read as a step lowers it (`dew.jit`: its up projection of 32768 rows of a rank of
     256 into four streams of 2048, the streams' gated mean narrowed into the product's epilogue,
-    `joined.mapped_with`) derives a CTA pair's 128 x 64 tile at three stages, two programs a multiprocessor:
-    its epilogue's work priced as the consumers a wave holds issue it (`pricing.SplitWalk.finished`, tensor
-    memory's reads a chunk at a time), which one consumer warp a scheduler issued at a third of its device
-    rate and two programs at twice that, where its price at the device's rates beside its store derived the
-    pair's 128 x 128 tile at one program (row 17760; that tile ran its launch half again as long as this
-    one, within a twentieth of the fastest two-program tile measured beside it)."""
+    `joined.mapped_with`) derives a CTA pair's 128 x 64 tile at two stages, three programs a multiprocessor
+    at one accumulator turn each: its epilogue's work priced as the consumers a wave holds issue it
+    (`pricing.SplitWalk.finished`, tensor memory's reads a chunk at a time), which one consumer warp a
+    scheduler issued at a third of its device rate and more programs at more, each program's finish beside
+    another's products (`SplitWalk.seconds`: residency overlaps them as two turns do, row 17889), where its
+    price at the device's rates beside its store derived the pair's 128 x 128 tile at one program (row
+    17760; that tile ran its launch half again as long as the pair's 128 x 64 at two programs)."""
     from flax import linen
 
     import dew
@@ -1166,7 +1167,8 @@ def test_a_b300s_gated_read_derives_two_programs_to_issue_its_read_out():
         dew.jit(Read().apply).trace(params, *shapes)
     tiles = {each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
              and each.arguments.arguments["hooks"].epilogue is not None}
-    assert tiles == {tiling.Tiles(128, 64, 64, 3, 16, cluster=2, family="tcgen05.pair", programs=2)}, tiles
+    derived = tiling.Tiles(128, 64, 64, 2, 16, cluster=2, family="tcgen05.pair", programs=3, turns=1)
+    assert tiles == {derived}, tiles
 
 
 def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out():
