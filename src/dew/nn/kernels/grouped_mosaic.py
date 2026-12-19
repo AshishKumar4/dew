@@ -1949,10 +1949,14 @@ class MosaicGmm(_Mosaic):
             # stack's layer's first matrix lies: the rows its groups route and the tiles its table lays for
             # them, its unrouted rows' stored apart, and the matrices its routed groups read; else its rows
             # split over every group.
+            # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
+            flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
+            live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
+                                              rows=rows, groups=groups, **flags)
             census = None if dense else row_tiles.census(
                 sizes, self._output_rows(ba, unswapped, family), pricing.tile_rows(unswapped, family),
                 row_tiles.row_unit(family, self._operand_dtype(ba)), bank.shape[0], unswapped.share,
-                call.get('first'))
+                call.get('first'), rungs=mosaic_gpu.live_rows_rungs(unswapped) if live else None)
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
                                     groups=None if dense else groups, stated=census)
             routed, active = (rows, groups) if census is None else (census.rows, census.groups)
@@ -1968,12 +1972,12 @@ class MosaicGmm(_Mosaic):
                 held = rows
             else:
                 active = min(active, routed)
-                # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
-                flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
-                live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
-                                                  rows=rows, groups=groups, **flags)
-                read = rings.live_rung(-(-routed // max(active, 1)), tile.block_m) if live else tile.block_m
-                operand_bytes = depth * (active * read * row_bytes + streams * min(active, matrices) * width
+                # Each tile's rows at its own rung where the call states its groups (`Census.rows_read`); a
+                # traced call's at its mean group's.
+                read = (census.rows_read if census is not None
+                        else active * (rings.live_rung(-(-routed // max(active, 1)), tile.block_m) if live
+                                       else tile.block_m))
+                operand_bytes = depth * (read * row_bytes + streams * min(active, matrices) * width
                                          * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)

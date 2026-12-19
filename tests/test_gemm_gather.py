@@ -679,6 +679,29 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
     assert walks["few of many"].operand_bytes == walks["few of few"].operand_bytes, walks
 
 
+@pytest.mark.parametrize(("generation_name", "tile"), [
+    ("sm90", tiling.Tiles(64, 128, 64, 4, 1, family="wgmma")),
+    ("sm103", tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05"))])
+def test_a_decode_steps_price_reads_each_groups_live_rows_at_its_own_rung(generation_name, tile):
+    """A decode step's grouped call of 64 rows over four experts, its tiles reading their group's live rows
+    alone (`mosaic_gpu.reads_live_rows`) at the least rung holding them (8-row tiles doubling to the
+    block's): groups of 1, 1, 1 and 61 rows read 8, 8, 8 and 64 of them, 24 rows more than four even groups'
+    16 each (`row_tiles.Census.rows_read`), as its launch loads them, where its price read every group at
+    the rung of their mean, 16, alike (row 18004)."""
+    bf16, depth, width = jnp.bfloat16, 512, 512
+    shapes = (jax.ShapeDtypeStruct((64, depth), bf16), jax.ShapeDtypeStruct((4, depth, width), bf16))
+    priced = {}
+    for name, counts in (("ragged", [1, 1, 1, 61]), ("even", [16] * 4)):
+        sizes = np.asarray(counts, np.int32)
+        op, call, _, target = _grouped_launch(
+            lambda x, w, sizes=sizes: gemm.gemm(x, w, sizes, out_dtype=bf16), shapes, generation_name)
+        with generation.assumed(generation_name):
+            priced[name] = op._priced(call, tile, target)
+    ragged, even = priced["ragged"], priced["even"]
+    assert ragged is not None and even is not None, priced
+    assert ragged.operand_bytes - even.operand_bytes == 24 * depth * 2, priced
+
+
 def _grouped_launch(fn, shapes: tuple, generation_name: str) -> tuple:
     """The Mosaic GPU launch `fn` makes of `shapes` on `generation_name`'s GPU, traced alone: its op, its call
     and the tile it derives, and its target."""

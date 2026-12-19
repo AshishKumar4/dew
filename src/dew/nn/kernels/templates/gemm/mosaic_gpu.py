@@ -735,7 +735,7 @@ def _laid(group_sizes, first, matrices: int, tiles: Tiles, family: mosaic.Family
     return table, row_tiles.census(
         group_sizes, m, row_tile, unit, matrices, tiles.share, first, table=table,
         within=lhs.shape[0] if windowed(family, bool(interpret), gather is not None) else None,
-        rungs=tuple(rows for _, rows in rings.live_rungs(tiles.block_m)) if live else None)
+        rungs=live_rows_rungs(tiles) if live else None)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:
@@ -1428,6 +1428,12 @@ def reads_live_rows(family: mosaic.Family, tiles: Tiles, *, dense: bool, transpo
     price read (`grouped_mosaic._Mosaic._priced`)."""
     return (not dense and not transpose_lhs and not packed_rows and not chained and family.bounded_loads
             and not family.pairs_product and rows <= groups * tiles.block_m)
+
+
+def live_rows_rungs(tiles: Tiles) -> tuple[int, ...]:
+    """Dew: the rows a tile reading its live rows alone (`reads_live_rows`) loads at each rung
+    (`rings.live_rungs`), as its launch's census states them and its planner's prices them."""
+    return tuple(rows for _, rows in rings.live_rungs(tiles.block_m))
 
 
 def _live_views(views: dict, live, *, gathered: dict[str, bool]) -> dict:
