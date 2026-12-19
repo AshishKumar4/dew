@@ -451,8 +451,8 @@ def _assert_shards_run_handoff(
     workflow: dict, tmp_path: Path, repo: Path, runner_tmp: Path, cargo_log: Path,
     plan_env: dict[str, str], plan_script_miss: str, orig_toolchain: str,
 ) -> None:
-    """Execute the real `shards-run` driver from `train-gha.yml` with Cargo trapped: modern (`gang_rust_ready`)
-    and legacy pre-helper shards consume the verified handoff with zero Cargo; missing handoff fails before
+    """Execute the real `shards-run` driver from `train-gha.yml` with Cargo trapped: modern and legacy
+    pre-helper shards consume the verified handoff with zero Cargo; missing handoff fails before
     launching tasks and wrong-key legacy handoff fails closed without invoking Cargo (row 17986)."""
     import base64
     import gzip
@@ -568,7 +568,7 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
     for rel, cmd, renderer, drop in (
         (".github/workflows/train-gha.yml", "sync-workflow", gates.rust_inputs.render_workflow_paths,
          "      - licenses/highs-LICENSE\n"),
-        ("MANIFEST.in", "sync-manifest", gates.rust_inputs.render_manifest, " tools/rust_inputs.py"),
+        ("MANIFEST.in", "sync-manifest", gates.rust_inputs.render_manifest, " licenses/highs-LICENSE"),
     ):
         text = (TOOL.parents[1] / rel).read_text()
         assert renderer(text) == text
