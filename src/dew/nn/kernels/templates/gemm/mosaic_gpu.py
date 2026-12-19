@@ -91,6 +91,7 @@ from dew.nn.kernels.templates.gemm.allocations import (
     multicast,
     operand_streams,
     parts_staged,
+    piece_columns,
     side_plan,
     stepped_sides,
     stores_whole,
@@ -1130,15 +1131,17 @@ def _fixed_loaded(family: mosaic.Family, prologue_gmems, prologue_axes: tuple, f
                   axes=tuple(axes.held(prologue_axes[i]) for i in fixed))
 
 
-def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int | None = None
-                 ) -> tuple[list, dict]:
+def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int | None = None,
+                 columns: int | None = None) -> tuple[list, dict]:
     """Dew: a consumer's side tiles' copies (`Family.loaded`'s and `loading`'s): each side's global ref at
     `origins`, a side operand by group at the tile's `group`, a run's at its narrowed output's columns of its
     run (`axes.run_origins`), into its staging and barrier at `wg`, at its `slot` of them where it holds
-    several (`Tiles.side_slots`: a consumer's barriers its slots' in a row), and the axes its tile holds."""
+    several (`Tiles.side_slots`: a consumer's barriers its slots' in a row), its first `columns` where a
+    chunk reads fewer than it stages (a ragged width's last, `allocations.piece_columns`), and the axes its
+    tile holds."""
     return ([(gmem.at[axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
                                  | axes.at_group(side_axes, gmem.shape, group))],
-              _side_staging(smem, wg, slot),
+              _side_staging(smem, wg, slot, side_axes, columns),
               barrier.at[wg] if slot is None else barrier.at[wg * smem.shape[1] + slot])
              for gmem, side_axes, smem, barrier in sides],
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
@@ -1151,10 +1154,15 @@ def _staged_slots(side: tuple) -> int:
     return smem.shape[1] if len(smem.shape) == len(axes.held(side_axes)) + 2 else 1
 
 
-def _side_staging(smem, wg, slot: jax.Array | int | None = None):
-    """Dew: consumer `wg`'s staging of a side operand, at its `slot` where it holds several
-    (`Tiles.side_slots`)."""
-    return smem.at[wg] if slot is None else smem.at[wg].at[slot]
+def _side_staging(smem, wg, slot: jax.Array | int | None = None, side_axes: tuple = (),
+                  columns: int | None = None):
+    """Dew: consumer `wg`'s staging of a side operand on `side_axes`, at its `slot` where it holds several
+    (`Tiles.side_slots`), its first `columns` where given (`allocations.piece_columns`)."""
+    staging = smem.at[wg] if slot is None else smem.at[wg].at[slot]
+    if columns is None:
+        return staging
+    held = axes.held(side_axes)
+    return staging.at[axes.placed(held, axes.run_columns({'columns': slice(0, columns)}, side_axes))]
 
 
 class _StagedSides:
@@ -1163,8 +1171,9 @@ class _StagedSides:
     them): staged whole, copied before its read-out (or by its walk, `_SideAwaits`); else each side along
     the tile's columns a read-out chunk at a time (`chunked`), in two slots its first chunk's copies issued
     as it starts, each next chunk's as the last one's are read out, under the last chunk's epilogue and
-    stores, in one each chunk's as it is read out, and each other side (`whole`, a row's value, a group's)
-    once, its copies issued beside its first chunk's and awaited with them (row 17914's review)."""
+    stores, in one each chunk's as it is read out, a ragged width's last chunk its own columns
+    (`allocations.piece_columns`), and each other side (`whole`, a row's value, a group's) once, its copies
+    issued beside its first chunk's and awaited with them (row 17914's review)."""
 
     def __init__(self, family: mosaic.Family, sides: tuple, width: int, read: int | None, *, origins: dict,
                  group, wg):
@@ -1200,10 +1209,11 @@ class _StagedSides:
             self._copies(0, issued=True)
 
     def _copies(self, start, *, issued: jax.Array | bool) -> Callable[[], None]:
-        # The chunked sides' copies of the chunk from column `start` into its slot, issued where `issued`.
-        staged = self.plan.staged
+        # The chunked sides' copies of the chunk from column `start` into its slot, its own columns, issued
+        # where `issued`.
+        span = piece_columns(start, self.plan.staged, self.width)
         copies, held = _side_copies(self.chunked, {**self.origins, 'columns': pl.ds(
-            self.origins['columns'].start + start, staged)}, self.group, self.wg, self._slot(start))
+            self.origins['columns'].start + start, span)}, self.group, self.wg, self._slot(start), span)
         return self.family.loading(copies, **held, issued=issued)
 
     def _slot(self, start) -> jax.Array | int | None:
@@ -1230,7 +1240,8 @@ class _StagedSides:
     def tiles(self, start, columns: int, rows) -> tuple:
         """Each side's tile at the chunk of `columns` from `start`, by rows (`axes.by_rows`): a chunked one's
         in its slot, another's at the chunk's own columns of its whole staging."""
-        own, at = {'columns': slice(start, start + columns)}, {'columns': slice(0, self.plan.staged)}
+        own = {'columns': slice(start, start + columns)}
+        at = {'columns': slice(0, piece_columns(start, self.plan.staged, self.width))}
         views = []
         for (_, side_axes, smem, _), chunked in zip(self.sides, self.plan.chunked, strict=True):
             held = axes.held(side_axes)
@@ -1650,9 +1661,9 @@ def _cleared(family: mosaic.Family, partials: tuple | None, wg, pair: int, gathe
     def zeroed(ref) -> None:
         # A tensor-memory family's zeros a chunk of columns at a time, as its partials are left
         # (`moved_partials`), never a whole tile in a thread's registers.
-        span = (family.chunk_columns(ref.shape[-1]) if family.tensor_columns(ref.shape[-1], 1)
-                else ref.shape[-1])
-        for column in range(0, ref.shape[-1], span):
+        chunk = (family.chunk_columns(ref.shape[-1]) if family.tensor_columns(ref.shape[-1], 1)
+                 else ref.shape[-1])
+        for column, span in stores.column_spans(ref.shape[-1], chunk):
             plgpu.store(ref.at[:, pl.ds(column, span)], family.as_tile(family.zeros((ref.shape[0], span))),
                         optimized=False)
 

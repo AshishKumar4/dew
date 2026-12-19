@@ -918,6 +918,34 @@ def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
     assert finished[2048][0] == finished[2048][1], finished
 
 
+def test_a_b300s_ragged_tile_prices_the_side_columns_its_last_piece_copies():
+    """A B300 tcgen05 tile 160 columns wide, read out 64 at a time, its epilogue's side of a tile's rows by
+    its columns staged a read-out chunk at a time beside a row's value staged once (`allocations.side_plan`):
+    the bytes its finish's copies move are its own columns', 64, 64 and its ragged last piece's 32
+    (`SidePlan.spans`, as its launch copies them), its first piece's the row's and its first chunk's, where
+    three whole 64-column pieces were priced, a fifth more; and its finish waits on each piece's copy at
+    its own bytes (row 18002)."""
+    from dew.nn.kernels.templates.gemm import pricing
+
+    tile = tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05", side_slots=2)
+    bf16, f32 = jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)
+    with generation.assumed("sm103"):
+        target = generation.gpu_target()
+        family = pricing.family_of(tile, bf16, target)
+        awaits = pricing.side_awaits(family, (128, 160), 64, ((("rows", "columns"), bf16), (("rows",), f32)),
+                                     target, turns=2, slots=2)
+    assert awaits.pieces == ((128 * 64 * 2 + 128 * 4, 64), (128 * 64 * 2, 64), (128 * 32 * 2, 32)), awaits
+    assert awaits.moved == 128 * 160 * 2 + 128 * 4, awaits
+    # Its finish's quote (`SplitWalk.finished`, a byte a step): each next piece's copy waits at its own bytes
+    # past the epilogue of the 64-column piece before it, which hides the short last copy wholly and a full
+    # one's in part, where each piece's epilogue was priced a third of the tile's.
+    chunk = 128 * 48 * 2
+    walk = pricing.SplitWalk(1, 1, 1, 1, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, finishing=chunk * 160 / 64,
+                             awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=1)
+    (first, _), (full, _), _ = awaits.pieces
+    assert walk.finished() == chunk * 160 / 64 + first + full - chunk, walk
+
+
 def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them():
     """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048), its streams' tiles
     staged a read-out chunk at a time at a pair's 128 x 64 tile of one, two and three programs a
@@ -1177,7 +1205,7 @@ def test_a_b300s_adapted_shift_copies_each_side_tile_once_at_its_multiprocessors
     # A consumer's share of the state's and sources' tiles (bf16), the six `c_s` columns' and shares (fp32).
     rows, f32, bf16 = tile.share, jnp.dtype(jnp.float32).itemsize, jnp.dtype(jnp.bfloat16).itemsize
     assert walk.awaited_bytes == 7 * rows * columns * bf16 + 6 * (columns + rows) * f32, (tile, walk)
-    bare = dataclasses.replace(walk, awaited_pieces=1)
+    bare = dataclasses.replace(walk, awaited_pieces=())
     # The busiest multiprocessor's tiles' every consumer's side bytes, at its share of the memory's rate.
     copied = walk.stores // walk.multiprocessors * walk.consumers * walk.awaited_bytes
     assert walk.output >= walk.wave, walk
@@ -1265,6 +1293,44 @@ def _blockwise_scaled(depth: int = 7168):
                      jax.ShapeDtypeStruct((groups, depth // 128, width // 128), jnp.float32))
 
 
+def _ragged_gradient():
+    """A dense kernel gradient (1024 rows of 256 into 320, a narrow projection's: five 64-column swizzle rows)
+    at one CTA's 128 x 160 tile, its sums promoted a window at a time at the suite's highest precision
+    (`Tcgen05Rings._promoted`) and read out 64, 64 and 32 columns at a time (`stores.column_spans`): a tile
+    no whole number of read-out chunks wide (row 17930: every chunk read 64 columns, past its 160)."""
+    tile = tiling.Tiles(128, 160, 64, 3, 4, family="tcgen05")
+
+    def gradient(x, dy):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
+
+    return gradient, (jax.ShapeDtypeStruct((1024, 256), jnp.bfloat16),
+                      jax.ShapeDtypeStruct((1024, 320), jnp.bfloat16))
+
+
+def _biased_gated(acc, bias, up):
+    """A column-local epilogue of a column vector and a tile beside the product: biased, then gated."""
+    return (acc + bias[None, :]) * up.astype(jnp.float32)
+
+
+def _ragged_product():
+    """A dense product (1024 rows of 256 into 320) at one CTA's 128 x 160 tile through a column-local
+    epilogue of a column bias and a gate tile (`_biased_gated`), read out 64, 64 and 32 columns at a time,
+    its side tiles staged a chunk at a time in two slots (`Tiles.side_slots`), each next chunk's copied as
+    the last one's is read out, the last chunk's 32 columns of them into its 64-column staging
+    (`mosaic_gpu._spanned`, row 17930's review: its last chunk's sides copied and handed 64 wide)."""
+    tile = tiling.Tiles(128, 160, 64, 3, 4, family="tcgen05", side_slots=2)
+
+    def product(x, w, bias, up):
+        hook = Hook(ColumnLocal(_biased_gated), (Side(bias, ("columns",)), Side(up, ("rows", "columns"))))
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32)
+
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+    return product, (bf16((1024, 256)), bf16((256, 320)), f32((320,)), bf16((1024, 320)))
+
+
 def _blockwise_gradient():
     """DeepSeek-V3's blockwise FP8 routed kernel gradient (`gemm.blockwise_fp8_kernel_gradient`: fp32 scales
     of 128-row steps of each operand's rows) of 8192 routed rows over eight experts of whole 128-row steps,
@@ -1343,6 +1409,8 @@ COMPILED = {
     "blockwise fp8 kernel gradient windows, B200": ("sm100", _blockwise_gradient),
     "blockwise fp8 kernel gradient windows, B300": ("sm103", _blockwise_gradient),
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
+    "a kernel gradient's ragged read-out, B300": ("sm103", _ragged_gradient),
+    "a product's ragged read-out of its chunked sides, B300": ("sm103", _ragged_product),
     "adapted read's shift of six sources, B300": ("sm103", lambda: _adapted_shift(6)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
