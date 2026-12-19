@@ -22,7 +22,7 @@ from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import outputs
 from dew.nn.kernels.templates.gemm import wide
 from dew.nn.precision import logistic_and_slope
-from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
+from dew.nn.sharding import automatic_axes, manual_map
 
 ROWS = 8
 """The rows a program reads."""
@@ -72,10 +72,11 @@ def _flat(up, streams, d_read, other, *, walked: bool, interpret: bool) -> tuple
 def _per_shard(up, streams, d_read, other, *, axes, interpret: bool) -> tuple[jax.Array, jax.Array]:
     """`read_reverse`'s launch on each shard's whole rows (`norm_swiglu.whole_rows` of the streams: a split
     of a stream or its features moved onto their rows), the up product, the read's cotangent and the other
-    cotangent placed as the streams' rows are, each cotangent placed back as its operand was."""
+    cotangent placed as the streams' rows are, each cotangent placed back as its operand's type places it
+    (`_placement`: replicated too)."""
     from dew.nn.kernels.norm_swiglu import whole_rows
 
-    given = (explicit_spec(up), explicit_spec(streams))
+    given = (_placement(up), _placement(streams))
     streams, entries, _ = whole_rows(streams, axes, 2)
     place = jax.sharding.PartitionSpec
     rowed, streamed = place(*entries, None), place(*entries, None, None)
@@ -88,6 +89,15 @@ def _per_shard(up, streams, d_read, other, *, axes, interpret: bool) -> tuple[ja
     d_up, d_streams = manual_map(local, specs, (rowed, streamed))(*operands)
     return (d_up if given[0] is None else jax.sharding.reshard(d_up, given[0]),
             d_streams if given[1] is None else jax.sharding.reshard(d_streams, given[1]))
+
+
+def _placement(operand) -> jax.sharding.PartitionSpec | None:
+    """`operand`'s placement as its type carries it on its mesh's Explicit axes, a replicated one's too (its
+    cotangent placed back so, `_per_shard`); None where no Explicit axis types it (an Auto mesh's, which the
+    partitioner places)."""
+    sharding = jax.typeof(operand).sharding
+    mesh = getattr(sharding, "mesh", None)
+    return None if mesh is None or not mesh.explicit_axes else sharding.spec
 
 
 def _arithmetic(up, streams, d_read, other) -> tuple[jax.Array, jax.Array]:

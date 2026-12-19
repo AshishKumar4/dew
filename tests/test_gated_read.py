@@ -81,20 +81,33 @@ def test_a_gated_reads_reverse_holds_to_its_float64_truth(walked, lead, ways, wi
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("walked", [True, False], ids=["interpreted", "XLA's arithmetic"])
-def test_a_gated_reads_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(walked):
+@pytest.mark.parametrize("split", [("data",) * 4, ((), "data", "data", ())],
+                         ids=["every operand's tokens split", "the up product and other cotangent replicated"])
+def test_a_gated_reads_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(walked, split):
     """A gated read's reverse on two devices whose Explicit data axis splits its batch of tokens (each
-    operand placed so): each device's launch reads its own rows (`gated_read._per_shard`), or XLA's
-    arithmetic over the batch as the mesh places it; both cotangents within a float32 rounding of their
-    float64 truth, each placed as its operand is."""
+    operand placed by its `split` entry: every one, or the streams and the read's cotangent alone, the up
+    product and the other cotangent replicated): each device's launch reads its own rows
+    (`gated_read._per_shard`), or XLA's arithmetic over the batch as the mesh places it; both cotangents
+    within a float32 rounding of their float64 truth, each placed as its operand is, a replicated one's
+    replicated."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    def held(spec) -> tuple:
+        # A placement's entries, its trailing unsplit dimensions dropped.
+        entries = tuple(spec)
+        while entries and entries[-1] is None:
+            entries = entries[:-1]
+        return entries
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
     operands = _operands((4, 8), 4, 256, jnp.float32, other=True)
     with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh):
-        placed = tuple(jax.device_put(each, NamedSharding(mesh, PartitionSpec("data"))) for each in operands)
+        placed = tuple(jax.device_put(each, NamedSharding(mesh, PartitionSpec(*entry)))
+                       for each, entry in zip(operands, split, strict=True))
         got = gated_read.read_reverse(*placed, interpret=True if walked else None)
-    assert all(isinstance(each.sharding, NamedSharding) and tuple(each.sharding.spec)[:1] == ("data",)
-               for each in got), [each.sharding for each in got]
+    for found, given in zip(got, placed[:2], strict=True):
+        assert isinstance(found.sharding, NamedSharding) and isinstance(given.sharding, NamedSharding)
+        assert held(found.sharding.spec) == held(given.sharding.spec), (found.sharding, given.sharding)
     for found, truth in zip(got, _truth(*operands), strict=True):
         found = np.asarray(found, np.float64)
         assert_rows_near(found.reshape(-1, found.shape[-1]), truth.reshape(-1, truth.shape[-1]),
