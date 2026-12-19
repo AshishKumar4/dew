@@ -127,6 +127,7 @@ def test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_
         return (
             f"import pathlib, sys, time\nsys.path.insert(0, {str(REPO_ROOT / 'tests')!r})\n"
             "import jax, jax.numpy as jnp\nfrom process_support import join_pool, progress_of\n"
+            "jax.devices()\n"
             f"out = pathlib.Path({str(out)!r})\njoin_pool(0, 1, '', out)\n"
             "assert not progress_of(out).exists()\n"
             f"pathlib.Path({str(ready)!r}).touch()\n"
@@ -139,33 +140,46 @@ def test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_
             "assert progress_of(out).exists()\nout.write_text('{}')"
         )
 
-    measured_start = [0.0]
+    if case == "jax_slow":
+        from process_support import ProcessGroup, pool_reports, progress_of
+
+        outs = [tmp_path / "process0.json", tmp_path / "process1.json"]
+        ready = outs[0].with_name(outs[0].name + ".ready")
+        go = outs[0].with_name(outs[0].name + ".go")
+        # Register both workers with ProcessGroup BEFORE waiting for readiness so any timeout or early
+        # crash cleans up all children, warm JAX before signaling readiness, and release via `.go` only
+        # after `Waited` is armed inside `pool_reports` (row 18001).
+        with ProcessGroup() as group:
+            group.running.append(start_process([sys.executable, "-c", jax_marking(outs[0], 4)], devices=1))
+            group.running.append(start_process([sys.executable, "-c", marking(outs[1], 0)], devices=1))
+            deadline = time.monotonic() + 60.0
+            while not ready.exists():
+                assert group.running[0].poll() is None, (
+                    f"jax_slow worker exited early ({group.running[0].returncode})"
+                )
+                assert time.monotonic() < deadline, "jax_slow worker did not become ready within 60s"
+                time.sleep(0.05)
+            assert not progress_of(outs[0]).exists()
+            armed_at = [0.0]
+
+            def release() -> None:
+                armed_at[0] = time.monotonic()
+                go.touch()
+
+            assert pool_reports(group.running, outs, timeout=3, on_armed=release) == [{}, {}]
+            assert time.monotonic() - armed_at[0] > 3
+        return
 
     def start(mode, out, *, processes, process_id, coordinator):
         sleeping = "import time; time.sleep(120)"
         codes = {"failed": (sleeping, "raise SystemExit(1)"), "slow": (marking(out, 6), marking(out, 0)),
-                 "jax_slow": (jax_marking(out, 4), marking(out, 0)),
                  "stalled": (sleeping, marking(out, 120))}[case]
-        proc = start_process([sys.executable, "-c", codes[process_id]], devices=1)
-        if case == "jax_slow" and process_id == 0:
-            # Wait for cold JAX import + listener registration before starting the 3s watchdog so loaded
-            # CI hosts cannot kill the worker during import; `.ready`/`.go` never touch `.progress`.
-            ready = out.with_name(out.name + ".ready")
-            go = out.with_name(out.name + ".go")
-            deadline = time.monotonic() + 60.0
-            while not ready.exists():
-                assert proc.poll() is None, f"jax_slow worker exited early ({proc.returncode})"
-                assert time.monotonic() < deadline, "jax_slow worker did not become ready within 60s"
-                time.sleep(0.05)
-            assert not out.with_name(out.name + ".progress").exists()
-            measured_start[0] = time.monotonic()
-            go.touch()
-        return proc
+        return start_process([sys.executable, "-c", codes[process_id]], devices=1)
 
     began = time.monotonic()
-    if case in ("slow", "jax_slow"):
+    if case == "slow":
         assert run_pool("none", tmp_path, 2, timeout=3, start=start) == [{}, {}]
-        assert time.monotonic() - (measured_start[0] if case == "jax_slow" else began) > 3
+        assert time.monotonic() - began > 3
         return
     with pytest.raises(Stuck if case == "stalled" else AssertionError):
         run_pool("none", tmp_path, 2, timeout=3 if case == "stalled" else 60, start=start)
