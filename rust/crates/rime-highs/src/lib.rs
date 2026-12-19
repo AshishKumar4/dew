@@ -739,7 +739,7 @@ mod tests {
         let mut fetches = 0usize;
         let (cached_path, cold_src) = archive::resolve_verified_archive(
             &cache_root,
-            None,
+            &[],
             &out_cold,
             commit,
             top_dir,
@@ -762,7 +762,7 @@ mod tests {
         let shared_root = base.join("shared_artifacts_highs");
         let (_, warm_src) = archive::resolve_verified_archive(
             &cache_root,
-            Some(&shared_root),
+            &[shared_root.as_path()],
             &out_warm,
             commit,
             top_dir,
@@ -780,13 +780,15 @@ mod tests {
             "warm local hit should mirror verified archive into writable shared cache"
         );
 
-        // 2b. Offline consumer (fresh local cache + failing network fetcher) resolves from the
-        //     shared archive cache, verifies SHA-256, and warms its own local cache without network.
+        // 2b. Offline consumer (fresh local cache + empty primary DEW_RUST_KEPT + seeded fallback
+        //     DEW_RUST_ARTIFACTS + failing network fetcher) resolves from the fallback cache,
+        //     verifies SHA-256, mirrors to primary kept cache, and warms its local cache offline.
         let offline_local = base.join("offline_local_cache");
+        let offline_kept = base.join("offline_kept_highs");
         let out_offline = base.join("out_offline");
         let (offline_path, offline_src) = archive::resolve_verified_archive(
             &offline_local,
-            Some(&shared_root),
+            &[offline_kept.as_path(), shared_root.as_path()],
             &out_offline,
             commit,
             top_dir,
@@ -796,6 +798,10 @@ mod tests {
         .expect("offline build must succeed from verified shared archive cache");
         assert_eq!(offline_path, offline_local.join(format!("highs-{commit}.tar.gz")));
         assert!(offline_path.is_file());
+        assert!(
+            offline_kept.join(format!("highs-{commit}.tar.gz")).is_file(),
+            "offline fallback hit should mirror verified archive into primary DEW_RUST_KEPT cache"
+        );
         assert_eq!(
             fs::read_to_string(offline_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
             "// authentic HiGHS source\n"
@@ -808,7 +814,7 @@ mod tests {
         let out_cold2 = base.join("out_cold2");
         let (_, _) = archive::resolve_verified_archive(
             &cold2_local,
-            Some(&cold2_shared),
+            &[cold2_shared.as_path()],
             &out_cold2,
             commit,
             top_dir,
@@ -821,7 +827,7 @@ mod tests {
         let offline2_local = base.join("offline2_local");
         let (off2_path, off2_src) = archive::resolve_verified_archive(
             &offline2_local,
-            Some(&cold2_shared),
+            &[cold2_shared.as_path()],
             &base.join("out_offline2"),
             commit,
             top_dir,
@@ -841,7 +847,7 @@ mod tests {
         fs::copy(&bad_tar, bad_shared.join(format!("highs-{commit}.tar.gz"))).unwrap();
         let err = archive::resolve_verified_archive(
             &base.join("empty_local_for_bad_shared"),
-            Some(&bad_shared),
+            &[bad_shared.as_path()],
             &base.join("out_bad_shared"),
             commit,
             top_dir,
@@ -863,7 +869,7 @@ mod tests {
             .unwrap();
             let err = archive::resolve_verified_archive(
                 &base.join("empty_local_for_link_shared"),
-                Some(&link_shared),
+                &[link_shared.as_path()],
                 &base.join("out_link_shared"),
                 commit,
                 top_dir,
@@ -877,7 +883,7 @@ mod tests {
         // 3. Oversized cached archive is refused before reading past the bound.
         let err = archive::resolve_verified_archive_bounded(
             &cache_root,
-            None,
+            &[],
             &out_tampered,
             commit,
             top_dir,
@@ -893,7 +899,7 @@ mod tests {
         fs::copy(&bad_tar, &cached_path).unwrap();
         let err = archive::resolve_verified_archive(
             &cache_root,
-            None,
+            &[],
             &out_tampered,
             commit,
             top_dir,
@@ -911,7 +917,7 @@ mod tests {
             std::os::unix::fs::symlink(&good_tar, &cached_path).unwrap();
             let err = archive::resolve_verified_archive(
                 &cache_root,
-                None,
+                &[],
                 &out_tampered,
                 commit,
                 top_dir,
@@ -1016,7 +1022,7 @@ mod tests {
             .expect("prepare_cmake_prefix");
             let (_, src_dir) = archive::resolve_verified_archive(
                 &cache_root,
-                None,
+                &[],
                 &shared_out,
                 commit,
                 top_dir,

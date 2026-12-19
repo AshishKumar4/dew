@@ -423,8 +423,8 @@ fn try_mirror_verified_archive(
     }
 }
 
-/// Resolves the SHA-256-verified HiGHS source archive under `cache_root` (falling back to an
-/// optional shared read-only/writable fleet archive cache `shared_cache_root` such as
+/// Resolves the SHA-256-verified HiGHS source archive under `cache_root` (falling back to
+/// ordered shared fleet archive caches `shared_cache_roots` such as `$DEW_RUST_KEPT/highs` and
 /// `$DEW_RUST_ARTIFACTS/highs` before attempting any network download) using handle-relative
 /// no-follow I/O (`rime_fs`), publishes verified bytes atomically when writable, and extracts into
 /// a digest-namespaced source tree under `out_dir`.
@@ -433,7 +433,7 @@ fn try_mirror_verified_archive(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_verified_archive_bounded<F>(
     cache_root: &Path,
-    shared_cache_root: Option<&Path>,
+    shared_cache_roots: &[&Path],
     out_dir: &Path,
     commit: &str,
     top_dir: &str,
@@ -457,7 +457,12 @@ where
     let archive_name = format!("highs-{commit}.tar.gz");
     let archive_rel = Path::new(&archive_name);
     let cached_archive = cache_root.join(archive_rel);
-    let shared_root = shared_cache_root.filter(|p| *p != cache_root);
+    let mut shared_roots: Vec<&Path> = Vec::with_capacity(shared_cache_roots.len());
+    for &root in shared_cache_roots {
+        if root != cache_root && !shared_roots.contains(&root) {
+            shared_roots.push(root);
+        }
+    }
 
     let resolved_archive = match rime_fs::open_regular_under(cache_root, archive_rel) {
         Ok(file) => {
@@ -468,23 +473,28 @@ where
                 max_bytes,
                 &verified_tar,
             )?;
-            if let Some(shared) = shared_root
-                && matches!(
+            let needs_mirror = shared_roots.iter().any(|shared| {
+                matches!(
                     rime_fs::open_regular_under(shared, archive_rel),
                     Err(FsError::NotFound(_))
                 )
+            });
+            if needs_mirror
                 && let Ok(verified_bytes) = rime_fs::read_regular_under(
                     stage.path(),
                     Path::new("verified.tar.gz"),
                     Some(max_bytes),
                 )
             {
-                try_mirror_verified_archive(shared, archive_rel, &verified_bytes);
+                for &shared in &shared_roots {
+                    try_mirror_verified_archive(shared, archive_rel, &verified_bytes);
+                }
             }
             cached_archive
         }
         Err(FsError::NotFound(_)) => {
-            let from_shared = if let Some(shared) = shared_root {
+            let mut from_shared: Option<(PathBuf, &Path)> = None;
+            for &shared in &shared_roots {
                 let shared_archive = shared.join(archive_rel);
                 match rime_fs::open_regular_under(shared, archive_rel) {
                     Ok(file) => {
@@ -495,9 +505,10 @@ where
                             max_bytes,
                             &verified_tar,
                         )?;
-                        Some(shared_archive)
+                        from_shared = Some((shared_archive, shared));
+                        break;
                     }
-                    Err(FsError::NotFound(_)) => None,
+                    Err(FsError::NotFound(_)) => continue,
                     Err(err) => {
                         return Err(format!(
                             "shared HiGHS archive {} refused (must be a regular file under non-symlink root): {err}",
@@ -505,15 +516,13 @@ where
                         ));
                     }
                 }
-            } else {
-                None
-            };
+            }
 
             if from_shared.is_none() {
                 // Download into an exclusively owned private directory inside `out_dir` (never a
                 // predictable PID-only path in shared `cache_root`), stream-verify on a no-follow
-                // handle, then publish atomically into `cache_root` (and best-effort into
-                // `shared_root` when configured and writable).
+                // handle, then publish atomically into `cache_root` (and best-effort into any
+                // configured writable shared mirror roots).
                 let fetch_dir = PrivateTempDir::new_in(out_dir, "highs-fetch").map_err(|e| {
                     format!("create private HiGHS download dir in {}: {e}", out_dir.display())
                 })?;
@@ -571,7 +580,7 @@ where
                             cached_archive.display()
                         ));
                     }
-                    (Err(_), Some(shared_archive)) => shared_archive.clone(),
+                    (Err(_), Some((shared_archive, _))) => shared_archive.clone(),
                     (Err(e), None) => {
                         return Err(format!(
                             "publish cached HiGHS archive {} failed ({pub_err}) and re-open failed: {e}",
@@ -581,10 +590,11 @@ where
                 },
             };
 
-            if from_shared.is_none()
-                && let Some(shared) = shared_root
-            {
-                try_mirror_verified_archive(shared, archive_rel, &verified_bytes);
+            let source_shared = from_shared.as_ref().map(|(_, root)| *root);
+            for &shared in &shared_roots {
+                if source_shared != Some(shared) {
+                    try_mirror_verified_archive(shared, archive_rel, &verified_bytes);
+                }
             }
             resolved
         }
@@ -630,7 +640,7 @@ where
 
 pub(crate) fn resolve_verified_archive<F>(
     cache_root: &Path,
-    shared_cache_root: Option<&Path>,
+    shared_cache_roots: &[&Path],
     out_dir: &Path,
     commit: &str,
     top_dir: &str,
@@ -642,7 +652,7 @@ where
 {
     resolve_verified_archive_bounded(
         cache_root,
-        shared_cache_root,
+        shared_cache_roots,
         out_dir,
         commit,
         top_dir,
