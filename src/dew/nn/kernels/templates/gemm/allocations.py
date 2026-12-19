@@ -344,13 +344,10 @@ class SidePlan(NamedTuple):
         """Whether it stages every side whole, once a tile."""
         return not any(self.chunked)
 
-    def pieces(self, columns: int) -> int:
-        """The chunks a `columns`-wide tile's chunked sides are copied in, each as its read-out reaches it."""
-        return -(-columns // self.staged)
-
     def spans(self, columns: int) -> tuple[int, ...]:
-        """Each of a `columns`-wide tile's pieces' columns (`piece_columns`), as its launch copies them and
-        its price reads them (`pricing.side_awaits`): a 160-column tile staged 64 at a time 64, 64 and 32."""
+        """Each piece's columns a `columns`-wide tile's chunked sides are copied in, each as its read-out
+        reaches it (`piece_columns`), as its launch copies them and its price reads them
+        (`pricing.side_awaits`): a 160-column tile staged 64 at a time 64, 64 and 32."""
         return tuple(piece_columns(start, self.staged, columns) for start in range(0, columns, self.staged))
 
     def slots(self, slots: int) -> tuple[int, ...]:
