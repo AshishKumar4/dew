@@ -733,8 +733,8 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
             raise ValueError("an epilogue reading each run of a side (`axes.RUNS`) declares each row and "
                              "run of columns of its output its own (`wide.Narrowed`)")
         if any(is_whole(axis) for side_axes in named for axis in side_axes):
-            raise ValueError("an epilogue reading a side held whole (`axes.WHOLE_AXIS`) declares its columns "
-                             "its own (`hooks.ColumnLocal`)")
+            raise ValueError("an epilogue reading a side held whole (`axes.WHOLE_AXIS`) declares each row "
+                             "and column of its output its own (`hooks.ColumnLocal(rows_local=True)`)")
         axes: list[tuple] = [(0, 1)] * accumulators
         inputs = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
         # Rows in column ranges (`Hooks.ranges`): the prologue's first sides its rows' further ranges, each

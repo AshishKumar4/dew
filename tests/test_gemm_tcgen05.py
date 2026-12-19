@@ -1134,7 +1134,7 @@ def _packed_shift(sources: int, knots: int = 3):
         return out.astype(jnp.bfloat16)
 
     def shifted(low, matrix, state, tables, weights, shares, *values):
-        hook = Hook(ColumnLocal(mixed), (
+        hook = Hook(ColumnLocal(mixed, rows_local=True), (
             Side(state, ("rows", "columns")), Side(tables, ("whole", "columns")),
             Side(weights, ("whole", "rows")), Side(shares, ("whole", "rows")),
             *(Side(value, ("rows", "columns")) for value in values)))

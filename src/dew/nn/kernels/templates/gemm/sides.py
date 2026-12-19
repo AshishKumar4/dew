@@ -33,8 +33,9 @@ def split(sides: tuple[Side, ...], hook: str,
     a dense product's one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch
     axis; an epilogue's `runs` its runs' axis between its rows and its columns (`axes.RUNS`); an epilogue's
     `whole` its leading axis held whole before its launch axes, its hook taking it entry by entry
-    (`axes.WHOLE_AXIS`), beside no groups, runs or dimension of one: each entry a launch's side tile laid
-    whole after the last, as its copy stages it."""
+    (`axes.WHOLE_AXIS`, a hook declaring each row and column its own, `ColumnLocal(rows_local=True)`),
+    beside no groups, runs or dimension of one: each entry a launch's side tile laid whole after the last,
+    as its copy stages it."""
     groups = 1 if group_sizes is None else group_sizes.shape[0]
     arrays, axes_of = [], []
     for side in sides:

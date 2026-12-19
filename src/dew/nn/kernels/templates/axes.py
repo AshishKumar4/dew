@@ -62,7 +62,7 @@ def whole_extents(axes: Sequence[str]) -> dict:
 
 def whole_origins(axes: Sequence[str]) -> dict:
     """Where a launch's copy of a side on `axes` reads along each `whole_axis`: all of it."""
-    return {axis: WHOLE for axis in whole_extents(axes)}
+    return dict.fromkeys(whole_extents(axes), WHOLE)
 
 
 def is_whole(axis) -> bool:
