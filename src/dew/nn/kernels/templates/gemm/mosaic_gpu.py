@@ -84,6 +84,7 @@ from dew.nn.kernels.templates.gemm.allocations import (
     JOINED,
     MATRIX_TAIL,
     Allocations,
+    copied_early,
     formed_streams,
     gathered_streams,
     gmm_allocations,
@@ -492,22 +493,25 @@ def _persisted(tiles: Tiles) -> dict:
 
 class _SideAwaits:
     """A gmm walk's epilogue side tiles copied before each tile's walk and awaited in its epilogue
-    (`Family.loading`), their latency under its products, where `early`: a family whose tiles finish one
+    (`Family.loading`), their latency under its products, where `early`: staged whole (`whole`, a tile's
+    side columns at once, `allocations.side_columns`), in the role that finishes the tile, whose last tile's
+    finish has read its staging before the next tile's copies refill it. A family whose tiles finish one
     after another (one accumulator turn) in the consumer that issues their products
-    (`Family.issues_in_consumers`), whose last tile's finish has read a consumer's staging before the next
-    tile's copies refill it; tcgen05's product warp issues its tiles apart from the epilogue that finishes
-    them, at one turn as at two, and a balanced tail's finish, which a fix-up may trace twice, loads its own,
-    so neither issues early. Each tile's await
-    passes from its `issue` to its `finish`: every family's walk traces a consumer's tile's finish right
-    after its issue (`persistent.consumed`), so the await a finish takes is its own tile's."""
+    (`Family.issues_in_consumers`) issues them ahead of its products; tcgen05's epilogue, whose product warp
+    issues its tiles apart from it, issues them before it awaits the tile's products
+    (`persistent.PersistentWalk.finishing`: its walk awaits them), at one turn as at two; a balanced tail's
+    finish, which a fix-up may trace twice, loads its own. Each tile's await passes from its `issue` to its
+    `finish`: every family's walk traces a consumer's tile's finish right after its issue
+    (`persistent.consumed`), so the await a finish takes is its own tile's."""
 
-    def __init__(self, family: mosaic.Family, sides: tuple, *, tailed: bool):
-        early = bool(sides) and not tailed and family.turns == 1 and family.issues_in_consumers
+    def __init__(self, family: mosaic.Family, sides: tuple, *, tailed: bool, whole: bool):
+        early = bool(sides) and copied_early(family, whole=whole, tailed=tailed)
         self.family, self.sides, self.early, self.waits = family, sides, early, []
 
-    def issue(self, tile, wg, *, active: bool, part, share_row, g) -> None:
-        """An active tile's side copies for consumer `wg`, issued now where `early`."""
-        if active and self.early:
+    def issue(self, tile, wg, *, walk, active: bool, part, share_row, g) -> None:
+        """An active tile's side copies for consumer `wg`, issued now where `early` and the role walking it
+        (`walk`, a `persistent.PersistentWalk`) finishes it."""
+        if active and self.early and walk.finishing:
             origins, group = _side_origins(tile, part=part, share_row=share_row, g=g)
             copies, held = _side_copies(self.sides, origins, group, wg)
             self.waits.append(self.family.loading(copies, **held))
@@ -582,7 +586,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             held=prefetch_held(tiles, k, dtype, generation.gpu_target()), formed=tables[4])
         def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, windows, *, streams):
             sides = tuple(zip(side_gmems, epilogue_axes, side_smems, side_barriers, strict=True))
-            awaits = _SideAwaits(family, sides, tailed=tail is not None)
+            staged = side_columns(family, part[1], reading.columns, epilogue_axes)
+            awaits = _SideAwaits(family, sides, tailed=tail is not None, whole=staged >= part[1])
             def issue(wg, tile, walk, *, active):
                 group, row_start, *_ = tile
                 if tail is not None and not active:
@@ -591,7 +596,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                 if active and not rewritten:
                     _fixed_loaded(family, prologue_gmems, prologue_axes, fixed, fixed_refs, fixed_barriers,
                                   wg=wg, rows=pl.ds(row_start, block_m))
-                awaits.issue(tile, wg, active=active, part=part, share_row=tiles.share_row(wg), g=g)
+                awaits.issue(tile, wg, walk=walk, active=active, part=part, share_row=tiles.share_row(wg),
+                             g=g)
                 step, prefetch = stepped_at(wg, tile, fixed_tiles=dict(zip(fixed, fixed_refs, strict=True)),
                     read_tiles=_reads(prologue_gmems, prologue_axes, read, group, g),
                     decoded=packing.decoding(decoded, tiles, wg, bool(interpret), weight_fmt=decode))

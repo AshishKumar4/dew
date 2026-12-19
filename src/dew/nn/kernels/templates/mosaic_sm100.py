@@ -1369,26 +1369,29 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                   issue: Callable, finish: Callable, *, summed: int, accumulators: tuple,
                   scaled: Callable | None = None) -> Callable:
         """`persist`'s epilogue warpgroup's visit of a tile (`persistent.tiled`'s): an active tile's
-        accumulators awaited (`_awaited`, each window scaled as `scaled(tile, windows)` gives where given),
-        its template's `finish` storing them by `store`, its turn then given back; an inactive tile finished
-        from a walk of no steps."""
+        accumulators awaited (`_awaited`, each window scaled as `scaled(tile, windows)` gives where given) as
+        its template's `issue` walks it, past what that issues ahead of its walk (its epilogue's side tiles'
+        copies, under the products), its template's `finish` storing them by `store`, its turn then given
+        back; an inactive tile finished from a walk of no steps."""
         def visit(counter, scheduled: persistent.Scheduled, done_turns):
             del counter
             active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
 
             def walked() -> None:
                 windows = None if scaled is None else scaled(tile, (steps + summed - 1) // summed)
-                into, turn = self._awaited(tensor, held, running, done_turns, steps, summed, windows)
+                awaited: list = []
 
                 def walk(step, start, shapes, *, initial=None):
                     # The products issued it: the tile's accumulators (its running sums), done.
                     del step, initial
                     if tuple(shapes) != accumulators:
                         raise ValueError(f"a tile walks {shapes}, its launch stated {accumulators}")
-                    return start, into
+                    awaited.append(self._awaited(tensor, held, running, done_turns, steps, summed, windows))
+                    return start, awaited[-1][0]
 
                 finish(index, tile, issue(index, tile, persistent.PersistentWalk(walk, whole=False),
                                           active=True), store, active=True)
+                (_, turn), = awaited
                 if turn is not None:
                     tensor.release(turn)
                 else:
@@ -1446,7 +1449,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 # product warp waits for its own turn's read, so both keep the read barrier's phases.
                 @pl.when(self.topology.leads())
                 def _():
-                    issue(0, tile, persistent.PersistentWalk(walk, whole=False), active=True)
+                    issue(0, tile, persistent.PersistentWalk(walk, whole=False, finishing=False), active=True)
                     if turn is not None:
                         tensor.issued(turn)
 

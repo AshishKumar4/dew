@@ -233,10 +233,9 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **(_scale_tiles(block_m, part[1], block_k, dtype) if block_scaled else {}),
               **{f'side_{i}': (axes.named(axes.held(prologue_axes[i]), extent), prologue_dtypes[i])
                  for i in stepped}}
-    staged = side_columns(family, part[1], read, epilogue_axes)
-    sides = family.staging('side', [(axes.named(axes.held(side_axes), axes.run_columns(
-                                         {'rows': part[0], 'columns': staged}, side_axes)), typed(side))
-                                    for side_axes, side in zip(epilogue_axes, epilogue_dtypes, strict=True)],
+    _, side_tiles = side_shapes(family, part, read, epilogue_axes)
+    sides = family.staging('side', [(shape, typed(side))
+                                    for shape, side in zip(side_tiles, epilogue_dtypes, strict=True)],
                             tiles.warpgroups)
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
@@ -328,6 +327,24 @@ def side_columns(family: mosaic.Family, columns: int, read: int | None, axes_of:
     if family.issues_in_consumers or read is None or any(axes.RUNS in side_axes for side_axes in axes_of):
         return columns
     return min(read, family.chunk_columns(columns))
+
+
+def side_shapes(family: mosaic.Family, part: tuple[int, int], read: int | None, axes_of: tuple
+                ) -> tuple[int, tuple[tuple[int, ...], ...]]:
+    """A consumer's staging of each epilogue side operand on `axes_of` at its `part` of a tile (rows,
+    columns): the columns staged at a time (`side_columns`) and each side's staged shape, as its launch
+    allocates it (`gmm_allocations`) and its price reads it (`grouped_mosaic._Mosaic._side_awaits`)."""
+    staged = side_columns(family, part[1], read, axes_of)
+    return staged, tuple(axes.named(axes.held(side_axes), axes.run_columns(
+        {'rows': part[0], 'columns': staged}, side_axes)) for side_axes in axes_of)
+
+
+def copied_early(family: mosaic.Family, *, whole: bool, tailed: bool) -> bool:
+    """Whether a tile's epilogue side tiles are copied under its products (`mosaic_gpu._SideAwaits.early`):
+    staged whole (`whole`), no balanced tail (whose fix-up may trace a finish twice, loading its own), and
+    a role that finishes the tile issuing them before it awaits the products: tcgen05's epilogue at any
+    turns, a family whose consumers issue their own products at one accumulator turn."""
+    return whole and not tailed and (not family.issues_in_consumers or family.turns == 1)
 
 
 def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dtype,

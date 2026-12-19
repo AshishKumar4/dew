@@ -57,11 +57,15 @@ class PersistentWalk:
     deep across its walk: `once()` acquires them (`mosaic.Walk.stepped`'s, after its prologue's loads start),
     the walk acquiring any not yet acquired before its first step and giving them back after its last. A
     tile some roles walk apart (`whole` false: tcgen05's products and their read, two roles') walks no plan's
-    prologue or read (`mosaic.Walk.persisted`)."""
+    prologue or read (`mosaic.Walk.persisted`); `finishing`, whether the role walking it finishes the tile
+    (its epilogue's: tcgen05's product warp's walk does not), whose walk awaits the tile's products where
+    another role issues them, so what it issues ahead of its call (an epilogue's side tiles' copies,
+    `gemm.mosaic_gpu._SideAwaits`) runs under them."""
 
     def __init__(self, walked: Callable, *, acquire: Callable[[], dict] | None = None,
-                 release: Callable[[], None] | None = None, whole: bool = True):
+                 release: Callable[[], None] | None = None, whole: bool = True, finishing: bool = True):
         self._walked, self._acquire, self._release, self.whole = walked, acquire, release, whole
+        self.finishing = finishing
         self._held: dict | None = None
 
     def once(self) -> dict:
