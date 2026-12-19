@@ -756,10 +756,11 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
             rule = RowProgram(hook, tuple(inputs), tuple(axes), unit)
             # Column-local as declared, or an epilogue's at the unit its restriction proves (`proven`); a
             # prologue's pullback reads its declaration alone (`gemm_route._pulled_launch`).
-            unit = 1 if column_local(hook) else proven(rule) if name == 'epilogue' else None
+            local = 1 if column_local(hook) else proven(rule) if name == 'epilogue' else None
             if ba.get('dense'):
                 rule = DenseProgram(rule)
-            return tuning.prepared_as(rule if unit is None else ColumnLocal(rule, rows_local=True, unit=unit))
+            held = rule if local is None else ColumnLocal(rule, rows_local=True, unit=local)
+            return tuning.prepared_as(held)
         return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
 
     before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)
