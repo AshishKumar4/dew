@@ -772,7 +772,7 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
         if index in heads:
             entries += [None] * (heads[index] + 1 - len(entries))
             entries[heads[index]] = split
-        return jax.sharding.PartitionSpec(*entries)
+        return jax.sharding.PartitionSpec(*entries) if index in whole else spec.update(partitions=tuple(entries))
 
     specs = tuple(None if operand is None else placed(index, operand)
                   for index, operand in enumerate(operands))
@@ -931,7 +931,7 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     if x.ndim < 2 or not reduced:
         return jax.sharding.reshard(placed, kept)
     stacked = stacked_axes(mesh, dropped & explicit)
-    whole = jax.sharding.PartitionSpec(*spec_partitions(kept), reduced=frozenset(stacked))
+    whole = kept.update(reduced=kept.reduced | frozenset(stacked))
     split = {dim: tuple(mesh_axes(entry))
              for dim, entry in enumerate(spec_partitions(jax.typeof(placed).sharding.spec))
              if set(mesh_axes(entry)) & set(stacked)}
@@ -1177,10 +1177,8 @@ def leading_row(stacked, index: tuple[int, ...]):
     if placed is None:
         return stacked[index]
     raw = explicit_placement(jax.typeof(stacked))
-    unreduced = raw.spec.unreduced if raw is not None else frozenset()
-    reduced = raw.spec.reduced if raw is not None else frozenset()
-    past = jax.sharding.PartitionSpec(*spec_partitions(placed.spec)[len(index):],
-                                      unreduced=unreduced, reduced=reduced)
+    assert raw is not None
+    past = raw.spec.update(partitions=spec_partitions(placed.spec)[len(index):])
     return stacked.at[index].get(out_sharding=jax.sharding.NamedSharding(placed.mesh, past))
 
 
@@ -1219,10 +1217,9 @@ def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
         if x.shape[onto] % math.prod(placed.mesh.shape[name] for name in joined) == 0:
             entries[onto] = joined[0] if len(joined) == 1 else joined
     raw = explicit_placement(jax.typeof(x))
-    unreduced = raw.spec.unreduced if raw is not None else frozenset()
-    reduced = raw.spec.reduced if raw is not None else frozenset()
+    assert raw is not None
     return jax.sharding.reshard(x, jax.sharding.NamedSharding(
-        placed.mesh, jax.sharding.PartitionSpec(*entries, unreduced=unreduced, reduced=reduced)))
+        placed.mesh, raw.spec.update(partitions=tuple(entries))))
 
 
 def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,

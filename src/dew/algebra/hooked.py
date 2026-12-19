@@ -353,20 +353,10 @@ def _held_one(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _R
     rest = tuple(var for index, var in enumerate(equation.outvars) if index not in out_set)
     formed = None if together else _formed_at(equation, body, place, inner.formed)
     out_tuple = tuple(outs)
-    # Fusing a consumer onto an unreduced partial sum leaving a shard_map before reduction changes the
-    # reduced value (e.g. f(x0 + x1) != f(x0) + f(x1) or adding a side N times); keep such outputs unhooked.
-    from jax._src import shard_map
-
-    hooked_ok = inner.hooked and not (
-        equation.primitive is shard_map.shard_map_p
-        and any(equation.params["out_specs"][out].unreduced for out in out_tuple)
-    )
-    if not hooked_ok and formed is None:
-        return None
     call = functools.partial(_held_call, equation, body, place, inner, tuple(paths), out_tuple, formed)
     identity = ("held", inner.identity, out_tuple, formed, stores_first)
     return _Reached(tuple(equation.outvars[out] for out in out_tuple), rest, inputs, call, identity,
-                    hooked_ok, None if formed is None else inputs[formed], inner.scalars, viewed,
+                    inner.hooked, None if formed is None else inputs[formed], inner.scalars, viewed,
                     stores_first)
 
 
@@ -384,13 +374,8 @@ def _formed_at(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int,
     if any(formed in each.invars for at, each in enumerate(body.eqns) if at != place):
         return None
     at = body.invars.index(formed)
-    if equation.primitive is shard_map.shard_map_p:
-        in_spec = equation.params["in_specs"][at]
-        if in_spec.unreduced:
-            return None
-        past = spec_partitions(in_spec)[len(shape_of(formed)) - 2:]
-    else:
-        past = ()
+    past = (spec_partitions(equation.params["in_specs"][at])[len(shape_of(formed)) - 2:]
+            if equation.primitive is shard_map.shard_map_p else ())
     return None if any(entry is not None for entry in past) else at
 
 
@@ -1227,36 +1212,50 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
 
     if equation.primitive is not shard_map.shard_map_p:
         return local(*values)
+    from dew.nn import sharding
     from dew.nn.sharding import spec_partitions
 
     params = equation.params
-    if chain:
-        assert not any(params["out_specs"][out].unreduced for out in outs), params["out_specs"]
     others = tuple(each for index, each in enumerate(params["out_specs"]) if index not in out_set)
     specs = list(params["in_specs"])
     if len(outs) == 1:
         spec = params["out_specs"][outs[0]]
         entries = spec_partitions(spec, len(shape_of(first)))
-        split: tuple = tuple(PartitionSpec(*(None if dim is None else entries[dim] for dim in (
-            side.in_view if viewing and side.in_view is not None else side.spans))) for side in sides)
+        extra_values = values[count:]
+
+        manual = params["newly_manual_axes"]
+
+        def side_spec(value, parts: tuple) -> PartitionSpec:
+            raw = sharding.explicit_placement(jax.typeof(value)) if isinstance(value, jax.Array) else None
+            return PartitionSpec(*parts) if raw is None else sharding.mapped_part(raw.spec, manual).update(
+                partitions=parts)
+
+        split_list = [side_spec(value, tuple(None if dim is None else entries[dim] for dim in (
+            side.in_view if viewing and side.in_view is not None else side.spans)))
+            for side, value in zip(sides, extra_values[:len(sides)], strict=True)]
+        at = len(sides)
         # Each formed side's region's sides split by their rows, as the result's are; the operand's as it was.
-        split += tuple(PartitionSpec(*entries[:forming.rows], *(None,) * (len(shape_of(var)) - forming.rows))
-                       for forming in (() if formed is None else formed.formed) for var in forming.sides)
+        for forming in (() if formed is None else formed.formed):
+            for var in forming.sides:
+                parts = (*entries[:forming.rows], *(None,) * (len(shape_of(var)) - forming.rows))
+                split_list.append(side_spec(extra_values[at], parts))
+                at += 1
         if operand is not None and formed_at is not None:
             rows = spec_partitions(specs.pop(formed_at), operand.rows)[:operand.rows]
-            split += tuple(PartitionSpec(*rows, *(None,) * (len(shape_of(var)) - operand.rows))
-                           for var in operand.sides)
+            for var in operand.sides:
+                parts = (*rows, *(None,) * (len(shape_of(var)) - operand.rows))
+                split_list.append(side_spec(extra_values[at], parts))
+                at += 1
+        split: tuple = tuple(split_list)
         # A sum along a row (`_summed`) split by its rows alone, as the result's are; every other output (the
         # result's or its rows' view's, `_viewed`) as the result is.
-        led = PartitionSpec(*entries[:len(shape_of(first)) - 2], reduced=spec.reduced)
+        led = spec.update(partitions=entries[:len(shape_of(first)) - 2])
         summed = {equation.outvars[0] for equation in chain if _summed(equation, shape_of(first)) is not None}
         stored = tuple(led if var in summed else spec for var in outputs)
     else:
         split = ()
         stored = tuple(params["out_specs"][out] for out in outs)
     if split:
-        from dew.nn import sharding
-
         mesh = params["mesh"]
         abstract = mesh if isinstance(mesh, jax.sharding.AbstractMesh) else mesh.abstract_mesh
         with jax.sharding.use_abstract_mesh(abstract):
