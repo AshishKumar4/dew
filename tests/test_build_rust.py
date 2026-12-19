@@ -412,3 +412,48 @@ def test_descheduled_builder_reuses_peers_preserved_generation(tmp_path):
     assert (queued / "src/_rime.abi3.so").read_text() == "built\n"
     assert not Path(q_env["SEEN"]).exists()
     assert list((q_home / "staged").iterdir()) == []
+
+
+def test_session_rust_built_uses_verified_attempt_local_extension_when_ready(tmp_path, monkeypatch):
+    """When connected gang preparation already installed `_rime.abi3.so` into the bind-mounted attempt
+    checkout (`DEW_RUST_READY=1`), `tools/armada/session.py::rust_built` accepts that file directly without
+    invoking `build_rust.sh` again offline (even after `DEW_RUST_KEPT` eviction), fails closed if the
+    prepared file is missing/empty, and still runs `build_rust.sh` normally when `DEW_RUST_READY` is unset."""
+    import importlib.util
+    import json
+
+    import pytest
+
+    caps = json.loads((TOOLS / "armada" / "capabilities.json").read_text())
+    assert caps.get("gang_rust_ready") == 1 and not isinstance(caps.get("gang_rust_ready"), bool)
+    spec = importlib.util.spec_from_file_location("armada_session_17963", TOOLS / "armada" / "session.py")
+    assert spec is not None and spec.loader is not None
+    armada_session = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(armada_session)
+
+    kept = tmp_path / "kept"
+    checkout, env = checkout_of(tmp_path / "attempt", kept=kept)
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=checkout, env=env, check=True)
+    shutil.rmtree(kept)
+    # Replace build_rust.sh with a trap that must NEVER be invoked when DEW_RUST_READY=1 is active.
+    (checkout / "tools/build_rust.sh").write_text("#!/bin/sh\necho unexpected-rebuild >&2\nexit 99\n")
+
+    monkeypatch.chdir(checkout)
+    monkeypatch.setenv("DEW_RUST_READY", "1")
+    monkeypatch.delenv("DEW_RUST_DESTINATION", raising=False)
+    assert armada_session.rust_built(30.0) >= 0.0
+    assert (checkout / "src/_rime.abi3.so").read_text() == "built\n"
+
+    # Missing or empty prepared extension fails closed rather than silently invoking build_rust.sh offline.
+    (checkout / "src/_rime.abi3.so").unlink()
+    with pytest.raises(RuntimeError, match="DEW_RUST_READY=1"):
+        armada_session.rust_built(30.0)
+    (checkout / "src/_rime.abi3.so").write_bytes(b"")
+    with pytest.raises(RuntimeError, match="DEW_RUST_READY=1"):
+        armada_session.rust_built(30.0)
+
+    # Non-gang path (`DEW_RUST_READY` unset) invokes `tools/build_rust.sh` normally.
+    monkeypatch.delenv("DEW_RUST_READY")
+    with pytest.raises(subprocess.CalledProcessError) as exc_info:
+        armada_session.rust_built(30.0)
+    assert exc_info.value.returncode == 99
