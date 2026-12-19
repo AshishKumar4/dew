@@ -107,7 +107,7 @@ def region_payload(
 def region_contract(
     region: Region, roots: Sequence[_rime_algebra.Term] | None = None
 ) -> tuple[list[tuple[list[int], str]], list[tuple[list[int] | None, str | None]] | None]:
-    """Freezes `region`'s literal and root `(shape, dtype)` contracts before `egglog` runs."""
+    """Freezes `region`'s literal and root `(shape, dtype)` contracts before saturation runs."""
     return _rime_algebra.build_region_contract(region, roots=roots)
 
 

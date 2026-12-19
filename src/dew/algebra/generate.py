@@ -4,7 +4,7 @@ against its float64 truth on its cases' draws (check 1, `dew.parity.judge`) and 
 admits chosen (`dew.algebra.error.choose`, §1.5) under each policy, priced for each target; the choices
 written beside the declaring module as ordinary Python (`<module>_derived.py`, `printed.source`). The
 generated module uses only `dew.algebra._generated` for case dispatch, not the registry, rules or
-extractor. Its header names the declarations, rule sets, receipts and egglog version.
+extractor. Its header names the declarations, rule sets, receipts and Rime algebra version.
 `python -m dew.algebra.generate [--check]`; `--check` regenerates in memory, or reads the texts a process
 kept for the same inputs (the generator's code and the code it can import, the libraries' releases, the
 backend: `_kept`), and fails where a written module differs, which tests/test_algebra_generate.py runs on
