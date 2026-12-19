@@ -819,7 +819,7 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
     walk = read["one-CTA 64 one turn"]
     shared = dataclasses.replace(walk, awaited=waits[3][0] / walk.step_seconds, awaited_tiles=waits[3][1])
     unshared = dataclasses.replace(shared, awaited=0.0)
-    assert shared.finished() - unshared.finished() > 1.5 * shared.awaited, (shared, unshared)
+    assert shared.finished() > unshared.finished() + 1.5 * shared.awaited, (shared, unshared)
 
 
 def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait_hides():
