@@ -721,7 +721,7 @@ def test_a_staged_calls_unrouted_rows_are_stored_and_finished_and_never_read(gen
 def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_its_planner_prices(
         generation_name):
     """A scattered down projection of 32 experts' 8192 rows (2048 to 2048) states its work as its planner
-    prices it (`row_tiles.census`, `mosaic_gpu._gmm_walk`): in a 128-expert bank its launches' work as
+    prices it (`row_tiles.census`, `mosaic_gpu._walk`): in a 128-expert bank its launches' work as
     their emission counts it (`emission.work_of`) reads the 32 routed experts' matrices alone and
     walks their tiles alone, as in a 32-expert bank but for its table's slots, where it stated all 128
     matrices and every group's most tiles (row 17903); both at the pair's one tile, unsplit."""
@@ -763,24 +763,31 @@ def _stated_work(fn, shapes: tuple, generation_name: str, pin: tiling.Tiles | No
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 def test_a_stacks_layer_at_a_traced_index_is_priced_and_stated_by_its_stated_groups_census(generation_name):
     """A stack's layer (two layers of a 128-expert bank, 1024 to 1024) read at a traced index, its 32 routed
-    experts' sizes stated: its planner prices and its launch states its groups' census as at a constant
-    index (`row_tiles.census`, whatever its table: its first matrix an offset its counts don't read), where
-    a traced first matrix left both the call's rows split over every group (row 17903's review)."""
+    experts' sizes stated: its planner prices and its launch states its groups' census as one layer's bank
+    of its own does (`row_tiles.census`, whatever its table: its first matrix an offset its counts don't
+    read), its routed experts' tiles and matrices alone, where a traced first matrix left its price the
+    call's rows split over every group and its statement every group's most tiles and every matrix of the
+    stack (row 17903's review)."""
     bf16, depth, width = jnp.bfloat16, 1024, 1024
     counts = np.concatenate([np.full(32, 256, np.int32), np.zeros(96, np.int32)])
     pair = tiling.Tiles(128, 128, 64, 4, 4, cluster=2, family="tcgen05.pair")
-    shapes = (jax.ShapeDtypeStruct((8192, depth), bf16), jax.ShapeDtypeStruct((2, 128, depth, width), bf16))
+    rows = jax.ShapeDtypeStruct((8192, depth), bf16)
+    calls = {"layer": (lambda x, w, layer: gemm.gemm(x, w, counts, out_dtype=bf16, layer=layer),
+                       (rows, jax.ShapeDtypeStruct((2, 128, depth, width), bf16),
+                        jax.ShapeDtypeStruct((), jnp.int32))),
+             "bank": (lambda x, w: gemm.gemm(x, w, counts, out_dtype=bf16),
+                      (rows, jax.ShapeDtypeStruct((128, depth, width), bf16)))}
     priced, stated = {}, {}
-    for name, called in (("traced", lambda x, w, layer: gemm.gemm(x, w, counts, out_dtype=bf16, layer=layer)),
-                         ("constant", lambda x, w, layer: gemm.gemm(x, w, counts, out_dtype=bf16,
-                                                                    layer=np.int32(1)))):
-        operands = (*shapes, jax.ShapeDtypeStruct((), jnp.int32))
+    for name, (called, operands) in calls.items():
         stated[name] = _stated_work(called, operands, generation_name, pair)
         op, call, _, target = _grouped_launch(called, operands, generation_name)
-        priced[name] = op._priced(call, pair, target)
-    walks = {name: (walk.output, walk.stores, walk.operand_bytes) for name, walk in priced.items()}
-    assert walks["traced"] == walks["constant"], walks
-    assert stated["traced"] == stated["constant"], stated
+        walk = op._priced(call, pair, target)
+        priced[name] = (walk.output, walk.stores, walk.operand_bytes)
+    assert priced["layer"] == priced["bank"], priced
+    # Its statement's flops and bytes its bank's, but for the layer's index the launch reads: none of the
+    # stack's other matrices.
+    (layer_flops, layer_bytes), (bank_flops, bank_bytes) = stated["layer"], stated["bank"]
+    assert layer_flops == bank_flops and 0 <= layer_bytes - bank_bytes < depth * width * 2, stated
 
 
 def test_a_hopper_tiles_idle_consumers_issue_no_products_in_its_statement():

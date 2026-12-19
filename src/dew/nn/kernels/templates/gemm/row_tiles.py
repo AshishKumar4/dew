@@ -199,7 +199,7 @@ class Census(NamedTuple):
     both CTAs', its last's past the routed rows); the tiles past them its unrouted rows take (`unrouted`:
     `_packed`'s last group, stored and finished, multiplying nothing, `mosaic_gpu._gmm_scheduled`); its
     groups holding rows (`groups`) and the matrices those read (`matrices`: one where they share it,
-    `shares_matrix`). Its planner's price and its launch's statement (`mosaic_gpu._gmm_walk`) read it alike,
+    `shares_matrix`). Its planner's price and its launch's statement (`mosaic_gpu._walk`) read it alike,
     its grid's slots, the data's most, apart."""
 
     rows: int
@@ -226,8 +226,7 @@ class Census(NamedTuple):
         return max(0.0, 1.0 - self.matrices / held) if held else 0.0
 
 
-def census(sizes, rows: int, tile: int, unit: int = TMA_ROWS, *, matrices: int, share: int,
-           first=None) -> Census | None:
+def census(sizes, rows: int, tile: int, unit: int, matrices: int, share: int, first=None) -> Census | None:
     """The census (`Census`) of a call's groups of `sizes` over its `rows` rows (its launch's, padded to
     whole units: `output_rows`) as its table lays them at `tile`-row tiles (`grouped_table`, its bank of
     `matrices`, a stack's layer's from its `first`), its consumers' shares `share` rows each, where its sizes
@@ -236,7 +235,7 @@ def census(sizes, rows: int, tile: int, unit: int = TMA_ROWS, *, matrices: int, 
     read, laid here from the first."""
     if not static(sizes):
         return None
-    stacked = None if first is None else np.int32(0)
+    stacked = None if first is None else np.zeros((), np.int32)
     group, block_start, start, end, matrix = grouped_table(sizes, rows, tile, stacked, unit, matrices).T
     laid = end > start
     routed = laid & (group < sizes.shape[0])

@@ -54,8 +54,8 @@ def test_a_calls_census_is_the_tiles_and_matrices_its_table_walks_its_routed_gro
     matrix lies."""
     rows, _, _, walked = _table_tiles(sizes, row_tile, first)
     routed = {entry: count for entry, count in walked.items() if entry[0] < len(sizes)}
-    census = row_tiles.census(np.asarray(sizes, np.int32), rows, row_tile, matrices=len(sizes),
-                              share=row_tile, first=first)
+    census = row_tiles.census(np.asarray(sizes, np.int32), rows, row_tile, row_tiles.TMA_ROWS, len(sizes),
+                              row_tile, first)
     assert census is not None, sizes
     assert (census.tiles, census.matrices) == (sum(routed.values()), len({entry[4] for entry in routed})), (
         census, walked)
