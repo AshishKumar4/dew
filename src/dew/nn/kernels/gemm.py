@@ -917,73 +917,82 @@ def _pulled_by(meaning: Callable) -> Callable:
 def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, given: tuple, group_sizes,
                         compute, works: tuple, plain: dict) -> list | None:
     """The kernel gradients of a call's matrices, a pair's or those side by side, from one launch over their
-    cotangents side by side (`_gemm_t_beside`), each in its matrix's own shape; None where any is not the
-    plain one `_made_kernel_gradient` forms apart (a prologue, tables, a stack's matrix, a transposed one, a
-    wider cotangent, a dtype of its own, an output no reverse pass reaches), each then its own."""
+    cotangents side by side (`_gemm_t_beside`), the rows read once for them all, at their table where
+    gathered (a mixture's gate and up over its tokens where they lie), each in its matrix's own shape; None
+    where any is not the plain one `_made_kernel_gradient` forms apart (a prologue, the cotangents' table, a
+    stack's matrix, a transposed one, a wider cotangent, a dtype of its own, an output no reverse pass
+    reaches), each then its own."""
     rows, prologue = multiplied[0], multiplied[1]
-    if (len(matrices) < 2 or prologue is not None or any(table is not None for table in plain['tables'])
+    table, read = plain['tables']
+    if (len(matrices) < 2 or prologue is not None or read is not None
             or plain['first'] is not None or plain['transpose_rhs'] or any(work is not None for work in works)
             or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1):
         return None
     outs = _gemm_t_beside(rows.astype(compute), tuple(d_products), None if plain['dense'] else group_sizes,
-                          out_dtype=matrices[0].dtype, precision=plain['precision'],
+                          table, out_dtype=matrices[0].dtype, precision=plain['precision'],
                           interpret_on_cpu=plain['interpret_on_cpu'])
     return [as_given(out, own) for out, own in zip(outs, given, strict=True)]
 
 
-def _gemm_t_beside(lhs, cotangents: tuple, group_sizes, *, out_dtype, precision: PrecisionLike,
-                   interpret_on_cpu: bool) -> tuple:
+def _gemm_t_beside(lhs, cotangents: tuple, group_sizes, table: jax.Array | Gather | None = None, *, out_dtype,
+                   precision: PrecisionLike, interpret_on_cpu: bool) -> tuple:
     """`gemm_t` of `lhs` with each of `cotangents` (one dtype and count of rows): their kernel gradients from
     one launch over the cotangents side by side where Mosaic GPU's takes it (`tgmm_call`'s `beside`: the rows
     read once, a gated MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is
-    bound by (`derivatives.bind`), which a vmapped call and every reverse order run."""
+    bound by (`derivatives.bind`), which a vmapped call and every reverse order run. The rows are `lhs`'s at
+    `table`'s entries where given (`gemm_t`'s `gather` of the rows: a mixture's tokens where they lie), read
+    there by the one launch."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _mosaic_route, part_counts, product_dtype
 
     first, dense = cotangents[0], group_sizes is None
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
 
-    def apart(lhs, sizes, *cotangents):
+    def apart(lhs, sizes, table, *cotangents):
+        tables = None if table is None else (table, None)
         return tuple(_gemm_t(lhs, each, None if dense else sizes, None, (), (), out_dtype=out_dtype,
-                             precision=precision, interpret_on_cpu=interpret_on_cpu) for each in cotangents)
+                             precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables)
+                     for each in cotangents)
 
     if (part_counts(lhs.dtype, first.dtype, precision) is not None
             or any(each.dtype != first.dtype or each.shape[0] != first.shape[0] for each in cotangents)):
-        return apart(lhs, sizes, *cotangents)
+        return apart(lhs, sizes, table, *cotangents)
     compute = product_dtype(lhs.dtype, first.dtype)
     product = declared(compute, precision, outputs=(out_dtype,), operands=(lhs.dtype, first.dtype))
 
-    def together(lhs, sizes, *cotangents, interpret):
+    def together(lhs, sizes, table, *cotangents, interpret):
+        tables = None if table is None else (table, None)
         call = grouped_matmul.tgmm_call(
-            lhs.astype(compute), cotangents[0].astype(compute), sizes, (), None, out_dtype=out_dtype,
+            lhs.astype(compute), cotangents[0].astype(compute), sizes, (), tables, out_dtype=out_dtype,
             hooks=NO_HOOKS, interpret=interpret, promoted=product.promoted, dense=dense,
             beside=tuple(each.astype(compute) for each in cotangents[1:]))
-        whole = launched_whole(lhs, sizes, *cotangents)
+        whole = launched_whole(lhs, sizes, table, *cotangents)
         # An optional form, as matrices side by side are (`gemm_route._mosaic_route`): Mosaic GPU's launch
         # refusing the cotangents side by side, or another route chosen, runs them apart.
         route = _mosaic_route(call, product, whole, grouped_matmul.MosaicTgmm)
         launch = route and grouped_matmul.launched(*call, product=product, whole=whole, selected=route)
-        return tuple(launch()) if callable(launch) and not _UNBUILT.get() else apart(lhs, sizes, *cotangents)
+        return (tuple(launch()) if callable(launch) and not _UNBUILT.get()
+                else apart(lhs, sizes, table, *cotangents))
 
-    # The groups an operand of the call (a vmapped grouped pullback's, each batch's own), never a constant it
-    # closes over (`custom_vmap` lifts none batched).
+    # The groups and the table operands of the call (a vmapped grouped pullback's, each batch's own), never
+    # constants it closes over (`custom_vmap` lifts none batched).
     @jax.custom_batching.custom_vmap
-    def dispatched(lhs, sizes, *cotangents):
-        return xla_products.dispatched(tuning.one_call(together), apart, interpret_on_cpu, lhs, sizes,
+    def dispatched(lhs, sizes, table, *cotangents):
+        return xla_products.dispatched(tuning.one_call(together), apart, interpret_on_cpu, lhs, sizes, table,
                                        *cotangents)
 
     @dispatched.def_vmap
-    def batched(axis_size, in_batched, lhs, sizes, *cotangents):
+    def batched(axis_size, in_batched, lhs, sizes, table, *cotangents):
         del axis_size
-        if not any(in_batched):
-            return dispatched(lhs, sizes, *cotangents), (False,) * len(cotangents)
-        axes = tuple(0 if each else None for each in in_batched)
-        return jax.vmap(apart, in_axes=axes)(lhs, sizes, *cotangents), (True,) * len(cotangents)
+        if not any(jax.tree.leaves(in_batched)):
+            return dispatched(lhs, sizes, table, *cotangents), (False,) * len(cotangents)
+        axes = tuple(jax.tree.map(lambda batched: 0 if batched else None, each) for each in in_batched)
+        return jax.vmap(apart, in_axes=axes)(lhs, sizes, table, *cotangents), (True,) * len(cotangents)
 
     differentiable = bind(
         Statement("test_a_paired_products_kernel_gradients_hold_every_order", meaning=apart),
         Realization(dispatched, launch=True, pulled=_pulled_by(apart)))
-    return differentiable(lhs, sizes, *cotangents)
+    return differentiable(lhs, sizes, table, *cotangents)
 
 
 @dataclasses.dataclass(eq=False)

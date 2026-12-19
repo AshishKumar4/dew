@@ -792,18 +792,20 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     no share and is no term of the softmax, its mean over the ones it reads. Its last source may be the
     stream's partial offset (`partial_offset`), in its dtype as `state - opened` is wherever it is formed;
     with `shifted`, the read hands on that stream plus the departure (and the adapters' term), in its dtype,
-    rounded once. A read of one and no adapters is one pass over the sources on a GPU
-    (`kernels.mixed_sources`), the offset formed where it walks it and the shifted stream its one write; any
-    other is XLA's arithmetic (`_formed_departure`), the offset formed as `state - opened`, which XLA fuses
-    into the read and its consumers as it fuses the adapters' products: a kernel's operands and fp32 departure
+    rounded once. A read of one and no adapters is one pass over the sources where its walks run
+    (`kernels.mixed_sources`, `mixed_sources.walks`: a GPU's, its sources in a dtype they compute), the offset
+    formed where it walks it and the shifted stream its one write; any other (a CPU's or a TPU's, or a
+    float64 read's at its own width, row 17743) is XLA's arithmetic (`_formed_departure`), the offset formed
+    as `state - opened`, which XLA fuses into the read and its consumers as it fuses the adapters' products:
+    a kernel's operands and fp32 departure
     formed around them moved a looped 40-layer B300 step's XLA traffic from 368.6 to 730.8 GB (row 17566)."""
-    from .kernels.mixed_sources import mixed_sources
+    from .kernels import mixed_sources
 
     values = tuple(values)
     # The sources it reads a mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent of it.
     valid = None if valid is None else (jnp.asarray(valid) > 0).astype(jnp.float32)
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    if not _is_partial(values[-1]) or adapted:
+    if adapted or not _is_partial(values[-1]) or not mixed_sources.walks(values):
         formed = tuple(_formed(value) for value in values)
         departure = _formed_departure(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled,
                                       valid=valid)
@@ -818,9 +820,10 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     if tables.identities is not None:
         assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
         known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
-    return mixed_sources(values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored",
-                         starts=starts, bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps,
-                         scaled=scaled, shifted=shifted, axes=residual_axes(leaf))[0]
+    return mixed_sources.mixed_sources(
+        values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
+        bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled, shifted=shifted,
+        axes=residual_axes(leaf))[0]
 
 
 def _formed(source):

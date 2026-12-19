@@ -105,6 +105,22 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
     be called at the folded rows (`_folded_hook`); any other runs unfolded, its hooks at each call's own
     signature (row 15226), as does a call whose route was selected for it (`named`), which keeps that route
     (`_unfolded_vmap`)."""
+    def called(*args):
+        # Imported where it is read: a dense layer's import loads no launch body (Mosaic GPU's among them).
+        from dew.nn.kernels.templates import bodies
+
+        # Its body traced with the call's settled arrays settled again (`bodies.settled_through`):
+        # `custom_vmap` traces it with fresh tracers of them.
+        settled = bodies.settled_through(dispatch_fn, args)
+        return _with_committed(_vmapped_gemm(settled, run_gemm, portable_fn, dense=dense, hooks=hooks,
+                                             named=named), *args)
+
+    return called
+
+
+def _vmapped_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callable, *, dense: bool,
+                  hooks: tuple, named: bool) -> Callable:
+    """`batched_gemm`'s `custom_vmap` of `dispatch_fn` and its batching rule."""
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
     @jax.custom_batching.custom_vmap
     def dispatched(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -139,7 +155,7 @@ def batched_gemm(dispatch_fn: Callable, run_gemm: Callable, portable_fn: Callabl
         return _unfolded_vmap(dispatch_fn, portable_fn, in_batched, args, element_fn=dispatched, named=named,
                               dense=dense)
 
-    return lambda *args: _with_committed(dispatched, *args)
+    return dispatched
 
 
 def _folded_sides(arrays: tuple, axes_of: tuple, mapped: tuple) -> tuple[tuple, tuple]:

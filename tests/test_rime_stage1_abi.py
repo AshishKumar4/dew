@@ -9,6 +9,7 @@ import json
 import math
 import pickle
 import sys
+from pathlib import Path
 
 import jax
 import jax.export
@@ -52,8 +53,15 @@ from dew import _rime
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
 
+class _CompilerForbiddenError(BaseException):
+    pass
+
+compile_attempts = 0
+
 def _forbid(*_args, **_kwargs):
-    raise AssertionError("compiler invoked in compiler-free persistent-cache consumer")
+    global compile_attempts
+    compile_attempts += 1
+    raise _CompilerForbiddenError("compiler invoked in compiler-free persistent-cache consumer")
 
 _rime.resolve_cuda_tools = _forbid
 _rime.assemble_and_inspect = _forbid
@@ -78,6 +86,7 @@ except Exception as exc:
 print(json.dumps({
     "failed": failed,
     "err": err_msg,
+    "compile_attempts": compile_attempts,
     "execute_calls": _rime.ffi_probe_snapshot()["execute_calls"],
 }))
 """
@@ -793,6 +802,95 @@ def test_region_capture_unordered_cyclic_key_portability() -> None:
     assert cap_shared.param_canon_stats["edges_visited"] < 20 * n_keys, cap_shared.param_canon_stats
 
 
+def _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp: dict, ver: tuple[int, int, int]) -> None:
+    import importlib.util
+
+    from dew._rime import capture as _rime_capture
+
+    # CUDA 12 `nvidia.cuda_nvcc` ships no sibling `nvdisasm` yet must discover `nvdisasm` via
+    # `dew._devices.nvdisasm()` and assemble `sm_103a` on CUDA 12.9+ without hardcoded gates.
+    if importlib.util.find_spec("nvidia.cuda_nvcc") is not None:
+        cu12_ptxas, cu12_nvdisasm = _rime.resolve_cuda_tools(
+            preferred_package="nvidia.cuda_nvcc", include_nvdisasm=True
+        )
+        assert cu12_nvdisasm is not None and cu12_nvdisasm.is_file()
+        cu12_img = _rime.compile_gemm_bf16_leaf(
+            "sm_103a", ptxas_path=str(cu12_ptxas), scratch_dir=str(tmp_path), with_sass=True
+        )
+        assert cu12_img.sass is not None and not cu12_img.sass.has_spills
+
+    # Explicit `ptxas` without a sibling `nvdisasm` still resolves `nvdisasm` via `_devices` when
+    # auditing SASS, skips `nvdisasm` completely when keying or compiling with `with_sass=False`,
+    # and fails loudly when `with_sass=True` cannot resolve or probe `nvdisasm`.
+    iso_bin = tmp_path / "isolated_bin"
+    iso_bin.mkdir()
+    iso_ptxas = iso_bin / "ptxas"
+    iso_ptxas.symlink_to(ptxas_path)
+    iso_tc = _rime.resolve_cuda_toolchain(
+        ptxas_path=str(iso_ptxas), require_compiler=True, need_nvdisasm=True
+    )
+    assert iso_tc.nvdisasm is not None and iso_tc.nvdisasm.is_file()
+    iso_img = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(iso_ptxas), scratch_dir=str(tmp_path), with_sass=True
+    )
+    assert iso_img.sass is not None and not iso_img.sass.has_spills
+
+    class _ProbeFailedError(RuntimeError):
+        pass
+
+    def _broken_nvdisasm():
+        raise _ProbeFailedError
+
+    plain_tc = _rime.resolve_cuda_toolchain(
+        ptxas_path=str(iso_ptxas), require_compiler=True, nvdisasm_resolver=_broken_nvdisasm
+    )
+    assert plain_tc.ptxas == iso_ptxas.resolve() and plain_tc.nvdisasm is None
+    plain_img = _rime.compile_gemm_bf16_leaf(
+        "sm_90a",
+        ptxas_path=str(iso_ptxas),
+        scratch_dir=str(tmp_path),
+        with_sass=False,
+        nvdisasm_resolver=_broken_nvdisasm,
+    )
+    assert plain_img.sass is None and plain_img.image_digest == iso_img.image_digest
+    with pytest.raises(_ProbeFailedError):
+        _rime.compile_gemm_bf16_leaf(
+            "sm_90a",
+            ptxas_path=str(iso_ptxas),
+            scratch_dir=str(tmp_path),
+            with_sass=True,
+            nvdisasm_resolver=_broken_nvdisasm,
+        )
+
+    with pytest.raises(FileNotFoundError):
+        _rime.compile_gemm_bf16_leaf(
+            "sm_90a",
+            ptxas_path=str(iso_ptxas),
+            scratch_dir=str(tmp_path),
+            with_sass=True,
+            nvdisasm_resolver=lambda: None,
+        )
+
+    # Rust exports one canonical `CANON_NODE_KINDS` table consumed by both Python encoders via `NODE_KINDS`.
+    assert set(_rime.CANON_NODE_KINDS.values()) == set(range(len(_rime.CANON_NODE_KINDS)))
+    assert _rime.CANON_NODE_KINDS["NULL"] == _stated._NK.NULL == _rime_capture.NODE_KINDS.NULL
+    assert _rime.CANON_NODE_KINDS["PARTIAL"] == _stated._NK.PARTIAL == _rime_capture.NODE_KINDS.PARTIAL
+    assert _rime.CANON_NODE_KINDS["UNORDERED_MAP"] == _rime_capture.NODE_KINDS.UNORDERED_MAP
+
+    sem = _rime.blake3_domain_bytes("sem", b"gemm")
+    facts = _rime.blake3_domain_bytes("facts", b"sm_90a")
+    sched_a = _rime.blake3_domain_bytes("sched", b"tile=16")
+    sched_b = _rime.blake3_domain_bytes("sched", b"tile=32")
+    opts = _rime.blake3_domain_bytes("opts", b"-O3")
+    rk_a = _rime.derive_target_artifact_key(
+        sem, "sm_90a", facts, sched_a, opts, 1, 1, 1, ver, fp["build_id"], fp["binary_blake3"], ["-O3"]
+    )
+    rk_b = _rime.derive_target_artifact_key(
+        sem, "sm_90a", facts, sched_b, opts, 1, 1, 1, ver, fp["build_id"], fp["binary_blake3"], ["-O3"]
+    )
+    assert rk_a != rk_b
+
+
 def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:
     # Verify TensorView + GemmLaunchPlan mechanically derive layouts (major-to-minor), dims, and grid.
     plan_nn = _rime.GemmLaunchPlan.derive(
@@ -825,13 +923,47 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
     assert plan_tn.input_output_aliases == {2: 0}
     assert plan_tn.operand_views[0].leading_dim() == _M
 
-    ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools()
+    # 64-bit K >= 2^32 fits in a single-block grid, and large M/N map onto legal CUDA grid-stride
+    # bounds (grid.x <= 2^31 - 1, grid.y <= 65_535) rather than exceeding device grid limits.
+    plan_large_k = _rime.GemmLaunchPlan.derive(
+        (1, 1 << 32),
+        (1 << 32, 1),
+        dtype="bfloat16",
+        transpose_a=False,
+        transpose_b=False,
+        accumulate_inplace=False,
+        target_sm="sm_90a",
+    )
+    assert plan_large_k.grid == (1, 1, 1)
+    plan_large_n = _rime.GemmLaunchPlan.derive(
+        (1, 16),
+        (16, (1 << 32) * _rime.GEMM_LEAF_TILE),
+        dtype="bfloat16",
+        transpose_a=False,
+        transpose_b=False,
+        accumulate_inplace=False,
+        target_sm="sm_90a",
+    )
+    assert plan_large_n.grid == (_rime.CUDA_MAX_GRID_X, 1, 1)
+    plan_skinny_m = _rime.GemmLaunchPlan.derive(
+        (1_048_561, 1),
+        (1, 1),
+        dtype="bfloat16",
+        transpose_a=False,
+        transpose_b=False,
+        accumulate_inplace=False,
+        target_sm="sm_90a",
+    )
+    assert plan_skinny_m.grid == (1, _rime.CUDA_MAX_GRID_Y, 1)
+
+    ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools(include_nvdisasm=True)
+    assert nvdisasm_path is not None and nvdisasm_path.is_file()
     fp = _rime.probe_ptxas_binary(str(ptxas_path), ["--gpu-name", "sm_90a", "-O3"])
     ver = fp["version"]
     assert ver >= (12, 0, 0)
 
     targets = ["sm_90a", "sm_100a"]
-    if ver >= (13, 0, 0):
+    if ver >= (12, 9, 0):
         targets.append("sm_103a")
 
     digests: dict[str, str] = {}
@@ -840,7 +972,7 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
             target,
             ptxas_path=str(ptxas_path),
             scratch_dir=str(tmp_path),
-            with_sass=nvdisasm_path is not None,
+            with_sass=True,
         )
         assert assembled.cubin[:4] == b"\x7fELF"
         assert len(assembled.kernels) == 1
@@ -850,31 +982,19 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
         assert primary.frame_bytes == 0, f"{target} spilled frame bytes: {primary}"
         assert primary.max_threads == (16, 16, 1)
         assert assembled.notes == (), f"{target} emitted ptxas notes: {assembled.notes}"
-        if assembled.sass is not None:
-            assert not assembled.sass.has_spills, f"{target} SASS spilled: {assembled.sass}"
-            assert assembled.sass.local_loads == 0 and assembled.sass.local_stores == 0
+        assert assembled.sass is not None, f"{target} with_sass=True returned unaudited sass=None"
+        assert not assembled.sass.has_spills, f"{target} SASS spilled: {assembled.sass}"
+        assert assembled.sass.local_loads == 0 and assembled.sass.local_stores == 0
         print(
             f"[RECEIPT] target={target} cubin_bytes={len(assembled.cubin)} "
             f"regs={primary.registers} frame={primary.frame_bytes} "
-            f"sass_spills={assembled.sass.has_spills if assembled.sass else 'n/a'} "
+            f"sass_spills={assembled.sass.has_spills} "
             f"digest={assembled.image_digest[:16]}"
         )
         digests[target] = assembled.image_digest
 
     assert len(set(digests.values())) == len(targets)
-
-    sem = _rime.blake3_domain_bytes("sem", b"gemm")
-    facts = _rime.blake3_domain_bytes("facts", b"sm_90a")
-    sched_a = _rime.blake3_domain_bytes("sched", b"tile=16")
-    sched_b = _rime.blake3_domain_bytes("sched", b"tile=32")
-    opts = _rime.blake3_domain_bytes("opts", b"-O3")
-    rk_a = _rime.derive_target_artifact_key(
-        sem, "sm_90a", facts, sched_a, opts, 1, 1, 1, ver, fp["build_id"], fp["binary_blake3"], ["-O3"]
-    )
-    rk_b = _rime.derive_target_artifact_key(
-        sem, "sm_90a", facts, sched_b, opts, 1, 1, 1, ver, fp["build_id"], fp["binary_blake3"], ["-O3"]
-    )
-    assert rk_a != rk_b
+    _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp, ver)
 
 
 def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> None:
@@ -981,10 +1101,14 @@ def test_preassembly_schedule_keys_and_unified_cuda_toolchain(tmp_path, monkeypa
     k_asm_b = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_b))
 
     with monkeypatch.context() as patched:
+        from dew import _devices
+
+        patched.setattr(_devices, "nvdisasm", lambda: (_ for _ in ()).throw(RuntimeError("broken nvdisasm")))
         patched.setenv("DEW_PTXAS", str(fake_ptxas_a))
         tc_env_a = _rime.resolve_cuda_toolchain(ptxas_path=None, require_compiler=True)
         k_env_a = _rime.gemm_bf16_leaf_schedule_key("sm_90a")
-    assert tc_env_a == tc_a and k_env_a == k_asm_a
+        k_explicit_broken = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_a))
+    assert tc_env_a == tc_a and k_env_a == k_asm_a and k_explicit_broken == k_asm_a
     assert len({k_default, k_asm_a, k_asm_b}) == 3
 
     # Truly compiler-free runtime-only hosts (zero assembler metadata): cuda13 -> cu13 pinned producer,
@@ -1014,20 +1138,17 @@ def test_preassembly_schedule_keys_and_unified_cuda_toolchain(tmp_path, monkeypa
     ) != _rime.gemm_bf16_leaf_schedule_key("sm_90a", toolchain_identity=tc_rt13.identity)
 
 
-def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
-    ptxas_path, _ = _rime.resolve_cuda_tools()
-    img_a = _rime.compile_gemm_bf16_leaf(
-        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
-    )
-    img_b = _rime.compile_gemm_bf16_leaf(
-        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
-    )
-    assert img_a.image_digest != img_b.image_digest
+def _restore_persistent_cache(prev_loc: tuple[str, str | None] | None) -> None:
+    if prev_loc is None:
+        _rime.set_persistent_cache_dir(None)
+    else:
+        _rime.set_persistent_cache_dir(prev_loc[0], prev_loc[1])
 
-    # Persistent-cache write failure must propagate loudly.
+
+def _assert_cache_boundary_and_symbol_refusal(tmp_path: Path, img_a: _rime.CompiledKernelImage) -> None:
     not_a_dir = tmp_path / "occupied_file_not_dir"
     not_a_dir.write_bytes(b"occupied")
-    prev_pdir = _rime.persistent_cache_dir()
+    prev_loc = _rime.persistent_cache_location()
     try:
         _rime.set_persistent_cache_dir(str(not_a_dir))
         with pytest.raises(ValueError):
@@ -1040,8 +1161,267 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
                 img_a.kernels[0].registers,
                 img_a.kernels[0].frame_bytes,
             )
+
+        linked_outside = tmp_path / "linked_outside_imgs"
+        linked_outside.mkdir()
+        cache_base = tmp_path / "cache_boundary_base"
+        cache_base.mkdir()
+        linked_subdir = cache_base / "rime_images"
+        linked_subdir.symlink_to(linked_outside)
+        _rime.set_persistent_cache_dir(str(linked_subdir))
+        assert _rime.persistent_cache_location() == (str(linked_subdir), None)
+        prev_jax_cache = jax.config.jax_compilation_cache_dir
+        try:
+            jax.config.update("jax_compilation_cache_dir", str(cache_base))
+            _rime.sync_persistent_cache_dir()
+            assert _rime.persistent_cache_location() == (str(cache_base), "rime_images")
+            with pytest.raises(ValueError):
+                _rime.install_verified_image(
+                    img_a.cubin,
+                    img_a.recipe_key,
+                    "sm_90a",
+                    _rime.GEMM_BF16_LEAF_SYMBOL,
+                    _rime.GEMM_LEAF_SMEM_BYTES,
+                    img_a.kernels[0].registers,
+                    img_a.kernels[0].frame_bytes,
+                )
+        finally:
+            jax.config.update("jax_compilation_cache_dir", prev_jax_cache)
     finally:
-        _rime.set_persistent_cache_dir(prev_pdir)
+        _restore_persistent_cache(prev_loc)
+
+    # Real CUBIN claiming a wrong/legacy entry symbol is rejected at install time.
+    with pytest.raises(ValueError):
+        _rime.install_verified_image(
+            img_a.cubin,
+            img_a.recipe_key,
+            "sm_90a",
+            "rime_gemm_bf16_leaf",
+            _rime.GEMM_LEAF_SMEM_BYTES,
+            img_a.kernels[0].registers,
+            img_a.kernels[0].frame_bytes,
+        )
+
+def _assert_shared_cubin_multi_record_cache(
+    linked_cubin: bytes, tmp_path: Path
+) -> tuple[str, str, bytes]:
+    """Two exported kernels and two recipes sharing ONE CUBIN deduplicate `.rimecubin` on disk
+    and in `KernelBundle` while preserving every schedule's exact symbol and recipe on cold reopen."""
+    shared_cache = tmp_path / "shared_cubin_cache"
+    prev_loc = _rime.persistent_cache_location()
+    try:
+        _rime.set_persistent_cache_dir(str(shared_cache), "rime_images")
+        recipe_a1, recipe_b, recipe_a2 = "22" * 32, "44" * 32, "55" * 32
+        sched_a1, sched_b, sched_a2 = "a1" * 32, "b1" * 32, "a2" * 32
+        id_a1 = _rime.install_verified_image(
+            linked_cubin, recipe_a1, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+        )
+        id_b = _rime.install_verified_image(
+            linked_cubin, recipe_b, "sm_90a", "rime_second_kernel_", 0, 16, 0
+        )
+        id_a2 = _rime.install_verified_image(
+            linked_cubin, recipe_a2, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+        )
+        assert len({id_a1, id_b, id_a2}) == 3
+        _rime.install_schedule_ref(sched_a1, id_a1)
+        _rime.install_schedule_ref(sched_b, id_b)
+        _rime.install_schedule_ref(sched_a2, id_a2)
+
+        img_dir = shared_cache / "rime_images"
+        assert len(list(img_dir.glob("*.rimecubin"))) == 1
+        assert len(list(img_dir.glob("*.rimekb"))) == 3
+        assert len(list(img_dir.glob("*.rimeref"))) == 3
+
+        shared_bundle = _rime.export_kernel_bundle([id_a1, id_b, id_a2])
+        assert len(shared_bundle) < len(linked_cubin) * 2
+        _rime.clear_image_registry()
+        refs = _rime.install_bundle_refs(shared_bundle)
+        assert {(r.image_digest, r.entry_symbol, r.recipe_key) for r in refs} == {
+            (id_a1, "rime_entry_kernel_", recipe_a1),
+            (id_b, "rime_second_kernel_", recipe_b),
+            (id_a2, "rime_entry_kernel_", recipe_a2),
+        }
+
+        _rime.clear_image_registry()
+        cold_a1 = _rime.lookup_schedule_ref_verified(sched_a1)
+        cold_b = _rime.lookup_schedule_ref_verified(sched_b)
+        cold_a2 = _rime.lookup_schedule_ref_verified(sched_a2)
+        assert cold_a1 is not None and cold_b is not None and cold_a2 is not None
+        assert (cold_a1["entry_symbol"], cold_a1["recipe_key"]) == ("rime_entry_kernel_", recipe_a1)
+        assert (cold_b["entry_symbol"], cold_b["recipe_key"]) == ("rime_second_kernel_", recipe_b)
+        assert (cold_a2["entry_symbol"], cold_a2["recipe_key"]) == ("rime_entry_kernel_", recipe_a2)
+        assert cold_a1["cubin_digest"] == cold_b["cubin_digest"] == cold_a2["cubin_digest"]
+
+        linked_bundle = _rime.export_kernel_bundle([id_a1])
+        assert _rime.install_kernel_bundle(linked_bundle) == 1
+        return recipe_a1, id_a1, linked_bundle
+    finally:
+        _restore_persistent_cache(prev_loc)
+
+
+def _assert_multi_function_cubin_entry_verification(tmp_path: Path) -> None:
+    """Real ptxas multi-function CUBINs (both whole-program ET_EXEC and separate-compilation
+    `.text.<callee>` layouts): accept exported kernel entries (`STO_CUDA_ENTRY`), deduplicate shared
+    CUBINs across distinct launch records, and reject device-only callees and unlinked ET_REL."""
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    multi_ptx = """.version 8.0
+.target sm_90a
+.address_size 64
+.visible .func (.param .u32 ret_val) rime_device_callee (.param .u32 x) {
+    .reg .pred %p0;
+    .reg .u32 %r<4>;
+    .param .u32 p_sub;
+    .param .u32 p_res;
+    ld.param.u32 %r0, [x];
+    setp.eq.u32 %p0, %r0, 0;
+    @%p0 bra L_base;
+    sub.u32 %r1, %r0, 1;
+    st.param.u32 [p_sub], %r1;
+    call.uni (p_res), rime_device_callee, (p_sub);
+    ld.param.u32 %r2, [p_res];
+    add.u32 %r3, %r2, 1;
+    st.param.u32 [ret_val], %r3;
+    ret;
+L_base:
+    st.param.u32 [ret_val], 0;
+    ret;
+}
+.visible .entry rime_entry_kernel_ (.param .u64 out_ptr, .param .u32 n_in) {
+    .reg .u64 %rd0;
+    .reg .u32 %r<2>;
+    .param .u32 p_in;
+    .param .u32 p_out;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u32 %r1, [n_in];
+    st.param.u32 [p_in], %r1;
+    call.uni (p_out), rime_device_callee, (p_in);
+    ld.param.u32 %r0, [p_out];
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+.visible .entry rime_second_kernel_ (.param .u64 out_ptr, .param .u32 n_in) {
+    .reg .u64 %rd0;
+    .reg .u32 %r0;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u32 %r0, [n_in];
+    add.u32 %r0, %r0, 7;
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+"""
+    linked_cubin = _rime.assemble_and_inspect(
+        multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), []
+    )["cubin"]
+    linked_callee = "$rime_entry_kernel_$rime_device_callee"
+    linked_by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(linked_cubin)["kernels"]}
+    assert linked_by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
+    assert linked_by_name["rime_second_kernel_"]["is_kernel_entry"] is True
+    assert linked_by_name[linked_callee]["is_kernel_entry"] is False
+
+    recipe_a1, id_a1, linked_bundle = _assert_shared_cubin_multi_record_cache(linked_cubin, tmp_path)
+
+    with pytest.raises(ValueError):
+        _rime.install_verified_image(
+            linked_cubin, recipe_a1, "sm_90a", linked_callee, 0, 16, 0
+        )
+    old_field = len("rime_entry_kernel_").to_bytes(8, "little") + b"rime_entry_kernel_"
+    new_field = len(linked_callee).to_bytes(8, "little") + linked_callee.encode("ascii")
+    assert old_field in linked_bundle
+    with pytest.raises(ValueError):
+        _rime.install_kernel_bundle(linked_bundle.replace(old_field, new_field, 1))
+    # Recompute the launch-record digest for the device-only callee so framing and digests pass
+    # and restore must reject specifically for missing STO_CUDA_ENTRY.
+    old_id_bytes = bytes.fromhex(id_a1)
+    rec_off = linked_bundle.index(old_id_bytes)
+    new_meta = linked_bundle[rec_off + 32 :].replace(old_field, new_field, 1)
+    callee_id_bytes = bytes.fromhex(_rime.blake3_domain_bytes("dew.rime.launch_record.v1", new_meta))
+    callee_bundle = linked_bundle[:rec_off] + callee_id_bytes + new_meta
+    with pytest.raises(ValueError):
+        _rime.install_kernel_bundle(callee_bundle)
+    with pytest.raises(ValueError):
+        _rime.install_bundle_refs(callee_bundle)
+
+    reloc_cubin = _rime.assemble_and_inspect(
+        multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), ["--compile-only"]
+    )["cubin"]
+    reloc_by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(reloc_cubin)["kernels"]}
+    assert reloc_by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
+    assert reloc_by_name["rime_device_callee"]["is_kernel_entry"] is False
+    for sym in ("rime_entry_kernel_", "rime_device_callee"):
+        with pytest.raises(ValueError):
+            _rime.install_verified_image(reloc_cubin, "33" * 32, "sm_90a", sym, 0, 16, 0)
+
+    # Truncated v3 bundles claiming impossible cubin/entry counts fail before allocating memory.
+    hdr_v3 = b"RIMEKB01" + (3).to_bytes(4, "little")
+    u32_max = (0xFFFFFFFF).to_bytes(4, "little")
+    for bad_wire in (hdr_v3 + u32_max, hdr_v3 + (0).to_bytes(4, "little") + u32_max):
+        with pytest.raises(ValueError):
+            _rime.install_kernel_bundle(bad_wire)
+        with pytest.raises(ValueError):
+            _rime.inspect_kernel_bundle(bad_wire)
+        with pytest.raises(ValueError):
+            _rime.inspect_kernel_bundle_entries(bad_wire)
+
+
+def _assert_bundle_and_legacy_abi_refusal(
+    exec_pkg: ahead.Executable, img_a: _rime.CompiledKernelImage
+) -> None:
+    assert exec_pkg.kernel_bundle is not None
+    tampered = bytearray(exec_pkg.kernel_bundle)
+    tampered[-1] ^= 0x01
+    with pytest.raises(ValueError):
+        _rime.install_kernel_bundle(bytes(tampered))
+
+    # Legacy v1 & v2 bundles must be rejected on both install_bundle_refs and restore,
+    # and a legacy-symbol KernelImageRef must be rejected on explicit gemm_bf16_leaf(compiled_image=...).
+    v1_bundle = bytearray(exec_pkg.kernel_bundle)
+    v1_bundle[8:12] = (1).to_bytes(4, "little")
+    v2_bundle = bytearray(exec_pkg.kernel_bundle)
+    v2_bundle[8:12] = (2).to_bytes(4, "little")
+    for legacy_raw in (bytes(v1_bundle), bytes(v2_bundle)):
+        with pytest.raises(ValueError):
+            _rime.install_bundle_refs(legacy_raw)
+    v1_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(v1_bundle))
+    legacy_ref = dataclasses.replace(img_a.ref, entry_symbol="rime_gemm_bf16_leaf")
+    with pytest.raises(ValueError):
+        _rime.gemm_bf16_leaf(
+            jnp.zeros((_M, _K), dtype=jnp.bfloat16),
+            jnp.zeros((_K, _N), dtype=jnp.bfloat16),
+            target_sm="sm_90a",
+            platform="cpu",
+            compiled_image=legacy_ref,
+        )
+
+    tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
+    missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
+    prev_cache_loc = _rime.persistent_cache_location()
+    try:
+        _rime.set_persistent_cache_dir(None)
+        for bad_pkg, err_types in (
+            (v1_pkg, ValueError),
+            (tampered_pkg, ValueError),
+            (missing_pkg, (ValueError, RuntimeError)),
+        ):
+            _rime.clear_image_registry()
+            _rime.reset_ffi_probe()
+            with pytest.raises(err_types):
+                bad_pkg.loaded(jax.devices("cpu")[:1])
+            assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+    finally:
+        _restore_persistent_cache(prev_cache_loc)
+
+
+def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    img_a = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+    img_b = _rime.compile_gemm_bf16_leaf(
+        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+    assert img_a.image_digest != img_b.image_digest
+    _assert_cache_boundary_and_symbol_refusal(tmp_path, img_a)
+    _assert_multi_function_cubin_entry_verification(tmp_path)
 
     valid_desc_hex = _rime.encode_launch_descriptor(
         img_a.image_digest,
@@ -1060,6 +1440,22 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
     corrupt_desc[-1] ^= 0x01
     with pytest.raises(ValueError):
         _rime.decode_launch_descriptor(bytes(corrupt_desc))
+
+    # 2D BF16 GEMM leaf must reject grid.z > 1 before launch (avoids duplicate-tile races).
+    with pytest.raises(ValueError):
+        _rime.encode_launch_descriptor(
+            img_a.image_digest,
+            img_a.recipe_key,
+            "sm_90a",
+            _rime.GEMM_BF16_LEAF_SYMBOL,
+            (1, 1, 2),
+            (16, 16, 1),
+            (0, 0, 0),
+            _rime.GEMM_LEAF_SMEM_BYTES,
+            0,
+            2,
+            1,
+        )
 
     # PTX ISA §4.4 permits leading `%` and places no upper limit on entry symbol length.
     for ptx_sym in ("%entry", f"rime_{'k' * 1500}"):
@@ -1089,30 +1485,7 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
             jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
         ).compile()
     exec_pkg = ahead.Executable.of(compiled)
-    assert exec_pkg.kernel_bundle is not None
-
-    tampered = bytearray(exec_pkg.kernel_bundle)
-    tampered[-1] ^= 0x01
-    with pytest.raises(ValueError):
-        _rime.install_kernel_bundle(bytes(tampered))
-    tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
-    missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
-    prev_cache = _rime.persistent_cache_dir()
-    try:
-        _rime.set_persistent_cache_dir(None)
-        _rime.clear_image_registry()
-        _rime.reset_ffi_probe()
-        with pytest.raises(ValueError):
-            tampered_pkg.loaded(jax.devices("cpu")[:1])
-        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
-
-        _rime.clear_image_registry()
-        _rime.reset_ffi_probe()
-        with pytest.raises((ValueError, RuntimeError)):
-            missing_pkg.loaded(jax.devices("cpu")[:1])
-        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
-    finally:
-        _rime.set_persistent_cache_dir(prev_cache)
+    _assert_bundle_and_legacy_abi_refusal(exec_pkg, img_a)
 
     _rime.clear_image_registry()
     exec_pkg.loaded(jax.devices("cpu")[:1])
@@ -1216,7 +1589,24 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
 
     cached_img_file = pcache / "rime_images" / f"{prod_res['digest']}.rimekb"
     sched_ref_file = pcache / "rime_images" / f"{prod_res['schedule_key']}.rimeref"
-    assert cached_img_file.is_file() and sched_ref_file.is_file()
+    cubin_files = list((pcache / "rime_images").glob("*.rimecubin"))
+    assert len(cubin_files) == 1 and cached_img_file.is_file() and sched_ref_file.is_file()
+    cached_cubin_file = cubin_files[0]
+    orig_cubin_bytes = cached_cubin_file.read_bytes()
+    tampered_cubin = bytearray(orig_cubin_bytes)
+    tampered_cubin[-1] ^= 0x01
+    cached_cubin_file.write_bytes(bytes(tampered_cubin))
+    tamper_cubin_res = fresh(
+        _PERSISTENT_CACHE_FAIL_CONSUMER,
+        "sm_90a",
+        str(a_file),
+        str(b_file),
+        platforms="cpu",
+        cache_dir=pcache,
+    )
+    assert tamper_cubin_res["failed"] is True and tamper_cubin_res["execute_calls"] == 0
+    assert tamper_cubin_res["compile_attempts"] == 0
+    cached_cubin_file.write_bytes(orig_cubin_bytes)
     orig_cached_bytes = cached_img_file.read_bytes()
     tampered_cached = bytearray(orig_cached_bytes)
     tampered_cached[-1] ^= 0x01
@@ -1230,6 +1620,7 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
         cache_dir=pcache,
     )
     assert tamper_res["failed"] is True and tamper_res["execute_calls"] == 0, tamper_res
+    assert tamper_res["compile_attempts"] == 0, tamper_res
     cached_img_file.unlink()
     missing_res = fresh(
         _PERSISTENT_CACHE_FAIL_CONSUMER,
@@ -1240,6 +1631,7 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
         cache_dir=pcache,
     )
     assert missing_res["failed"] is True and missing_res["execute_calls"] == 0, missing_res
+    assert missing_res["compile_attempts"] == 0, missing_res
     cached_img_file.write_bytes(orig_cached_bytes)
     bad_ref = bytearray(sched_ref_file.read_bytes())
     bad_ref[-1] ^= 0x01
@@ -1253,6 +1645,7 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
         cache_dir=pcache,
     )
     assert tamper_ref_res["failed"] is True and tamper_ref_res["execute_calls"] == 0, tamper_ref_res
+    assert tamper_ref_res["compile_attempts"] == 0, tamper_ref_res
 
 
 def test_persistent_cache_dir_switch_write_through(tmp_path) -> None:

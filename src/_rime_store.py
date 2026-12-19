@@ -58,11 +58,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Read NUL-delimited file paths from stdin",
     )
     verify.add_argument("paths", nargs="*", help="Verdict file paths to verify")
+    subparsers.add_parser("limit", help="Print maximum verdict frame size in bytes")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.command == "limit":
+        sys.stdout.write(f"{_rime.ALGEBRA_MAX_VERDICT_BYTES}\n")
+        sys.stdout.flush()
+        return 0
     paths: list[str] = list(args.paths)
     if args.null:
         paths.extend(_read_nul_paths())

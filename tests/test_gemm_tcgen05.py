@@ -752,6 +752,20 @@ def _exact_fp8(tile):
                      jax.ShapeDtypeStruct((1, 9216, 2560), jnp.float8_e4m3fn))
 
 
+
+def _gathered_pair_gradients():
+    """A B300 mixture's gate and up kernel gradients (`gemm._gemm_t_beside`: 32768 tokens of 2048 routed to
+    262144 rows over 256 experts, each projection 512 wide) in one launch at the tile it derives, its
+    cotangents side by side and its rows read at their table once for both (row 17768)."""
+    def gradients(tokens, table, sizes, d_gate, d_up):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm._gemm_t_beside(tokens, (d_gate, d_up), sizes, table, out_dtype=jnp.bfloat16,
+                                       precision=None, interpret_on_cpu=False)
+
+    bf16, i32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype) for dtype in (jnp.bfloat16, jnp.int32))
+    return gradients, (bf16((32768, 2048)), i32((262144,)), i32((256,)), bf16((262144, 512)),
+                       bf16((262144, 512)))
+
 COMPILED = {
     "gated mlp, one CTA": ("sm100", lambda: _gated_product(dataclasses.replace(TILE, block_n=64))),
     "gated mlp, pair": ("sm100", lambda: _gated_product(dataclasses.replace(PAIRED, block_n=64))),
@@ -764,6 +778,7 @@ COMPILED = {
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
     "column-local kernel gradient read out narrow, B300": ("sm103", _column_local_gradient),
+    "gathered gate and up kernel gradients side by side, B300": ("sm103", _gathered_pair_gradients),
     "mxfp8 projection, pair": ("sm100", _mxfp8_pair),
     "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
@@ -785,7 +800,8 @@ COMPILED = {
 projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B attention's q, k and v
 side by side on the pair, each step's block the column tile's own matrix's (`PairedRing.load` of a chosen
 source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel gradient's scale tiles streamed beside
-its rings, a kernel gradient's column-local epilogue at its narrowed read-out (row 17765); an MXFP8
+its rings, a kernel gradient's column-local epilogue at its narrowed read-out (row 17765), a mixture's gate
+and up kernel gradients side by side over its rows gathered once (row 17768); an MXFP8
 projection at its derived tile, the pair's, its scales copied to both CTAs' tensor memory
 by the leader (row 16506); a hyper-connection's four streams read by its gates' product's epilogue, each
 stream a run of one side, at its derived tile (row 16710); a dense product's rows' partial sums stored a

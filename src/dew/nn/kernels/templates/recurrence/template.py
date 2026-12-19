@@ -487,7 +487,7 @@ def _waves(states: mainloop.Launch, target: targets.GpuTarget) -> int:
     two."""
     if target.multiprocessors is None:
         return 1
-    return -(-states.programs // (target.multiprocessors * max(states.resident, 1)))
+    return -(-states.walked(target.multiprocessors) // (target.multiprocessors * max(states.resident, 1)))
 
 
 def _output_hides(launches: tuple[mainloop.Launch, ...], target: targets.GpuTarget, steps: int) -> bool:
@@ -610,16 +610,20 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return target
         return dataclasses.replace(generation.interpreted_target(), multiprocessors=None)
 
-    def launches(self, ba: tokamax.BoundArguments, config: mainloop.Tiles, target: targets.GpuTarget, *,
-                  backward: bool, training_forward: bool = False) -> tuple[mainloop.Launch, ...]:
+    def launches(self, ba: tokamax.BoundArguments, config: mainloop.Tiles,
+                 target: targets.GpuTarget | None, *, backward: bool,
+                 training_forward: bool = False) -> tuple[mainloop.Launch, ...]:
         """The launches the call `ba` runs at `config` by `target`'s bundle (`planned`): a forward without a
         gradient's; with `backward`, its fast backward's and the forward it takes where it takes the call's
         form (`mainloop_backward.fast_backward_form`); with `training_forward`, that forward alone, a training
-        call's (the forward without a gradient's where the fast backward takes no such form)."""
+        call's (the forward without a gradient's where the fast backward takes no such form). `target` None:
+        the device assumed (`generation.gpu_target`), each launch traced at `config`'s own ring depth rather
+        than replayed from one stage (`planned`'s)."""
         arguments = ba.arguments
         dtype = _dtype(ba)
-        family = bundle(target, dtype)
-        assert family is not None, f"no bundle of the mainloop claims {target.generation}"
+        device = target or generation.gpu_target()
+        family = bundle(device, dtype)
+        assert family is not None, f"no bundle of the mainloop claims {device.generation}"
         fast = (backward or training_forward) and _trains_form(ba)
         state, starts = arguments.get("state"), arguments.get("starts")
         forked, table, max_segments = arguments.get("forked"), None, arguments.get("max_segments")
@@ -1317,7 +1321,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """The walk's value blocks at `tiles`, its launch's grid as planned (`_states`): a block of each laid
         sequence and head, `tiles.walkers` of them a program, a forward's values padded as it pads them;
         a forked call's sequences its rows, each walking its documents in turn (`forked_table`)."""
-        return self._states(ba, tiles, target, training=training).programs * tiles.walkers
+        states = self._states(ba, tiles, target, training=training)
+        return states.walked(target.multiprocessors) * tiles.walkers
 
     def _one_wave(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles,
                   target: targets.GpuTarget, *, training: bool = False) -> bool:
@@ -1616,9 +1621,9 @@ def _base(config: mainloop.Tiles) -> mainloop.Tiles:
 
 
 def _ungridded(launch: mainloop.Launch) -> mainloop.Launch:
-    """`launch` as planned but its grid (`Launch.programs`), which no thread's registers or shared memory
-    read: what a compile of its kernel spills at."""
-    return dataclasses.replace(launch, programs=0)
+    """`launch` as planned but its grid (`Launch.programs`, a walk's `walk`), which no thread's registers or
+    shared memory read: what a compile of its kernel spills at."""
+    return dataclasses.replace(launch, programs=0, walk=None)
 
 
 def _owners(kernels: Iterable[str], launches: Iterable[mainloop.Launch]) -> frozenset[str]:

@@ -5,7 +5,6 @@ mod algebra_proofs_py;
 mod algebra_py;
 mod facts_py;
 mod native_algebra_py;
-mod store_io;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -29,8 +28,9 @@ use rime_ffi::handler::{
 use rime_ffi::registry;
 use rime_ptx::cubin::{audit_sass, inspect_cubin};
 use rime_ptx::leaf::{
-    FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL,
-    GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, emit_gemm_bf16_leaf_ptx,
+    CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A,
+    FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL, GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE,
+    emit_gemm_bf16_leaf_ptx, gemm_leaf_grid_dims,
 };
 use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
 
@@ -433,6 +433,14 @@ fn emit_gemm_bf16_leaf(target_sm: &str) -> PyResult<String> {
     emit_gemm_bf16_leaf_ptx(sm).map_err(val_err)
 }
 
+/// Derives legal CUDA grid dimensions `(grid_x, grid_y, grid_z)` for the 2D grid-stride BF16 GEMM
+/// leaf within architectural limits (`grid_x <= 2^31 - 1`, `grid_y <= 65_535`, `grid_z == 1`).
+#[pyfunction]
+fn gemm_leaf_grid(m: u64, n: u64) -> (u32, u32, u32) {
+    let [gx, gy, gz] = gemm_leaf_grid_dims(m, n);
+    (gx, gy, gz)
+}
+
 /// Fingerprints an explicit `ptxas` executable (`--version` + binary BLAKE3 + flags).
 #[pyfunction]
 fn probe_ptxas_binary<'py>(
@@ -486,17 +494,7 @@ fn assemble_and_inspect<'py>(
     )?;
     out.set_item("assembler_digest", to_hex(&assembled.assembler.digest()))?;
 
-    let kernels = pyo3::types::PyList::empty(py);
-    for k in &assembled.info.kernels {
-        let kd = PyDict::new(py);
-        kd.set_item("name", &k.name)?;
-        kd.set_item("registers", k.registers)?;
-        kd.set_item("frame_bytes", k.frame_bytes)?;
-        kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
-        kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
-        kd.set_item("max_threads", k.max_threads)?;
-        kernels.append(kd)?;
-    }
+    let kernels = kernel_cubin_list_to_py(py, &assembled.info.kernels)?;
     out.set_item("kernels", kernels)?;
 
     let notes = pyo3::types::PyList::empty(py);
@@ -523,28 +521,39 @@ fn assemble_and_inspect<'py>(
     Ok(out)
 }
 
+fn kernel_cubin_list_to_py<'py>(
+    py: Python<'py>,
+    kernels: &[rime_ptx::cubin::KernelCubinInfo],
+) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+    let list = pyo3::types::PyList::empty(py);
+    for k in kernels {
+        let kd = PyDict::new(py);
+        kd.set_item("name", &k.name)?;
+        kd.set_item("is_kernel_entry", k.is_kernel_entry)?;
+        kd.set_item("registers", k.registers)?;
+        kd.set_item("has_regcount", k.has_regcount)?;
+        kd.set_item("frame_bytes", k.frame_bytes)?;
+        kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
+        kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
+        kd.set_item("max_threads", k.max_threads)?;
+        list.append(kd)?;
+    }
+    Ok(list)
+}
+
 /// Inspects an existing ELF64 CUBIN binary directly in Rust.
 #[pyfunction]
 fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py, PyDict>> {
     let info = inspect_cubin(cubin).map_err(val_err)?;
     let out = PyDict::new(py);
     out.set_item("elf_flags", info.elf_flags)?;
-    let kernels = pyo3::types::PyList::empty(py);
-    for k in info.kernels {
-        let kd = PyDict::new(py);
-        kd.set_item("name", k.name)?;
-        kd.set_item("registers", k.registers)?;
-        kd.set_item("frame_bytes", k.frame_bytes)?;
-        kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
-        kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
-        kd.set_item("max_threads", k.max_threads)?;
-        kernels.append(kd)?;
-    }
-    out.set_item("kernels", kernels)?;
+    out.set_item("kernels", kernel_cubin_list_to_py(py, &info.kernels)?)?;
     Ok(out)
 }
 
-/// Installs a verified compiled kernel image into the process `ImageRegistry`.
+/// Installs a verified compiled kernel launch record into the process `ImageRegistry`, returning
+/// its canonical launch-record digest (`image_digest`, distinct from raw CUBIN binary identity so
+/// multiple exported kernels or recipes sharing one CUBIN deduplicate cleanly without collision).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0))]
@@ -560,19 +569,17 @@ fn install_verified_image(
     required_features: u32,
 ) -> PyResult<String> {
     let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
-    let image_digest = *blake3::hash(cubin).as_bytes();
-    let entry = ImageEntry {
-        image_digest,
-        recipe_key: parse_hash32(recipe_key_hex)?,
-        target_sm: sm,
+    let entry = ImageEntry::new(
+        cubin.to_vec(),
+        parse_hash32(recipe_key_hex)?,
+        sm,
         entry_symbol,
         smem_bytes,
         uses_pdl,
         required_features,
         reg_count,
         frame_bytes,
-        cubin: cubin.to_vec(),
-    };
+    );
     let installed = registry::install_entry(entry).map_err(val_err)?;
     Ok(to_hex(&installed))
 }
@@ -608,6 +615,7 @@ fn encode_launch_descriptor(
         expected_rets,
         entry_symbol,
     };
+    desc.validate_geometry().map_err(val_err)?;
     Ok(desc.encode_hex())
 }
 
@@ -647,14 +655,24 @@ fn decode_launch_descriptor<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<
 }
 
 #[pyfunction]
-#[pyo3(signature = (dir=None))]
-fn set_persistent_cache_dir(dir: Option<String>) {
-    registry::set_persistent_cache_dir(dir.map(PathBuf::from));
+#[pyo3(signature = (dir=None, subdir=None))]
+fn set_persistent_cache_dir(dir: Option<String>, subdir: Option<String>) {
+    registry::set_persistent_cache_location(dir.map(PathBuf::from), subdir.map(PathBuf::from));
 }
 
 #[pyfunction]
 fn persistent_cache_dir() -> Option<String> {
     registry::persistent_cache_dir().map(|p| p.to_string_lossy().into_owned())
+}
+
+#[pyfunction]
+fn persistent_cache_location() -> Option<(String, Option<String>)> {
+    registry::persistent_cache_location().map(|(root, subdir)| {
+        (
+            root.to_string_lossy().into_owned(),
+            subdir.map(|s| s.to_string_lossy().into_owned()),
+        )
+    })
 }
 
 /// Records an authenticated persistent mapping from a compiler-free `schedule_key` to a verified
@@ -678,15 +696,16 @@ fn lookup_schedule_ref_verified<'py>(
         return Ok(None);
     };
     let ed = PyDict::new(py);
-    ed.set_item("image_digest", to_hex(&entry.image_digest))?;
-    ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
-    ed.set_item("target_sm", entry.target_sm.to_string())?;
-    ed.set_item("entry_symbol", &entry.entry_symbol)?;
-    ed.set_item("smem_bytes", entry.smem_bytes)?;
-    ed.set_item("reg_count", entry.reg_count)?;
-    ed.set_item("frame_bytes", entry.frame_bytes)?;
-    ed.set_item("uses_pdl", entry.uses_pdl)?;
-    ed.set_item("required_features", entry.required_features)?;
+    ed.set_item("image_digest", to_hex(&entry.record.image_digest))?;
+    ed.set_item("cubin_digest", to_hex(&entry.record.cubin_digest))?;
+    ed.set_item("recipe_key", to_hex(&entry.record.recipe_key))?;
+    ed.set_item("target_sm", entry.record.target_sm.to_string())?;
+    ed.set_item("entry_symbol", &entry.record.entry_symbol)?;
+    ed.set_item("smem_bytes", entry.record.smem_bytes)?;
+    ed.set_item("reg_count", entry.record.reg_count)?;
+    ed.set_item("frame_bytes", entry.record.frame_bytes)?;
+    ed.set_item("uses_pdl", entry.record.uses_pdl)?;
+    ed.set_item("required_features", entry.record.required_features)?;
     Ok(Some(ed))
 }
 
@@ -714,8 +733,8 @@ fn install_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<usize> {
 #[pyfunction]
 fn inspect_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<(u32, Vec<String>)> {
     let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
-    let digests = bundle.entries.keys().map(to_hex).collect();
-    Ok((bundle.schema_version, digests))
+    let digests = bundle.entries().keys().map(to_hex).collect();
+    Ok((bundle.schema_version(), digests))
 }
 
 /// Inspects a serialized `KernelBundle` (verifying every blob) and returns `(schema_version, entries)`
@@ -727,20 +746,21 @@ fn inspect_kernel_bundle_entries<'py>(
 ) -> PyResult<(u32, Bound<'py, pyo3::types::PyList>)> {
     let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
     let list = pyo3::types::PyList::empty(py);
-    for entry in bundle.entries.values() {
+    for entry in bundle.entries().values() {
         let ed = PyDict::new(py);
-        ed.set_item("image_digest", to_hex(&entry.image_digest))?;
-        ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
-        ed.set_item("target_sm", entry.target_sm.to_string())?;
-        ed.set_item("entry_symbol", &entry.entry_symbol)?;
-        ed.set_item("smem_bytes", entry.smem_bytes)?;
-        ed.set_item("reg_count", entry.reg_count)?;
-        ed.set_item("frame_bytes", entry.frame_bytes)?;
-        ed.set_item("uses_pdl", entry.uses_pdl)?;
-        ed.set_item("required_features", entry.required_features)?;
+        ed.set_item("image_digest", to_hex(&entry.record.image_digest))?;
+        ed.set_item("cubin_digest", to_hex(&entry.record.cubin_digest))?;
+        ed.set_item("recipe_key", to_hex(&entry.record.recipe_key))?;
+        ed.set_item("target_sm", entry.record.target_sm.to_string())?;
+        ed.set_item("entry_symbol", &entry.record.entry_symbol)?;
+        ed.set_item("smem_bytes", entry.record.smem_bytes)?;
+        ed.set_item("reg_count", entry.record.reg_count)?;
+        ed.set_item("frame_bytes", entry.record.frame_bytes)?;
+        ed.set_item("uses_pdl", entry.record.uses_pdl)?;
+        ed.set_item("required_features", entry.record.required_features)?;
         list.append(ed)?;
     }
-    Ok((bundle.schema_version, list))
+    Ok((bundle.schema_version(), list))
 }
 
 #[pyfunction]
@@ -823,9 +843,18 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("GEMM_BF16_LEAF_SYMBOL", GEMM_BF16_LEAF_SYMBOL)?;
     m.add("GEMM_LEAF_TILE", GEMM_LEAF_TILE)?;
     m.add("GEMM_LEAF_SMEM_BYTES", GEMM_LEAF_SMEM_BYTES)?;
+    m.add("CUDA_MAX_GRID_X", CUDA_MAX_GRID_X)?;
+    m.add("CUDA_MAX_GRID_Y", CUDA_MAX_GRID_Y)?;
+    m.add("CUDA_MAX_GRID_Z", CUDA_MAX_GRID_Z)?;
     m.add("FLAG_ACCUMULATE_INPLACE", FLAG_ACCUMULATE_INPLACE)?;
     m.add("FLAG_TRANSPOSE_A", FLAG_TRANSPOSE_A)?;
     m.add("FLAG_TRANSPOSE_B", FLAG_TRANSPOSE_B)?;
+
+    let node_kinds = PyDict::new(m.py());
+    for &(name, tag) in NodeKind::ALL_TAGS {
+        node_kinds.set_item(name, tag)?;
+    }
+    m.add("CANON_NODE_KINDS", node_kinds)?;
 
     m.add_class::<CanonSession>()?;
     m.add_class::<RegionBuilder>()?;
@@ -836,6 +865,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(derive_target_artifact_key, m)?)?;
     m.add_function(wrap_pyfunction!(fresh_local_exec_key, m)?)?;
     m.add_function(wrap_pyfunction!(emit_gemm_bf16_leaf, m)?)?;
+    m.add_function(wrap_pyfunction!(gemm_leaf_grid, m)?)?;
     m.add_function(wrap_pyfunction!(probe_ptxas_binary, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_and_inspect, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_cubin_bytes, m)?)?;
@@ -844,6 +874,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_launch_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(set_persistent_cache_dir, m)?)?;
     m.add_function(wrap_pyfunction!(persistent_cache_dir, m)?)?;
+    m.add_function(wrap_pyfunction!(persistent_cache_location, m)?)?;
     m.add_function(wrap_pyfunction!(install_schedule_ref, m)?)?;
     m.add_function(wrap_pyfunction!(lookup_schedule_ref_verified, m)?)?;
     m.add_function(wrap_pyfunction!(export_kernel_bundle, m)?)?;

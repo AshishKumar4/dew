@@ -39,7 +39,9 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 """A layer keeping two windows of two keys and its unfinished prefix: it discards a document's keys from six
 on."""
 
-SEEDS = {"served qsa, float8": 16, "served qsa, float8 over pages": 16,
+SEEDS = {"qsa forks of a prefix, cached": 16, "qsa forks of a prefix, cached, a key hidden": 16,
+         "qsa forks of a prefix, uncached": 16, "qsa forks of a prefix, uncached, a key hidden": 16,
+         "served qsa, float8": 16, "served qsa, float8 over pages": 16,
          "qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
          "qsa cached decode, longrope past its switch": 16, "qsa cached decode, 33 slots": 16,
          "qsa cached decode, 33 slots in pages of 3": 16, "qsa blocked decode": 16,
@@ -49,7 +51,9 @@ SEEDS = {"served qsa, float8": 16, "served qsa, float8 over pages": 16,
          "served qsa, paged in threes, its prefixes shared": 16,
          "served qsa, prompts within its budget": 16,
          "served qsa, paged, its prefix spilled to the host and read back": 16,
-         "qsa packed documents, cached past its slots": 16}
+         "qsa packed documents, cached past its slots": 16, "qsa hidden key, decoded": 16,
+         "qsa hidden key, blocks of four": 16, "qsa hidden key, blocks of eight": 16,
+         "qsa every key hidden, decoded": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -497,6 +501,37 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     assert not owned, owned
 
 
+def test_a_qsa_cached_call_hiding_a_key_reads_its_kept_keys_and_no_query_by_slot_table():
+    """Row 17613: a QSA decoder's cached call of three queries over 96 slots (a speculative block's verify),
+    hiding a key (`attention_key_valid`), the work its outputs read (dead code dropped): its attention each
+    query's kept keys, its windows those of the keys it sees (`_seen`), so no product reads the cache's 96
+    keys (a `[B, S, 96]` mask's dense selection), and its visible keys' ranks formed once a row, so no table
+    of its queries by its slots is formed (where its gather repeated the row's slots for each query); three,
+    so no other axis of the cache's (its scales' four) reads as its queries'."""
+    from jax._src.interpreters import partial_eval
+
+    capacity, queries = 96, 3
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
+    ids = jnp.zeros((2, queries), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :1])
+    cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
+    valid = jnp.ones((2, capacity), bool).at[:, 2].set(False)
+
+    def step(params, cache, ids):
+        return model.apply({**params, "cache": cache}, ids, decode=True, attention_key_valid=valid,
+                           mutable=["cache"])
+
+    traced = jax.make_jaxpr(step)(params, cache, ids)
+    live, _ = partial_eval.dce_jaxpr(traced.jaxpr, used_outputs=True, instantiate=True)
+    shapes = [(eq.primitive.name, tuple(var.aval.shape)) for eq in programs.equations(live)
+              for var in (*eq.invars, *eq.outvars) if isinstance(var.aval, ShapedArray)]
+    products = [shape for name, shape in shapes if name == "dot_general"]
+    assert products and not [shape for shape in products if capacity in shape], products
+    tables = [(name, shape) for name, shape in shapes if capacity in shape
+              and {queries, 2 * queries} & set(shape[:shape.index(capacity)])]
+    assert not tables, tables
+
+
 def test_a_qsa_cached_call_past_its_rows_slots_scores_the_windows_its_cache_keeps():
     """A QSA decoder's cached call of 24 queries over 96 slots (48 windows), its kept keys (24 queries of
     five) past a row's slots: its selections packed as bits over the row's keys (`_bits_kept`: `piece_bits`),
@@ -521,6 +556,46 @@ def test_a_qsa_cached_call_past_its_rows_slots_scores_the_windows_its_cache_keep
                and eq.primitive.name in ("rsqrt", "cos", "sin")
                and {capacity, windows} & set(var.aval.shape)]
     assert not rebuilt, rebuilt
+
+
+@pytest.mark.parametrize("label", ["qsa hidden key, decoded", "qsa hidden key, blocks of four",
+                                   "qsa hidden key, blocks of eight", "qsa every key hidden, decoded"])
+def test_a_qsa_decoder_hiding_a_key_decodes_on_par_with_its_full_pass(label):
+    """Row 17613: a decoder of QSA layers over 32 slots past its budget (windows of two, two kept), each call
+    hiding its third key from every query (`attention_key_valid`), prefilled with ten tokens and continued a
+    token at a time (its decode step's kept keys gathered), or by cached calls of four (each query's kept
+    keys gathered) or of eight (its selections packed as bits): on par with its full pass hiding the same
+    key (check 1), whose windows pool the keys it sees (`qsa_bits`), as the cached calls' do (`_seen`),
+    where they pooled the cache's windows, the hidden key among them, or refused the validity. Hiding every
+    key, each query sees none: its attention zero, as the full pass's, where a decode step read its slot 0's
+    value (its gather of no key)."""
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32)
+    prompt, length = 10, 18
+    block = 1 if "decoded" in label else 8 if "eight" in label else 4
+
+    def hidden(rows: int, keys: int):
+        if "every" in label:
+            return jnp.zeros((rows, keys), bool)
+        return jnp.ones((rows, keys), bool).at[:, 2].set(False)
+
+    def blocked(params, ids):
+        rows = ids.shape[0]
+        cache = allocated_cache(model, params, rows)
+        out, held = model.apply({**params, "cache": cache}, ids[:, :prompt], decode=True,
+                                attention_key_valid=hidden(rows, 32), mutable=["cache"])
+        logits = [out[:, -1:]]
+        for begin in range(prompt, length, block):
+            out, held = model.apply({**params, "cache": held["cache"]}, ids[:, begin:begin + block],
+                                    decode=True, attention_key_valid=hidden(rows, 32), mutable=["cache"])
+            logits.append(out)
+        return jnp.concatenate(logits, axis=1)
+
+    def full(model):
+        return jax.jit(lambda params, ids: model.apply(
+            params, ids, attention_key_valid=hidden(*ids.shape))[:, prompt - 1:])
+
+    assert_as_exact(jax.jit(blocked), full(model), drawn(model, batch=4, length=length), label,
+                    seeds=SEEDS[label], truth_fn=full(float64(model)))
 
 
 @attending("reference")
@@ -641,6 +716,92 @@ def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_ca
         assert any(np.any(np.asarray(ours) != np.asarray(theirs))
                    for ours, theirs in zip(outputs[1:], plain_outputs[1:], strict=True))
     np.testing.assert_array_equal(last, plain)
+
+
+@pytest.mark.parametrize("hidden", [False, True], ids=["every-key", "a-key-hidden"])
+@pytest.mark.parametrize("cached", [True, False], ids=["cached", "uncached"])
+def test_qsa_forks_of_a_prefix_pool_their_windows_apart(cached, hidden):
+    """Row 17744: a QSA decoder keeping one window of two (budget 2, ratio 2) over forks (`dew.batch.Forks`)
+    of a one-token prefix, cached before the call or a document of its own: a fork of one token and one of
+    four, the second's second key hidden from the call or not (`attention_key_valid`). The second fork's
+    logits are those of a row of the prefix and it alone (check 1), its blocks its own keys' along its
+    prefix's (`qsa_selection`, each block named by its last key), where blocks numbered over the row in slot
+    order pooled the prefix's key, the first fork's and the second's first into one, so its queries kept
+    every key, past their budget."""
+    label = f"qsa forks of a prefix, {'cached' if cached else 'uncached'}{', a key hidden' if hidden else ''}"
+    fields = {**QSA_FIELDS, "indexer_budget": 2, "indexer_compress_ratio": 2}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32)
+    # The prefix, the first fork's token and the second's four: cached, the forks at slots 1 and 2 to 5, each
+    # continuing the cache; uncached, the prefix a document the forks continue.
+    segments = jnp.asarray([[1, 2, 2, 2, 2]] if cached else [[1, 2, 3, 3, 3, 3]], jnp.int32)
+    parents = np.asarray([[0, 0]] if cached else [[0, 1, 1]], np.int32)
+    forks = Forks(jnp.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
+    valid = segments > 0
+    laid = dataclasses.replace(coordinates(
+        segments=segments, valid=valid, max_segments=parents.shape[1],
+        positions=forks.positions(segments, jnp.asarray([1], jnp.int32) if cached else None, valid)),
+        forks=forks)
+
+    def hiding(keys, slot):
+        # The second fork's second key's slot hidden from every query.
+        return jnp.ones((1, 32 if cached else keys), bool).at[0, slot].set(False) if hidden else None
+
+    def called(model, params, ids, keys, laid=None):
+        if not cached:
+            return model.apply(params, ids, coordinates=laid, attention_key_valid=keys)
+        cache = allocated_cache(model, params, ids.shape[0])
+        _, held = model.apply({**params, "cache": cache}, ids[:, :1], decode=True, mutable=["cache"])
+        out, _ = model.apply({**params, "cache": held["cache"]}, ids[:, 1:], decode=True, coordinates=laid,
+                             attention_key_valid=keys, mutable=["cache"])
+        return out
+
+    def forked(params, ids):
+        return called(model, params, ids, hiding(6, 3), laid)[:, 1 if cached else 2:]
+
+    def alone(model):
+        def run(params, ids):
+            out = called(model, params, jnp.concatenate([ids[:, :1], ids[:, 2:]], axis=1), hiding(5, 2))
+            return out if cached else out[:, 1:]
+
+        return jax.jit(run)
+
+    assert_as_exact(jax.jit(forked), alone(model), drawn(model, batch=1, length=6), label,
+                    seeds=SEEDS[label], truth_fn=alone(float64(model)))
+
+
+@COMPILES_ON_CPU
+def test_a_qsa_selection_walks_each_shards_own_rows_back_along_their_keys():
+    """QSA's selection over the keys each query sees (`qsa_selection`, a cached call's over forks or a call
+    observing its indexer's norm) of four rows an Explicit fsdp axis splits, lowered for B300s: its walk back
+    along each key's previous visible key (`_closed_blocks`: its gathers, and the loop carrying each block's
+    member, whose type its placement is) runs on each device's own rows (`row_shards`), each row's alone."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    spec, rows, queries, keys = QSA(2, 16, 8, 2), 4, 8, 64
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+
+    def select(module, query, raw, visible):
+        return qsa_selection(spec, query, raw, visible, lambda blocks, first: blocks, module)
+
+    variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 8), jnp.bfloat16),
+                                                    method=lambda module, x: module.pooled(module(x)[1])))
+    shapes = (((rows, queries, 2, 16), jnp.bfloat16), ((rows, keys, 16), jnp.bfloat16),
+              ((rows, queries, keys), jnp.bool_))
+    mesh = Mesh(np.array(compile_only_gpus("sm103", count=4)), ("fsdp",), axis_types=(AxisType.Explicit,))
+    with nn.logical_axis_rules(DEFAULT_RULES), compiling_for("sm103", mesh), jax.set_mesh(mesh):
+        placed, whole = NamedSharding(mesh, PartitionSpec("fsdp")), NamedSharding(mesh, PartitionSpec())
+        weights = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
+                               variables)
+        traced = jax.jit(lambda held, *args: indexer.apply(held, *args, method=select)).trace(weights, *(
+            jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes))
+        traced.lower()
+    walks = [eq for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive.name == "shard_map"
+             and any(inner.primitive.name == "cummax" for inner in programs.equations(eq.params["jaxpr"]))]
+    assert walks and all(eq.params["in_specs"][0][0] == "fsdp" for eq in walks), walks
 
 
 def test_an_observed_forked_qsa_prefill_leaves_the_windows_its_documents_close():

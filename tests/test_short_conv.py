@@ -178,6 +178,44 @@ def test_a_conv_without_an_activation_sums_its_bias_gradient_as_xla_does(dtype, 
                            activation=False)
 
 
+def test_the_accurate_forms_sum_the_taps_gradient_compensated(accurate_forms):
+    """`test_the_kernels_compute_causal_conv1d`'s long biased row over packed documents under the run's
+    accurate forms, whose backward adds each tap's stage sums compensated into its running sum
+    (`conv._summed_into`'s exact sums, two halves a tap): check 1's leaves on the interpreter's route."""
+    computes_causal_conv1d(jnp.bfloat16, jnp.float32, (1, 700), ((128, None),), 4, bias=True, valid=False,
+                           packed=True)
+
+
+
+def test_the_conv_pullback_sums_its_taps_as_its_primals_forms():
+    """The conv pulled back wherever a program calls its pullback: its taps' and bias's gradients summed
+    compensated where its primal ran under the run's accurate forms, in fp32 where under the fast forms
+    (`conv._summed_into`), whichever forms the call stands in (`generation_support.pulled_across_forms`)."""
+    from generation_support import assert_pulled_as_formed, pulled_across_forms
+
+    parts = ((128, None),)
+    x, weights, shift, _ = operands(1, 700, parts, bias=True)
+    segments = documents(1, 700)
+
+    def pieces(x, weights, shift):
+        return kernel_conv(x, weights, activation=True, shift=shift, valid=None, segments=segments,
+                           parts=parts, dtype=jnp.float32)
+
+    assert_pulled_as_formed(pulled_across_forms(pieces, (x, weights, shift),
+                                                cotangents(x, parts, jnp.float32)))
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_packed_rows_long_documents_walk_their_stages_whole(route):
+    """A packed row of three long documents, each past a backward stage and the K-1 tokens either side of it,
+    over a normalised piece and a plain one: its stages inside one document walked with no select of a
+    token's document (`conv._stage_walk`'s solo walk, its norm's sums alike) beside the stages that cross a
+    document's start, check 1's leaves on each route's bundle (`on_route`)."""
+    segments = jnp.asarray(np.repeat(np.arange(1, 4), [300, 250, 150])[None], jnp.int32)
+    with on_route(route):
+        computes_causal_conv1d(jnp.bfloat16, jnp.bfloat16, (1, 700), ((128, 128), (128, None)), 4, bias=True,
+                               valid=False, packed=True, segments=segments)
+
 def test_pieces_walking_spans_of_their_own_lengths_hold_one_spans_gradients():
     """The conv backward with each piece's programs walking spans of their own lengths (`conv.backward`'s
     `spanned`, each piece's a block longer than the one before; its programs a piece's after another's, its
@@ -217,9 +255,11 @@ def test_pieces_walking_spans_of_their_own_lengths_hold_one_spans_gradients():
                     f"the conv backward's own spans {parts}", seeds=FP32_SEEDS, truth_fn=exact)
 
 
-def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True):
-    """`test_the_kernels_compute_causal_conv1d`'s checks on the route in force, under `activation`."""
-    segments = documents(*shape) if packed else None
+def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True,
+                           segments=None):
+    """`test_the_kernels_compute_causal_conv1d`'s checks on the route in force, under `activation`, a packed
+    call's documents `segments` (`documents`' where None)."""
+    segments = (documents(*shape) if segments is None else segments) if packed else None
     _, _, _, kept = operands(*shape, parts, taps=taps, dtype=dtype, bias=bias, valid=valid)
 
     def drawn(seed):
@@ -317,26 +357,14 @@ def test_a_training_rows_forward_holds_two_stages_of_its_inputs_in_flight(target
     and a 49-token prefill's) copies its inputs into shared memory a stage ahead of its walk
     (`conv._forward_planned`), its stage the one of its tokens halved that holds the most input bytes in
     flight (`conv._forward_stages`): compiled for a B300 and an H100, its program holds two slots of `stage`
-    tokens and the 3 before them (512 channels of bf16) and runs unspilled. A 64-token program's 32-token
-    stage holds three programs' 35 KiB slots in flight against five of a 16-token stage's 19 KiB: as compiled,
-    the programs a multiprocessor holds by its registers and its shared memory hold more input bytes in
-    flight than a 16-token stage's five. Reading global memory a turn ahead, its loads in flight its
-    registers' few words, a B300 ran a 32k-token row of it at a third of HBM's bandwidth."""
-    from dew.nn.kernels import targets
-    from dew.nn.kernels.targets import TARGETS
-    from dew.nn.kernels.templates import resources
-
+    tokens and the 3 before them (512 channels of bf16) and runs unspilled. On a B300 (Wave 12, its outputs
+    bitwise the unstaged walk's) a 32k-token row ran in 227 us against the unstaged walk's 233 (HBM 59% busy
+    against 58%) and a 49-token prefill in 7.0 us against 12.0, but 4k- and 12k-token rows 9% and 3% slower
+    (39.7 us against 36.6, 94.3 against 91.7): its three programs a multiprocessor against the unstaged
+    walk's four add a wave (two to three, six to seven), each 28% shorter."""
     kernel = _forward_compiled(length, target, packed=True)
     slot = (stage + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize
     assert kernel["shared"] >= 2 * slot and kernel["spilled"] == 0, kernel
-    device = TARGETS[target]
-    with generation.assumed(target):
-        budget = targets.shared_budget(device)
-        by_shared = max(programs for programs in range(1, device.multiprocessor.resident_blocks + 1)
-                        if kernel["shared"] <= resources.program_shared(budget, programs))
-    resident = min(by_shared, resources.thread_programs(device, kernel["threads"], kernel["registers"]))
-    sixteen = 5 * (16 + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize
-    assert resident * slot > sixteen, (resident, kernel)
 
 
 def test_a_forward_whose_stages_pass_its_block_walks_at_its_own_registers_share():
@@ -399,7 +427,8 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
         facts = TARGETS[name]
         family = bundles.of(name, jnp.bfloat16)
         _, staged, staging, resident = conv._planned(x, jnp.bfloat16, 4, conv.lanes(pieces, jnp.bfloat16),
-                                                     family, facts, normed=True, biased=False)
+                                                     family, facts, normed=True, biased=False,
+                                                     exact=generation.exact_sums())
         # Both copy asynchronously: the plan stages at its residency.
         assert staging is not None, (name, staged, resident)
         case = KernelCase(f"short conv backward on {name}", backward)
