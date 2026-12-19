@@ -595,6 +595,22 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
 
 
 @runs("sm90")
+def test_a_hooked_pairs_side_by_side_launch_is_bound_once_where_it_runs():
+    """`gemm_route.kernel_gradients_beside` through an epilogue (row 17770): its admission decides the launch
+    unreported (`grouped_matmul.takes_launch`), so the calls a weighing block collects (`grouped_matmul.
+    weighed`) hold its side-by-side launch once, where it runs, never a second the admission alone made."""
+    draw = np.random.default_rng(1966)
+    tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16) for _ in range(2))
+    with generation.assumed("sm90"), grouped_matmul.weighed() as bound:
+        _hooked_beside(tokens, cotangents, _round_trip)
+    tgmm = grouped_matmul.MosaicTgmm.name
+    beside = [kernel for call, kernel in bound
+              if kernel == tgmm and call.bound[tgmm][1].arguments.get("beside")]
+    assert len(beside) == 1, bound
+
+
+@runs("sm90")
 def test_a_vmapped_pairs_hooked_kernel_gradients_run_each_items_one_launch():
     """`gemm_route.kernel_gradients_beside` through an epilogue, vmapped over two items (row 17770): each
     item its own one launch over its cotangents side by side, as the call admitted it, never the hook run on
