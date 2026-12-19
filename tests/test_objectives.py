@@ -1,6 +1,8 @@
-"""The Objective seam: an objective built on a compile-only GPU computes nothing (row 12259's witness)."""
+"""The Objective seam: an objective built on a compile-only GPU computes nothing (row 12259's witness), and
+an objective holding others answers each capability they add."""
 
 import jax
+import pytest
 
 
 def lm_objective(variables=None, **options):
@@ -28,3 +30,40 @@ def test_a_decision_objective_is_built_computing_nothing():
         objective = DecisionObjective(lm_objective().model, tokenizer=ByteTokenizer(),
                                       specials=Specials(None, 10, 0, "\x00", 255), layout=layout)
     assert objective.model is not None
+
+
+def held_objectives():
+    """Each objective a run builds holding others, by name: a distillation of one decoder into another and a
+    PPO policy beside its critic, whose actor is a GRPO objective."""
+    from objective_cases import SEQ_LEN, decoder
+
+    from dew.objectives.distillation import DistillationObjective
+    from dew.objectives.lm import LMObjective
+    from dew.objectives.rl.ppo import PPOObjective, ValueHead
+
+    return {"distillation": lambda: DistillationObjective(LMObjective(decoder(), SEQ_LEN),
+                                                          LMObjective(decoder(), SEQ_LEN)),
+            "ppo": lambda: PPOObjective(decoder(), SEQ_LEN, critic=ValueHead(decoder()))}
+
+
+@pytest.mark.parametrize("name", ["distillation", "ppo"])
+def test_an_objective_holding_others_answers_each_capability_they_state(name):
+    """An objective holding others (a distillation's student and teacher, a PPO's actor) answers each
+    capability of the objective protocol (`Objective`) a held one states otherwise than the protocol's
+    default: delegated or composed, or named with the reason it answers by none (`undelegated`, over its
+    classes), so a run of it drops nothing its held ones do (row 17565: a distillation dropped its
+    student's `tiles_first`, which the fit ladder reads)."""
+    from dew.objectives.base import Objective
+
+    def owner(klass: type, method: str) -> type:
+        return next(each for each in klass.__mro__ if method in vars(each))
+
+    wrapper = held_objectives()[name]()
+    stated = {method for klass in type(wrapper).__mro__ for method in vars(klass).get("undelegated", {})}
+    protocol = [method for method, value in vars(Objective).items() if not method.startswith("_")
+                and (callable(value) or isinstance(value, (property, classmethod, staticmethod)))]
+    dropped = sorted((held, method) for held, inner in vars(wrapper).items() if isinstance(inner, Objective)
+                     for method in protocol if owner(type(inner), method) is not Objective
+                     and owner(type(wrapper), method) is Objective and method not in stated)
+    assert not dropped, dropped
+

@@ -133,15 +133,19 @@ def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
                                   out_forms=(None, quantized.Form(2, packed=True)), dense=True)
 
 
-def _finished_up_projection():
+def _finished_up_projection(*, declared: bool = True):
     """A gated MLP's NVFP4 up projection (Llama 3 8B) at delayed tensor scales, with its argument specs:
-    SwiGLU with the gate's rounded product, then quantization, fused in `quantized.QuantizedRows`."""
+    SwiGLU with the gate's rounded product, then quantization, fused in `quantized.QuantizedRows`; its SwiGLU
+    declared column-local, or not (`declared`: its plain function, which its launch's binding proves local,
+    `locality.proven`)."""
+    activation = _swiglu if declared else _swiglu.hook
+
     def product(x, gate, w_up):
         with generation.chosen(nvfp4_block="mosaic"):
             rows = formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -6))
             return gemm.nvfp4_block_finished(
                 rows, formats.NvFp4Block.quantized(w_up), jnp.asarray([8], jnp.int32),
-                epilogue=Hook(quantized.QuantizedRows(_swiglu, recipe="nvfp4"),
+                epilogue=Hook(quantized.QuantizedRows(activation, recipe="nvfp4"),
                               (Side(gate, ("rows", "columns")),)),
                 out_dtypes=(jnp.bfloat16, jnp.uint8, jnp.uint8),
                 epilogue_scalars=(jnp.float32(2.0 ** -9),), dense=True,

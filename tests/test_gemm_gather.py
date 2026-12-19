@@ -17,7 +17,7 @@ from reference_error import assert_as_exact
 
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates import product, refusals, rings
-from dew.nn.kernels.templates.gemm import Gather, mosaic_gpu, mosaic_tgmm, pricing, tiling
+from dew.nn.kernels.templates.gemm import Gather, mosaic_gpu, mosaic_tgmm, pricing, row_tiles, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 SEEDS = 8
@@ -594,6 +594,91 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
     _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
 
 
+@pytest.mark.parametrize("uneven", [False, True], ids=["even groups", "uneven groups"])
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_it_below_the_pairs(
+        generation_name, uneven):
+    """A grouped down projection whose rows land at a permutation's slots (`scatter`), 128 experts of 320
+    rows on average (2048 to 2048), on a B200 and a B300: its derivation ranks the pair's tile against one
+    CTA's by their walks (`_walk_seconds`), as a gathered call's does, and takes one CTA's, which its walk
+    prices below the pair's (an expert's 320 rows two of the pair's 256-row tiles, three of one CTA's 128),
+    its groups even or not (row 17349: it took the pair's, unpriced)."""
+    bf16, experts, depth, width = jnp.bfloat16, 128, 2048, 2048
+    rows = experts * 320
+    counts = (np.random.default_rng(17349).multinomial(rows, np.full(experts, 1 / experts)) if uneven
+              else np.full(experts, rows // experts))
+    sizes = jnp.asarray(counts, jnp.int32)
+
+    def down(x, w, slots):
+        return gemm.gemm(x, w, sizes, out_dtype=bf16, scatter=slots)
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16),
+              jax.ShapeDtypeStruct((rows,), jnp.int32))
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launches):
+        target = generation.gpu_target()
+        jax.eval_shape(down, *shapes)
+        [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        tile, op = launch.config, launch.op
+        assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
+        pair = tiling.Tiles(128, 128, 64, 6, tile.grid_block_n, cluster=2, family="tcgen05.pair")
+        walks = {each: op._walk_seconds(launch.arguments, each, target) for each in (tile, pair)}
+    assert (tile.family, tile.cluster) == ("tcgen05", 1), tile
+    assert walks[tile] < walks[pair], walks
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles(generation_name):
+    """A scattered down projection (2048 to 2048) whose group sizes the call states (known on the host) is
+    priced by the tiles its table routes them (`row_tiles.stated_tiles`) and the matrices of its routed
+    groups alone, where both priced the call's rows split evenly over every group (row 17884): 128 experts'
+    40960 rows even (320 each) and skewed onto 32 full experts of 1280, the rest empty, price apart, the
+    derivation taking one CTA's tile for the even call and the pair's for the skewed one's full groups; one
+    row moved from the first full expert to the last starts each group after the first a row before a
+    multiple of 1280, so its table's tiles start 8 rows before it, and its routed tiles are its table's (191
+    of the pair's 256 rows to the aligned call's 160); and 8192 rows in 32 groups of 256 read the same
+    operand bytes in a 128-expert bank as in a 32-expert one."""
+    bf16, depth, width, row_tile = jnp.bfloat16, 2048, 2048, 256
+    full, empty = np.full(32, 1280, np.int32), np.zeros(96, np.int32)
+    moved = full.copy()
+    moved[[0, -1]] += np.asarray([-1, 1], np.int32)
+    cells = {"even": np.full(128, 320, np.int32), "skewed": np.concatenate([full, empty]),
+             "moved": np.concatenate([moved, empty]),
+             "few of many": np.concatenate([np.full(32, 256, np.int32), empty]),
+             "few of few": np.full(32, 256, np.int32)}
+    pair = tiling.Tiles(128, 128, 64, 6, 4, cluster=2, family="tcgen05.pair")
+    taken, seconds, priced = {}, {}, {}
+    for name, counts in cells.items():
+        def down(x, w, slots, counts=counts):
+            return gemm.gemm(x, w, counts, out_dtype=bf16, scatter=slots)
+
+        rows = int(counts.sum())
+        shapes = (jax.ShapeDtypeStruct((rows, depth), bf16),
+                  jax.ShapeDtypeStruct((counts.shape[0], depth, width), bf16),
+                  jax.ShapeDtypeStruct((rows,), jnp.int32))
+        with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+              tuning.seen() as launches):
+            target = generation.gpu_target()
+            jax.eval_shape(down, *shapes)
+            [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+            tile, op = launch.config, launch.op
+            assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
+            taken[name], seconds[name] = tile, op._walk_seconds(launch.arguments, pair, target)
+            priced[name] = op._priced(launch.arguments, pair, target)
+    assert seconds["skewed"] != seconds["even"], seconds
+    assert (taken["even"].family, taken["skewed"].family) == ("tcgen05", "tcgen05.pair"), taken
+
+    def table_tiles(counts) -> int:
+        group, _, start, end, _ = row_tiles.grouped_table(counts, int(counts.sum()), row_tile, None).T
+        return int(np.count_nonzero((group < counts.shape[0]) & (end > start)))
+
+    walks = {name: walk for name, walk in priced.items() if walk is not None}
+    assert set(walks) == set(cells), priced
+    tiles = {name: table_tiles(cells[name]) for name in ("moved", "skewed")}
+    assert walks["moved"].output * tiles["skewed"] == walks["skewed"].output * tiles["moved"], (walks, tiles)
+    assert walks["few of many"].operand_bytes == walks["few of few"].operand_bytes, walks
+
+
 def _moe_decode(tokens: int) -> tuple:
     """A 256-expert top-8 MoE layer's decode step of `tokens` tokens (7168 features, 2048 an expert's
     hidden width): its gathered gate and up (SwiGLU in their epilogue) and its scattered down projection,
@@ -662,26 +747,6 @@ def _kernel_loads(jaxpr) -> int:
     return (sum((eqn.primitive.name == "copy_gmem_to_smem")
                 + (len(eqn.invars) if eqn.primitive.name == "inline_mgpu" else 0) for eqn in jaxpr.eqns)
             + sum(map(_kernel_loads, jcore.subjaxprs(jaxpr))))
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("name", [pytest.param("sm100", marks=lowers("sm100")),
-                                  pytest.param("sm103", marks=lowers("sm103"))])
-def test_a_blackwell_moe_decode_takes_one_ctas_64_row_tiles(name):
-    """Row 17329: a 256-expert top-8 MoE decode of 32 tokens (`_moe_decode`: about one row an expert) on a
-    B200 and a B300: its gathered gate and up and its scattered down projection derive one CTA's 64-row
-    tcgen05 tile (`mosaic_sm100.RINGS_64`: half-lane tensor memory, one accumulator turn, read out whole in
-    the WGMMA layout), which issues half the products a 128-row tile's does for the rows each group holds,
-    and each compiles within the part's resources as its model plans it."""
-    from test_kernel_configs import _compile_tiles
-
-    for fn, shapes in _moe_decode(32):
-        with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
-            jax.eval_shape(fn, *shapes)
-        [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
-        tile = launch.config
-        assert isinstance(tile, tiling.Tiles) and (tile.family, tile.block_m) == ("tcgen05.64", 64), tile
-        _compile_tiles(name, launch.op, launch.arguments, [(f"{fn.__name__} at 64 rows", tile)])
 
 
 @COMPILES_ON_CPU

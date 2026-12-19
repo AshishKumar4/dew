@@ -44,6 +44,17 @@ def test_a_table_of_sizes_known_as_it_traces_is_the_traced_ones_made_on_the_host
     np.testing.assert_array_equal(host, np.asarray(traced))
 
 
+@pytest.mark.parametrize("sizes, row_tile, first", [*TABLE_CASES, ([1279, 1280, 1281, 0], 256, None)])
+def test_a_calls_stated_census_is_the_tiles_its_table_walks_its_routed_groups_by(sizes, row_tile, first):
+    """`row_tiles.stated_tiles`, the census a launch's price takes of its stated groups' tiles (row 17884),
+    is the count of tiles `gmm` walks its routed groups' rows by in its table, one-tile and packed, groups
+    empty and starting off a tile's 8-row unit alike (a group of 1280 rows from row 1279 its tiles from row
+    1272: six of 256 rows, not five)."""
+    _, _, _, walked = _table_tiles(sizes, row_tile, first)
+    routed = sum(count for (group, *_), count in walked.items() if group < len(sizes))
+    assert row_tiles.stated_tiles(np.asarray(sizes, np.int32), row_tile) == routed
+
+
 @pytest.mark.parametrize("sizes, row_tile, first", TABLE_CASES)
 def test_no_row_tile_reads_past_its_operands_allocation(sizes, row_tile, first):
     """`gmm`'s `row_tiles.grouped_table` tiles from a group's first row, unpredicated on an A100, within

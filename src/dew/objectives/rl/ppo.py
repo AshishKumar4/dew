@@ -4,7 +4,7 @@ import contextlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -22,7 +22,7 @@ from dew.nn.inputs import ModelInputs, local_rows, mesh_of
 from dew.nn.inspection import component, in_parts
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
-from dew.nn.protocols import ForkedCalls, HiddenStates
+from dew.nn.protocols import BankedStacks, ForkedCalls, HiddenStates, OutputTable
 from dew.objectives.base import (
     OMITTED,
     Aux,
@@ -108,6 +108,14 @@ class ValueHead(nn.Module):
         """The backbone's runs a pipeline over `stages` stacks, under `backbone` (`StagedStacks`)."""
         return part_stage_sites("backbone", self.backbone, store, stages)
 
+    @nn.nowrap
+    def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
+        """The backbone's stacks a store may hold banked, under `backbone` (`BankedStacks`); none for one
+        that declares none."""
+        if not isinstance(self.backbone, BankedStacks):
+            return ()
+        return nested_sites("backbone", self.backbone.bank_sites(part(store, "backbone")))
+
     @nn.compact
     def __call__(self, tokens: jax.Array, *, segment_ids: jax.Array | None = None,
                  positions: jax.Array | None = None, coordinates: Coordinates | None = None,
@@ -176,6 +184,12 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     # critic (`_critic_scores`).
     passes_progress = True
     _model_part = "policy"
+    undelegated: ClassVar[Mapping[str, str]] = dict.fromkeys(
+        ("real_lengths", "scored_tokens", "model_flops", "training_flops", "loop_input_shape", "looped"),
+        "its actor's geometry reads a text batch, which a rollout's packed ids are not, until its actor "
+        "states a rollout's: its work refused by name (`MissingFlopsCount`), its loop gathered by none")
+    """The capabilities its actor states that it answers by no delegation, each with its reason (row
+    17565)."""
 
     def __init__(self, model, seq_len: int, *, critic: nn.Module,
                  value_coefficient: float = .5, value_clip: float = .2,
@@ -231,9 +245,45 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         return self.actor.held_variables()
 
     def init(self, key: jax.Array, variables: Variables | None = None) -> Variables:
-        critic = projected_draw(self.critic, self.critic.init(jax.random.fold_in(key, 1),
-                                                              jnp.zeros((1, self.seq_len), jnp.int32)))
-        return joined({"policy": self.actor.init(key, variables), "critic": critic})
+        return joined({"policy": self.actor.init(key, variables), "critic": self._critic_drawn(key)})
+
+    def fresh_variables(self, key: jax.Array, held: Variables | None) -> Variables:
+        """The actor's fresh tree under `policy` beside the critic's under `critic`, as `init` joins them."""
+        return joined({"policy": self.actor.fresh_variables(key, held), "critic": self._critic_drawn(key)})
+
+    def _critic_drawn(self, key: jax.Array) -> Variables:
+        """The critic's tree drawn afresh, the actor's key folded, projected as its training reads it."""
+        return projected_draw(self.critic, self.critic.init(jax.random.fold_in(key, 1),
+                                                            jnp.zeros((1, self.seq_len), jnp.int32)))
+
+    def bank_sites(self, store: Variables) -> tuple[DecoderBank, ...]:
+        """The policy's stacks under `policy` and the critic's under `critic`, each as its module declares
+        them, as `stage_sites` lays them (row 17565: a host layout banked neither)."""
+        critic = (nested_sites("critic", self.critic.bank_sites(part(store, "critic")))
+                  if isinstance(self.critic, BankedStacks) else ())
+        return (*nested_sites("policy", self.actor.bank_sites(part(store, "policy"))), *critic)
+
+    @property
+    def reads_pass_counts(self) -> bool:
+        """Whether the actor's loss runs its loop at the count a batch gives its rows; the critic runs its
+        own passes."""
+        return self.actor.reads_pass_counts
+
+    def counted_forward(self, module: nn.Module) -> str | None:
+        """The actor's method reading `module` at a row's count of passes; none of the critic's."""
+        return self.actor.counted_forward(module)
+
+    def output_table(self, variables: Variables) -> OutputTable | None:
+        """The actor's head over the policy's tree, the vocabulary head this objective trains."""
+        return self.actor.output_table(part(variables, "policy"))
+
+    def tiles_first(self, templated: Callable[[], bool]) -> bool:
+        """Whether a cold fit search starts the actor's head at its tile, as its own does."""
+        return self.actor.tiles_first(templated)
+
+    def unfuse_head(self) -> str | None:
+        """The actor's head moved from its gradient in the forward to the tiled head's backward."""
+        return self.actor.unfuse_head()
 
     def shares_prefixes(self, train: bool = False) -> bool:
         """Whether its rows are packed over one copy of the prompt a group's chains begin with: where its

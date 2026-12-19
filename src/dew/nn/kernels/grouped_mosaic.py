@@ -579,15 +579,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         divide its block's parts (`_parts_staged`)."""
         from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import column_local
+        from .templates.gemm.hooks import local_unit
 
         hooks = ba.arguments['hooks']
-        if hooks.epilogue is not None and column_local(hooks.epilogue):
+        unit = None if hooks.epilogue is None else local_unit(hooks.epilogue)
+        if unit is not None:
             held = hooks.accumulators + sum(len(held_axes(axes)) > 1 and run_index(axes) == 0
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
-            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms), target)
+            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms, unit), target)
         return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
 
     def _read_out(self, ba, tile: tiling.Tiles, stagings: tuple, target) -> tiling.Tiles:
@@ -889,14 +890,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile, one
         # CTA's 64-row layouts first where they fill no 128-row one (`derivation.paired_first`), each its own
-        # derivation, the first that holds a tile taken; a gathered call's pair's and one CTA's tiles each,
-        # its pair's products' too (a fused gate and up's), the one its walk prices less (a pair's CTA gathers
-        # its rows once each of the pair's column tiles, at most 256 columns, where one CTA's walks up to 512
-        # at one turn: a B300's gathered 512-column projection priced 514 us a call on the pair's 128 x 128,
-        # 317 on one CTA's 128 x 512), the pair's of a tie.
+        # derivation, the first that holds a tile taken; a call reading or writing its rows at a table (a
+        # gathered one's, its pair's products' too: a fused gate and up's; a scattered one's, an MoE's down
+        # projection storing its rows at their slots) its pair's and one CTA's tiles each, the one its walk
+        # prices less (a pair's CTA gathers its rows once each of the pair's column tiles, at most 256
+        # columns, where one CTA's walks up to 512 at one turn: a B300's gathered 512-column projection priced
+        # 514 us a call on the pair's 128 x 128, 317 on one CTA's 128 x 512), the pair's of a tie (row 17349).
         apart = call.arguments.get('beside') or call.arguments.get('chained')
+        tabled = self._gathered(ba) is not None or ba.arguments.get('scatter') is not None
         ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
-                  if self._gathered(ba) is not None and not apart else None)
+                  if tabled and not apart else None)
         for layouts in self._groups(ba, target):
             tiles = []
             for tried in derivation.paired_first(layouts, rows, narrower=True):
@@ -1835,9 +1838,9 @@ class MosaicGmm(_Mosaic):
         call's rows its padded columns; a call of more rows than its groups' row tiles, every row over its
         depth, each group an even share; else each nonempty group's one row tile, its partials the call's
         rows whole to a TMA descriptor's; its operands' bytes and decoded forms the launch's
-        (`_operand_bytes`)."""
+        (`_operand_bytes`), a matrix its groups share read once (`shares_matrix`)."""
         from .templates import rings
-        from .templates.gemm import mosaic_gpu, pricing, row_tiles
+        from .templates.gemm import mosaic_gpu, pricing, row_tiles, shares_matrix
 
         _, depth, width = self._generated_extents(ba)
         assert depth is not None, "a product's steps run over its depth"
@@ -1845,11 +1848,15 @@ class MosaicGmm(_Mosaic):
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
             depth, width = whole.get('depth', depth), _width(whole, width)
-            if chained:
-                # A chained call's depth its products' together, each padded as its launch pads it
-                # (`_aligned_extents`), as its walk steps over them (`Chained.depth`).
+            if chained or ba.arguments.get('beside'):
+                # A chained call's depth its products' together, and matrices side by side their widths
+                # together, each padded as its launch pads it (`_aligned_extents`: a site's rank of 320 and
+                # its 4-wide inject 384 and 128 at a 128-column tile, four tiles), as its walk steps them.
                 _, aligned = self._aligned_extents(ba, layouts[0], target, config=tile)
-                depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
+                if chained:
+                    depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
+                else:
+                    width = _width(aligned, width)
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]
@@ -1865,20 +1872,33 @@ class MosaicGmm(_Mosaic):
             operand_bytes = depth * (width * itemsizes[0] + columns * itemsizes[1])
             held, out_width = width, columns
         else:
-            dense = bool(ba.arguments.get('dense'))
+            dense, sizes = bool(ba.arguments.get('dense')), ba.arguments['sizes']
+            # Its groups' lengths where the call states them (`row_tiles.static`): the tiles its table
+            # routes them (`row_tiles.stated_tiles`) and the matrices of its routed groups alone it reads.
+            stated = not dense and row_tiles.static(sizes)
+            routed = (row_tiles.stated_tiles(sizes, pricing.tile_rows(unswapped, family),
+                                             row_tiles.row_unit(family, self._operand_dtype(ba)))
+                      if stated else None)
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
-                                    groups=None if dense else groups)
-            if groups > 0 and rows > groups * tile.block_m:
-                operand_bytes = depth * groups * (-(-rows // groups) * itemsizes[0] + width * itemsizes[1])
+                                    groups=None if dense else groups, stated=routed)
+            # Its routed groups (its stated ones holding rows, else every group) and the matrices they read:
+            # one where they share it (`shares_matrix`), else one a routed group.
+            active = int((sizes > 0).sum()) if stated else groups
+            matrices = 1 if shares_matrix(ba.arguments['kernel'].shape[0], groups,
+                                          stacked=ba.arguments.get('first') is not None) else active
+            if active > 0 and rows > active * tile.block_m:
+                operand_bytes = depth * (active * -(-rows // active) * itemsizes[0]
+                                         + matrices * width * itemsizes[1])
                 held = rows
             else:
-                active = min(groups, rows)
+                active = min(active, rows)
                 # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
                 flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
                 live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
                                                   rows=rows, groups=groups, **flags)
                 read = rings.live_rung(-(-rows // max(active, 1)), tile.block_m) if live else tile.block_m
-                operand_bytes = depth * active * (read * itemsizes[0] + width * itemsizes[1])
+                operand_bytes = depth * (active * read * itemsizes[0] + min(active, matrices) * width
+                                         * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width

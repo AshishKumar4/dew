@@ -557,6 +557,14 @@ was read over by, as its order deals a step's rows by share (`dew.data.compile._
 a plan states it since; a position a Dew saved before states it where the checkpoint holding it does
 (`dew.data.balance.shares_held`) or a share's topology, and is refused where nothing does (`Plan.check`)."""
 
+RAMP_STEPS = "ramp_steps"
+"""The derived fact a training read whose balance deals by no rule states the steps its batch ramp takes by,
+each its batch from a record (`dew.data.compile._training_plan`; row 17581); a read of no ramp states none. A
+position saved under no ramp resumes under one only as the plan's change, and one a Dew saved before plans
+stated it, whose ramp nothing it holds states, alike: its steps unproven, a relaxed resume starts the data
+again and an exact one is refused (`Plan.check`; row 17581's review: an 8-to-32 ramp's position at record 8
+resumed under 8, 16, 24 and 32)."""
+
 IDENTITY = "structured"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
 its structure; a behaviour change of it is a new value (docs/design/data.md, the rules)."""

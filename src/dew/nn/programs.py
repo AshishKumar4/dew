@@ -1224,10 +1224,15 @@ def _looped(equation: jcore.JaxprEqn, held: dict, active: set,
 def _co_read(atoms: Sequence[jcore.Var], held: dict, active: set) -> bool:
     """Whether an operation reads a weight's value (`held`) beside another value an activation's (`active`):
     two of its operands, never one value read twice or alone."""
-    weights = {atom for atom in atoms if atom in held}
-    acting = {atom for atom in atoms if atom in active}
-    # One value either alone mixes nothing; any second value one or the other pairs with it.
-    return bool(weights) and bool(acting) and len(weights | acting) > 1
+    # One value either alone mixes nothing; any second value one or the other pairs with it: one pass.
+    first, weighs, acts, paired = None, False, False, False
+    for atom in atoms:
+        weight, act = atom in held, atom in active
+        if weight or act:
+            weighs, acts = weighs or weight, acts or act
+            paired = paired or (first is not None and atom is not first)
+            first = atom if first is None else first
+    return weighs and acts and paired
 
 
 def _joined_into(out: jcore.Var, reads: Sequence[frozenset], acts: Sequence[bool], held: dict,

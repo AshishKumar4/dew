@@ -140,7 +140,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     m, g = m // ranges, group_sizes.shape[0]  # `m` one column range's width (`ranged_refused`)
     k, k2 = (rows if table is None else table.shape[0] for rows, table in zip((k, k2), tables, strict=True))
     side_by_side = Beside.gradients((rhs, *beside), tiles, family, parts=(
-        prologue, gather, step_scales, mx_scales, k_major or None, epilogue_operands or None))
+        prologue, tables[1], step_scales, mx_scales, k_major or None, epilogue_operands or None))
     n = n if side_by_side is None else side_by_side.width
     # Dew: a depth the tile's rows do not divide takes a partial last row tile (`ragged_rows`); a cluster's
     # tiles (`tile_rows`, `tile_columns`: a pair's products spanning two CTAs, or a multicast's row tiles

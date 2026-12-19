@@ -543,3 +543,72 @@ def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
                                              sampling=Sampling(temperature=0.0), loop_passes=counts).tokens)
                          for held in (model, paged)]
                 np.testing.assert_array_equal(drawn[1], drawn[0], err_msg=f"{counts}, offloaded={offloaded}")
+
+
+def test_dense_shared_kv_with_loop_passes_carries_positional_leaves_without_capacity_wide_select():
+    """`generate(..., loop_passes=[1, 3])` over dense shared KV carries positional KV leaves as paged
+    storage does (no capacity-wide `select_n` over keys/values/slot leaves after later passes) while still
+    restoring per-row cursors and recurrent states so mixed-pass generation matches independent single-row
+    runs."""
+    from dew.nn import programs
+    from dew.nn.kv_cache import POOLED, leaf_name
+    from dew.sampling import Sampling, generate
+
+    capacity = 32
+    hybrid_kinds = {
+        "linear_attention": {
+            "mixer": {
+                "class": "gated_delta_net",
+                "fields": {"linear_num_key_heads": 2, "linear_num_value_heads": 2,
+                           "linear_key_head_dim": 8, "linear_value_head_dim": 8,
+                           "linear_conv_kernel_dim": 4},
+            },
+        },
+        "full_attention": {"mixer": {"class": "attention", "fields": {}}},
+    }
+    models = [
+        ("dense_attention", CausalTransformer(
+            vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3, "max_seq_len": capacity},
+            dtype="float32", loop=Loop(3, layers=(0, 2), step_norm=False, shared_cache=True))),
+        ("dense_hybrid", CausalTransformer(
+            vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 3, "max_seq_len": capacity},
+            layer_types=("linear_attention", "full_attention", "full_attention"), kinds=hybrid_kinds,
+            dtype="float32", loop=Loop(3, layers=(0, 2), step_norm=False, shared_cache=True))),
+    ]
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    step_tok = jnp.asarray([[7], [8]], jnp.int32)
+    greedy = Sampling(temperature=0.0)
+
+    for label, model in models:
+        params = jax.jit(model.init)(jax.random.key(0), prompts)
+        cache = allocated_cache(model, params, 2)
+        _, prefilled = model.apply({**params, "cache": cache}, prompts, decode=True, mutable=["cache"],
+                                   loop_passes=jnp.asarray([1, 3]))
+        kv_shapes = {
+            leaf.shape
+            for path, leaf in jax.tree_util.tree_flatten_with_path(prefilled["cache"])[0]
+            if leaf_name(path) in POOLED
+        }
+        assert kv_shapes, label
+        traced = jax.make_jaxpr(
+            lambda held, mod=model, par=params: mod.apply(
+                {**par, "cache": held}, step_tok, decode=True, mutable=["cache"],
+                loop_passes=jnp.asarray([1, 3]))
+        )(prefilled["cache"])
+        wide_selects = [
+            (eq.primitive.name, shape)
+            for eq in programs.equations(traced.jaxpr)
+            if eq.primitive.name == "select_n"
+            for out in eq.outvars
+            if (shape := getattr(out.aval, "shape", ())) in kv_shapes
+        ]
+        assert not wide_selects, (label, wide_selects)
+
+        mixed = np.asarray(generate(model, params, prompts, 6, key=jax.random.key(0), sampling=greedy,
+                                    loop_passes=[1, 3]).tokens)
+        solo_0 = np.asarray(generate(model, params, prompts[:1], 6, key=jax.random.key(0), sampling=greedy,
+                                     loop_passes=1).tokens)[0]
+        solo_1 = np.asarray(generate(model, params, prompts[1:], 6, key=jax.random.key(0), sampling=greedy,
+                                     loop_passes=3).tokens)[0]
+        np.testing.assert_array_equal(mixed[0], solo_0, err_msg=f"{label}:row0")
+        np.testing.assert_array_equal(mixed[1], solo_1, err_msg=f"{label}:row1")

@@ -98,6 +98,25 @@ def test_a_resume_into_phases_that_moved_an_end_the_run_passed_is_refused():
     moved.close()
 
 
+def test_a_finished_phase_saved_before_plans_stated_a_ramps_steps_resumes_as_read(monkeypatch):
+    """A streamed read of two phases, saved in its second, its finished phase identified as a Dew stated it
+    before plans stated a ramp's steps (`dew.data.plan.RAMP_STEPS`), resumed on the same loader, reads what
+    the read never stopped reads: a read of no ramp states none, its phases' identities as they were (row
+    17581's review: every read stated an empty ramp, and a finished phase saved before was refused)."""
+    from resumed_support import stating_no_ramp_steps
+
+    loader = compile(chain(3), read="streamed", loading=READ)
+    with own_streams(loader, DataPartition()) as stream:
+        whole = read(loader, 7, stream)[0]
+    with stating_no_ramp_steps(monkeypatch), own_streams(loader, DataPartition()) as stream:
+        first = read(loader, 5, stream)[0]
+        saved = stream.get_state()
+    with own_streams(loader, DataPartition()) as stream:
+        stream.set_state(saved)
+        rest = read(loader, 2, stream)[0]
+    assert [phase for _, phase in first] == [Phase(0)] * 3 + [Phase(1)] * 2 and first + rest == whole
+
+
 def member(tag: int, endless: bool = False, rows: int = 48):
     """A corpus of `rows` rows whose ids say they are the `tag`th source's, in id order, of uneven lengths,
     some dropped as too long: a mix's member, which its mix reads again from its start where it runs out,

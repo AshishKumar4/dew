@@ -101,11 +101,13 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
     alike; with `joined` too, the paired matrix multiplies those rows, the two accumulators added once
     (`mosaic_gpu.joined_sum`, the launch's own finish) where no epilogue is given; with `beside`, each of
     those matrices' products too, an output each; with `chained`, each `(rows, matrix)` product too, each
-    summed apart and added in order into the one output (the plain program's sum)."""
-    from dew.nn.kernels.templates.gemm import mosaic_gpu
+    summed apart and added in order into the one output (the plain program's sum). Groups sharing one matrix
+    (`shares_matrix`) multiply it as one group of their routed rows, their sides each group's still."""
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, routed_group, shares_matrix
 
     transpose_rhs, precision, compute, dense = (config.transpose_rhs, config.precision, config.compute,
                                                 config.dense)
+    one_matrix = not dense and shares_matrix(rhs.shape[0], group_sizes.shape[0], stacked=first is not None)
     if first is not None:
         def layer_of(stack: jax.Array) -> jax.Array:
             return jax.lax.dynamic_slice_in_dim(stack, first, group_sizes.shape[0])
@@ -119,6 +121,8 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
     epilogue = mosaic_gpu.joined_sum if joined is not None else epilogue
     prologue_arrays = sides.rows(prologue_arrays, prologue_axes, group_sizes, lhs.shape[0])
     epilogue_arrays = sides.rows(epilogue_arrays, epilogue_axes, group_sizes, lhs.shape[0])
+    if one_matrix:
+        group_sizes = jnp.asarray(routed_group(group_sizes))
     if compute is not None:
         # Summed and kept at least fp32 (an fp64 product's in fp64), the accumulator the epilogue reads.
         wide = at_least_fp32(compute)

@@ -246,7 +246,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     walked, unit = _gmm_walked(lhs, gather, scatter, joined, tiles, dtype, transpose_lhs, dense, interpret)
     lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
     row_tile = tiles.block_m * tiles.cluster
-    table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit)
+    table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, matrices)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
     prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
         prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
@@ -1107,7 +1107,8 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
               offset: tuple[int, int] | None = None,
               seen: list | None = None) -> None:
     """Dew: a consumer's share of a `gmm` tile from its accumulators (`accs`), read out a chunk of columns
-    at a time (`mosaic.Issuer.chunks`: all of them at once where its registers hold them): its epilogue on
+    at a time (`mosaic.Issuer.chunks`: all of them at once where its registers hold them; an epilogue's in a
+    loop where its family reads them at a traced column, `Issuer.rolled_chunks`): its epilogue on
     its side tiles' same columns (`sides`, each its global ref, axes, staging and barrier, loaded at
     `origins`, a side operand by group at the tile's `group`, the unrouted rows' the last's, as XLA's
     program reads them, and handed the epilogue at each of the share's rows), then each output stored at
@@ -1144,10 +1145,12 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
             awaited(late)
     rows = origins['rows'].size
     row_start, first, stored, column, *ladder = place
-    nonfinite_seen = jnp.zeros((), jnp.bool_)
     layout = family.layout if family.budgets_registers else None
     part_first, total = (0, width) if offset is None else offset
-    for start, chunk in family.chunks(accs, reading.columns):
+
+    def finish(start, chunk: tuple, nonfinite_seen):
+        # A chunk's side tiles (copied as it is read out where staged so), its epilogue and each output's
+        # store at the chunk's columns from `start`, the chunk's non-finite entries flagged beside the rest's.
         columns = {'columns': slice(start, start + chunk[0].shape[-1])}
         if staged < width:
             copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
@@ -1177,6 +1180,25 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
                 at = column + part_first + start if own == 1 else column_tile * (width // own) + start // own
                 store(output, value, o_gmem, (row_start, first, stored, at, *ladder),
                       within=(part_first + start, total))
+        return nonfinite_seen
+
+    nonfinite_seen = jnp.zeros((), jnp.bool_)
+    # An epilogue's chunks in a loop where its family reads them out at a traced column (`rolled_chunks`) and
+    # no side tile is staged whole (a whole tile's view at a traced column no tiling proves), else unrolled.
+    rolled = None if epilogue is None or (sides and staged == width) else family.rolled_chunks(
+        accs, reading.columns)
+    if rolled is None:
+        for start, chunk in family.chunks(accs, reading.columns):
+            nonfinite_seen = finish(start, chunk, nonfinite_seen)
+    else:
+        count, chunk_columns = rolled
+
+        def rolled_chunk(index, seen):
+            start = pl.multiple_of(index * chunk_columns, chunk_columns)
+            return finish(start, tuple(family.read(acc, first=start, columns=chunk_columns) for acc in accs),
+                          seen)
+
+        nonfinite_seen = jax.lax.fori_loop(0, count, rolled_chunk, nonfinite_seen)
     if nonfinite is not None and seen is not None:
         seen.append(nonfinite_seen)
     elif nonfinite is not None:

@@ -16,6 +16,7 @@ import functools
 import inspect
 import itertools
 import math
+import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, Protocol
@@ -31,6 +32,7 @@ from dew.objectives.base import Objective
 
 if TYPE_CHECKING:
     from dew.data.pipeline import DeviceStep
+    from dew.state import TrainState
 
 
 class Holding[L, E](Protocol):
@@ -109,6 +111,44 @@ def _passed(module: nn.Module, passes: int, trained: int | None) -> nn.Module:
     return passed
 
 
+
+def key_words(key: jax.Array) -> tuple[int, ...]:
+    """The words of `key`'s data, read off this process's copy of it: a run's key, whole on every device it
+    lies on (a trainer's own, a placed state's `key`)."""
+    return tuple(int(word) for word in np.asarray(jax.random.key_data(key).addressable_data(0)).ravel())
+
+
+class DrawBindings:
+    """The key each state a placement or a compiled step made draws its run's pass counts under, held by the
+    state itself while it lives (`bind`, `words`): a placement binds the state it returns, a drawing step
+    the state each of its calls returns (`dew.training.compiler.DrawingStep`), so a state's descendants draw
+    as its placement bound it, whichever placement came after (row 17806: one key held for the trainer was
+    the last placement's, and one run key can name two placements' streams)."""
+
+    def __init__(self) -> None:
+        self._held: dict[int, tuple[int, ...]] = {}
+
+    def bind(self, state: TrainState, words: tuple[int, ...]) -> None:
+        """`state` drawing under `words` while it lives: its id, which no other object takes meanwhile, kept
+        until it is collected."""
+        self._held[id(state)] = words
+        weakref.finalize(state, self._held.pop, id(state), None)
+
+    def words(self, state: TrainState) -> tuple[int, ...] | None:
+        """The words `state` was bound to (`bind`), None for a state no placement or step made."""
+        return self._held.get(id(state))
+
+
+def recorded_words(record: JSON) -> tuple[int, ...] | None:
+    """The words of the key the run whose checkpoint's training record is `record` drew its pass counts
+    under (`PhasePasses.drawn_record`), which a state placed from it draws under too; None where it records
+    none (an earlier Dew's, whose run drew them under its trainer's own key, before its state's split)."""
+    match record:
+        case {"passes_key": list() as words}:
+            return tuple(listed(words, "the saved pass key", read=integer, what="a key's words"))
+        case _:
+            return None
+
 @dataclass
 class PhasePasses[L, E]:
     """The run's own objective (`base`), a pass count a phase of its data (`counts`, none where every step
@@ -127,34 +167,22 @@ class PhasePasses[L, E]:
     its step one program a count from 1 to its cap, its cap the count the objective holds, whatever phase
     its data reads (`count`), with no later phase's step of its own (`counts` none)."""
 
-    drawn_under: tuple[int, ...] | None = None
-    """The words of the key the run draws its pass counts under, where the checkpoint its fit resumes
-    recorded them (`resumed`, `drawn_record`): a resume under another key draws the counts its run drew (row
-    17696: they were drawn under the resuming trainer's key, its state's restored). None for a fit started
-    afresh, and for one resuming a checkpoint an earlier Dew wrote, whose run drew them under its trainer's
-    own key, before its state's split (`draw`)."""
-
-    def draw(self, key: jax.Array) -> Callable[[int], int] | None:
-        """The run's sampled pass count at a global position (`SampledPasses.count`) under its key's words
-        (`drawn_words`), the one draw its drawing step reads at each microbatch's position
+    def draw(self, words: tuple[int, ...]) -> Callable[[int], int] | None:
+        """The run's sampled pass count at a global position (`SampledPasses.count`) under the key `words`
+        its state draws them under (`dew.training.trainer.Trainer.passes_words`, the placement's that made
+        it), the one draw its drawing step reads at each microbatch's position
         (`dew.training.compiler.DrawingStep`) and a rollout at each of its batches'
         (`dew.training.rollout.PassDrawing`); None where the run draws none."""
         if self.sampled is None:
             return None
-        return functools.partial(self.sampled.count, self.drawn_words(key))
+        return functools.partial(self.sampled.count, words)
 
-    def drawn_words(self, key: jax.Array) -> tuple[int, ...]:
-        """The words of the key the run's pass counts draw under: those its resumed checkpoint recorded
-        (`drawn_under`), else `key`'s, its trainer's own."""
-        if self.drawn_under is not None:
-            return self.drawn_under
-        return tuple(int(word) for word in np.asarray(jax.random.key_data(key)).ravel())
+    def drawn_record(self, words: tuple[int, ...]) -> dict[str, JSON]:
+        """What a checkpoint records of the key `words` its state's pass counts draw under, which a resume
+        adopts (`recorded_words`) and compares with nothing, the counts its run drew its own; none where the
+        run draws none."""
+        return {} if self.sampled is None else {"passes_key": list(words)}
 
-    def drawn_record(self, key: jax.Array) -> dict[str, JSON]:
-        """What a checkpoint records of the key its run's pass counts draw under (`drawn_words` of its
-        trainer's `key`), which a resume adopts (`resumed`) and compares with nothing, the counts its run
-        drew its own; none where the run draws none."""
-        return {} if self.sampled is None else {"passes_key": list(self.drawn_words(key))}
     trained: frozenset[int] = frozenset()
     """The phases the fit's state was trained in, by index, where the run fixes their counts: as its fit
     starts (`began`), none for a fresh state, those the checkpoint it resumes recorded (`resumed`), every one
@@ -349,30 +377,15 @@ class PhasePasses[L, E]:
 
     def began(self, *, handed: bool) -> None:
         """Starts a fit's phases trained (`trained`): every phase for a state it was `handed`, none
-        otherwise, which a resume's checkpoint then adds to (`resumed`); and its pass counts drawn under its
-        trainer's key (`drawn_under`), which a resume's checkpoint may replace."""
+        otherwise, which a resume's checkpoint then adds to (`resumed`)."""
         self.trained = frozenset(range(len(self.counts))) if handed else frozenset()
-        self.drawn_under = None
 
     def resumed(self, record: JSON) -> None:
         """Holds the phases the checkpoint a run resumes recorded passes of (its `training_record`; an older
-        checkpoint's full list, or a prefix, each of its phases) as trained (`trained`), and draws its pass
-        counts as it drew them (`keyed`)."""
+        checkpoint's full list, or a prefix, each of its phases) as trained (`trained`)."""
         match record:
             case {"phase_passes": list() as counts}:
                 self.trained |= {index for index, count in enumerate(counts) if count is not None}
-        self.keyed(record)
-
-    def keyed(self, record: JSON | None) -> None:
-        """Draws the run's pass counts under the key `record`, the training record of the checkpoint its state
-        is placed from, recorded them drawn under (`drawn_record`), or under its trainer's own where it
-        records none (an earlier Dew's) or none is given (a state placed afresh): each placement binds its
-        own, never the last one's (row 17696's review)."""
-        match record:
-            case {"passes_key": list() as words}:
-                self.drawn_under = listed(words, "the saved pass key", read=integer, what="a key's words")
-            case _:
-                self.drawn_under = None
 
     def key(self, signature: Hashable) -> Hashable:
         """The compiled step's key for a batch's `signature`: with what it runs beside it (`program`), one
@@ -414,6 +427,16 @@ class PhasePasses[L, E]:
         modules it was taken with; nothing where the step runs the objective's own."""
         if self.current is not None:
             self.run(objective, self.current)
+
+    def bound(self, objective: Objective[L, E], *holders: Holding[L, E]) -> None:
+        """`objective` the run's own from now on (`base`), each of `holders`' too, the copies of the one
+        before it at a count let go (`built`): a resume's (`dew.training.restoring.admit_checkpoint`, the
+        objective its step continues by, `Objective.resumed`), or the trainer's own again as a fit starts
+        afresh, so a fit binds one no other fit, nor the objective its trainer was handed, holds."""
+        if objective is not self.base:
+            self.base, self.built = objective, {}
+        for holder in holders:
+            holder.objective = objective
 
     @contextlib.contextmanager
     def scoped(self, *holders: Holding[L, E]) -> Iterator[None]:

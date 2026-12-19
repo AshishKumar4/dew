@@ -15,7 +15,7 @@ from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact, assert_within_roundings
 from test_gemm_template import ROW_SUMMED, biased, doubled, scaled_rows
 
-from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
+from dew.nn.kernels import gemm, gemm_route, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -257,10 +257,10 @@ def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_i
                      tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))])
 
 
-def _nvfp4_chain_up():
+def _nvfp4_chain_up(*, declared: bool = True):
     from test_gemm_nvfp4_chain import _finished_up_projection
 
-    return _finished_up_projection()
+    return _finished_up_projection(declared=declared)
 
 
 def _mx_gradient():
@@ -600,17 +600,11 @@ def _pulled_sides():
     form (`gemm._prologue_pulled`): each side staged a read-out chunk at a time (row 16796)."""
     rows, depth, width, experts = 196608, 2048, 512, 256
 
-    def pulled(acc, gate, up):
-        d = acc.astype(jnp.bfloat16).astype(jnp.float32)
-        g, u = gate.astype(jnp.float32), up.astype(jnp.float32)
-        s = jax.nn.sigmoid(g)
-        return (d * u * s * (1 + g * (1 - s))).astype(jnp.bfloat16), (d * g * s).astype(jnp.bfloat16)
-
     def step(dy, down, gate, up):
         sizes = jnp.full((experts,), rows // experts, jnp.int32)
         sides = tuple(Side(side, ("rows", "columns")) for side in (gate, up))
         return gemm.gemm(dy, down, sizes, transpose_rhs=True, out_dtype=jnp.bfloat16,
-                         out_dtypes=(jnp.bfloat16,) * 2, epilogue=Hook(pulled, sides))
+                         out_dtypes=(jnp.bfloat16,) * 2, epilogue=Hook(_swiglu_pulled, sides))
 
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     return step, (shaped((rows, depth)), shaped((experts, width, depth)), *(shaped((rows, width)),) * 2)
@@ -1003,24 +997,16 @@ def _combined_pulled():
 
 
 @COMPILES_ON_CPU
-def test_a_b300s_adapted_shift_takes_the_template_where_its_sides_fit_and_xla_past_them():
-    """A B300's adapted anchored read's shift (`_adapted_shift`, row 17674), its launch chosen by default: of
-    six sources, one tcgen05 launch of its second product, its column-local epilogue read out 32 columns at
-    a time (`hooks.read_out`), its sources' tiles within a consumer's registers (`COMPILED`'s case compiles
-    it spill-free); of seventeen, its sides past the B300's shared memory and a consumer's registers at
-    every tile, XLA's arithmetic of the same shift, no refusal raised."""
-    for sources, taken in ((6, True), (17, False)):
-        shifted, shapes = _adapted_shift(sources, named=False)
-        with generation.assumed("sm103"), tuning.seen() as launches:
-            jax.eval_shape(shifted, *shapes)
-        hooked = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
-                  and each.arguments.arguments["hooks"].epilogue is not None]
-        if taken:
-            [config] = hooked
-            assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
-            assert config.staging is not None and config.staging[0] == 32, config
-        else:
-            assert not hooked, (sources, launches)
+def test_a_b300s_adapted_shift_takes_the_template_by_default():
+    """A B300's adapted anchored read's shift of six sources (`_adapted_shift`, row 17674), its launch chosen
+    by default: one tcgen05 launch of its second product through its epilogue (`COMPILED`'s case compiles
+    it spill-free; seventeen sources' arithmetic the residual reads' parity flow's)."""
+    shifted, shapes = _adapted_shift(6, named=False)
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        jax.eval_shape(shifted, *shapes)
+    [config] = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+                and each.arguments.arguments["hooks"].epilogue is not None]
+    assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
 
 
 @COMPILES_ON_CPU
@@ -1133,6 +1119,21 @@ def _exact_fp8(tile):
                      jax.ShapeDtypeStruct((1, 9216, 2560), jnp.float8_e4m3fn))
 
 
+
+def _gathered_pair_gradients():
+    """A B300 mixture's gate and up kernel gradients (`gemm_route.kernel_gradients_beside`: 32768 tokens of
+    2048 routed to 262144 rows over 256 experts, each projection 512 wide) in one launch at the tile it
+    derives, its cotangents side by side and its rows read at their table once for both (row 17768)."""
+    def gradients(tokens, table, sizes, d_gate, d_up):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm_route.kernel_gradients_beside(tokens, (d_gate, d_up), sizes, table,
+                                                      out_dtype=jnp.bfloat16, precision=None,
+                                                      interpret_on_cpu=False)
+
+    bf16, i32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype) for dtype in (jnp.bfloat16, jnp.int32))
+    return gradients, (bf16((32768, 2048)), i32((262144,)), i32((256,)), bf16((262144, 512)),
+                       bf16((262144, 512)))
+
 COMPILED = {
     "gated mlp, one CTA": ("sm100", lambda: _gated_product(dataclasses.replace(TILE, block_n=64))),
     "gated mlp, pair": ("sm100", lambda: _gated_product(dataclasses.replace(PAIRED, block_n=64))),
@@ -1142,13 +1143,19 @@ COMPILED = {
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
     "dense, claimed, B200": ("sm100", lambda: _claimed_product(4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
+    "delayed nvfp4 up projection, plain activation": ("sm100", lambda: _nvfp4_chain_up(declared=False)),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
     "column-local kernel gradient read out narrow, B300": ("sm103", _column_local_gradient),
+    "gathered gate and up kernel gradients side by side, B300": ("sm103", _gathered_pair_gradients),
     "mxfp8 projection, pair": ("sm100", _mxfp8_pair),
     "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
     "four streams' read, B200": ("sm100", lambda: _streams_read()),
+    "an epilogue's three chunks rolled, B200": ("sm100", lambda: _rolled_product(
+        tiling.Tiles(128, 192, 64, 2, 1, family='tcgen05'), 192)),
+    "an epilogue's three chunks rolled, B300": ("sm103", lambda: _rolled_product(
+        tiling.Tiles(128, 192, 64, 2, 1, family='tcgen05'), 192)),
     "row partials summed, B200": ("sm100", _row_partials),
     "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
     "gated pullback's sides by chunks, B200": ("sm100", _pulled_sides),
@@ -1167,7 +1174,8 @@ COMPILED = {
 projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B attention's q, k and v
 side by side on the pair, each step's block the column tile's own matrix's (`PairedRing.load` of a chosen
 source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel gradient's scale tiles streamed beside
-its rings, a kernel gradient's column-local epilogue at its narrowed read-out (row 17765); an MXFP8
+its rings, a kernel gradient's column-local epilogue at its narrowed read-out (row 17765), a mixture's gate
+and up kernel gradients side by side over its rows gathered once (row 17768); an MXFP8
 projection at its derived tile, the pair's, its scales copied to both CTAs' tensor memory
 by the leader (row 16506); a hyper-connection's four streams read by its gates' product's epilogue, each
 stream a run of one side, at its derived tile (row 16710); a dense product's rows' partial sums stored a
@@ -1282,6 +1290,47 @@ PULLBACK_TILES = (dataclasses.replace(PAIRED, stages=3), tiling.Tiles(128, 64, 6
                   tiling.Tiles(128, 128, 64, 3, 4, warpgroups=2, family='mma.sync.fed'))
 """The tiles a mixture's gated pullback launch is weighed at on a B300: the pair's and one CTA's tcgen05 tiles
 the stated tiles' register model took, and mma.sync's two consumers its derivation took beside them."""
+
+
+def test_a_b300s_plain_two_sided_epilogue_reads_its_tile_out_a_chunk_at_a_time():
+    """A mixture's down projection's input gradient through a plain hook of two side tiles and two outputs
+    (`_pulled_sides`: no `ColumnLocal` declared) on a B300: its launch binds the epilogue column-local, as its
+    whole program's cell of a row and a column computes it (`locality.bound`), and derives a tile that reads
+    its accumulator and each side's same columns out a chunk at a time, where its sides staged whole spilled
+    a one-CTA 128 x 64 tile's registers and stepped the launch down to mma.sync (row 17762)."""
+    from dew.nn.kernels.templates.gemm.hooks import column_local
+
+    step, shapes = _pulled_sides()
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.eval_shape(step, *shapes)
+    launches = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    hooks = [each.arguments.arguments["hooks"] for each in launches]
+    assert launches and all(column_local(each.epilogue) for each in hooks), hooks
+    tiles = {each.config for each in launches}
+    assert all(isinstance(tile, tiling.Tiles) and tile.family.startswith("tcgen05") and tile.staging
+               for tile in tiles), tiles
+
+
+def test_a_b200s_nvfp4_up_projections_codec_reads_its_plain_activation_column_local_as_proven():
+    """A gated MLP's NVFP4 up projection on a B200 (`_nvfp4_chain_up`: SwiGLU of its gate's rounded product
+    then quantization, `quantized.QuantizedRows`) of a plain activation, its SwiGLU undeclared: its launch
+    binds the codec column-local, its activation's whole program restricted to a cell of a row and a column
+    (`locality.proven`), as the declared SwiGLU's is, and reads its tile out by whole blocks a chunk at a
+    time at the declared one's tile, where read out at its issuer's own width it spilled
+    (`pricing.hook_stagings`; its compile beside the declared one's, `COMPILED`; row 17762's review)."""
+    from dew.nn.kernels.templates.gemm.hooks import column_local
+
+    def hooked(*, declared: bool) -> list:
+        product, shapes = _nvfp4_chain_up(declared=declared)
+        with generation.assumed("sm100"), tuning.seen() as seen:
+            jax.eval_shape(product, *shapes)
+        return [each for each in seen if getattr(each.arguments.arguments.get("hooks"), "epilogue", None)]
+
+    plain, declared = hooked(declared=False), hooked(declared=True)
+    assert plain and all(column_local(each.arguments.arguments["hooks"].epilogue) for each in plain)
+    tiles = {each.config for each in plain}
+    assert all(isinstance(tile, tiling.Tiles) and tile.staging for tile in tiles), tiles
+    assert tiles == {each.config for each in declared}, (tiles, {each.config for each in declared})
 
 
 @COMPILES_ON_CPU
@@ -1572,6 +1621,80 @@ def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_pl
     with generation.assumed("sm100"):
         assert_as_exact(jax.jit(launched), jax.jit(plain()), draw,
                         "a gated MLP read out 32 columns at a time", seeds=SEEDS, truth_fn=plain(truth=True))
+
+
+def _swiglu_pulled(acc, gate, up, wide=jnp.float32):
+    """A SwiGLU's pullback through the product's rows' cotangent `acc` (rounded to bf16 first, as its stored
+    product is), its gate's and up's cotangents in bf16 (`_pulled_sides`' form), computed in `wide`."""
+    d = acc.astype(jnp.bfloat16).astype(wide)
+    g, u = gate.astype(wide), up.astype(wide)
+    s = jax.nn.sigmoid(g)
+    return (d * u * s * (1 + g * (1 - s))).astype(jnp.bfloat16), (d * g * s).astype(jnp.bfloat16)
+
+
+def _gate_pulled(acc, gate, wide=None):
+    """A gated product's pullback through its rows' cotangent `acc` beside its gate's side tile: its two
+    cotangents in bf16, `acc` rounded to bf16 first as its stored product is, computed in fp32; with `wide`
+    (a float64 truth's), its formula in `wide` throughout, no rounding."""
+    rounded = wide is None
+    wide = jnp.float32 if rounded else wide
+    d = (acc.astype(jnp.bfloat16) if rounded else acc).astype(wide)
+    s = jax.nn.sigmoid(gate.astype(wide))
+    out = jnp.bfloat16 if rounded else wide
+    return (d * s).astype(out), (d * (1 - s)).astype(out)
+
+
+def _rolled_product(tile, width: int, *, interpret: bool = False):
+    """A grouped product of 256 rows of 128 by a `width`-wide matrix on tcgen05 at `tile`, its epilogue a
+    gated pullback of one side tile and two outputs (`_gate_pulled`), copied a read-out chunk at a time: the
+    function and its operands' shapes."""
+    sizes = jnp.asarray([256], jnp.int32)
+
+    def run(x, w, gate):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,) * 2,
+                             epilogue=Hook(_gate_pulled, (Side(gate, ("rows", "columns")),)),
+                             interpret_on_cpu=interpret)
+
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    return run, (shaped((256, 128)), shaped((1, 128, width)), shaped((256, width)))
+
+
+@pytest.mark.parametrize("width", [128, 192], ids=["two chunks", "three chunks"])
+def test_a_tcgen05_epilogues_chunks_run_in_a_loop_as_one_chunks_program(width):
+    """A tcgen05 launch's epilogue of a side tile and two outputs (a gated product's pullback) read out of a
+    `width`-column tile a 64-column chunk at a time, its side copied as each chunk is read: its chunks run in
+    a loop (`Issuer.rolled_chunks`), its kernel holding one chunk's program, as a 64-column tile's does,
+    where unrolled it held each chunk's (a B300's gated pullback, 11K instructions so, stalled on fetching
+    them ten times as long as it issued: row 17762); three chunks over two store buffers each wait their own
+    place's count (`stores.buffer_waits`: 0, 2 and 1); interpreted on a B200, as exact as its program against
+    float64 (check 1)."""
+    from dew.nn import programs
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(1, 128, width)) / 16, jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(256, width)), jnp.bfloat16))
+
+    def plain(*, truth: bool = False):
+        def run(x, w, gate):
+            wide = jnp.float64 if truth else jnp.float32
+            return _gate_pulled(jnp.dot(x.astype(wide), w[0].astype(wide)), gate, wide if truth else None)
+        return run
+
+    def logistics(tile) -> int:
+        run, _ = _rolled_product(tile, width, interpret=True)
+        closed = jax.make_jaxpr(run)(*draw(0))
+        return sum(eqn.primitive is jax.lax.logistic_p for eqn in programs.equations(closed.jaxpr))
+
+    tile = tiling.Tiles(128, width, 64, 2, 1, family='tcgen05')
+    with generation.assumed("sm100"):
+        rolled, one = logistics(tile), logistics(dataclasses.replace(tile, block_n=64))
+        assert rolled == one > 0, (rolled, one)
+        launched, _ = _rolled_product(tile, width, interpret=True)
+        assert_as_exact(jax.jit(launched), jax.jit(plain()), draw, "an epilogue's chunks in a loop",
+                        seeds=SEEDS, truth_fn=plain(truth=True))
 
 
 @COMPILES_ON_CPU

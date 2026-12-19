@@ -459,6 +459,7 @@ class ClockedDict(TypedDict):
     store: tuple[float, float] | None
     store_reduce: tuple[float, float] | None
     gather: tuple[float, float] | None
+    tmem_load: tuple[float, float] | None
 
 class ClockedLike(Protocol):
     @property
@@ -481,6 +482,8 @@ class ClockedLike(Protocol):
     def store_reduce(self) -> tuple[float, float] | None: ...
     @property
     def gather(self) -> tuple[float, float] | None: ...
+    @property
+    def tmem_load(self) -> tuple[float, float] | None: ...
 
 class Architecture:
     issuers: tuple[str, ...]
@@ -1141,8 +1144,12 @@ class RimeCompiledRuleset:
 
 class SchemaIdsDict(TypedDict):
     ctors: dict[str, int]
+    ctor_sorts: dict[str, str]
     funcs: dict[str, int]
     rels: dict[str, int]
+    node_tags: dict[str, int]
+    seed_tags: dict[str, int]
+    dag_tags: dict[str, int]
 
 class CheckedDagDict(TypedDict):
     root: int

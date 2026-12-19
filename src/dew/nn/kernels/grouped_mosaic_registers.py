@@ -49,7 +49,7 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
     from .grouped_mosaic import _stored_dtypes
     from .templates import across, resources, stores, swizzling
     from .templates.gemm import pricing, quantized
-    from .templates.gemm.hooks import column_local
+    from .templates.gemm.hooks import local_unit
 
     dtype = ba.arguments['tokens'].dtype
     family = template.launch_family(ba, config, target)
@@ -65,7 +65,7 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
     native = family.chunk_columns(columns)
     read = pricing.read_out_columns(family, columns, config.staging,
                                     quantized.forms_of(hooks.out_forms, stored),
-                                    local=hooks.epilogue is not None and column_local(hooks.after()))
+                                    local=None if hooks.epilogue is None else local_unit(hooks.after()))
     held_columns = min(native, read) if _reads_out_narrow(family, columns) else native
     plain = resources.tile_registers(family, config.sharing, block, dtype,
                                      accumulator_columns=held_columns, stored=stored,

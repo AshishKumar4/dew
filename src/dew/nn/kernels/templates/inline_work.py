@@ -603,7 +603,7 @@ _PTX_FREE = ("mov.", "bar.", "barrier.", "fence.", "membar.", "elect.", "vote.",
              "activemask.", "mbarrier.", "cp.async.commit_group", "cp.async.wait_group", "cp.async.wait_all",
              "cp.async.mbarrier")
 _PTX_INTEGER = ("lop3.", "shf.", "prmt.", "and.", "or.", "xor.", "not.", "shl.", "shr.", "bfe.", "bfi.",
-                "add.", "sub.", "min.", "max.", "abs.", "neg.")
+                "add.", "sub.", "min.", "max.", "abs.", "neg.", "popc.", "bfind.")
 _PTX_MULTIPLY = ("mul.", "mad.")
 
 
@@ -615,7 +615,7 @@ class Assembled(NamedTuple):
     reads: bool
 
 
-_PTX_READS = ("ld.", "atom.", "shfl.", "redux.")
+_PTX_READS = ("ld.", "atom.", "shfl.", "redux.", "match.")
 """PTX instructions returning runtime data: a load's word, an atomic's old one, another lane's, a warp's
 reduction."""
 
@@ -722,6 +722,9 @@ def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = 
         if not words or words[0].startswith(".") or words[0].startswith(_PTX_FREE):
             continue
         reads = reads or words[0].startswith(_PTX_READS)
+        if words[0].startswith(("atom.", "red.")) and ".shared" in words[0]:
+            work = work + Work(shared_bytes=_ptx_bytes(words[0]) * moving)
+            continue
         if guard is not None and words[0].startswith(("ld.", "st.", "atom.", "red.", "cp.async.")):
             raise Uncounted(f"a memory instruction under a guard of unknown lanes ({guard}): {words[0]}")
         if words[0].startswith(("atom.", "red.")) and ".global" in words[0]:
@@ -752,9 +755,9 @@ def _instruction(words: list[str], issued: float, moving: float) -> Work:
     mnemonic = words[0]
     elements = 2 if "x2" in mnemonic else 1
     floating = any(kind in mnemonic for kind in ("f32", "f16", "bf16", "f64"))
-    if mnemonic.startswith(("shfl.", "redux.")):
-        # A lane exchange (`across.uniform`'s `shfl.sync.idx`) or a warp's hardware reduction (`redux.sync`):
-        # one instruction on every lane of its warps.
+    if mnemonic.startswith(("shfl.", "redux.", "match.")):
+        # A lane exchange (`across.uniform`'s `shfl.sync.idx`), a warp's hardware reduction (`redux.sync`) or
+        # a warp-wide value match (`match.any.sync`): one instruction on every lane of its warps.
         return Work(shuffles=issued)
     if mnemonic.startswith(("setp.", "selp.")):
         # A compare's or a select's one issue: FSETP or FSEL on the fp32 lanes, ISETP or SEL on the ALU.

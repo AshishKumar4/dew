@@ -18,7 +18,7 @@ from dew.telemetry.instrumentation import LAUNCH
 from . import generation
 from .grouped_launch import _GroupedLaunch
 from .templates.axes import GROUPS
-from .templates.gemm import tiling
+from .templates.gemm import shares_matrix, tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 
 
@@ -92,9 +92,10 @@ class _Cutlass(_GroupedLaunch[tiling.Tiles]):
         """Whether its kernels take the call wherever dew_cutlass holds them (`eligible` adds the installed
         library's generations): bf16 operands, bf16 or fp32 out, int32 sizes, every extent a multiple of 8
         elements (16-byte aligned rows of every operand and output, as its TMA copies and each group's
-        pointers need), no epilogue or exact sums, compiled (no interpreter). A stack's layer it reads as a
-        slice of its matrices, and rows a prologue forms (its sides by row or depth, none by group) as XLA
-        forms them before the call (`_formed`)."""
+        pointers need), no epilogue or exact sums, compiled (no interpreter), a matrix a group (none shared,
+        `shares_matrix`: its groups' pointers each their own matrix's). A stack's layer it reads as a slice of
+        its matrices, and rows a prologue forms (its sides by row or depth, none by group) as XLA forms them
+        before the call (`_formed`)."""
         hooks = ba.arguments['hooks']
         operands = [value for name, value in ba.arguments.items()
                     if name in ('tokens', 'kernel', 'cotangent')]
@@ -105,6 +106,9 @@ class _Cutlass(_GroupedLaunch[tiling.Tiles]):
                 and hooks.epilogue is None and hooks.out_dtypes is None and not hooks.out_forms
                 and not any(GROUPS in axes for axes in hooks.prologue_axes)
                 and not ba.arguments.get('exact_sums')
+                and not ('kernel' in ba.arguments and shares_matrix(
+                    ba.arguments['kernel'].shape[0], ba.arguments['sizes'].shape[0],
+                    stacked=ba.arguments.get('first') is not None))
                 and not ba.arguments['interpret'])
 
     def derived(self, ba, target) -> tiling.Tiles | None:

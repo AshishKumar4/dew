@@ -495,11 +495,7 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     route a caller's own selection of this call found unreported (a reverse pass's one launch for several
     products, `gemm_route._one_launch`): taken and reported as it is, the call selected once (row 8735)."""
     case = grouped_case(launches, arguments, options, product=product, whole=whole)
-    # A caller's route is taken as it found it unless it names a launch its operands' placement refuses
-    # (`whole`; a preview of their shapes alone, row 13724): the call is then selected again as it lies.
-    if selected is None or (not whole and selected.kernel not in ('xla', APART.name)) or (
-            selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
-        selected = selection.decided(GROUPED, case)
+    selected = _chosen(case, whole=whole, selected=selected)
     finish = None
     if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
         selected, finish = _output_launch(case.call, selected, arguments, options)
@@ -525,6 +521,28 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
         return XLA if untiled else None
     implementation, bound = case.call.bound[route.kernel]
     return functools.partial(implementation, *bound.args, **bound.kwargs)
+
+
+def _chosen(case: GroupedCase, *, whole: bool, selected: generation.Route | None) -> generation.Route:
+    """`launched`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it found
+    it unless it names a launch its operands' placement refuses (`whole`; a preview of their shapes alone,
+    row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
+    if selected is None or (not whole and selected.kernel not in ('xla', APART.name)) or (
+            selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
+        return selection.decided(GROUPED, case)
+    return selected
+
+
+def takes_launch(launches, arguments, options, *, product: Product, whole: bool,
+                 selected: generation.Route | None = None) -> bool:
+    """Whether `launched` runs the call on a template's own launch, its epilogue in it (never apart, XLA's
+    program or an epilogue handed off whole), decided as `launched` decides it but unreported: nothing
+    published, weighed or bound, so a caller's admission before it runs (a hooked call's,
+    `gemm_route.kernel_gradients_beside`) counts no launch the call never makes."""
+    case = grouped_case(launches, arguments, options, product=product, whole=whole)
+    chosen = _chosen(case, whole=whole, selected=selected)
+    handed = chosen.kernel == MosaicGmm.name and _hands_off(case.call)
+    return chosen.kernel in case.call.bound and not handed
 
 
 class Weighed(NamedTuple):
@@ -601,13 +619,9 @@ def weighed() -> Iterator[list[tuple[base.Call, str]]]:
     (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s), whether or not they are
     built: a collection JAX keys every trace on by its identity (`dew._cache.KERNEL_BOUND`), a held one's too,
     so the block traces each afresh and reads its own trace's calls."""
-    bound = _Bound()
-    with _cache.KERNEL_BOUND(bound):
-        try:
-            yield bound.found
-        finally:
-            # The collection a cached trace's key keeps past the block holds none of its calls' operands.
-            bound.found = []
+    # The collection a cached trace's key keeps past the block holds none of its calls' operands.
+    with _cache.bound_into(_Bound()) as found:
+        yield found
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),

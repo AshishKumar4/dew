@@ -7,6 +7,7 @@ import math
 from collections.abc import Sequence
 
 import jax
+import numpy as np
 from jax import lax, numpy as jnp
 from jax.core import Tracer
 
@@ -228,6 +229,56 @@ def as_groups(matrix: jax.Array) -> jax.Array:
 
         return bodies.settled_view(matrix[None], matrix)
     return matrix if matrix.ndim == 3 else matrix.reshape(grouped_shape(matrix.shape))
+
+
+def shares_matrix(matrices: int, groups: int, *, stacked: bool = False) -> bool:
+    """Whether a grouped call's groups all read its one matrix (`matrices` as `as_groups` holds them, one;
+    several `groups`): its groups an epilogue's coordinates alone (a batch row's columns beside a product of
+    every row by one weight, `adapted_read.shifted`), its matrix read once a tile as any group's, its kernel
+    gradient one sum over the routed rows (`routed_group`), never a matrix a group. A stack's layer read from
+    its first matrix (`stacked`) never: a layer of one matrix every group shares is that matrix's call
+    (`gemm.gemm` takes it so), each launch, price and pullback reading the one geometry its shape states."""
+    return not stacked and matrices == 1 and groups > 1
+
+
+def routed_group(group_sizes: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
+    """One group of every row `group_sizes` routes, on the host where they are: a call whose groups share one
+    matrix as its products take it (`shares_matrix`), rows past the routed ones none of it."""
+    if isinstance(group_sizes, np.ndarray):
+        return np.sum(group_sizes, keepdims=True, dtype=np.int32)
+    return jnp.sum(group_sizes, keepdims=True, dtype=jnp.int32)
+
+
+def layer_matrices(rhs, paired, group_sizes, layer) -> tuple:
+    """A grouped call's matrix and its pair's as its launches read them, and its stack's `layer` left: a
+    stack's layer (`gemm.gemm`'s `[layers, matrices, depth, width]` at `layer`) of one matrix its groups all
+    share (`shares_matrix`) that matrix's call (a slice of one matrix, its gradient the stack's at the layer,
+    zero at every other), no layer left, so every launch, price and pullback reads its geometry from its
+    operand, none a next layer's matrix for its next group; every other call as it is. Refused where a
+    stack's layer holds fewer matrices than its groups (they read its first, one each, the rest unread) or a
+    bank's are not one a group, and are not one matrix its groups share, as XLA's product is."""
+    if group_sizes is None:
+        return rhs, paired, layer
+    held, groups = rhs.shape[1] if layer is not None else grouped_shape(rhs.shape)[0], group_sizes.shape[0]
+    if (held < groups if layer is not None else held != groups) and not shares_matrix(held, groups):
+        raise ValueError(f"a grouped call of {groups} groups reads a matrix a group or one they share, not "
+                         f"{held}")
+    if layer is None or not shares_matrix(held, groups):
+        return rhs, paired, layer
+    layers = (None if matrix is None else lax.dynamic_index_in_dim(matrix, layer, 0, keepdims=False)
+              for matrix in (rhs, paired))
+    return (*layers, None)
+
+
+def gradient_groups(matrix, group_sizes, plain: dict) -> tuple:
+    """The groups a kernel gradient of `matrix` sums over and whether its groups share it (`shares_matrix`, a
+    stack's layer never: `layer_matrices`): none a dense call's (`plain['dense']`), one of the routed rows
+    where they share it, else the call's."""
+    if plain['dense']:
+        return None, False
+    if shares_matrix(matrix.shape[0], group_sizes.shape[0], stacked=plain['first'] is not None):
+        return routed_group(group_sizes), True
+    return group_sizes, False
 
 
 def grouped_shape(shape: tuple[int, ...]) -> tuple[int, ...]:

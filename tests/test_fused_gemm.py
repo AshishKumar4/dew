@@ -147,7 +147,9 @@ def test_a_dense_launch_is_priced_and_routed_on_a_compile_only_gpu():
     with generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0]):
         seconds = fused_gemm.launch_seconds(4096, 1024, 2048, bf16, None, paired=False, epilogue=None,
                                             out_dtypes=(bf16,), target=generation.gpu_target())
-        gemm_route.side_by_side(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None, whole=True)
+        candidate = gemm_route.beside(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None,
+                                      whole=True)
+        gemm_route.side_by_side(candidate)
     assert seconds is not None and seconds > 0, seconds
 
 

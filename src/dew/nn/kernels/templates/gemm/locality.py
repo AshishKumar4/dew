@@ -436,6 +436,18 @@ def _program(hook):
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
 
 
+def proven(rule) -> int | None:
+    """The columns `rule`, a hook's whole program restricted to a fragment (`RowProgram`, a dense one's
+    `DenseProgram`), computes on its own in whole multiples of where it computes each cell of a row and its
+    unit of columns alone (`RowProgram.cell`): its unit, None where no cell restricts. At one column any slice
+    of a tile's columns computes its own, column-local by proof as a declared hook is (`hooks.ColumnLocal`);
+    at an output form's blocks (`quantized.Form`'s sums of three, 24 or 32 columns) a slice of whole blocks
+    does, a launch's read-out chunked only at multiples of them (`hooks.local_unit`, `pricing.hook_stagings`):
+    a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`)."""
+    row = rule.row if isinstance(rule, DenseProgram) else rule
+    return row.unit if isinstance(row, RowProgram) and row.cell is not None else None
+
+
 def tile_callable(hook) -> bool:
     """Whether `hook`, as a launch holds it (`tuning.Prepared`'s), may be called at a tile's shape: Dew's own
     restriction of a whole program (`_program`), or a hook its maker declares local (`_declared_local`) and
@@ -742,9 +754,13 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 if recipe is not None:
                     return tuning.prepared_as(recipe)
             rule = RowProgram(hook, tuple(inputs), tuple(axes), unit)
+            # Column-local as declared, or an epilogue's at the unit its restriction proves (`proven`); a
+            # prologue's pullback reads its declaration alone (`gemm_route._pulled_launch`).
+            local = 1 if column_local(hook) else proven(rule) if name == 'epilogue' else None
             if ba.get('dense'):
                 rule = DenseProgram(rule)
-            return tuning.prepared_as(ColumnLocal(rule, rows_local=True) if column_local(hook) else rule)
+            held = rule if local is None else ColumnLocal(rule, rows_local=True, unit=local)
+            return tuning.prepared_as(held)
         return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
 
     before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)
@@ -755,17 +771,43 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         # program stores it.
         kernel = 'kernel' in ba
         extent = routed if kernel else ba['tokens'].shape[-1] // hooks.ranges
-        width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if kernel else ba['cotangent'].shape[-1]
+        first, *beside = (each.shape[-2 if ba.get('trans_rhs') else -1] if kernel else each.shape[-1]
+                          for each in (ba['kernel' if kernel else 'cotangent'], *(ba.get('beside') or ())))
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))
-        after = bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit)
-        if not ba.get('dense') and not _restricts_whole(after):
+        after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
+        # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
+        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding is the
+        # first's (a hook declared local, bound as it is at every width), sideless; another width's own
+        # domain binds another program, which no launch shares, so none runs it.
+        if set(beside) - {first} and (ba.get('epilogue_operands') or any(
+                bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit) is not after
+                for width in set(beside) - {first})):
+            after, handed = None, hooks.epilogue
+        elif not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
             after, handed = None, hooks.epilogue
     return dataclasses.replace(
         hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
         if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
+
+
+def cell_computed(epilogue) -> bool:
+    """Whether an epilogue as bound (`bound`) computes each cell of its output from that cell's values alone,
+    so it runs alike on any columns of the domain it was bound on (a map over each device's columns,
+    `gemm_route.columns_mapped`): a hook its maker declares local, or a restriction with a cell
+    (`RowProgram.cell`, a dense program's row program's), a quantizer's by its activation's; never a dense
+    program that needs its rows whole, nor a user's hook unbound."""
+    from .quantized import QuantizedRows
+
+    rule = _program(epilogue)
+    if rule is None:
+        return _declared_local(epilogue)
+    if isinstance(rule, QuantizedRows):
+        rule = rule.activation
+    rule = rule.row if isinstance(rule, DenseProgram) else rule
+    return not isinstance(rule, RowProgram) or rule.cell is not None
 
 
 def _restricts_whole(epilogue) -> bool:
