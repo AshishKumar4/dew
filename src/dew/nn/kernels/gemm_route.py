@@ -107,6 +107,42 @@ def _mosaic_route(call: tuple, product, whole: bool,
     return route
 
 
+def beside_pays(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *, whole: bool) -> bool:
+    """Whether `rows` by `matrices` side by side (`side_by_side`'s launch, each matrix padded to its own whole
+    column tiles, `MosaicGmm._priced`) price no slower than one product of them concatenated (their widths
+    together, padded once) and its output split into each one's, read and written apart: the choice of a
+    caller whose alternative is that concatenation (`joined.concatenated_dense`), each launch's walk at the
+    tile it derives (`derived_seconds`); side by side where either prices nothing (a target stating no rate).
+    A B300 site's rank of 320 beside its 4-wide inject over 32768 rows of 8192 prices 198 us so, 169 us
+    concatenated."""
+    target = generation.gpu_target()
+    grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
+    dtypes = (jnp.dtype(out_dtype),) * len(matrices)
+    call, product = _gemm_call(rows, grouped[0], DENSE_SIZES, None, (), (), None, (), (), dtypes,
+                               several=True, transpose_rhs=False, interpret=False, precision=precision,
+                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=(),
+                               beside=grouped[1:])
+    beside = _mosaic_seconds(grouped_matmul.grouped_case(*call, product=product, whole=whole), target)
+    width = sum(matrix.shape[-1] for matrix in grouped)
+    joined = jax.ShapeDtypeStruct((1, grouped[0].shape[1], width), grouped[0].dtype)
+    call, product = _gemm_call(rows, joined, DENSE_SIZES, None, (), (), None, (), (), (jnp.dtype(out_dtype),),
+                               several=False, transpose_rhs=False, interpret=False, precision=precision,
+                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=())
+    concatenated = _mosaic_seconds(grouped_matmul.grouped_case(*call, product=product, whole=whole), target)
+    if beside is None or concatenated is None or not target.memory_rate:
+        return True
+    split = 2 * rows.shape[0] * width * jnp.dtype(out_dtype).itemsize / target.memory_rate
+    return beside <= concatenated + split + (target.launch_seconds or 0.0)
+
+
+def _mosaic_seconds(case, target) -> float | None:
+    """The seconds Mosaic GPU's launch of `case` walks at the tile it derives (`MosaicGmm.derived_seconds`),
+    None where it derives none or the target states no rate."""
+    implementation, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
+    assert isinstance(implementation, grouped_matmul.MosaicGmm)  # the call binds Mosaic GPU's launch by name
+    return implementation.derived_seconds(bound, target)
+
+
 def _pin_refuses(call: tuple, launch: type = grouped_matmul.MosaicGmm) -> bool:
     """Whether a pin of Mosaic GPU's `launch` refuses `call` (`_gemm_call`'s, `tgmm_call`'s) as the launch
     resolves it (`tuning.KernelOp.pin_refuses`): products one launch would take whole an optional form, whose

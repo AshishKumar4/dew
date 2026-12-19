@@ -1837,11 +1837,15 @@ class MosaicGmm(_Mosaic):
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
             depth, width = whole.get('depth', depth), _width(whole, width)
-            if chained:
-                # A chained call's depth its products' together, each padded as its launch pads it
-                # (`_aligned_extents`), as its walk steps over them (`Chained.depth`).
+            if chained or ba.arguments.get('beside'):
+                # A chained call's depth its products' together, and matrices side by side their widths
+                # together, each padded as its launch pads it (`_aligned_extents`: a site's rank of 320 and
+                # its 4-wide inject 384 and 128 at a 128-column tile, four tiles), as its walk steps them.
                 _, aligned = self._aligned_extents(ba, layouts[0], target, config=tile)
-                depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
+                if chained:
+                    depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
+                else:
+                    width = _width(aligned, width)
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]

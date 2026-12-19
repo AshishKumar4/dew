@@ -394,7 +394,10 @@ def concatenated_dense(x: jax.Array, projections: Sequence[Dense]) -> tuple[jax.
     else one GEMM of their kernels concatenated (`_one_product`): a recipe's product of them quantizing `x`
     once (`side_by_side`'s, under a run's recipe that takes them alike), else each its own call."""
     beside = BesideCase(projections, x, None)
-    if not beside.found.recipe and all(requirement.holds(beside) for requirement in BESIDE_SUPPORTS):
+    # Side by side where a launch takes them and it prices no slower than their concatenation, the
+    # alternative here (`gemm_route.beside_pays`; a choice no call names, so a preference alone).
+    if (not beside.found.recipe and all(requirement.holds(beside) for requirement in BESIDE_SUPPORTS)
+            and beside.pays):
         return beside_dense(dataclasses.replace(beside.plan, forward=beside.route))
     y = _one_product(x, projections, lambda parts: jnp.concatenate(parts, axis=-1))
     if y is None:
@@ -577,28 +580,41 @@ class BesideCase:
                        strict=True))
 
     @functools.cached_property
-    def route(self) -> generation.Route | None:
-        # The grouped launches' routes read here alone, an ordinary projection's import loading none of them.
-        from .kernels import gemm_route
-
+    def launched(self) -> tuple:
+        """Their product as its launches read it: its rows (a device's own where a placement maps them), its
+        matrices and whether a launch sees them whole (where a placement maps the rows, else where the rows
+        and every kernel are, `launched_whole`, as `gemm`'s forward and input gradient read them: head review
+        of b68fc2382, replicated rows by a varying kernel in a shard_map took no compound launch there)."""
         inputs, kernels = self.plan.operands.inputs[0], self.plan.operands.kernels
         placement = self.plan.placement
         rows = (placement[2] if placement is not None
                 else jax.ShapeDtypeStruct((math.prod(inputs.shape[:-1]), inputs.shape[-1]), inputs.dtype))
         matrices = tuple(jax.ShapeDtypeStruct(kernel.shape, kernel.dtype) for kernel in kernels)
-        # Seen whole where a placement maps the rows, else where the rows and every kernel are
-        # (`launched_whole`), as `gemm`'s forward and input gradient read them (head review of b68fc2382:
-        # replicated rows by a varying kernel in a shard_map took no compound launch there).
-        whole = placement is not None or launched_whole(inputs, kernels)
+        return rows, matrices, placement is not None or launched_whole(inputs, kernels)
+
+    @functools.cached_property
+    def route(self) -> generation.Route | None:
+        # The grouped launches' routes read here alone, an ordinary projection's import loading none of them.
+        from .kernels import gemm_route
+
+        rows, matrices, whole = self.launched
         with _launching(self.plan.named):
             try:
-                return gemm_route.side_by_side(rows, matrices, inputs.dtype, self.plan.precision,
-                                               whole=whole)
+                return gemm_route.side_by_side(rows, matrices, rows.dtype, self.plan.precision, whole=whole)
             except KernelRefused as refused:
                 # A kernel the call names refusing their forward side by side: they run apart, the refusal
                 # the selector's reason (`BESIDE_SUPPORTS`' `launched`).
                 self.refused = refused
                 return None
+
+    @functools.cached_property
+    def pays(self) -> bool:
+        """Whether their product side by side prices no slower than it concatenated and split
+        (`gemm_route.beside_pays`), its rows and placement `route`'s: `concatenated_dense`'s alternative."""
+        from .kernels import gemm_route
+
+        rows, matrices, whole = self.launched
+        return gemm_route.beside_pays(rows, matrices, rows.dtype, self.plan.precision, whole=whole)
 
 
 BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
