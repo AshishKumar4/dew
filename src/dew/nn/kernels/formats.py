@@ -220,7 +220,7 @@ class NvFp4(_Packed):
         # (`shape`): a split depth's own whole on each device where its words' blocks are, not where its own
         # blocks are (gpt-oss's 2880 over eight devices: its 180 blocks no whole number a device).
         placed = explicit_spec(codes)
-        deep = placed if placed is not None and placed.spec[-2] is not None else None
+        deep = placed if placed is not None and placed.spec.partitions[-2] is not None else None
         held = codes * jnp.repeat(owed, formats_of.NVFP4.depth, axis=-2, out_sharding=deep)
         return held[..., :self.shape[-2], :].astype(jnp.bfloat16)
 
@@ -340,9 +340,9 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
         return jnp.transpose(held, order).reshape(depth, width, out_sharding=whole)
 
     placed = explicit_spec(words)
-    if placed is None or placed.spec[0] is None:
+    if placed is None or placed.spec.partitions[0] is None:
         return unstage(codes_of(words))
-    splitting, columns = mesh_axes(placed.spec[0]), placed.spec[1]
+    splitting, columns = mesh_axes(placed.spec.partitions[0]), placed.spec.partitions[1]
     # The leading mesh axes whose devices together divide the groups split them whole; any after them cut.
     kept: list[str] = []
     for name in splitting:

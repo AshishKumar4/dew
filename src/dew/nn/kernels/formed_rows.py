@@ -135,10 +135,10 @@ def parts_placed(streams: jax.Array, held: Side) -> jax.Array:
 
     if (placed := explicit_spec(held.value)) is None:
         return streams
-    split = placed.spec[held.value.ndim - len(held.axes) + held.axes.index("parts")]
+    split = placed.spec.partitions[held.value.ndim - len(held.axes) + held.axes.index("parts")]
     formed = explicit_spec(streams)
     entries: list[str | tuple[str, ...] | None] = (
-        [None] * streams.ndim if formed is None else list(formed.spec))
+        [None] * streams.ndim if formed is None else list(formed.spec.partitions))
     used = {axis for entry in entries for axis in mesh_axes(entry)}
     # Each of the parts' mesh axes no other axis of the streams took, in its order.
     free = tuple(axis for axis in mesh_axes(split) if axis not in used)

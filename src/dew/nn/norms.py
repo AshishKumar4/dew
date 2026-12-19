@@ -909,7 +909,7 @@ def _cuts_groups(x, axis: int, groups: int) -> bool:
     `groups`: a split the groups' reshape cannot place from its operand."""
     placed = explicit_spec(x)
     return placed is not None and groups % math.prod(placed.mesh.shape[name]
-                                                     for name in mesh_axes(placed.spec[axis])) != 0
+                                                     for name in mesh_axes(placed.spec.partitions[axis])) != 0
 
 
 def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):

@@ -1141,8 +1141,8 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
     the rows first, one its type places on no Explicit mesh among them (which `manual_map` would leave as it
     lies) and one of a single row the call's rows share broadcast to them; `whole` on every shard."""
     leaves = [leaf for leaf in jax.tree.leaves(operands) if isinstance(leaf, jax.Array)]
-    rows = next((placed.spec[0] for leaf in leaves
-                 if (placed := explicit_spec(leaf)) is not None and placed.spec[0] is not None), None)
+    rows = next((entry for leaf in leaves if (placed := explicit_spec(leaf)) is not None
+                 and (entry := placed.spec.partitions[0]) is not None), None)
     if rows is None:
         return local(*operands, *whole)
     spec, every = jax.sharding.PartitionSpec(rows), jax.sharding.PartitionSpec()
@@ -1398,13 +1398,13 @@ def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:
     if ids_placed is None and table_placed is None:
         return jnp.take(table, index, axis=0)
     if ids_placed is not None:
-        mesh, lead = ids_placed.mesh, tuple(ids_placed.spec)
+        mesh, lead = ids_placed.mesh, ids_placed.spec.partitions
     else:
         assert table_placed is not None
         mesh, lead = table_placed.mesh, (None,) * ids.ndim
     used = spec_axes(jax.sharding.PartitionSpec(*lead))
     tail = (jax.sharding.PartitionSpec(*(None,) * (table.ndim - 1)) if table_placed is None
-            else kept_axes(jax.sharding.PartitionSpec(*tuple(table_placed.spec)[1:]),
+            else kept_axes(jax.sharding.PartitionSpec(*table_placed.spec.partitions[1:]),
                            lambda axis: axis not in used))
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*lead, *tail))
     return table.at[index].get(out_sharding=placed)

@@ -126,7 +126,8 @@ def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: boo
         sq_dims = (((b_last,), (b_row,)), (b_batch, b_batch))
         rows = max(1, side * out_dtype.itemsize // (2 * wide.itemsize))
         b_placed = explicit_spec(block)
-        row_sharded = b_placed is not None and b_row < len(b_placed.spec) and b_placed.spec[b_row] is not None
+        row_sharded = (b_placed is not None and b_row < len(b_placed.spec)
+                       and b_placed.spec.partitions[b_row] is not None)
         if rows >= side or row_sharded:
             return _poly_whole(block)
         parts = []

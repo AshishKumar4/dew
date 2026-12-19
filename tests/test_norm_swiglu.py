@@ -19,6 +19,7 @@ from reference_error import assert_as_exact, assert_fp32_reduction_bound, equati
 from sinkhorn_matrix import portable as sinkhorn_portable
 from tuned import each_config
 
+from dew.mesh import mesh_axes
 from dew.nn import attention, norms
 from dew.nn.activations import gated_product, packed_gated_product
 from dew.nn.kernels import generation, norm_swiglu, tuning, tuning_run
@@ -705,31 +706,38 @@ def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_ro
 
 def _gated_operands(x, w, form: str) -> tuple:
     """A SwiGLU's packed pair `[tokens, 2, hidden]` and its gate and up, products of `x` by `w` contracting
-    the features an Explicit data axis splits: their sums (`form` "summed"), each device's partial sums
-    (`out_sharding`'s `unreduced`), or their sums typed `reduced` over the axis (each device its whole
-    value, its cotangent summed over the axis)."""
+    the features an Explicit data axis splits, their tokens split as `x`'s are: their sums (`form`
+    "summed"), each device's partial sums (`out_sharding`'s `unreduced`), or their sums typed `reduced` over
+    the axis (each device its whole value, its cotangent summed over the axis)."""
     from jax.sharding import PartitionSpec
+
+    tokens = jax.typeof(x).sharding.spec.partitions[0]
 
     def placed(spec: str, *operands):
         if form == "unreduced":
-            return jnp.einsum(spec, *operands, out_sharding=PartitionSpec(unreduced={"data"}))
-        product = jnp.einsum(spec, *operands, out_sharding=PartitionSpec())
-        return product if form == "summed" else jax.sharding.reshard(product, PartitionSpec(reduced={"data"}))
+            return jnp.einsum(spec, *operands, out_sharding=PartitionSpec(tokens, unreduced={"data"}))
+        product = jnp.einsum(spec, *operands, out_sharding=PartitionSpec(tokens))
+        return (product if form == "summed"
+                else jax.sharding.reshard(product, PartitionSpec(tokens, reduced={"data"})))
 
     return placed("tk,kph->tph", x, w), *(placed("tk,kh->th", x, w[:, at]) for at in (0, 1))
 
 
-def _split_products(dtype, values: bool) -> tuple:
-    """A 2-device Explicit data mesh and `_gated_operands`' factors on it in `dtype`: 16 tokens of 256
-    features split along the features, into 2 x 128; small integers where `values`, ones elsewhere."""
+def _split_products(dtype, values: bool, batch: bool = False) -> tuple:
+    """A 2-device Explicit data mesh, or with `batch` a 2 x 2 Explicit mesh of a batch axis beside it, and
+    `_gated_operands`' factors on it in `dtype`: 16 tokens of 256 features split along the features, into
+    2 x 128, the tokens split on the batch axis where it is; small integers where `values`, ones elsewhere."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    names = ("batch", "data") if batch else ("data",)
+    mesh = Mesh(np.asarray(jax.devices()[:2 * len(names)]).reshape((2,) * len(names)), names,
+                axis_types=(AxisType.Explicit,) * len(names))
     rng = np.random.default_rng(17929)
     x, w = ((rng.integers(-2, 3, shape) if values else np.ones(shape))
             for shape in ((16, 256), (256, 2, 128)))
+    tokens = "batch" if batch else None
     return mesh, tuple(jax.device_put(jnp.asarray(each, dtype), NamedSharding(mesh, spec))
-                       for each, spec in ((x, PartitionSpec(None, "data")), (w, PartitionSpec("data"))))
+                       for each, spec in ((x, PartitionSpec(tokens, "data")), (w, PartitionSpec("data"))))
 
 
 @pytest.mark.mesh(devices=2)
@@ -783,15 +791,19 @@ def test_a_swiglus_kernel_takes_operands_holding_sums_and_differentiates_them(fo
     assert any(isinstance(each.op, norm_swiglu.SwigluForward) for each in seen), seen
 
 
-@pytest.mark.mesh(devices=2)
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("batch", [False, True], ids=["whole tokens", "tokens split on a batch axis"])
 @pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
-def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_xla_program_does(packed):
+def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_xla_program_does(
+        packed, batch):
     """A bf16 SwiGLU's gate and up or its packed pair typed `reduced` over the data axis (`_gated_operands`'
-    "reduced": each device its whole value, its cotangent summed over the axis), traced for an H100: its
-    kernel's map places its output and its operands' cotangents as XLA's program does, the output
-    `reduced` over the axis, the map's specs carrying its operands' reduction (`sharding.reduced_by`),
-    where their dimensions alone placed its output plainly (row 17929's review)."""
-    mesh, factors = _split_products(jnp.bfloat16, values=False)
+    "reduced": each device its whole value, its cotangent summed over the axis), their tokens whole or
+    split on an Explicit batch axis beside it, traced for an H100: its kernel's map places its output and
+    its operands' cotangents as XLA's program does, the output `reduced` over the axis, the map's specs
+    carrying its operands' reduction (`sharding.reduced_by`), where their dimensions alone placed its output
+    plainly (row 17929's review), and a batch split's rows read off a spec JAX refuses to unpack while it
+    holds a reduction (`norm_swiglu.whole_rows`, row 17979)."""
+    mesh, factors = _split_products(jnp.bfloat16, values=False, batch=batch)
 
     def placed(implementation: str):
         product = (packed_gated_product if packed else gated_product)("swiglu", implementation=implementation)
@@ -809,6 +821,7 @@ def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_x
 
     kernel, portable = placed("pallas"), placed("xla")
     assert kernel == portable and kernel[0].reduced == {"data"}, (kernel, portable)
+    assert mesh_axes((*kernel[0].partitions, None)[0]) == (("batch",) if batch else ()), kernel
 
 
 @pytest.mark.mesh(devices=2)
@@ -1224,8 +1237,6 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
     assert read.shape == normed.shape == (8, 16, 256), (read, normed)
     # Each device its own rows: the map splits them over the Auto batch axis the logical axes name and the
     # Explicit one moved off the features, never repeating a data shard's rows on both tensor devices.
-    from dew.mesh import mesh_axes
-
     (mapped,) = [each for each in equations(traced) if each.primitive.name == "shard_map"]
     split = {axis for entry in mapped.params["in_specs"][0] for axis in mesh_axes(entry)}
     assert split == {"data", "tensor"}, mapped.params["in_specs"]

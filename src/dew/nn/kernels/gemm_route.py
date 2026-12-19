@@ -209,7 +209,7 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, g
     splits: dict = {}
     for place, operand in enumerate(operands):
         placed = None if operand is None else explicit_spec(operand)
-        entries = () if placed is None else tuple(placed.spec)
+        entries = () if placed is None else placed.spec.partitions
         along = columns.get(place)
         if any(entry is not None for at, entry in enumerate(entries) if at != along):
             return None

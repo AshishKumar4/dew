@@ -149,7 +149,7 @@ def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:
     type splits it (`sharding.explicit_spec`); None where they lie apart, or where no axis splits them."""
     def placed(operand) -> jax.sharding.PartitionSpec:
         explicit = explicit_spec(operand)
-        depth = None if explicit is None else explicit.spec[1]
+        depth = None if explicit is None else explicit.spec.partitions[1]
         return jax.sharding.PartitionSpec(*rows_on_mesh(operand), depth)
 
     specs = {placed(each) for each in operands}
