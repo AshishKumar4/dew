@@ -881,3 +881,67 @@ def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate
     with pytest.raises(ValueError):
         gemm.gemm(x, w, None, epilogue=Hook(_interpolated, (Side(sides[1].T, ("rows", "whole")),)),
                   out_dtype=jnp.float32)
+
+
+def _scaled_interpolated(acc, tables, weights, shares, scale, *values):
+    """`_interpolated` scaled by a row's value of an ordinary side of a dimension of one (`[rows, 1]`)."""
+    return _interpolated(acc, tables, weights, shares, *values) * scale
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("case", ["its tables split on a mesh axis", "no depth",
+                                  "beside a side of a dimension of one"])
+def test_whole_sides_reach_every_route_as_their_entries(case):
+    """The interpolation of `_interpolated` (row 17972's review): its packed tables placed split on an
+    Explicit axis along their whole axis, its entries taken off one gather of it on XLA's program and its
+    derivatives (`sharding.whole_along`, where indexing the split axis raised); a call of no depth, its hook
+    on zero accumulators handed its whole sides' entries as every route hands them (`axes.entries`); or a
+    declared hook beside an ordinary side of a dimension of one (`[rows, 1]` on `('rows', None)`), bound as
+    declared on a B200's launch, interpreted, that dimension given back as one (`locality._ones_restored`),
+    where its broadcast refused the whole side. Each exactly the plain program's, its gradients too."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    rows, width, knots, sources = 256, 256, 3, 2
+    depth = 0 if case == "no depth" else 64
+    draw = np.random.default_rng(17973)
+
+    def drawn(low, high, shape):
+        return jnp.asarray(draw.integers(low, high, shape), jnp.float32)
+
+    x = drawn(-2, 3, (rows, depth)).astype(jnp.bfloat16)
+    w = drawn(-2, 3, (depth, width)).astype(jnp.bfloat16)
+    scaled = case == "beside a side of a dimension of one"
+    sides = (drawn(-2, 3, (knots * sources, width)), drawn(0, 3, (knots, rows)),
+             drawn(-2, 3, (sources, rows)), *((drawn(1, 3, (rows, 1)),) if scaled else ()),
+             *(drawn(-3, 4, (rows, width)) for _ in range(sources)))
+    cotangent = drawn(-2, 3, (rows, width))
+    fn = _scaled_interpolated if scaled else _interpolated
+
+    def dew(tables, weights, shares, *rest):
+        hook = Hook(ColumnLocal(fn, rows_local=True), (
+            Side(tables, ("whole", "columns")), Side(weights, ("whole", "rows")),
+            Side(shares, ("whole", "rows")), *((Side(rest[0], ("rows", None)),) if scaled else ()),
+            *(Side(value, ("rows", "columns")) for value in rest[scaled:])))
+        return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    def plain(tables, weights, shares, *rest):
+        acc = jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32))
+        return fn(acc, tuple(tables), tuple(weights), tuple(shares), *rest)
+
+    def pulled(fn):
+        out, pull = jax.vjp(fn, *sides)
+        return out, pull(cotangent)
+
+    if case == "its tables split on a mesh axis":
+        mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
+        with jax.set_mesh(mesh):
+            split = jax.device_put(sides[0], NamedSharding(mesh, PartitionSpec("fsdp", None)))
+            out, pull = jax.vjp(jax.jit(dew), split, *sides[1:])
+            got = (out, pull(cotangent))
+    else:
+        with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+            got = pulled(dew)
+    for found, want in zip(jax.tree.leaves(got), jax.tree.leaves(pulled(plain)), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
