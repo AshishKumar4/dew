@@ -468,14 +468,26 @@ def _output_launch(call, route, arguments, options
         if ba.arguments.get('joined') is not None or ba.arguments.get('chained'):
             return dataclasses.replace(route, kernel='xla', refusal=why), XLA
         return dataclasses.replace(route, kernel=APART.name, refusal=why), APART
-    # Both emitters already store the epilogue of a zero accumulator past the groups.
-    hooks = options['hooks']
-    if checked is not ba.arguments['hooks'].epilogue:
-        # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`).
-        hooks = dataclasses.replace(hooks, epilogue=checked, epilogue_broadcast=())
-    # The restricted launch reads its own exact pin, keyed by the program it emits (row 15303).
-    options = {**options, 'hooks': hooks}
-    return route, functools.partial(implementation, *arguments, **options)
+    # Both emitters already store the epilogue of a zero accumulator past the groups. The bound call runs as
+    # bound where its epilogue is the restriction already (`_bound_launch`).
+    if checked is ba.arguments['hooks'].epilogue:
+        return route, _bound_launch(implementation, ba)
+    # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`); the restricted
+    # launch reads its own exact pin, keyed by the program it emits (row 15303).
+    hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
+    return route, functools.partial(implementation, *arguments, **{**options, 'hooks': hooks})
+
+
+def _bound_launch(implementation, ba) -> Callable:
+    """The launch running `implementation` on its binding `ba` as bound, its hooks prepared once and its
+    launch observed (`KernelOp.run_bound`), where calling the op binds and prepares them again; an op a
+    gradient's trace runs pulled (`KernelOp.moded`) binds the call as its own."""
+    def launch():
+        if (op := implementation.moded()) is not implementation:
+            return op(*ba.args, **ba.kwargs)
+        return tuning.one_call(implementation.run_bound)(ba)
+
+    return launch
 
 
 def _hands_off(call) -> bool:
@@ -531,17 +543,7 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
         # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
         untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)
         return XLA if untiled else None
-    implementation, bound = case.call.bound[route.kernel]
-
-    def launch():
-        # The selected binding run as bound, its hooks prepared once and its launch observed
-        # (`KernelOp.run_bound`), where calling the op binds and prepares them again; an op a gradient's
-        # trace runs pulled (`KernelOp.moded`) binds the call as its own.
-        if (op := implementation.moded()) is not implementation:
-            return op(*bound.args, **bound.kwargs)
-        return tuning.one_call(implementation.run_bound)(bound)
-
-    return launch
+    return _bound_launch(*case.call.bound[route.kernel])
 
 
 def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
