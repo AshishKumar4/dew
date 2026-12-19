@@ -69,7 +69,8 @@ def _grouped_plain(rows, *matrices):
 
 def test_a_paired_products_kernel_gradients_hold_every_order():
     """`gemm.gemm` of a pair (`paired`: each matrix's product its own output), both kernel gradients
-    one launch where Mosaic GPU's takes them (`gemm._gemm_t_beside`, bound by the products apart)."""
+    one launch where Mosaic GPU's takes them (`gemm_route.kernel_gradients_beside`, bound by the products
+    apart)."""
     shapes = ((8, 16), (3, 16, 4), (3, 16, 4))
 
     def inputs(seed: int, scale: float) -> tuple:

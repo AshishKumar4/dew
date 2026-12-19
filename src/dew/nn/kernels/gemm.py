@@ -252,10 +252,13 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
-    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`, either operand hooked).
+    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`: its rows' cotangent
+    # hooked, or a matrix's, or every matrix's of a pair or side by side, each at its leaf's place).
     pulled = _grouped_bound(backward)
+    further = 3 + len(prologue_arrays) + len(epilogue_arrays)  # a pair's or beside matrices' first leaf
+    hookable = (0, 1, *range(further, further + (paired is not None) + len(beside)))
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
-        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, hooked_operands=(0, 1),
+        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, hooked_operands=hookable,
         hooked_scalars=(1,), zero_cotangents=True, unread=(9,) if retained is None else (),
         nested=not any(named), primal=primal))
     outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
@@ -353,14 +356,16 @@ class _Call:
 
 
 def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: Hook | None = None,
-            stored_as: tuple[str, ...] = (), operand: int = 0) -> tuple:
+            stored_as: tuple[str, ...] = (), operand: int | tuple[int, ...] = 0) -> tuple:
     """`gemm`'s reverse mode at `call` (its launch's `Realization.pulled`): the cotangents of the operands'
     leaves at `live`, from the outputs' `cotangent`, None for an output no reverse pass reaches. With `hook`
-    (its `Realization.hooked`, at `operand` 0: the rows' cotangent's consumers), `(fused, rest)`: the hook's
-    results in `stored_as`' dtypes, formed as its input gradient's epilogue (`RowsCotangent`), and the other
-    leaves'; refused (`KernelRefused`) at another operand, or where that product is no plain call's one
-    launch (its rows gathered, scattered or formed by a prologue, a pair or matrices beside, its operand
-    held) or a side spans none of the cotangent's dimensions (`pulled_sides`). A combined product's
+    (its `Realization.hooked`), `(fused, rest)`: the hook's results in `stored_as`' dtypes and the other
+    leaves'. At `operand` 0, the rows' cotangent's consumers formed as its input gradient's epilogue
+    (`RowsCotangent`), refused (`KernelRefused`) where that product is no plain call's one launch (its rows
+    gathered, scattered or formed by a prologue, a pair or matrices beside, its operand held) or a side
+    spans none of the cotangent's dimensions (`pulled_sides`); at a matrix's, or at every matrix of a pair or
+    side by side (`operand` a tuple of their places: the same consumers of each, their results in its
+    order), the kernel gradients' epilogue (`_matrix_hooked`). A combined product's
     (`combined.Combined`) weighing and prologue pulled back in its input gradient's epilogue where it takes
     them (`gemm_route.combined_pulled`)."""
     from dew.nn.kernels.gemm_route import combined_pulled
@@ -379,7 +384,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     saved = saved if not isinstance(scatter, jax.Array) else tuple(rows_permuted(v, scatter) for v in saved)
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
     # matrix's kernel gradient, or an operand no reverse pass reaches, is never formed.
-    wanted = set(live) - ({1} if hook is not None and operand == 1 else set())  # a hooked matrix's: fused
+    hooked = () if hook is None or operand == 0 else (operand,) if isinstance(operand, int) else operand
+    wanted = set(live) - set(hooked)  # a hooked matrix's: fused
     options = {**plain, 'first': first}
     # The further matrices, a pair's or those side by side (`beside`, whose call has no hooks or tables, so
     # their leaves follow the rows' sizes as a pair's follows the sides), each a kernel gradient's.
@@ -401,8 +407,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     d_products, works = _worked(d_accs, narrow, compute)
     tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
     d_lhs, d_prologue, emitted, d_weights, weighed = None, (), None, None, None
-    consumers = None if hook is None or operand == 1 else _rows_consumers(hook, stored_as, tokens, (
-        operand or len(matrices) > 1 or d_products[0] is None or None, prologue, gather, scatter, applied))
+    consumers = None if hook is None or hooked else _rows_consumers(hook, stored_as, tokens, (
+        len(matrices) > 1 or d_products[0] is None or None, prologue, gather, scatter, applied))
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
         read_options = {**options, 'gather': read}  # the input gradient's products' call options
@@ -455,8 +461,9 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
                              for place, d_product, matrix, own, work
                              in zip(places, d_products, matrices, given, unnarrowed, strict=True)]
     # A hooked matrix's update (`_matrix_hooked`) leaves with every parameter gradient and dX: one fence.
-    fused = None if hook is None or operand == 0 else _matrix_hooked(
-        hook, stored_as, multiplied, (d_products, matrices, own_rhs), group_sizes, compute, works[0], tabled)
+    fused = None if not hooked else _matrix_hooked(
+        hook, stored_as, tuple(places.index(each) if each in places else -1 for each in hooked), multiplied,
+        (d_products, matrices, given), group_sizes, compute, (works, unnarrowed), tabled)
     d_sides = tuple(_as_cotangent(d, a) for d, a in zip(d_epilogue, epilogue_arrays, strict=True))
     d_lhs, (gradients, d_prologue, d_sides, fused) = with_gradients_formed(
         d_lhs, (gradients, d_prologue, d_sides, fused))
@@ -469,32 +476,50 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
               *(() if applied is None else (None,)),
               *(() if gathered is None else (zero_from_primal(gathered),))]
     if hook is not None:
-        return d_lhs if operand == 0 else fused, tuple(leaves[index] for index in live if index != operand)
+        return fused or d_lhs, tuple(leaves[index] for index in live if index not in (hooked or (0,)))
     return tuple(leaves[index] for index in live)
 
 
-def _matrix_hooked(hook: Hook, stored_as: tuple, multiplied: tuple, products: tuple, group_sizes, compute,
-                   work, plain: dict) -> tuple:
-    """`_pulled`'s hook on its matrix's cotangent (its `operand` 1) as its kernel gradient's epilogue
-    (`MatrixCotangent`): its results, one in `stored_as`' dtype, the matrix's own shape (`as_given`), its
-    sides laid by the matrix's dimensions as given (`sides.matrix_sides`), the kernel gradient's rows
-    `multiplied`'s; refused (`KernelRefused`) but for one matrix read as it lies (no pair or matrices beside,
-    no stacked layer, not transposed), its cotangent in `compute` (no wider `work`), one result, or where a
-    side lies on none of its dimensions."""
-    (d_product, *rest), (matrix, *others), own = products
-    laid = hook_sides.matrix_sides(hook.sides, own.shape)
-    if (laid is None or hook.fn is None or rest or others or d_product is None
-            or jnp.dtype(work) != jnp.dtype(compute) or len(stored_as) != 1 or plain['transpose_rhs']
-            or plain['first'] is not None):
-        raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
-            "matrix_side", "a matrix's cotangent's consumers fuse into one plain matrix's kernel gradient, "
-            "one result, its sides spanning the matrix's dimensions"), iter(()))
-    cotangent = MatrixCotangent(hook.fn, jnp.dtype(matrix.dtype).name,
+def _matrix_hooked(hook: Hook, stored_as: tuple, at: tuple[int, ...], multiplied: tuple, products: tuple,
+                   group_sizes, compute, works: tuple, plain: dict) -> tuple:
+    """`_pulled`'s hook on its matrices' cotangents (`at`, each one's place among them) as their kernel
+    gradients' epilogue (`MatrixCotangent`): its results, one each in `stored_as`' dtype, each matrix's own
+    shape (`as_given`), in `at`'s order. One matrix read as it lies (no pair or matrices beside, no stacked
+    layer, not transposed), its cotangent in `compute` (no wider `works`), its sides laid by its dimensions as
+    given (`sides.matrix_sides`); or every matrix of a pair or side by side, the hook of no side, their
+    kernel gradients one launch over their cotangents side by side (`_gradients_together`), the same
+    consumers stored through by each: never a pair split, one of its matrices hooked apart from the other's
+    launch. Refused (`KernelRefused`) otherwise, its consumers left to run as written."""
+    d_products, matrices, given = products
+    works, unnarrowed = works
+    every = len(matrices) > 1 and sorted(at) == list(range(len(matrices))) and not hook.sides
+    laid = hook_sides.matrix_sides(hook.sides, given[0].shape)
+    if (laid is None or hook.fn is None or not (at == (0,) and len(matrices) == 1 or every)
+            or any(d is None for d in d_products) or len(stored_as) != 1 or plain['transpose_rhs']
+            or plain['first'] is not None
+            or any(jnp.dtype(work) != jnp.dtype(compute) for work in works)):
+        raise _matrix_refused()
+    cotangent = MatrixCotangent(hook.fn, jnp.dtype(matrices[0].dtype).name,
                                 tuple(jnp.dtype(side.value.dtype).name for side in hook.sides),
                                 tuple(map(hook_sides.tile_dims, laid[1])))
-    gradient = _kernel_gradient(multiplied[0], d_product, matrix, group_sizes, *multiplied[1:], compute, None,
-                                plain, epilogue=cotangent, epilogue_sides=laid, out_dtype=stored_as[0])
-    return (as_given(gradient, own),)
+    if not every:
+        gradient = _kernel_gradient(multiplied[0], d_products[0], matrices[0], group_sizes, *multiplied[1:],
+                                    compute, None, plain, epilogue=cotangent, epilogue_sides=laid,
+                                    out_dtype=stored_as[0])
+        return (as_given(gradient, given[0]),)
+    together = _gradients_together(multiplied, d_products, matrices, given, group_sizes, compute, unnarrowed,
+                                   plain, epilogue=cotangent, out_dtype=stored_as[0])
+    if together is None:
+        raise _matrix_refused()
+    return tuple(together[place] for place in at)
+
+
+def _matrix_refused() -> selection.KernelRefused:
+    """`_matrix_hooked`'s refusal: its consumers left to run as written."""
+    return selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+        "matrix_side", "a matrix's cotangent's consumers fuse into one plain matrix's kernel gradient, or "
+        "every matrix's of a pair or side by side alike in their one launch with no side, one result each, "
+        "its sides spanning the matrix's dimensions"), iter(()))
 
 
 def _rows_consumers(hook: Hook, stored_as: tuple, tokens, parts: tuple) -> tuple:
@@ -915,84 +940,29 @@ def _pulled_by(meaning: Callable) -> Callable:
 
 
 def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, given: tuple, group_sizes,
-                        compute, works: tuple, plain: dict) -> list | None:
+                        compute, works: tuple, plain: dict, *, epilogue: MatrixCotangent | None = None,
+                        out_dtype=None) -> list | None:
     """The kernel gradients of a call's matrices, a pair's or those side by side, from one launch over their
-    cotangents side by side (`_gemm_t_beside`), the rows read once for them all, at their table where
-    gathered (a mixture's gate and up over its tokens where they lie), each in its matrix's own shape; None
+    cotangents side by side (`gemm_route.kernel_gradients_beside`), the rows read once for them all, at their
+    table where gathered (a mixture's gate and up over its tokens where they lie), each in its matrix's own
+    shape; None
     where any is not the plain one `_made_kernel_gradient` forms apart (a prologue, the cotangents' table, a
     stack's matrix, a transposed one, a wider cotangent, a dtype of its own, an output no reverse pass
-    reaches), each then its own."""
+    reaches), each then its own. Through `epilogue` where given into `out_dtype` (`_matrix_hooked`'s: its
+    matrices' cotangents' consumers), refused (`KernelRefused`) where Mosaic GPU's launch takes them apart."""
     rows, prologue = multiplied[0], multiplied[1]
     table, read = plain['tables']
     if (len(matrices) < 2 or prologue is not None or read is not None
             or plain['first'] is not None or plain['transpose_rhs'] or any(work is not None for work in works)
             or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1):
         return None
-    outs = _gemm_t_beside(rows.astype(compute), tuple(d_products), None if plain['dense'] else group_sizes,
-                          table, out_dtype=matrices[0].dtype, precision=plain['precision'],
-                          interpret_on_cpu=plain['interpret_on_cpu'])
+    from dew.nn.kernels.gemm_route import kernel_gradients_beside
+
+    outs = kernel_gradients_beside(
+        rows.astype(compute), tuple(d_products), None if plain['dense'] else group_sizes, table,
+        out_dtype=matrices[0].dtype if out_dtype is None else out_dtype, precision=plain['precision'],
+        interpret_on_cpu=plain['interpret_on_cpu'], epilogue=epilogue)
     return [as_given(out, own) for out, own in zip(outs, given, strict=True)]
-
-
-def _gemm_t_beside(lhs, cotangents: tuple, group_sizes, table: jax.Array | Gather | None = None, *, out_dtype,
-                   precision: PrecisionLike, interpret_on_cpu: bool) -> tuple:
-    """`gemm_t` of `lhs` with each of `cotangents` (one dtype and count of rows): their kernel gradients from
-    one launch over the cotangents side by side where Mosaic GPU's takes it (`tgmm_call`'s `beside`: the rows
-    read once, a gated MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is
-    bound by (`derivatives.bind`), which a vmapped call and every reverse order run. The rows are `lhs`'s at
-    `table`'s entries where given (`gemm_t`'s `gather` of the rows: a mixture's tokens where they lie), read
-    there by the one launch."""
-    from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _mosaic_route, part_counts, product_dtype
-
-    first, dense = cotangents[0], group_sizes is None
-    sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
-
-    def apart(lhs, sizes, table, *cotangents):
-        tables = None if table is None else (table, None)
-        return tuple(_gemm_t(lhs, each, None if dense else sizes, None, (), (), out_dtype=out_dtype,
-                             precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables)
-                     for each in cotangents)
-
-    if (part_counts(lhs.dtype, first.dtype, precision) is not None
-            or any(each.dtype != first.dtype or each.shape[0] != first.shape[0] for each in cotangents)):
-        return apart(lhs, sizes, table, *cotangents)
-    compute = product_dtype(lhs.dtype, first.dtype)
-    product = declared(compute, precision, outputs=(out_dtype,), operands=(lhs.dtype, first.dtype))
-
-    def together(lhs, sizes, table, *cotangents, interpret):
-        tables = None if table is None else (table, None)
-        call = grouped_matmul.tgmm_call(
-            lhs.astype(compute), cotangents[0].astype(compute), sizes, (), tables, out_dtype=out_dtype,
-            hooks=NO_HOOKS, interpret=interpret, promoted=product.promoted, dense=dense,
-            beside=tuple(each.astype(compute) for each in cotangents[1:]))
-        whole = launched_whole(lhs, sizes, table, *cotangents)
-        # An optional form, as matrices side by side are (`gemm_route._mosaic_route`): Mosaic GPU's launch
-        # refusing the cotangents side by side, or another route chosen, runs them apart.
-        route = _mosaic_route(call, product, whole, grouped_matmul.MosaicTgmm)
-        launch = route and grouped_matmul.launched(*call, product=product, whole=whole, selected=route)
-        return (tuple(launch()) if callable(launch) and not _UNBUILT.get()
-                else apart(lhs, sizes, table, *cotangents))
-
-    # The groups and the table operands of the call (a vmapped grouped pullback's, each batch's own), never
-    # constants it closes over (`custom_vmap` lifts none batched).
-    @jax.custom_batching.custom_vmap
-    def dispatched(lhs, sizes, table, *cotangents):
-        return xla_products.dispatched(tuning.one_call(together), apart, interpret_on_cpu, lhs, sizes, table,
-                                       *cotangents)
-
-    @dispatched.def_vmap
-    def batched(axis_size, in_batched, lhs, sizes, table, *cotangents):
-        del axis_size
-        if not any(jax.tree.leaves(in_batched)):
-            return dispatched(lhs, sizes, table, *cotangents), (False,) * len(cotangents)
-        axes = tuple(jax.tree.map(lambda batched: 0 if batched else None, each) for each in in_batched)
-        return jax.vmap(apart, in_axes=axes)(lhs, sizes, table, *cotangents), (True,) * len(cotangents)
-
-    differentiable = bind(
-        Statement("test_a_paired_products_kernel_gradients_hold_every_order", meaning=apart),
-        Realization(dispatched, launch=True, pulled=_pulled_by(apart)))
-    return differentiable(lhs, sizes, table, *cotangents)
 
 
 @dataclasses.dataclass(eq=False)

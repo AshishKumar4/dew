@@ -19,8 +19,19 @@ from flax.typing import PrecisionLike
 
 from dew import _cache
 from dew.nn.kernels import combined, generation, grouped_matmul, selection, tuning, xla_products
-from dew.nn.kernels.gemm import _entrywise, _gemm, _gemm_call, _meaning_of
-from dew.nn.kernels.templates.gemm import launched_whole, routed_rows, sides as hook_sides
+from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.kernels.gemm import (
+    _UNBUILT,
+    _entrywise,
+    _gemm,
+    _gemm_call,
+    _gemm_t,
+    _matrix_refused,
+    _meaning_of,
+    _pulled_by,
+    _summed_dtype,
+)
+from dew.nn.kernels.templates.gemm import Gather, launched_whole, routed_rows, sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
@@ -565,3 +576,75 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
                'first': None, 'gather': None}
     return None if _one_launch(reached, None, rows.dtype, options, whole=whole) is None else forward
+
+
+def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Array | Gather | None = None, *,
+                            out_dtype, precision: PrecisionLike, interpret_on_cpu: bool,
+                            epilogue: Callable | None = None) -> tuple:
+    """`gemm_t` of `lhs` with each of `cotangents` (one dtype and count of rows): their kernel gradients from
+    one launch over the cotangents side by side where Mosaic GPU's takes it (`tgmm_call`'s `beside`: the rows
+    read once, a gated MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is
+    bound by (`derivatives.bind`), which a vmapped call and every reverse order run. The rows are `lhs`'s at
+    `table`'s entries where given (`gemm_t`'s `gather` of the rows: a mixture's tokens where they lie), read
+    there by the one launch. Each gradient stored through `epilogue` where given (one hook of every
+    cotangent's, `_matrix_hooked`'s), which only the one launch takes: refused (`KernelRefused`) where Mosaic
+    GPU's takes the cotangents apart, never a hook run on each apart (`gemm._gradients_together`'s)."""
+    first, dense = cotangents[0], group_sizes is None
+    sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
+
+    def apart(lhs, sizes, table, *cotangents):
+        tables = None if table is None else (table, None)
+        return tuple(_gemm_t(lhs, each, None if dense else sizes, None, (), (), out_dtype=out_dtype,
+                             precision=precision, interpret_on_cpu=interpret_on_cpu, gather=tables,
+                             epilogue=epilogue) for each in cotangents)
+
+    if (part_counts(lhs.dtype, first.dtype, precision) is not None
+            or any(each.dtype != first.dtype or each.shape[0] != first.shape[0] for each in cotangents)):
+        if epilogue is not None:
+            raise _matrix_refused()
+        return apart(lhs, sizes, table, *cotangents)
+    compute = product_dtype(lhs.dtype, first.dtype)
+    summed = _summed_dtype(epilogue, out_dtype)
+    product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, first.dtype))
+
+    def routed(lhs, sizes, table, *cotangents, interpret):
+        # Their one launch's call and the route Mosaic GPU's takes it by (`_mosaic_route`: an optional form,
+        # as matrices side by side are), False where it takes them apart.
+        tables = None if table is None else (table, None)
+        call = grouped_matmul.tgmm_call(
+            lhs.astype(compute), cotangents[0].astype(compute), sizes, (), tables, out_dtype=out_dtype,
+            hooks=NO_HOOKS if epilogue is None else Hooks(None, (), epilogue, ()), interpret=interpret,
+            promoted=product.promoted, dense=dense, summed_as=None if epilogue is None else summed,
+            beside=tuple(each.astype(compute) for each in cotangents[1:]))
+        whole = launched_whole(lhs, sizes, table, *cotangents)
+        return call, whole, _mosaic_route(call, product, whole, grouped_matmul.MosaicTgmm)
+
+    if epilogue is not None and not routed(lhs, sizes, table, *cotangents, interpret=False)[2]:
+        raise _matrix_refused()
+
+    def together(lhs, sizes, table, *cotangents, interpret):
+        # Mosaic GPU's launch refusing the cotangents side by side, or another route chosen, runs them apart.
+        call, whole, route = routed(lhs, sizes, table, *cotangents, interpret=interpret)
+        launch = route and grouped_matmul.launched(*call, product=product, whole=whole, selected=route)
+        return (tuple(launch()) if callable(launch) and not _UNBUILT.get()
+                else apart(lhs, sizes, table, *cotangents))
+
+    # The groups and the table operands of the call (a vmapped grouped pullback's, each batch's own), never
+    # constants it closes over (`custom_vmap` lifts none batched).
+    @jax.custom_batching.custom_vmap
+    def dispatched(lhs, sizes, table, *cotangents):
+        return xla_products.dispatched(tuning.one_call(together), apart, interpret_on_cpu, lhs, sizes, table,
+                                       *cotangents)
+
+    @dispatched.def_vmap
+    def batched(axis_size, in_batched, lhs, sizes, table, *cotangents):
+        del axis_size
+        if not any(jax.tree.leaves(in_batched)):
+            return dispatched(lhs, sizes, table, *cotangents), (False,) * len(cotangents)
+        axes = tuple(jax.tree.map(lambda batched: 0 if batched else None, each) for each in in_batched)
+        return jax.vmap(apart, in_axes=axes)(lhs, sizes, table, *cotangents), (True,) * len(cotangents)
+
+    differentiable = bind(
+        Statement("test_a_paired_products_kernel_gradients_hold_every_order", meaning=apart),
+        Realization(dispatched, launch=True, pulled=_pulled_by(apart)))
+    return differentiable(lhs, sizes, table, *cotangents)

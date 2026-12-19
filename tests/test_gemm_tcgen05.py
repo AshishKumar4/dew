@@ -14,7 +14,7 @@ from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact, assert_within_roundings
 from test_gemm_template import ROW_SUMMED, biased, doubled, scaled_rows
 
-from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
+from dew.nn.kernels import gemm, gemm_route, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -754,13 +754,14 @@ def _exact_fp8(tile):
 
 
 def _gathered_pair_gradients():
-    """A B300 mixture's gate and up kernel gradients (`gemm._gemm_t_beside`: 32768 tokens of 2048 routed to
-    262144 rows over 256 experts, each projection 512 wide) in one launch at the tile it derives, its
-    cotangents side by side and its rows read at their table once for both (row 17768)."""
+    """A B300 mixture's gate and up kernel gradients (`gemm_route.kernel_gradients_beside`: 32768 tokens of
+    2048 routed to 262144 rows over 256 experts, each projection 512 wide) in one launch at the tile it
+    derives, its cotangents side by side and its rows read at their table once for both (row 17768)."""
     def gradients(tokens, table, sizes, d_gate, d_up):
         with generation.chosen(grouped_matmul="mosaic"):
-            return gemm._gemm_t_beside(tokens, (d_gate, d_up), sizes, table, out_dtype=jnp.bfloat16,
-                                       precision=None, interpret_on_cpu=False)
+            return gemm_route.kernel_gradients_beside(tokens, (d_gate, d_up), sizes, table,
+                                                      out_dtype=jnp.bfloat16, precision=None,
+                                                      interpret_on_cpu=False)
 
     bf16, i32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype) for dtype in (jnp.bfloat16, jnp.int32))
     return gradients, (bf16((32768, 2048)), i32((262144,)), i32((256,)), bf16((262144, 512)),

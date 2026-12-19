@@ -2,6 +2,7 @@
 against the two products combined; the hooked cases it shares are test_gemm_template's."""
 
 import contextlib
+import functools
 from collections.abc import Callable, Iterator
 
 import jax
@@ -13,7 +14,7 @@ from map_judge import marked_seeds
 from reference_error import ahead_arm, assert_as_exact, with_gradients
 from test_gemm_template import SEEDS, _rounded_through
 
-from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning, xla_products
+from dew.nn.kernels import gemm, gemm_route, generation, grouped_launch, grouped_matmul, tuning, xla_products
 from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
 from dew.nn.kernels.templates.hooks import Hook
 
@@ -490,9 +491,95 @@ def test_a_b300s_mixtures_gate_and_up_kernel_gradients_read_their_gathered_rows_
     assert together and all(seen.config is not None for seen in together), together
 
 
+def _round_trip(gradient):
+    """A widened bank's gradient as its read's reverse hands it on: rounded to its bf16 leaf and widened again
+    for the exchange rounds' sum (`moe._read_wide`'s, row 17770)."""
+    return gradient.astype(jnp.bfloat16).astype(jnp.float32)
+
+
+@runs("sm90")
+@pytest.mark.parametrize("gathered", [False, True], ids=["rows as they lie", "rows at a table"])
+def test_a_pairs_kernel_gradients_store_through_one_hook_in_their_one_launch(gathered):
+    """`gemm_route.kernel_gradients_beside` through an epilogue (`_matrix_hooked`'s: every matrix's
+    cotangent's consumers alike, a widened bank's round trip through bf16, row 17770): one launch, its
+    cotangents side by side, each gradient stored through the epilogue as the sums apart are, its rows as
+    they lie and at a table alike; small integers exact, each sum rounded to bf16 as written."""
+    from dew.nn.kernels.templates.gemm.hooks import MatrixCotangent
+
+    draw = np.random.default_rng(1963)
+    tokens = jnp.asarray(draw.integers(-2, 3, (128 if gathered else 256, 128)), jnp.bfloat16)
+    table = jnp.asarray(draw.permutation(np.repeat(np.arange(128), 2)), jnp.int32) if gathered else None
+    sizes = (96, 160)
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16) for _ in range(2))
+    with generation.assumed("sm90"), tuning.seen() as launches:
+        got = gemm_route.kernel_gradients_beside(
+            tokens, cotangents, jnp.asarray(sizes, jnp.int32), table, out_dtype=jnp.float32, precision=None,
+            interpret_on_cpu=True, epilogue=MatrixCotangent(_round_trip, "float32"))
+    hooked = [seen for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)
+              and seen.arguments.arguments.get("beside") and seen.arguments.arguments["hooks"].epilogue]
+    assert hooked, [type(seen.op).__name__ for seen in launches]
+    rows = np.asarray(tokens, np.float64)[np.asarray(table) if gathered else slice(None)]
+    bounds = np.cumsum((0, *sizes))
+    for found, cotangent in zip(got, cotangents, strict=True):
+        wide = np.asarray(cotangent, np.float64)
+        sums = np.stack([rows[start:end].T @ wide[start:end] for start, end in zip(bounds, bounds[1:])])
+        want = _round_trip(jnp.asarray(sums, jnp.float32))
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
+
+
+def _hooked_pullback(product, operands: tuple, cotangents: tuple):
+    """`product`'s launch's hooked pullback as the algebra's pass calls it (`hooked._call`): its span's glue
+    (`KernelGlue`, its `hooked` called through its `layout`) and the span's operands, typed."""
+    from reference_error import equations
+
+    from dew.nn.derivative_kinds import KernelGlue, marked_call_p
+
+    closed = jax.make_jaxpr(lambda *values: jax.vjp(product, *values)[1](cotangents))(*operands)
+    spans = [each for each in equations(closed.jaxpr) if each.primitive is marked_call_p
+             and isinstance(each.params["kind"], KernelGlue) and each.params["kind"].hooked is not None]
+    assert spans, closed
+    return spans[0].params["kind"], [jax.ShapeDtypeStruct(var.aval.shape, var.aval.dtype)
+                                     for var in spans[0].invars]
+
+
+def test_a_pairs_matrices_hooked_together_fuse_into_their_one_launch_and_never_one_alone():
+    """`gemm.gemm`'s pullback hooked at both matrices of a gated pair (`Realization.hooked_operands`, the
+    pair's leaf beside the matrix's: a widened bank's gate and up rounded through bf16, row 17770) on an
+    assumed H100: one kernel gradient launch, its cotangents side by side, each gradient stored through the
+    hook, one result each in the operands' order; hooked at one of them alone it refuses (`KernelRefused`),
+    the pair never split from its one launch, its consumers left as written."""
+    from dew.nn.kernels import selection
+
+    bf16 = jnp.bfloat16
+    sizes = jnp.asarray([96, 160], jnp.int32)
+
+    def pair(tokens, gate, up):
+        return gemm.gemm(tokens, gate, sizes, paired=up, out_dtype=bf16, out_dtypes=(bf16,) * 2)
+
+    shapes = (jax.ShapeDtypeStruct((256, 128), bf16), *(jax.ShapeDtypeStruct((2, 128, 128), bf16),) * 2)
+    glue, typed = _hooked_pullback(pair, shapes, (jax.ShapeDtypeStruct((256, 128), bf16),) * 2)
+
+    def hooked(operand):
+        call = functools.partial(glue.hooked, hook=Hook(_round_trip), stored_as=("float32",),
+                                 operand=operand)
+        return jax.eval_shape(functools.partial(glue.layout, call), *typed)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        fused, rest = hooked((1, 3))
+    assert [(each.shape, each.dtype) for each in fused] == [((2, 128, 128), jnp.float32)] * 2, fused
+    assert [each.shape for each in rest] == [(256, 128)], rest
+    together = [seen for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)
+                and seen.arguments.arguments.get("beside") and seen.arguments.arguments["hooks"].epilogue]
+    assert together, [type(seen.op).__name__ for seen in launches]
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        for alone in (1, 3):
+            with pytest.raises(selection.KernelRefused):
+                hooked(alone)
+
+
 def test_a_vmapped_grouped_pairs_kernel_gradients_take_each_batches_own_groups():
-    """`gemm._gemm_t_beside`: the group sizes an operand beside the cotangents, never a constant a
-    batching rule lifts (sizes per batch, as a pipeline stage's)."""
+    """`gemm_route.kernel_gradients_beside`: the group sizes an operand beside the cotangents, never a
+    constant a batching rule lifts (sizes per batch, as a pipeline stage's)."""
     draw = np.random.default_rng(1959)
     x = jnp.asarray(draw.integers(-2, 3, (3, 16, 8)), jnp.float32)
     gate, up = (jnp.asarray(draw.integers(-2, 3, (3, 2, 8, 4)), jnp.float32) for _ in range(2))
