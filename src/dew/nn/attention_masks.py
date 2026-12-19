@@ -307,6 +307,7 @@ def whole_beside[T](query: jax.Array, operands: T) -> T:
     split over it on both free dimensions would place the result on it twice, which no sharding holds. The
     attention itself exchanges its sequence's shards (`sequence_parallel_attention`); `operands` as they lie
     where no Explicit axis splits the queries' sequence."""
+    from dew.mesh import explicit_placement
     from dew.nn.sharding import explicit_spec, spec_partitions
 
     placed = explicit_spec(query)
@@ -321,7 +322,7 @@ def whole_beside[T](query: jax.Array, operands: T) -> T:
         return names or None
 
     def whole(x):
-        held = explicit_spec(x) if isinstance(x, jax.Array) else None
+        held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
         if held is None:
             return x
         held_parts = spec_partitions(held.spec, x.ndim)
