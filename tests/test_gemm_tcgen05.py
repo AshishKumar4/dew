@@ -935,16 +935,16 @@ def test_a_b300s_ragged_tile_prices_the_side_columns_its_last_piece_copies():
         family = pricing.family_of(tile, bf16, target)
         awaits = pricing.side_awaits(family, (128, 160), 64, ((("rows", "columns"), bf16), (("rows",), f32)),
                                      target, turns=2, slots=2)
-    assert awaits.pieces == (128 * 64 * 2 + 128 * 4, 128 * 64 * 2, 128 * 32 * 2), awaits
+    assert awaits.pieces == ((128 * 64 * 2 + 128 * 4, 64), (128 * 64 * 2, 64), (128 * 32 * 2, 32)), awaits
     assert awaits.moved == 128 * 160 * 2 + 128 * 4, awaits
-    # Its finish's quote (`SplitWalk.finished`, a byte a step): each next piece's copy waits past the last
-    # piece's epilogue at its own bytes, which hides the short last copy wholly and a full one's in part,
-    # where the two next pieces averaged (48 columns each) were both hidden.
-    epilogue = 128 * 48 * 2
-    walk = pricing.SplitWalk(1, 1, 1, 1, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, finishing=3.0 * epilogue,
+    # Its finish's quote (`SplitWalk.finished`, a byte a step): each next piece's copy waits at its own bytes
+    # past the epilogue of the 64-column piece before it, which hides the short last copy wholly and a full
+    # one's in part, where each piece's epilogue was priced a third of the tile's.
+    chunk = 128 * 48 * 2
+    walk = pricing.SplitWalk(1, 1, 1, 1, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, finishing=chunk * 160 / 64,
                              awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=1)
-    first, full, _ = awaits.pieces
-    assert math.isclose(walk.finished(), 3 * epilogue + first + full - epilogue, rel_tol=1e-12), walk
+    (first, _), (full, _), _ = awaits.pieces
+    assert math.isclose(walk.finished(), chunk * 160 / 64 + first + full - chunk, rel_tol=1e-12), walk
 
 
 def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them():
