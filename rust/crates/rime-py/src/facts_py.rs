@@ -2558,7 +2558,7 @@ impl PyTargetHandle {
             None => spec
                 .provenance
                 .iter()
-                .map(|p| ProvenanceDep::infer_for_custom_field(&p.field).map_err(val_err))
+                .map(|p| ProvenanceDep::infer_for_custom_field(&spec, &p.field).map_err(val_err))
                 .collect::<PyResult<Vec<_>>>()?,
         };
         Self::from_spec(spec, parsed_deps)

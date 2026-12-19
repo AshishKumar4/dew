@@ -288,11 +288,13 @@ impl ProvenanceDep {
             Self::L2Bytes => Cow::Borrowed("l2_bytes"),
             Self::L2Partitions => Cow::Borrowed("l2_partitions"),
             Self::DensePeaks => Cow::Borrowed("dense_peaks"),
-            Self::DensePeaksDevice(dev) => Cow::Owned(format!("dense_peaks.{dev}")),
-            Self::DensePeaksEntry(dev, dtype) => Cow::Owned(format!("dense_peaks.{dev}.{dtype}")),
+            Self::DensePeaksDevice(dev) => Cow::Owned(format!("dense_peaks_device:{dev}")),
+            Self::DensePeaksEntry(dev, dtype) => {
+                Cow::Owned(format!("dense_peaks_entry:{}:{dev}:{dtype}", dev.len()))
+            }
             Self::VmemRate => Cow::Borrowed("vmem_rate"),
             Self::HostLinks => Cow::Borrowed("host_links"),
-            Self::HostLinkEntry(dev) => Cow::Owned(format!("host_links.{dev}")),
+            Self::HostLinkEntry(dev) => Cow::Owned(format!("host_links_entry:{dev}")),
             Self::CompileTopology => Cow::Borrowed("compile_topology"),
             Self::Aliases => Cow::Borrowed("aliases"),
             Self::Int8TritonGemm => Cow::Borrowed("int8_triton_gemm"),
@@ -322,39 +324,60 @@ impl ProvenanceDep {
         }
     }
 
-    fn parse_qualified_map_dep(raw: &str) -> Result<Option<Self>, FactsError> {
-        if let Some(key) = raw.strip_prefix("host_links.") {
+    fn parse_encoded_map_dep(raw: &str) -> Result<Option<Self>, FactsError> {
+        if let Some(key) = raw.strip_prefix("host_links_entry:") {
             if key.is_empty() {
                 return Err(FactsError::InvalidJson(format!(
-                    "empty host_links entry key in provenance dependency {raw:?}"
+                    "empty host_links_entry key in provenance dependency {raw:?}"
                 )));
             }
             return Ok(Some(Self::HostLinkEntry(key.to_string())));
         }
-        if let Some(rest) = raw.strip_prefix("dense_peaks.") {
-            if rest.is_empty() {
+        if let Some(dev) = raw.strip_prefix("dense_peaks_device:") {
+            if dev.is_empty() {
                 return Err(FactsError::InvalidJson(format!(
-                    "empty dense_peaks entry key in provenance dependency {raw:?}"
+                    "empty dense_peaks_device key in provenance dependency {raw:?}"
                 )));
             }
-            if let Some((dev, dtype)) = rest.split_once('.') {
-                if dev.is_empty() || dtype.is_empty() || dtype.contains('.') {
-                    return Err(FactsError::InvalidJson(format!(
-                        "invalid dense_peaks entry path {raw:?}"
-                    )));
-                }
-                return Ok(Some(Self::DensePeaksEntry(
-                    dev.to_string(),
-                    dtype.to_string(),
+            return Ok(Some(Self::DensePeaksDevice(dev.to_string())));
+        }
+        if let Some(rest) = raw.strip_prefix("dense_peaks_entry:") {
+            let Some((len_str, payload)) = rest.split_once(':') else {
+                return Err(FactsError::InvalidJson(format!(
+                    "malformed dense_peaks_entry provenance dependency {raw:?}"
+                )));
+            };
+            let dev_len: usize = len_str.parse().map_err(|_| {
+                FactsError::InvalidJson(format!(
+                    "invalid device length in provenance dependency {raw:?}"
+                ))
+            })?;
+            if dev_len == 0
+                || dev_len >= payload.len()
+                || !payload.is_char_boundary(dev_len)
+                || payload.as_bytes()[dev_len] != b':'
+            {
+                return Err(FactsError::InvalidJson(format!(
+                    "invalid device slice in provenance dependency {raw:?}"
                 )));
             }
-            return Ok(Some(Self::DensePeaksDevice(rest.to_string())));
+            let dev = &payload[..dev_len];
+            let dtype = &payload[dev_len + 1..];
+            if dtype.is_empty() {
+                return Err(FactsError::InvalidJson(format!(
+                    "empty dtype in provenance dependency {raw:?}"
+                )));
+            }
+            return Ok(Some(Self::DensePeaksEntry(
+                dev.to_string(),
+                dtype.to_string(),
+            )));
         }
         Ok(None)
     }
 
     pub fn parse_exact(raw: &str) -> Result<Self, FactsError> {
-        if let Some(mapped) = Self::parse_qualified_map_dep(raw)? {
+        if let Some(mapped) = Self::parse_encoded_map_dep(raw)? {
             return Ok(mapped);
         }
         match raw {
@@ -401,12 +424,47 @@ impl ProvenanceDep {
         }
     }
 
-    /// Infers the exact leaf dependency for a custom `TargetHandle` provenance field when
-    /// `provenance_deps` is omitted. Rejects unrecognized fields rather than silently binding
-    /// them as `CatalogSource`.
-    pub fn infer_for_custom_field(field: &str) -> Result<Self, FactsError> {
-        if let Some(mapped) = Self::parse_qualified_map_dep(field)? {
-            return Ok(mapped);
+    /// Infers the exact leaf dependency for a custom `TargetHandle` provenance field against
+    /// `spec` when `provenance_deps` is omitted. Resolves qualified `host_links.<dev>` and
+    /// `dense_peaks.<dev>[.<dtype>]` keys unambiguously against `spec`'s maps (supporting dotted
+    /// device names such as MIG profiles) and rejects unresolved, ambiguous, or unrecognized
+    /// fields rather than silently misbinding them.
+    pub fn infer_for_custom_field(spec: &TargetSpec, field: &str) -> Result<Self, FactsError> {
+        if let Some(dev) = field.strip_prefix("host_links.") {
+            if dev.is_empty() || !spec.host_links.contains_key(dev) {
+                return Err(FactsError::InvalidJson(format!(
+                    "unresolved host_links provenance field {field:?}; pass explicit provenance_deps"
+                )));
+            }
+            return Ok(Self::HostLinkEntry(dev.to_string()));
+        }
+        if let Some(rest) = field.strip_prefix("dense_peaks.") {
+            if rest.is_empty() {
+                return Err(FactsError::InvalidJson(format!(
+                    "empty dense_peaks provenance field {field:?}"
+                )));
+            }
+            let mut matches = Vec::new();
+            if spec.dense_peaks.contains_key(rest) {
+                matches.push(Self::DensePeaksDevice(rest.to_string()));
+            }
+            for (dev, dtypes) in &spec.dense_peaks {
+                if let Some(suffix) = rest.strip_prefix(dev.as_str())
+                    && let Some(dtype) = suffix.strip_prefix('.')
+                    && dtypes.contains_key(dtype)
+                {
+                    matches.push(Self::DensePeaksEntry(dev.clone(), dtype.to_string()));
+                }
+            }
+            return match matches.len() {
+                1 => Ok(matches.pop().expect("single match")),
+                0 => Err(FactsError::InvalidJson(format!(
+                    "unresolved dense_peaks provenance field {field:?}; pass explicit provenance_deps"
+                ))),
+                _ => Err(FactsError::InvalidJson(format!(
+                    "ambiguous dense_peaks provenance field {field:?}; pass explicit provenance_deps"
+                ))),
+            };
         }
         match field {
             "clock_hz" | "clockMHz" => Ok(Self::ClockHz),
@@ -2247,7 +2305,7 @@ pub fn catalog_skus_with_deps() -> BTreeMap<(String, String), CatalogTarget> {
             .provenance
             .iter()
             .map(|p| {
-                ProvenanceDep::infer_for_custom_field(&p.field)
+                ProvenanceDep::infer_for_custom_field(&spec, &p.field)
                     .expect("uncovered catalog provenance fields must map to known leaves")
             })
             .collect();
@@ -2492,15 +2550,43 @@ mod tests {
         assert!(!has(&b300_l2, "mem.l2Bytes"));
         assert!(has(&b300_l2, "memory"));
 
-        // Custom unrecognized provenance fields are refused when deps are omitted, while
-        // qualified map entries track their referenced keys independently.
-        assert!(ProvenanceDep::infer_for_custom_field("clocked.store").is_ok());
-        assert!(ProvenanceDep::infer_for_custom_field("unknown.custom_metric").is_err());
-        assert!(ProvenanceDep::parse_exact("host_links.").is_err());
-        assert!(ProvenanceDep::parse_exact("dense_peaks.DevA.bf16.extra").is_err());
-        let hl_dep = ProvenanceDep::infer_for_custom_field("host_links.DevA").unwrap();
-        assert_eq!(ProvenanceDep::parse_exact(&hl_dep.as_str()).unwrap(), hl_dep);
-        let dp_dep = ProvenanceDep::infer_for_custom_field("dense_peaks.DevA.bf16").unwrap();
-        assert_eq!(ProvenanceDep::parse_exact(&dp_dep.as_str()).unwrap(), dp_dep);
+        // Custom unrecognized, unresolved, or ambiguous provenance fields are refused when deps
+        // are omitted; dotted device keys (e.g. MIG profiles) resolve unambiguously and round-trip.
+        assert!(ProvenanceDep::infer_for_custom_field(&b300.spec, "clocked.store").is_ok());
+        assert!(ProvenanceDep::infer_for_custom_field(&b300.spec, "unknown.custom_metric").is_err());
+        assert!(ProvenanceDep::parse_exact("host_links_entry:").is_err());
+        assert!(ProvenanceDep::parse_exact("dense_peaks_entry:99:DevA:bf16").is_err());
+
+        let mig = "NVIDIA A100-SXM4-40GB MIG 1g.5gb";
+        let mut mig_spec = b300.spec.clone();
+        mig_spec.dense_peaks = peaks_map(&[
+            (mig, &[("bf16", 78e12)]),
+            ("Other", &[("bf16", 100e12)]),
+        ]);
+        mig_spec.host_links = links_map(&[(mig, 32e9), ("Other", 64e9)]);
+        let mig_dev = ProvenanceDep::infer_for_custom_field(
+            &mig_spec,
+            &format!("dense_peaks.{mig}"),
+        )
+        .unwrap();
+        assert_eq!(mig_dev, ProvenanceDep::DensePeaksDevice(mig.to_string()));
+        assert_eq!(ProvenanceDep::parse_exact(&mig_dev.as_str()).unwrap(), mig_dev);
+        let mig_entry = ProvenanceDep::infer_for_custom_field(
+            &mig_spec,
+            &format!("dense_peaks.{mig}.bf16"),
+        )
+        .unwrap();
+        assert_eq!(
+            mig_entry,
+            ProvenanceDep::DensePeaksEntry(mig.to_string(), "bf16".to_string())
+        );
+        assert_eq!(
+            ProvenanceDep::parse_exact(&mig_entry.as_str()).unwrap(),
+            mig_entry
+        );
+        // Unresolved qualified key is rejected instead of silently binding to a nonexistent pair.
+        assert!(
+            ProvenanceDep::infer_for_custom_field(&mig_spec, "dense_peaks.Missing.bf16").is_err()
+        );
     }
 }

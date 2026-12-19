@@ -756,48 +756,54 @@ def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) ->
     assert "mem.l2Bytes" not in b300_l2_fields and "memory" in b300_l2_fields
 
     # Custom TargetHandle provenance tracks clocked.store and qualified map entries
-    # (host_links.<dev>, dense_peaks.<dev>.<dtype>) independently, including across pickle.
+    # (including dotted device names like MIG profiles) independently across pickle.
+    mig_dev = "NVIDIA A100-SXM4-40GB MIG 1g.5gb"
     custom = _rime.TargetHandle(
         "sm103",
         "Custom B300",
         clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=5.0e-8)},
         host_links={"DevA": 64e9, "DevB": 32e9},
-        dense_peaks={"DevA": {"bf16": 1.0e15, "fp8": 2.0e15}},
+        dense_peaks={mig_dev: {"bf16": 78e12}, "DevA": {"bf16": 1.0e15, "fp8": 2.0e15}},
         memory=128 * 10**9,
         provenance=[
             ("clocked.store", "measured", "Custom B300", "seconds", "custom store probe"),
             ("host_links.DevA", "documented", "DevA", "bytes_per_second", "DevA link spec"),
             ("host_links.DevB", "documented", "DevB", "bytes_per_second", "DevB link spec"),
+            (f"dense_peaks.{mig_dev}", "documented", mig_dev, "ops_per_second", "MIG spec"),
             ("dense_peaks.DevA.bf16", "documented", "DevA", "ops_per_second", "DevA bf16 spec"),
             ("dense_peaks.DevA.fp8", "documented", "DevA", "ops_per_second", "DevA fp8 spec"),
             ("memory", "documented", "Custom B300", "bytes", "custom spec"),
         ],
     )
     custom = pickle.loads(pickle.dumps(custom))
-    barrier_only = custom.replace(
-        clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=9.0e-8)},
-    )
+    barrier_only = custom.replace(clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=9.0e-8)})
     assert "clocked.store" in {row[0] for row in barrier_only.provenance}
-    store_changed = custom.replace(
-        clocked={"Custom B300": targets.Clocked(store=(2.5e-7, 4.0e-12), barrier=5.0e-8)},
-    )
-    assert "clocked.store" not in {row[0] for row in store_changed.provenance}
-    assert "memory" in {row[0] for row in store_changed.provenance}
-    link_b_changed = custom.replace(host_links={"DevA": 64e9, "DevB": 16e9})
-    link_fields = {row[0] for row in link_b_changed.provenance}
+    store_changed = custom.replace(clocked={"Custom B300": targets.Clocked(store=(2.5e-7, 4.0e-12), barrier=5.0e-8)})
+    assert {"clocked.store", "memory"} & {row[0] for row in store_changed.provenance} == {"memory"}
+    link_fields = {row[0] for row in custom.replace(host_links={"DevA": 64e9, "DevB": 16e9}).provenance}
     assert "host_links.DevA" in link_fields and "host_links.DevB" not in link_fields
-    fp8_changed = custom.replace(dense_peaks={"DevA": {"bf16": 1.0e15, "fp8": 4.0e15}})
-    peak_fields = {row[0] for row in fp8_changed.provenance}
-    assert "dense_peaks.DevA.bf16" in peak_fields and "dense_peaks.DevA.fp8" not in peak_fields
+    peak_fields = {
+        row[0] for row in custom.replace(
+            dense_peaks={mig_dev: {"bf16": 78e12}, "DevA": {"bf16": 1.0e15, "fp8": 4.0e15}},
+        ).provenance
+    }
+    assert {"dense_peaks.DevA.bf16", f"dense_peaks.{mig_dev}"} <= peak_fields and "dense_peaks.DevA.fp8" not in peak_fields
+    mig_fields = {
+        row[0] for row in custom.replace(
+            dense_peaks={mig_dev: {"bf16": 90e12}, "DevA": {"bf16": 1.0e15, "fp8": 2.0e15}},
+        ).provenance
+    }
+    assert f"dense_peaks.{mig_dev}" not in mig_fields and "dense_peaks.DevA.bf16" in mig_fields
+    with pytest.raises(ValueError):
+        _rime.TargetHandle("sm103", "Custom B300", provenance=[("unknown.metric", "measured", "Custom B300", "count", "probe")])
     with pytest.raises(ValueError):
         _rime.TargetHandle(
-            "sm103",
-            "Custom B300",
-            provenance=[("unknown.metric", "measured", "Custom B300", "count", "probe")],
+            "sm103", "Custom B300",
+            dense_peaks={"A": {"b": 1.0}, "A.b": {"bf16": 2.0}},
+            provenance=[("dense_peaks.A.b", "documented", "A", "ops_per_second", "ambiguous")],
         )
     explicit = _rime.TargetHandle(
-        "sm103",
-        "Custom B300",
+        "sm103", "Custom B300",
         provenance=[("unknown.metric", "measured", "Custom B300", "count", "probe")],
         provenance_deps=["catalog_source"],
     )
