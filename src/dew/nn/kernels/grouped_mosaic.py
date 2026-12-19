@@ -541,6 +541,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         reads them whole (a kernel gradient's, `mosaic_tgmm`)."""
         return None
 
+    def _reads_in_chunks(self, ba, target) -> bool:
+        """Whether any tile of the call reads its epilogue out in chunks (`_read`), so may stage its side
+        operands a chunk at a time (`allocations.side_columns`): none of a kernel gradient's."""
+        return False
+
     def _side_plan(self, ba, config: tiling.Tiles, family: mosaic.Family):
         """How the launch at `config` stages its epilogue side operands (`allocations.side_plan`, as its
         kernel does) at its read-out (`_read`)."""
@@ -562,14 +567,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         copied 32 columns a chunk, it ran at 0.60x XLA's (row 17914). A second staging at three programs of
         a gated read's pair 128 x 64 leaves no third program's shared memory (row 17889): its plan holds
         none, at two programs it does."""
-        if tile.side_slots > 1 or not _epilogue_sides(ba):
+        if tile.side_slots > 1 or not _epilogue_sides(ba) or not self._reads_in_chunks(ba, target):
             return tile
         # Each candidate's own plan: a tile staging its sides whole holds no second staging, another of the
-        # call's may (a 64-column tile's whole beside a 128-column tile's chunks).
+        # call's may (a 64-column tile's whole beside a 128-column tile's chunks), which `legal` refuses.
         derived = self._refined(ba, self._derived(ba, target, side_slots=2), target)
         slotted = [each for each in (dataclasses.replace(tile, side_slots=2), derived)
-                   if each is not None and self.legal(ba, each, target)
-                   and not self._slots_refuse(ba, each, self.launch_family(ba, each, target))]
+                   if each is not None and self.legal(ba, each, target)]
         return min((tile, *slotted), key=lambda each: self._walk_seconds(ba, each, target))
 
     def _slots_refuse(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
@@ -1545,6 +1549,11 @@ class MosaicGmm(_Mosaic):
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         return row_tiles.output_rows(rows, config, family, self._operand_dtype(ba))
 
+    def _reads_in_chunks(self, ba, target) -> bool:
+        # A family issuing its products apart from its consumers (tcgen05's) reads its epilogue out a chunk at
+        # a time; one issuing them in its consumers reads it whole (`allocations.side_columns`).
+        return any(not family.issues_in_consumers for group in self._groups(ba, target) for family in group)
+
     def _read(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
         """The columns the launch's epilogue reads out at a time at `config` (`hooks.read_out`, as its kernel
         reads them), which its side tiles' staging follows (`allocations.side_plan`)."""
@@ -1949,10 +1958,14 @@ class MosaicGmm(_Mosaic):
             # stack's layer's first matrix lies: the rows its groups route and the tiles its table lays for
             # them, its unrouted rows' stored apart, and the matrices its routed groups read; else its rows
             # split over every group.
+            # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
+            flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
+            live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
+                                              rows=rows, groups=groups, **flags)
             census = None if dense else row_tiles.census(
                 sizes, self._output_rows(ba, unswapped, family), pricing.tile_rows(unswapped, family),
                 row_tiles.row_unit(family, self._operand_dtype(ba)), bank.shape[0], unswapped.share,
-                call.get('first'))
+                call.get('first'), rungs=mosaic_gpu.live_rows_rungs(unswapped) if live else None)
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
                                     groups=None if dense else groups, stated=census)
             routed, active = (rows, groups) if census is None else (census.rows, census.groups)
@@ -1968,12 +1981,12 @@ class MosaicGmm(_Mosaic):
                 held = rows
             else:
                 active = min(active, routed)
-                # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
-                flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
-                live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
-                                                  rows=rows, groups=groups, **flags)
-                read = rings.live_rung(-(-routed // max(active, 1)), tile.block_m) if live else tile.block_m
-                operand_bytes = depth * (active * read * row_bytes + streams * min(active, matrices) * width
+                # Each tile's rows at its own rung where the call states its groups (`Census.rows_read`); a
+                # traced call's at its mean group's.
+                read = (census.rows_read if census is not None
+                        else active * (rings.live_rung(-(-routed // max(active, 1)), tile.block_m) if live
+                                       else tile.block_m))
+                operand_bytes = depth * (read * row_bytes + streams * min(active, matrices) * width
                                          * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
