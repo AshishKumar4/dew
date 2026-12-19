@@ -878,9 +878,9 @@ def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait
     """A B300's kernel gradient over 1024 tokens of 2048 into 8192 storing a momentum's update
     (`test_gemm_template._momentum`: its fp32 tile, two column vectors and a row vector beside each tile) at
     its derived tile at one accumulator turn, where its side tiles' copies are issued before its products
-    (`pricing.Awaits.early`), whose 32 steps a tile hide their wait, none priced past them (row 17895): its
-    quote still more than the bare gradient's at that tile, the sides' bytes read whatever hides their
-    latency (`MosaicTgmm._priced`'s `stored`; row 17645)."""
+    (`pricing.Awaits.early`), whose walk over its 1024 tokens hides their wait, none priced past them (row
+    17895): its quote still more than the bare gradient's at that tile, the sides' bytes read whatever
+    hides their latency (`MosaicTgmm._priced`'s `stored`; row 17645)."""
     from test_gemm_template import _momentum
 
     from dew.nn.kernels.templates.gemm import hooks
