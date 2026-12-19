@@ -514,9 +514,9 @@ def _matrix_hooked(hook: Hook, stored_as: tuple, hooked: tuple, multiplied: tupl
                                 tuple(jnp.dtype(side.value.dtype).name for side in hook.sides),
                                 tuple(map(hook_sides.tile_dims, laid[1])))
     if isinstance(hook.fn, ColumnLocal):
-        # Its maker's declaration kept through the cotangent's rounding and its sides' spread, both
-        # entrywise: a launch binds it as it is at every output's width (`locality.bound`).
-        cotangent = ColumnLocal(cotangent, rows_local=hook.fn.rows_local)
+        # Its maker's declaration, its unit too, kept through the cotangent's rounding and its sides'
+        # spread, both entrywise: a launch binds it as it is at every output's width (`locality.bound`).
+        cotangent = dataclasses.replace(hook.fn, hook=cotangent)
     if not every:
         gradient = _kernel_gradient(multiplied[0], d_products[0], matrices[0], group_sizes, *multiplied[1:],
                                     compute, None, plain, epilogue=cotangent, epilogue_sides=laid,

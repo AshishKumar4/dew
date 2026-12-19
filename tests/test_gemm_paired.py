@@ -498,6 +498,12 @@ def _round_trip(gradient):
     return gradient.astype(jnp.bfloat16).astype(jnp.float32)
 
 
+def _blocks_round_trip(gradient):
+    """`_round_trip` read 32 columns at a time: a hook reading whole blocks, every tile it is called at
+    whole blocks of 32 columns."""
+    return _round_trip(gradient.reshape(*gradient.shape[:-1], -1, 32)).reshape(gradient.shape)
+
+
 @runs("sm90")
 @pytest.mark.parametrize("gathered", [False, True], ids=["rows as they lie", "rows at a table"])
 def test_a_pairs_kernel_gradients_store_through_one_hook_in_their_one_launch(gathered):
@@ -707,7 +713,8 @@ def test_a_pairs_matrices_hooked_together_fuse_into_their_one_launch_and_never_o
 def test_a_query_and_keys_matrices_hooked_together_fuse_where_their_update_is_declared_local():
     """`gemm.gemm`'s pullback of a query's and a key's matrices side by side (`beside`, 128 and 64 columns,
     a grouped-query projection's) hooked at both (row 17770) on an assumed H100: an update its maker
-    declares local (`ColumnLocal`, kept through the kernel gradients' `MatrixCotangent`), and a plain one
+    declares local (`ColumnLocal`, kept through the kernel gradients' `MatrixCotangent`, at any slice or at
+    blocks of 32 columns, its unit kept too: row 17897), and a plain one
     whose binding at each width is one cell's program (`locality._alike`, row 17883), one kernel gradient
     launch over their cotangents side by side, one result each in the operands' order; one reading its
     gradient's width binds each width's own program, which no launch shares, so it refuses
@@ -732,7 +739,8 @@ def test_a_query_and_keys_matrices_hooked_together_fuse_where_their_update_is_de
         call = functools.partial(glue.hooked, hook=Hook(update), stored_as=("float32",), operand=matrices)
         return jax.eval_shape(functools.partial(glue.layout, call), *typed)
 
-    for update in (ColumnLocal(_round_trip, rows_local=True), _round_trip):
+    for update in (ColumnLocal(_round_trip, rows_local=True), _round_trip,
+                   ColumnLocal(_blocks_round_trip, rows_local=True, unit=32)):
         with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
               tuning.seen() as launches):
             fused, _ = hooked(update)
