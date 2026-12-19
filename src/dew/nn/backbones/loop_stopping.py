@@ -599,8 +599,7 @@ class Repack(NamedTuple):
             array = jnp.broadcast_to(array, (groups * rows, *array.shape[1:]))
         grouped = _placed_groups(array.reshape(groups, rows, *array.shape[1:]), self.source)
         with typed_mesh(grouped):
-            picked = jax.vmap(lambda held, index: held[index])(
-                grouped, jnp.maximum(self.source[:, :size, 0], 0))
+            picked = jax.vmap(lambda held, index: held[index])(grouped, self.source[:, :size, 0])
         return picked.reshape(groups * size, *array.shape[1:])
 
     @property
@@ -932,11 +931,11 @@ def _blocks_repacked(blocks: jax.Array, plan: Repack, size: int) -> jax.Array:
     them (row 17661: numbered again, by a sort of every row's slots, to the same numbers)."""
     groups, rows, length = plan.source.shape
     batch = groups * rows
-    held = (plan.source[:, :size] >= 0).reshape(groups * size, length)
     if plan.heads is None:
-        # Each compacted row one source row whole: its row taken whole (`Repack.gathered_rows`).
-        picked = plan.gathered_rows(jnp.broadcast_to(blocks, (batch, length)), size)
-        return jnp.where(_slots_as(held, picked), picked, -1)
+        # Each compacted row is one source row whole (`Repack.gathered_rows`): `plan.source` holds a
+        # nonnegative permutation, so no slot is missing.
+        return plan.gathered_rows(jnp.broadcast_to(blocks, (batch, length)), size)
+    held = (plan.source[:, :size] >= 0).reshape(groups * size, length)
     source = plan.gathered(jnp.broadcast_to(blocks, (batch, length)), size)
     owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
     return _ranked_keys(jnp.where(held & (source >= 0), plan.gathered(owner, size) * length + source, -1))
