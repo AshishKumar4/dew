@@ -73,11 +73,13 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
     """Public `PPOObjective` with a packed rollout, an unbanked four-pass actor (`Loop(gathered=False)`),
     and a non-looped critic exposes the actor's loop and policy subtree for FSDP gathered planning,
     honors saved gathered-rung replay, and matches sharded actor/critic updates (row 17953)."""
+    import dataclasses
+
     import jax.numpy as jnp
     import numpy as np
     import optax
     from jax.sharding import NamedSharding, PartitionSpec
-    from reference_error import assert_computes_the_oracle, widened
+    from reference_error import assert_computes_the_oracle
     from test_run_artifact import ppo_batch
 
     from dew.distributed.batches import batch_shardings, shard_batch
@@ -89,15 +91,21 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
     from dew.training.narrow import stored_root
     from dew.training.planning import FitSearch
 
+    def to_f64(tree):
+        return jax.tree.map(
+            lambda x: jax.device_put(np.asarray(x, jnp.float64), x.sharding)
+            if isinstance(x, jax.Array) and jnp.issubdtype(x.dtype, jnp.floating) else x,
+            tree,
+        )
+
     seq_len = 2
     with jax.enable_x64(new_val=True):
         actor_model = CausalTransformer(
             vocab_size=32, emb_features=16, num_layers=4, num_heads=2, head_dim=8, mlp_features=32,
-            max_seq_len=32, dtype=jnp.float64, param_dtype=jnp.float64,
-            loop=Loop(4, layers=(1, 3), gathered=False))
+            max_seq_len=32, dtype=jnp.float64, loop=Loop(4, layers=(1, 3), gathered=False))
         critic_model = ValueHead(CausalTransformer(
             vocab_size=32, emb_features=16, num_layers=2, num_heads=2, head_dim=8, mlp_features=32,
-            max_seq_len=32, dtype=jnp.float64, param_dtype=jnp.float64))
+            max_seq_len=32, dtype=jnp.float64))
         ppo = PPOObjective(actor_model, seq_len, critic=critic_model, beta=0.0)
         sharded_ppo = PPOObjective(actor_model.clone(loop=Loop(4, layers=(1, 3), gathered="sharded")),
                                    seq_len, critic=critic_model.clone(), beta=0.0)
@@ -107,11 +115,13 @@ def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_update
                             advanced=advanced)
         trainer_s = Trainer(sharded_ppo, optax.sgd(0.1), key=0, mesh=mesh, checkpoints=None, tracker=None,
                             advanced=advanced)
-        batch = shard_batch(mesh, widened(ppo_batch(ppo, trainer_g, count=2)))
+        batch = to_f64(shard_batch(mesh, ppo_batch(ppo, trainer_g, count=2)))
         assert ppo.loop_input_shape(batch) == (2, seq_len)
 
         state_g, _, _ = trainer_g.place()
         state_s, _, _ = trainer_s.place()
+        state_g = dataclasses.replace(state_g, variables=to_f64(state_g.variables))
+        state_s = dataclasses.replace(state_s, variables=to_f64(state_s.variables))
         looped = ppo.looped(state_g.variables)
         assert looped is not None and stored_root(state_g.variables, looped[1]) == ("policy",)
 

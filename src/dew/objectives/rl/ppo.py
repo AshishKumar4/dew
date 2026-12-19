@@ -226,7 +226,8 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         return self.actor.row_tokens(batch)
 
     def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
-        """The actor's `[rows, tokens]` per microbatch from packed rollout ids (`Objective.loop_input_shape`)."""
+        """The actor's `[rows, tokens]` per microbatch from packed rollout ids
+        (`Objective.loop_input_shape`)."""
         return self.actor.loop_input_shape(batch)
 
     def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
@@ -346,7 +347,7 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         # The rollout's packed columns laid out once (`Coordinates`), the layout the backbone reads, its
         # groups' shared prompts among them (`packed_coordinates`).
         laid = packed_coordinates(batch, -1)
-        with component("critic"), planned_gathering(False):
+        with component("critic"), planned_gathering(gathered=False):
             values = self.critic.apply(part(variables, "critic"), ids[:, :-1], coordinates=laid,
                                        mutable=list(opened) or False, **progressed(self.critic, progress))
         values, sown = values if opened else (values, {})

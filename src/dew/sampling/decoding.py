@@ -43,6 +43,7 @@ from dew.layout import valid_order
 from dew.mesh import explicit_placement, row_axes, spec_axes
 from dew.nn import categorical
 from dew.nn.scatter import DROPPED, gather_positions
+from dew.nn.sharding import spec_partitions
 from dew.sampling.vocabulary import (
     Referencing,
     Tokenizing,
@@ -340,7 +341,7 @@ def _vocabulary_axes(scores: jax.Array):
     """The Explicit axes splitting `scores` `[rows, vocab]`'s vocabulary (`explicit_placement`), None where
     none does."""
     placed = explicit_placement(jax.typeof(scores))
-    return None if placed is None else (*placed.spec, None, None)[1]
+    return None if placed is None else spec_partitions(placed.spec, 2)[1]
 
 
 def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
@@ -379,8 +380,7 @@ def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
     they lie and left split (row 17384: a map that held the Auto axis whole gathered its rows into each
     group)."""
     placed = explicit_placement(jax.typeof(scores))
-    spec = (*placed.spec, None, None) if placed is not None else (None, None)
-    rows, vocab = spec[0], spec[1]
+    rows, vocab = spec_partitions(placed.spec, 2)[:2] if placed is not None else (None, None)
     if placed is not None and rows is None:
         automatic = set(placed.mesh.axis_names) - set(placed.mesh.explicit_axes)
         taken = row_axes(scores.shape[0], mesh=placed.mesh)

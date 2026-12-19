@@ -778,12 +778,12 @@ def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_ste
     next_resumed, resumed_loss, *_ = step_resumed(states[0], tokens)
     next_fresh, fresh_loss, *_ = step_fresh(states[1], tokens)
     np.testing.assert_array_equal(np.asarray(resumed_loss), np.asarray(ref_loss_resumed))
-    t_f32 = bf16_teacher_logits.astype(jnp.float32)
-    s_f32 = fresh_student_logits.astype(jnp.float32)
+    t_f32 = jnp.asarray(bf16_teacher_logits, jnp.float32)
+    s_f32 = jnp.asarray(fresh_student_logits, jnp.float32)
     expected_kl = jnp.mean(jnp.sum(
         jax.nn.softmax(t_f32) * (jax.nn.log_softmax(t_f32) - jax.nn.log_softmax(s_f32)), axis=-1))
     assert_fp32_reduction_bound(
-        float(fresh_loss), float(expected_kl), max(abs(float(expected_kl)), 1.0), bf16_teacher_logits.size)
+        float(fresh_loss), float(expected_kl), max(abs(float(expected_kl)), 1.0), t_f32.size)
     assert not np.array_equal(np.asarray(bf16_teacher_logits), np.asarray(fp8_teacher_logits))
     assert any(not np.array_equal(a, np.asarray(b)) for a, b in zip(
         jax.tree.leaves(initial_fresh_params),

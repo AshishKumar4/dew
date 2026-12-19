@@ -88,6 +88,7 @@ from .sharding import (
     rows_like,
     sequence_heads,
     sequence_shards,
+    spec_partitions,
     whole_along,
 )
 
@@ -176,11 +177,15 @@ def _row_split(x) -> MeshAxes | None:
         # its type splits them alone (a whole operand on a mesh whose rules name the rows' axis was mapped
         # as split, row 15340).
         placed = explicit_spec(x)
-        if placed is None or any(entry is not None for entry in placed.spec[1:]):
+        if placed is None:
             return None
-        rows = placed.spec[0]
+        entries = spec_partitions(placed.spec, x.ndim)
+        if any(entry is not None for entry in entries[1:]):
+            return None
+        rows = entries[0]
         return rows if rows is not None and automatic <= set(mesh_axes(rows)) else None
-    residual, hidden = (tuple(logical_spec(axes, x.shape)) for axes in (RESIDUAL, MLP_HIDDEN))
+    residual, hidden = (spec_partitions(logical_spec(axes, x.shape), x.ndim)
+                        for axes in (RESIDUAL, MLP_HIDDEN))
     if any(entry is not None for spec in (residual, hidden) for entry in spec[1:]):
         return None
     rows = residual[0] if residual else None

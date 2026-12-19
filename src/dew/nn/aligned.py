@@ -722,13 +722,17 @@ def _may_split(limbs) -> bool:
     """Whether a limb may lie across devices: its type's sharding names a mesh axis (an Explicit one), or
     the trace's mesh or its type's has an Auto axis of more than one device, which the compiler may split it
     over and its type does not state."""
+    from dew.nn.sharding import spec_partitions
+
     def split(mesh) -> bool:
         return any(kind == jax.sharding.AxisType.Auto and size > 1
                    for kind, size in zip(mesh.axis_types, mesh.axis_sizes, strict=True))
 
     kinds = [jax.typeof(limb).sharding for limb in limbs]
     return split(jax.sharding.get_abstract_mesh()) or any(
-        split(kind.mesh) or any(entry is not None for entry in kind.spec) for kind in kinds)
+        split(kind.mesh) or any(entry is not None for entry in spec_partitions(kind.spec))
+        or bool(kind.spec.unreduced)
+        for kind in kinds)
 
 
 def _written(lead, kept, sticky, negative, lowest: int, digit: int, limits) -> jax.Array:

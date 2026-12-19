@@ -1263,8 +1263,7 @@ def _memory_rule_paths(value: JSON) -> Iterator[tuple[tuple[int | str, ...], dic
     while stack:
         path, node = stack.pop()
         if isinstance(node, list):
-            for index in range(len(node) - 1, -1, -1):
-                stack.append(((*path, index), node[index]))
+            stack.extend(((*path, index), node[index]) for index in range(len(node) - 1, -1, -1))
         elif isinstance(node, dict):
             fields = _memory_rule(node)
             if fields is not None and fields is not node:

@@ -2085,7 +2085,8 @@ class LMObjective(TokenScorer):
                                        amax=scores.amax), scores, units)
 
     def _targets_weighed(self, weights: jax.Array, batch: Batch, width) -> tuple[
-            Callable[[jax.Array], jax.Array], jax.Array, Callable[[Weighs], tuple[jax.Array, jax.Array]], bool]:
+            Callable[[jax.Array], jax.Array], jax.Array,
+            Callable[[Weighs], tuple[jax.Array, jax.Array]], bool]:
         """How its loss weighs its targets' cross entropies (`token_weights`): a cross entropy's weighing, at
         its probability's weight where it weighs them so (`ProbabilityWeights`), read from that cross entropy
         alone; the targets' count; the loss's per-token mass weights and total mass, from how its term

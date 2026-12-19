@@ -45,14 +45,18 @@ def token_placed(values: jax.Array, like: jax.Array) -> jax.Array:
     """`values` `[B, S, ...]` laid along its rows and tokens as `like` `[B, S, ...]` lies where an Explicit
     axis splits them, its further dimensions as they lie: a token-aligned result a computation along whole
     rows made, back where the row's tokens came from (row 17787)."""
-    from dew.nn.sharding import explicit_spec
+    from dew.mesh import explicit_placement
+    from dew.nn.sharding import explicit_spec, spec_partitions
 
     laid = explicit_spec(like)
     if laid is None:
         return values
     own = explicit_spec(values)
-    rest = (None,) * (values.ndim - 2) if own is None else tuple(own.spec)[2:]
-    spec = jax.sharding.PartitionSpec(*tuple(laid.spec)[:2], *rest)
-    if own is not None and own.spec == spec:
+    raw_own = explicit_placement(jax.typeof(values))
+    rest = (None,) * (values.ndim - 2) if own is None else spec_partitions(own.spec, values.ndim)[2:]
+    partitions = (*spec_partitions(laid.spec, 2)[:2], *rest)
+    spec = (jax.sharding.PartitionSpec(*partitions) if raw_own is None
+            else raw_own.spec.update(partitions=partitions))
+    if raw_own is not None and raw_own.spec == spec:
         return values
     return jax.sharding.reshard(values, jax.sharding.NamedSharding(laid.mesh, spec))
