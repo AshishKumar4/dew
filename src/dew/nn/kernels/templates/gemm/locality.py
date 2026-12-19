@@ -755,11 +755,20 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         # program stores it.
         kernel = 'kernel' in ba
         extent = routed if kernel else ba['tokens'].shape[-1] // hooks.ranges
-        width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if kernel else ba['cotangent'].shape[-1]
+        first, *beside = (each.shape[-2 if ba.get('trans_rhs') else -1] if kernel else each.shape[-1]
+                          for each in (ba['kernel' if kernel else 'cotangent'], *(ba.get('beside') or ())))
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))
-        after = bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit)
-        if not ba.get('dense') and not _restricts_whole(after):
+        after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
+        # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
+        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding is the
+        # first's (a hook declared local, bound as it is at every width), sideless; another width's own
+        # domain binds another program, which no launch shares, so none runs it.
+        if set(beside) - {first} and (ba.get('epilogue_operands') or any(
+                bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit) is not after
+                for width in set(beside) - {first})):
+            after, handed = None, hooks.epilogue
+        elif not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
             after, handed = None, hooks.epilogue
     return dataclasses.replace(

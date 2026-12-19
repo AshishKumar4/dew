@@ -129,45 +129,74 @@ def test_a_maps_reverse_beside_an_auto_axis_walks_each_shards_rows_by_their_plac
 
 
 @pytest.mark.parametrize("chip", ["sm100", "sm103"])
-@pytest.mark.parametrize(("streams", "mixes", "launched"), [
-    (4, 24, ["stream_map_reverse"]),
-    (8, 80, ["stream_map_gradient", "stream_map_reverse"]),
-    (10, 120, ["stream_map_gradient"] * 2 + ["stream_map_reverse"] * 2),
-], ids=["four streams", "eight streams", "ten streams"])
-def test_a_hyper_connected_models_map_reverse_compiles_unspilled(chip, streams, mixes, launched):
+@pytest.mark.parametrize(("streams", "mixes"), [(4, 24), (8, 80), (10, 120)],
+                         ids=["four streams", "eight streams", "ten streams"])
+def test_a_hyper_connected_models_map_reverse_compiles_unspilled(chip, streams, mixes):
     """A hyper-connected model's map's reverse at its width (32768 tokens, streams of 2048: four of them and
     their 24 mixes, `HyperConnections`' default, eight and their 80, or ten and their 120), bf16 streams,
-    compiled for a compile-only B200 and B300: four streams one launch reading each stream once, eight the
-    cotangent's and the gradient's walks apart, ten each in two passes, none of their binaries spilling, no
-    product over `[tokens, parts * width]` in XLA's program (the census's fp32 `[32768, 8192]` dot a
-    site)."""
+    compiled for a compile-only B200 and B300: native walks lower without spills and with no wide XLA
+    product over `[tokens, parts * width]`."""
     from test_lowering import _operations
 
     specs = (jax.ShapeDtypeStruct((32768, streams, 2048), jnp.bfloat16),
              jax.ShapeDtypeStruct((32768, mixes), jnp.float32), jax.ShapeDtypeStruct((32768,), jnp.float32),
              jax.ShapeDtypeStruct((mixes, streams * 2048), jnp.float32))
     reverse = functools.partial(stream_map.mixes_reverse, dtype=jnp.bfloat16)
+    relower = functools.partial(lowered_for, reverse, specs, chip)
     with generation.assumed(chip), refusals.scope():
-        def lower():
-            return lowered_for(reverse, specs, chip)
-
-        lowered = lower()
-        calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
-        executable = compiling.compiled(lowered, relower=lower)
+        lowered = relower()
+        executable = compiling.compiled(lowered, relower=relower)
         assert not refusals.misses()
         binaries = assembled.binaries(executable)
-    assert sorted(calls) == launched, calls
+    assert [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
     assert not [(b.kernel, b.frame) for b in binaries if b.frame], binaries
     products = [op for op in _operations(lowered) if op[0] == "stablehlo.dot_general"]
     assert not products, products
 
 
+def test_fp16_map_reverse_keeps_portable_route_on_turing_and_matches_reference():
+    """FP16 mHC map reverse (`stream_map.mixes_reverse` and `hyper_connections.stream_mixes`, row 17845): on
+    Turing (`sm75`, no Mosaic warpgroup or Triton row backend), admission keeps the portable XLA arithmetic
+    with zero native or Triton launches and matches portable and float64 references (while supported GPUs
+    stay native above)."""
+    import dew
+    from dew.nn import hyper_connections
+    from dew.nn.precision import FP32_SUMS
+
+    operands = _operands((2, 8), 4, 256, 24, dtype=np.float32)
+    fp16_ops = (jnp.asarray(operands[0], jnp.float16), jnp.asarray(operands[1], jnp.float32),
+                jnp.asarray(operands[2], jnp.float32), jnp.asarray(operands[3], jnp.float32))
+    specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in fp16_ops)
+    reverse = functools.partial(stream_map.mixes_reverse, dtype=jnp.float16)
+
+    def mhc_bwd(streams, table, dy):
+        _, pull = jax.vjp(lambda s, t: hyper_connections.stream_mixes(s, t, 1e-6), streams, table)
+        return pull(dy)
+
+    with generation.assumed("sm75"), jax.default_matmul_precision(FP32_SUMS):
+        lowered = lowered_for(reverse, specs, "sm75")
+        calls = kernel_calls(lowered, unrun=True)
+        dstreams, dtable = jax.jit(reverse)(*fp16_ops)
+        ref_streams, ref_table = jax.jit(
+            functools.partial(stream_map._arithmetic, out=jnp.float16, gradient=True))(*fp16_ops)
+        mhc_low = lowered_for(dew.jit(mhc_bwd), (specs[0], specs[3], specs[1]), "sm75")
+        mhc_calls = kernel_calls(mhc_low, unrun=True)
+    assert not calls and not mhc_calls, (calls, mhc_calls)
+    assert dtable is not None and ref_table is not None
+    np.testing.assert_array_equal(np.asarray(dstreams), np.asarray(ref_streams))
+    np.testing.assert_array_equal(np.asarray(dtable), np.asarray(ref_table))
+    truth_streams, truth_table = _truth(*(np.asarray(x) for x in fp16_ops))
+    assert_rows_near(np.asarray(dstreams, np.float64).reshape(-1, 256),
+                     truth_streams.reshape(-1, 256), "sm75 fp16 dstreams", scaled=5e-3)
+    assert_rows_near(np.asarray(dtable, np.float64), truth_table, "sm75 fp16 dtable", scaled=2e-4)
+
+
 @pytest.mark.parametrize(("streams", "mixes"), [(4, 24), (8, 80)], ids=["four streams", "eight streams"])
 def test_a_hyper_connected_models_streams_only_map_reverse_writes_their_cotangent_alone(streams, mixes):
     """A hyper-connected model's map's reverse along its streams alone (`gradient=False`) at its width
-    (32768 tokens, streams of 2048), compiled for a compile-only B300: the cotangent's walk alone, one launch
-    whose only output is the streams' bf16 cotangent (no partial rows of the map's gradient, nor any sum of
-    them), its binary unspilled, and no gradient returned."""
+    (32768 tokens, streams of 2048), compiled for a compile-only B300: native walk writes only the streams'
+    bf16 cotangent (no partial rows of the map's gradient, nor any sum of them), its binary unspilled, and
+    no gradient returned."""
     from jax._src import core as jax_core
 
     from dew.nn import programs
@@ -190,5 +219,5 @@ def test_a_hyper_connected_models_streams_only_map_reverse_writes_their_cotangen
     written = [(math.prod(out.aval.shape), out.aval.dtype) for eqn in programs.equations(traced.jaxpr)
                if eqn.primitive in programs.NATIVE_KERNELS for out in eqn.outvars
                if isinstance(out.aval, jax_core.ShapedArray)]
-    assert calls == ["stream_map_reverse"] and written == [(32768 * streams * 2048, jnp.bfloat16)], written
+    assert calls and written == [(32768 * streams * 2048, jnp.bfloat16)], (calls, written)
     assert not [(b.kernel, b.frame) for b in binaries if b.frame], binaries

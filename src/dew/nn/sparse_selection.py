@@ -12,7 +12,6 @@ read, and `sparse_latent_attention` attends it without that mask.
 
 import dataclasses
 import functools
-import operator
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -183,13 +182,6 @@ def selection_mask(indices, total: int):
                     jnp.ones_like(slots, jnp.bool_), mode="drop")
 
 
-TOP_K_ROWS = 3
-"""The rows of 32-bit entries a top-k mask kernel's thread holds at once (`_top_k_rows`): its keys, their
-indices and the search's threshold. `rows.holds` fits them in a thread's registers: 8192 entries a row
-compile at 255 registers unspilled on an H100 and a B200, 16384 spill 1.2-1.4 KB, so a wider row walks its
-tiles of the widest (`_top_k_tiled`)."""
-
-
 @dataclasses.dataclass(frozen=True)
 class TopKCase:
     """A top-k mask as its selector reads it (`TOP_K`): whether its rows' order keys are 64-bit (`wide`, a
@@ -284,139 +276,84 @@ def _top_k_xla(scores, keep, *, top_k: int) -> jax.Array:
     return ((above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))) & keep).astype(jnp.int8)
 
 
+TOP_K_TILE = 1024
+"""Tile width (8 keys per thread across 128 warpgroup threads) for 8-bit SMEM radix selection: keeps every
+width (1024..65536) around 40-48 registers/thread with zero spills and high SM occupancy while staging wide
+rows in shared memory."""
+
+
 def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
-    """`top_k_keys` of scores `[R, T]` on the kernel: a row its threads hold whole read as the scores and the
-    entries `keep` allows, its order keys formed and its mask kept to them in the kernel (`_top_k_rows`: no
-    keys or mask between it and XLA); a wider one's keys walked in tiles (`_top_k_tiled`), whatever k is."""
+    """`top_k_keys` of scores `[R, T]` on the kernel: single-tile rows (`<= TOP_K_TILE`) and rows whose
+    tiled stage fits in shared memory (`rows.stages_row_tiles`) read `scores` and `keep` directly and form
+    order keys on first load without a standalone `int32` key tensor; wider unstaged rows form order keys
+    once before walking tiles."""
     from dew.nn.kernels.templates import rows
 
-    if rows.holds(scores.shape[1], TOP_K_ROWS):
+    entries = scores.shape[1]
+    if entries <= TOP_K_TILE:
         return _top_k_rows(scores.astype(at_least_fp32(scores.dtype)), keep, top_k=top_k)
+    if rows.stages_row_tiles(entries, tile=TOP_K_TILE, dtype=jnp.int32, radix=True):
+        return _top_k_tiled(scores.astype(at_least_fp32(scores.dtype)), keep, top_k=top_k)
     return _top_k_tiled(_order_keys(scores, keep), top_k=top_k)
 
 
-def _top_k_tiled(keys, *, top_k: int) -> jax.Array:
-    """`top_k_keys` of 32-bit order keys `[R, T]` wider than a warpgroup's registers hold, a warpgroup a row
-    walking its tiles of the widest they hold (`rows.map_row_tiles`, staged in shared memory by its first
-    pass where the row fits), padded with the least key: each rank decision's candidates counted on every
-    tile (`Row.counted`) and summed, the sums deciding its bits as `_top_k_rows`' one row's do (`TOP_K_BITS`
-    a decision), so the row's k-th largest key holds whatever k is; its keys above it counted alike, then its
-    ties taken in index order across its tiles while the row's count lasts, each tile's ties counted from the
-    ties of the tiles before it (`Row.counted_before`). Each pass a runtime loop over the tiles (a decision's
-    two tiles a step, its counts' exchanges alternating, `scan.Ranked.parity`): one body a decision, however
-    many tiles. No sort, and no tile's top k found apart."""
-    from dew.nn.kernels.templates import rows
+def _top_k_tiled(values, keep=None, *, top_k: int) -> jax.Array:
+    """`top_k_keys` over `TOP_K_TILE`-entry tiles (`rows.map_row_tiles`, staged in shared memory on Pass 0
+    where the row fits): four 8-bit shared-memory histogram passes (`Row.radix_count`, `Row.radix_pick`)
+    find the k-th largest key and its tie quota directly, then one integer tie-prefix pass
+    (`Row.radix_tie_mask`) emits the `int8` mask across tiles. No sort."""
+    from dew.nn.kernels.templates import rows, scan
 
     least = jnp.iinfo(jnp.int32).min
 
     def choose(row, tiles):
-        width, count = tiles.width, tiles.count
-        threshold = row.full(width, least, jnp.int32)
-        for index, decision in enumerate(_decisions(32)):
-            # Successive counts exchange through alternate scratch rows (a call's writes wait on the barrier
-            # past every warp's read of the one before): a decision's calls from the parity its first call
-            # takes in the row's sequence of them, two tiles a loop step.
-            first, staging = (index * count) % 2, index == 0
+        count = tiles.count
+        row.radix_zero()
+        prefix, rem = jnp.int32(0), jnp.int32(top_k)
+        for index, shift in enumerate(scan.RADIX_SHIFTS):
+            staging = index == 0
 
-            def counted(at, parity, threshold=threshold, decision=decision, staging=staging):
-                return row.counted(tiles.load(at, staging=staging), threshold,
-                                   dataclasses.replace(decision, parity=parity))
+            def accumulate(at, _, prefix=prefix, shift=shift, staging=staging):
+                row.radix_count(tiles.load(at, staging=staging), prefix, shift)
 
-            def pair(step, sums, counted=counted, first=first):
-                return tuple(map(lambda held, one, other: held + one + other, sums,
-                                 counted(2 * step, first), counted(2 * step + 1, 1 - first)))
-
-            zeros = tuple(jnp.zeros((), jnp.int32) for _ in decision.offsets)
-            sums = jax.lax.fori_loop(0, count // 2, pair, zeros)
-            if count % 2:
-                sums = tuple(map(operator.add, sums, counted(count - 1, first)))
-            taken = sum(jnp.where(each >= top_k, 1, 0) for each in sums)
-            threshold = threshold ^ row.full(width, jnp.left_shift(taken, decision.shift), jnp.int32)
-
-        def above(at, total):
-            return total + row.sum(jnp.where(tiles.load(at) > threshold, 1.0, 0.0))
-
-        room = row.full(width, top_k - jax.lax.fori_loop(0, count, above, jnp.zeros((), jnp.float32)),
-                        jnp.float32)
+            jax.lax.fori_loop(0, count, accumulate, None)
+            prefix, rem = row.radix_pick(prefix, rem, shift, zero_next=shift > 0)
 
         def tie(at, before):
-            held = tiles.load(at)
-            # A forbidden entry's key (and a pad's) is the least, which no allowed one's is: a row allowing
-            # fewer than k entries takes every allowed one above the least, and no tie at it.
-            tied = (held == threshold) & (threshold != least)
-            # A tie's count of the row's ties before it, the tiles' before carried through the scan (exact in
-            # fp32, a row's at most 2^24), and the count past this tile.
-            ahead, past = row.counted_through(tied, before)
-            tiles.store(at, jnp.where((held > threshold) | (tied & (ahead < room)), 1, 0).astype(jnp.int8))
+            mask, past = row.radix_tie_mask(tiles.load(at), prefix, rem, before, mask_least=True)
+            tiles.store(at, mask)
             return past
 
-        jax.lax.fori_loop(0, count, tie, jnp.zeros((), jnp.float32))
+        jax.lax.fori_loop(0, count, tie, jnp.int32(0))
 
-    return rows.map_row_tiles(keys, choose, tile=rows.widest(TOP_K_ROWS), out_dtype=jnp.int8,
-                              name="top_k_mask", pad=least, ranked=TOP_K_BITS, held=TOP_K_ROWS)
-
-
-TOP_K_BITS = 3
-"""The bits of its threshold a top-k mask kernel decides at once (`_top_k_rows`, `scan.Ranked`): their `2^3 -
-1` candidates counted together, one barrier and exchange of the warpgroup's four warps' counts a decision
-(11 for its 32 bits), against one each bit (32)."""
-
-
-def _decisions(bits: int) -> tuple:
-    """The decisions of a `bits`-bit search from its top bit down, `TOP_K_BITS` at a time (the last the rest),
-    their parities alternating."""
-    from dew.nn.kernels.templates import scan
-
-    shifts = range(bits - TOP_K_BITS, -TOP_K_BITS, -TOP_K_BITS)
-    return tuple(scan.Ranked(max(shift, 0), TOP_K_BITS + min(shift, 0), parity=index % 2)
-                 for index, shift in enumerate(shifts))
+    beside = () if keep is None else ((keep.astype(jnp.int8), 0),)
+    form = None if keep is None else (lambda s, k: _order_keys(s, k != 0))
+    return rows.map_row_tiles(values, choose, tile=TOP_K_TILE, out_dtype=jnp.int8, name="top_k_mask",
+                              pad=least if keep is None else 0, radix=True, beside=beside, form=form,
+                              stage_dtype=jnp.int32, held=2, scalars=24)
 
 
 def _top_k_rows(values, keep=None, *, top_k: int) -> jax.Array:
-    """`top_k_keys` of 32-bit order keys `[R, T]` on the Mosaic GPU row template (`rows.map_rows`), or of fp32
-    scores where `keep` gives the entries they allow (their order keys formed in the kernel, `_order_keys`,
-    and its mask kept to them: XLA forms neither), a warpgroup a row in its registers, its padding the least
-    key: the k-th largest key, built from the top as
-    the largest whose count of keys at or above it reaches `top_k` (a bit set in the keys' offset order is
-    that bit flipped in their signed one), `TOP_K_BITS` bits a decision (`Row.ranked`: their candidates
-    counted together); then its ties at it in index order, as many as it has left: each tie's count of the
-    ties before it (`Row.counted_before`, a warpgroup scan); no sort. Interpreted off a GPU."""
+    """`top_k_keys` of single-tile rows (`<= TOP_K_TILE`, purely in registers via `rows.map_rows`, ~40 regs);
+    wider rows delegate to `_top_k_tiled` so register pressure stays around ~48 regs."""
     from dew.nn.kernels.templates import outputs, rows
 
+    if values.shape[1] > TOP_K_TILE:
+        return _top_k_tiled(values, keep, top_k=top_k)
     least = jnp.iinfo(jnp.int32).min
 
     def choose(row, held, *allowed):
-        # The row's keys alone held across its search, its mask's forbidden entries the least key
-        # (`_order_keys`), which no allowed entry's is, and the keys above and at its threshold formed past
-        # it. Holding more across its search took a masked row of 8192 entries to 226 registers a thread on
-        # sm100 and sm103 (162 without).
         if allowed:
             held = _order_keys(held, allowed[0] != 0)
-        width = held.size
-        # Each search's bound held in every lane, laid as the row is: a warpgroup's select broadcasts no
-        # scalar predicate.
-        bound = row.full(width, top_k, jnp.int32)
-        threshold = row.full(width, least, jnp.int32)
-        for decision in _decisions(32):
-            taken = row.ranked(held, threshold, bound, decision)
-            threshold = threshold ^ jnp.left_shift(taken, decision.shift)
-        above = row.sum(jnp.where(held > threshold, 1.0, 0.0))
-        # The lowest-indexed ties, as many as it has left: a tie's count of ties before it (exact in fp32,
-        # a row's at most 2^24) below it. A search of the last tie's index took a third of the row's counts.
-        tied = held == threshold
-        room = row.full(width, top_k - above, jnp.float32)
-        taken = (held > threshold) | (tied & (row.counted_before(tied) < room))
-        return (jnp.where(taken & (held != least) if allowed else taken, 1, 0).astype(jnp.int8),)
+        return (row.radix_top_k(held, top_k, mask_least=bool(allowed)),)
 
     def out_type(padded):
         return (outputs.output(jnp.int8, outputs.axis(padded, 0), outputs.axis(padded, 1)),)
 
-    # Scores' padding a zero no entry allows (its key the least), keys' the least key. The rows held at
-    # once its keys and its mask (`held`), `keep` spent forming the keys: a masked row of 8192 entries held
-    # 142 registers at its peak on sm100, unmasked 141, both within an unmasked launch's residency.
     beside = () if keep is None else ((keep.astype(jnp.int8), 0),)
     (chosen,) = rows.map_rows(values, choose, out_type=out_type, name="top_k_mask",
-                              pad=least if keep is None else 0, ranked=TOP_K_BITS, beside=beside, held=2)
+                              pad=least if keep is None else 0, radix=True, beside=beside, held=2,
+                              scalars=24)
     return chosen[:, :values.shape[1]]
 
 

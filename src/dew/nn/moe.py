@@ -118,6 +118,7 @@ from .sharding import (
     mapped_part,
     on_shards,
     placed_for_map,
+    whole_along,
 )
 
 # 'softmax' normalizes a token's affinities over the experts (Mixtral,
@@ -759,7 +760,10 @@ class Router(nn.Module):
         `[..., S]` numbers each row's blocks from 0 (`numbered_blocks`); a padding token, numbered -1,
         is a block of its own beside them, so it moves no real block's score. A row holds at most as
         many blocks as tokens, so its blocks' scores take the selection's own size, and each block's
-        shortlist is written by index, never as a one-hot of its experts."""
+        shortlist is written by index, never as a one-hot of its experts. Each row's tokens are read whole
+        along the sequence (`whole_along`: an Explicit sequence axis's split gathered, row 17681's review), a
+        block's tokens wherever along it they lie."""
+        selection = whole_along(selection, selection.ndim - 2)
         *rows, length, count = selection.shape
 
         def row(scores, ids):
@@ -1427,10 +1431,10 @@ def expert_dispatch[Parameters](
     it counts its own, as without them.
 
     `wire`, a low-precision recipe (`WIRES`) whose quantization of each row `project` reads the rows through
-    first (`rows_wire`), a draw's (`ExpertMLP` states one where its call draws, `inference_exchanges`): an
-    exchange moves the rows as that quantization's codes and scales, about half a bf16 row's bytes, and the
-    shard's projection reads them decoded, exactly as it would have read them (`Wired`); one differentiated
-    in its rows moves them as they are. None moves them as they are.
+    first (`rows_wire`), derived automatically at dispatch for eligible banks when `wire is None` inside a
+    draw (`inference_exchanges`): an exchange moves the rows as that quantization's codes and scales, about
+    half a bf16 row's bytes, and the shard's projection reads them decoded, exactly as it would have read
+    them (`Wired`); one differentiated in its rows moves them as they are. None moves them as they are.
     """
     if wire is not None and wire not in WIRES:
         raise ValueError(f"an exchange's wire is a recipe of {WIRES}, whose quantization of a row is its "
@@ -1451,6 +1455,11 @@ def expert_dispatch[Parameters](
     if dispatch == 'exchange' and not initializing and not exchanges(num_experts, shards):
         raise LayoutRefused("exchange dispatch needs an expert mesh axis greater than one "
                          "that divides num_experts")
+    if (wire is None and dispatch == 'exchange' and not initializing and bool(_cache.EXPERT_WIRE.value)
+            and parameter_axes and expert_bank(parameter_axes[0])
+            and isinstance(parameters, tuple) and parameters
+            and isinstance(parameters[0], (jax.Array, Layered, formats.NvFp4))):
+        wire = rows_wire(parameters[0], output_dtype, x.dtype)
     capacity = None
     # A dispatch of no slot queues none (`capacity_positions` reads a sequence's slots).
     if capacity_factor is not None and indices.size:
@@ -2218,17 +2227,11 @@ class ExpertMLP(nn.Module):
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
                   for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales))
-        # Its rows moved as the run's recipe quantizes them where its projections read them so (`rows_wire`),
-        # in a call that draws alone (`inference_exchanges`: a server's step, a sampler's generation), which
-        # no training step is, a cache's writer among them: a step's recipe reads its weight gradient's rows
-        # as they are, whatever it differentiates.
-        drawing = bool(_cache.EXPERT_WIRE.value) and not self.is_initializing()
         slots, observed = expert_dispatch(
             project, x, indices, (*kernels, *scales), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
-            sizes=sizes, combined=not self.scale_inputs, initial=joined,
-            wire=rows_wire(kernels[0], compute, x.dtype) if drawing and not scales else None)
+            sizes=sizes, combined=not self.scale_inputs, initial=joined)
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]

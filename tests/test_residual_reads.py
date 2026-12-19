@@ -1,7 +1,9 @@
 """Residual reads across decoder, diffusion and spatial transformer loops."""
 
+import contextlib
 import dataclasses
 import functools
+import json
 import math
 import re
 import zlib
@@ -22,6 +24,7 @@ from model_support import (
 )
 from reference_error import as_given, assert_as_exact, dew_path
 
+from dew._records import JSON
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
 from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -33,6 +36,7 @@ from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
 from dew.nn.cross_pass import CrossPass
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import (
+    CrossPassMemory,
     MemoryBank,
     PassReads,
     ResidualReads,
@@ -72,6 +76,12 @@ def moved_reads(variables, seed: int):
         return {name: drawn(value, keys[name]) if name.startswith(READS) else moved(value, keys[name])
                 for name, value in tree.items()}
     return {**variables, "params": moved(variables["params"], jax.random.key(seed))}
+
+
+def moved_draw(model):
+    """A check-1 draw of a looped `model`'s arms: seed `seed`'s variables, its reads drawn away from their
+    starts (`moved_reads`), and its token ids."""
+    return lambda seed: (moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed))
 
 
 def reached(model, variables, params, tokens, name: str) -> bool:
@@ -505,7 +515,8 @@ def test_a_loop_memorys_every_table_trains(case):
 def _earlier(node):
     """`node` (a state, a mapping, an optimizer's tuple) with a loop memory's tables as an earlier Dew named
     them, while the update took the writing pass's row: a shortcut's knot `k` at its iterative row `2k`, its
-    jump row beside it."""
+    jump row beside it (an optimizer group's placeholder of a table it leaves to another, `optax.MaskedNode`,
+    at both)."""
     from dew.state import TrainState
 
     if isinstance(node, Mapping):
@@ -518,7 +529,8 @@ def _earlier(node):
             kind, row, lane = found.groups()
             name = "beta_bias" if kind == "rate" else "mix_bias"
             held[f"{name}_{2 * int(row)}{lane or ''}"] = value
-            held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3
+            jump = value + 3 if isinstance(value, jax.Array) else value
+            held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = jump
         return held
     if isinstance(node, tuple):
         children = [_earlier(child) for child in node]
@@ -579,6 +591,205 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(trees(state)),
                                  jax.tree.leaves(trees(restored)), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
+
+
+@pytest.mark.parametrize("written", ["as a run writes it", "before the rename", "frozen before the rename"])
+def test_a_steps_stored_tables_say_the_timing_its_memory_ran_at(tmp_path, written):
+    """A step's stored model trees and frozen collections say the timing its loop memory ran at, which a
+    record written before that timing was recorded states none of: 'writer' where a `loop_memory` table
+    bears a name an earlier Dew gave a writer's (`legacy_named`), in the step's trees or a frozen collection
+    it records (a LoRA run's base, which the store holds apart), else 'reader'
+    (`checkpoints.stored_memory_timing`, read off the files alone; `Checkpoints.memory_timing`; row 17554)."""
+    import optax
+
+    from dew.batch import FROZEN
+    from dew.checkpoints import Checkpoints
+    from dew.state import TrainState
+
+    rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
+    looped = decoder(Loop(3, step_norm=False, rule=rule))
+    params = nn.unbox(moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"])
+    variables = ({"params": params} if written == "as a run writes it" else
+                 _earlier({"params": params}) if written == "before the rename" else
+                 {"params": {"head": jnp.zeros((2,), jnp.float32)}, FROZEN: _earlier(params)})
+    zero = jnp.zeros((), jnp.int32)
+    state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero, variables=variables,
+                       opt_state=optax.sgd(0.1).init(variables["params"]), ema=None, key=jax.random.key(0),
+                       scale=None, window_size=jnp.ones((), jnp.int32))
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, state)
+        checkpoints.wait()
+        assert checkpoints.memory_timing(1) == ("reader" if written == "as a run writes it" else "writer")
+
+
+def _untimed(value: JSON) -> JSON:
+    """`value`, a record, stating no memory timing at any depth, as a Dew before the timing was recorded
+    wrote a run's record and its steps' declarations (row 17554)."""
+    return json.loads(json.dumps(value), object_hook=lambda held: {
+        key: entry for key, entry in held.items() if key != "memory_timing"})
+
+
+def _timings(value: Mapping[str, object]) -> set[object]:
+    """The memory timings `value`, a record, states at any depth."""
+    found: set[object] = set()
+
+    def stated(held: dict[str, object]) -> dict[str, object]:
+        if "memory_timing" in held:
+            found.add(held["memory_timing"])
+        return held
+
+    json.loads(json.dumps(value), object_hook=stated)
+    return found
+
+
+SAVED_TIMINGS = {"reader": ("reader", False, False), "writer": ("writer", False, False),
+                 "writer, its step a local copy alone": ("writer", True, False),
+                 "writer over a pretrained decoder, its step a local copy alone": ("writer", True, True)}
+"""Each run the untimed witness saves: its memory's timing, whether its step is a local copy alone, and
+whether its loop is the run's own over a pretrained decoder (`DecoderRunConfig.loop`) or its model's."""
+
+
+def _saved_untimed(tmp_path, monkeypatch, case: str):
+    """The run `case` names (`SAVED_TIMINGS`), its memory's loop trained one step by Muon and saved as a Dew
+    before the timing was recorded saved it: its `run.json` and its step's declarations stating none, a
+    writer's tables under the names that Dew gave them on each tier (`_earlier`), its persistent step gone
+    where its local copy is to be left alone. Its runs at a timing (`configured(timing, name, steps)`), its
+    directory and the state its step holds."""
+    import shutil
+
+    from test_lm_recipe import export_tiny_decoder, pretrained_config, run_config, write_token_files
+
+    from dew.checkpoints import Checkpoints
+    from dew.inference.tasks import record_needs_memory_timing
+    from dew.optim import Muon, OptimConfig
+
+    timing, local, pretrained = SAVED_TIMINGS[case]
+    tokens = write_token_files(tmp_path / "tokens", 1280, 256)
+    decoder = export_tiny_decoder(tmp_path / "decoder") if pretrained else None
+    tiers = (("--trainer.local-directory", str(tmp_path / "local"), "--trainer.local-every", "1") if local
+             else ())
+
+    def configured(timing: str, name: str, steps: int):
+        # A decoder whose loop memory runs at `timing`, trained by Muon, under `name`: the run's loop over a
+        # pretrained one, or a fresh two-layer one's own.
+        flags = ("--trainer.steps", str(steps), "--trainer.name", name, "--max-new-tokens", "0",
+                 "--trainer.eval-every", "None", *tiers)
+        loop = Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2,
+                                                           memory_timing=timing))
+        optim = OptimConfig(optimizer=Muon(), lr=5e-2)
+        if decoder is not None:
+            return dataclasses.replace(pretrained_config(tokens, decoder, *flags, loop=loop), optim=optim)
+        config = run_config(tokens, *flags, model='{"emb_features": 16, "num_layers": 2, "num_heads": 2}')
+        return dataclasses.replace(config, optim=optim, model=config.model.with_fields(loop=loop))
+
+    saving, staging = Checkpoints.save, Checkpoints._stage_item
+
+    def earlier(self, step, state, *args, artifact: JSON = None, **kwargs):
+        return saving(self, step, _earlier(state) if timing == "writer" else state, *args,
+                      artifact=_untimed(artifact), **kwargs)
+
+    def staged(self, step, state, *args, **kwargs):
+        return staging(self, step, _earlier(state) if timing == "writer" else state, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Checkpoints, "save", earlier)
+        patched.setattr(Checkpoints, "_stage_item", staged)
+        first = configured(timing, "earlier", 1).run()
+    directory = tmp_path / "runs" / "earlier"
+    record = directory / "run.json"
+    record.write_text(json.dumps(_untimed(json.loads(record.read_text()))))
+    assert record_needs_memory_timing(json.loads(record.read_text()))
+    if local:
+        shutil.rmtree(directory / "1")
+    return configured, directory, first
+
+
+def _assert_served_and_fit_at(configured, directory, first, timing: str) -> None:
+    """The saved run in `directory` (`SavedRun`, as every loader of a run reads it) declares `timing`, and its
+    model's logits and gradient at the run's weights (`first`'s) are the run's model's, which the other
+    timing's are not; the trainer the run builds (`RunConfig.built`), fit in Python over a copy of it, is
+    refused at the other timing, which trained another computation, and resumes at its own."""
+    import shutil
+
+    from dew.checkpoints import Checkpoints
+    from dew.inference.tasks import SavedRun, saved_model
+    from dew.training import MeshSpec
+
+    other = "writer" if timing == "reader" else "reader"
+    saved = SavedRun.pinned(str(directory))
+    assert _timings(saved.record) == {timing}
+    variables = saved.variables(ema=False)
+    assert_leaves_equal(variables["params"], first.variables["params"], "saved")
+    built = {each: configured(each, "apart", 2).prepare() for each in ("reader", "writer")}
+    tokens = ids()
+
+    def computed(model):
+        def loss(params):
+            logits = model.apply({**variables, "params": params}, tokens)
+            return jnp.sum(jnp.square(jnp.asarray(logits, jnp.float32))), logits
+        return jax.jit(jax.grad(loss, has_aux=True))(variables["params"])
+
+    run = computed(built[timing].objective.model)
+    assert_leaves_equal(computed(saved_model(saved.record, None).build()), run, "saved, the run's model")
+    assert not np.array_equal(np.asarray(computed(built[other].objective.model)[1]), np.asarray(run[1]))
+    copied = directory.parent / "copied"
+    shutil.copytree(directory, copied)
+    for each in (other, timing):
+        prepared = built[each]
+        with Checkpoints(str(copied)) as checkpoints:
+            trainer = prepared.run.built(prepared.objective, MeshSpec(), None, checkpoints=checkpoints)
+            if each == other:
+                with pytest.raises(ValueError):
+                    trainer.fit(prepared.dataset, steps=2)
+            else:
+                assert int(trainer.fit(prepared.dataset, steps=2).step) == 2
+
+
+@pytest.mark.mesh
+@pytest.mark.parametrize("case", list(SAVED_TIMINGS))
+def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_at_the_timing_it_ran(
+        tmp_path, monkeypatch, case):
+    """A language model run whose loop memory ran at `timing` (`ResidualReads.memory_timing`), saved as a Dew
+    before the timing was recorded saved it (`_saved_untimed`), is read by every reader of it at the timing
+    its step's stored tables say (`Checkpoints.memory_timing`): its record, loaded by its directory or as
+    `dew train run.json` names it (`RunConfig.load`, `run_named`); its saved run and the trainer it builds
+    (`_assert_served_and_fit_at`, `Checkpoints.artifact`, the one boundary resume and serving share); and a
+    resume as `dew train run.json` reads it, whose next Muon step is bit for bit the step of the run trained
+    on without a stop. A run whose step is its local copy alone (its persistent save never landed), its loop
+    its model's or its own over a pretrained decoder, holds its record's timing unresolved until its resume
+    reads it off the local step it selects (`RunConfig._timed_as`), through an override of the run too, and a
+    run stating the other timing is refused its step; a step the fit then saved beside the record is read at
+    the timing its declaration states. Row 17554: such a run read as the reader's, so a writer's resumed
+    under another recurrence and served another model, a `run.json` loaded by its file read its loop at the
+    reader's timing while its resume read the writer's, and a fit compared a declaration stating no timing
+    and resumed under any."""
+    from dew._cli.main import run_named
+    from dew.checkpoints import Checkpoints
+    from dew.config.lm import LMRunConfig
+
+    timing, local, pretrained = SAVED_TIMINGS[case]
+    configured, directory, first = _saved_untimed(tmp_path, monkeypatch, case)
+    named = run_named(str(directory / "run.json"), ())
+    other = "writer" if timing == "reader" else "reader"
+    if local:
+        with pytest.raises(ValueError):
+            configured(other, "earlier", 2).run()
+        if pretrained:
+            # A timing an override states is the run's, the default's value too, refused the step it resumes.
+            with pytest.raises(ValueError):
+                named.override({"trainer.steps": 2, "loop.rule.memory_timing": other}).run()
+    else:
+        assert _timings(LMRunConfig.load(str(directory)).record()) == _timings(named.record()) == {timing}
+        _assert_served_and_fit_at(configured, directory, first, timing)
+        with Checkpoints(str(directory)) as checkpoints:
+            assert checkpoints.memory_timing(1) == timing
+        # The copy the fit continued saved its step under the timing's own names, its record as it was.
+        assert _timings(LMRunConfig.load(str(directory.parent / "copied")).record()) == {timing}
+    resumed = named.override({"trainer.steps": 2}).run()
+    straight = configured(timing, "straight", 2).run()
+    assert int(resumed.step) == int(straight.step) == 2
+    for tree in ("variables", "opt_state"):
+        assert_leaves_equal(getattr(resumed, tree), getattr(straight, tree), tree)
 
 
 def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path):
@@ -661,6 +872,178 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     np.testing.assert_array_equal(written, lanes)
 
 
+TIMED_WALKS = {"two passes": (2, None), "four passes": (4, None), "eight passes": (8, None),
+               "eight passes cut at four": (8, 4)}
+"""Exp walks of residual reads by time (`Loop.sampler`), each its passes and its truncated backpropagation's
+passes (`Loop.backprop_steps`)."""
+
+
+@pytest.mark.parametrize("timing", ["reader", "writer"])
+@pytest.mark.parametrize("walked", list(TIMED_WALKS))
+def test_a_memorys_lanes_move_at_the_row_its_timing_names(walked, timing):
+    """A loop memory's lanes (`ResidualReads.memory_timing`) as an exp walk of reads by time leaves them after
+    each evaluation (its sown estimates) are the memory's own recursion over its update (`CrossPassMemory`),
+    its tables and reads drawn away from their starts: under the reader's timing, from zero lanes, each
+    evaluation's moved toward the total the evaluation before wrote at its own row before it reads them;
+    under the writer's, from the first pass's total, each evaluation's moved toward its own total at its own
+    row once written, as a memory trained before the reader's timing moved them (row 17554: such a memory
+    read the reader's lanes, half its own at two passes). A one-lane memory at its drawn rate of a half,
+    each total 2: the writer's reads 2 at every pass, the reader's 1 at two passes and 1.984375 at eight. The
+    walk's lanes are as exact as the recursion's arithmetic gives them (check 1, against the float64
+    recursion), where a pass a row apart moves them by their whole update."""
+    steps, cut = TIMED_WALKS[walked]
+    reads = ResidualReads(1, TimeReads(3), memory_lanes=2, memory_timing=timing)
+    loop = Loop(steps, step_norm=False, sampler="exp", backprop_steps=cut, rule=reads)
+    looped = decoder(loop)
+    written = timing == "writer"
+    taus = [row.tau for row in evaluation_plan(loop.sampler, loop.steps, loop.horizon)]
+
+    def walk(pending, totals, taus, *, count: int, dtype, moved):
+        # The lanes the first pass leaves and those each evaluation after it leaves, from its `pending`
+        # total, by the timing's recursion.
+        lanes = jnp.broadcast_to(pending.astype(dtype) if written else jnp.zeros(pending.shape, dtype),
+                                 (count, *pending.shape[1:]))
+        left, pending = [lanes], pending[0]
+        for total, tau in zip(totals, taus, strict=True):
+            lanes = moved(lanes, total if written else pending, tau)
+            left.append(lanes)
+            pending = total
+        return jnp.stack(left)
+
+    def sown(model, variables, tokens):
+        state = model.apply(variables, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+        first, estimates = state["first"][0], state["estimates"][0]
+        assert isinstance(first, MemoryBank) and isinstance(estimates, MemoryBank)
+        return first, estimates
+
+    def lanes_of(model, *, recursed: bool):
+        # The lanes each evaluation leaves: as the walk sows them, or by the memory's own recursion over
+        # the totals it sows.
+        memory = CrossPassMemory(reads.read_at.rows, reads.memory_rows, reads.memory_lanes,
+                                 model.emb_features, model.norm_eps, mixed=reads.memory_mixed)
+
+        def run(variables, tokens):
+            first, estimates = sown(model, variables, tokens)
+            if not recursed:
+                return estimates.lanes
+
+            def moved(lanes, total, tau):
+                # Its rows weighed in the lanes' dtype: the float64 truth's are float64's.
+                weights = reads.memory_weights(reads.row_weights(tau=jnp.asarray(tau, lanes.dtype)))
+                return memory.apply({"params": variables["params"]["loop_memory"]}, lanes, total, weights,
+                                    method=CrossPassMemory.update)
+
+            totals = [estimates.pending[index][0] for index in range(len(taus))]
+            return walk(first.pending, totals, taus, count=reads.memory_lanes, dtype=first.lanes.dtype,
+                        moved=moved)[1:]
+        return jax.jit(run)
+
+    tokens = ids()
+    first, _ = sown(looped, moved_reads(looped.init(jax.random.key(0), tokens), 17554), tokens)
+    np.testing.assert_array_equal(np.asarray(first.lanes), np.asarray(walk(
+        first.pending, [], [], count=reads.memory_lanes, dtype=first.lanes.dtype, moved=None)[0]))
+
+    assert_as_exact(lanes_of(looped, recursed=False), dew_path(lanes_of(looped, recursed=True)),
+                    moved_draw(looped),
+                    f"a {timing}'s memory lanes over {walked}", seeds=WALK_SEEDS,
+                    truth_fn=lanes_of(looped.clone(dtype=jnp.float64), recursed=True))
+    # One lane at its drawn rate, a half, its totals each 2.
+    single = CrossPassMemory(1, 1, 1, 4)
+    tables = single.init(jax.random.key(0), jnp.zeros((1, 4)), jnp.ones((1,)), method=CrossPassMemory.read)
+
+    def halved(lanes, total, tau, tables=tables):
+        return single.apply(tables, lanes, total, jnp.ones((1,)), method=CrossPassMemory.update)
+
+    two = jnp.full((1, 4), 2.0)
+    for passes, read in ((2, 1.0), (8, 1.984375)):
+        lanes = walk(two, [two[0]] * (passes - 1), [0.0] * (passes - 1), count=1, dtype=two.dtype,
+                     moved=halved)
+        np.testing.assert_array_equal(np.asarray(lanes[-1]), np.full((1, 4), 2.0 if written else read))
+
+
+@pytest.mark.parametrize("timing", ["reader", "writer"])
+@pytest.mark.parametrize("steps", [2, 4, 8])
+def test_a_memorys_update_tables_train_at_the_rows_its_timing_reads(steps, timing):
+    """A loop memory of reads by pass, every pass's row its own (`PassReads`), its tables and reads drawn
+    away from their starts: under the reader's timing every table it holds takes a gradient (row 17116);
+    under the writer's (`ResidualReads.memory_timing`), the last later pass's update moves lanes no pass
+    reads, so its row's rate and mixing tables take none, nor, at two passes, the queries of an update no
+    pass reads, and every other table takes one (row 17554: the tables a writer's checkpoint trained), but
+    its first row's mixing, of lanes alike (each the first pass's total): a doubly stochastic mixing moves
+    none, and the finite Sinkhorn's rounding of one leaves its gradient no exact zero, nor any it holds."""
+    reads = ResidualReads(1, PassReads(steps), memory_lanes=2, memory_timing=timing)
+    looped = decoder(Loop(steps, step_norm=False, rule=reads))
+    tokens = ids()
+    variables = moved_reads(looped.init(jax.random.key(0), tokens), 17554)
+
+    def loss(params):
+        return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
+
+    grads = jax.grad(loss)(variables["params"])["loop_memory"]
+    still = {name for name, leaf in grads.items() if not np.any(np.asarray(leaf))}
+    assert all(np.all(np.isfinite(np.asarray(leaf))) for leaf in grads.values())
+    last = steps - 2
+    unread = ({f"update_rate_{last}", *(f"update_mix_{last}_{lane}" for lane in range(2))}
+              if timing == "writer" else set())
+    if timing == "writer" and last:
+        still -= {f"update_mix_0_{lane}" for lane in range(2)}
+    if timing == "writer" and steps == 2:
+        unread |= {name for name in grads if name.startswith(("q_beta_", "q_mix_"))}
+    assert still == unread, (still, unread)
+
+
+def test_a_memorys_timing_is_recorded_and_stated_where_a_saved_rule_states_none():
+    """A residual read's memory timing (`ResidualReads.memory_timing`) refused where it moves no lanes, or
+    names no timing; recorded beside its rule and read back. A saved record's rules of memory lanes stating
+    no timing, by their class record or their fields alone at any depth, are found
+    (`tasks.record_needs_memory_timing`) and stated (`tasks.with_record_memory_timing`), a rule stating its
+    own, one of no lanes and a messaged loop's `CrossPass` left as they are (row 17554: a writer's
+    checkpoint's record states none, which reads as the reader's)."""
+    from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+
+    for refused in ({"memory_timing": "writer"}, {"memory_lanes": 2, "memory_timing": "later"}):
+        with pytest.raises(ValueError):
+            ResidualReads(1, PassReads(3), **refused)
+    loop = Loop(3, step_norm=False,
+                rule=ResidualReads(1, PassReads(3), memory_lanes=2, memory_timing="writer"))
+    assert from_record(Loop, to_record(loop, Loop)) == loop
+
+    def entry(value: JSON, *path: str | int) -> JSON:
+        for key in path:
+            if isinstance(key, int) and isinstance(value, list):
+                value = value[key]
+                continue
+            if not (isinstance(key, str) and isinstance(value, dict)):
+                raise AssertionError(f"{value!r} holds no {key!r}")
+            value = value[key]
+        return value
+
+    def untimed(loop) -> dict[str, JSON]:
+        record = to_record(loop, Loop)
+        held, rule, fields = (entry(record, *path) for path in ((), ("rule",), ("rule", "fields")))
+        assert isinstance(held, dict) and isinstance(rule, dict) and isinstance(fields, dict)
+        kept = {key: value for key, value in fields.items() if key != "memory_timing"}
+        return {**held, "rule": {**rule, "fields": kept}}
+
+    saved = untimed(loop)
+    read = from_record(Loop, saved).rule
+    assert isinstance(read, ResidualReads) and read.memory_timing == "reader"
+    bare = entry(saved, "rule", "fields")
+    assert isinstance(bare, dict)
+    nested: JSON = {"model": {"fields": {"loop": saved, "rules": [bare]}}}
+    assert record_needs_memory_timing(nested)
+    stated = with_record_memory_timing(nested, "writer")
+    assert not record_needs_memory_timing(stated)
+    assert from_record(Loop, entry(stated, "model", "fields", "loop")) == loop
+    assert entry(stated, "model", "fields", "rules", 0) == {**bare, "memory_timing": "writer"}
+    kept = [to_record(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), memory_lanes=2)), Loop),
+            untimed(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3)))),
+            to_record(Loop(3, step_norm=False, messages=CrossPass(block_size=1, memory_lanes=2)), Loop)]
+    for held in kept:
+        assert not record_needs_memory_timing(held)
+        assert with_record_memory_timing(held, "writer") == held
+
+
 WALK_SEEDS = 8
 """Paired sizing for the spread walk against queries and the cached walk against prefixes."""
 
@@ -699,9 +1082,7 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
                     return jnp.stack(estimates) if queried else sown["estimates"][0]
                 return jax.jit(run)
 
-            def draw(seed, model=model):
-                return moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed)
-            assert_as_exact(walked(queried=False), dew_path(walked(queried=True)), draw,
+            assert_as_exact(walked(queried=False), dew_path(walked(queried=True)), moved_draw(model),
                             f"a spread walk of {steps} passes", seeds=WALK_SEEDS,
                             truth_fn=walked(queried=True, model=model.clone(dtype=jnp.float64)))
     for sampler, steps in (("spread", 1), ("rising", 2), ("euler", 2)):
@@ -988,10 +1369,17 @@ STARTS = (1.0, 0.5, 0.5, 1.0)
 """An adapted read's starts (`ω`): its anchor and its stream's whole, two halves between."""
 
 
-@pytest.mark.parametrize("traced", [False, True], ids=["its site's starts", "an array of starts"])
-@pytest.mark.parametrize("offset", [True, False], ids=["its stream's partial offset", "whole sources"])
-@pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
-def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset, traced):
+READ_CASES = [pytest.param(mixture, offset, traced, 4, id="-".join((
+    "mixture" if mixture else "anchored", "its stream's partial offset" if offset else "whole sources",
+    "an array of starts" if traced else "its site's starts"))) for mixture in (False, True)
+    for offset in (True, False) for traced in (False, True)]
+"""The adapted reads' shifts of four sources: anchored or a mixture, its last source its stream's partial
+offset or whole, its starts its site's or an array."""
+
+
+@pytest.mark.parametrize(("mixture", "offset", "traced", "count"), [*READ_CASES, pytest.param(
+    False, True, True, 17, id="a long loop's seventeen sources, its launch its selector's")])
+def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset, traced, count):
     """An adapted anchored read's shift (`attention_residuals._adapted_shift`, row 17674) of the stream
     `state` it departs from, its last source that stream's partial offset (a later layer's read) or its
     sources whole beside it (a first layer's), its starts operands as a scan's layer row is (traced), on an
@@ -1001,20 +1389,20 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     (`kernels.adapted_read`), no wide departure written; its shifted stream, its departure alone (no
     `state`) and their gradients of the sources and tables as exact as XLA's arithmetic of the same read
     gives them (`_formed_departure` plus the state; check 1, against it in float64), over 37 tokens a batch
-    row (no whole 128-row tile)."""
+    row (no whole 128-row tile); of four sources each way, and of a long loop's seventeen."""
     from dew.nn import attention_residuals
     from dew.nn.kernels import generation, grouped_matmul, tuning
     from dew.nn.kernels.mixed_sources import Partial
 
     batch, tokens, width, rows, rank = 2, 37, 64, 3, 8
-    count = 4
+    stated = tuple(STARTS[at % len(STARTS)] for at in range(count))  # the site's starts, a source each
 
     def draw(seed):
         rng = np.random.default_rng(seed)
         # The sources but the last, then the stream and the last source (its anchor, where an offset).
         streams = tuple(rng.standard_normal((batch, tokens, width)).astype(jnp.bfloat16)
                         for _ in range(count + 1))
-        starts = np.asarray(STARTS, np.float32)
+        starts = np.asarray(stated, np.float32)
         at = np.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), np.float32)
         queries, bias = ((0.5 * rng.standard_normal(shape)).astype(np.float32)
                          for shape in ((rows, width), (rows, count, width)))
@@ -1030,7 +1418,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
 
     def read(sources, state, starts, at, tables):
         # A site's starts the floats it states, a constant of the shift's program; an array its data.
-        return attention_residuals._adapted_shift(sources, at, state, starts if traced else STARTS, tables,
+        return attention_residuals._adapted_shift(sources, at, state, starts if traced else stated, tables,
                                                   None, norm_eps=1e-6, scaled=True, interpret=True)
 
     def apart(sources, state, starts, at, tables):
@@ -1050,9 +1438,14 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
             return departed(streams, tables, shifted=True), departure, pull(cotangent.astype(departure.dtype))
         return step
 
+    # Four sources' launch named, its sides its own; a long loop's seventeen its selector's, whichever takes
+    # them (past an sm90's shared memory the template's refusal, XLA's arithmetic): its values alone checked.
+    named = count == len(STARTS)
+
     def interpreted(*drawn):
         """The read with its seams an sm90's, interpreted: its forward's and its reverse's."""
-        with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with generation.assumed("sm90", interpreted=True), (
+                generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext()):
             return stepped(read)(*drawn)
 
     with tuning.seen() as launched:
@@ -1064,7 +1457,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     # weight), an anchored read's batch row's columns, an array of starts its anchored rows' second values,
     # beside the shifted read's state.
     sides = count * (2 + (not mixture) * (1 + traced))
-    assert sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched
+    assert not named or sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched
     assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",
                     seeds=8)
 
@@ -1113,6 +1506,36 @@ def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_nam
     with generation.assumed("v5e"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
         jax.eval_shape(_stepped(looped), *specs)
     _assert_shifts_launch(launched, tokens.size, 3 * 128, looped.emb_features, looped.dtype)
+
+
+def test_an_adapted_mixtures_read_by_each_tokens_time_shifts_on_a_tpus_launch_as_one_group():
+    """An adapted mixture read (no bias: `ResidualReads.anchored` False) whose time rows weigh each token its
+    own (a packed refinement's `[B, S, knots]`), its stream handed in, on a v5e with the grouped launches
+    named: its shift is its adapters' second product's launch, every token one group (`adapted_read.shifted`
+    takes no bias's weights), its epilogue reading the stream it shifts and storing it in the stream's dtype,
+    where no row walk mixes the tokens' rows (a TPU's) and the read once fell to XLA's arithmetic (row
+    17822)."""
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+
+    batch, length, width, knots, rank = 2, 8, 128, 3, 128
+    values = tuple(jax.ShapeDtypeStruct((batch, length, width), jnp.bfloat16) for _ in range(3))
+    at = jax.ShapeDtypeStruct((batch, length, knots), jnp.float32)
+    tables = ReadTables(jax.ShapeDtypeStruct((knots, width), jnp.float32), None,
+                        jax.ShapeDtypeStruct((knots, width, rank), jnp.float32),
+                        jax.ShapeDtypeStruct((knots, rank, width), jnp.float32))
+
+    def read(values, at, tables, state):
+        return anchored_departure(values, (1.0, 0.5, 0.5), at, tables, norm_eps=1e-6, state=state)
+
+    with generation.assumed("v5e"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
+        jax.eval_shape(read, values, at, tables, values[0])
+    shifts = [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+              and each.arguments.arguments["tokens"].shape == (batch * length, knots * rank)]
+    assert shifts, launched
+    for call in shifts:
+        state, *_ = call["epilogue_operands"]
+        assert state.shape == (batch * length, width) and state.dtype == jnp.bfloat16, call
+        assert call["sizes"].shape == (1,), call
 
 
 @pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
@@ -1168,7 +1591,8 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture):
     """An anchored site's departure (`attention_residuals.anchored_departure`) of drawn sources, queries,
     identity queries, keys and biases on par with a NumPy reading of its formula (check 1): each source's
     score its content query's dot with its normalized rows, over the root of the width where `scaled`, plus
-    its identity query's dot with the source's key (`source_scores`); of no bias, the softmax mixture of
+    its identity query's dot with the source's key (`mixed_sources.portable_departure`); of no bias, the
+    softmax mixture of
     the sources less the stream they sum to (`ResidualReads.anchored` False); and a rank-one adapter's maps
     mixed by their outputs, not their factors."""
     # Orthogonal rank-one maps distinguish mixing their outputs from mixing their factors.

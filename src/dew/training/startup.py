@@ -299,9 +299,11 @@ def resumed_step[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", resume: "
 
 def computation_differs[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", checkpoints: "Checkpoints",
                                         step: int, training: JSON) -> list[str]:
-    """Compare the admitted record with the objective at the restored rung."""
+    """Compare the admitted record with the objective at the restored rung, as a fit continuing the step runs
+    it (`Objective.resumed`)."""
+    resumed = trainer.stated_objective.resumed(training)
     return (differing_records(checkpoints.artifact(step), trainer._artifact(), None, None)
-            + training_differs(training, trainer.phase_passes.training_record(trainer.objective)))
+            + training_differs(training, trainer.phase_passes.training_record(resumed)))
 
 
 def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
@@ -324,16 +326,37 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
             saved: JSON = {name: value for name, value in training.items()
                            if name not in ("numerics", "products")}
             # A distillation's frozen teacher computed in the run's recipe before its record named the
-            # recipe it computes in (`teacher_recipe`, row 17561): a record naming none read as the recipe its
-            # numerics state, so a recipe's run resumed with its teacher's targets moved is another
-            # computation.
-            if ("teacher_recipe" in now and "teacher_recipe" not in training
-                    and isinstance(numerics := training.get("numerics"), dict)):
-                saved = {**saved, "teacher_recipe": numerics.get("low_precision")}
+            # recipe it computes in (row 17561): a record naming none read as the recipe its numerics state.
+            from dew.objectives.distillation import TEACHER_RECIPE, saved_teacher_recipe
+
+            if TEACHER_RECIPE in now and TEACHER_RECIPE not in training:
+                saved = {**saved, TEACHER_RECIPE: saved_teacher_recipe(training)}
+            saved = predated(saved, now)
+        case None:
+            # A step saved before Dew recorded its training states none of it, each setting read as such a
+            # run's (`predated`): only those whose value then is known compare.
+            dropped, saved = [], predated({}, now)
         case _:
             dropped, saved = [], training
     return (differing_records(None, None, saved, now) + dropped
             + numerics_differs(training))
+
+
+def predated(saved: JSON, now: JSON) -> JSON:
+    """`saved`, an objective's training record, with each setting a record written before it states none of
+    read as the value such a run had (`dew.objectives.lm.objective.RECORDED_SINCE`), where this run's record
+    states it, at every depth of it (a distillation's student's, one the record predates whole alike), so a
+    resume setting it otherwise is another computation and one leaving it as it was resumes."""
+    from dew.objectives.lm.objective import RECORDED_SINCE
+
+    if not (isinstance(saved, dict) and isinstance(now, dict)):
+        return saved
+    held = {name: predated(value, now[name]) if name in now else value for name, value in saved.items()}
+    # A record holding none of an objective this run's holds predates its settings as a whole.
+    nested = {name: predated({}, value) for name, value in now.items()
+              if isinstance(value, dict) and name not in held and name not in RECORDED_SINCE}
+    return {**{name: RECORDED_SINCE[name] for name in now.keys() & RECORDED_SINCE.keys() - held.keys()},
+            **{name: value for name, value in nested.items() if value}, **held}
 
 
 def refuse_other_computation[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]",

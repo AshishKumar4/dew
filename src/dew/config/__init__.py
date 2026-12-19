@@ -371,6 +371,27 @@ EARLIER_MARKS = ("layout_unsettable", "additive_unsettable", "kernels_split")
 """The marks a Dew before 1.0 wrote beside a run's class record, which a record it saved still holds."""
 
 
+def _stepped_timing(directory: str) -> str | None:
+    """The timing the newest committed step beside a saved run's record in `directory` stored its memory's
+    tables at (`Checkpoints.memory_timing`), read from the files alone, as `RunConfig.found` reads its
+    steps; None where no step lies beside it."""
+    checkpoints = Checkpoints(directory)
+    steps = checkpoints.committed()
+    return None if not steps else checkpoints.memory_timing(steps[-1])
+
+
+def _memory_timed(saved: JSON, timing: Callable[[], str | None] | None) -> Mapping[str, object]:
+    """`saved`, a saved run's record as its file holds it, each residual read of memory lanes in it stating
+    no timing (a record written before row 17554 recorded it) stating the one `timing` reads off its
+    checkpoint, asked only where one is needed, where it gives one
+    (`dew.inference.tasks.with_record_memory_timing`); else as it is."""
+    from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+
+    if timing is not None and record_needs_memory_timing(saved) and (read := timing()) is not None:
+        saved = with_record_memory_timing(saved, read)
+    return _records.record(saved, "saved run")
+
+
 def run_record(saved: Mapping[str, object]) -> Mapping[str, object]:
     """A saved run's record as `RunConfig.record` writes it, the marks an earlier Dew wrote beside its class
     and its fields (`EARLIER_MARKS`) left out; anything else as it is, which reading it refuses."""
@@ -627,6 +648,41 @@ def _unset_default(owner: "RunConfig | DataclassInstance | type[DataclassInstanc
     return None if stated else kinds[0]()
 
 
+def _set_saved(saved: dict[str, JSON], groups: list[str], field: str, value: JSON,
+               unset: Mapping[str, JSON]) -> None:
+    """`saved`, a saved run's record as its file held it (`RunConfig._untimed`), with an override's value at
+    the keys it takes in the run's record (`_placed`): each group it holds stepped into, one it holds unset
+    taking its default's record (`unset`); nothing where a group lies past what it records (a section the
+    saved run predates, which holds no timing of its to resolve)."""
+    node = saved
+    for group in groups:
+        if node.get(group) is None and unset.get(group) is None:
+            return
+        node = _within(node, group, unset.get(group))
+    node[field] = value
+
+
+def _rebased[T](current: T, untimed: T, timed: T) -> T:
+    """`current` with each leaf where `timed` differs from `untimed` (a saved record read without a field it
+    predates and with it stated) taking `timed`'s, where `current` still holds `untimed`'s there: dataclasses
+    and tuples of one shape walked field by field, so an override of another leaf of the same field (an
+    execution option of the model) leaves the stated one to it, and a leaf `current` states otherwise is
+    kept (`RunConfig._timed_as`, row 17554's review)."""
+    if untimed == timed:
+        return current
+    if (dataclasses.is_dataclass(current) and not isinstance(current, type)
+            and type(current) is type(untimed) is type(timed)):
+        return dataclasses.replace(current, **{
+            field.name: _rebased(getattr(current, field.name), getattr(untimed, field.name),
+                                 getattr(timed, field.name))
+            for field in dataclasses.fields(current) if field.init
+            and getattr(untimed, field.name) != getattr(timed, field.name)})
+    if (isinstance(current, tuple) and isinstance(untimed, tuple) and isinstance(timed, tuple)
+            and type(current) is type(untimed) is type(timed) and len(current) == len(untimed) == len(timed)):
+        return type(current)(_rebased(*leaves) for leaves in zip(current, untimed, timed, strict=True))
+    return timed if current == untimed else current
+
+
 def _placed(config: "RunConfig | DataclassInstance", path: str, record: Mapping[str, JSON] | None = None
             ) -> tuple[list[str], dict[str, JSON]]:
     """The keys of `path`'s value in `config`'s record, and the record of the default each unset optional
@@ -797,6 +853,11 @@ class RunConfig:
     `--val-summaries '[{"name": "board", "weights": {"val/accuracy": 1, "test/accuracy": 2},
     "better": "higher"}]'`.
     """
+    _untimed: Annotated[JSON, tyro.conf.Suppress] = dataclasses.field(default=None, repr=False, compare=False)
+    """The saved record (its fields but its chains) this run was read from (`load`) where it states memory
+    lanes of no timing and no committed step beside it said one (row 17554: its step a local copy alone): its
+    resume states the timing the step it selects stored its tables at in each field the run still holds as
+    that record reads (`_timed_as`). None otherwise; never recorded, as no field of the run's own."""
 
     def __post_init__(self) -> None:
         # A record carries every sequence as a JSON list and a command line writes one too; the field
@@ -834,7 +895,8 @@ class RunConfig:
         with registry.recording():
             return {field.name: to_record(getattr(self, field.name), declared_type(type(self), field.name))
                     for field in dataclasses.fields(self) if field.name not in CHAINS
-                    and not (field.name.startswith("_") and getattr(self, field.name) == field.default)}
+                    and not (field.name.startswith("_") and (not field.compare
+                                                             or getattr(self, field.name) == field.default))}
 
     @classmethod
     def from_dict(cls, values: Mapping[str, object]) -> Self:
@@ -862,6 +924,9 @@ class RunConfig:
         """
         chained = {path: value for path, value in point.items() if path.partition(".")[0] in CHAINS}
         record = self._fields_record()
+        # The saved record a resume still times (`_untimed`) takes each path too, so a timing the point
+        # states is the run's, its default's value too, and a leaf it leaves is timed as read (row 17554).
+        untimed = copy.deepcopy(self._untimed)
         # The shallower paths first: a path under a section no run holds unset that the same point sets
         # (`context`, then `context.encoder`) is placed in the run as the point sets that section.
         for path in sorted(point, key=lambda path: path.count(".")):
@@ -876,11 +941,13 @@ class RunConfig:
             for group in groups:
                 node = _within(node, group, unset.get(group))
             node[field] = value
+            if isinstance(untimed, dict):
+                _set_saved(untimed, groups, field, value, unset)
         # Built once, every field of the point in place, so its checks read the run it describes: a live
         # record, its chains' too, strict within a saved run's reading (`_records.reading_saved`).
         with _records.reading_saved(saved=False):
             chains = _overridden({name: getattr(self, name) for name in CHAINS}, chained)
-            return dataclasses.replace(type(self).from_dict(record), **chains)
+            return dataclasses.replace(type(self).from_dict(record), _untimed=untimed, **chains)
 
     def save(self, directory: str) -> str:
         """Write this config as `run.json` in `directory` and return the path.
@@ -1005,11 +1072,16 @@ class RunConfig:
         return type(self)._from_saved({name: value for name, value in named[1].items() if name not in CHAINS})
 
     @staticmethod
-    def _saved_record(directory: str) -> Mapping[str, object] | None:
-        """The record of the saved run in its checkpoints' `directory` (`run_record`); None where none was
-        saved."""
+    def _saved_record(directory: str, timing: Callable[[], str | None] | None = None
+                      ) -> Mapping[str, object] | None:
+        """The record of the saved run in its checkpoints' `directory` (`run_record`), its memory's residual
+        reads stating no timing, as a record written before the timing was recorded holds them, read at the
+        one `timing` gives (its step's stored tables, `Checkpoints.memory_timing`; row 17554); None where none
+        was saved."""
         saved = epath.Path(directory) / RUN_FILE
-        return run_record(json.loads(saved.read_text())) if saved.exists() else None
+        if not saved.exists():
+            return None
+        return run_record(_memory_timed(json.loads(saved.read_text()), timing))
 
     @classmethod
     def cli(cls, args: Sequence[str] | None = None, *, default: Self | None = None) -> Self:
@@ -1064,12 +1136,21 @@ class RunConfig:
         """Read the run a directory's `run.json` records, or the file itself,
         as the class it names, which must be this one or derive from it.
         `trust` names the packages outside Dew the record may import."""
+        from dew.inference.tasks import record_needs_memory_timing
+
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
-        record = json.loads((path if named_file else path / RUN_FILE).read_text())
+        # The steps beside its record say the timing its memory ran at where it states none (row 17554): a
+        # run's record in its directory, named or not; a recipe's apart from any step states its own.
+        record = _memory_timed(json.loads((path if named_file else path / RUN_FILE).read_text()),
+                               functools.partial(_stepped_timing, str(path.parent if named_file else path)))
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
         run_class, fields = cls._named(record, trust)
-        return run_class._from_saved(fields)
+        run = run_class._from_saved(fields)
+        # A timing no committed step said, which its resume reads off the step it selects (`_timed_as`).
+        held = _records.json_value({name: value for name, value in fields.items() if name not in CHAINS},
+                                   "saved run")
+        return dataclasses.replace(run, _untimed=held) if record_needs_memory_timing(held) else run
 
     def found(self, directory: str) -> Self:
         """This run as `dew train` finds its record in `directory`: where that holds a step the run saved and
@@ -1159,8 +1240,9 @@ class RunConfig:
         `paths`), as `prepare` does before it builds them, each class it names, its model's and its
         objective's, with every argument it leaves unstated as the saved run recorded it
         (`_defaulted_as`), so a default changed since resumes the run as it trained (row 2938); an
-        objective built already is compared as built (`check_resume`). Its other fields as they are where
-        it resumes no run (`TrainerConfig.resumes`)."""
+        objective built already is compared as built (`check_resume`); a residual read of memory lanes its
+        classes state no timing of, at the one the step it resumes stored its tables at, on whichever tier
+        (`_timed_as`). Its other fields as they are where it resumes no run (`TrainerConfig.resumes`)."""
         trainer = self.trainer
         built = self.BUILT if paths is None else paths
         unset = [path for path in built if _holds(self, path) and _recorded_at(self, path) is None]
@@ -1171,6 +1253,7 @@ class RunConfig:
         if (unset or defaulting) and trainer.name is not None and trainer.resume != "never":
             with trainer._reading(trainer.name) as read:
                 saved = read.record
+                run = run if saved is None else run._timed_as(read)
             recorded = None if saved is None else self._saved_as(saved)
             # A field of a record the saved run held none of (a teacher it had not) takes nothing.
             if recorded is not None:
@@ -1185,6 +1268,21 @@ class RunConfig:
                 trainer.data_resume == "relaxed")):
             run = dataclasses.replace(run, data_plan_version=PLAN_VERSIONS[-1])
         return run
+
+    def _timed_as(self, read: ResumeRead) -> Self:
+        """This run, read from a saved record stating memory lanes of no timing no committed step beside it
+        said (`_untimed`, `load`: its step a local copy alone), each timing it still holds as that record
+        reads (its model's loop's, its own loop's over a pretrained decoder) stating the one the step its
+        resume selected stored its tables at, on whichever tier (`ResumeRead.memory_timing`, row 17554),
+        whatever else of the field an override changed (`_rebased`); a timing it states otherwise kept, as a
+        run built stating its own is."""
+        from dew.inference.tasks import with_record_memory_timing
+
+        if self._untimed is None or (timing := read.memory_timing()) is None:
+            return self
+        untimed, timed = (type(self)._from_saved(_records.record(fields, "saved run"))
+                          for fields in (self._untimed, with_record_memory_timing(self._untimed, timing)))
+        return dataclasses.replace(_rebased(self, untimed, timed), _untimed=None)
 
     def _defaulted_as(self, recorded: Self) -> Self:
         """This run with each class it binds (`Bound`: its model, its objective) that `recorded`, the

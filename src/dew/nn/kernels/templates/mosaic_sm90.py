@@ -209,7 +209,8 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
                 or isinstance(jax.typeof(acc), state_types.AbstractRef)):
             return super().issued_when(issuing, acc, issue)
         return issuer.issued_in_place(issuing, acc, issue)
-    def read(self, acc, *, first: int = 0, columns: int | None = None, pending: int = 0) -> jax.Array:
+    def read(self, acc, *, first: int | jax.Array = 0, columns: int | None = None,
+             pending: int = 0) -> jax.Array:
         # A scoped warpgroup accumulator read once at most `pending` of the warpgroup's product groups are in
         # flight, the later ones running on; interpreted, its value.
         value = acc if isinstance(acc, jax.Array) else plgpu.wgmma_accumulator_load(acc, wait_n=pending)

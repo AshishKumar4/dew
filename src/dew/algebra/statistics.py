@@ -174,12 +174,16 @@ def _call(formed: parted.Forming, dtype, rows: int, product: jcore.JaxprEqn | No
     table `[mixes, parts * columns]` as `norm_swiglu.formed_statistics` takes it, which places its launch on
     each device's own rows by the streams' type and the logical layout of their `rows` rows (`_row_axes`,
     its `axes`), the table whole on each."""
-    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels import generation, norm_swiglu
+    from dew.nn.kernels.selection import forced
     from dew.nn.kernels.templates.hooks import Hook
 
+    if forced(generation.Choice.RMS_NORM) == "xla":
+        raise norm_swiglu._refused("chosen_xla")("rms_norm is fixed to 'xla'")
     hook = Hook(formed.program, formed.laid(values if product is None else values[:-1]))
     table = None if product is None else values[-1] if major else values[-1].T
-    return norm_swiglu.formed_statistics(hook, dtype=dtype, axes=_row_axes(rows), table=table)
+    with generation.chosen(rms_norm="pallas"):
+        return norm_swiglu.formed_statistics(hook, dtype=dtype, axes=_row_axes(rows), table=table)
 
 
 def _row_axes(rows: int) -> tuple[str | None, ...]:
@@ -272,10 +276,7 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
     summed = _only_reader(index, product.outvars[0])
     if summed is None or summed in held or jaxpr.eqns[summed].primitive not in _ADDS:
         return None
-    # The product beside another term, once (`y + y` reads it twice, one reader all the same).
     first, second = jaxpr.eqns[summed].invars
-    if (first is product.outvars[0]) == (second is product.outvars[0]):
-        return None
     term = second if first is product.outvars[0] else first
     rounded = _only_reader(index, jaxpr.eqns[summed].outvars[0])
     if rounded is None or jaxpr.eqns[rounded].primitive is not jax.lax.convert_element_type_p:
