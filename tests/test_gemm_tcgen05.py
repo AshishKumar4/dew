@@ -257,10 +257,10 @@ def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_i
                      tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))])
 
 
-def _nvfp4_chain_up(declared: bool = True):
+def _nvfp4_chain_up(*, declared: bool = True):
     from test_gemm_nvfp4_chain import _finished_up_projection
 
-    return _finished_up_projection(declared)
+    return _finished_up_projection(declared=declared)
 
 
 def _mx_gradient():
@@ -805,7 +805,7 @@ COMPILED = {
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
     "dense, claimed, B200": ("sm100", lambda: _claimed_product(4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
-    "delayed nvfp4 up projection, its activation proven local": ("sm100", lambda: _nvfp4_chain_up(False)),
+    "delayed nvfp4 up projection, plain activation": ("sm100", lambda: _nvfp4_chain_up(declared=False)),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
     "column-local kernel gradient read out narrow, B300": ("sm103", _column_local_gradient),
@@ -912,13 +912,13 @@ def test_a_b200s_nvfp4_up_projections_codec_reads_its_plain_activation_column_lo
     (`pricing.hook_stagings`; its compile beside the declared one's, `COMPILED`; row 17762's review)."""
     from dew.nn.kernels.templates.gemm.hooks import column_local
 
-    def hooked(declared: bool) -> list:
-        product, shapes = _nvfp4_chain_up(declared)
+    def hooked(*, declared: bool) -> list:
+        product, shapes = _nvfp4_chain_up(declared=declared)
         with generation.assumed("sm100"), tuning.seen() as seen:
             jax.eval_shape(product, *shapes)
         return [each for each in seen if getattr(each.arguments.arguments.get("hooks"), "epilogue", None)]
 
-    plain, declared = hooked(False), hooked(True)
+    plain, declared = hooked(declared=False), hooked(declared=True)
     assert plain and all(column_local(each.arguments.arguments["hooks"].epilogue) for each in plain)
     tiles = {each.config for each in plain}
     assert all(isinstance(tile, tiling.Tiles) and tile.staging for tile in tiles), tiles

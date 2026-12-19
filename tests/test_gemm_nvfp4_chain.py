@@ -133,7 +133,7 @@ def test_nvfp4_codes_stored_two_a_byte_read_back_as_their_float4_codes():
                                   out_forms=(None, quantized.Form(2, packed=True)), dense=True)
 
 
-def _finished_up_projection(declared: bool = True):
+def _finished_up_projection(*, declared: bool = True):
     """A gated MLP's NVFP4 up projection (Llama 3 8B) at delayed tensor scales, with its argument specs:
     SwiGLU with the gate's rounded product, then quantization, fused in `quantized.QuantizedRows`; its SwiGLU
     declared column-local, or not (`declared`: its plain function, which its launch's binding proves local,
