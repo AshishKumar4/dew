@@ -202,7 +202,7 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     of it (`locality.cell_columns`: a hook needing its whole output, or one reading 32-column blocks split at
     48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
     (`launched_whole`)."""
-    from dew.mesh import mesh_axes
+    from dew.mesh import placed_once
     from dew.nn.sharding import typed_mesh
 
     prologue, prologue_arrays, prologue_axes = prologue
@@ -212,9 +212,7 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     if found is None:
         return None
     kept, splits, splitting = found
-    rows = set(mesh_axes(splits['rows']))
-    columns = tuple(axis for axis in mesh_axes(splits['columns']) if axis not in rows)
-    splits = {**splits, 'columns': columns[0] if len(columns) == 1 else columns or None}
+    splits = dict(zip(splits, placed_once(tuple(splits.values())), strict=True))
     with typed_mesh(splitting):
         return _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
                              (tables, structure), epilogue, epilogue_sides, kept, splits,
@@ -226,8 +224,10 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
     prologue's sides on `prologue_axes` and its tables, then its epilogue's sides from `head`, on
     `epilogue_axes`): each operand's dimension following the gradient's rows and its columns (`kept`: a
     prologue side's along the rows' columns, its 'depth'), the one set of mesh axes splitting each (None where
-    none does), and an operand splitting one; None where another dimension is split, a kept one by two sets
-    of axes, or none."""
+    none does), and an operand splitting one. The product's operands place their dimension; a hook's side
+    another way resharded to it (a gain split on `(fsdp, tensor)` beside features on `fsdp`), its split
+    placing a dimension the product's operands leave whole. None where another dimension is split, a side's
+    kept one by two sets of axes the product's leave whole, or none."""
     from dew.nn.sharding import explicit_spec
 
     # The rows' columns are the gradient's rows; the cotangent's its columns.
@@ -238,6 +238,7 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
                       if name in axes}}
             for name, own in (('rows', 0), ('columns', 1))}
     found: dict[str, dict] = {'rows': {}, 'columns': {}}
+    placed_by_product: set[str] = set()
     for place, operand in enumerate(operands):
         placed = None if operand is None else explicit_spec(operand)
         entries = () if placed is None else placed.spec.partitions
@@ -245,8 +246,11 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
         if any(entry is not None for at, entry in enumerate(entries) if at not in dims):
             return None
         for at, name in dims.items():
-            if at < len(entries) and entries[at] is not None:
+            # The product's operands (its rows and cotangent, first) place their dimension alone.
+            if at < len(entries) and entries[at] is not None and name not in placed_by_product:
                 found[name].setdefault(entries[at], operand)
+                if place < 2:
+                    placed_by_product.add(name)
     if any(len(each) > 1 for each in found.values()) or not any(found.values()):
         return None
     splits = {name: next(iter(each), None) for name, each in found.items()}
