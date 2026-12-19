@@ -1096,8 +1096,9 @@ class SplitWalk:
         awaited = self.awaited
         if self.awaited_early:
             # Copies issued before a tile's products wait past them only as long as they outlast its walk:
-            # its program's share of the busiest multiprocessor's products or stream, a tile at a time.
-            awaited = max(0.0, awaited - max(self._walked(1)) / max(waiting, 1.0))
+            # its program's share of the busiest multiprocessor's products or stream, a tile at a time (its
+            # own steps: the other programs' products run while it waits, row 17895).
+            awaited = max(0.0, awaited - max(self._walked(1)) / max(tiles, 1))
         return share * max(1.0, self.issue / (resident * self.consumers)) + waiting * awaited
 
     def seconds(self, splits: int) -> float:
