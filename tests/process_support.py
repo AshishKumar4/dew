@@ -864,7 +864,6 @@ def join_pool(rank: int, processes: int, coordinator: str, output: Path, *,
             process_id=rank, local_device_ids=[0], initialization_timeout=initialization_timeout,
         )
     marking_progress(output)
-    progress_of(output).touch()
 
 
 class Waited:
