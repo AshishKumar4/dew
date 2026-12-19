@@ -1173,9 +1173,9 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
 
 
 def test_an_adapted_loops_shift_reads_its_one_adapter_matrix_and_sums_its_gradient_once():
-    """A scanned bf16 residual-read loop of anchored reads with low-rank adapters (`Loop(3,
-    rule=ResidualReads(1, TimeReads(3, anchor_shift=True), adapter_rank=8))`, its time rows and its reads'
-    columns each batch row's: two rows, two groups of the shift's product), its step
+    """A scanned bf16 residual-read loop with low-rank adapters, each batch row its own passes' times
+    (`Loop(3, rule=ResidualReads(1, TimeReads(3), adapter_rank=8), sampler="spread")`: its anchored reads'
+    time rows and columns each batch row's, two rows, two groups of the shift's product), its step
     lowered for a B300, each launch its selector's: each read's shift multiplies the adapters' one second
     matrix (`[1, 24, width]`: every group reads it, `templates.gemm.shares_matrix`), no bank of it a batch
     row, its groups its epilogue's batch rows' columns alone, and its matrix's gradient one kernel gradient
@@ -1184,9 +1184,9 @@ def test_an_adapted_loops_shift_reads_its_one_adapter_matrix_and_sums_its_gradie
 
     from dew.nn.kernels import generation, grouped_matmul, tuning
 
-    rule = ResidualReads(1, TimeReads(3, anchor_shift=True), adapter_rank=8)
-    looped = decoder(Loop(3, step_norm=False, rule=rule)).clone(emb_features=128, dtype=jnp.bfloat16,
-                                                                residual_in_fp32=False)
+    rule = ResidualReads(1, TimeReads(3), adapter_rank=8)
+    looped = decoder(Loop(3, step_norm=False, rule=rule, sampler="spread", horizon=5)).clone(
+        emb_features=128, dtype=jnp.bfloat16, residual_in_fp32=False)
     tokens = ids(rows=2, length=16)
     variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
     specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
