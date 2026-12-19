@@ -777,10 +777,11 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
     one-program tile's quote, finishing-bound, more than without them; its finish behind the last tile's
     finds the products done, whether its copies were issued before them (the one-CTA tile's, staged whole:
     wave 26 measured it 327 us against 329 us copied as it finished) or after. At one turn, where its next
-    products wait on its finish, the one-CTA tile's copies run under them, priced none, but on a balanced
-    tail's tiles several programs walk, as many as the busiest program's range reaches, each of which it may
-    combine, arriving last (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the middle one both),
-    in series at two programs a multiprocessor (row 17645)."""
+    products wait on its finish, the one-CTA tile's copies are issued before its products (`early`, which its
+    own walk hides: `test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products`), but on a
+    balanced tail's tiles several programs walk, as many as the busiest program's range reaches, each of
+    which it may combine, arriving last (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the
+    middle one both), in series at two programs a multiprocessor (row 17645)."""
     from dew.nn.kernels.templates import tail
     from dew.nn.kernels.templates.gemm import pricing
 
@@ -806,7 +807,8 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
         assert read[name].awaited * read[name].step_seconds >= fixed, (name, read[name])
     pinned = read["pair 128 one program"]
     assert pinned.seconds(1) > dataclasses.replace(pinned, awaited=0.0).seconds(1), pinned
-    assert read["one-CTA 64 one turn"].awaited == 0, read["one-CTA 64 one turn"]
+    early = read["one-CTA 64 one turn"]
+    assert early.awaited_early and early.awaited * early.step_seconds >= fixed, early
 
     sides = (("rows", "columns"), jnp.bfloat16), (("rows", "columns"), jnp.bfloat16)
     with generation.assumed("sm103"):
@@ -817,9 +819,34 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
     assert waits[2][1] == 0 and waits[3][1] == 2 and waits[3][0] >= fixed, waits
     # The middle range's combiner loads both tiles in series, though its multiprocessor holds two programs.
     walk = read["one-CTA 64 one turn"]
-    shared = dataclasses.replace(walk, awaited=waits[3][0] / walk.step_seconds, awaited_tiles=waits[3][1])
+    shared = dataclasses.replace(walk, awaited=waits[3].seconds / walk.step_seconds,
+                                 awaited_tiles=waits[3].tiles, awaited_early=waits[3].early)
     unshared = dataclasses.replace(shared, awaited=0.0)
     assert round((shared.finished() - unshared.finished()) / shared.awaited) == 2, (shared, unshared)
+
+
+def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
+    """A B200 gated site's read at a one-CTA 128 x 64 tile of two programs at one turn, its side tiles copied
+    before its products (`pricing.Awaits.early`): of a rank of 64, one 64-deep step a tile, its walk hides
+    little of a copy's wait, the rest priced past its products in its finish (row 17895: it was priced none);
+    of a rank of 2048, 32 steps a tile, its walk outlasts the copies, none priced past them."""
+    finished = {}
+    for rank in (64, 2048):
+        step, shapes = _streams_read(rows=32768, rank=rank)
+        with generation.assumed("sm100"), tuning.seen() as seen:
+            target = generation.gpu_target()
+            jax.eval_shape(step, *shapes)
+            (op, ba), = [(each.op, each.arguments) for each in seen
+                         if isinstance(each.op, grouped_matmul.MosaicGmm)
+                         and each.arguments.arguments["hooks"].epilogue is not None]
+            tile = dataclasses.replace(op.derived(ba, target), block_n=64, stages=3, cluster=1,
+                                       family="tcgen05", programs=2, turns=1)
+            assert op._admits(ba, tile, target) and op.legal(ba, tile, target), tile
+            walk = op._priced(ba, tile, target)
+        assert walk.awaited > 0 and walk.awaited_early, walk
+        finished[rank] = walk.finished(), dataclasses.replace(walk, awaited=0.0).finished()
+    assert finished[64][0] > finished[64][1], finished
+    assert finished[2048][0] == finished[2048][1], finished
 
 
 def test_a_b300s_one_turn_tile_of_two_programs_prices_each_ones_finish_beside_the_others_products():
@@ -973,10 +1000,10 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
                           for config in summed), (summed, launches)
 
 
-def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
+def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, rank: int = 256, interpret: bool = False,
                   kernel: str = "mosaic", single: bool = True, saved: bool = False):
-    """A four-stream hyper-connection's read (row 16710) as one product: `rows` of 256 by its gates' wide
-    matrix (four `[256, width]` matrices interleaved, `wide.interleaved`), each output column the mean of
+    """A four-stream hyper-connection's read (row 16710) as one product: `rows` of `rank` by its gates' wide
+    matrix (four `[rank, width]` matrices interleaved, `wide.interleaved`), each output column the mean of
     the four streams (`[rows, 4, width]`, a `runs` side, read in its own layout) each gated by its product's
     sigmoid, bf16, narrowed to `width` (`wide.Narrowed`); pinned at `tile` where given, on `kernel`'s
     route; its one output asked for as one (`single`, its form the epilogue's) or as a tuple of one; `saved`,
@@ -1000,8 +1027,8 @@ def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: 
             return gemm.gemm(x, wide, None, epilogue=hook, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,),
                              interpret_on_cpu=interpret)[0]
 
-    shapes = (jax.ShapeDtypeStruct((rows, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256, 4 * width), jnp.bfloat16),
+    shapes = (jax.ShapeDtypeStruct((rows, rank), jnp.bfloat16),
+              jax.ShapeDtypeStruct((rank, 4 * width), jnp.bfloat16),
               jax.ShapeDtypeStruct((rows, 4, width), jnp.bfloat16))
     return product, shapes
 
