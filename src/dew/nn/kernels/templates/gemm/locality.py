@@ -436,6 +436,16 @@ def _program(hook):
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
 
 
+def proven(rule) -> bool:
+    """Whether `rule`, a hook's whole program restricted to a fragment (`RowProgram`, a dense one's
+    `DenseProgram`), computes each cell of a row and its unit of columns on its own (`RowProgram.cell`): so
+    any whole units of a tile's columns compute theirs, column-local by proof as a declared hook is
+    (`hooks.ColumnLocal`), and a launch reads its tile out a chunk at a time, each side tile's same columns
+    beside it: a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`)."""
+    row = rule.row if isinstance(rule, DenseProgram) else rule
+    return isinstance(row, RowProgram) and row.cell is not None
+
+
 def tile_callable(hook) -> bool:
     """Whether `hook`, as a launch holds it (`tuning.Prepared`'s), may be called at a tile's shape: Dew's own
     restriction of a whole program (`_program`), or a hook its maker declares local (`_declared_local`) and
@@ -742,10 +752,9 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 if recipe is not None:
                     return tuning.prepared_as(recipe)
             rule = RowProgram(hook, tuple(inputs), tuple(axes), unit)
-            # Column-local as declared, or an epilogue's as derived: a cell of a row and its unit of columns
-            # computes it (`RowProgram.cell`), so any whole units of a tile's columns compute theirs, and a
-            # launch reads its tile out a chunk at a time, each side tile's same columns beside it.
-            local = column_local(hook) or (name == 'epilogue' and rule.cell is not None)
+            # Column-local as declared, or an epilogue's as proven (`proven`); a prologue's pullback reads its
+            # declaration alone (`gemm_route._pulled_launch`).
+            local = column_local(hook) or (name == 'epilogue' and proven(rule))
             if ba.get('dense'):
                 rule = DenseProgram(rule)
             return tuning.prepared_as(ColumnLocal(rule, rows_local=True) if local else rule)

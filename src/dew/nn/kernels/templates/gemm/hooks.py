@@ -540,9 +540,10 @@ def pulled_sides(sides: tuple, shape: tuple[int, int]) -> tuple[tuple, tuple] | 
 
 
 def column_local(hook) -> bool:
-    """Whether `hook` is declared column-local (`ColumnLocal`) as a launch holds it: through the form every
-    launch takes it in (`tuning.Prepared`'s source; the algebra's rewrite computes its function) and its side
-    tiles' dimensions of one given back (`_unsqueezed`, across whatever columns its tile has)."""
+    """Whether `hook` is column-local (`ColumnLocal`: declared, or bound so where its whole program's
+    restriction proves it, `locality.proven`) as a launch holds it: through the form every launch takes it in
+    (`tuning.Prepared`'s source; the algebra's rewrite computes its function) and its side tiles' dimensions
+    of one given back (`_unsqueezed`, across whatever columns its tile has)."""
     from dew.nn.kernels import tuning
 
     from .quantized import QuantizedRows
@@ -554,8 +555,10 @@ def column_local(hook) -> bool:
             hook = hook.args[0]
         elif isinstance(hook, QuantizedRows):
             # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
-            # activation is none or declared so (`quantized.QuantizedRows`).
-            return hook.activation is None or column_local(hook.activation)
+            # activation is none, declared so, or its restriction proves it (`locality.proven`).
+            from .locality import proven
+
+            return hook.activation is None or column_local(hook.activation) or proven(hook.activation)
         else:
             return False
     return True

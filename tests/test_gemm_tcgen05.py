@@ -902,6 +902,23 @@ def test_a_b300s_plain_two_sided_epilogue_reads_its_tile_out_a_chunk_at_a_time()
                for tile in tiles), tiles
 
 
+def test_a_b200s_nvfp4_up_projections_codec_reads_its_activation_column_local_as_proven():
+    """A gated MLP's NVFP4 up projection on a B200 (`_nvfp4_chain_up`: SwiGLU of its gate's rounded product
+    then quantization, `quantized.QuantizedRows` of a plain activation, none declared): its launch binds the
+    codec column-local, its activation's whole program restricted to a cell of a row and a column
+    (`locality.proven`), as a declared activation's is, so its read-out may narrow by whole blocks where a
+    wider one spilled (`pricing.hook_stagings`); proven, not declared, it read its tile out at its issuer's
+    own width (row 17762's review)."""
+    from dew.nn.kernels.templates.gemm.hooks import column_local
+
+    product, shapes = _nvfp4_chain_up()
+    with generation.assumed("sm100"), tuning.seen() as seen:
+        jax.eval_shape(product, *shapes)
+    epilogues = [each.arguments.arguments["hooks"].epilogue for each in seen
+                 if getattr(each.arguments.arguments.get("hooks"), "epilogue", None) is not None]
+    assert epilogues and all(column_local(epilogue) for epilogue in epilogues), epilogues
+
+
 @COMPILES_ON_CPU
 def test_a_gated_prologues_pullback_compiles_within_its_registers_at_every_tile_its_model_admits():
     """A mixture's down projection's input gradient through its SwiGLU prologue's pullback, bound as
