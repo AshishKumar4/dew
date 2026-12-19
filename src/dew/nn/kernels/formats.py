@@ -210,7 +210,7 @@ class NvFp4(_Packed):
     def decoded(self) -> jax.Array:
         """Its values over `bits.NVFP4_OWED` and the tensor scale, exactly, in bfloat16 (`[..., depth,
         width]`): each code times its block's scale over 2^8, as the mainloop's stage decode forms it."""
-        from dew.nn.sharding import explicit_spec
+        from dew.nn.sharding import explicit_spec, spec_partitions
 
         owed = bits.scales_decoded(jax.lax.bitcast_convert_type(jnp.swapaxes(self.scales, -1, -2), jnp.uint8)
                                    ) * jnp.float32(1 / bits.NVFP4_OWED)
@@ -220,7 +220,7 @@ class NvFp4(_Packed):
         # (`shape`): a split depth's own whole on each device where its words' blocks are, not where its own
         # blocks are (gpt-oss's 2880 over eight devices: its 180 blocks no whole number a device).
         placed = explicit_spec(codes)
-        deep = placed if placed is not None and placed.spec.partitions[-2] is not None else None
+        deep = placed if placed is not None and spec_partitions(placed.spec)[-2] is not None else None
         held = codes * jnp.repeat(owed, formats_of.NVFP4.depth, axis=-2, out_sharding=deep)
         return held[..., :self.shape[-2], :].astype(jnp.bfloat16)
 
@@ -321,7 +321,7 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
     and the codes split by them again after, where a gather across the depth had no placement and a
     reshape put them on fewer groups than devices (row 14097)."""
     from dew.mesh import mesh_axes
-    from dew.nn.sharding import explicit_spec
+    from dew.nn.sharding import explicit_spec, spec_partitions
 
     depth, width = words.shape[0] * 32 // code_width, words.shape[1]
     # Its depth whole groups and its declaration a transposition of them, checked at this depth.
@@ -334,15 +334,15 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
         # placement JAX keeps through them itself.
         if whole is None:
             return jnp.transpose(codes.reshape(grouped), order).reshape(depth, width)
-        split, columns = whole.spec
+        split, columns = spec_partitions(whole.spec, 2)
         held = codes.reshape(grouped, out_sharding=jax.sharding.NamedSharding(
-            whole.mesh, jax.sharding.PartitionSpec(split, None, None, columns)))
+            whole.mesh, whole.spec.update(partitions=(split, None, None, columns))))
         return jnp.transpose(held, order).reshape(depth, width, out_sharding=whole)
 
     placed = explicit_spec(words)
-    if placed is None or placed.spec.partitions[0] is None:
+    if placed is None or spec_partitions(placed.spec)[0] is None:
         return unstage(codes_of(words))
-    splitting, columns = mesh_axes(placed.spec.partitions[0]), placed.spec.partitions[1]
+    splitting, columns = mesh_axes(spec_partitions(placed.spec)[0]), spec_partitions(placed.spec)[1]
     # The leading mesh axes whose devices together divide the groups split them whole; any after them cut.
     kept: list[str] = []
     for name in splitting:

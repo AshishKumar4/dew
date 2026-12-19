@@ -441,19 +441,17 @@ def _per_shard(local, axes, operands, replicated, whole: int, kept: tuple[int, .
 
 
 def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tuple[int, ...] | None = None):
-    """`local(*operands)` as it runs: whole where no mesh axis splits, else on
-    each shard (`on_shards`) of whole rows, the first operand's last `whole`
-    dimensions whole on every device (`whole_rows`), the others placed as its
-    rows and those marked `replicated` (a norm's weight) whole on every shard,
-    widened (`_widened`), so the weight's gradient sums over the shards before
-    it is rounded to its own dtype. Every output takes the first operand's
-    place, an Explicit one's as it was given; with `kept`, each keeps only the
-    last `kept` of the first's whole dimensions (a collapsed read's features of
-    its streams'), or each output its own of a tuple (written streams beside a
-    value a row: `formed_statistics`). Its map on the context's mesh, else on the
-    one its first operand's type places it on (`sharding.typed_mesh`, row 17924);
-    its rows and outputs `reduced` as its rows' types all are (`sharding.reduced_by`,
-    row 17929), its public dispatch taking partial sums (`sharding.sums_first`)."""
+    """`local(*operands)` as it runs: whole where no mesh axis splits, else on each shard (`on_shards`) of
+    whole rows, the first operand's last `whole` dimensions whole on every device (`whole_rows`), the others
+    placed as its rows and those marked `replicated` (a norm's weight) whole on every shard, widened
+    (`_widened`), so the weight's gradient sums over the shards before it is rounded to its own dtype. Every
+    output takes the first operand's place, an Explicit one's as it was given; with `kept`, each keeps only
+    the last `kept` of the first's whole dimensions (a collapsed read's features of its streams'), or each
+    output its own of a tuple (written streams beside a value a row: `formed_statistics`). Its map on the
+    context's mesh, else on the one its first operand's type places it on (`sharding.typed_mesh`, row
+    17924); its rows and outputs `reduced` as its rows' types all are, on the map and placed back alike
+    (`sharding.reduced_by`, rows 17929 and 17979), its public dispatch taking partial sums
+    (`sharding.sums_first`)."""
     with typed_mesh(operands[0]):
         if not automatic_axes():
             return local(*operands)
@@ -472,11 +470,11 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
                             out_specs=specs)
         if placed is None:
             return outputs
-        given = spec_partitions(placed.spec, first.ndim)[:first.ndim]
+        given = spec_partitions(placed.spec, first.ndim)
 
         def back(dims: int) -> jax.sharding.NamedSharding:
             return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
-                *given[:first.ndim - whole], *given[first.ndim - dims:first.ndim]))
+                *given[:first.ndim - whole], *given[first.ndim - dims:], reduced=reduced))
 
         if isinstance(kept, tuple):
             return tuple(jax.sharding.reshard(each, back(dims))
