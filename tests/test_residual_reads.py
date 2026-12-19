@@ -1,5 +1,6 @@
 """Residual reads across decoder, diffusion and spatial transformer loops."""
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -997,7 +998,7 @@ offset or whole, its starts its site's or an array."""
 
 
 @pytest.mark.parametrize(("mixture", "offset", "traced", "count"), [*READ_CASES, pytest.param(
-    False, True, True, 17, id="a long loop's seventeen sources")])
+    False, True, True, 17, id="a long loop's seventeen sources, its launch its selector's")])
 def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset, traced, count):
     """An adapted anchored read's shift (`attention_residuals._adapted_shift`, row 17674) of the stream
     `state` it departs from, its last source that stream's partial offset (a later layer's read) or its
@@ -1057,9 +1058,14 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
             return departed(streams, tables, shifted=True), departure, pull(cotangent.astype(departure.dtype))
         return step
 
+    # Four sources' launch named, its sides its own; a long loop's seventeen its selector's, whichever takes
+    # them (past an sm90's shared memory the template's refusal, XLA's arithmetic): its values alone checked.
+    named = count == len(STARTS)
+
     def interpreted(*drawn):
         """The read with its seams an sm90's, interpreted: its forward's and its reverse's."""
-        with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with generation.assumed("sm90", interpreted=True), (
+                generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext()):
             return stepped(read)(*drawn)
 
     with tuning.seen() as launched:
@@ -1071,7 +1077,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     # weight), an anchored read's batch row's columns, an array of starts its anchored rows' second values,
     # beside the shifted read's state.
     sides = count * (2 + (not mixture) * (1 + traced))
-    assert sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched
+    assert not named or sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched
     assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",
                     seeds=8)
 
