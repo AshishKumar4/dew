@@ -108,27 +108,40 @@ def gone_within(pid: int, seconds: float) -> bool:
         os.close(ended)
 
 
-@pytest.mark.parametrize("case", ["failed", "slow", "stalled"])
+@pytest.mark.parametrize("case", ["failed", "slow", "jax_slow", "stalled"])
 def test_a_pool_waits_on_each_rank_by_its_own_milestones_and_fails_at_its_first_failure(tmp_path, case):
     """A pool of two ranks, each waited on by its own milestones (`progress_of`, `Waited`): the first runs on
     while the second fails at once, and the pool fails as the second does (an AssertionError naming it, never
     `Stuck`), where a deadline of the first's own held the pool its whole timeout; the first works past the
-    timeout marking milestones, and the pool waits on it; or it stalls while the second keeps marking, and the
-    pool is stuck within its timeout, its peer's work no reprieve (a graded run's pool, working on a loaded
-    host, failed on its total time)."""
+    timeout marking milestones (directly or via `join_pool`'s JAX monitoring listeners), and the pool waits
+    on it; or it stalls while the second keeps marking, and the pool is stuck within its timeout, its peer's
+    work no reprieve (a graded run's pool, working on a loaded host, failed on its total time)."""
     def marking(out: Path, seconds: float) -> str:
         return (f"import pathlib, time\np = pathlib.Path({str(out)!r})\n"
                 f"for _ in range({int(seconds * 2)}):\n    progress_of = p.with_name(p.name + '.progress')\n"
                 "    progress_of.touch()\n    time.sleep(0.5)\np.write_text('{}')")
 
+    def jax_marking(out: Path, steps: int) -> str:
+        return (
+            f"import pathlib, sys, time\nsys.path.insert(0, {str(REPO_ROOT / 'tests')!r})\n"
+            "import jax, jax.numpy as jnp\nfrom process_support import join_pool, progress_of\n"
+            f"out = pathlib.Path({str(out)!r})\njoin_pool(0, 1, '', out)\n"
+            "assert not progress_of(out).exists()\n"
+            f"for n in range({steps}):\n"
+            "    jax.jit(lambda x, k=n: x + k)(jnp.ones((n + 1,))).block_until_ready()\n"
+            "    time.sleep(1.1)\n"
+            "assert progress_of(out).exists()\nout.write_text('{}')"
+        )
+
     def start(mode, out, *, processes, process_id, coordinator):
         sleeping = "import time; time.sleep(120)"
         codes = {"failed": (sleeping, "raise SystemExit(1)"), "slow": (marking(out, 6), marking(out, 0)),
+                 "jax_slow": (jax_marking(out, 4), marking(out, 0)),
                  "stalled": (sleeping, marking(out, 120))}[case]
         return start_process([sys.executable, "-c", codes[process_id]], devices=1)
 
     began = time.monotonic()
-    if case == "slow":
+    if case in ("slow", "jax_slow"):
         assert run_pool("none", tmp_path, 2, timeout=3, start=start) == [{}, {}]
         assert time.monotonic() - began > 3
         return
