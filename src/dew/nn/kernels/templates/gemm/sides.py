@@ -3,6 +3,7 @@ the launch axes its hook's operands follow (`split`), read at each row by XLA's 
 its dimensions of one for a launch (`launchable`), or taken as an output's tiles (`finished`); a kernel
 gradient's epilogue's over its gradient (`gradient_sides`, `gradient_epilogue`)."""
 
+import math
 from collections.abc import Callable
 
 import jax
@@ -178,6 +179,19 @@ def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
     gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
     or a column's a column (row 17735)."""
     return tuple(tile[dim] for dim in tile_dims(axes))
+
+
+def gradient_probe(epilogue: Callable, sides: tuple, axes_of: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
+    """The operands a kernel gradient's `epilogue` is traced at for what it stores (`gemm._summed_dtype`): an
+    fp32 tile of 8 rows by 8 columns widened to whole units of a hook declared local at a unit
+    (`hooks.local_unit`: a block-wise update's 32), and each of `sides` at that tile on its axes
+    (`gradient_tile`)."""
+    from dew.nn.kernels.templates.gemm.hooks import local_unit
+
+    tile = (8, math.lcm(8, local_unit(epilogue) or 1))
+    return (jax.ShapeDtypeStruct(tile, jnp.float32), *(
+        jax.ShapeDtypeStruct(gradient_tile(axes, tile), side.dtype)
+        for side, axes in zip(sides, axes_of, strict=True)))
 
 
 def tile_dims(axes: tuple) -> tuple[int, ...]:

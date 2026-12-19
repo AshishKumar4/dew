@@ -1375,9 +1375,9 @@ def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_o
 
 
 def _blocks_centered(dw, momentum):
-    """A momentum updated by its gradient less each 32-column block's mean: a hook reading whole blocks (a
-    tile no 32 columns divide, as its output's dtype is traced at, its one block)."""
-    blocks = dw.reshape(*dw.shape[:-1], -1, 32 if dw.shape[-1] % 32 == 0 else dw.shape[-1])
+    """A momentum updated by its gradient less each 32-column block's mean: a hook reading whole blocks,
+    every tile it is called at whole blocks of 32 columns."""
+    blocks = dw.reshape(*dw.shape[:-1], -1, 32)
     return momentum + (blocks - blocks.mean(-1, keepdims=True)).reshape(dw.shape)
 
 
@@ -1388,7 +1388,8 @@ def test_a_kernel_gradients_columns_split_off_its_epilogues_blocks_keep_the_whol
     each), its update declared local at blocks of 32 columns (`hooks.ColumnLocal(unit=32)`: each block less
     its mean): a device's 48 columns hold no whole blocks, so its columns are not mapped one launch a device
     (`gemm_route.columns_mapped`, `locality.cell_columns`), where the map cut the middle block (row 17897);
-    the update takes the call's whole domain, bitwise the update of the gradient XLA sums."""
+    the update takes the call's whole domain, bitwise the update of the gradient XLA sums, its dtype and its
+    launch's key traced at whole blocks (`sides.gradient_probe`, `grouped_launch.epilogue_extent`)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     x, dy, momentum, *_ = _momentum_drawn(17897)

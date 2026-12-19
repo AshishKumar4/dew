@@ -821,13 +821,11 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
 
 def _summed_dtype(epilogue: Callable | None, dtype, sides: tuple = (), axes_of: tuple = ()):
     """The dtype a kernel gradient's sums are stored as: its epilogue's result's (a rounding's, which its sums
-    follow as a narrow output's do: `grouped_matmul._summed`), at an `[8, 8]` tile and each of its `sides`'
-    tiles on its axes as every route hands them (`sides.gradient_tile`), else its output's `dtype`."""
+    follow as a narrow output's do: `grouped_matmul._summed`), at a tile of whole units of it and each of
+    its `sides`' tiles on its axes as every route hands them (`sides.gradient_probe`), else `dtype`."""
     if epilogue is None:
         return dtype
-    return jax.eval_shape(epilogue, jax.ShapeDtypeStruct((8, 8), jnp.float32), *(
-        jax.ShapeDtypeStruct(hook_sides.gradient_tile(axes, (8, 8)), side.dtype)
-        for side, axes in zip(sides, axes_of, strict=True))).dtype
+    return jax.eval_shape(epilogue, *hook_sides.gradient_probe(epilogue, sides, axes_of)).dtype
 
 
 def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes,

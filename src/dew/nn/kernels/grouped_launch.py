@@ -78,10 +78,12 @@ def tgmm_gather(gather: tuple | None) -> tuple | None:
 
 def epilogue_extent(hooks: Hooks) -> int:
     """The square tile an epilogue is traced at (`hook_operands`): `TRACED_TILE`, widened to whole units of
-    each output a form narrows (`quantized.Form.unit`: a narrowed read's `ways` runs, `wide.Narrowed`)."""
+    each output a form narrows (`quantized.Form.unit`: a narrowed read's `ways` runs, `wide.Narrowed`) and of
+    a hook declared local at a unit (`hooks.local_unit`: a block-wise update's)."""
     from .templates.gemm import quantized
+    from .templates.gemm.hooks import local_unit
 
-    return math.lcm(TRACED_TILE, *(form.unit for form in quantized.forms_of(
+    return math.lcm(TRACED_TILE, local_unit(hooks.after()) or 1, *(form.unit for form in quantized.forms_of(
         hooks.out_forms, hooks.out_dtypes or ()) if form is not None and form.narrowed))
 
 
