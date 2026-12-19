@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 from kernel_compile import lowered_for
-from reference_error import assert_rows_near
+from reference_error import assert_as_exact, assert_rows_near
 
 from dew.nn import hyper_connections
 from dew.nn.kernels import gated_read, generation
@@ -60,10 +60,6 @@ def _xla_reverse(up, streams, d_read, other=None):
     return d_up, d_streams if other is None else d_streams + other
 
 
-def _error(got, truth) -> float:
-    return float(np.sqrt(np.mean((np.asarray(got, np.float64) - truth) ** 2)))
-
-
 @pytest.mark.parametrize("walked", [True, False], ids=["interpreted", "XLA's arithmetic"])
 @pytest.mark.parametrize(("lead", "ways", "width", "other"), [
     ((2, 8), 4, 256, True),  # four streams, the other cotangent added
@@ -83,16 +79,20 @@ def test_a_gated_reads_reverse_holds_to_its_float64_truth(walked, lead, ways, wi
                          "read_reverse", scaled=2e-6)
 
 
-def test_a_bf16_gated_reads_reverse_is_nearer_its_truth_than_xlas_reverse_of_the_read():
+def test_a_bf16_gated_reads_reverse_is_as_exact_as_xlas_reverse_of_the_read():
     """A bf16 gated read's reverse (four streams of 256 over 128 tokens, the other cotangent added),
-    interpreted: each cotangent rounded once from fp32, nearer its float64 truth than XLA's reverse of the
-    read itself, which rounds the gate, its product with the streams and each cotangent to bf16 apart."""
-    operands = _operands((128,), 4, 256, jnp.bfloat16, other=True)
+    interpreted: each cotangent rounded once from fp32, as near its float64 truth as XLA's reverse of the
+    read itself (`_xla_reverse`, which rounds the gate, its product with the streams and each cotangent to
+    bf16 apart), each draw's operands bf16."""
+    def draw(seed: int) -> tuple:
+        rng = np.random.default_rng(seed)
+        return tuple(jnp.asarray(each, jnp.bfloat16) for each in (
+            rng.normal(size=(128, 1024)) * 3, rng.normal(size=(128, 4, 256)), rng.normal(size=(128, 256)),
+            rng.normal(size=(128, 4, 256))))
+
     with generation.assumed("sm90", interpreted=True):
-        got = gated_read.read_reverse(*operands, interpret=True)
-    for found, xla, truth in zip(got, _xla_reverse(*operands), _truth(*operands), strict=True):
-        assert found.dtype == jnp.bfloat16
-        assert _error(found, truth) <= _error(xla, truth), (_error(found, truth), _error(xla, truth))
+        assert_as_exact(jax.jit(functools.partial(gated_read.read_reverse, interpret=True)),
+                        jax.jit(_xla_reverse), draw, "gated read reverse", seeds=8)
 
 
 @pytest.mark.parametrize("chip", ["sm100", "sm103"])
