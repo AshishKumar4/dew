@@ -32,6 +32,7 @@ from .sharding import (
     manual_map,
     placed_on_mesh,
     rows_taken,
+    spec_partitions,
     whole_spec,
 )
 
@@ -69,8 +70,8 @@ def _table_axes(table: jax.Array) -> tuple[tuple[str, ...], jax.sharding.Partiti
     """`table`'s vocabulary axes on dimension 0 and payload placement on dimensions 1.., taking Explicit
     axes strictly from `table`'s typed placement and Auto axes against remaining per-dimension capacity."""
     names = ("vocab", "embed", *(None,) * max(0, table.ndim - 2))[:table.ndim]
-    spec = placed_on_mesh(table, names)
-    return mesh_axes(spec[0]), jax.sharding.PartitionSpec(*spec[1:])
+    parts = spec_partitions(placed_on_mesh(table, names), table.ndim)
+    return mesh_axes(parts[0]), jax.sharding.PartitionSpec(*parts[1:])
 
 
 def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
@@ -113,8 +114,10 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
             return jax.lax.psum_scatter(rows, vocabulary, scatter_dimension=0, tiled=True)
         return jax.lax.psum(rows, vocabulary)
 
-    rows = jax.sharding.PartitionSpec((*first, *vocabulary) if scattered else placed[0], *placed[1:], *tail)
-    table_spec = jax.sharding.PartitionSpec(vocabulary, *tail)
+    placed_parts, tail_parts = spec_partitions(placed), spec_partitions(tail)
+    rows = jax.sharding.PartitionSpec((*first, *vocabulary) if scattered else placed_parts[0],
+                                      *placed_parts[1:], *tail_parts)
+    table_spec = jax.sharding.PartitionSpec(vocabulary, *tail_parts)
     return manual_map(local, in_specs=(table_spec, placed), out_specs=rows)(table, ids)
 
 
