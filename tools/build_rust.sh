@@ -51,9 +51,11 @@ key=$({
   echo abi3-py312
   echo "glibc=${DEW_RUST_GLIBC:-}"
 } | sha256sum | cut -c1-32)
-kept=${DEW_RUST_KEPT:-$HOME/.cache/dew/rust-artifacts}/$key
+kept_root=${DEW_RUST_KEPT:-$HOME/.cache/dew/rust-artifacts}
+kept=$kept_root/$key
 prebuilt=${DEW_RUST_PREBUILT:+$DEW_RUST_PREBUILT/$key}
-handoff=$home/staged/$key.$extension
+staged=$home/staged
+gen=$staged/$key.gen
 
 if [ -d "$destination" ] || { [ -n "$prebuilt" ] && [ -d "$prebuilt/$extension" ]; }; then
   echo "build_rust.sh: required destination is a directory" >&2
@@ -64,40 +66,151 @@ ready_file() {  # path: regular non-empty file
   [ -f "$1" ] && [ -s "$1" ]
 }
 
-copied_open() {  # source destination: one open held over copy, exact-path atomic rename; returns 1 on error
-  [ ! -d "$2" ] || return 1
-  dir=$(dirname "$2")
-  mkdir -p "$dir" 2>/dev/null || return 1
-  part=$(mktemp "$dir/.$(basename "$2").XXXXXX" 2>/dev/null) || return 1
-  if (exec 9< "$1" && cat <&9 > "$part") 2>/dev/null; then
-    if [ -s "$part" ] && chmod 644 "$part" && mv -T "$part" "$2" 2>/dev/null; then
-      return 0
-    fi
+copied_fd() {  # destination: copy stdin to exact-path destination atomically (0=ok, 1=empty src, 3=dest err)
+  [ ! -d "$1" ] || { echo "build_rust.sh: destination is a directory: $1" >&2; return 3; }
+  dir=$(dirname "$1")
+  mkdir -p "$dir" || return 3
+  part=$(mktemp "$dir/.$(basename "$1").XXXXXX") || return 3
+  if ! cat > "$part"; then
+    rm -f "$part"
+    return 3
+  fi
+  if [ ! -s "$part" ]; then
+    rm -f "$part"
+    return 1
+  fi
+  if chmod 644 "$part" && mv -T "$part" "$1"; then
+    return 0
   fi
   rm -f "$part"
+  return 3
+}
+
+copied_open() {  # source destination [extra_destination]: pin `source` once (0=ok, 1=miss/empty, 2=dest err)
+  [ ! -d "$1" ] || return 1
+  rc=0
+  (
+    exec 3>&2
+    exec 2>/dev/null
+    exec 9< "$1"
+    exec 2>&3 3>&-
+    rc_fd=0
+    copied_fd "$2" <&9 || rc_fd=$?
+    [ "$rc_fd" -eq 0 ] || exit "$rc_fd"
+    if [ "$#" -ge 3 ] && [ -n "$3" ]; then
+      copied_fd "$3" < /proc/self/fd/9 || exit 3
+    fi
+  ) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$rc" -eq 3 ]; then
+    return 2
+  fi
   return 1
 }
 
-if [ -n "$prebuilt" ] && copied_open "$prebuilt/$extension" "$destination"; then
-  exit 0
-fi
-if copied_open "$kept/$extension" "$destination"; then
-  if [ -n "$prebuilt" ]; then
-    copied_open "$destination" "$prebuilt/$extension"
-  fi
-  exit 0
-fi
+sweep_mirror_tmp_locked() {  # pub_tmp: caller holds `$pub_tmp/.lock`
+  for stale in "$1"/*.part; do
+    [ -e "$stale" ] || continue
+    if flock -n "$stale" true 2>/dev/null; then
+      rm -f "$stale"
+    fi
+  done
+}
 
-mkdir -p "$home/src" "$home/staged"
-mine=""
-alive=""
-owner_file=""
-owner_token=""
+reap_mirror_tmp() {  # best-effort non-blocking sweep of dead `.tmp/*.part` writers in `$kept_root`
+  pub_tmp="$kept_root/.tmp"
+  [ -d "$pub_tmp" ] || return 0
+  (
+    exec 3>"$pub_tmp/.lock" || exit 0
+    flock -n 3 || exit 0
+    sweep_mirror_tmp_locked "$pub_tmp"
+  ) 2>/dev/null || true
+}
+
+publish_mirror() {  # source: best-effort atomic mirror publish with dead-writer reaping and diagnostics
+  src=$1
+  rmdir "$kept/$extension" 2>/dev/null || true
+  if [ -d "$kept/$extension" ]; then
+    echo "build_rust.sh: warning: failed to publish $kept/$extension: destination is a non-empty directory" >&2
+    return 0
+  fi
+  pub_tmp="$kept_root/.tmp"
+  if ! err=$(mkdir -p "$pub_tmp" "$kept" 2>&1); then
+    echo "build_rust.sh: warning: failed to publish $kept/$extension: $err" >&2
+    return 0
+  fi
+  # Serialize only temp-lease registration and dead-writer reaping on `$pub_tmp/.lock`; keep the
+  # `.so` stream and atomic rename unlocked so parallel publications never block each other.
+  if ! err=$( (
+    exec 3>"$pub_tmp/.lock" || exit 1
+    flock 3 || exit 1
+    sweep_mirror_tmp_locked "$pub_tmp"
+    part=$(mktemp "$pub_tmp/$key.XXXXXX.part") || exit 1
+    exec 9<>"$part" || { rm -f "$part"; exit 1; }
+    flock -x 9 || { rm -f "$part"; exit 1; }
+    exec 3>&-
+    if (exec 3< "$src" && cat <&3 >&9) && [ -s "$part" ] && chmod 644 "$part" && mv -T "$part" "$kept/$extension"; then
+      exit 0
+    fi
+    rm -f "$part"
+    exit 1
+  ) 2>&1 ); then
+    echo "build_rust.sh: warning: failed to publish $kept/$extension: ${err:-copy failed}" >&2
+  fi
+  return 0
+}
+
+if [ -n "$prebuilt" ]; then
+  rc=0
+  copied_open "$prebuilt/$extension" "$destination" || rc=$?
+  [ "$rc" -eq 0 ] && exit 0
+  [ "$rc" -eq 1 ] || exit "$rc"
+fi
+rc=0
+copied_open "$kept/$extension" "$destination" "${prebuilt:+$prebuilt/$extension}" || rc=$?
+if [ "$rc" -eq 0 ]; then
+  reap_mirror_tmp
+  exit 0
+fi
+[ "$rc" -eq 1 ] || exit "$rc"
+
+mkdir -p "$home/src" "$staged"
+wait_file=""
+gen_tmp=""
+owned_gen=""
 build_lock_open=0
 meta_lock_open=0
+fd7_open=0
+
+has_live_waiter() {  # key: returns 0 if any live waiter holds `.wait.<key>.*`
+  for w in "$staged/.wait.$1".*; do
+    [ -e "$w" ] || continue
+    if flock -n "$w" true 2>/dev/null; then
+      rm -f "$w"
+    else
+      return 0
+    fi
+  done
+  return 1
+}
+
+reap_generation() {  # gen_dir key: removes `gen_dir` when both its owner and same-key waiters are gone
+  [ -d "$1" ] || return 0
+  if [ ! -e "$1/owner.lock" ] || flock -n "$1/owner.lock" true 2>/dev/null; then
+    if ! has_live_waiter "$2"; then
+      rm -rf "$1"
+    fi
+  fi
+}
 
 cleanup() {
   rc=$?
+  if [ "$fd7_open" -eq 1 ]; then
+    exec 7>&- 2>/dev/null || true
+    fd7_open=0
+  fi
   if [ "$meta_lock_open" -eq 1 ]; then
     exec 5>&- 2>/dev/null || true
     meta_lock_open=0
@@ -106,122 +219,122 @@ cleanup() {
     exec 8>&- 2>/dev/null || true
     build_lock_open=0
   fi
-  # Serialize handoff/lease retirement on `.staged.lock` alone (never `.build.lock`), so a finished
+  # Serialize generation/waiter retirement on `.staged.lock` alone (never `.build.lock`), so a finished
   # build never waits behind another key's Cargo compilation on exit.
-  if [ -n "$owner_file" ] || [ -n "$mine" ]; then
+  if [ -n "$wait_file" ] || [ -n "$gen_tmp" ] || [ -n "$owned_gen" ]; then
     if exec 5>"$home/.staged.lock" 2>/dev/null && flock 5 2>/dev/null; then
-      if [ -n "$owner_file" ]; then
-        if [ "$(cat "$handoff.owner" 2>/dev/null || true)" = "$owner_token" ]; then
-          rm -f "$handoff" "$handoff.owner"
-        fi
-        rm -f "$owner_file"
+      if [ -n "$wait_file" ]; then
+        rm -f "$wait_file"
+        exec 4>&- 2>/dev/null || true
+        wait_file=""
       fi
-      if [ -n "$mine" ]; then
-        rm -f "$mine" "$alive"
+      if [ -n "$gen_tmp" ]; then
+        exec 6>&- 2>/dev/null || true
+        rm -rf "$gen_tmp"
+        gen_tmp=""
+      fi
+      if [ -n "$owned_gen" ]; then
+        exec 6>&- 2>/dev/null || true
+        reap_generation "$owned_gen" "$key"
+        owned_gen=""
+      else
+        reap_generation "$gen" "$key"
       fi
       exec 5>&- 2>/dev/null || true
     else
-      [ -n "$owner_file" ] && rm -f "$owner_file"
-      [ -n "$mine" ] && rm -f "$mine" "$alive"
+      [ -n "$wait_file" ] && { rm -f "$wait_file"; exec 4>&- 2>/dev/null || true; }
+      [ -n "$gen_tmp" ] && { exec 6>&- 2>/dev/null || true; rm -rf "$gen_tmp"; }
+      [ -n "$owned_gen" ] && { exec 6>&- 2>/dev/null || true; }
     fi
-    [ -n "$owner_file" ] && { exec 6>&- 2>/dev/null || true; }
-    [ -n "$mine" ] && { exec 7>&- 2>/dev/null || true; }
   fi
   exit "$rc"
 }
 trap cleanup EXIT
 
-# Take `.staged.lock` alone (never `.build.lock`) to reap dead orphans, atomically create+lock this
-# consumer's lease, and try a zero-copy metadata pin of any live same-key handoff. No `.so` data copy
-# ever runs while `.staged.lock` is held.
+# Under `.staged.lock` alone (metadata-only, zero `.so` copies): reap dead temp/generation objects,
+# pin any live same-key generation by opening a read FD to its immutable artifact, or register a
+# live same-key waiter lease so a peer builder keeps the published generation alive until we pin it.
 exec 5>"$home/.staged.lock"
 meta_lock_open=1
 flock 5
 
-for m in "$home/staged"/.mine.*; do
-  [ -e "$m" ] || continue
-  case "$m" in
-    *.alive)
-      base=${m%.alive}
-      if [ ! -e "$base" ] && flock -n "$m" true 2>/dev/null; then
-        rm -f "$m"
-      fi
-      ;;
-    *)
-      if [ ! -e "$m.alive" ] || flock -n "$m.alive" true 2>/dev/null; then
-        rm -f "$m" "$m.alive"
-      fi
-      ;;
-  esac
-done
-for h in "$home/staged"/*."$extension"; do
-  [ -e "$h" ] || continue
-  if [ ! -e "$h.owner" ] || flock -n "$h.owner" true 2>/dev/null; then
-    rm -f "$h" "$h.owner"
+for w in "$staged"/.wait.*; do
+  [ -e "$w" ] || continue
+  if flock -n "$w" true 2>/dev/null; then
+    rm -f "$w"
   fi
 done
-for o in "$home/staged"/.owner.*; do
-  [ -e "$o" ] || continue
-  if flock -n "$o" true 2>/dev/null; then
-    rm -f "$o"
+for d in "$staged"/.gen.*; do
+  [ -d "$d" ] || continue
+  if [ ! -e "$d/owner.lock" ] || flock -n "$d/owner.lock" true 2>/dev/null; then
+    rm -rf "$d"
   fi
 done
-for p in "$home/staged"/..mine.*; do
-  [ -e "$p" ] || continue
-  parent="$home/staged/${p#"$home/staged/."}"
-  parent="${parent%.*}"
-  if [ ! -e "$parent.alive" ] || flock -n "$parent.alive" true 2>/dev/null; then
-    rm -f "$p"
-  fi
+for g in "$staged"/*.gen; do
+  [ -d "$g" ] || continue
+  gkey=$(basename "$g" .gen)
+  reap_generation "$g" "$gkey"
 done
 
-mine=$(mktemp "$home/staged/.mine.XXXXXX")
-alive=$mine.alive
-: > "$alive"
-exec 7<>"$alive"
-flock -x 7
-
-need_build=1
-if ready_file "$handoff" && ln -f "$handoff" "$mine" 2>/dev/null; then
-  need_build=0
+pinned=0
+if ready_file "$gen/artifact"; then
+  exec 7< "$gen/artifact"
+  fd7_open=1
+  pinned=1
+else
+  wait_file=$(mktemp "$staged/.wait.$key.XXXXXX")
+  exec 4<>"$wait_file"
+  flock -x 4
 fi
 
 exec 5>&-
 meta_lock_open=0
 
 checked_mirror=0
-while [ "$need_build" -eq 1 ]; do
+installed_from_mirror=0
+while [ "$pinned" -eq 0 ]; do
   exec 8>"$home/.build.lock"
   build_lock_open=1
   flock 8
 
-  # Re-check live handoff (metadata-only under `.staged.lock`).
+  # Re-check live generation (metadata-only under `.staged.lock`).
   exec 5>"$home/.staged.lock"
   meta_lock_open=1
   flock 5
-  if ready_file "$handoff" && ln -f "$handoff" "$mine" 2>/dev/null; then
-    need_build=0
+  if ready_file "$gen/artifact"; then
+    exec 7< "$gen/artifact"
+    fd7_open=1
+    pinned=1
+    rm -f "$wait_file"
+    exec 4>&-
+    wait_file=""
+    reap_generation "$gen" "$key"
   fi
   exec 5>&-
   meta_lock_open=0
 
-  if [ "$need_build" -eq 0 ]; then
+  if [ "$pinned" -eq 1 ]; then
     exec 8>&-
     build_lock_open=0
     break
   fi
 
   # Never touch or stat the mirror path while holding `.build.lock`: drop `.build.lock` first for
-  # one unlocked mirror lookup+copy (in case the prior builder published and retired its handoff while
-  # we waited), then reacquire `.build.lock` and recheck the owned handoff if the mirror misses.
+  # one unlocked mirror lookup+copy while keeping `$wait_file` live (so any peer that builds and
+  # publishes while we are descheduled keeps `$gen` available for our re-check above).
   if [ "$checked_mirror" -eq 0 ]; then
     checked_mirror=1
     exec 8>&-
     build_lock_open=0
-    if copied_open "$kept/$extension" "$mine"; then
-      need_build=0
+    rc=0
+    copied_open "$kept/$extension" "$destination" "${prebuilt:+$prebuilt/$extension}" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      reap_mirror_tmp
+      installed_from_mirror=1
+      pinned=1
       break
     fi
+    [ "$rc" -eq 1 ] || exit "$rc"
     continue
   fi
 
@@ -250,34 +363,50 @@ while [ "$need_build" -eq 1 ]; do
     built=$target/release/lib$library.so
   fi
   (cd "$home/src" && CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" cargo "$@")
-  # Stabilize Cargo's mutable output into this consumer's private pinned file while holding `.build.lock`
-  # alone (outside `.staged.lock`), then take `.staged.lock` only to link the ready inode and lease.
-  copied_open "$built" "$mine"
+
+  # Create and lock the private generation object under `.staged.lock` (metadata-only), stream
+  # Cargo's mutable output outside `.staged.lock` while `.build.lock` still protects `$target`, then
+  # publish the generation directory in one atomic rename under `.staged.lock`.
   exec 5>"$home/.staged.lock"
   meta_lock_open=1
   flock 5
-  ln -f "$mine" "$handoff"
-  owner_file=$(mktemp "$home/staged/.owner.$key.XXXXXX")
-  owner_token=$(basename "$owner_file")
-  printf '%s\n' "$owner_token" > "$owner_file"
-  exec 6<>"$owner_file"
+  gen_tmp=$(mktemp -d "$staged/.gen.$key.XXXXXX")
+  : > "$gen_tmp/owner.lock"
+  exec 6<>"$gen_tmp/owner.lock"
   flock -x 6
-  ln -f "$owner_file" "$handoff.owner"
   exec 5>&-
   meta_lock_open=0
-  need_build=0
+
+  copied_open "$built" "$gen_tmp/artifact"
+
+  exec 5>"$home/.staged.lock"
+  meta_lock_open=1
+  flock 5
+  rm -rf "$gen"
+  mv -T "$gen_tmp" "$gen"
+  gen_tmp=""
+  owned_gen=$gen
+  exec 7< "$gen/artifact"
+  fd7_open=1
+  rm -f "$wait_file"
+  exec 4>&-
+  wait_file=""
+  exec 5>&-
+  meta_lock_open=0
+  pinned=1
 
   exec 8>&-
   build_lock_open=0
 done
 
-copied_open "$mine" "$destination"
-if [ -n "$prebuilt" ]; then
-  copied_open "$mine" "$prebuilt/$extension"
-fi
-# Publish a sealed entry into the node mirror outside the machine lock (any consumer that pinned the
-# transient handoff repairs an absent or empty mirror entry if the first builder was cancelled).
-if ! ready_file "$kept/$extension"; then
-  rmdir "$kept/$extension" 2>/dev/null || true
-  copied_open "$mine" "$kept/$extension" || true
+if [ "$installed_from_mirror" -eq 0 ]; then
+  copied_open /proc/self/fd/7 "$destination"
+  if [ -n "$prebuilt" ]; then
+    copied_open /proc/self/fd/7 "$prebuilt/$extension"
+  fi
+  if ! ready_file "$kept/$extension"; then
+    publish_mirror /proc/self/fd/7
+  else
+    reap_mirror_tmp
+  fi
 fi
