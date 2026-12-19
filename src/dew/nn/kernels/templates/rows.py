@@ -1420,7 +1420,7 @@ def _row_plan(width: int, walk: ColumnWalk, *, kept: int, mosaic: bool) -> _RowP
     if columns is None:
         return None
     rows_summed = sum(walk.accumulated)
-    scratch = (scan.together_scratch(walk.sums),
+    scratch = (*((scan.together_scratch(walk.sums),) if walk.sums else ()),
                *((gpu.SMEM((rows_summed, width), jnp.float32),) if rows_summed else ()))
     held = held_programs(target, columns, walk.vectors + walk.sums, scalars=walk.registers + kept,
                          scratch=scratch)
@@ -1479,124 +1479,212 @@ class _HeldRows:
         _each_tile(self.tiles, write)
 
 
-def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable, walk: ColumnWalk, *,
-             width: int, name: str, interpret, keeping: tuple[int, Callable] | None = None,
-             per_row: Callable | None = None, mosaic: bool = True) -> tuple:
-    """A row reduction and its map in one launch on Mosaic GPU's warpgroups, its programs each walking whole
-    rows (every `G`-th from their own, the first ones a row more) twice over a row's column tiles: its sums'
-    pass, `summed(rows, scalars)` giving `walk.sums` summand tiles each summed along the row, every one of a
-    row's sums exchanged together once its tiles are (`scan.summed_together`, one barrier pair a row); and
-    its map's, `finished(totals, rows, scalars)` giving its outputs' tiles (a tuple of its parts' tiles an
-    output) and its accumulated tables' contributions (a tile a row of each in turn, `walk.accumulated`, an
-    iterable), from the row's sums, its tiles read again (the row's, where it is one tile: none read twice);
-    and, `keeping` (`(count, kept)`), `kept(totals, scalars)`'s `count` values a row, from its sums alone.
-    With `per_row`, `per_row(totals, scalars)` made once a row stands for its totals in both (a softmax's
-    shares, read by each of its tiles).
-    Where `column_walk`'s programs each own a column tile, a row's sums are the row's own here, so a map
-    needing them (a softmax's shares) runs in the same launch, its row read once from device memory.
+class RowWalked(NamedTuple):
+    """A row walk's results (`row_walk`): its outputs (a tuple), each accumulated table's partials `[G, t,
+    width]` (a program's each; a tuple), its kept values `[G, count]` (a program's sums) and its noted values
+    `[R, count]` (a row's own), each None where it keeps or notes none."""
 
-    `rowed` operands `[R_o, parts * width]`, each of its rows serving `R // R_o` rows in turn (a batch
-    row's query, every row's one: a few rows' tiles, which the walk finds in L1 again), read a tile a part
-    as `column_walk`'s; `scalars` as `column_walk`'s. Each accumulated table's rows are summed over the
-    program's rows in shared memory, each thread its own positions (no barrier), and its kept values in
-    its registers. Takes the plan `row_walked` admits (a caller asks it first: no plan, no walk). Returns
-    its outputs (a tuple), each accumulated table's partials `[G, t, width]` (fp32, a program's each; a
-    tuple) and, `keeping`, the kept values' `[G, count]` (fp32, a program's sums)."""
+    outputs: tuple
+    partials: tuple
+    kept: jax.Array | None
+    noted: jax.Array | None
+
+
+def _row_outputs(rowed: tuple, walk: ColumnWalk, width: int, programs: int, kept: int, noted: int) -> tuple:
+    """A row walk's outputs' types: its tiles' outputs (`walk.outputs`), each accumulated table's programs'
+    partials, its kept values a program's and its noted values a row's, fp32."""
+    m = outputs.axis(rowed[0], 0)
+    return (*(outputs.output(dtype, m, outputs.axis(rowed[0], 1).sized(parts * width))
+              for parts, dtype in walk.outputs),
+            *(outputs.output(jnp.float32, programs, count, width) for count in walk.accumulated),
+            *((outputs.output(jnp.float32, programs, kept),) if kept else ()),
+            *((outputs.output(jnp.float32, m, noted),) if noted else ()))
+
+
+class _RowRefs(NamedTuple):
+    """Unpacked Pallas refs for one `row_walk` launch."""
+
+    sources: tuple
+    given: tuple
+    weighted: tuple
+    written: tuple
+    partials: tuple
+    kept: Any
+    noted: Any
+    exchanged: Any
+    summing: tuple
+
+
+def _unpack_row_refs(refs: tuple, counts: tuple[int, int, int], walk: ColumnWalk,
+                     kept: int, noted: int, scratched: int) -> _RowRefs:
+    n_rowed, n_scalars, n_weighted = counts
+    made = n_rowed + n_scalars + n_weighted
+    extra = made + len(walk.outputs) + len(walk.accumulated)
+    tail = refs[len(refs) - scratched:] if scratched else ()
+    exchanged, summing = (tail[0], tail[1:]) if walk.sums and tail else (None, tail)
+    return _RowRefs(
+        sources=refs[:n_rowed], given=refs[n_rowed:n_rowed + n_scalars],
+        weighted=refs[n_rowed + n_scalars:made], written=refs[made:made + len(walk.outputs)],
+        partials=refs[made + len(walk.outputs):extra], kept=refs[extra] if kept else None,
+        noted=refs[extra + bool(kept)] if noted else None, exchanged=exchanged, summing=tuple(summing))
+
+
+@dataclasses.dataclass(frozen=True)
+class TableMix:
+    """In-tile access to compact `[r, parts * width]` tables gated by row weights `[R_a, r]` inside
+    `row_walk` (row 17767): skips zero weights uniformly across the warpgroup (`row` is warpgroup-uniform,
+    so sparse `TimeReads` hat weights read only their 2-4 active knots instead of all `r` rows)."""
+
+    weights_ref: Any
+    tables: tuple
+    scalars: tuple
+    weight_row: Any
+    row: Any
+    count: int
+    width: int
+    at: "_Columns"
+    zero: jax.Array
+
+    def read(self, table: int, index, part: int = 0) -> jax.Array:
+        return self.at.row(self.tables[table], index, part * self.width)
+
+    def scalar(self, which: int, index) -> jax.Array:
+        return self.scalars[which][self.row, index].astype(jnp.float32)
+
+    def fold[T](self, initial: T, body: Callable) -> T:
+        """Accumulate `body(k, w, acc)` over active weight indices `k` with nonzero `w`."""
+        if self.count == 1:
+            w0 = self.weights_ref[self.weight_row, 0].astype(jnp.float32)
+            return body(0, w0, initial)
+
+        def step(k, acc):
+            w = self.weights_ref[self.weight_row, k].astype(jnp.float32)
+            return lax.cond(w != 0.0, lambda a: body(k, w, a), lambda a: a, acc)
+
+        return lax.fori_loop(0, self.count, step, initial)
+
+    def mix(self, table: int, part: int = 0) -> jax.Array:
+        """Weighted sum `Σ_k w_k * tables[table][k, part]` at the current tile."""
+        return self.fold(self.zero, lambda k, w, acc: acc + w * self.read(table, k, part))
+
+
+def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Callable, walk: ColumnWalk, *,
+             width: int, name: str, interpret, keeping: tuple[int, Callable] | None = None,
+             noting: tuple[int, Callable] | None = None, per_row: Callable | None = None,
+             mosaic: bool = True,
+             weighted: tuple[jax.Array, tuple[jax.Array, ...], tuple[jax.Array, ...]] | None = None
+             ) -> RowWalked:
+    """One-launch warpgroup row reduction and/or map (`RowWalked`): each program walks a contiguous share of
+    whole rows over column tiles (keeping document-local compact tables L1-hot). When `walk.sums > 0`,
+    `summed(rows, scalars, tables)` yields `walk.sums` summand tiles exchanged once a row; when `walk.sums ==
+    0`, runs a single-pass map with no barriers. `finished(totals, rows, scalars, tables)` emits output tiles
+    and `walk.accumulated` partial table contributions. `weighted` holds `(weights, given_tables,
+    extra_scalars)` providing a `TableMix` skipping zero weights uniformly."""
     kept = 0 if keeping is None else keeping[0]
+    noted, note = (0, None) if noting is None else noting
     plan = _row_plan(width, walk, kept=kept, mosaic=mosaic)
     if plan is None:
         raise ValueError(f"no warpgroup walks a {width}-wide row of {walk}")
     size, target = rowed[0].shape[0], _target()
     columns, scratch, held = plan
     tiles, rows_summed = width // columns, sum(walk.accumulated)
-    # A wave of programs: those its multiprocessors hold at once (`_row_plan`'s, at least one each).
     programs = max(1, min(size, (target.multiprocessors or 1) * held))
     rpers = tuple(size // array.shape[0] for array in rowed)
     pers = tuple(size // array.shape[0] for array in scalars)
-    m = outputs.axis(rowed[0], 0)
-    out_type = (*(outputs.output(dtype, m, outputs.axis(rowed[0], 1).sized(parts * width))
-                  for parts, dtype in walk.outputs),
-                *(outputs.output(jnp.float32, programs, count, width) for count in walk.accumulated),
-                *((outputs.output(jnp.float32, programs, kept),) if kept else ()))
+    if weighted is None:
+        weight_args, wper, wcount, n_wtables = (), 0, 0, 0
+    else:
+        w_arr, w_tbls, w_scals = weighted
+        weight_args = (w_arr, *w_tbls, *w_scals)
+        wper, wcount, n_wtables = size // w_arr.shape[0], w_arr.shape[1], len(w_tbls)
+    counts = (len(rowed), len(scalars), len(weight_args))
 
     def tiled(c) -> _Columns:
         return _Columns(direct=True, size=size, width=width, columns=columns, start=c * columns)
 
     def entry(*refs):
-        sources, given = refs[:len(rowed)], refs[len(rowed):len(rowed) + len(scalars)]
-        made = len(rowed) + len(scalars)
-        written = refs[made:made + len(walk.outputs)]
-        partials = refs[made + len(walk.outputs):made + len(walk.outputs) + len(walk.accumulated)]
-        kept_ref = refs[made + len(walk.outputs) + len(walk.accumulated)] if kept else None
-        exchanged, *summing = refs[len(refs) - len(scratch):]
+        r = _unpack_row_refs(refs, counts, walk, kept, noted, len(scratch))
         program = lax.axis_index("rows")
         whole = tiled(0)
-        held = _HeldRows(summing[0], columns, tiles) if rows_summed else None
-        if held is not None:
-            held.cleared(rows_summed)
+        held_rows = _HeldRows(r.summing[0], columns, tiles) if rows_summed else None
+        if held_rows is not None:
+            held_rows.cleared(rows_summed)
+        whole_trips, rest = divmod(size, programs)
+        first_row = program * whole_trips + jnp.minimum(program, rest)
 
         def step(i, sums):
-            row = row_step(i) * programs + program
+            row = first_row + row_step(i)
             values = tuple(tuple(whole.scalar(ref, row, per, k) for k in range(count))
-                           for ref, per, count in zip(given, pers, walk.scalars, strict=True))
+                           for ref, per, count in zip(r.given, pers, walk.scalars, strict=True))
+            zero = gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns))
+
+            def mix(at: _Columns) -> TableMix | None:
+                if not r.weighted:
+                    return None
+                w_row = row if wper == 1 else row // wper
+                return TableMix(r.weighted[0], r.weighted[1:1 + n_wtables], r.weighted[1 + n_wtables:],
+                                w_row, row, wcount, width, at, zero)
 
             def read(c) -> tuple:
                 at = tiled(c)
                 return tuple(tuple(at.row(ref, row // per, part * width) for part in range(parts))
-                             for ref, per, parts in zip(sources, rpers, walk.rowed, strict=True))
+                             for ref, per, parts in zip(r.sources, rpers, walk.rowed, strict=True))
 
-            def summing_tile(c, accumulated):
-                return tuple(a + s for a, s in zip(accumulated, summed(read(c), values), strict=True))
+            single = read(0) if tiles == 1 and walk.sums else None
+            if walk.sums:
+                assert summed is not None and r.exchanged is not None
+                sum_fn = summed
 
-            single = read(0) if tiles == 1 else None
-            zero = gpu.layout_cast(jnp.zeros(columns, jnp.float32), scan.blocked(columns))
-            # One tile's summands each staged as it is made; several tiles' summed into their accumulators.
-            accumulated = (summed(single, values) if single is not None
-                           else lax.fori_loop(0, tiles, summing_tile, (zero,) * walk.sums))
-            totals = scan.summed_together(accumulated, exchanged, interpret=bool(interpret))
+                def summing_tile(c, accumulated):
+                    terms = sum_fn(read(c), values, mix(tiled(c)))
+                    return tuple(a + s for a, s in zip(accumulated, terms, strict=True))
+
+                accumulated = (sum_fn(single, values, mix(whole)) if single is not None
+                               else lax.fori_loop(0, tiles, summing_tile, (zero,) * walk.sums))
+                totals = scan.summed_together(accumulated, r.exchanged, interpret=bool(interpret))
+            else:
+                totals = ()
             if per_row is not None:
                 totals = per_row(totals, values)
-            # Its kept values from the row's sums alone, summed in registers.
+            if note is not None and r.noted is not None:
+                for k, value in enumerate(note(totals, values)):
+                    r.noted[row, k] = value
             kept_sums = (() if keeping is None
                          else tuple(s + k for s, k in zip(sums, keeping[1](totals, values), strict=True)))
 
             def mapping(c, _) -> None:
                 at = tiled(c)
                 tile_outs, tile_contributions = finished(totals, single if single is not None else read(c),
-                                                         values)
-                for ref, (parts, _), tiles_out in zip(written, walk.outputs, tile_outs, strict=True):
+                                                         values, mix(at))
+                for ref, (parts, _), tiles_out in zip(r.written, walk.outputs, tile_outs, strict=True):
                     for part, value in zip(range(parts), tiles_out, strict=True):
                         at.store(ref, row, part * width, value)
                 for t, contribution in enumerate(tile_contributions):
-                    assert held is not None  # a walk's contributions its accumulated rows'
-                    held.added(t, c, contribution)
+                    assert held_rows is not None
+                    held_rows.added(t, c, contribution)
 
             _each_tile(tiles, mapping)
             return kept_sums
 
-        # Every program's whole trips and the first `rest` programs' one row more: its loop's bound its own,
-        # uniform across its threads, every row a marked step (no branch a count cannot see into).
-        whole_trips, rest = divmod(size, programs)
         trips = whole_trips + (program < rest).astype(jnp.int32) if rest else whole_trips
         sums = lax.fori_loop(0, trips, step, tuple(jnp.float32(0.0) for _ in range(kept)))
-        if kept_ref is not None:
+        if r.kept is not None:
             for k, value in enumerate(sums):
-                kept_ref[program, k] = value
-        if held is not None:
-            # Each accumulated row its output and its row there, in turn.
-            held.written([(ref, t) for ref, count in zip(partials, walk.accumulated, strict=True)
-                          for t in range(count)], program)
+                r.kept[program, k] = value
+        if held_rows is not None:
+            held_rows.written([(ref, t) for ref, count in zip(r.partials, walk.accumulated, strict=True)
+                               for t in range(count)], program)
 
-    operands = tuple(varied_alike((*rowed, *scalars)))
+    operands = tuple(varied_alike((*rowed, *scalars, *weight_args)))
     # Every program's row steps (each marked, `row_step`), its longest program's its trips.
     stated = walked_rows(size, pl.cdiv(size, programs))
-    launched = _warpgroup(entry, operands, out_type, name=name, grid=(programs,), width=columns,
-                          vectors=walk.vectors + walk.sums, scalars=walk.registers + kept,
-                          interpret=interpret, scratch=scratch, stated=stated)
-    made = len(walk.outputs)
-    partial_rows = tuple(launched[made:made + len(walk.accumulated)])
-    return ((tuple(launched[:made]), partial_rows, launched[-1]) if kept
-            else (tuple(launched[:made]), partial_rows))
+    launched = list(_warpgroup(entry, operands, _row_outputs(rowed, walk, width, programs, kept, noted),
+                               name=name, grid=(programs,), width=columns, vectors=walk.vectors + walk.sums,
+                               scalars=walk.registers + kept, interpret=interpret, scratch=scratch,
+                               stated=stated))
+    made, summed_rows = len(walk.outputs), len(walk.accumulated)
+    return RowWalked(tuple(launched[:made]), tuple(launched[made:made + summed_rows]),
+                     launched[made + summed_rows] if kept else None, launched[-1] if noted else None)
 
 
 @dataclasses.dataclass(frozen=True)

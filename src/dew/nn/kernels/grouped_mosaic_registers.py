@@ -198,9 +198,13 @@ def _epilogue_registers(template: _Mosaic, ba, config: tiling.Tiles, stored: tup
     # A column side's slice the hook reads beside each read-out (row 14311); a pair's allowance whole.
     sliced = (hooked.columns if hooked.columns is not None and _reads_out_narrow(family, columns)
               else columns)
-    vectors = sum(family.column_registers(sliced, side.dtype)
-                  for side, axes in zip(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
-                                        strict=True) if held_axes(axes) == ('columns',))
+    # A column side's slice and a row side's rows, each held beside the chunk while the hook runs (an adapted
+    # read's six sources' row weights and scales, uncounted, spilled 304 bytes at a modelled 253 registers).
+    sides = tuple(zip(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes, strict=True))
+    vectors = sum(family.column_registers(sliced, side.dtype) for side, axes in sides
+                  if held_axes(axes) == ('columns',))
+    vectors += sum(family.row_registers(config.share, side.dtype) for side, axes in sides
+                   if held_axes(axes) == ('rows',))
     vectors += family.column_registers(columns, jnp.float32) if hooks.accumulators > 1 else 0
     # A `runs` side's runs together one tile (`axes.run_axis`: each a `runs`-th of its columns).
     tiles = tuple(side.dtype for side, axes in zip(ba.arguments.get('epilogue_operands', ()),
