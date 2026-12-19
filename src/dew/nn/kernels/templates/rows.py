@@ -152,46 +152,48 @@ class Row:
         """Reduce with the same lane layout and scratch as a warpgroup scan."""
         return scan.summed(values.astype(jnp.float32), self.held, interpret=self.interpret)
 
-    def ranked(self, held, base, bound, decision: "scan.Ranked"):
-        """How many of a rank decision's candidates meet `bound` (`scan.ranked`), every position the same,
-        through the shared memory `map_rows` allocated for its decisions (`ranked`)."""
-        return scan.ranked(held, base, bound, self.exchanged, decision, interpret=self.interpret)
+    def radix_top_k(self, held, top_k: int, *, mask_least: bool = False):
+        """Top-`k` `int8` selection mask of signed 32-bit order keys `held` via four 8-bit SMEM histogram
+        passes and one integer tie-prefix pass (`scan.radix_top_k`)."""
+        return scan.radix_top_k(held, top_k, self.exchanged, mask_least=mask_least, interpret=self.interpret)
 
-    def counted(self, held, base, decision: "scan.Ranked"):
-        """The keys of `held` at or above each of a rank decision's candidates (`scan.counted`), int32
-        scalars, through the shared memory `map_rows` and `map_row_tiles` allocate for its decisions."""
-        return scan.counted(held, base, self.exchanged, decision, interpret=self.interpret)
+    def radix_zero(self) -> None:
+        """Clear the shared 256-bin radix histogram (`scan.radix_zero`)."""
+        scan.radix_zero(self.exchanged, interpret=self.interpret)
 
-    def counted_before(self, mask):
-        """Each position's count of `mask`'s positions before it, fp32 (`counted_through`'s from none)."""
-        return self.counted_through(mask, jnp.zeros((), jnp.float32))[0]
+    def radix_count(self, held, prefix, shift: int) -> None:
+        """Accumulate a tile's byte-`shift` digits into the shared radix histogram (`scan.radix_count`)."""
+        scan.radix_count(held, prefix, shift, self.exchanged, interpret=self.interpret)
 
-    def counted_through(self, mask, before):
-        """Each position's count of `mask`'s positions before it, from `before` (an fp32 scalar, a walk's
-        count of the tiles before this one), and the count past the block: a warpgroup scan of their
-        indicators (`scan.linear_scan`, exclusive, every decay one, `before` its carry) through the scan's
-        own shared memory, `(prefix, last)`."""
-        indicators = jnp.where(mask, 1.0, 0.0).astype(jnp.float32)
-        return scan.linear_scan(self.full(mask.size, 1.0, jnp.float32), indicators, before, self.held,
-                                exclusive=True, interpret=self.interpret)
+    def radix_pick(self, prefix, rem, shift: int, *, zero_next: bool):
+        """Pick the next byte of the k-th threshold from the shared radix histogram (`scan.radix_pick`)."""
+        return scan.radix_pick(prefix, rem, shift, self.exchanged, zero_next=zero_next,
+                               interpret=self.interpret)
+
+    def radix_tie_mask(self, held, prefix, room, before, *, mask_least: bool = False):
+        """Emit a tile's `int8` top-`k` mask and updated tie count (`scan.radix_tie_mask`)."""
+        return scan.radix_tie_mask(held, prefix, room, before, self.exchanged, mask_least=mask_least,
+                                   interpret=self.interpret)
 
 
-def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, ranked: int = 0,
-             beside: tuple = (), held: int | None = None):
+def _padded_row(array, width: int, fill):
+    """Pad a 2D array's columns to `width` with `fill` when narrower than `width`."""
+    size = array.shape[1]
+    return array if width == size else jnp.pad(array, ((0, 0), (0, width - size)), constant_values=fill)
+
+
+def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, radix: bool = False,
+             beside: tuple = (), held: int | None = None, scalars: int = 0):
     """Map one warpgroup per row. `out_type` receives the padded operand for axis provenance.
-    A vector result is a whole-program output, so exactly one row can write it. With `ranked`, the bits a
-    rank decision of its transform's takes (`Row.ranked`), the shared memory they exchange through. With
+    A vector result is a whole-program output, so exactly one row can write it. With `radix`, allocates the
+    256-bin shared histogram scratch (`scan.radix_scratch`). With
     `beside`, further rows each `(array, pad)` of `x`'s shape, loaded beside its own and handed to
     `transform` after them (a prologue's inputs the program forms its row from). `held`, the rows a program
     holds at once, which its residency is sized by: every operand's and output's where not given."""
     rows, size = x.shape
     width = padded(size)
-
-    def padded_row(array, fill):
-        return array if width == size else jnp.pad(array, ((0, 0), (0, width - size)), constant_values=fill)
-
-    x = padded_row(x, pad)
-    given = (x, *(padded_row(array, fill) for array, fill in beside))
+    x = _padded_row(x, width, pad)
+    given = (x, *(_padded_row(array, width, fill) for array, fill in beside))
     declared = out_type(x)
     if rows != 1 and any(len(out.shape) == 1 for out in declared):
         raise ValueError("a vector output needs a single row to write it")
@@ -208,17 +210,18 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
             dest = output.at[index] if len(output.shape) == 2 else output
             gpu.store(dest, value, optimized=False)
 
-    scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
+    scratch = (scan.scratch(), *((scan.radix_scratch(),) if radix else ()))
     vectors = len(given) + len(declared) if held is None else held
     return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width, vectors=vectors,
-                            interpret=interpret, scratch=scratch))
+                            interpret=interpret, scratch=scratch, scalars=scalars))
 
 
 @dataclasses.dataclass(frozen=True)
 class Tiles:
     """A row's tiles as `map_row_tiles`' transform walks them: `count` tiles of `width` entries, each loaded
     whole into the warpgroup's registers (`load`) and its output's written whole (`store`), at a tile index
-    a Python value or a runtime loop's (`lax.fori_loop`)."""
+    a Python value or a runtime loop's (`lax.fori_loop`). With `form` and `extra`, forms the staged tile
+    (e.g. order keys from scores and keep) on the fly when reading from global memory."""
 
     source: Any
     destination: Any
@@ -227,6 +230,8 @@ class Tiles:
     block's shared memory holds beside its scratch reloaded from global memory at each pass."""
     width: int
     count: int
+    extra: tuple = ()
+    form: Callable | None = None
 
     def load(self, at, *, staging: bool = False):
         """Tile `at`, `[width]` in `scan.blocked`'s layout. The transform's first pass over the row reads it
@@ -237,6 +242,10 @@ class Tiles:
             return gpu.load(self.staged.at[at], layout=scan.blocked(self.width), optimized=False)
         tile = gpu.load(self.source.at[pl.ds(at * self.width, self.width)], layout=scan.blocked(self.width),
                         optimized=False)
+        if self.form is not None:
+            others = [gpu.load(ref.at[pl.ds(at * self.width, self.width)], layout=scan.blocked(self.width),
+                               optimized=False) for ref in self.extra]
+            tile = self.form(tile, *others)
         if self.staged is not None:
             scan.owned_store(self.staged.at[at], tile)
         return tile
@@ -246,38 +255,55 @@ class Tiles:
         gpu.store(self.destination.at[pl.ds(at * self.width, self.width)], value, optimized=False)
 
 
-def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pad, ranked: int = 0,
-                  held: int = 3):
-    """Map one warpgroup per row of `x` `[R, T]` in tiles of `tile` entries (a width `holds` keeps `held` rows
-    of): `transform(row, tiles)` walks the row's tiles as many passes as it needs, each a runtime loop over
-    them (`Tiles.load`, a tile at a time in the registers, its first pass `staging`), and writes its
-    output's (`Tiles.store`), a row of any width, its padding past `T` `pad`. The row is staged in shared
-    memory where it fits a block's beside the scratch, so a pass past the first reads no global memory; a
-    wider row's passes read the row again (its L2's). With `ranked`, the bits a rank decision takes
-    (`Row.ranked`, `Row.counted`), the shared memory their counts exchange through. Its output `out_dtype`
-    `[R, T]`."""
+def _row_tiles_scratch(size: int, *, tile: int, dtype, radix: bool = False) -> tuple[tuple, bool]:
+    """Scratch allocation plan `(scratch, staging)` for `map_row_tiles`: allocates the row stage in shared
+    memory beside the base/radix scratch whenever `_fits` admits it on the active GPU target."""
+    count = pl.cdiv(size, tile)
+    base = (scan.scratch(), *((scan.radix_scratch(),) if radix else ()))
+    target = _target()
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
+    stage = gpu.SMEM((count, tile), dtype)
+    staging = family is not None and _fits(family, target, (*base, stage))
+    return ((*base, stage) if staging else base), staging
+
+
+def stages_row_tiles(size: int, *, tile: int, dtype, radix: bool = False) -> bool:
+    """Whether `map_row_tiles` stages a row of `size` `dtype` entries in shared memory beside its scratch
+    on the active GPU target."""
+    return _row_tiles_scratch(size, tile=tile, dtype=dtype, radix=radix)[1]
+
+
+def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pad, radix: bool = False,
+                  beside: tuple = (), form: Callable | None = None, stage_dtype=None, held: int = 2,
+                  scalars: int = 0):
+    """Map one warpgroup per row of `x` `[R, T]` in tiles of `tile` entries: `transform(row, tiles)` walks
+    the row's tiles as many passes as it needs (`Tiles.load`, its first pass `staging`), and writes its
+    output's (`Tiles.store`), padding past `T` with `pad`. Stages the row (in `stage_dtype` when `form`
+    transforms tiles on load) in shared memory where it fits beside `scratch`, avoiding global re-reads. With
+    `radix`, allocates the 256-bin shared histogram scratch (`scan.radix_scratch`)."""
     rows, size = x.shape
     count = pl.cdiv(size, tile)
     width = count * tile
-    if width != size:
-        x = jnp.pad(x, ((0, 0), (0, width - size)), constant_values=pad)
+    x = _padded_row(x, width, pad)
+    given = (x, *(_padded_row(array, width, fill) for array, fill in beside))
     declared = (outputs.output(out_dtype, outputs.axis(x, 0), outputs.axis(x, 1)),)
     interpret = generation.backend() != "gpu"
-    target = _target()
-    scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
-    family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
-    stage = gpu.SMEM((count, tile), x.dtype)
-    staging = family is not None and _fits(family, target, (*scratch, stage))
+    staged_dtype = x.dtype if stage_dtype is None else stage_dtype
+    all_scratch, staging = _row_tiles_scratch(size, tile=tile, dtype=staged_dtype, radix=radix)
+    base_len = len(all_scratch) - int(staging)
 
-    def entry(source, destination, *refs):
-        held_scratch, *exchanged = refs[:len(scratch)]
-        staged = refs[len(scratch)] if staging else None
+    def entry(*refs):
+        sources, rest = refs[:len(given)], refs[len(given):]
+        destination, rest = rest[0], rest[1:]
+        held_scratch, *exchanged = rest[:base_len]
+        staged = rest[base_len] if staging else None
         index = lax.axis_index("rows")
         transform(Row(held_scratch, interpret, *exchanged),
-                  Tiles(source.at[index], destination.at[index], staged, tile, count))
+                  Tiles(sources[0].at[index], destination.at[index], staged, tile, count,
+                        tuple(src.at[index] for src in sources[1:]), form))
 
-    (out,) = _warpgroup(entry, (x,), declared, name=name, grid=(rows,), width=tile, vectors=held,
-                        interpret=interpret, scratch=(*scratch, *((stage,) if staging else ())))
+    (out,) = _warpgroup(entry, given, declared, name=name, grid=(rows,), width=tile, vectors=held,
+                        interpret=interpret, scratch=all_scratch, scalars=scalars)
     return out[:, :size]
 
 
