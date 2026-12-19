@@ -277,12 +277,8 @@ def _assert_prunes_and_aborts_on_helper_failure(
     assert res.returncode != 0 and not bad_seen.exists() and not bad_kept.exists()
 
 
-def _assert_shards_plan_handoff(
-    workflow: dict, tmp_path: Path, real_so: Path,
-) -> tuple[Path, Path, Path, dict[str, str], str, str, str]:
-    """Execute the real `shards-plan` Rust-build step from `train-gha.yml`: warm corrupt cache is detected
-    via `_rime` import, rebuilt once, staged with exact key (excluding stale keys), and emits `artifact=true`;
-    an unusable build fails closed without writing `artifact=true` (row 17986)."""
+def _assert_shards_workflow_wiring(workflow: dict) -> str:
+    """Verify `shards-plan` / `shards-run` artifact & trusted-capability step ordering; return plan script."""
     plan_job = workflow["jobs"]["shards-plan"]
     run_job = workflow["jobs"]["shards-run"]
     assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
@@ -304,9 +300,6 @@ def _assert_shards_plan_handoff(
         and (s.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
         for s in run_job["steps"]
     )
-
-    plan_script = next(s for s in plan_job["steps"] if s.get("id") == "rust")["run"]
-    # Trusted capability resolution runs BEFORE candidate `install.sh` executes (row 17995).
     run_steps = run_job["steps"]
     cap_co_idx = next(
         i for i, s in enumerate(run_steps)
@@ -319,6 +312,16 @@ def _assert_shards_plan_handoff(
         i for i, s in enumerate(run_steps) if s.get("name") == "Install locked CPU environments for shard"
     )
     assert cap_co_idx < cap_step_idx < install_idx
+    return next(s for s in plan_job["steps"] if s.get("id") == "rust")["run"]
+
+
+def _assert_shards_plan_handoff(
+    workflow: dict, tmp_path: Path, real_so: Path,
+) -> tuple[Path, Path, Path, dict[str, str], str, str, str]:
+    """Execute the real `shards-plan` Rust-build step from `train-gha.yml`: warm corrupt cache is detected
+    via `_rime` import, rebuilt once, staged with exact key (excluding stale keys), and emits `artifact=true`;
+    an unusable build fails closed without writing `artifact=true` (row 17986)."""
+    plan_script = _assert_shards_workflow_wiring(workflow)
     orig_toolchain = (
         'echo "${CARGO_TAG:-cargo ran}" >> "$CARGO_LOG"\n'
         'mkdir -p "$CARGO_TARGET_DIR/release"\n'
