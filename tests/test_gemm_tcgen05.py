@@ -827,8 +827,9 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
 
 def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
     """A B200 gated site's read at a one-CTA 128 x 64 tile of two programs at one turn, its side tiles copied
-    before its products (`pricing.Awaits.early`): of a rank of 64, one 64-deep step a tile, its walk hides
-    little of a copy's wait, the rest priced past its products in its finish (row 17895: it was priced none);
+    before its products (`pricing.Awaits.early`): of a rank of 64, one 64-deep step a tile, its own step
+    hides little of a copy's wait (the other program's step runs while it waits), the rest priced past its
+    products in its finish (row 17895: it was priced none, then hidden by both programs' steps);
     of a rank of 2048, 32 steps a tile, its walk outlasts the copies, none priced past them. Its 37888 rows
     fill whole waves of its tiles (296 row tiles by 128 column tiles over 296 programs): no balanced tail."""
     finished = {}
