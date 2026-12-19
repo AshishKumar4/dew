@@ -9,7 +9,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Kernels and performance
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
-- Model consumers fused through the template's hooks. [1376, 3422, 14084, 16683, 17847]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 17815, 17819]
 - The kernel challenge's lessons in the templates. [5271]
@@ -21,6 +20,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
+- Model consumers fused through the template's hooks. [1376, 3422, 14084, 16683]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - MoE transport, role-aware low precision and observability. [4515, 17855]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
