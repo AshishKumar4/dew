@@ -947,7 +947,8 @@ def _pulled_by(meaning: Callable) -> Callable:
 
 
 def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, given: tuple, group_sizes,
-                        compute, works: tuple, plain: dict, *, epilogue: MatrixCotangent | None = None,
+                        compute, works: tuple, plain: dict, *,
+                        epilogue: MatrixCotangent | ColumnLocal | None = None,
                         out_dtype=None) -> list | None:
     """The kernel gradients of a call's matrices, a pair's or those side by side, from one launch over their
     cotangents side by side (`gemm_route.kernel_gradients_beside`), the rows read once for them all, at their

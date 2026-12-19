@@ -700,15 +700,17 @@ def test_a_query_and_keys_matrices_hooked_together_fuse_where_their_update_is_de
     sizes = jnp.asarray([96, 160], jnp.int32)
 
     def projections(tokens, query, keys):
-        return gemm.gemm(tokens, query, sizes, beside=(keys,), out_dtype=bf16, out_dtypes=(bf16,) * 2)
+        return gemm.gemm(tokens, query, sizes, beside=(keys,), out_dtype=bf16)
 
     shapes = (jax.ShapeDtypeStruct((256, 128), bf16), jax.ShapeDtypeStruct((2, 128, 128), bf16),
               jax.ShapeDtypeStruct((2, 128, 64), bf16))
     cotangents = (jax.ShapeDtypeStruct((256, 128), bf16), jax.ShapeDtypeStruct((256, 64), bf16))
     glue, typed = _hooked_pullback(projections, shapes, cotangents)
+    matrices = tuple(place for place in glue.hooked_operands if len(typed[place].shape) == 3)
+    assert len(matrices) == 2, glue.hooked_operands
 
     def hooked(update):
-        call = functools.partial(glue.hooked, hook=Hook(update), stored_as=("float32",), operand=(1, 3))
+        call = functools.partial(glue.hooked, hook=Hook(update), stored_as=("float32",), operand=matrices)
         return jax.eval_shape(functools.partial(glue.layout, call), *typed)
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
