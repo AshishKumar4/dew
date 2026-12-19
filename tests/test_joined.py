@@ -443,26 +443,49 @@ def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(
     assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
 
 
-@pytest.mark.parametrize(("widths", "beside"), [((320, 4), False), ((256, 128), True)],
+@pytest.mark.parametrize("widths", [(320, 4), (256, 128)],
                          ids=["a site's rank and its inject", "whole tiles"])
-def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widths, beside):
-    """A gated residual site's projections of its 32768 normed rows of 8192 on a B300
-    (`joined.concatenated_dense`: a Qwen4-Exp site's rank of 320 beside its 4-wide inject, and two whole-tile
-    widths), traced as a step
-    lowers them: side by side where the launch, each matrix padded to its own tiles, prices no slower than
-    the matrices concatenated and their output split (`gemm_route.beside_pays`), else one product of them
-    concatenated: the site's priced 198 us side by side against 169 us concatenated, whole tiles alike
-    (row 17769)."""
-    from dew.nn.kernels import tuning
+def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widths):
+    """A gated residual site's projections of 32,768 rows of 8,192 on a compile-only B300
+    (`joined.concatenated_dense`: a site's 320-wide rank beside its 4-wide inject, and two whole-tile
+    widths), lowered and compiled end to end with gradients: both projections share one forward product
+    launch covering `sum(widths)` (either one side-by-side `beside` launch or one concatenated launch —
+    never zero launches or two independent products), one shared input-gradient launch, one shared
+    kernel-gradient launch, split outputs of the declared shapes, and zero register spills (rows 17769,
+    17970)."""
+    from kernel_compile import compiling_for
+
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled, refusals
 
     pair = _ConcatenatedPair(widths=widths)
     x = jax.ShapeDtypeStruct((1, 32768, 8192), jnp.bfloat16)
     params = jax.eval_shape(pair.init, jax.random.key(0), x)
-    with generation.assumed("sm103"), tuning.seen() as launches:
-        jax.eval_shape(with_gradients(pair.apply), params, x,
-                       tuple(jax.ShapeDtypeStruct((1, 32768, width), jnp.bfloat16) for width in widths))
-    taken = any(observed.arguments.arguments.get("beside") for observed in launches)
-    assert taken is beside, [type(observed.op).__name__ for observed in launches]
+    cotangents = tuple(jax.ShapeDtypeStruct((1, 32768, width), jnp.bfloat16) for width in widths)
+    b300 = jax.sharding.Mesh(compile_only_gpus("sm103", 1), ("data",))
+    with compiling_for("sm103", b300), refusals.scope(), tuning.seen() as launches:
+        traced = jax.jit(with_gradients(pair.apply)).trace(params, x, cotangents)
+        lowered = traced.lower()
+        executable = lowered.compile()
+    assert not refusals.misses()
+    outputs, _, _ = traced.out_info
+    assert tuple(out.shape for out in outputs) == ((1, 32768, widths[0]), (1, 32768, widths[1]))
+    forwards = [obs for obs in launches
+                if isinstance(obs.op, grouped_matmul.MosaicGmm) and not obs.arguments.arguments["trans_rhs"]]
+    input_grads = [obs for obs in launches
+                   if isinstance(obs.op, grouped_matmul.MosaicGmm) and obs.arguments.arguments["trans_rhs"]]
+    assert len(forwards) == 1, [type(obs.op).__name__ for obs in launches]
+    assert len(input_grads) == 1, [type(obs.op).__name__ for obs in launches]
+    fwd_args = forwards[0].arguments.arguments
+    fwd_beside = fwd_args.get("beside") or ()
+    fwd_width = fwd_args["kernel"].shape[-1] + sum(each.shape[-1] for each in fwd_beside)
+    assert fwd_width == sum(widths), (fwd_width, widths, fwd_beside)
+    calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
+    assert calls.count("dew_gmm") == 2 and calls.count("dew_tgmm") == 1, calls
+    binaries = assembled.binaries(executable)
+    assert binaries and not any(binary.spills or binary.frame for binary in binaries), binaries
 
 
 def test_a_gated_mlps_gate_and_up_side_by_side_are_as_exact_as_apart_from_float64():

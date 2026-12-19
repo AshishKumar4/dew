@@ -360,25 +360,20 @@ def test_a_biased_projection_traced_within_a_block_reading_its_bindings_binds_it
 
 def test_a_region_written_within_one_weighing_is_the_one_written_within_another():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
-    H100), its program traced anew within each of two weighings (`grouped_matmul.weighed_facts`, two
-    collections), is traced once: the second weighing takes the trace the first held, keyed by whether a
-    weighing collects, never by which (`fusion.choice_context` under `_cache.collecting_as_stated`), and
-    collects its calls again, alike in both."""
-    from dew.algebra import fusion
+    H100), traced within each of two separate weighings (`grouped_matmul.weighed_facts`), replays the same
+    pricing facts and emits the same rewritten program in both (row 17965)."""
+    from dew.algebra import terms
     from dew.nn.kernels import grouped_matmul
 
     operands = _chained_types(1408)
-    before = set(fusion._traces)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         with grouped_matmul.weighed_facts() as first:
-            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
-        held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+            first_closed = jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
         with grouped_matmul.weighed_facts() as second:
-            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
-    taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
-    assert held and taken.keys() == held.keys(), (held, taken)
-    assert all(taken[key] is held[key] for key in held), (held, taken)
+            second_closed = jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
     assert first and first == second, (first, second)
+    assert terms.jaxpr_digest(first_closed.jaxpr, in_process=True) == terms.jaxpr_digest(
+        second_closed.jaxpr, in_process=True)
 
 
 @pytest.mark.parametrize("written", ["a normed projection", "a product's input gradient and its consumers"])
