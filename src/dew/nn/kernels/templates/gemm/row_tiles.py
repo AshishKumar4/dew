@@ -91,24 +91,10 @@ class GroupInfo:
         if rows is not None and (rows < tile or rows % unit):
             raise ValueError(f"a {tile}-row tile's window within {rows} rows takes a tile's at least, in "
                              f"whole {unit}-row units")
-        last = None if rows is None else rows - tile
-        tile = jnp.int32(tile)
         entry = tables.unpacked(TileGroup, lambda column: table[tid, column])
-        # Mosaic's copies and stores read a slice's start as a multiple of the rows its tiling takes
-        # (`row_unit`, a power of two), to which the tile's first row rounds down (`TileGroup`).
-        block_start = pl.multiple_of(lax.bitwise_and(entry.block_start, jnp.int32(-unit)), unit)
-        actual_start = jnp.maximum(entry.group_start, block_start)
-        # No rows where its group ends before the tile's first (the unrouted rows' where the sizes reach
-        # them, `_one_tile`), and such a tile at row 0, as a slot no group reaches: an empty tile's finish
-        # reads its side rows from its origin unmasked on an A100.
-        actual_end = jnp.maximum(jnp.minimum(entry.group_end, block_start + tile), actual_start)
-        empty = actual_end == actual_start
-        if last is not None:
-            # Its window shifted back to the operand's last tile where it would read past it: the rows before
-            # its group's, another group's, multiplied as a partial tile's are and stored by none.
-            block_start = jnp.minimum(block_start, last)
-        block_start = pl.multiple_of(jnp.where(empty, 0, block_start), unit)
-        actual_start, actual_end = (jnp.where(empty, 0, bound) for bound in (actual_start, actual_end))
+        block_start, actual_start, actual_end = windows(entry.block_start, entry.group_start, entry.group_end,
+                                                        tile, unit, None if rows is None else rows - tile)
+        block_start = pl.multiple_of(block_start, unit)
         start_within_block = actual_start - block_start
         actual_size = actual_end - actual_start
         return cls(group_id=entry.group, block_start=block_start, actual_start=actual_start,
@@ -123,6 +109,25 @@ class GroupInfo:
         return cls(group_id=jnp.int32(0), block_start=start, actual_start=start,
                    actual_end=start + size, start_within_block=jnp.int32(0), actual_size=size,
                    matrix=jnp.int32(0))
+
+
+def windows(block_start, group_start, group_end, tile: int, unit: int, last, xp=jnp) -> tuple:
+    """Dew: each row tile's window as its reader schedules it (`GroupInfo.create`'s, a launch's census's,
+    `census`), from its table's entries (`TileGroup`): its first row, rounded down to the rows its copies
+    start at (`row_unit`, a power of two, to which Mosaic's copies and stores read a slice's start), and its
+    group's rows there (its first and past-last, in that window); none where its group ends before the
+    tile's first (the unrouted rows' where the sizes reach them, `_one_tile`), and such a tile at row 0, as
+    a slot no group reaches: an empty tile's finish reads its side rows from its origin unmasked on an A100.
+    With `last` (the last first row its loads may read a tile from: an operand's `rows - tile`), its window
+    shifted back to it where it would read past it: the rows before its group's, another group's,
+    multiplied as a partial tile's are and stored by none. In `xp`, NumPy's for a census."""
+    block_start = block_start & -unit
+    actual_start = xp.maximum(group_start, block_start)
+    actual_end = xp.maximum(xp.minimum(group_end, block_start + tile), actual_start)
+    empty = actual_end == actual_start
+    if last is not None:
+        block_start = xp.minimum(block_start, last)
+    return tuple(xp.where(empty, 0, bound) for bound in (block_start, actual_start, actual_end))
 
 
 def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tables.Column | None,
@@ -185,20 +190,80 @@ def _group_tiles(starts: tables.Column, ends: tables.Column, tile: int, unit: in
                  xp=jnp) -> tuple[tables.Column, tables.Column]:
     """Each group's first row as its tiles start it (its own rounded down to the `unit` rows its family's
     copies start at, `row_unit`) and its `tile`-row tiles from there through its last row, none for an empty
-    one: the one statement of a group's tiles, which its table lays (`_packed`) and a launch's price counts
-    (`stated_tiles`)."""
+    one: the one statement of a group's tiles, which its table lays (`_packed`) and a launch's census counts
+    (`census`)."""
     first_rows = (starts & -unit) if xp is np else lax.bitwise_and(starts, jnp.int32(-unit))
     return first_rows, _ceil_divided(ends - first_rows, tile) * (ends > starts)
 
 
-def stated_tiles(sizes: np.ndarray, tile: int, unit: int = TMA_ROWS) -> int:
-    """The `tile`-row tiles a call's groups of stated `sizes` (known as it traces, `static`) take in its table
-    (`grouped_table`): each routed group's own (`_group_tiles`), from its first row rounded down to `unit`,
-    none past the routed rows; a launch's census of the tiles it routes (`pricing.gmm_walk`), a skewed
-    routing's few full groups' as they lie (row 17884). A table of every row in one tile lays a routed group
-    one, as this counts it there."""
-    ends = np.cumsum(sizes, dtype=np.int32)
-    return int(_group_tiles(ends - sizes, ends, tile, unit, np)[1].sum())
+class Census(NamedTuple):
+    """Dew: a grouped call's work as its table lays its stated groups (`census`, rows 17884, 17902 and
+    17903): the rows its groups route (`rows`) and the row tiles its table lays for them, its products'
+    (`tiles`), each tile's consumer shares holding a routed row as its schedule places them (`shares`: the
+    rest idle, `mosaic_gpu._idle`), and the rows their windows reach as they load them (`reached`: a routed
+    tile's whole window, a pair's both CTAs', its last's past the routed rows, a joined product's rows';
+    `rows_reached`, its rows' own, a tile's live rows' least rung where it reads them alone); the tiles past
+    them its unrouted rows take (`unrouted`:
+    `_packed`'s last group, stored and finished, multiplying nothing, `mosaic_gpu._gmm_scheduled`); its
+    groups holding rows (`groups`) and the matrices those read (`matrices`: one where they share it,
+    `shares_matrix`). Its planner's price and its launch's statement (`mosaic_gpu._walk`) read it alike,
+    its grid's slots, the data's most, apart."""
+
+    rows: int
+    tiles: int
+    shares: int
+    reached: int
+    rows_reached: int
+    unrouted: int
+    groups: int
+    matrices: int
+
+    @property
+    def stores(self) -> int:
+        """The row tiles its launch stores and finishes: its products' and its unrouted rows'."""
+        return self.tiles + self.unrouted
+
+    def unread_rows(self, rows: int, reached: int) -> float:
+        """The share of a rows operand of `rows` rows its walk reads none of: those past the rows its loads
+        reach (`reached` or `rows_reached`), wherever the operand is laid past its table's rows."""
+        return max(0.0, 1.0 - min(reached, rows) / rows) if rows else 0.0
+
+    def unread_matrices(self, held: int) -> float:
+        """The share of a bank of `held` matrices (its matrix, a paired one's, each a matrix a group) its walk
+        reads none of: those of no routed group."""
+        return max(0.0, 1.0 - self.matrices / held) if held else 0.0
+
+
+def census(sizes, rows: int, tile: int, unit: int, matrices: int, share: int, first=None, *, table=None,
+           within: int | None = None, rungs: tuple[int, ...] | None = None) -> Census | None:
+    """The census (`Census`) of a call's groups of `sizes` over its `rows` rows (its launch's, padded to
+    whole units: `output_rows`) as its `table` lays them at `tile`-row tiles (its launch's where its host
+    laid it; else laid here, `grouped_table`, its bank of `matrices`, a stack's layer's from its `first`:
+    a layer's counts are alike wherever its first matrix lies, a traced one's too, an offset of every
+    matrix its groups read), its consumers' shares `share` rows each, where its sizes are the host's (known
+    as it traces, `static`), else None: the data's. Each tile's window as its launch schedules it
+    (`windows`): within an operand of `within` rows where its loads may not read past it (`mosaic_gpu.
+    windowed`); its rows read at the least of `rungs` holding its live rows where it reads them alone
+    (`mosaic_gpu.reads_live_rows`, `rings.live_rungs`), else whole."""
+    if not static(sizes):
+        return None
+    if table is None or not static(table):
+        table = grouped_table(sizes, rows, tile, None if first is None else np.zeros((), np.int32), unit,
+                              matrices)
+    group, block_start, start, end, matrix = table.T
+    laid = end > start
+    routed = laid & (group < sizes.shape[0])
+    window, first_row, last_row = windows(block_start[routed], start[routed], end[routed], tile, unit,
+                                          None if within is None else within - tile, np)
+    # Each share's first row in its tile's window (`mosaic_gpu._idle`'s), its group's rows there.
+    shared = window[:, None] + np.arange(0, tile, share)
+    held = (shared < last_row[:, None]) & (shared + share > first_row[:, None])
+    read = (np.full_like(window, tile) if rungs is None
+            else np.asarray(rungs)[np.searchsorted(rungs, np.clip(last_row - window, 0, tile))])
+    return Census(int(end[routed].max(initial=0)), int(np.count_nonzero(routed)), int(np.count_nonzero(held)),
+                  int((window + tile).max(initial=0)), int((window + read).max(initial=0)),
+                  int(np.count_nonzero(laid & ~routed)), np.unique(group[routed]).size,
+                  np.unique(matrix[routed]).size)
 
 
 def _owned(through: tables.Column, before: tables.Column, groups: TileGroup, tile: int, tiles: int,

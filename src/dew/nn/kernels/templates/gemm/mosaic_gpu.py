@@ -211,8 +211,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     fam = family_of(tiles, dtype := _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     block_n = tile_columns(tiles, fam)
     (k, rows), (matrices, k2, n) = lhs.shape if transpose_lhs else lhs.shape[::-1], rhs.shape
-    g = matrices if group_sizes is None else group_sizes.shape[0]
-    k2, n = (n, k2) if transpose_rhs else (k2, n)
+    g, (k2, n) = matrices if group_sizes is None else len(group_sizes), (n, k2) if transpose_rhs else (k2, n)
     side_by_side = Beside.taken((rhs, *beside), tiles, fam, transpose_rhs=transpose_rhs,
                                 parts=(prologue, epilogue, paired, joined, scales, step_scales, mx_scales,
                                        gather, scatter, transpose_lhs or None, packed_rows or None))
@@ -245,8 +244,8 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                        transpose_lhs=transpose_lhs, exact_sums=exact_sums)
     walked, unit = _gmm_walked(lhs, gather, scatter, joined, tiles, dtype, transpose_lhs, dense, interpret)
     lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
-    row_tile = tiles.block_m * tiles.cluster
-    table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, matrices)
+    table, census = (None, None) if dense else _laid(group_sizes, first, matrices, tiles, fam, lhs,
+                                                     (m, g, unit), interpret, gather, (packed_rows, linked))
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
     prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
         prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
@@ -258,7 +257,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                        plain=prologue is None and not exact_sums)
     walked = row_grid(tiles, fam, m, 0 if dense else g) * -(-n // block_n) * tiles.cluster * tiles.splits
     walk = functools.partial(
-        _gmm_mainloop, lhs, rhs, table, (m, n, k, g), tiles=tiles, transpose_rhs=transpose_rhs,
+        _gmm_mainloop, lhs, rhs, table, (m, n, k, g, census), tiles=tiles, transpose_rhs=transpose_rhs,
         dtypes=dtypes if tiles.splits == 1 else (jnp.dtype(jnp.float32),), interpret=interpret, dense=dense,
         paired=paired, joined=joined, exact_sums=exact_sums, transpose_lhs=transpose_lhs, scales=scales,
         step_scales=step_scales, scale_per=per, mx_scales=mx_scales, gather=gather, scatter=scatter,
@@ -585,7 +584,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
-    (m, n, k, g), block_m, block_n = shape, tiles.block_m, tile_columns(tiles, family)
+    (m, n, k, g, _), block_m, block_n = shape, tiles.block_m, tile_columns(tiles, family)
     consumers, pair, part = tiles.warpgroups, tiles.cluster, (tiles.share, block_n)
     pairs, (stepped, read, fixed) = multiprocessors // pair, stepped_sides(family, prologue_axes, 'depth')
     rewritten, bounded = prologue_rewritten(family, prologue), None if when is None else chained
@@ -600,7 +599,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
         stores=(m, block_m * pair, dense or aligned, scatter is not None), read=reading.columns,
         forms=forms, plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)),
         scale_loads=scale_loads)
-    walk = gmm_walk(tiles, family, rows=m, called=rows, width=n, depth=k, groups=None if dense else g)
+    walk = _walk(tiles, family, shape, rows, table, lhs, joined, gather, rhs, paired, formed, beside_matrices)
     tables, guarded = _body_reads((step_scales, mx_scales, gather, scatter, formed), when, into, flagged)
     def body(*gmems):
         (table_gmem, lhs_gmem, matrix_gmems), (scale_gmems, mx_gmems, gather_gmem), refs = _gmm_refs(
@@ -695,6 +694,48 @@ def _typed(dtypes: tuple, out_forms: tuple, tiles: Tiles, group_sizes, dense: bo
     aligned = not dense and scatter is None and row_tiles.whole_tiles(group_sizes, row_tile)
     return (*quantized.typed_outputs(dtypes, out_forms, tiles, whole=dense or aligned,
                                      scattered=scatter is not None), aligned)
+
+
+def _walk(tiles: Tiles, family, shape: tuple, rows: int | None, table, lhs, joined, gather, rhs, paired,
+          formed: tuple | None, beside: tuple) -> Walk:
+    """Dew: `gmm`'s walk (`pricing.gmm_walk`) of a call of `shape` (`[m, n, k, groups, census]`, `rows` its
+    called rows) over its `table`, a dense call's none: where `gmm` states its groups' census (its sizes the
+    host's as it traces, `row_tiles.census`, whatever its table), its statement's work (rows 17902, 17903),
+    less the bytes of its operands that census reads none of: of its rows `lhs` and `joined` (a call
+    gathering them at `gather`, none: its table's rows the gather's slots, not its rows'), those past every
+    routed tile's window (`Census.unread_rows`: a pair's last tile reads its whole window, past its routed
+    rows), and of its banks (`rhs`, a `paired` one, its `formed` parts and the matrices `beside` it, each a
+    matrix a group), those of no routed group (row 17904)."""
+    m, n, k, g, census = shape
+    walk = gmm_walk(tiles, family, rows=m, called=rows, width=n, depth=k, groups=None if table is None else g,
+                    stated=census)
+    if census is None:
+        return walk
+    read = () if gather is not None else ((lhs, census.rows_reached), *(() if joined is None else (
+        (joined, census.reached),)))
+    banks = tuple(each for each in (rhs, paired, *(formed or ()), *beside) if each is not None)
+    return dataclasses.replace(walk, unread=sum(
+        census.unread_rows(each.shape[0], reached) * unit_cost.stored(each) for each, reached in read) + sum(
+        census.unread_matrices(bank.shape[0]) * unit_cost.stored(bank) for bank in banks))
+
+
+def _laid(group_sizes, first, matrices: int, tiles: Tiles, family: mosaic.Family, lhs, shape: tuple,
+          interpret, gather, flags: tuple) -> tuple:
+    """Dew: a grouped `gmm`'s tile table (`row_tiles.grouped_table`) over its `shape` (`[m, groups,
+    unit]`) and its stated groups' census (`row_tiles.census`: its table where its host lays it, else laid
+    relative to a traced stack layer's first matrix), each tile's window as `_gmm_scheduled` reads it:
+    within its rows `lhs` where its family's loads may not read past them (`windowed`), its rows read at
+    the rung holding a tile's live rows where its tiles read them alone (`reads_live_rows`, its rows packed
+    and its products chained, `Chained`, as `flags` states)."""
+    (m, g, unit), (packed_rows, chained) = shape, flags
+    row_tile = tiles.block_m * tiles.cluster
+    table = row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, matrices)
+    live = reads_live_rows(family, tiles, dense=False, packed_rows=packed_rows, chained=chained is not None,
+                           rows=m, groups=g)
+    return table, row_tiles.census(
+        group_sizes, m, row_tile, unit, matrices, tiles.share, first, table=table,
+        within=lhs.shape[0] if windowed(family, bool(interpret), gather is not None) else None,
+        rungs=tuple(rows for _, rows in rings.live_rungs(tiles.block_m)) if live else None)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:
@@ -845,7 +886,13 @@ def _gmm_streamed(paired, scales, joined, parts: tuple | None = None, formed: in
     streamed = ('matrix', *formed_streams(formed), *second, *(() if scales is None else ('scales',)),
                 *(() if joined is None else (JOINED,)))
     tail = {} if parts is None else {MATRIX_TAIL: 'rows'}
-    return {'matrix': 'rows', **tail, **second}, streamed, 1 + len(second)
+    return {'matrix': 'rows', **tail, **second}, streamed, streamed_products(paired)
+
+
+def streamed_products(paired) -> int:
+    """Dew: the matrices a launch's products stream, each its own bank (`_gmm_streamed`): its own, and a
+    `paired` one's beside it, the rows they multiply read once for both (row 17904)."""
+    return 1 + (paired is not None)
 
 
 def _gmm_operands(lhs, matrices: tuple, paired, scales, step_scales, mx_scales, gather, scatter, joined=None,
@@ -1083,14 +1130,32 @@ def _fixed_loaded(family: mosaic.Family, prologue_gmems, prologue_axes: tuple, f
                   axes=tuple(axes.held(prologue_axes[i]) for i in fixed))
 
 
-def _side_copies(sides: tuple, origins: dict, group, wg) -> tuple[list, dict]:
+def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int | None = None
+                 ) -> tuple[list, dict]:
     """Dew: a consumer's side tiles' copies (`Family.loaded`'s and `loading`'s): each side's global ref at
     `origins`, a side operand by group at the tile's `group`, a run's at its narrowed output's columns of its
-    run (`axes.run_origins`), into its staging and barrier at `wg`, and the axes its tile holds."""
+    run (`axes.run_origins`), into its staging and barrier at `wg`, at its `slot` of them where it holds
+    several (`allocations.side_slots`: a consumer's barriers its slots' in a row), and the axes its tile
+    holds."""
     return ([(gmem.at[axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
                                  | axes.at_group(side_axes, gmem.shape, group))],
-              smem.at[wg], barrier.at[wg]) for gmem, side_axes, smem, barrier in sides],
+              _side_staging(smem, wg, slot),
+              barrier.at[wg] if slot is None else barrier.at[wg * smem.shape[1] + slot])
+             for gmem, side_axes, smem, barrier in sides],
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
+
+
+def _staged_slots(sides: tuple) -> int:
+    """Dew: the slots a consumer's staging of each side holds (`allocations.side_slots`): its second axis
+    where it holds one past a consumer's tile's, else one."""
+    _, side_axes, smem, _ = sides[0]
+    return smem.shape[1] if len(smem.shape) == len(axes.held(side_axes)) + 2 else 1
+
+
+def _side_staging(smem, wg, slot: jax.Array | int | None = None):
+    """Dew: consumer `wg`'s staging of a side operand, at its `slot` where it holds several
+    (`allocations.side_slots`)."""
+    return smem.at[wg] if slot is None else smem.at[wg].at[slot]
 
 
 def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict, jax.Array]:
@@ -1111,7 +1176,9 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     loop where its family reads them at a traced column, `Issuer.rolled_chunks`): its epilogue on
     its side tiles' same columns (`sides`, each its global ref, axes, staging and barrier, loaded at
     `origins`, a side operand by group at the tile's `group`, the unrouted rows' the last's, as XLA's
-    program reads them, and handed the epilogue at each of the share's rows), then each output stored at
+    program reads them, and handed the epilogue at each of the share's rows; staged a chunk at a time, each
+    next chunk's copied into the other slot as this one is read out, `allocations.side_slots`), then each
+    output stored at
     `place`, its column the chunk's (`mosaic.Family.persist`'s `store`), in its output's dtype; with
     `nonfinite` (a one-entry int32 ref, `flags_declared`), whether any value the share stores is non-finite
     written there: the stored value's, converted once, as a finite fp32 sum can overflow its output's dtype
@@ -1129,11 +1196,24 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     that part of the tile's chunks (`stores.staged_chunks`' `within`); with `seen`, whether any value it
     stores is non-finite appended there, not written (a tile's parts flagged together, by its caller)."""
     width = accs[0].shape[-1]
-    # Its side tiles staged a read-out chunk at a time where its family loads them as it finishes, each
-    # chunk's copied as the chunk is read out (`allocations.side_columns`), else whole.
+    # Its side tiles staged a read-out chunk at a time where its family loads them as it finishes
+    # (`allocations.side_columns`): in two slots, the first chunk's copies issued here, each next chunk's as
+    # the last one's are read out (`finish`), under the last chunk's epilogue and stores; in one, each
+    # chunk's as it is read out (`allocations.side_slots`); else whole.
     staged = side_columns(family, width, reading.columns, tuple(side_axes for _, side_axes, _, _ in sides))
+    slots = _staged_slots(sides) if sides else 1
+
+    def chunk_copies(start, *, issued: jax.Array | bool) -> Callable[[], None]:
+        # The side tiles' copies of the chunk from column `start` into its slot, issued where `issued`.
+        copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
+                                                                         staged)},
+                                    group, wg, start // staged % slots if slots > 1 else None)
+        return family.loading(copies, **held, issued=issued)
+
     if staged < width:
         assert awaited is None, "a side tile staged in chunks is copied as each chunk is read out"
+        if slots > 1:
+            chunk_copies(0, issued=True)
     else:
         def late() -> None:
             copies, held = _side_copies(sides, origins, group, wg)
@@ -1149,19 +1229,22 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     part_first, total = (0, width) if offset is None else offset
 
     def finish(start, chunk: tuple, nonfinite_seen):
-        # A chunk's side tiles (copied as it is read out where staged so), its epilogue and each output's
-        # store at the chunk's columns from `start`, the chunk's non-finite entries flagged beside the rest's.
-        columns = {'columns': slice(start, start + chunk[0].shape[-1])}
+        # A chunk's side tiles (where staged a chunk at a time, the next chunk's copies issued into the other
+        # slot before this one's are awaited: its last reader, two chunks back, past its stores), its
+        # epilogue and each output's store at the chunk's columns from `start`, the chunk's non-finite
+        # entries flagged beside the rest's.
+        columns, slot = {'columns': slice(start, start + chunk[0].shape[-1])}, None
         if staged < width:
-            copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
-                                                                             staged)}, group, wg)
-            family.loaded(copies, **held)
-            columns = {'columns': slice(0, staged)}
+            ahead = start + staged
+            if slots > 1 and (not isinstance(ahead, int) or ahead < width):
+                chunk_copies(ahead, issued=ahead < width)
+            chunk_copies(start, issued=slots == 1)()
+            columns, slot = {'columns': slice(0, staged)}, start // staged % slots if slots > 1 else None
         # The epilogue and each output's store in the accumulator's layout: a form's write reads it (a
         # packed output's pairs, `quantized.paired`).
         with quantized.epilogue_layout(layout):
             values = chunk if epilogue is None else epilogue(*chunk, *(
-                axes.by_rows(family.side_tile(smem.at[wg].at[axes.placed(
+                axes.by_rows(family.side_tile(_side_staging(smem, wg, slot).at[axes.placed(
                     axes.held(side_axes), axes.run_columns(columns, side_axes))], axes.held(side_axes)),
                     side_axes, rows)
                 for _, side_axes, smem, _ in sides))

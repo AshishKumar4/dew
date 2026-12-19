@@ -45,14 +45,20 @@ def test_a_table_of_sizes_known_as_it_traces_is_the_traced_ones_made_on_the_host
 
 
 @pytest.mark.parametrize("sizes, row_tile, first", [*TABLE_CASES, ([1279, 1280, 1281, 0], 256, None)])
-def test_a_calls_stated_census_is_the_tiles_its_table_walks_its_routed_groups_by(sizes, row_tile, first):
-    """`row_tiles.stated_tiles`, the census a launch's price takes of its stated groups' tiles (row 17884),
-    is the count of tiles `gmm` walks its routed groups' rows by in its table, one-tile and packed, groups
-    empty and starting off a tile's 8-row unit alike (a group of 1280 rows from row 1279 its tiles from row
-    1272: six of 256 rows, not five)."""
-    _, _, _, walked = _table_tiles(sizes, row_tile, first)
-    routed = sum(count for (group, *_), count in walked.items() if group < len(sizes))
-    assert row_tiles.stated_tiles(np.asarray(sizes, np.int32), row_tile) == routed
+def test_a_calls_census_is_the_tiles_and_matrices_its_table_walks_its_routed_groups_by(sizes, row_tile,
+                                                                                       first):
+    """`row_tiles.census`, the one count a launch's price and statement take of its stated groups' work
+    (rows 17884, 17903), is its table's as `gmm` walks it: its routed groups' tiles and the matrices they
+    read, one-tile and packed, groups empty and starting off a tile's 8-row unit alike (a group of 1280 rows
+    from row 1279 its tiles from row 1272: six of 256 rows, not five), a stack's layer's wherever its first
+    matrix lies."""
+    rows, _, _, walked = _table_tiles(sizes, row_tile, first)
+    routed = {entry: count for entry, count in walked.items() if entry[0] < len(sizes)}
+    census = row_tiles.census(np.asarray(sizes, np.int32), rows, row_tile, row_tiles.TMA_ROWS, len(sizes),
+                              row_tile, first)
+    assert census is not None, sizes
+    assert (census.tiles, census.matrices) == (sum(routed.values()), len({entry[4] for entry in routed})), (
+        census, walked)
 
 
 @pytest.mark.parametrize("sizes, row_tile, first", TABLE_CASES)
