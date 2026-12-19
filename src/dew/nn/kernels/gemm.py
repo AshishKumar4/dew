@@ -1051,7 +1051,6 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
         group_sizes = product_sizes(group_sizes, grouped_shape(matrix.shape)[0], stacked=layer is not None)
     gather = None if gather is None else gather_rows(gather)  # a plain table: a `Gather`'s rows formed in XLA
     matrix.admitted()
-    bank = matrix if layer is None else matrix.layer(layer)
     # Held as given, frozen and grouped where read (`_packed_launch`, `_layer_decoded`; row 14220).
     words, scales = jnp.asarray(matrix.words), jnp.asarray(matrix.scales)
     # A matrix whose words hold depths past its own (`NvFp4.depth`: zero codes under zero scales) multiplies
@@ -1063,6 +1062,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     count = rows.shape[0] if gather is None else gather.shape[0]
     sizes = jnp.asarray([count], jnp.int32) if group_sizes is None else group_sizes.astype(jnp.int32)
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * matrix.shape[1]
+    bank = matrix if layer is None else matrix.layer(layer, sizes.shape[0])  # its call's groups' matrices
     # The launch's matrix: the bank as it lies, its words' whole depth, each factor deferred (`NvFp4`).
     unit = jax.ShapeDtypeStruct(grouped_shape(words.shape)[:1], jnp.float32)
     banked = jax.tree.unflatten(jax.tree.structure(dataclasses.replace(matrix, depth=None)),
