@@ -6,6 +6,7 @@ into: one statement its kernels scope (`mosaic_gpu.gmm`, `tgmm`, `linear_ce`, `s
 
 import dataclasses
 import math
+from typing import NamedTuple
 
 import jax
 from jax import numpy as jnp
@@ -190,9 +191,10 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     (`chained.guarded_walk`); `whole`, whether every store is a whole tile (`stores_whole`). `parts`, its
     matrix's columns in parts (`parts_staged`): a block (`MATRIX_TAIL` the rest's) and an accumulator each.
     `read`, the columns its epilogue reads out at a time (`hooks.read_out`), which its side tiles' staging
-    follows where its family loads them as it finishes (`side_columns`). `formed`, an fp32 product's bf16
-    parts (`mosaic_gpu.formed_count`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream each
-    (`formed_streams`). `step_scaled`, a step's rows' and columns' scales streamed beside its rings, or
+    follows where its family loads them as it finishes (`side_plan`: each side along the tile's columns a
+    chunk at a time, in the tile's `Tiles.side_slots`; each other once a tile). `formed`, an fp32 product's
+    bf16 parts (`mosaic_gpu.formed_count`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream
+    each (`formed_streams`). `step_scaled`, a step's rows' and columns' scales streamed beside its rings, or
     loaded by its epilogue where it scales each window (`step_scales.windowed`) as `scale_loads` plans those
     loads (its launch's planner's, `grouped_quantized.MosaicStepScaledGmm._scale_loads`), staged
     (`window_buffers`) and stated to its epilogue (`Allocations.scale_loads`)."""
@@ -233,10 +235,10 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **(_scale_tiles(block_m, part[1], block_k, dtype) if block_scaled else {}),
               **{f'side_{i}': (axes.named(axes.held(prologue_axes[i]), extent), prologue_dtypes[i])
                  for i in stepped}}
-    staged, side_tiles = side_shapes(family, part, read, epilogue_axes)
+    plan, side_tiles = side_shapes(family, part, read, epilogue_axes)
     sides = family.staging('side', [(shape, typed(side))
                                     for shape, side in zip(side_tiles, epilogue_dtypes, strict=True)],
-                            tiles.warpgroups, side_slots(staged, part[1], tiles.programs))
+                            tiles.warpgroups, plan.slots(tiles.side_slots))
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     shared = packing.shared_decode(tiles, interpret=interpret)
@@ -329,27 +331,50 @@ def side_columns(family: mosaic.Family, columns: int, read: int | None, axes_of:
     return min(read, family.chunk_columns(columns))
 
 
-def side_slots(staged: int, columns: int, programs: int) -> int:
-    """The stagings a consumer holds of each epilogue side operand staged `staged` columns at a time of its
-    `columns`-wide tile (`side_columns`) at `programs` programs a multiprocessor: two where staged a read-out
-    chunk at a time by one program, each chunk's copies issued into one as the last chunk's are read out of
-    the other (`mosaic_gpu._finished`), their latency under its read-out; else one, staged whole or where
-    its multiprocessor's other programs' work runs under one program's wait. Copied into one as each chunk
-    was read out and awaited there by one program, a B300's adapted shift of six sources at 32768 rows (its
-    one-CTA 128 x 256 tile's seven sides 32 columns a chunk) left its multiprocessor's copies idle through
-    each chunk's epilogue and ran at 0.60x XLA's (row 17914); a second slot at three programs of the pair's
-    128 x 64 (a gated read's, row 17889) took the shared memory that held the third."""
-    return 2 if staged < columns and programs == 1 else 1
+class SidePlan(NamedTuple):
+    """How a consumer stages its tile's epilogue side operands (`side_plan`): the columns of the tile it
+    stages a side along them at a time (`staged`: the tile's where it stages each whole), and whether it
+    stages each so (`chunked`), a read-out chunk at a time, every other once a tile."""
+
+    staged: int
+    chunked: tuple[bool, ...]
+
+    @property
+    def whole(self) -> bool:
+        """Whether it stages every side whole, once a tile."""
+        return not any(self.chunked)
+
+    def pieces(self, columns: int) -> int:
+        """The chunks a `columns`-wide tile's chunked sides are copied in, each as its read-out reaches it."""
+        return -(-columns // self.staged)
+
+    def slots(self, slots: int) -> tuple[int, ...]:
+        """Each side's stagings: a chunked side's the tile's `slots` (`Tiles.side_slots`), another's one."""
+        return tuple(slots if chunked else 1 for chunked in self.chunked)
+
+
+def side_plan(family: mosaic.Family, columns: int, read: int | None, axes_of: tuple) -> SidePlan:
+    """How a consumer of a `columns`-wide tile read out `read` columns at a time stages each epilogue side
+    operand on `axes_of` (`SidePlan`), as its launch allocates (`gmm_allocations`), copies
+    (`mosaic_gpu._finished`) and prices them (`pricing.side_awaits`): a side along the tile's columns a
+    read-out chunk at a time where its family loads them so (`side_columns`), each next chunk's copied as
+    the last one's is read out, in its tile's slots (`Tiles.side_slots`); a side not along them (a row's
+    value, a group's) whole, once a tile, one copy beside its first chunk's. Restaged a chunk at a time, a
+    B300's adapted shift copied each of its six sources' shares, a row's value each, into two slots once a
+    chunk (row 17914's review)."""
+    staged = side_columns(family, columns, read, axes_of)
+    chunked = tuple(staged < columns and 'columns' in axes.held(side_axes) for side_axes in axes_of)
+    return SidePlan(staged if any(chunked) else columns, chunked)
 
 
 def side_shapes(family: mosaic.Family, part: tuple[int, int], read: int | None, axes_of: tuple
-                ) -> tuple[int, tuple[tuple[int, ...], ...]]:
+                ) -> tuple[SidePlan, tuple[tuple[int, ...], ...]]:
     """A consumer's staging of each epilogue side operand on `axes_of` at its `part` of a tile (rows,
-    columns): the columns staged at a time (`side_columns`) and each side's staged shape, as its launch
-    allocates it (`gmm_allocations`) and its price reads it (`grouped_mosaic._Mosaic._side_awaits`)."""
-    staged = side_columns(family, part[1], read, axes_of)
-    return staged, tuple(axes.named(axes.held(side_axes), axes.run_columns(
-        {'rows': part[0], 'columns': staged}, side_axes)) for side_axes in axes_of)
+    columns): its plan (`side_plan`) and each side's staged shape, a chunked side's a chunk's columns, as its
+    launch allocates it (`gmm_allocations`) and its price reads it (`pricing.side_awaits`)."""
+    plan = side_plan(family, part[1], read, axes_of)
+    return plan, tuple(axes.named(axes.held(side_axes), axes.run_columns(
+        {'rows': part[0], 'columns': plan.staged}, side_axes)) for side_axes in axes_of)
 
 
 def copied_early(family: mosaic.Family, *, whole: bool) -> bool:

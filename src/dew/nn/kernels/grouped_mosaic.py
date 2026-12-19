@@ -114,7 +114,7 @@ def _stored_bytes(ba, rows: int, width: int, *, sides: bool = True) -> float:
     """The bytes a product's epilogue moves an element of its `rows` x `width` output
     (`pricing.Walk.priced`'s `stored`): its outputs' as stored (`quantized.output_bytes`), and, with `sides`,
     its epilogue operands' bytes over the output's elements (an [rows, columns] operand's an element, a
-    column vector's a row's share): none where its finish's copies charge them (`pricing.Awaits.read`)."""
+    column vector's a row's share): none where its finish's copies charge them (`pricing.Awaits.moved`)."""
     from dew._rime import facts as cost
 
     from .templates.gemm import quantized
@@ -524,8 +524,45 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             tile = staged
         if self.BLOCK_SCALED:
             tile = self._spanned(ba, tile, target)
+        tile = self._slotted(ba, tile, target)
         with generation.as_target(target):
             return producers.settled(self, ba, tile, target)
+
+    def _read(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
+        """The columns the launch's epilogue reads out at a time at `config` for its side tiles, None where it
+        reads them whole (a kernel gradient's, `mosaic_tgmm`)."""
+        return None
+
+    def _side_plan(self, ba, config: tiling.Tiles, family: mosaic.Family):
+        """How the launch at `config` stages its epilogue side operands (`allocations.side_plan`, as its
+        kernel does) at its read-out (`_read`)."""
+        from .templates.gemm import allocations, pricing
+
+        return allocations.side_plan(family, pricing.tile_columns(config, family),
+                                     self._read(ba, config, family),
+                                     tuple(side_axes for side_axes, _ in _epilogue_sides(ba)))
+
+    def _slotted(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
+        """`tile` holding two stagings of each side operand its epilogue stages a read-out chunk at a time
+        (`Tiles.side_slots`, `_side_plan`), each next chunk's copied into one as the last one's is read out of
+        the other, where the call takes it at its ring and programs (`legal`: the planner holding the second
+        staging's shared memory beside its ring, `resources.plan`) and its walk prices no more
+        (`_walk_seconds`: its copies' latency under its read-out); else one. A second staging at three
+        programs of a gated read's pair 128 x 64 left no third program's shared memory (row 17889), which
+        its plan holds none of; held in one and awaited there, a B300's adapted shift's one-CTA 128 x 256
+        tile's seven sides, copied 32 columns a chunk, ran at 0.60x XLA's (row 17914)."""
+        if tile.side_slots > 1 or self._side_plan(ba, tile, self.launch_family(ba, tile, target)).whole:
+            return tile
+        slotted = dataclasses.replace(tile, side_slots=2)
+        if (not self.legal(ba, slotted, target)
+                or self._walk_seconds(ba, slotted, target) > self._walk_seconds(ba, tile, target)):
+            return tile
+        return slotted
+
+    def _slots_refuse(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
+        """Whether `config` holds a second staging of side operands its epilogue stages none of a chunk at a
+        time (`Tiles.side_slots`, `_side_plan`): a pin's or a pick's as a derived tile's."""
+        return config.side_slots > 1 and self._side_plan(ba, config, family).whole
 
     def _spanned(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` at the scale span its block-scale copies take least time at (`Tiles.scale_span`, row 16429,
@@ -1130,6 +1167,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 or (family.pairs_product and ba.arguments['interpret'])
                 or self._pair_refuses(ba, config, family) or self._pingpong_refuses(ba, config, family)
                 or self._claimed_refuses(ba, config, family) or self._span_refuses(ba, config, target)
+                or self._slots_refuse(ba, config, family)
                 or not self._divides(ba, config, target) or self._refused(ba, config, target)):
             return False
         hooks = ba.arguments['hooks']
@@ -1490,7 +1528,7 @@ class MosaicGmm(_Mosaic):
 
     def _read(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
         """The columns the launch's epilogue reads out at a time at `config` (`hooks.read_out`, as its kernel
-        reads them), which its side tiles' staging follows (`allocations.side_columns`)."""
+        reads them), which its side tiles' staging follows (`allocations.side_plan`)."""
         from .templates.gemm import pricing, quantized
         from .templates.gemm.hooks import read_out
 
@@ -1930,11 +1968,11 @@ class MosaicGmm(_Mosaic):
         tail = self._planned_tail(ba, tile, target)
         awaits = pricing.side_awaits(family, (unswapped.share, pricing.tile_columns(unswapped, family)),
                                      self._read(ba, unswapped, family), _epilogue_sides(ba), target,
-                                     turns=pricing.walk_turns(unswapped, family), programs=unswapped.programs,
-                                     consumers=unswapped.warpgroups, tail=None if tail is None else tail.tail)
+                                     turns=pricing.walk_turns(unswapped, family), slots=unswapped.side_slots,
+                                     tail=None if tail is None else tail.tail)
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
                            uniform_depth=bool(ba.arguments.get('dense')),
-                           stored=_stored_bytes(ba, rows, width, sides=not awaits.read), itemsizes=itemsizes,
+                           stored=_stored_bytes(ba, rows, width, sides=not awaits.moved), itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,

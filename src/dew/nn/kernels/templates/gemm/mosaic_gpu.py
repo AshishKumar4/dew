@@ -91,7 +91,7 @@ from dew.nn.kernels.templates.gemm.allocations import (
     multicast,
     operand_streams,
     parts_staged,
-    side_columns,
+    side_plan,
     stepped_sides,
     stores_whole,
 )
@@ -494,7 +494,7 @@ class _SideAwaits:
     """A walk's epilogue side tiles (a `gmm`'s or a `tgmm`'s) copied before each tile's products are awaited
     and awaited as its epilogue reads them (`Family.loading`), their latency under its products, where
     `early` (`allocations.copied_early`): staged whole (a tile's `columns` at once at its read-out `read`,
-    `allocations.side_columns`), in the role that finishes the tile, whose last tile's finish has read its
+    `allocations.side_plan`), in the role that finishes the tile, whose last tile's finish has read its
     staging before the next tile's copies refill it. A family whose tiles finish one after another (one
     accumulator turn) in the consumer that issues their products (`Family.issues_in_consumers`) issues them
     ahead of its products; tcgen05's epilogue, whose product warp issues its tiles apart from it, issues them
@@ -510,8 +510,8 @@ class _SideAwaits:
     def __init__(self, family: mosaic.Family, sides: tuple, columns: int, read: int | None, *,
                  at: Callable[[tuple, jax.Array | int], tuple[dict, jax.Array | int]],
                  walkers: Callable[[tuple], tuple[jax.Array, jax.Array]] | None = None):
-        staged = side_columns(family, columns, read, tuple(side_axes for _, side_axes, _, _ in sides))
-        early = bool(sides) and copied_early(family, whole=staged >= columns)
+        plan = side_plan(family, columns, read, tuple(side_axes for _, side_axes, _, _ in sides))
+        early = bool(sides) and copied_early(family, whole=plan.whole)
         self.family, self.sides, self.early, self.at, self.walkers = family, sides, early, at, walkers
         self.waits: list = []
 
@@ -1135,8 +1135,7 @@ def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int |
     """Dew: a consumer's side tiles' copies (`Family.loaded`'s and `loading`'s): each side's global ref at
     `origins`, a side operand by group at the tile's `group`, a run's at its narrowed output's columns of its
     run (`axes.run_origins`), into its staging and barrier at `wg`, at its `slot` of them where it holds
-    several (`allocations.side_slots`: a consumer's barriers its slots' in a row), and the axes its tile
-    holds."""
+    several (`Tiles.side_slots`: a consumer's barriers its slots' in a row), and the axes its tile holds."""
     return ([(gmem.at[axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
                                  | axes.at_group(side_axes, gmem.shape, group))],
               _side_staging(smem, wg, slot),
@@ -1145,17 +1144,98 @@ def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int |
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
 
 
-def _staged_slots(sides: tuple) -> int:
-    """Dew: the slots a consumer's staging of each side holds (`allocations.side_slots`): its second axis
-    where it holds one past a consumer's tile's, else one."""
-    _, side_axes, smem, _ = sides[0]
+def _staged_slots(side: tuple) -> int:
+    """Dew: the slots a consumer's staging of a side holds (`Tiles.side_slots`): its second axis where it
+    holds one past a consumer's tile's, else one."""
+    _, side_axes, smem, _ = side
     return smem.shape[1] if len(smem.shape) == len(axes.held(side_axes)) + 2 else 1
 
 
 def _side_staging(smem, wg, slot: jax.Array | int | None = None):
     """Dew: consumer `wg`'s staging of a side operand, at its `slot` where it holds several
-    (`allocations.side_slots`)."""
+    (`Tiles.side_slots`)."""
     return smem.at[wg] if slot is None else smem.at[wg].at[slot]
+
+
+class _StagedSides:
+    """Dew: a consumer's epilogue side tiles as its finish takes them (`_finished`), staged by their plan at
+    its tile's `width` and read-out `read` (`allocations.side_plan`, as its launch allocates and prices
+    them): staged whole, copied before its read-out (or by its walk, `_SideAwaits`); else each side along
+    the tile's columns a read-out chunk at a time (`chunked`), in two slots its first chunk's copies issued
+    as it starts, each next chunk's as the last one's are read out, under the last chunk's epilogue and
+    stores, in one each chunk's as it is read out, and each other side (`whole`, a row's value, a group's)
+    once, its copies issued beside its first chunk's and awaited with them (row 17914's review)."""
+
+    def __init__(self, family: mosaic.Family, sides: tuple, width: int, read: int | None, *, origins: dict,
+                 group, wg):
+        plan = side_plan(family, width, read, tuple(side_axes for _, side_axes, _, _ in sides))
+        self.family, self.sides, self.plan, self.origins, self.group, self.wg = (family, sides, plan, origins,
+                                                                                 group, wg)
+        self.chunked = tuple(side for side, chunked in zip(sides, plan.chunked, strict=True) if chunked)
+        self.whole = tuple(side for side, chunked in zip(sides, plan.chunked, strict=True) if not chunked)
+        self.slots = _staged_slots(self.chunked[0]) if self.chunked else 1
+        self.first: Callable[[], None] | None = None
+
+    def started(self, awaited: Callable[[Callable[[], None]], None] | None) -> None:
+        """Its side tiles taken as its finish starts: staged whole, loaded (or taken as `awaited` hands
+        them, `_SideAwaits.awaited`); else its whole sides' copies issued, and, in two slots, its first
+        chunk's."""
+        def late() -> None:
+            copies, held = _side_copies(self.sides, self.origins, self.group, self.wg)
+            self.family.loaded(copies, **held)
+
+        if not self.chunked:
+            if self.sides and awaited is None:
+                late()
+            elif self.sides:
+                awaited(late)
+            return
+        assert awaited is None, "a side tile staged in chunks is copied as its finish reads it"
+        if self.whole:
+            copies, held = _side_copies(self.whole, self.origins, self.group, self.wg)
+            self.first = self.family.loading(copies, **held, issued=True)
+        if self.slots > 1:
+            self._copies(0, issued=True)
+
+    def _copies(self, start, *, issued: jax.Array | bool) -> Callable[[], None]:
+        # The chunked sides' copies of the chunk from column `start` into its slot, issued where `issued`.
+        staged = self.plan.staged
+        copies, held = _side_copies(self.chunked, {**self.origins, 'columns': pl.ds(
+            self.origins['columns'].start + start, staged)}, self.group, self.wg, self._slot(start))
+        return self.family.loading(copies, **held, issued=issued)
+
+    def _slot(self, start) -> jax.Array | int | None:
+        return start // self.plan.staged % self.slots if self.slots > 1 else None
+
+    def taken(self, start, width: int) -> None:
+        """The chunk from column `start`'s side tiles awaited: in two slots, the next chunk's copies issued
+        into the other first (its last reader, two chunks back, past its stores); in one, its own issued
+        here; at the first chunk, its whole sides' too."""
+        if not self.chunked:
+            return
+        ahead = start + self.plan.staged
+        if self.slots > 1 and (not isinstance(ahead, int) or ahead < width):
+            self._copies(ahead, issued=ahead < width)
+        self._copies(start, issued=self.slots == 1)()
+        if self.first is None:
+            return
+        if isinstance(start, int):
+            if start == 0:
+                self.first()
+        else:
+            pl.when(start == 0)(self.first)
+
+    def tiles(self, start, columns: int, rows) -> tuple:
+        """Each side's tile at the chunk of `columns` from `start`, by rows (`axes.by_rows`): a chunked one's
+        in its slot, another's at the chunk's own columns of its whole staging."""
+        own, at = {'columns': slice(start, start + columns)}, {'columns': slice(0, self.plan.staged)}
+        views = []
+        for (_, side_axes, smem, _), chunked in zip(self.sides, self.plan.chunked, strict=True):
+            held = axes.held(side_axes)
+            staging = _side_staging(smem, self.wg, self._slot(start) if chunked else None)
+            views.append(axes.by_rows(self.family.side_tile(staging.at[axes.placed(held, axes.run_columns(
+                at if chunked else own, side_axes))], held), side_axes, rows))
+        return tuple(views)
 
 
 def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict, jax.Array]:
@@ -1176,9 +1256,8 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     loop where its family reads them at a traced column, `Issuer.rolled_chunks`): its epilogue on
     its side tiles' same columns (`sides`, each its global ref, axes, staging and barrier, loaded at
     `origins`, a side operand by group at the tile's `group`, the unrouted rows' the last's, as XLA's
-    program reads them, and handed the epilogue at each of the share's rows; staged a chunk at a time, each
-    next chunk's copied into the other slot as this one is read out, `allocations.side_slots`), then each
-    output stored at
+    program reads them, and handed the epilogue at each of the share's rows; staged as their plan states,
+    `_StagedSides`), then each output stored at
     `place`, its column the chunk's (`mosaic.Family.persist`'s `store`), in its output's dtype; with
     `nonfinite` (a one-entry int32 ref, `flags_declared`), whether any value the share stores is non-finite
     written there: the stored value's, converted once, as a finite fp32 sum can overflow its output's dtype
@@ -1196,58 +1275,22 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     that part of the tile's chunks (`stores.staged_chunks`' `within`); with `seen`, whether any value it
     stores is non-finite appended there, not written (a tile's parts flagged together, by its caller)."""
     width = accs[0].shape[-1]
-    # Its side tiles staged a read-out chunk at a time where its family loads them as it finishes
-    # (`allocations.side_columns`): in two slots, the first chunk's copies issued here, each next chunk's as
-    # the last one's are read out (`finish`), under the last chunk's epilogue and stores; in one, each
-    # chunk's as it is read out (`allocations.side_slots`); else whole.
-    staged = side_columns(family, width, reading.columns, tuple(side_axes for _, side_axes, _, _ in sides))
-    slots = _staged_slots(sides) if sides else 1
-
-    def chunk_copies(start, *, issued: jax.Array | bool) -> Callable[[], None]:
-        # The side tiles' copies of the chunk from column `start` into its slot, issued where `issued`.
-        copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
-                                                                         staged)},
-                                    group, wg, start // staged % slots if slots > 1 else None)
-        return family.loading(copies, **held, issued=issued)
-
-    if staged < width:
-        assert awaited is None, "a side tile staged in chunks is copied as each chunk is read out"
-        if slots > 1:
-            chunk_copies(0, issued=True)
-    else:
-        def late() -> None:
-            copies, held = _side_copies(sides, origins, group, wg)
-            family.loaded(copies, **held)
-
-        if awaited is None:
-            late()
-        else:
-            awaited(late)
+    staged = _StagedSides(family, sides, width, reading.columns, origins=origins, group=group, wg=wg)
+    staged.started(awaited)
     rows = origins['rows'].size
     row_start, first, stored, column, *ladder = place
     layout = family.layout if family.budgets_registers else None
     part_first, total = (0, width) if offset is None else offset
 
     def finish(start, chunk: tuple, nonfinite_seen):
-        # A chunk's side tiles (where staged a chunk at a time, the next chunk's copies issued into the other
-        # slot before this one's are awaited: its last reader, two chunks back, past its stores), its
-        # epilogue and each output's store at the chunk's columns from `start`, the chunk's non-finite
-        # entries flagged beside the rest's.
-        columns, slot = {'columns': slice(start, start + chunk[0].shape[-1])}, None
-        if staged < width:
-            ahead = start + staged
-            if slots > 1 and (not isinstance(ahead, int) or ahead < width):
-                chunk_copies(ahead, issued=ahead < width)
-            chunk_copies(start, issued=slots == 1)()
-            columns, slot = {'columns': slice(0, staged)}, start // staged % slots if slots > 1 else None
+        # A chunk's side tiles (`_StagedSides.taken`), its epilogue and each output's store at the chunk's
+        # columns from `start`, the chunk's non-finite entries flagged beside the rest's.
+        staged.taken(start, width)
         # The epilogue and each output's store in the accumulator's layout: a form's write reads it (a
         # packed output's pairs, `quantized.paired`).
         with quantized.epilogue_layout(layout):
-            values = chunk if epilogue is None else epilogue(*chunk, *(
-                axes.by_rows(family.side_tile(_side_staging(smem, wg, slot).at[axes.placed(
-                    axes.held(side_axes), axes.run_columns(columns, side_axes))], axes.held(side_axes)),
-                    side_axes, rows)
-                for _, side_axes, smem, _ in sides))
+            values = chunk if epilogue is None else epilogue(
+                *chunk, *staged.tiles(start, chunk[0].shape[-1], rows))
             values = values if isinstance(values, tuple) else (values,)
             for output, (o_gmem, value) in enumerate(zip(o_gmems, values, strict=True)):
                 value = value.astype(_stored_dtype(o_gmem))
@@ -1267,9 +1310,10 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
 
     nonfinite_seen = jnp.zeros((), jnp.bool_)
     # An epilogue's chunks in a loop where its family reads them out at a traced column (`rolled_chunks`) and
-    # no side tile is staged whole (a whole tile's view at a traced column no tiling proves), else unrolled.
-    rolled = None if epilogue is None or (sides and staged == width) else family.rolled_chunks(
-        accs, reading.columns)
+    # no side tile along its columns is staged whole (a whole tile's view at a traced column no tiling
+    # proves), else unrolled.
+    held_whole = any('columns' in axes.held(side_axes) for _, side_axes, _, _ in staged.whole)
+    rolled = None if epilogue is None or held_whole else family.rolled_chunks(accs, reading.columns)
     if rolled is None:
         for start, chunk in family.chunks(accs, reading.columns):
             nonfinite_seen = finish(start, chunk, nonfinite_seen)

@@ -373,10 +373,10 @@ class MosaicTgmm(_Mosaic):
         family = self.launch_family(ba, tile, target)
         part = (tile.share, pricing.tile_columns(tile, family))
         awaits = pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
-                                     turns=pricing.walk_turns(tile, family), programs=tile.programs,
-                                     consumers=tile.warpgroups, tail=None if tail is None else tail.tail)
-        # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.read`).
-        read = 0 if awaits.read else cost.stored(*ba.arguments.get('epilogue_operands', ()))
+                                     turns=pricing.walk_turns(tile, family),
+                                     tail=None if tail is None else tail.tail)
+        # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.moved`).
+        read = 0 if awaits.moved else cost.stored(*ba.arguments.get('epilogue_operands', ()))
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
                            stored=jnp.dtype(ba.arguments['out_dtype']).itemsize
