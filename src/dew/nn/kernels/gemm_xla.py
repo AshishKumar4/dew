@@ -121,7 +121,7 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
     prologue_arrays = sides.rows(prologue_arrays, prologue_axes, group_sizes, lhs.shape[0])
     epilogue_arrays = sides.rows(epilogue_arrays, epilogue_axes, group_sizes, lhs.shape[0])
     if not dense and shares_matrix(rhs.shape[0], group_sizes.shape[0]):
-        group_sizes = routed_group(group_sizes)
+        group_sizes = jnp.asarray(routed_group(group_sizes))
     if compute is not None:
         # Summed and kept at least fp32 (an fp64 product's in fp64), the accumulator the epilogue reads.
         wide = at_least_fp32(compute)
