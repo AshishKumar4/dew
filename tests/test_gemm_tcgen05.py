@@ -911,9 +911,10 @@ def test_a_b300s_one_turn_tile_of_two_programs_prices_each_ones_finish_beside_th
 def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait_hides():
     """A B300's kernel gradient over 1024 tokens of 2048 into 8192 storing a momentum's update
     (`test_gemm_template._momentum`: its fp32 tile, two column vectors and a row vector beside each tile) at
-    its derived tile at one accumulator turn, where its side tiles' copies run under its products, priced no
-    wait (`pricing.side_awaits`): its quote still more than the bare gradient's at that tile, the sides'
-    bytes read whatever hides their latency (`MosaicTgmm._priced`'s `stored`; row 17645)."""
+    its derived tile at one accumulator turn, where its side tiles' copies are issued before its products
+    (`pricing.Awaits.early`), whose walk over its 1024 tokens hides their wait, none priced past them (row
+    17895): its quote still more than the bare gradient's at that tile, the sides' bytes read whatever
+    hides their latency (`MosaicTgmm._priced`'s `stored`; row 17645)."""
     from test_gemm_template import _momentum
 
     from dew.nn.kernels.templates.gemm import hooks
@@ -942,7 +943,9 @@ def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait
             tile = walks[0][1] if walks else dataclasses.replace(op.derived(ba, target), turns=1)
             walks.append((op._priced(ba, tile, target), tile))
     (updated, _), (bare, _) = walks
-    assert updated.awaited == 0 and updated.seconds(1) > bare.seconds(1), (updated, bare)
+    assert updated.awaited_early and updated.awaited > 0, updated
+    assert updated.finished() == dataclasses.replace(updated, awaited=0.0).finished(), updated
+    assert updated.seconds(1) > bare.seconds(1), (updated, bare)
 
 
 def _adapted_shift(sources: int, *, named: bool = True):
