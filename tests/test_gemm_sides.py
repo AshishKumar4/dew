@@ -829,7 +829,6 @@ def _interpolated(acc, tables, weights, shares, *values):
     return out
 
 
-@pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
 def _interpolation_drawn(seed: int, *, depth: int = 64, scaled: bool = False) -> tuple:
     """An interpolation's operands (`_interpolated`'s), small integers: 256 rows of `depth` into 256
     columns, its packed tables of three knots of two sources, each row's knot weights and sources' shares (a
@@ -865,6 +864,7 @@ def _interpolation_pulled(fn, sides: tuple, cotangent) -> tuple:
     return out, pull(cotangent)
 
 
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
 def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate_as_their_slices(
         generation_name):
     """A product's epilogue reading an interpolation's packed tables (`[knots * sources, columns]` on
