@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post30/df7e026c7ef9d7dd/simple/
+--extra-index-url https://pypi.dewml.dev/staging/0.12.2.post31/5a6d0f9e455a7742/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -1320,8 +1320,8 @@ jaraco-functools==4.6.0 \
     # via
     #   -c locks/cpu.txt
     #   cheroot
-jax==0.12.2.post30 \
-    --hash=sha256:0e34512067fc768c6e4c70e856cfbfa44d431a612868178eb902ab08613c4f8b
+jax==0.12.2.post31 \
+    --hash=sha256:2d6631531034b3bb31a4bf35dbada0fafeec0838989cc63478f59093a67e8cd1
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt
@@ -1331,7 +1331,7 @@ jax==0.12.2.post30 \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jaxlib==0.12.2.post29 \
+jaxlib==0.12.2.post29 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
     --hash=sha256:159729d69fdbbbce44b03665674c4744c1ff9015b560740afb2cc3cef0f466a3 \
     --hash=sha256:1b6099ffb8e118270e5ef86806fc8fdb0fac43eaf58981b8759e4e9cc75ce67d \
     --hash=sha256:252d21e14f111f57dfdfc4aa4ddf3c7e593359bf53d63106e8072477426444ea \
@@ -1344,6 +1344,17 @@ jaxlib==0.12.2.post29 \
     --hash=sha256:949e76e0c3a2e35400344fc4c647fc8de4ea1a83bb4c30bce96aab18de4eacdb \
     --hash=sha256:c9a1a40ead96c52ec0fe5b012fbf4b8b936b9470e75e429c16f40a844733c352 \
     --hash=sha256:ec8914053f9f0e8c5d0c608be92a35edbfb3971187f17d92d46d7d27b359f37b
+    # via
+    #   -c locks/cpu.txt
+    #   dewml (pyproject.toml)
+    #   jax
+    #   optax
+    #   qwix
+    #   tokamax
+jaxlib==0.12.2.post31 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+    --hash=sha256:7034ea3cce932b18b21819d051fbc1aa47162dd9e06571d7dd14eb9551cebbbb \
+    --hash=sha256:79e05e0c874d5e28872e9c9e7f3584de0de8b4574afc6dcced3a8731a328ceb6 \
+    --hash=sha256:9283aafeb5eb7f7cf0882a5221e2da229fed2d16e97f2f8c026151540c48ed25
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
