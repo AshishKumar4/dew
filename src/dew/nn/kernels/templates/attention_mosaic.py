@@ -2216,10 +2216,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         hooked = bool(self.score_kinds) or self.score_mod is not None
         lends = splits_scores(family, accurate=self.accurate, dropped=dropped, hooked=bool(self.score_kinds))
         folded = folds(family, dtype, accurate=self.accurate, dropped=dropped, hooked=hooked)
-        # A fused launch keys first in the folded form reads its logits from its queries
-        # (`_Backward.streams_logits`), no stream of them by the power beside.
-        logits = not (config.fused and folds(dkv_family, dtype, accurate=self.accurate, dropped=dropped,
-                                             hooked=hooked))
+        # A fused launch keys first in the folded form reads its logits from its queries (no stream of them
+        # by the power: `_Backward.streams_logits`) and streams its two rows as one (`streamed_statistics`).
+        dkv_folded = config.fused and folds(dkv_family, dtype, accurate=self.accurate, dropped=dropped,
+                                            hooked=hooked)
 
         spec = None if gpu else self._spec(
             query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
@@ -2253,8 +2253,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             else:
                 launches = dkv_launch.dkv_launches(
                     dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, params=self.score_types,
-                    key_grads=sum(kind == Kind.KEY for kind in self.score_kinds), logits=logits,
-                    limit=targets.shared_budget(target), reduces=self.score_reduces,
+                    key_grads=sum(kind == Kind.KEY for kind in self.score_kinds), logits=not dkv_folded,
+                    folded=dkv_folded, limit=targets.shared_budget(target), reduces=self.score_reduces,
                     tiled=any(kind in TILED for kind in self.score_kinds))
             if not config.fused:
                 dq = _dq_allocations(family, config, width, value_width, dtype, dq_stages,
@@ -2311,7 +2311,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         else:
             mode_key = ("split", 0 if self.query_only else dkv_stages, 0 if config.fused else dq_stages,
                         () if self.query_only else self.score_kinds,
-                        () if (self.query_only and config.fused) else self.score_types, logits)
+                        () if (self.query_only and config.fused) else self.score_types, dkv_folded)
         scope_key = (target.generation, target.shared_limit, config, dtype, query.shape[-1], value.shape[-1],
                      self.query_only, self.score_reduces, mode_key, tpu_key)
         return _cache.holding(_BACKWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)
