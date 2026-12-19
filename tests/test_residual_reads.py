@@ -1565,6 +1565,52 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     _assert_shifts_launch(launched, tokens.size // rows, 3 * 8, looped.emb_features, looped.dtype)
 
 
+def test_an_adapted_reads_shift_reads_its_one_adapter_matrix_by_batch_rows_and_sums_its_gradient_once():
+    """An adapted anchored read (`attention_residuals._adapted_shift`) whose time rows weigh each of two
+    batch rows apart (`at` `[2, rows]`: a refined walk's rows each at its own time), differentiated, lowered
+    for a B300 with the template named: its shift's product multiplies the adapters' one second matrix
+    (`[1, rows * rank, width]`: every batch row's group reads it, `templates.gemm.shares_matrix`), no bank of
+    it a batch row, its two groups its epilogue's batch rows' columns alone; and its matrix's gradient one
+    kernel gradient over every routed row, no gradient a group summed after (row 17847)."""
+    from dew.nn import attention_residuals
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+
+    batch, tokens, width, rows, rank, count = 2, 64, 128, 3, 8, 4
+    rng = np.random.default_rng(17847)
+    streams = tuple(jnp.asarray(rng.standard_normal((batch, tokens, width)), jnp.bfloat16)
+                    for _ in range(count + 1))
+    at = jnp.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), jnp.float32)
+    queries, bias = (jnp.asarray(0.5 * rng.standard_normal(shape), jnp.float32)
+                     for shape in ((rows, width), (rows, count, width)))
+    adapters = tuple(jnp.asarray(rng.standard_normal(shape) / 8, jnp.float32)
+                     for shape in ((rows, width, rank), (rows, rank, width)))
+
+    def departed(streams, tables):
+        *values, state = streams
+        sources = tuple(attention_residuals._formed(each) for each in values)
+        return attention_residuals._adapted_shift(sources, at, state, STARTS, tables, None, norm_eps=1e-6,
+                                                  scaled=True)
+
+    def step(streams, adapter_b):
+        tables = ReadTables(queries, bias, adapters[0], adapter_b)
+        shifted, pull = jax.vjp(departed, streams, tables)
+        return pull(jnp.ones_like(shifted))
+
+    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launched):
+        jax.eval_shape(step, streams, adapters[1])
+    depth = rows * rank
+    shifts = [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+              and each.arguments.arguments["tokens"].shape == (batch * tokens, depth)]
+    assert shifts, launched
+    assert all(call["kernel"].shape == (1, depth, width) and call["sizes"].shape == (batch,)
+               for call in shifts), shifts
+    gradients = [each.arguments.arguments for each in launched
+                 if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                 and each.arguments.arguments["tokens"].shape == (batch * tokens, depth)]
+    assert gradients and all(call["sizes"].shape == (1,) for call in gradients), gradients
+
+
 def _assert_shifts_launch(launched, rows: int, depth: int, width: int, dtype) -> None:
     """The adapters' second products a step launched (`tuning.seen`'s), each its `rows` tokens' `[rows,
     depth]` (the read's time rows' ranks) by `[depth, width]`: every one shifts its stream in its epilogue,
