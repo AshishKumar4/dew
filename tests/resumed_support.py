@@ -59,7 +59,7 @@ def stating_no_ramp_steps(monkeypatch) -> Iterator[None]:
     def earlier(*args, **kwargs):
         plan = made(*args, **kwargs)
         return dataclasses.replace(plan, derived={name: fact for name, fact in plan.derived.items()
-                                                  if name != RAMP_STEPS})
+                                                  if name != RAMP_STEPS}, ramp_stated=False)
 
     with monkeypatch.context() as patched:
         patched.setattr(compiled, "_training_plan", earlier)

@@ -473,6 +473,121 @@ def _check_mixed_cadence_and_direct_position(tmp_path, rows_path, monkeypatch) -
         pos4 = ckpt_step4.position(4, DataPartition())
         _, restored_pos4 = ckpt_step4.restore(None, step=4, share=DataPartition())
     assert pos4 is not None and restored_pos4 == pos4 and not needs_ramp_steps(pos4)
+    _check_moved_local_unramped_and_corrupt_header(tmp_path, rows_path, monkeypatch, whole4)
+
+
+def _check_moved_local_unramped_and_corrupt_header(tmp_path, rows_path, monkeypatch, whole4) -> None:
+    """Verify Train 1949 fixes: (17939) moved legacy local-only tier frozen when admitted by `RunConfig.train`
+    without trusting un-admitted saves at the incoming path; (17941) current unramped indexed-Parquet cursor
+    skips provenance while legacy unknown-ramp cursor consults it; (17942) shared committed-step selector
+    surfaces an unreadable newest durable header instead of skipping to an older step."""
+    import json
+    import shutil
+
+    from resumed_support import stating_no_ramp_steps
+
+    import dew.checkpoints as ckpt_mod
+    from dew.checkpoints import _step_records as step_records
+    from dew.data.dataset import DataPartition
+    from dew.data.ramp import needs_ramp_steps
+
+    # 17939: move a legacy local-only tier to a new path, update `trainer.local_directory`, stop after
+    # `RunConfig.train` rewrites `run.json`, and verify unchanged exact resume succeeds (changed refuses).
+    m_dur, m_old, m_new = tmp_path / "moved_dur", tmp_path / "moved_old", tmp_path / "moved_new"
+    with stating_no_ramp_steps(monkeypatch):
+        _configured_ramped_train(m_dur, rows_path, "run", (8, 24, 8), 2, "relaxed",
+                                 local_dir=m_old, checkpoint_every=100, checkpoint_final=False,
+                                 local_every=1, eval_every=None)
+    assert not (m_dur / "run" / "2").exists() and (m_old / "run" / "process0" / "2").exists()
+    m_new.mkdir()
+    shutil.move(str(m_old / "run"), str(m_new / "run"))
+    moved_save = (Checkpoints(str(m_dur / "run"), local_directory=str(m_new / "run"), local_every=1)
+                  ._header(2, local=True).custom_metadata or {}).get("save")
+    assert isinstance(moved_save, str)
+
+    class _Stopped(RuntimeError):
+        pass
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Trainer, "_fit", lambda self, *_a, **_kw: (_ for _ in ()).throw(_Stopped()))
+        with pytest.raises(_Stopped):
+            _configured_ramped_train(m_dur, rows_path, "run", (8, 24, 8), 4, "exact",
+                                     local_dir=m_new, checkpoint_every=100, checkpoint_final=False,
+                                     local_every=1)
+    moved_frozen = json.loads((m_dur / "run" / "legacy_ramp.json").read_text())["steps"]
+    assert moved_save in {entry["save"] for entry in moved_frozen["2"]}
+    _assert_ramp_steps_refused(
+        lambda: _configured_ramped_train(m_dur, rows_path, "run", (16, 8, 16), 4, "exact",
+                                         local_dir=m_new, checkpoint_every=100, checkpoint_final=False,
+                                         local_every=1),
+        "moved_local_changed",
+    )
+    resumed_moved = _configured_ramped_train(m_dur, rows_path, "run", (8, 24, 8), 4, "exact",
+                                             local_dir=m_new, checkpoint_every=100, checkpoint_final=False,
+                                             local_every=1, eval_every=None)
+    assert int(resumed_moved.step) == 4
+    np.testing.assert_array_equal(np.asarray(resumed_moved.variables["params"]["w"]),
+                                  np.asarray(whole4.variables["params"]["w"]))
+
+    # 17939 linked-save recovery: an unattested `extra` provenance (`attestation_ns=None`, as on a
+    # rank-0-lost local recovery) sharing a generation ID with a valid durable step must not shadow it.
+    linked_dir = tmp_path / "linked_recovery"
+    with stating_no_ramp_steps(monkeypatch):
+        _configured_ramped_train(linked_dir, rows_path, "run", (8, 24, 8), 1, "relaxed",
+                                 checkpoint_every=1, eval_every=None)
+    linked_hdr = Checkpoints(str(linked_dir / "run"))._header(1, local=False)
+    linked_save = (linked_hdr.custom_metadata or {}).get("save")
+    assert isinstance(linked_save, str)
+    step_records.preserve_legacy_ramp(
+        str(linked_dir / "run"),
+        extra=(step_records.StepProvenance(
+            run_directory=str(linked_dir / "run"), step=1, save=linked_save,
+            commit_ns=linked_hdr.commit_timestamp_nsecs, is_latest=True, attestation_ns=None,
+        ),),
+    )
+    linked_frozen = json.loads((linked_dir / "run" / "legacy_ramp.json").read_text())["steps"]
+    assert linked_save in {entry["save"] for entry in linked_frozen["1"]}
+
+    # 17941: current unramped indexed-Parquet cursor skips provenance; legacy unramped cursor consults it.
+    unramped_dir = tmp_path / "unramped_current"
+    _configured_ramped_train(unramped_dir, rows_path, "run", None, 1, "exact",
+                             checkpoint_every=1, eval_every=None)
+    ckpt_unramped = Checkpoints(str(unramped_dir / "run"))
+    with monkeypatch.context() as patched:
+        def _forbid(*_args, **_kwargs):
+            raise AssertionError("step_provenance must stay lazy on known-unramped current cursors")
+
+        patched.setattr(ckpt_mod, "step_provenance", _forbid)
+        patched.setattr(step_records, "step_provenance", _forbid)
+        pos_u = ckpt_unramped.position(1, DataPartition())
+        _, restored_u = ckpt_unramped.restore(None, step=1, share=DataPartition())
+    assert pos_u is not None and restored_u == pos_u and not needs_ramp_steps(pos_u)
+
+    legacy_unramped_dir = tmp_path / "unramped_legacy"
+    with stating_no_ramp_steps(monkeypatch):
+        _configured_ramped_train(legacy_unramped_dir, rows_path, "run", None, 1, "exact",
+                                 checkpoint_every=1, eval_every=None)
+    ckpt_legacy = Checkpoints(str(legacy_unramped_dir / "run"))
+    provenance_calls = [0]
+    real_provenance = step_records.step_provenance
+
+    def _counted(*args, **kwargs):
+        provenance_calls[0] += 1
+        return real_provenance(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ckpt_mod, "step_provenance", _counted)
+        patched.setattr(step_records, "step_provenance", _counted)
+        pos_l = ckpt_legacy.position(1, DataPartition())
+    assert pos_l is not None and needs_ramp_steps(pos_l) and provenance_calls[0] == 1
+
+    # 17942: shared committed-step selector surfaces an unreadable newest durable header rather than skipping.
+    corrupt_dir = tmp_path / "corrupt_newest"
+    shutil.copytree(unramped_dir / "run", corrupt_dir)
+    shutil.copytree(corrupt_dir / "1", corrupt_dir / "2")
+    (corrupt_dir / "2" / "_CHECKPOINT_METADATA").write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError):
+        step_records.preserve_legacy_ramp(str(corrupt_dir))
 
 
 def _check_raced_and_remote_provenance(tmp_path, monkeypatch) -> None:

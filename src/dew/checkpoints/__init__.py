@@ -159,6 +159,7 @@ from dew.checkpoints._step_records import (
     Selected,
     counted_processes,
     gather_positions,
+    newest_committed_step,
     read_position,
     saved_under,
     step_header,
@@ -1321,11 +1322,12 @@ class Checkpoints:
 
     def _newest(self, reads: str | None, local: int | None) -> int | None:
         """Newest step holding `reads` among committed persistent saves and the local whole state."""
-        steps = (self._manager.all_steps() if self._manager is not None
-                 else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
-        found = (step for step in sorted(steps, reverse=True)
-                 if self._complete(step) and (reads is None or reads in self._roles_held(step)))
-        persistent = next(found, None)
+        persistent = newest_committed_step(
+            self.directory, reads,
+            steps=None if self._manager is None else self._manager.all_steps(),
+            complete=self._complete,
+            roles_of=self._roles_held,
+        )
         return max((s for s in (persistent, local) if s is not None), default=None)
 
     def resumed(self, resume: Resume = "auto") -> int | None:
