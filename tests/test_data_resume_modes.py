@@ -10,6 +10,7 @@ import pytest
 from recording import RecordingTracker
 from test_run_budgets import BATCH, PEAK, Pulled, records
 
+from dew.config import RunConfig
 from dew.data import Memory
 from dew.data.pipeline import Pipeline
 from dew.optim import OptimConfig
@@ -140,10 +141,37 @@ def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_re
     assert int(fit((8, 8, 24), 3, "relaxed").step) == 3
 
 
+_OBSERVED_SAVES: list[str] = []
+_FOREIGN_SAVE_DIR: list[str | None] = [None]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ObservedSaveRunConfig(RunConfig):
+    def save(self, directory: str) -> str:
+        _OBSERVED_SAVES.append(directory)
+        if _FOREIGN_SAVE_DIR[0] is not None:
+            RunConfig.save(self, _FOREIGN_SAVE_DIR[0])
+        return super().save(directory)
+
+
+@dataclasses.dataclass(frozen=True)
+class _NoSuperSaveRunConfig(RunConfig):
+    def save(self, directory: str) -> str:
+        import json
+        from pathlib import Path
+
+        _OBSERVED_SAVES.append(directory)
+        target = Path(directory) / "run.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.record(), indent=2, sort_keys=True), encoding="utf-8")
+        return str(target)
+
+
 def _configured_ramped_train(tmp_path, rows_path, name: str, ramp: tuple[int, int, int] | None,
                              steps: int, data_resume: str, *, keep=None, local_dir=None,
                              checkpoint_every: int = 1, checkpoint_final: bool = True,
-                             local_every: int | None = None, eval_every: int | str | None = "passes"):
+                             local_every: int | None = None, eval_every: int | str | None = "passes",
+                             config_cls=None):
     """Run `RunConfig.train` whose `self.data` records batch 64 while the supplied Parquet `dataset` trains
     batch 32 (proving backfill reads each saved plan's `BatchStage`, not `self.data`)."""
     from dew.checkpoints import Keep
@@ -153,7 +181,8 @@ def _configured_ramped_train(tmp_path, rows_path, name: str, ramp: tuple[int, in
 
     supplied = Pipeline(Files(str(rows_path), format="parquet")).shuffle(seed=1).repeat().batch(32)
     recorded = Pipeline(Files(str(rows_path), format="parquet")).shuffle(seed=1).repeat().batch(64)
-    config = RunConfig(
+    cls = RunConfig if config_cls is None else config_cls
+    config = cls(
         data=recorded,
         optim=OptimConfig(lr=PEAK),
         trainer=TrainerConfig(
@@ -529,6 +558,8 @@ def _check_moved_local_unramped_and_corrupt_header(tmp_path, rows_path, monkeypa
     np.testing.assert_array_equal(np.asarray(resumed_moved.variables["params"]["w"]),
                                   np.asarray(whole4.variables["params"]["w"]))
 
+    _check_save_override_and_moved_local(tmp_path, rows_path, monkeypatch)
+
     # 17939 linked-save recovery: an unattested `extra` provenance (`attestation_ns=None`, as on a
     # rank-0-lost local recovery) sharing a generation ID with a valid durable step must not shadow it.
     linked_dir = tmp_path / "linked_recovery"
@@ -588,6 +619,87 @@ def _check_moved_local_unramped_and_corrupt_header(tmp_path, rows_path, monkeypa
     (corrupt_dir / "2" / "_CHECKPOINT_METADATA").write_text("{", encoding="utf-8")
     with pytest.raises(ValueError):
         step_records.preserve_legacy_ramp(str(corrupt_dir))
+
+
+def _check_save_override_and_moved_local(tmp_path, rows_path, monkeypatch) -> None:
+    """Verify `RunConfig` subclasses overriding `save` run on fresh and resumed `RunConfig.train` while
+    preserving admitted moved-local provenance before replacing `run.json`, without leaking provenance to a
+    second directory saved inside the override or skipping preservation when the override omits `super()`
+    (row 17990)."""
+    import json
+    import shutil
+
+    from resumed_support import stating_no_ramp_steps
+
+    from dew.checkpoints import _step_records as step_records
+
+    class _Cut(RuntimeError):
+        pass
+
+    _OBSERVED_SAVES.clear()
+    _FOREIGN_SAVE_DIR[0] = None
+    sub_dur, sub_old, sub_new = tmp_path / "sub_dur", tmp_path / "sub_old", tmp_path / "sub_new"
+    foreign_dir = tmp_path / "foreign_run"
+    foreign_dir.mkdir(parents=True, exist_ok=True)
+    with stating_no_ramp_steps(monkeypatch):
+        _configured_ramped_train(sub_dur, rows_path, "run", (8, 24, 8), 2, "relaxed",
+                                 local_dir=sub_old, checkpoint_every=100, checkpoint_final=False,
+                                 local_every=1, eval_every=None, config_cls=_ObservedSaveRunConfig)
+    observed = list(_OBSERVED_SAVES)
+    assert observed == [str(sub_dur / "run")], observed
+    shutil.copy2(sub_dur / "run" / "run.json", foreign_dir / "run.json")
+    sub_ckpt = Checkpoints(str(sub_dur / "run"), local_directory=str(sub_old / "run"), local_every=1)
+    sub_hdr = sub_ckpt._header(2, local=True)
+    sub_save = (sub_hdr.custom_metadata or {}).get("save")
+    sub_commit = sub_hdr.commit_timestamp_nsecs
+    assert isinstance(sub_save, str) and isinstance(sub_commit, int)
+    sub_new.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(sub_old / "run"), str(sub_new / "run"))
+    _FOREIGN_SAVE_DIR[0] = str(foreign_dir)
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(Trainer, "_fit", lambda self, *_a, **_kw: (_ for _ in ()).throw(_Cut()))
+            with pytest.raises(_Cut):
+                _configured_ramped_train(sub_dur, rows_path, "run", (16, 8, 16), 4, "relaxed",
+                                         local_dir=sub_new, checkpoint_every=100, checkpoint_final=False,
+                                         local_every=1, config_cls=_ObservedSaveRunConfig)
+    finally:
+        _FOREIGN_SAVE_DIR[0] = None
+    observed = list(_OBSERVED_SAVES)
+    assert observed == [str(sub_dur / "run"), str(sub_dur / "run")], observed
+    sub_frozen = json.loads((sub_dur / "run" / "legacy_ramp.json").read_text())["steps"]
+    assert sub_save in {entry["save"] for entry in sub_frozen["2"]}
+    assert not (foreign_dir / "legacy_ramp.json").exists()
+    # Direct preserve_legacy_ramp also rejects foreign extra provenances targeting another run directory.
+    other_dir = tmp_path / "other_run"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(tmp_path / "saved" / "run.json", other_dir / "run.json")
+    step_records.preserve_legacy_ramp(str(other_dir), extra=(step_records.StepProvenance(
+        run_directory=str(sub_dur / "run"), step=2, save=sub_save,
+        commit_ns=sub_commit, is_latest=True, attestation_ns=sub_commit,
+    ),))
+    assert not (other_dir / "legacy_ramp.json").exists()
+
+    # Subclass overriding `save` without calling `super().save` still gets admitted freeze beforehand.
+    _OBSERVED_SAVES.clear()
+    ns_dur, ns_old, ns_new = tmp_path / "ns_dur", tmp_path / "ns_old", tmp_path / "ns_new"
+    with stating_no_ramp_steps(monkeypatch):
+        _configured_ramped_train(ns_dur, rows_path, "run", (8, 24, 8), 2, "relaxed",
+                                 local_dir=ns_old, checkpoint_every=100, checkpoint_final=False,
+                                 local_every=1, eval_every=None, config_cls=_NoSuperSaveRunConfig)
+    ns_ckpt = Checkpoints(str(ns_dur / "run"), local_directory=str(ns_old / "run"), local_every=1)
+    ns_save = (ns_ckpt._header(2, local=True).custom_metadata or {}).get("save")
+    assert isinstance(ns_save, str)
+    ns_new.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(ns_old / "run"), str(ns_new / "run"))
+    with monkeypatch.context() as patched:
+        patched.setattr(Trainer, "_fit", lambda self, *_a, **_kw: (_ for _ in ()).throw(_Cut()))
+        with pytest.raises(_Cut):
+            _configured_ramped_train(ns_dur, rows_path, "run", (16, 8, 16), 4, "relaxed",
+                                     local_dir=ns_new, checkpoint_every=100, checkpoint_final=False,
+                                     local_every=1, config_cls=_NoSuperSaveRunConfig)
+    ns_frozen = json.loads((ns_dur / "run" / "legacy_ramp.json").read_text())["steps"]
+    assert ns_save in {entry["save"] for entry in ns_frozen["2"]}
 
 
 def _check_raced_and_remote_provenance(tmp_path, monkeypatch) -> None:

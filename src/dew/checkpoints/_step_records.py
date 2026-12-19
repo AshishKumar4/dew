@@ -460,7 +460,9 @@ def preserve_legacy_ramp(run_directory: str, extra: Sequence[StepProvenance] = (
     legacy_file = root / LEGACY_RAMP_FILE
     if legacy_file.exists() or not (root / "run.json").exists():
         return
-    candidates = (*_latest_directory_provenances(run_directory), *extra)
+    same_dir = str(root)
+    scoped_extra = tuple(entry for entry in extra if str(epath.Path(entry.run_directory)) == same_dir)
+    candidates = (*_latest_directory_provenances(run_directory), *scoped_extra)
     if not candidates:
         return
     steps: dict[str, list[dict[str, object]]] = {}
