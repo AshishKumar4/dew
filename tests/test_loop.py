@@ -2093,11 +2093,18 @@ def test_a_loop_passing_messages_runs_after_the_streams_of_the_layers_before_it(
     assert jnp.isfinite(jax.jit(model.apply)(variables, ids)).all()
 
 
+EXCHANGE_SEEDS = 128
+"""Check 1's draws for a gathered loop whose experts an exchange moves: its combined partial sums round on the
+wire, as DeepEP's combine's do, a step's error about 1.2 times one device's, within the bar but undecided over
+a layout's declared draws."""
+
+
 @pytest.mark.mesh(devices=8)
-@pytest.mark.parametrize("axes", [{"fsdp": 8}, {"expert": 2, "fsdp": 4}], ids=["fsdp", "expert exchange"])
-def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes):
+@pytest.mark.parametrize(("axes", "seeds"), [({"fsdp": 8}, None), ({"expert": 2, "fsdp": 4}, EXCHANGE_SEEDS)],
+                         ids=["fsdp", "expert exchange"])
+def test_a_gathered_loops_matrices_move_once_in_the_dtype_their_reads_compute(axes, seeds):
     """A gathered block's experts and dense matrices on eight devices (`gathered_matrices_move_once`)."""
-    gathered_matrices_move_once(axes, 8)
+    gathered_matrices_move_once(axes, 8, seeds=seeds)
 
 
 def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the_choice():
@@ -2123,13 +2130,14 @@ def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the
 
 
 def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, int], devices: int,
-                   label: str, *, layer_scan: str | None = None):
+                   label: str, *, layer_scan: str | None = None, seeds: int | None = None):
     """Check 1 of a gathered loop's training step on `devices` devices, `axes` the mesh's counts
     (`MeshSpec`'s), against one device's: `model(wide)` the decoder, its float64 twin where `wide`, an SGD
     step over each draw's own batch from one start, each arm compiled once (under `layer_scan` where
-    given). The trainer on `devices` devices, its step compiled, for what the caller reads of it."""
+    given), over `seeds` draws (a layout's declared count where None). The trainer on `devices` devices,
+    its step compiled, for what the caller reads of it."""
     import optax
-    from placement_parity import layouts_agree, widened_start, x64
+    from placement_parity import LAYOUT_SEEDS, layouts_agree, widened_start, x64
     from token_support import token_rows
 
     from dew import kernels
@@ -2158,7 +2166,8 @@ def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, i
         return state.variables["params"], loss
 
     layout = (tuple(axes.items()), devices)
-    layouts_agree(run, lambda seed: (np.int32(seed),), label, layout, ((), 1))
+    layouts_agree(run, lambda seed: (np.int32(seed),), label, layout, ((), 1),
+                  seeds=LAYOUT_SEEDS if seeds is None else seeds)
     return trainer(*layout, wide=False)
 
 
@@ -2358,7 +2367,7 @@ def _steps_as_one_device(case: str, count: int | None, gathered: bool) -> None:
     assert windows
 
 
-def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
+def gathered_matrices_move_once(axes: dict[str, int], devices: int, *, seeds: int | None = None) -> None:
     """A bf16 step over fp32 parameters in a gathered block, a layer of experts reading the keys and values
     the layer before the block published (row 16568) and a layer of a dense feed-forward, on `devices`
     devices, `axes` the mesh's counts (`MeshSpec`'s): where FSDP splits them it gathers each matrix every read
@@ -2384,7 +2393,7 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
                     else "bfloat16", mixture=Mixture(experts=experts, top_k=experts, layers=(1,)),
                     kv_shared_layers=(1,))
 
-    stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}")
+    stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}", seeds=seeds)
     if axes.get("fsdp", 1) == 1:
         return
     # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered once

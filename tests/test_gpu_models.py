@@ -125,10 +125,12 @@ def test_the_gpus_train_a_gathered_loops_experts_over_nccl():
         Cell("a gathered loop's experts over FSDP on two GPUs",
              on_two_gpus(functools.partial(loop.gathered_matrices_move_once, {"fsdp": 2}, 2))),
         Cell("an expert exchange on two GPUs",
-             on_two_gpus(functools.partial(loop.gathered_matrices_move_once, {"expert": 2}, 2))),
+             on_two_gpus(functools.partial(loop.gathered_matrices_move_once, {"expert": 2}, 2,
+                                           seeds=loop.EXCHANGE_SEEDS))),
         Cell("a gathered loop's expert exchange on four GPUs",
              when(four, "needs four GPUs",
-                  functools.partial(loop.gathered_matrices_move_once, {"expert": 2, "fsdp": 2}, 4))),
+                  functools.partial(loop.gathered_matrices_move_once, {"expert": 2, "fsdp": 2}, 4,
+                                    seeds=loop.EXCHANGE_SEEDS))),
     ])
 
 
