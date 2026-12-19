@@ -34,7 +34,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.norm_swiglu import DTYPES, whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import rms_statistics
-from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
+from dew.nn.sharding import automatic_axes, explicit_spec, manual_map, typed_mesh
 
 KINDS = ("anchored", "mixture")
 """The reads a call takes (`mixed_sources`' `kind`)."""
@@ -490,27 +490,30 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     table whole on every shard (its gradient summed over the shards, the map's transpose). Its outputs placed
     back by the role `featured` states each: a row's features (`[..., D]`) as the sources were given, else a
     value a row a source (`[..., n]`, an adapted read's shares) as their rows are, its sources whole; never
-    by an extent, which `n == D` would confuse: the one placement every read of a stream's rows takes."""
-    if not automatic_axes():
-        return read(*operands)
+    by an extent, which `n == D` would confuse: the one placement every read of a stream's rows takes. Its
+    map on the context's mesh, else on the one its sources' type places them on (`sharding.typed_mesh`, row
+    17924)."""
     sources, at = operands[:2]
     leaf = _leaves(sources[0])[0]
-    given = explicit_spec(leaf)
-    placed, lead, _ = whole_rows(leaf, axes, 1)
-    first = Partial(placed, sources[0].anchor) if isinstance(sources[0], Partial) else placed
-    place = jax.sharding.PartitionSpec
-    weighed = place() if at.ndim == 1 else place(*(
-        entry if extent == placed.shape[axis] else None
-        for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
-    rows_of = place(*lead, None)
-    tables = len(operands) - 2 - rowed
-    mapped = manual_map(read, (rows_of, weighed, *(rows_of,) * rowed, *(place(),) * tables),
-                        (rows_of,) * len(featured))((first, *sources[1:]), *operands[1:])
-    if given is None:
-        return mapped
-    valued = jax.sharding.NamedSharding(given.mesh, place(*given.spec[:-1], None))
-    return tuple(jax.sharding.reshard(each, given if features else valued)
-                 for each, features in zip(mapped, featured, strict=True))
+    with typed_mesh(leaf):
+        if not automatic_axes():
+            return read(*operands)
+        given = explicit_spec(leaf)
+        placed, lead, _ = whole_rows(leaf, axes, 1)
+        first = Partial(placed, sources[0].anchor) if isinstance(sources[0], Partial) else placed
+        place = jax.sharding.PartitionSpec
+        weighed = place() if at.ndim == 1 else place(*(
+            entry if extent == placed.shape[axis] else None
+            for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
+        rows_of = place(*lead, None)
+        tables = len(operands) - 2 - rowed
+        mapped = manual_map(read, (rows_of, weighed, *(rows_of,) * rowed, *(place(),) * tables),
+                            (rows_of,) * len(featured))((first, *sources[1:]), *operands[1:])
+        if given is None:
+            return mapped
+        valued = jax.sharding.NamedSharding(given.mesh, place(*given.spec[:-1], None))
+        return tuple(jax.sharding.reshard(each, given if features else valued)
+                     for each, features in zip(mapped, featured, strict=True))
 
 
 def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: float, scaled: bool,
