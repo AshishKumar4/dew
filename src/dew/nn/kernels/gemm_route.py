@@ -219,7 +219,7 @@ def _kept_splits(operands: tuple, head: int, epilogue_axes: tuple) -> tuple | No
     dimension following the gradient's rows and its columns (`kept`), the one set of mesh axes splitting each
     (None where none does), and an operand splitting one; None where another dimension is split, a kept one
     by two sets of axes, or none."""
-    from dew.nn.sharding import explicit_spec, spec_partitions
+    from dew.nn.sharding import explicit_spec
 
     # The rows' columns are the gradient's rows; the cotangent's its columns.
     kept = {name: {own: 1, **{head + place: axes.index(name) for place, axes in enumerate(epilogue_axes)
@@ -228,7 +228,7 @@ def _kept_splits(operands: tuple, head: int, epilogue_axes: tuple) -> tuple | No
     found: dict[str, dict] = {'rows': {}, 'columns': {}}
     for place, operand in enumerate(operands):
         placed = None if operand is None else explicit_spec(operand)
-        entries = () if placed is None else spec_partitions(placed.spec)
+        entries = () if placed is None else placed.spec.partitions
         dims = {at[place]: name for name, at in kept.items() if place in at}
         if any(entry is not None for at, entry in enumerate(entries) if at not in dims):
             return None
