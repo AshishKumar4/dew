@@ -243,9 +243,12 @@ def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_
     """`fused_gemm.launch_seconds` of a gated residual's up product on an H100 (24,576 rows of 256 into
     8192): a prologue forming its rows with a silu of a side is formed again by every column tile its launch
     walks, so it adds at least an exponential a value of the rows for each of the fewest column tiles any
-    tile walks (256 columns a tile) at the device's special-function rate; a logistic epilogue at least one
-    a value it stores (`MosaicGmm._hook_seconds`). Priced at none, the fusion took the prologue in and the
-    launch ran 920 us, bound by its special functions."""
+    tile walks (256 columns a tile) at the device's special-function rate (`MosaicGmm._hook_seconds`).
+    Priced at none, the fusion took the prologue in and the launch ran 920 us, bound by its special
+    functions. A logistic epilogue runs on its consumers' chain after each tile's products
+    (`pricing.SplitWalk.finished`): over its 94 waves at two turns (its derived ping-pong tile), each tile's
+    beside the next one's longer products, so it adds its last wave's alone, under its special functions
+    (row 17760's review)."""
     from dew._rime import facts as cost
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -264,7 +267,8 @@ def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_
     assert special is not None
     bare = seconds()
     assert seconds(prologue=formed) - bare >= rows * depth * (width // 256) / special, (bare, special)
-    assert seconds(epilogue=jax.nn.sigmoid) - bare >= rows * width / special, (bare, special)
+    logistic = rows * width / special
+    assert bare < seconds(epilogue=jax.nn.sigmoid) < bare + logistic, (bare, logistic)
 
 
 def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():

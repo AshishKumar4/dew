@@ -68,6 +68,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     _row_table,
     _sector_read,
     _side_copies,
+    _SideAwaits,
     _summed,
     _tgmm_tables_refused,
     _workspace,
@@ -416,15 +417,23 @@ def _stored_chunks(family: mosaic.Family, summed, store: Callable, place: tuple,
               (row_start, first_row, stored, at, *ladder))
 
 
-def _side_tiles(family: mosaic.Family, sides: tuple, wg, group, origins: dict, rows: int) -> Callable:
+def _side_tiles(family: mosaic.Family, sides: tuple, wg, origins: dict, group, rows: int,
+                awaited: Callable[[Callable[[], None]], None] | None = None) -> Callable:
     """Dew: a consumer's share of a `tgmm` tile's epilogue side tiles (`sides`, each its global ref, axes,
     staging and barrier, `_tgmm_streamed`'s), loaded once at `origins` (its share's depth rows and the tile's
     columns), a side operand by group at the tile's `group` (`mosaic_gpu._side_copies`, as `gmm`'s): each
     chunk's columns of them (`at(start, columns)`), each handed the epilogue as its hook takes it at the
     tile's one group (`axes.by_rows`' `selected`, `Hooks.group_tiles`: a side of the gradient's groups and
-    depth rows or columns at its group, a side of its groups alone its value over the tile's rows)."""
-    copies, held = _side_copies(sides, origins, group, wg)
-    family.loaded(copies, **held)
+    depth rows or columns at its group, a side of its groups alone its value over the tile's rows); copied
+    as its walk met the tile where `awaited` takes them so (`mosaic_gpu._SideAwaits.awaited`)."""
+    def late() -> None:
+        copies, held = _side_copies(sides, origins, group, wg)
+        family.loaded(copies, **held)
+
+    if awaited is None:
+        late()
+    else:
+        awaited(late)
 
     def at(start, width: int) -> tuple:
         columns = {'columns': slice(start, start + width)}
@@ -556,14 +565,14 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                     mine=(mine_depth, mine_columns), staging=(rewritten, k_major, unstaged), hook_of=hook_of,
                     formed=tuple(buffer.at[wg] for buffer in parted), interpret=bool(interpret))
                 scaling = scales_of.scaling(streamed is not None, 1, block_n, 0, mine_depth)
+                awaits.issue(walk, wg, tile, active=active)
                 return _walked_gradient(family, walk, staged_at, allocations.held, exact_sums,
                                         bool(interpret), scaling, family.summed_window(tiles.block_k),
                                         prefetching=prefetching, blocked=blocked, formed=bool(parted))
-            finish = functools.partial(_tgmm_finished, family=family, tiles=tiles, m=m, o_gmems=o_gmems,
-                                       partials=None if tail is None else (workspace, ready, pairs),
-                                       beside=beside, epilogue=epilogue,
-                                       sides=(side_gmems[len(prologue_operands):], side_smems, side_barriers),
-                                       read=_read_out_columns(family, tiles, out_dtype, epilogue[0]))
+            awaits, finish = _tgmm_finishing(
+                family, tiles, (side_gmems[len(prologue_operands):], side_smems, side_barriers), m=m,
+                o_gmems=o_gmems, partials=None if tail is None else (workspace, ready, pairs), beside=beside,
+                epilogue=epilogue, read=_read_out_columns(family, tiles, out_dtype, epilogue[0]))
             walks = (walk.slots,) if tail is None else (tail.segments, pairs)
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
@@ -649,9 +658,40 @@ def _tgmm_outputs(lhs, cotangents: tuple, groups, shape: tuple, out_dtype, k_maj
         for each, each_width in zip(cotangents, widths, strict=True))
 
 
+def _tgmm_finishing(family: mosaic.Family, tiles: Tiles, sides: tuple, *, partials, beside: Beside | None,
+                    epilogue: tuple, **finished) -> tuple[_SideAwaits, Callable]:
+    """Dew: a `tgmm` walk's finish (`mosaic.Family.persist`'s, `_tgmm_finished`) beside its epilogue's side
+    tiles' copies (`sides`: their refs, staging and barriers, `mosaic_gpu._SideAwaits`), which only a tile
+    one program stores whole reads (no balanced tail's `partials`, no cotangents `beside`), each a
+    consumer's share of the tile's depth rows by its columns (`_tgmm_side_origins`), staged whole: issued
+    as its walk's `issue` meets the tile and taken as its finish reads them."""
+    gmems, smems, barriers = sides
+    read = partials is None and beside is None
+    awaits = _SideAwaits(family, tuple(zip(gmems, epilogue[1], smems, barriers, strict=True)) if read else (),
+                         tile_columns(tiles, family), None,
+                         at=lambda tile, wg: _tgmm_side_origins(tile, wg, tiles, family))
+
+    def finish(wg, tile: tuple, summed, store, *, active) -> None:
+        _tgmm_finished(wg, tile, summed, store, active=active, family=family, tiles=tiles, partials=partials,
+                       beside=beside, epilogue=epilogue, sides=sides, awaited=awaits.awaited(active),
+                       **finished)
+
+    return awaits, finish
+
+
+def _tgmm_side_origins(tile: tuple, wg: jax.Array | int, tiles: Tiles, family: mosaic.Family
+                       ) -> tuple[dict, jax.Array | int]:
+    """Dew: where consumer `wg`'s share of a `tgmm` tile reads its epilogue side tiles (`_side_tiles`'
+    `origins`), its share of the tile's depth rows by the tile's columns, and the tile's group."""
+    g_i, depth, columns, *_ = tile
+    return ({'rows': pl.ds(depth.start + tiles.share_row(wg), tiles.share),
+             'columns': pl.ds(columns.start, tile_columns(tiles, family))}, g_i)
+
+
 def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Family, tiles: Tiles, m: int,
                    o_gmems: tuple, partials, beside: Beside | None = None, epilogue: tuple = (None, ()),
-                   sides: tuple = ((), (), ()), read: int | None = None) -> None:
+                   sides: tuple = ((), (), ()), read: int | None = None,
+                   awaited: Callable[[Callable[[], None]], None] | None = None) -> None:
     """Dew: consumer `wg`'s share of a `tgmm` tile stored (`mosaic.Family.persist`'s `finish`): at once, or,
     a balanced tail's tile (`partials`: its workspace and readiness flags), its program's partial and the
     other programs' added first (`mosaic.Family.fixed_up`); nothing where its program walks none of it.
@@ -660,8 +700,9 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     beside), each at its own columns (`_stored_parts`); every value stored through `epilogue` where given, a
     balanced tail's after its partials are added (`epilogue`, its function and its side operands' axes),
     beside its side tiles (`sides`: their refs, staging and barriers, `_side_tiles`; of a tile one program
-    stores whole, none beside), an empty group's too; each a chunk of `read` columns at a time where its
-    epilogue's read-out narrows its issuer's (`_read_out_columns`)."""
+    stores whole, none beside, taken as `awaited` hands them where its walk copied them,
+    `_tgmm_finishing`), an empty group's too; each a chunk of `read` columns at a time where its epilogue's
+    read-out narrows its issuer's (`_read_out_columns`)."""
     finish, side_axes = epilogue
     gmems, smems, barriers = sides
     sides = tuple(zip(gmems, side_axes, smems, barriers, strict=True))
@@ -683,10 +724,8 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
                       place, finish, columns=read)
         return
     if partials is None:
-        share_row = depth.start + tiles.share_row(wg)
-        sides_at = None if not sides else _side_tiles(family, sides, wg, g_i, {
-            'rows': pl.ds(share_row, tiles.share),
-            'columns': pl.ds(columns.start, tile_columns(tiles, family))}, tiles.share)
+        sides_at = None if not sides else _side_tiles(family, sides, wg, *_tgmm_side_origins(
+            tile, wg, tiles, family), tiles.share, awaited)
         _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place, finish,
                        sides_at, columns=read)
         return
