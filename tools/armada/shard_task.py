@@ -109,10 +109,50 @@ def _reap_direct_children(my_pid: int, grace: float) -> tuple[bool, bool]:
         time.sleep(0.02)
 
 
-def _wait_exited_unreaped(pid: int) -> None:
-    """Block until direct child `pid` has exited WITHOUT reaping it, keeping `pid` owned and unrecyclable
-    until the caller finishes signaling its process group and calls `os.wait4(pid, 0)`."""
-    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+def _open_pidfd(pid: int) -> int | None:
+    if not hasattr(os, "pidfd_open"):
+        return None
+    try:
+        return os.pidfd_open(pid, 0)
+    except OSError as exc:
+        if exc.errno in (errno.ENOSYS, errno.EPERM):
+            return None
+        raise
+
+
+def _exited_unreaped(pid: int) -> bool:
+    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def _wait_exited_unreaped(pid: int, timeout: float | None = None) -> bool:
+    """Wait until direct child `pid` has exited WITHOUT reaping it (keeping `pid` owned and unrecyclable
+    until the caller finishes signaling its process group and calls `os.wait4(pid, 0)`). With `timeout`,
+    returns True iff `pid` exited within `timeout` seconds and False iff it is still live at expiry."""
+    if timeout is None:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        return True
+    if _exited_unreaped(pid):
+        return True
+    deadline = time.monotonic() + max(0.0, timeout)
+    pidfd = _open_pidfd(pid)
+    if pidfd is not None:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                ready, _, _ = select.select([pidfd], [], [], max(0.0, remaining))
+                if ready:
+                    return True
+                if time.monotonic() >= deadline:
+                    return _exited_unreaped(pid)
+        finally:
+            os.close(pidfd)
+    while True:
+        if _exited_unreaped(pid):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return _exited_unreaped(pid)
+        time.sleep(min(0.05, remaining))
 
 
 def _read_pipe_json(fd: int) -> dict[str, object]:
@@ -141,13 +181,7 @@ def _write_pipe_json(fd: int, payload: dict[str, object]) -> None:
 def _wait_helper_or_ctrl(helper_pid: int, ctrl_r: int) -> bool:
     """Wait until either `helper_pid` exits (left unreaped) or `ctrl_r` becomes readable/EOF (outer failsafe
     triggered or parent died). Returns True iff `ctrl_r` triggered first."""
-    pidfd: int | None = None
-    if hasattr(os, "pidfd_open"):
-        try:
-            pidfd = os.pidfd_open(helper_pid, 0)
-        except OSError as exc:
-            if exc.errno not in (errno.ENOSYS, errno.EPERM):
-                raise
+    pidfd = _open_pidfd(helper_pid)
     if pidfd is not None:
         try:
             ready, _, _ = select.select([pidfd, ctrl_r], [], [])
@@ -155,8 +189,7 @@ def _wait_helper_or_ctrl(helper_pid: int, ctrl_r: int) -> bool:
         finally:
             os.close(pidfd)
     while True:
-        exited = os.waitid(os.P_PID, helper_pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if exited is not None:
+        if _exited_unreaped(helper_pid):
             return False
         ready, _, _ = select.select([ctrl_r], [], [], 0.05)
         if ready:
@@ -167,33 +200,17 @@ def _subreaper_main(seconds: float, status_fd: int, command: list[str]) -> int:
     subreaper_ok = _enable_subreaper()
     my_pid = os.getpid()
     child = subprocess.Popen(command, start_new_session=True)
-    expired = threading.Event()
-    child_lock = threading.Lock()
-    child_reaped = False
-
-    def expire() -> None:
-        with child_lock:
-            if child_reaped:
-                return
-            expired.set()
-            _kill_group(child.pid)
-
-    timer = threading.Timer(seconds, expire)
-    timer.start()
-    try:
-        _wait_exited_unreaped(child.pid)
-    finally:
-        timer.cancel()
-    with child_lock:
-        _kill_group(child.pid)
-        _, status, _ = os.wait4(child.pid, 0)
-        child.returncode = os.waitstatus_to_exitcode(status)
-        child_reaped = True
-    # Single owner from here (`child_reaped` is True, so `expire()` is a no-op).
+    exited = _wait_exited_unreaped(child.pid, timeout=seconds)
+    # Decide expiry strictly before signaling/reaping while `child.pid` is pinned unreaped so an
+    # already-exited child (including `-9`/OOM) is never misclassified as 124 (row 17980).
+    expired = not exited and not _exited_unreaped(child.pid)
+    _kill_group(child.pid)
+    _, status, _ = os.wait4(child.pid, 0)
+    child.returncode = os.waitstatus_to_exitcode(status)
     reached_echild, _ = _reap_direct_children(my_pid, REAP_GRACE_SECONDS)
     _write_pipe_json(status_fd, {
-        "expired": expired.is_set(),
-        "returncode": os.waitstatus_to_exitcode(status),
+        "expired": expired,
+        "returncode": child.returncode,
         "complete": reached_echild and subreaper_ok,
     })
     return 0
@@ -285,45 +302,23 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
-    outer_expired = threading.Event()
-    proc_done = threading.Event()
-    proc_lock = threading.Lock()
-    proc_reaped = False
-    ctrl_open = True
-
-    def close_ctrl() -> None:
-        nonlocal ctrl_open
-        if ctrl_open:
-            ctrl_open = False
-            os.close(ctrl_w)
-
-    def outer_expire() -> None:
-        with proc_lock:
-            if proc_reaped:
-                return
-            outer_expired.set()
-            close_ctrl()
-        if not proc_done.wait(REAP_GRACE_SECONDS + 5.0):
-            with proc_lock:
-                if not proc_reaped:
-                    _kill_group(proc.pid)
-
-    failsafe = threading.Timer(seconds + outer_grace, outer_expire)
-    failsafe.start()
+    outer_expired = False
     try:
-        _wait_exited_unreaped(proc.pid)
+        exited = _wait_exited_unreaped(proc.pid, timeout=seconds + outer_grace)
+        if not exited and not _exited_unreaped(proc.pid):
+            outer_expired = True
+            os.close(ctrl_w)
+            ctrl_w = -1
+            _wait_exited_unreaped(proc.pid, timeout=REAP_GRACE_SECONDS + 5.0)
     finally:
-        failsafe.cancel()
-    with proc_lock:
-        _kill_group(proc.pid)
-        _, status, usage = os.wait4(proc.pid, 0)
-        proc.returncode = os.waitstatus_to_exitcode(status)
-        proc_reaped = True
-        close_ctrl()
-        proc_done.set()
+        if ctrl_w >= 0:
+            os.close(ctrl_w)
+    _kill_group(proc.pid)
+    _, status, usage = os.wait4(proc.pid, 0)
+    proc.returncode = os.waitstatus_to_exitcode(status)
     meta = _read_pipe_json(status_r)
     reader.join(DRAIN_SECONDS)
-    timed_out = bool(meta.get("expired")) or outer_expired.is_set()
+    timed_out = bool(meta.get("expired")) or outer_expired
     raw_rc = meta.get("returncode")
     if timed_out:
         rc = 124
@@ -332,7 +327,7 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
     else:
         wait_rc = os.waitstatus_to_exitcode(status)
         rc = wait_rc if wait_rc != 0 else 1
-    complete = bool(meta.get("complete")) and not outer_expired.is_set()
+    complete = bool(meta.get("complete")) and not outer_expired
     cpu_seconds = round(usage.ru_utime + usage.ru_stime, 2) if complete else None
     proc.returncode = rc
     return rc, "".join(lines), timed_out, cpu_seconds

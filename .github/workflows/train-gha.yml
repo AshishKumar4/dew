@@ -9,6 +9,7 @@ on:
       - .python-version
       - pyproject.toml
       - tools/armada/fixtures.epoch
+      # BEGIN rust_inputs.gha_extension_globs (sync via: python3 tools/rust_inputs.py sync-workflow)
       - rust/**
       - '!rust/lean/**'
       - rust-toolchain.toml
@@ -17,6 +18,7 @@ on:
       - tools/sync_tree.py
       - tools/rust_toolchain.sh
       - tools/rust_inputs.py
+      # END rust_inputs.gha_extension_globs
       - .github/workflows/train-gha.yml
   workflow_dispatch:
     inputs:
@@ -135,21 +137,35 @@ jobs:
         with:
           path: tests/fixtures/fetched
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
-      # rust/'s extension built once for every shard, kept by what it is made of (tools/build_rust.sh); a commit
-      # that leaves rust/ alone restores it and builds nothing.
-      - id: restore-rust
+      # rust/'s extension built once for every shard, kept by what it is made of (tools/rust_inputs.py
+      # extension-digest); a commit that leaves those inputs alone restores it and builds nothing.
+      # Pre-helper commits without tools/rust_inputs.py emit no key and fall through to shards-plan's
+      # single build + artifact handoff rather than aborting unrelated gates.
+      - &rust-key
+        id: rust-key
+        name: Compute canonical Rust extension cache key
         if: hashFiles('rust/**') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e tools/rust_inputs.py ] || [ -L tools/rust_inputs.py ]; then
+            digest=$(python3 tools/rust_inputs.py extension-digest)
+            [ -n "$digest" ]
+            echo "key=rust-v2-${{ runner.os }}-$digest" >> "$GITHUB_OUTPUT"
+          fi
+      - id: restore-rust
+        if: steps.rust-key.outputs.key != ''
         uses: actions/cache/restore@v4
         # The one statement of the kept extension's path and key, which every reader and the save alias.
         with: &rust-artifacts
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', '!rust/lean/**', 'rust-toolchain.toml', 'licenses/highs-LICENSE', 'tools/build_rust.sh', 'tools/sync_tree.py', 'tools/rust_toolchain.sh', 'tools/rust_inputs.py') }}
+          key: ${{ steps.rust-key.outputs.key }}
       - name: Build rust/'s extension
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         shell: bash
         run: sh tools/build_rust.sh
       - uses: actions/cache/save@v4
-        if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
+        if: steps.rust-key.outputs.key != '' && steps.restore-rust.outputs.cache-hit != 'true'
         with: *rust-artifacts
 
   lint-plan:
@@ -277,8 +293,9 @@ jobs:
             fixtures-
       # rust/'s extension the collected tests import, as main's warm job keeps it for every shard: the collect
       # gates' tools/build_rust.sh copies a key restored here and builds only one missing.
+      - *rust-key
       - uses: actions/cache/restore@v4
-        if: matrix.shard.collects && hashFiles('rust/**') != ''
+        if: matrix.shard.collects && steps.rust-key.outputs.key != ''
         with: *rust-artifacts
       - id: pythons
         name: Choose the shard's Python
@@ -531,10 +548,11 @@ jobs:
   shards-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     outputs:
       shard_ids: ${{ steps.plan.outputs.shard_ids }}
       expected: ${{ steps.plan.outputs.expected }}
+      rust_artifact: ${{ steps.rust.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -581,6 +599,32 @@ jobs:
             fh.write(f"shard_ids={json.dumps(shard_ids, separators=(',', ':'))}\n")
             fh.write(f"expected={json.dumps(expected, separators=(',', ':'))}\n")
           PY
+      # On a cold rust/ key, build _rime.abi3.so ONCE here and hand the ~4 MB extension to every shard via
+      # a workflow artifact so 32 parallel shard runners never slam external sources or recompile 32x.
+      - *rust-key
+      - id: restore-rust
+        if: steps.rust-key.outputs.key != ''
+        uses: actions/cache/restore@v4
+        with: *rust-artifacts
+      - id: rust
+        name: Build rust/'s extension once on cache miss
+        if: hashFiles('rust/**') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.restore-rust.outputs.cache-hit }}" = "true" ]; then
+            echo "artifact=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sh tools/build_rust.sh
+          rm -rf ~/.cache/dew/rust-artifacts/.tmp
+          echo "artifact=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.rust.outputs.artifact == 'true'
+        with:
+          name: rust-artifacts-${{ inputs.nonce }}
+          path: ~/.cache/dew/rust-artifacts
+          retention-days: 1
 
   shards-run:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
@@ -637,9 +681,15 @@ jobs:
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
           restore-keys: |
             fixtures-
+      - *rust-key
       - uses: actions/cache/restore@v4
-        if: hashFiles('rust/**') != ''
+        if: steps.rust-key.outputs.key != '' && needs.shards-plan.outputs.rust_artifact != 'true'
         with: *rust-artifacts
+      - uses: actions/download-artifact@v4
+        if: needs.shards-plan.outputs.rust_artifact == 'true'
+        with:
+          name: rust-artifacts-${{ inputs.nonce }}
+          path: ~/.cache/dew/rust-artifacts
       - id: pythons
         name: Choose the shard's Pythons
         env:
