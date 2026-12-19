@@ -1479,9 +1479,32 @@ class _HeldRows:
         _each_tile(self.tiles, write)
 
 
+class RowWalked(NamedTuple):
+    """A row walk's results (`row_walk`): its outputs (a tuple), each accumulated table's partials `[G, t,
+    width]` (a program's each; a tuple), its kept values `[G, count]` (a program's sums) and its noted values
+    `[R, count]` (a row's own), each None where it keeps or notes none."""
+
+    outputs: tuple
+    partials: tuple
+    kept: jax.Array | None
+    noted: jax.Array | None
+
+
+def _row_outputs(rowed: tuple, walk: ColumnWalk, width: int, programs: int, kept: int, noted: int) -> tuple:
+    """A row walk's outputs' types: its tiles' outputs (`walk.outputs`), each accumulated table's programs'
+    partials, its kept values a program's and its noted values a row's, fp32."""
+    m = outputs.axis(rowed[0], 0)
+    return (*(outputs.output(dtype, m, outputs.axis(rowed[0], 1).sized(parts * width))
+              for parts, dtype in walk.outputs),
+            *(outputs.output(jnp.float32, programs, count, width) for count in walk.accumulated),
+            *((outputs.output(jnp.float32, programs, kept),) if kept else ()),
+            *((outputs.output(jnp.float32, m, noted),) if noted else ()))
+
+
 def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable, walk: ColumnWalk, *,
              width: int, name: str, interpret, keeping: tuple[int, Callable] | None = None,
-             per_row: Callable | None = None, mosaic: bool = True) -> tuple:
+             noting: tuple[int, Callable] | None = None, per_row: Callable | None = None,
+             mosaic: bool = True) -> RowWalked:
     """A row reduction and its map in one launch on Mosaic GPU's warpgroups, its programs each walking whole
     rows (every `G`-th from their own, the first ones a row more) twice over a row's column tiles: its sums'
     pass, `summed(rows, scalars)` giving `walk.sums` summand tiles each summed along the row, every one of a
@@ -1489,9 +1512,10 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
     its map's, `finished(totals, rows, scalars)` giving its outputs' tiles (a tuple of its parts' tiles an
     output) and its accumulated tables' contributions (a tile a row of each in turn, `walk.accumulated`, an
     iterable), from the row's sums, its tiles read again (the row's, where it is one tile: none read twice);
-    and, `keeping` (`(count, kept)`), `kept(totals, scalars)`'s `count` values a row, from its sums alone.
-    With `per_row`, `per_row(totals, scalars)` made once a row stands for its totals in both (a softmax's
-    shares, read by each of its tiles).
+    and, `keeping` (`(count, kept)`), `kept(totals, scalars)`'s `count` values a row, from its sums alone,
+    summed over a program's rows; `noting` (`(count, noted)`), `noted(totals, scalars)`'s `count` values a
+    row, written at its row. With `per_row`, `per_row(totals, scalars)` made once a row stands for its
+    totals in each (a softmax's shares, read by each of its tiles).
     Where `column_walk`'s programs each own a column tile, a row's sums are the row's own here, so a map
     needing them (a softmax's shares) runs in the same launch, its row read once from device memory.
 
@@ -1499,10 +1523,10 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
     row's query, every row's one: a few rows' tiles, which the walk finds in L1 again), read a tile a part
     as `column_walk`'s; `scalars` as `column_walk`'s. Each accumulated table's rows are summed over the
     program's rows in shared memory, each thread its own positions (no barrier), and its kept values in
-    its registers. Takes the plan `row_walked` admits (a caller asks it first: no plan, no walk). Returns
-    its outputs (a tuple), each accumulated table's partials `[G, t, width]` (fp32, a program's each; a
-    tuple) and, `keeping`, the kept values' `[G, count]` (fp32, a program's sums)."""
+    its registers. Takes the plan `row_walked` admits (a caller asks it first: no plan, no walk); returns
+    its results (`RowWalked`)."""
     kept = 0 if keeping is None else keeping[0]
+    noted, note = (0, None) if noting is None else noting
     plan = _row_plan(width, walk, kept=kept, mosaic=mosaic)
     if plan is None:
         raise ValueError(f"no warpgroup walks a {width}-wide row of {walk}")
@@ -1513,11 +1537,6 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
     programs = max(1, min(size, (target.multiprocessors or 1) * held))
     rpers = tuple(size // array.shape[0] for array in rowed)
     pers = tuple(size // array.shape[0] for array in scalars)
-    m = outputs.axis(rowed[0], 0)
-    out_type = (*(outputs.output(dtype, m, outputs.axis(rowed[0], 1).sized(parts * width))
-                  for parts, dtype in walk.outputs),
-                *(outputs.output(jnp.float32, programs, count, width) for count in walk.accumulated),
-                *((outputs.output(jnp.float32, programs, kept),) if kept else ()))
 
     def tiled(c) -> _Columns:
         return _Columns(direct=True, size=size, width=width, columns=columns, start=c * columns)
@@ -1526,8 +1545,10 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
         sources, given = refs[:len(rowed)], refs[len(rowed):len(rowed) + len(scalars)]
         made = len(rowed) + len(scalars)
         written = refs[made:made + len(walk.outputs)]
-        partials = refs[made + len(walk.outputs):made + len(walk.outputs) + len(walk.accumulated)]
-        kept_ref = refs[made + len(walk.outputs) + len(walk.accumulated)] if kept else None
+        extra = made + len(walk.outputs) + len(walk.accumulated)
+        partials = refs[made + len(walk.outputs):extra]
+        kept_ref = refs[extra] if kept else None
+        noted_ref = refs[extra + bool(kept)] if noted else None
         exchanged, *summing = refs[len(refs) - len(scratch):]
         program = lax.axis_index("rows")
         whole = tiled(0)
@@ -1556,6 +1577,9 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
             totals = scan.summed_together(accumulated, exchanged, interpret=bool(interpret))
             if per_row is not None:
                 totals = per_row(totals, values)
+            if note is not None and noted_ref is not None:
+                for k, value in enumerate(note(totals, values)):
+                    noted_ref[row, k] = value
             # Its kept values from the row's sums alone, summed in registers.
             kept_sums = (() if keeping is None
                          else tuple(s + k for s, k in zip(sums, keeping[1](totals, values), strict=True)))
@@ -1590,13 +1614,13 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable, finished: Callable,
     operands = tuple(varied_alike((*rowed, *scalars)))
     # Every program's row steps (each marked, `row_step`), its longest program's its trips.
     stated = walked_rows(size, pl.cdiv(size, programs))
-    launched = _warpgroup(entry, operands, out_type, name=name, grid=(programs,), width=columns,
-                          vectors=walk.vectors + walk.sums, scalars=walk.registers + kept,
-                          interpret=interpret, scratch=scratch, stated=stated)
-    made = len(walk.outputs)
-    partial_rows = tuple(launched[made:made + len(walk.accumulated)])
-    return ((tuple(launched[:made]), partial_rows, launched[-1]) if kept
-            else (tuple(launched[:made]), partial_rows))
+    launched = list(_warpgroup(entry, operands, _row_outputs(rowed, walk, width, programs, kept, noted),
+                               name=name, grid=(programs,), width=columns, vectors=walk.vectors + walk.sums,
+                               scalars=walk.registers + kept, interpret=interpret, scratch=scratch,
+                               stated=stated))
+    made, summed_rows = len(walk.outputs), len(walk.accumulated)
+    return RowWalked(tuple(launched[:made]), tuple(launched[made:made + summed_rows]),
+                     launched[made + summed_rows] if kept else None, launched[-1] if noted else None)
 
 
 @dataclasses.dataclass(frozen=True)

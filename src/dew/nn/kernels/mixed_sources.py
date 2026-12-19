@@ -33,6 +33,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation
 from dew.nn.kernels.norm_swiglu import DTYPES, whole_rows
 from dew.nn.kernels.templates import rows
+from dew.nn.precision import rms_statistics
 from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
 
 KINDS = ("anchored", "mixture")
@@ -153,7 +154,101 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     walked = walks(values, interpret)
     read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted,
                              interpret=interpret, walked=walked)
-    return _per_shard(read, operands, axes, 1 + stream) if walked else read(*operands)
+    return rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if walked else read(*operands)
+
+
+def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=None, norm_eps: float,
+                   scaled: bool, dtype, axes=None, interpret=None) -> tuple[jax.Array, jax.Array]:
+    """An adapted read's operands of its adapters' products (row 17674: the departure's terms formed in their
+    second product's epilogue): each row's shares of its sources, `[..., n]` fp32 (`mixed_sources`' own:
+    `_source_shares`, an anchored read's `n softmax`), and the stream its starts weigh, `Σ_s ω_s v_s` in
+    fp32, RMS-normalized (`norms.residual_rmsnorm`'s arithmetic, `norm_eps`) and rounded once to `dtype`
+    (the first product's compute dtype), `[..., D]`: its read's operands as `mixed_sources`' (its sources
+    formed, none a `Partial`). One pass over the sources on a GPU (`rows.row_walk`) where a warpgroup
+    walks their rows whole, else XLA's arithmetic, which its reverse is (`_adapted`)."""
+    kind = "mixture" if bias is None else "anchored"
+    operands = (tuple(values), jnp.asarray(at), queries, jnp.asarray(starts),
+                *(None if each is None else jnp.asarray(each) for each in (bias, known, valid)))
+    walked = walks(values, interpret)
+    read = functools.partial(_adapted, kind=kind, eps=norm_eps, scaled=scaled, dtype=jnp.dtype(dtype),
+                             interpret=interpret, walked=walked)
+    # Its shares a value a row a source, its normalized stream a row's features.
+    shares, normed = rows_per_shard(read, operands, axes, (False, True)) if walked else read(*operands)
+    return shares, normed
+
+
+def _adapted(values, at, queries, starts, bias, known, valid, *, kind: str, eps: float, scaled: bool, dtype,
+             interpret, walked: bool) -> tuple[jax.Array, jax.Array]:
+    """`adapter_inputs` of a shard's operands: its row walk (`_adapted_walk`, bound to its meaning, its
+    reverse the meaning's) where `walked` and a warpgroup walks its rows, else its meaning."""
+    read, operands, lead = _prepared(values, at, queries, starts, bias, known, valid, kind=kind, eps=eps,
+                                     scaled=scaled, stream=False, shifted=False, interpret=interpret)
+    meaning = functools.partial(_adapted_reference, read, dtype)
+    walk = _adapted_walk_of(read, dtype, len(_rowed(operands.sources)), 1 + (known is not None) + (
+        valid is not None))
+    if walked and rows.row_walked(read.width, walk) is not None:
+        value = functools.partial(_adapted_walk, read, walk)
+        shares, normed = bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
+                              Realization(value, launch=True))(*operands)
+    else:
+        shares, normed = meaning(*operands)
+    return shares.reshape(*lead, read.n), normed.reshape(*lead, read.width)
+
+
+def _adapted_reference(read: "_Read", dtype, sources, weights, queries, starts, bias, known, valid) -> tuple:
+    """`adapter_inputs`' arithmetic on XLA, float32 to its rounding: each row's shares (`_read_shares`) and
+    its normalized stream (`norms.residual_rmsnorm`'s: its mean square at the width's reciprocal, its
+    inverse root multiplying the stream) in `dtype`."""
+    values = [_whole(source) for source in sources]
+    query = _expanded(read, weights @ queries)
+    squares = jnp.stack([jnp.sum(v * v, axis=-1) for v in values], axis=-1)
+    dots = jnp.stack([jnp.sum(v * query, axis=-1) for v in values], axis=-1)
+    _, shares = _read_shares(read, dots, squares, weights, known, valid)
+    stream = _weighed(starts[0], values)
+    return shares, (stream * rms_statistics(stream, read.eps)[1]).astype(dtype)
+
+
+def _adapted_walk_of(read: "_Read", dtype, leaves: int, held: int) -> rows.ColumnWalk:
+    """`_adapted_walk`'s walk: its sources' `leaves` and its query rows a row's tiles, its `held` scalars
+    (starts, known terms, valid marks) `n` a row each, its normalized stream its one output, its sums each
+    source's square and query dot and its stream's square, its stream's tile its own."""
+    return rows.ColumnWalk(rowed=(*(1,) * leaves, 1), scalars=(read.n,) * held, tables=(),
+                           outputs=((1, dtype),), sums=2 * read.n + 1, accumulated=(), held=1)
+
+
+def _adapted_walk(read: "_Read", walk: rows.ColumnWalk, sources, weights, queries, starts, bias, known,
+                  valid) -> tuple[jax.Array, jax.Array]:
+    """`adapter_inputs` in one launch where a warpgroup walks its rows whole (`rows.row_walk`, as
+    `_adapted_walk_of` states it): a row's tiles read once for its sources' squares and query dots and its
+    stream's square, summed together; its shares (`_row_shares`) and its stream's inverse root a row's
+    scalars, its shares noted at its row; its normalized stream from its tiles read again, rounded once."""
+    del bias  # an anchored read's shares read no bias: its departure's term, the adapters' epilogue's
+    n, leaves = read.n, _rowed(sources)
+    held = (starts, *((weights @ known,) if known is not None else ()),
+            *((valid.reshape(1, n),) if valid is not None else ()))
+
+    def summed(parts_read, scalars):
+        values, rest, _ = _taken(sources, parts_read)
+        query = rest[0][0]
+        yield from (v * v for v in values)
+        yield from (v * query for v in values)
+        stream = _weighed(scalars[0], values)
+        yield stream * stream
+
+    def per_row(totals, scalars):
+        # Its shares (`_row_shares`) and its stream's inverse root (`rms_statistics`').
+        _, shares = _row_shares(read, totals, scalars, known is not None, valid is not None)
+        return shares, jax.lax.rsqrt(totals[2 * n] * (1.0 / read.width) + read.eps)
+
+    def finished(row, parts_read, scalars):
+        values, _, _ = _taken(sources, parts_read)
+        return (((_weighed(scalars[0], values) * row[1]).astype(walk.outputs[0][1]),),), ()
+
+    walked = rows.row_walk((*leaves, weights @ queries), held, summed, finished, walk, width=read.width,
+                           name=f"mixed_{read.kind}_adapted", interpret=read.interpret, per_row=per_row,
+                           noting=(n, lambda row, scalars: row[0]))
+    assert walked.noted is not None  # a walk noting its shares
+    return walked.noted, walked.outputs[0]
 
 
 def walks(values, interpret=None) -> bool:
@@ -165,12 +260,16 @@ def walks(values, interpret=None) -> bool:
     return placed and all(jnp.dtype(leaf.dtype) in DTYPES for leaf in _rowed(values))
 
 
-def _per_shard(read, operands, axes, outputs: int) -> tuple:
+def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int = 0) -> tuple:
     """`read(*operands)` on each shard's whole rows where an automatic mesh axis splits them (`manual_map`):
-    the sources placed as the first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto
-    them, or gathered), the row weights as those rows where they hold a row's own and whole along a unit
-    axis, each table whole on every shard (its gradient summed over the shards, the map's transpose); its
-    outputs placed back as the sources were given."""
+    `operands` the sources, their row weights, then `rowed` operands of the sources' rows (a stream a read
+    shifts, `attention_residuals._adapted_shift`'s), then the tables. The sources and the rowed operands
+    placed as the first's rows (`norm_swiglu.whole_rows`: a split of its features moved onto them, or
+    gathered), the row weights as those rows where they hold a row's own and whole along a unit axis, each
+    table whole on every shard (its gradient summed over the shards, the map's transpose). Its outputs placed
+    back by the role `featured` states each: a row's features (`[..., D]`) as the sources were given, else a
+    value a row a source (`[..., n]`, an adapted read's shares) as their rows are, its sources whole; never
+    by an extent, which `n == D` would confuse: the one placement every read of a stream's rows takes."""
     if not automatic_axes():
         return read(*operands)
     sources, at = operands[:2]
@@ -182,16 +281,31 @@ def _per_shard(read, operands, axes, outputs: int) -> tuple:
     weighed = place() if at.ndim == 1 else place(*(
         entry if extent == placed.shape[axis] else None
         for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
-    rowed = place(*lead, None)
-    mapped = manual_map(read, (rowed, weighed, *(place(),) * 5), (rowed,) * outputs)(
-        (first, *sources[1:]), *operands[1:])
-    return mapped if given is None else tuple(jax.sharding.reshard(each, given) for each in mapped)
+    rows_of = place(*lead, None)
+    tables = len(operands) - 2 - rowed
+    mapped = manual_map(read, (rows_of, weighed, *(rows_of,) * rowed, *(place(),) * tables),
+                        (rows_of,) * len(featured))((first, *sources[1:]), *operands[1:])
+    if given is None:
+        return mapped
+    valued = jax.sharding.NamedSharding(given.mesh, place(*given.spec[:-1], None))
+    return tuple(jax.sharding.reshard(each, given if features else valued)
+                 for each, features in zip(mapped, featured, strict=True))
 
 
 def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: float, scaled: bool,
            stream: bool, shifted: bool, interpret, walked: bool) -> tuple:
     """The read of a shard's (or a device's) operands: its walks (`_bound`) where `walked`, else its meaning
     (`_reference`); its outputs a tuple, each `[..., D]`."""
+    read, operands, lead = _prepared(values, at, queries, starts, bias, known, valid, kind=kind, eps=eps,
+                                     scaled=scaled, stream=stream, shifted=shifted, interpret=interpret)
+    out = _bound(read)(*operands) if walked else _reference(read, *operands)
+    return tuple(each.reshape(*lead, read.width) for each in out)
+
+
+def _prepared(values, at, queries, starts, bias, known, valid, *, kind: str, eps: float, scaled: bool,
+              stream: bool, shifted: bool, interpret) -> tuple["_Read", "_Operands", tuple]:
+    """A shard's read (`_Read`), its operands each source's rows flattened and every table in the sources'
+    float32 or wider dtype (a float64 truth's own), and the sources' leading axes."""
     leaf = _leaves(values[0])[0]
     lead, width, n = leaf.shape[:-1], leaf.shape[-1], len(values)
     def flat(each: jax.Array) -> jax.Array:
@@ -209,8 +323,7 @@ def _mixed(values, at, queries, starts, bias, known, valid, *, kind: str, eps: f
                          None if bias is None else bias.astype(wide),
                          None if known is None else known.astype(wide),
                          None if valid is None else valid.astype(wide))
-    out = _bound(read)(*operands) if walked else _reference(read, *operands)
-    return tuple(each.reshape(*lead, width) for each in out)
+    return read, operands, lead
 
 
 def _wide(x) -> jax.Array:
@@ -502,9 +615,8 @@ def _row_forward(read: _Read, sources, weights, queries, starts, bias, known, va
             out = out + state
         return ((out,),), ()
 
-    made, _ = rows.row_walk((*leaves, *tables), held, summed, finished, walk, width=read.width,
-                            name=f"mixed_{read.kind}", interpret=read.interpret, per_row=shared)
-    return made
+    return rows.row_walk((*leaves, *tables), held, summed, finished, walk, width=read.width,
+                         name=f"mixed_{read.kind}", interpret=read.interpret, per_row=shared).outputs
 
 
 def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
@@ -783,10 +895,12 @@ def _row_reverse(read: _Read, operands, mixed_bar) -> tuple | None:
                 made.append(term)
         return tuple((bar,) for bar in made), (query_bar, *bias_bars)
 
-    made, partials, kept_sums = rows.row_walk(
+    walked = rows.row_walk(
         (*leaves, mixed_bar, *tables), held, summed, finished, walk, width=width,
         name=f"mixed_{read.kind}_reverse", interpret=read.interpret, keeping=(2 * n, kept), per_row=terms)
-    places = iter(made)
+    partials, kept_sums = walked.partials, walked.kept
+    assert kept_sums is not None  # a walk keeping its score and start sums
+    places = iter(walked.outputs)
     source_bars = tuple(Partial(next(places), next(places)) if isinstance(source, Partial) else next(places)
                         for source in sources)
     # The programs' partials summed, then spread over the table rows by their weights, and each table row's

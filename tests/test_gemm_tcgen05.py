@@ -2,6 +2,7 @@
 folded in by template push piece 7, and its two-CTA pair `mosaic_sm100.PAIR`."""
 
 
+import contextlib
 import dataclasses
 import functools
 
@@ -615,6 +616,28 @@ def _pulled_sides():
     return step, (shaped((rows, depth)), shaped((experts, width, depth)), *(shaped((rows, width)),) * 2)
 
 
+def _adapted_shift(sources: int, *, named: bool = True):
+    """An adapted anchored read's shift (row 17674) at a looped decoder's shapes: two batch rows of 4096
+    tokens of 2048, the adapters' three rows of rank 32 (`[8192, 96] @ [96, 2048]`, grouped by batch row),
+    its epilogue reading the state, `sources` sources, each one's share and batch row's `c_s`, its starts
+    the site's own (`kernels.adapted_read.shifted`), the template `named` or chosen by default: six a looped
+    read's sources, seventeen a long loop's."""
+    from dew.nn.kernels import adapted_read
+
+    tokens, width, depth, groups = 8192, 2048, 96, 2
+
+    def shifted(low, matrix, state, shares, betas, *values):
+        with generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext():
+            return adapted_read.shifted(values, shares, low, matrix, starts=(1.0,) * sources, betas=betas,
+                                        state=state)
+
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+    return shifted, (bf16((tokens, depth)), bf16((depth, width)), bf16((tokens, width)),
+                     f32((tokens, sources)), f32((groups, sources, width)),
+                     *(bf16((tokens, width)),) * sources)
+
+
 def _combined_pulled():
     """A mixture's down projection of a SwiGLU its prologue (`activations.gated_hook`, the up its side) at a
     B300 step's shapes (4096 tokens of 8 routes over 32 experts, 512 to 2048), its rows weighed and summed
@@ -640,6 +663,27 @@ def _combined_pulled():
         jax.ShapeDtypeStruct((tokens * top_k,), jnp.int32),
         jax.ShapeDtypeStruct((tokens, top_k), jnp.int32), jax.ShapeDtypeStruct((experts,), jnp.int32),
         jax.ShapeDtypeStruct((tokens, width), jnp.float32))
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_adapted_shift_takes_the_template_where_its_sides_fit_and_xla_past_them():
+    """A B300's adapted anchored read's shift (`_adapted_shift`, row 17674), its launch chosen by default: of
+    six sources, one tcgen05 launch of its second product, its column-local epilogue read out 32 columns at
+    a time (`hooks.read_out`), its sources' tiles within a consumer's registers (`COMPILED`'s case compiles
+    it spill-free); of seventeen, its sides past the B300's shared memory and a consumer's registers at
+    every tile, XLA's arithmetic of the same shift, no refusal raised."""
+    for sources, taken in ((6, True), (17, False)):
+        shifted, shapes = _adapted_shift(sources, named=False)
+        with generation.assumed("sm103"), tuning.seen() as launches:
+            jax.eval_shape(shifted, *shapes)
+        hooked = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+                  and each.arguments.arguments["hooks"].epilogue is not None]
+        if taken:
+            [config] = hooked
+            assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
+            assert config.staging is not None and config.staging[0] == 32, config
+        else:
+            assert not hooked, (sources, launches)
 
 
 @COMPILES_ON_CPU
@@ -779,6 +823,7 @@ COMPILED = {
     "blockwise fp8 kernel gradient windows, B200": ("sm100", _blockwise_gradient),
     "blockwise fp8 kernel gradient windows, B300": ("sm103", _blockwise_gradient),
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
+    "adapted read's shift of six sources, B300": ("sm103", lambda: _adapted_shift(6)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_stagings` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail`; delayed NVFP4 up
