@@ -869,6 +869,60 @@ def test_a_batchs_token_layout_split_over_its_tokens_compiles_no_loop_a_token():
     assert not loops, loops
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_packed_batchs_coordinates_in_a_step_over_an_explicit_sequence_split_are_its_hosts():
+    """A packed, padded batch's token coordinates (`coordinates`), built in a step whose rows an Explicit data
+    axis splits and whose tokens an Explicit sequence axis splits, are those its host builds (`xp=np`): its
+    documents' starts across gaps and a shard's cut, each token's rank in its document and the documents'
+    first slots, laid as its fields lie, its segments or its validity alone split; a shared vector of places
+    given kept as it is; its firsts again from its starts (`Coordinates.along_tokens`), and a prefix run's
+    blocks of its documents (`prefix_groups`), of their first places or their prompts, alike (row 17734: the
+    starts' gather along the split row was refused, and in every reader of a row's documents beside it)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.layout import coordinates, prefix_groups
+
+    places = np.arange(32)
+    packed = (~np.isin(places, [5, 6, 14, 15, 30, 31]), np.repeat([1, 1, 2, 3], [5, 11, 8, 8]))
+    across = (~((places >= 8) & (places < 16)), np.repeat([1, 2], [20, 12]))
+    valid = np.stack([packed[0], across[0]] * 2)
+    segments = np.stack([packed[1], across[1]] * 2).astype(np.int32)
+    roles = np.where(places % 7 == 3, 2, 1)[None].repeat(4, 0).astype(np.int32)
+    host = coordinates(segments=segments, valid=valid, max_segments=4, xp=np)
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    split, rows = (NamedSharding(mesh, PartitionSpec("data", "sequence")),
+                   NamedSharding(mesh, PartitionSpec("data", None)))
+
+    def traced(function, *fields):
+        with jax.set_mesh(mesh):
+            return jax.jit(function)(*(jax.device_put(field, placed) for field, placed in fields))
+
+    for laid in ((split, split), (rows, split)):
+        built = traced(lambda segments, valid: coordinates(segments=segments, valid=valid, max_segments=4),
+                       *zip((segments, valid), laid, strict=True))
+        for name in ("positions", "segments", "valid", "starts", "firsts"):
+            np.testing.assert_array_equal(np.asarray(getattr(built, name)), getattr(host, name), err_msg=name)
+        assert built.starts.sharding.spec == split.spec, (laid, built.starts.sharding)
+        again = traced(lambda segments, valid: coordinates(segments=segments, valid=valid, max_segments=4)
+                       .along_tokens(lambda field: field).firsts, *zip((segments, valid), laid, strict=True))
+        np.testing.assert_array_equal(np.asarray(again), host.firsts)
+    shared = (places.astype(np.int32), NamedSharding(mesh, PartitionSpec()))
+    given = traced(lambda segments, valid, shared: coordinates(segments=segments, valid=valid,
+                                                               positions=shared).positions,
+                   (segments, split), (valid, split), shared)
+    np.testing.assert_array_equal(np.asarray(given), places)
+
+    def blocks(prefix):
+        return traced(lambda documents, real, roles: prefix_groups(documents, real, prefix, roles=roles,
+                                                                  assistant=2),
+                      (segments, split), (valid, split), (roles, split))
+
+    for prefix in (2, "prompt"):
+        np.testing.assert_array_equal(np.asarray(blocks(prefix)), prefix_groups(
+            segments, valid, prefix, roles=roles, assistant=2, xp=np), err_msg=str(prefix))
+
+
 def _topology_trainer(topology: str, checkpoints=None):
     """A tiny Llama's language-model trainer over the TPU `topology`'s compile-only devices
     (`compile_only_tpus`), its state sharded whole over them."""
