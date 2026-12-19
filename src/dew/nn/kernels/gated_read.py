@@ -44,8 +44,9 @@ def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: ja
     `s` the one logistic and `s'` its slope as the run's numerics form it (`precision.logistic_and_slope`),
     each formed in fp32 and rounded once. A launch's on a GPU or interpreted (`interpret`), XLA's arithmetic
     of the same elsewhere (`_arithmetic`). On a mesh a launch reads each device's own rows (`_per_shard`:
-    the rows the streams' logical `axes`, `[..., ways, width]`'s, and their own placement place), each
-    cotangent placed back as its operand was; XLA's arithmetic runs over the mesh as it is."""
+    the rows the streams' logical `axes`, `[..., ways, width]`'s, and their own placement place); XLA's
+    arithmetic runs over the mesh as it is; either way each cotangent placed as its operand's type places it
+    (`_placement`: a replicated one's replicated)."""
     *lead, ways, width = streams.shape
     if up.shape != (*lead, ways * width) or d_read.shape != (*lead, width) or (
             other is not None and other.shape != streams.shape):
@@ -54,8 +55,13 @@ def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: ja
                          f"{up.shape}, {streams.shape}, {d_read.shape}")
     walked = interpret is not None or generation.backend() == "gpu"
     if walked and automatic_axes():
-        return _per_shard(up, streams, d_read, other, axes=axes, interpret=bool(interpret))
-    return _flat(up, streams, d_read, other, walked=walked, interpret=bool(interpret))
+        found = _per_shard(up, streams, d_read, other, axes=axes, interpret=bool(interpret))
+    else:
+        found = _flat(up, streams, d_read, other, walked=walked, interpret=bool(interpret))
+    placed = (_placement(up), _placement(streams))
+    d_up, d_streams = (each if spec is None else jax.sharding.reshard(each, spec)
+                       for each, spec in zip(found, placed, strict=True))
+    return d_up, d_streams
 
 
 def _flat(up, streams, d_read, other, *, walked: bool, interpret: bool) -> tuple[jax.Array, jax.Array]:
@@ -72,11 +78,9 @@ def _flat(up, streams, d_read, other, *, walked: bool, interpret: bool) -> tuple
 def _per_shard(up, streams, d_read, other, *, axes, interpret: bool) -> tuple[jax.Array, jax.Array]:
     """`read_reverse`'s launch on each shard's whole rows (`norm_swiglu.whole_rows` of the streams: a split
     of a stream or its features moved onto their rows), the up product, the read's cotangent and the other
-    cotangent placed as the streams' rows are, each cotangent placed back as its operand's type places it
-    (`_placement`: replicated too)."""
+    cotangent placed as the streams' rows are."""
     from dew.nn.kernels.norm_swiglu import whole_rows
 
-    given = (_placement(up), _placement(streams))
     streams, entries, _ = whole_rows(streams, axes, 2)
     place = jax.sharding.PartitionSpec
     rowed, streamed = place(*entries, None), place(*entries, None, None)
@@ -87,13 +91,12 @@ def _per_shard(up, streams, d_read, other, *, axes, interpret: bool) -> tuple[ja
     operands = (up, streams, d_read, *(() if other is None else (other,)))
     specs = (rowed, streamed, rowed, *(() if other is None else (streamed,)))
     d_up, d_streams = manual_map(local, specs, (rowed, streamed))(*operands)
-    return (d_up if given[0] is None else jax.sharding.reshard(d_up, given[0]),
-            d_streams if given[1] is None else jax.sharding.reshard(d_streams, given[1]))
+    return d_up, d_streams
 
 
 def _placement(operand) -> jax.sharding.PartitionSpec | None:
     """`operand`'s placement as its type carries it on its mesh's Explicit axes, a replicated one's too (its
-    cotangent placed back so, `_per_shard`); None where no Explicit axis types it (an Auto mesh's, which the
+    cotangent placed so, `read_reverse`); None where no Explicit axis types it (an Auto mesh's, which the
     partitioner places)."""
     sharding = jax.typeof(operand).sharding
     if not isinstance(sharding, jax.sharding.NamedSharding) or not sharding.mesh.explicit_axes:
