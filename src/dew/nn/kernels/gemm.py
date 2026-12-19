@@ -2175,7 +2175,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     `gather`: a gathered product's tokens, `lhs` then the tokens, and a scattered product's cotangent).
     Stored through `epilogue` beside `epilogue_sides` in `out_dtype` where given (`_matrix_hooked`'s), else
     in the matrix's dtype. A matrix its groups share (`shares_matrix`) its one sum over the routed rows
-    (`routed_group`), its rows formed by their groups' prologue first, never a gradient a group."""
+    (`routed_group`), never a gradient a group, a prologue reading its groups' sides formed first."""
     from dew.nn.kernels.gemm_route import _prologue_keeps_launch
 
     tables = plain['tables']
@@ -2184,7 +2184,9 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
                'epilogue_sides': epilogue_sides,
                'out_dtype': matrix.dtype if out_dtype is None else out_dtype}
     sizes, shared = _gradient_sizes(matrix, group_sizes, plain)
-    if work is None and (prologue is None or (not shared and _prologue_keeps_launch(
+    # A shared matrix's one group reads no group's side: a prologue of any its rows are formed first.
+    by_group = shared and any(GROUPS in axes for axes in prologue_axes)
+    if work is None and (prologue is None or (not by_group and _prologue_keeps_launch(
             lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
             options))):
         gradient = _gemm_t(lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes,
@@ -2462,7 +2464,13 @@ def _grouped(lhs, rhs, paired, group_sizes, layer=None) -> tuple:
     first group reads, None for the first: a stack's at `layer` (`gemm`) the layer's first, its stored groups
     a layer apart; a layer of one matrix its groups share the layer's matrix itself (`_shared_layer`). Spread
     over every layer's groups, a launch tiled the stack's, most empty: Qwen3-30B-A3B's 128 experts over 8
-    layers on an H100 took a decode step longer over 1024 groups than summing offsets."""
+    layers on an H100 took a decode step longer over 1024 groups than summing offsets. Refused where a
+    layer's (or the bank's) matrices are neither one a group nor one its groups share, as XLA's product is."""
+    if group_sizes is not None:
+        held = rhs.shape[1] if layer is not None else grouped_shape(rhs.shape)[0]
+        if held != group_sizes.shape[0] and not shares_matrix(held, group_sizes.shape[0]):
+            raise ValueError(f"a grouped call of {group_sizes.shape[0]} groups reads a matrix a group or one "
+                             f"they share, not {held}")
     rhs, paired, layer = _shared_layer(rhs, paired, group_sizes, layer)
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
     stored = 1 if group_sizes is None else rhs.shape[1]

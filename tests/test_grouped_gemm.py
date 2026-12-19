@@ -278,6 +278,51 @@ def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_
     assert any(len(call.get("beside") or ()) == 1 for call in gradients), launched  # both cotangents at once
 
 
+@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+def test_a_grouped_call_of_a_bank_neither_a_matrix_a_group_nor_shared_is_refused(kernel):
+    """A grouped call of three groups over a bank of two matrices or of four, or a stack's layer of two, is
+    refused on every route before any launch reads it (`gemm._grouped`: a matrix a group, or one they share);
+    one matrix is the groups' shared one (row 17847)."""
+    sizes = np.asarray([2, 3, 3], np.int32)
+    rows = jax.ShapeDtypeStruct((8, 16), jnp.bfloat16)
+    for bank, layer in (((2, 16, 32), None), ((4, 16, 32), None), ((2, 2, 16, 32), 0)):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel), pytest.raises(
+                ValueError, match="a matrix a group or one they share"):
+            jax.eval_shape(lambda x, w, layer=layer: gemm.gemm(
+                x, w, sizes, layer=None if layer is None else jnp.int32(layer), out_dtype=jnp.bfloat16),
+                rows, jax.ShapeDtypeStruct(bank, jnp.bfloat16))
+
+
+def test_a_shared_matrixs_kernel_gradient_keeps_a_prologue_of_rows_on_its_launch():
+    """A grouped call of three groups sharing one matrix (`shares_matrix`) whose rows a prologue forms from
+    sides of rows and depths alone (a SwiGLU of the gate's and up's products, a gated MLP's down projection),
+    its gradient one column tile on an H100 (`_prologue_keeps_launch`'s fused geometry): the kernel gradient
+    one launch over the routed group taking the prologue, the rows formed in it rather than in XLA first; a
+    group's side (none here) alone would ask them formed (row 17847)."""
+    rows, depth, width = 1024, 512, 64
+    sizes = np.asarray([256, 256, 512], np.int32)
+
+    def gated(gate, up):
+        return jax.nn.silu(gate) * up
+
+    def stepped(gate, up, matrix, cotangent):
+        def call(gate, up, matrix):
+            with generation.chosen(grouped_matmul="mosaic"):
+                return gemm.gemm(gate, matrix, sizes, prologue=Hook(gated, (Side(up, ("rows", "depth")),)),
+                                 out_dtype=jnp.bfloat16)
+        out, pull = jax.vjp(call, gate, up, matrix)
+        return out, *pull(cotangent)
+
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    with generation.assumed("sm90"), tuning.seen() as launched:
+        jax.eval_shape(stepped, bf16((rows, depth)), bf16((rows, depth)), bf16((1, depth, width)),
+                       bf16((rows, width)))
+    gradients = [each.arguments.arguments for each in launched
+                 if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert gradients and all(call["sizes"].shape == (1,) for call in gradients), launched
+    assert all(call["hooks"].prologue is not None for call in gradients), launched
+
+
 def test_a_grouped_derivation_weighs_each_tile_once_a_call():
     """A call's derivations weigh each tile once however many of them ask (its filling areas', its program
     counts', its splits': a cold hybrid step's 448 grouped derivations weighed 64,000 tiles, 45 s of its

@@ -77,7 +77,6 @@ from dew.nn.kernels.templates.gemm import (
     row_tiles,
     rows_extended,
     scattered,
-    shares_matrix,
     sides_extended,
     step_scales as scales_of,
 )
@@ -229,7 +228,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                         hooked=(prologue, epilogue, paired), depth=k2, width=n)
     packed_flag = scales if scales is not None else packed_format
     _gmm_shape_refused(lhs, rhs, tiles, (rows, k, matrices, k2, n), interpret, dtype=dtype, columns=block_n,
-                       dense=dense, first=first, paired=paired, groups=g, transpose_rhs=transpose_rhs,
+                       dense=dense, first=first, paired=paired, transpose_rhs=transpose_rhs,
                        transpose_lhs=transpose_lhs, exact_sums=exact_sums, ranges=ranges,
                        parts=(prologue, packed_flag, step_scales, mx_scales, gather, scatter))
     epilogue, epilogue_axes, epilogue_operands = _joined(
@@ -1647,8 +1646,8 @@ def _pair_refused(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, e
 
 
 def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dtype, columns: int,
-                       dense: bool, first, paired, groups: int, transpose_rhs: bool, transpose_lhs: bool,
-                       exact_sums: bool, parts: tuple, ranges: int = 1) -> None:
+                       dense: bool, first, paired, transpose_rhs: bool, transpose_lhs: bool, exact_sums: bool,
+                       parts: tuple, ranges: int = 1) -> None:
     """Dew: `gmm`'s refusals of its call's shape at `tiles` (`_gmm_refused`, its last step and column tile
     partial where `partial_runs`), of a cooperative pair (`_pair_refused`), of its tables
     (`_tables_refused`); `parts` the call's prologue, packed matrix's scales, step and block scales, gather
@@ -1661,7 +1660,7 @@ def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dty
                    tiles.splits > 1 or None)
     family = family_of(tiles, dtype)
     plain = all(each is None for each in (scales, step_scales, mx_scales))
-    _gmm_refused(rhs, tiles, extents, columns=columns, dense=dense, first=first, paired=paired, groups=groups,
+    _gmm_refused(rhs, tiles, extents, columns=columns, dense=dense, first=first, paired=paired,
                  partial=partial_runs(tiles, dtype, interpret, transpose_rhs=transpose_rhs, plain=plain,
                                       gathered=gather is not None, scattered=scatter is not None))
     # A pair takes an MX product's block scales (`mosaic_sm100.PairedScaleRing`), no other scales.
@@ -1671,12 +1670,10 @@ def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dty
 
 
 def _gmm_refused(rhs, tiles: Tiles, extents: tuple, *, columns: int, dense: bool, first, paired,
-                 groups: int | None = None, partial: tuple[bool, bool] = (False, False)) -> None:
+                 partial: tuple[bool, bool] = (False, False)) -> None:
     """Dew: `gmm`'s refusal of a call its launch does not take: a dense product of several matrices, a stack
     read from its first matrix but a grouped product's (a pair's second stack read alike: each matrix stream
-    reads its tile's `TileGroup.matrix`, the stack's from `first`), a bank of `groups` groups holding neither
-    a matrix a group nor one they share (`shares_matrix`; XLA's product refuses it alike), a paired matrix not
-    its product's shape,
+    reads its tile's `TileGroup.matrix`, the stack's from `first`), a paired matrix not its product's shape,
     or extents (`rows`, `depth`, `matrices`, the matrix's depth, `width`) its tile's step and `columns`
     (`tile_columns`) do not divide but where its last step and column tile run `partial` (`partial_runs`), no
     deeper or wider than the call."""
@@ -1685,10 +1682,6 @@ def _gmm_refused(rhs, tiles: Tiles, extents: tuple, *, columns: int, dense: bool
         raise ValueError("a dense product takes one matrix")
     if first is not None and dense:
         raise ValueError("a stack read from its first matrix is a grouped product's")
-    if (not dense and first is None and groups is not None and matrices < groups
-            and not shares_matrix(matrices, groups)):
-        raise ValueError(f"a bank of {matrices} matrices holds neither one a group of {groups} nor one they "
-                         "share")
     if paired is not None and paired.shape != rhs.shape:
         raise ValueError(f"a paired matrix {paired.shape} is not its product's {rhs.shape}")
     depth = k % tiles.block_k == 0 or (partial[0] and tiles.block_k <= k)
