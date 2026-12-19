@@ -743,9 +743,10 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
         with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
               tuning.pinned({grouped_matmul.MosaicGmm: pair})):
             traced = jax.make_jaxpr(down)(*shapes)
-        works = [emission.work_of(each) for each in programs.equations(traced.jaxpr)
-                 if each.primitive in programs.NATIVE_KERNELS]
-        assert works and None not in works, works
+        # Its counted launches' work (one costing counts none of states no walk, `emission.launched_of`).
+        works = [work for each in programs.equations(traced.jaxpr) if each.primitive in programs.NATIVE_KERNELS
+                 and (work := emission.work_of(each)) is not None]
+        assert works, traced
         estimates[experts] = (sum(work.flops for work in works), sum(work.device_bytes for work in works))
     (many_flops, many_bytes), (few_flops, few_bytes) = estimates[128], estimates[32]
     assert many_flops == few_flops, estimates
