@@ -787,6 +787,23 @@ its winner is not its kind's route (`grouped_matmul.DECLARED`), its kind's other
 (`grouped_matmul.GroupedCase.cell`); every other product its kind's."""
 
 
+CAST_F32_TO_BF16 = Epilogue(lambda _, acc: acc.astype(jnp.bfloat16))
+"""A fused FP32-accumulated kernel gradient rounded to BF16 (`acc.astype(bf16)` stored as `bfloat16`)."""
+
+CAST_BF16_TO_F32 = Epilogue(lambda _, acc: acc.astype(jnp.bfloat16).astype(jnp.float32))
+"""A BF16 kernel gradient widened to an FP32 master gradient (`_matrix_hooked` on `w_f32.astype(bf16)`)."""
+
+NARROW_TGMM_CELLS: tuple[tuple[str, Timed], ...] = (
+    ('sm103', Timed(frozenset(((4, 8192),)), 32768, 32768, stored='bfloat16')),
+    ('sm103', Timed(frozenset(((4, 8192),)), 32768, 32768, stored='bfloat16', epilogue=CAST_F32_TO_BF16)),
+    ('sm103', Timed(frozenset(((8192, 4),)), 32768, 32768, stored='float32')),
+    ('sm103', Timed(frozenset(((8192, 4),)), 32768, 32768, stored='float32', epilogue=CAST_BF16_TO_F32)),
+)
+"""Measured padded narrow dense kernel-gradient cells where B300 (`sm103`) CUPTI receipts showed unpadded
+XLA/cuBLAS faster than the padded Mosaic launch (`grouped_matmul._preferred_grouped`, row 17916): each cell
+is qualified by exact output dtype (`stored`) and consumer form (`epilogue`, bare vs `CAST_BF16_TO_F32`)."""
+
+
 class PackedRows(enum.Enum):
     """An NVFP4 call's size as its receipts measure it (`gemm.PackedCase.cell`): decode-sized (at most
     `NVFP4_DECODE_ROWS` rows, the packed matrix's bytes its time) or a prefill."""
