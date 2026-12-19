@@ -315,12 +315,63 @@ def _assert_shards_workflow_wiring(workflow: dict) -> str:
     return next(s for s in plan_job["steps"] if s.get("id") == "rust")["run"]
 
 
+def _assert_shards_plan_aborts(
+    plan_script: str, repo: Path, tmp_path: Path, plan_env: dict[str, str],
+    cargo_log: Path, real_entry: Path, real_receipt: Path, stale_dir: Path,
+) -> None:
+    """Verify `shards-plan` failure modes: verified receipt match aborts on loader error without rebuilding,
+    same-key 0-byte warm entry overwritten by fresh bad build exits after 1 build without retrying, and
+    producer failure aborts immediately without emitting `artifact=true`."""
+    import hashlib
+
+    # Verified cached bytes matching publisher receipt fail to load -> 0 rebuilds, both entries preserved.
+    real_entry.write_bytes(b"verified-unimportable")
+    real_receipt.write_text(hashlib.sha256(b"verified-unimportable").hexdigest() + "\n")
+    (repo / "src/_rime.abi3.so").unlink()
+    loader_out, loader_tmp = tmp_path / "plan-gh-out-loader", tmp_path / "runner-tmp-loader"
+    loader_out.write_text("")
+    loader_tmp.mkdir()
+    cargo_log.write_text("")
+    loader_fail = subprocess.run(
+        ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
+        env={**plan_env, "RUNNER_TEMP": str(loader_tmp), "GITHUB_OUTPUT": str(loader_out)},
+    )
+    assert loader_fail.returncode != 0 and loader_out.read_text() == ""
+    assert cargo_log.read_text() == ""
+    assert real_entry.read_bytes() == b"verified-unimportable"
+    assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
+
+    # Same-key 0-byte warm entry overwritten by fresh bad build -> 1 build only (zero retry).
+    bad_out, bad_tmp = tmp_path / "plan-gh-out-bad", tmp_path / "runner-tmp-bad"
+    bad_out.write_text("")
+    bad_tmp.mkdir()
+    real_entry.write_bytes(b"")
+    cargo_log.write_text("")
+    bad_plan = subprocess.run(
+        ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
+        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
+             "BAD_ELF": "1", "CARGO_TAG": "bad build"},
+    )
+    assert bad_plan.returncode != 0 and bad_out.read_text() == ""
+    assert cargo_log.read_text().splitlines() == ["bad build"]
+    assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
+
+    # Producer exit failure (even after writing valid `src/_rime.abi3.so`) aborts immediately.
+    real_entry.unlink()
+    bad_prod = subprocess.run(
+        ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
+        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
+             "FAIL_AFTER_DEST": str(repo / "src/_rime.abi3.so")},
+    )
+    assert bad_prod.returncode != 0 and bad_out.read_text() == ""
+
+
 def _assert_shards_plan_handoff(
     workflow: dict, tmp_path: Path, real_so: Path,
 ) -> tuple[Path, Path, Path, dict[str, str], str, str, str]:
     """Execute the real `shards-plan` Rust-build step from `train-gha.yml`: warm corrupt cache is detected
     via `_rime` import, rebuilt once, staged with exact key (excluding stale keys), and emits `artifact=true`;
-    an unusable build fails closed without writing `artifact=true` (row 17986)."""
+    verified receipt loader failures and unusable builds fail closed."""
     plan_script = _assert_shards_workflow_wiring(workflow)
     orig_toolchain = (
         'echo "${CARGO_TAG:-cargo ran}" >> "$CARGO_LOG"\n'
@@ -371,47 +422,30 @@ def _assert_shards_plan_handoff(
         "HOME": str(plan_home), "PATH": f"{py_bin}:{os.environ['PATH']}",
         "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), "CARGO_LOG": str(cargo_log),
     }
-    subprocess.run(["sh", "tools/build_rust.sh"], cwd=repo, env=plan_env, check=True)
+    warm_script = next(
+        s for s in workflow["jobs"]["warm-cache"]["steps"] if s.get("name") == "Build rust/'s extension"
+    )["run"]
+    subprocess.run(["bash", "-c", warm_script], cwd=repo, env=plan_env, check=True)
     real_key = next((plan_home / ".cache/dew/rust-artifacts").glob("*/_rime.abi3.so")).parent.name
-    (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").write_bytes(b"corrupt-cache")
+    real_entry = plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so"
+    real_receipt = real_entry.with_name("_rime.abi3.so.sha256")
+    assert real_receipt.is_file() and len(real_receipt.read_text().strip()) == 64
     stale_dir = plan_home / ".cache/dew/rust-artifacts" / ("f" * 32)
     stale_dir.mkdir(parents=True)
     (stale_dir / "_rime.abi3.so").write_bytes(b"stale-entry")
+    real_entry.write_bytes(b"corrupt-cache")
     (repo / "src/_rime.abi3.so").unlink()
     cargo_log.write_text("")
-
     subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
     assert "artifact=true" in gh_out.read_text().splitlines()
     assert cargo_log.read_text().splitlines() == ["cargo ran"]
     assert [p.name for p in (runner_tmp / "rust-handoff/prebuilt").iterdir()] == [real_key]
     assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
-    # Row 17994: only the proven-bad keyed entry was invalidated; unrelated cache entries stay intact.
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
-    # Same-key 0-byte warm entry overwritten by a fresh bad build (keeping `tools/rust_toolchain.sh`
-    # untouched so the extension key stays strictly `real_key`) must NOT trigger a second compile
-    # (exact pre-build SHA-256 differs from post-build output; row 17994), and unrelated cache stays intact.
-    bad_out, bad_tmp = tmp_path / "plan-gh-out-bad", tmp_path / "runner-tmp-bad"
-    bad_out.write_text("")
-    bad_tmp.mkdir()
-    (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").write_bytes(b"")
-    cargo_log.write_text("")
-    bad_plan = subprocess.run(
-        ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
-        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
-             "BAD_ELF": "1", "CARGO_TAG": "bad build"},
+    _assert_shards_plan_aborts(
+        plan_script, repo, tmp_path, plan_env, cargo_log, real_entry, real_receipt, stale_dir,
     )
-    assert bad_plan.returncode != 0 and bad_out.read_text() == ""
-    assert cargo_log.read_text().splitlines() == ["bad build"]
-    assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
-    # A producer exit failure (even after writing a valid `src/_rime.abi3.so`) must abort immediately.
-    (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").unlink()
-    bad_prod = subprocess.run(
-        ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
-        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
-             "FAIL_AFTER_DEST": str(repo / "src/_rime.abi3.so")},
-    )
-    assert bad_prod.returncode != 0 and bad_out.read_text() == ""
     return repo, runner_tmp, cargo_log, plan_env, plan_script, orig_toolchain, real_key
 
 
@@ -701,7 +735,7 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
     subprocess.run(["bash", "-c", key_script], cwd=root, check=True,
                    env={**os.environ, "GITHUB_OUTPUT": str(gh_out)})
     expected_digest = gates.rust_inputs.extension_digest(root).hex()
-    assert gh_out.read_text().strip() == f"key=rust-v2-Linux-{expected_digest}"
+    assert gh_out.read_text().strip() == f"key=rust-v3-Linux-{expected_digest}"
 
     legacy_root = tmp_path / "legacy-pre-helper"
     laid(legacy_root, {"rust/Cargo.toml": "[workspace]\n", "tools/build_rust.sh": "#!/bin/sh\n"})

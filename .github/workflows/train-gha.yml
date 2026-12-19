@@ -151,7 +151,7 @@ jobs:
           if [ -e tools/rust_inputs.py ] || [ -L tools/rust_inputs.py ]; then
             digest=$(python3 tools/rust_inputs.py extension-digest)
             [ -n "$digest" ]
-            echo "key=rust-v2-${{ runner.os }}-$digest" >> "$GITHUB_OUTPUT"
+            echo "key=rust-v3-${{ runner.os }}-$digest" >> "$GITHUB_OUTPUT"
           fi
       - id: restore-rust
         if: steps.rust-key.outputs.key != ''
@@ -163,7 +163,22 @@ jobs:
       - name: Build rust/'s extension
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         shell: bash
-        run: sh tools/build_rust.sh
+        run: |
+          set -euo pipefail
+          cache_root="$HOME/.cache/dew/rust-artifacts"
+          warm_prebuilt="$RUNNER_TEMP/warm-rust-prebuilt"
+          rm -rf "$warm_prebuilt"
+          mkdir -p "$warm_prebuilt"
+          DEW_RUST_PREBUILT="$warm_prebuilt" sh tools/build_rust.sh
+          [ -s src/_rime.abi3.so ] && python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("_rime", "src/_rime.abi3.so"); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)'
+          built_prebuilt=$(find "$warm_prebuilt" -mindepth 2 -maxdepth 2 -type f -name '_rime.abi3.so' | head -n 1 || true)
+          [ -n "$built_prebuilt" ] || { echo "warm-cache: missing prebuilt extension" >&2; exit 1; }
+          built_key=$(basename "$(dirname "$built_prebuilt")")
+          cached_entry="$cache_root/$built_key/_rime.abi3.so"
+          mkdir -p "$(dirname "$cached_entry")"
+          cp -f "$built_prebuilt" "$cached_entry"
+          sha256sum "$cached_entry" | awk '{print $1}' > "$cached_entry.sha256"
+          rm -rf "$cache_root/.tmp" "$warm_prebuilt"
       - uses: actions/cache/save@v4
         if: steps.rust-key.outputs.key != '' && steps.restore-rust.outputs.cache-hit != 'true'
         with: *rust-artifacts
@@ -627,9 +642,16 @@ jobs:
             built_key=${built_prebuilt:+$(basename "$(dirname "$built_prebuilt")")}
             cached_entry=${built_key:+$cache_root/$built_key/_rime.abi3.so}
             built_sha=$([ -f src/_rime.abi3.so ] && sha256sum src/_rime.abi3.so | awk '{print $1}' || true)
-            # Invalidate ONLY a proven-bad pre-existing cached entry whose exact SHA-256 was served
-            # unchanged (never retry after a fresh build overwrote a 0-byte/stale path; row 17994).
+            # Invalidate ONLY a cached entry proven corrupt or unverified against the publisher's SHA-256
+            # receipt. If the cached bytes match the publisher's receipt, report the runner loader error
+            # directly without deleting the cache or rebuilding (row 18003).
             if [ -n "$cached_entry" ] && [ -n "$built_sha" ] && printf '%s\n' "$before_hashes" | grep -Fxq "${built_sha}  ${cached_entry}"; then
+              receipt="$cached_entry.sha256"
+              receipt_sha=$([ -f "$receipt" ] && tr -dc '0-9a-fA-F' < "$receipt" || true)
+              if [ -n "$receipt_sha" ] && [ "$built_sha" = "$receipt_sha" ]; then
+                echo "shards-plan: verified cached extension $cached_entry failed to import (loader error)" >&2
+                exit 1
+              fi
               rm -rf "$(dirname "$cached_entry")" src/_rime.abi3.so "$handoff"
               mkdir -p "$handoff/prebuilt"
               DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
