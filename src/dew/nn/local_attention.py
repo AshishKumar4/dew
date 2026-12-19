@@ -286,8 +286,7 @@ def _local_over_sequence(kernel, query, key, value, shards: int, *, window, chun
     placed = explicit_spec(query)
     if placed is not None:
         split = jax.sharding.NamedSharding(
-            placed.mesh, jax.sharding.PartitionSpec(*spec_partitions(placed.spec, query.ndim)[:2])
-        )
+            placed.mesh, jax.sharding.PartitionSpec(*spec_partitions(placed.spec, 2)[:2]))
         fields = {name: jax.sharding.reshard(field, split) for name, field in fields.items()}
     specs = [query_split(("activation_batch", "activation_length"), field, queries, query.shape)
              for field in fields.values()]

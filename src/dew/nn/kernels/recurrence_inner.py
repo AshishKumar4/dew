@@ -956,15 +956,19 @@ def placed_alike(affine, *operands):
     a head-split affine placed."""
     placed = next(filter(None, map(sharding.explicit_spec, operands)), None)
     if placed is not None:
-        mesh, rows, heads = placed.mesh, *placed.spec[:2]
+        mesh = placed.mesh
+        rows, heads = sharding.spec_partitions(placed.spec, 2)[:2]
     else:
         split = next(filter(None, map(sharding.explicit_spec, affine)), None)
         if split is None:
             return affine, operands
-        mesh, rows, heads = split.mesh, None, split.spec[0]
+        mesh, rows, heads = split.mesh, None, sharding.spec_partitions(split.spec, 1)[0]
 
     def placed_as(x, *axes):
-        spec = jax.sharding.PartitionSpec(*axes, *(None,) * (x.ndim - len(axes)))
+        partitions = (*axes, *(None,) * (x.ndim - len(axes)))
+        own = sharding.explicit_placement(jax.typeof(x))
+        spec = (jax.sharding.PartitionSpec(*partitions) if own is None
+                else sharding.with_partitions(own.spec, partitions))
         return jax.sharding.reshard(x, jax.sharding.NamedSharding(mesh, spec))
     return tuple(placed_as(x, heads) for x in affine), tuple(placed_as(x, rows, heads) for x in operands)
 

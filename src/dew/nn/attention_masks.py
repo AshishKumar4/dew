@@ -307,28 +307,28 @@ def whole_beside[T](query: jax.Array, operands: T) -> T:
     split over it on both free dimensions would place the result on it twice, which no sharding holds. The
     attention itself exchanges its sequence's shards (`sequence_parallel_attention`); `operands` as they lie
     where no Explicit axis splits the queries' sequence."""
-    from dew.mesh import explicit_placement
-    from dew.nn.sharding import explicit_spec, spec_partitions
+    from dew.nn.sharding import explicit_placement, explicit_spec, spec_partitions, with_partitions
 
     placed = explicit_spec(query)
-    splitting = (
-        set()
-        if placed is None
-        else set(mesh_axes(spec_partitions(placed.spec, query.ndim)[-3])) & set(placed.mesh.explicit_axes)
-    )
+    if placed is None:
+        return operands
+    q_parts = spec_partitions(placed.spec, query.ndim)
+    splitting = set(mesh_axes(q_parts[-3])) & set(placed.mesh.explicit_axes)
 
     def kept(part):
         names = tuple(axis for axis in mesh_axes(part) if axis not in splitting)
         return names or None
 
     def whole(x):
-        held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
-        if held is None:
+        held = explicit_spec(x) if isinstance(x, jax.Array) else None
+        raw = explicit_placement(jax.typeof(x)) if held is not None else None
+        if held is None or raw is None:
             return x
-        held_parts = spec_partitions(held.spec, x.ndim)
-        if not any(splitting & set(mesh_axes(part)) for part in held_parts):
+        parts = spec_partitions(raw.spec)
+        if not any(splitting & set(mesh_axes(part)) for part in parts):
             return x
-        return jax.sharding.reshard(x, held.spec.update(partitions=tuple(map(kept, held_parts))))
+        return jax.sharding.reshard(
+            x, jax.sharding.NamedSharding(raw.mesh, with_partitions(raw.spec, tuple(map(kept, parts)))))
 
     return jax.tree.map(whole, operands) if splitting else operands
 

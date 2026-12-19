@@ -179,13 +179,12 @@ def _row_split(x) -> MeshAxes | None:
         placed = explicit_spec(x)
         if placed is None:
             return None
-        entries = spec_partitions(placed.spec, x.ndim)
-        if any(entry is not None for entry in entries[1:]):
+        parts = spec_partitions(placed.spec, x.ndim)
+        if any(entry is not None for entry in parts[1:]):
             return None
-        rows = entries[0]
+        rows = parts[0]
         return rows if rows is not None and automatic <= set(mesh_axes(rows)) else None
-    residual, hidden = (spec_partitions(logical_spec(axes, x.shape), x.ndim)
-                        for axes in (RESIDUAL, MLP_HIDDEN))
+    residual, hidden = (tuple(logical_spec(axes, x.shape)) for axes in (RESIDUAL, MLP_HIDDEN))
     if any(entry is not None for spec in (residual, hidden) for entry in spec[1:]):
         return None
     rows = residual[0] if residual else None

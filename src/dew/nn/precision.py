@@ -345,9 +345,9 @@ def _spread(value, shape, out_sharding):
     axes = tuple(axis for axis, (size, total) in enumerate(zip(value.shape, shape, strict=True))
                  if size == 1 and total != 1)
     placed = explicit_spec(value)
+    parts = () if placed is None else spec_partitions(placed.spec, value.ndim)
     if (_cache.INLINE_DEFAULT.value or not axes
-            or (placed is not None and any(spec_partitions(placed.spec, value.ndim)[axis] is not None
-                                           for axis in axes))
+            or (placed is not None and any(parts[axis] is not None for axis in axes))
             or not _float32_products(value)):
         return broadcast(value)
     kept = tuple(axis for axis in range(len(shape)) if axis not in axes)
