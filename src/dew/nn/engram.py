@@ -40,14 +40,16 @@ import dataclasses
 import functools
 from typing import ClassVar
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_places, valid_order
+from dew.mesh import inferred_like
 from dew.nn.activations import logistic
-from dew.nn.blocks import TokenEmbedding
+from dew.nn.blocks import TokenEmbedding, table_rows
 from dew.nn.dense import Dense
 
 from .flops import conv_flops, projection_flops
@@ -57,7 +59,7 @@ from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv,
 from .norms import RMSNorm
 from .precision import at_least_fp32, float32_dot_general, rms_statistics
 from .scatter import gather_positions, token_placed
-from .sharding import RESIDUAL, declared, rows_like, whole_along
+from .sharding import RESIDUAL, declared, rows_like, rows_taken, whole_along
 
 __all__ = ["Engram", "PLELayer", "compressed_token_map"]
 
@@ -275,15 +277,16 @@ def _lookback(compressed, valid, positions, size: int, history=None, stop=None, 
     """
     batch = compressed.shape[0]
     laid = jnp.asarray(compressed)
-    if history is None:
-        history = rows_like(jnp.full((batch, size - 1), _DEAD, jnp.int32), laid)
     # The valid tokens packed to the front, after the history they follow: the row read whole where an
     # Explicit axis splits it, every gather of it along the whole row, a shared `[S]` vector of positions
     # along its one axis, and each token's ids laid back as its row lies (`token_placed`, row 17787).
     compressed, valid = whole_along(laid, 1), whole_along(jnp.asarray(valid), 1)
     positions = whole_along(positions, positions.ndim - 1)
     order, _ = valid_order(valid)
-    packed = jnp.concatenate([history, gather_positions(jnp.where(valid, compressed, _DEAD), order)], axis=1)
+    gathered = gather_positions(jnp.where(valid, compressed, _DEAD), order)
+    if history is None:
+        history = jnp.full((batch, size - 1), _DEAD, jnp.int32)
+    packed = jnp.concatenate([rows_like(history, gathered), gathered], axis=1)
     rank = prefix_sum(valid, dtype=jnp.int32) - 1 + (size - 1)
     shifts = jnp.arange(size)
     at = rank[..., None] - shifts
@@ -305,15 +308,25 @@ def _forked_lookback(compressed, laid: Coordinates, forks: Forks, size: int, his
     `size - 1` predecessors in its chain, its document's real tokens before it, then its ancestors' last
     (`fork_histories`, the history `forked_conv` reads), a root's the row's start's: `history` `[B, size -
     1]` (a cached call's, which the call leaves as it was) or none. Returns `([B, S, size] ids, [B, S, size]
-    blocked)`; a padded slot's are blocked."""
+    blocked)`; a padded slot's are blocked. Its documents' histories scatter and gather along the row by its
+    documents' tables, which no Explicit placement of a split row takes: an Explicit axis splitting any of
+    its arrays leaves the call to the partitioner, its results placed as `compressed` lies (`inferred_like`,
+    as `forked_conv`)."""
+    compressed = jnp.asarray(compressed)
+    lookback = functools.partial(_forked_lookback_body, size=size)
+    return inferred_like(lookback, compressed, *jax.tree.leaves((laid, forks, history, stop)))(
+        compressed, laid, forks, history, stop)
+
+
+def _forked_lookback_body(compressed, laid: Coordinates, forks: Forks, history, stop, *, size: int):
     batch = compressed.shape[0]
     segments = jnp.asarray(laid.segments, jnp.int32)
     real = (jnp.ones(segments.shape, bool) if laid.valid is None
             else jnp.asarray(laid.valid, bool)) & (segments > 0)
     # The real tokens gathered to the front, each document's a run (`forked_conv`'s order).
     rank, source = _stream_order(real)
-    compact = jnp.take_along_axis(compressed, source, axis=1, mode='fill', fill_value=_DEAD)
-    documents = jnp.take_along_axis(segments, source, axis=1, mode='fill', fill_value=0)
+    compact = gather_positions(compressed, source, fill=_DEAD)
+    documents = gather_positions(segments, source, fill=0)
     start = (jnp.full((batch, size - 1), _DEAD, jnp.int32) if history is None else history)[..., None]
     held = fork_histories(compact[..., None], documents, documents > 0, forks, size - 1, start)[..., 0]
     parents = jnp.asarray(forks.parents, jnp.int32)
@@ -335,8 +348,8 @@ def _forked_lookback(compressed, laid: Coordinates, forks: Forks, size: int, his
     if stop is not None:
         dead = dead | ((ids == stop) & (shifts > 0))
     blocked = jnp.cumsum(dead, axis=-1) > 0
-    back = jnp.maximum(rank, 0)[..., None]
-    ids, blocked = (jnp.take_along_axis(x, back, axis=1) for x in (ids, blocked))
+    back = jnp.maximum(rank, 0)
+    ids, blocked = (gather_positions(x, back) for x in (ids, blocked))
     return ids, blocked | ~real[..., None]
 
 
@@ -369,7 +382,7 @@ class EngramHashes(nn.Module):
         spec, vocab = self.spec, self.vocab_size
         table = self.variable('constants', 'token_map',
                               lambda: jnp.arange(vocab, dtype=jnp.int32) % spec.compressed_vocab_size).value
-        compressed = jnp.take(table, tokens, axis=0)
+        compressed = rows_taken(table, tokens)
         if media is not None and spec.media_stops:
             compressed = jnp.where(media, _DEAD, compressed)
         # The call's layout (`Coordinates`): its real tokens, and their places a decode's history reads.
@@ -465,9 +478,10 @@ class ShardedTable(nn.Module):
     features: int
 
     @nn.compact
-    def __call__(self, ids):
+    def __call__(self, ids, dtype: Dtype | None = None):
         table = Embedded(self.parts, self.rows // self.parts, self.features, name='embed')()
-        return jnp.take(table.reshape(self.rows, self.features), ids, axis=0)
+        flat = table.reshape(self.rows, self.features)
+        return table_rows(flat, ids, flat.dtype if dtype is None else dtype)
 
 
 class Embedded(nn.Module):
@@ -534,7 +548,7 @@ class PLELayer(nn.Module):
         token_mask, segments = tokens.valid, tokens.segments
         table = ShardedTable(self.parts, self.rows, self.head_dim, name='shards')
         dtype = streams.dtype if self.dtype is None else self.dtype
-        looked = table(hash_ids).astype(dtype).reshape(batch, length, -1)
+        looked = whole_along(table(hash_ids, dtype), -1, onto=-2).reshape(batch, length, -1)
         dense = functools.partial(Dense, use_bias=self.use_bias, dtype=self.dtype, precision=self.precision,
                                   dot_general=float32_dot_general)
         norm = functools.partial(RMSNorm, epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=dtype)
