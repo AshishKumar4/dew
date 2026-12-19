@@ -355,16 +355,17 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     Hopper forward's matrix or kernel gradient's cotangent in parts, `allocations.column_parts`), the widths
     its family stages at a narrower step besides (`Family.staged_column_unit`): a GH200's input gradient into
     2,560 columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile. A width an odd number of
-    the widest swizzle's rows, on a family whose products read registers (`Issuer.operands_in_registers`, its
-    blocks staged at the swizzle their width takes), the half swizzle's widths besides: every width the widest
-    swizzle divides it by is an odd number of its rows, so a tile two roles tall holds one swizzle's width at
-    most (gpt-oss's 2880, 45 of them: an A100's grouped forward at 64 x 160 ran faster than at 64 x 192 or 128
-    x 96). `halved`, the widths below the widest swizzle's alone, at the half swizzle's step: a gathered
-    product's pair where none of the widest swizzle's holds a tile (`derived`), its epilogue holding two
-    accumulators' read-outs beside each other (a fused gate and up's SwiGLU: 368 registers a thread at a
-    pair's 64 columns, past 255), so its CTAs walk the call's gathered rows halved rather than one CTA
-    alone (a B300's 256-expert MoE layer's gate and up, top-8 of 32768 tokens, 2048 -> 512: the pair's 32
-    columns priced 616 us, one CTA's 128 x 64 2035)."""
+    the widest swizzle's rows, the half swizzle's widths besides: every width the widest swizzle divides it
+    by is an odd number of its rows, so its widest-swizzle tiles are one swizzle's width at most where a
+    half swizzle's are wider (gpt-oss's 2880, 45 of them: an A100's grouped forward at 64 x 160 ran faster
+    than at 64 x 192 or 128 x 96; a B300's kernel gradient into 320 columns priced 221 us at 128 x 64 and
+    146.5 at 128 x 160, its last read-out chunk ragged, `stores.column_spans`, row 17930). `halved`, the
+    widths below the widest swizzle's alone, at the half swizzle's step: a gathered product's pair where none
+    of the widest swizzle's holds a tile (`derived`), its epilogue holding two accumulators' read-outs beside
+    each other (a fused gate and up's SwiGLU: 368 registers a thread at a pair's 64 columns, past 255), so
+    its CTAs walk the call's gathered rows halved rather than one CTA alone (a B300's 256-expert MoE layer's
+    gate and up, top-8 of 32768 tokens, 2048 -> 512: the pair's 32 columns priced 616 us, one CTA's 128 x 64
+    2035)."""
     widest = min(width, family.widest_product or width)
     unit = family.column_unit(dtype)
     swizzled = math.lcm(unit, swizzling.SWIZZLE_BYTES // jnp.dtype(dtype).itemsize)
@@ -376,7 +377,7 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     columns = ([block_n for block_n in range(widest - widest % swizzled, 0, -swizzled)
                 if width % block_n == 0]
                or [block_n for block_n in range(widest - widest % unit, 0, -unit) if width % block_n == 0])
-    odd = family.operands_in_registers and width % swizzled == 0 and width // swizzled % 2 == 1
+    odd = width % swizzled == 0 and width // swizzled % 2 == 1
     # A pair's block-scaled call stages narrower too: at 128 columns a CTA two accumulator turns of the pair's
     # 256 fill tensor memory before its scale rings (64 a CTA of an MXFP8 matrix's rows), which one turn
     # holds (`_turned`).

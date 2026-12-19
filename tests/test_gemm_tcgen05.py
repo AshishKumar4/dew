@@ -1297,6 +1297,65 @@ def _blockwise_scaled(depth: int = 7168):
                      jax.ShapeDtypeStruct((groups, depth // 128, width // 128), jnp.float32))
 
 
+def _ragged_gradient():
+    """A dense kernel gradient (1024 rows of 256 into 320, a narrow projection's: five 64-column swizzle rows)
+    at one CTA's 128 x 160 tile, its sums promoted a window at a time at the suite's highest precision
+    (`Tcgen05Rings._promoted`) and read out 64, 64 and 32 columns at a time (`stores.column_spans`): a tile
+    no whole number of read-out chunks wide (row 17930: every chunk read 64 columns, past its 160)."""
+    tile = tiling.Tiles(128, 160, 64, 3, 4, family="tcgen05")
+
+    def gradient(x, dy):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
+
+    return gradient, (jax.ShapeDtypeStruct((1024, 256), jnp.bfloat16),
+                      jax.ShapeDtypeStruct((1024, 320), jnp.bfloat16))
+
+
+def test_a_b300s_narrow_kernel_gradient_derives_a_tile_wider_than_its_widest_swizzles_rows_divide():
+    """A B300's dense kernel gradient into 320 columns (32768 rows of 8192, a narrow projection's: five
+    64-column rows of the widest swizzle, which divides it into none wider) derives a tile pricing under the
+    same tile 64 columns wide: the derivation weighs its half swizzle's widths too (`derivation.
+    _derived_columns`), a 160-column tile read out 64, 64 and 32 columns at a time (row 17930: 128 x 64
+    priced 221 us, 128 x 160 146.5)."""
+    def gradient(x, dy):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
+
+    shapes = tuple(jax.ShapeDtypeStruct((32768, width), jnp.bfloat16) for width in (8192, 320))
+    with generation.assumed("sm103"), tuning.seen() as seen:
+        target = generation.gpu_target()
+        jax.eval_shape(gradient, *shapes)
+        [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in seen
+                            if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+        narrow = dataclasses.replace(tile, block_n=64, staging=None)
+        seconds = op._walk_seconds(ba, tile, target), op._walk_seconds(ba, narrow, target)
+    assert seconds[0] < seconds[1], (tile, seconds)
+
+
+def _biased_gated(acc, bias, up):
+    """A column-local epilogue of a column vector and a tile beside the product: biased, then gated."""
+    return (acc + bias[None, :]) * up.astype(jnp.float32)
+
+
+def _ragged_product():
+    """A dense product (1024 rows of 256 into 320) at one CTA's 128 x 160 tile through a column-local
+    epilogue of a column bias and a gate tile (`_biased_gated`), read out 64, 64 and 32 columns at a time,
+    its side tiles staged a chunk at a time in two slots (`Tiles.side_slots`), each next chunk's copied as
+    the last one's is read out, the last chunk's 32 columns of them into its 64-column staging
+    (`mosaic_gpu._spanned`, row 17930's review: its last chunk's sides copied and handed 64 wide)."""
+    tile = tiling.Tiles(128, 160, 64, 3, 4, family="tcgen05", side_slots=2)
+
+    def product(x, w, bias, up):
+        hook = Hook(ColumnLocal(_biased_gated), (Side(bias, ("columns",)), Side(up, ("rows", "columns"))))
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32)
+
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+    return product, (bf16((1024, 256)), bf16((256, 320)), f32((320,)), bf16((1024, 320)))
+
+
 def _blockwise_gradient():
     """DeepSeek-V3's blockwise FP8 routed kernel gradient (`gemm.blockwise_fp8_kernel_gradient`: fp32 scales
     of 128-row steps of each operand's rows) of 8192 routed rows over eight experts of whole 128-row steps,
@@ -1375,6 +1434,8 @@ COMPILED = {
     "blockwise fp8 kernel gradient windows, B200": ("sm100", _blockwise_gradient),
     "blockwise fp8 kernel gradient windows, B300": ("sm103", _blockwise_gradient),
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
+    "a kernel gradient's ragged read-out, B300": ("sm103", _ragged_gradient),
+    "a product's ragged read-out of its chunked sides, B300": ("sm103", _ragged_product),
     "adapted read's shift of six sources, B300": ("sm103", lambda: _adapted_shift(6)),
     "adapted read's shift of six sources, its knots' tables held whole, B300": ("sm103",
                                                                                lambda: _packed_shift(6)),
