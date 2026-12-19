@@ -18,6 +18,7 @@ from .grouped_mosaic import (
     Extents,
     SpanWalks,
     _beside_widths,
+    _epilogue_sides,
     _Mosaic,
     _multiprocessors,
     _PaddedArgument,
@@ -349,7 +350,12 @@ class MosaicTgmm(_Mosaic):
         """The walk `tile` runs the call in (`pricing.tgmm_walk`), split or not, priced (`Walk.priced`): the
         call as a launch at `tile` runs it (`_aligned`), its depth and width padded to whole tiles (a 100-wide
         gradient's 128 columns), its output stored at the call's own dtype, a split's fp32 partials priced by
-        their passes (`SplitWalk.passes`), its balanced tail's saving the call's own (`_tail`)."""
+        their passes (`SplitWalk.passes`), its balanced tail's saving the call's own (`_tail`); its epilogue's
+        side operands' bytes an output element beside it (a momentum's fp32 tile, a column's vectors: read
+        whatever hides their latency), and each tile's wait on them, staged whole a share a tile
+        (`mosaic_tgmm._side_tiles`), where its family copies them as it finishes (`pricing.side_awaits`)."""
+        from dew._rime import facts as cost
+
         from .templates.gemm import mosaic_gpu, pricing
 
         tail = self._planned_tail(ba, tile, target)
@@ -368,14 +374,19 @@ class MosaicTgmm(_Mosaic):
         walk = pricing.tgmm_walk(tile, pricing.family_of(tile, jnp.bfloat16, target), rows=depth, width=width,
                                  depth=rows, called=rows, groups=groups, per=None if whole else groups,
                                  bounded=not (bool(ba.arguments.get('dense')) or whole_steps))
+        family = self.launch_family(ba, tile, target)
+        part = (tile.share, pricing.tile_columns(tile, family))
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
-                           stored=jnp.dtype(ba.arguments['out_dtype']).itemsize,
+                           stored=jnp.dtype(ba.arguments['out_dtype']).itemsize + cost.stored(
+                               *ba.arguments.get('epilogue_operands', ())) / max(groups * depth * width, 1),
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target),
                            serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=tail)
+                           else 0.0, tail=tail,
+                           awaited=pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
+                                                       turns=pricing.walk_turns(tile, family)))
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a

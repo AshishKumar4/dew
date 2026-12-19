@@ -84,6 +84,7 @@ from dew.nn.kernels.templates.gemm.allocations import (
     JOINED,
     MATRIX_TAIL,
     Allocations,
+    copied_early,
     formed_streams,
     gathered_streams,
     gmm_allocations,
@@ -491,30 +492,73 @@ def _persisted(tiles: Tiles) -> dict:
 
 
 class _SideAwaits:
-    """A gmm walk's epilogue side tiles copied before each tile's walk and awaited in its epilogue
-    (`Family.loading`), their latency under its products, where `early`: a family whose tiles finish one
-    after another (one accumulator turn) in the consumer that issues their products
-    (`Family.issues_in_consumers`), whose last tile's finish has read a consumer's staging before the next
-    tile's copies refill it; tcgen05's product warp issues its tiles apart from the epilogue that finishes
-    them, at one turn as at two, and a balanced tail's finish, which a fix-up may trace twice, loads its own,
-    so neither issues early. Each tile's await
-    passes from its `issue` to its `finish`: every family's walk traces a consumer's tile's finish right
-    after its issue (`persistent.consumed`), so the await a finish takes is its own tile's."""
+    """A walk's epilogue side tiles (a `gmm`'s or a `tgmm`'s) copied before each tile's products are awaited
+    and awaited as its epilogue reads them (`Family.loading`), their latency under its products, where
+    `early` (`allocations.copied_early`): staged whole (a tile's `columns` at once at its read-out `read`,
+    `allocations.side_columns`), in the role that finishes the tile, whose last tile's finish has read its
+    staging before the next tile's copies refill it. A family whose tiles finish one after another (one
+    accumulator turn) in the consumer that issues their products (`Family.issues_in_consumers`) issues them
+    ahead of its products; tcgen05's epilogue, whose product warp issues its tiles apart from it, issues them
+    before it awaits the tile's products (`persistent.PersistentWalk.finishing`: its walk awaits them), at
+    one turn as at two. A tile its program owns (`owned`) copies early: every tile of a walk with no balanced
+    tail, and of one with a tail the tiles of its whole waves and any tail tile one program walks whole
+    (`tail.Tail.segment`: its walkers `first` to `gathered`, one program); a tail tile several programs walk,
+    whose combiner is whichever arrives last, is loaded as it finishes by the one that combines it, at once
+    after the others' partials (`awaited`). Each tile's await passes from its `issue` to its `finish`: every
+    family's walk traces a consumer's tile's finish right after its issue (`persistent.consumed`), so the
+    await a finish takes is its own tile's."""
 
-    def __init__(self, family: mosaic.Family, sides: tuple, *, tailed: bool):
-        early = bool(sides) and not tailed and family.turns == 1 and family.issues_in_consumers
-        self.family, self.sides, self.early, self.waits = family, sides, early, []
+    def __init__(self, family: mosaic.Family, sides: tuple, columns: int, read: int | None, *,
+                 at: Callable[[tuple, jax.Array | int], tuple[dict, jax.Array | int]],
+                 walkers: Callable[[tuple], tuple[jax.Array, jax.Array]] | None = None):
+        staged = side_columns(family, columns, read, tuple(side_axes for _, side_axes, _, _ in sides))
+        early = bool(sides) and copied_early(family, whole=staged >= columns)
+        self.family, self.sides, self.early, self.at, self.walkers = family, sides, early, at, walkers
+        self.waits: list = []
 
-    def issue(self, tile, wg, *, active: bool, part, share_row, g) -> None:
-        """An active tile's side copies for consumer `wg`, issued now where `early`."""
-        if active and self.early:
-            origins, group = _side_origins(tile, part=part, share_row=share_row, g=g)
-            copies, held = _side_copies(self.sides, origins, group, wg)
-            self.waits.append(self.family.loading(copies, **held))
+    def owned(self, tile: tuple) -> tuple[jax.Array | bool, jax.Array | bool]:
+        """Whether `tile` one program walks, and whether several do (no `not`: a warp's lowering takes
+        none), from its walkers where its walk states them (`walkers`: a balanced tail's,
+        `tail.Tail.segment`'s first and exclusive end); a tile of a walk stating none its program's alone."""
+        if self.walkers is None:
+            return True, False
+        first, gathered = self.walkers(tile)
+        return gathered - first == 1, gathered - first > 1
 
-    def awaited(self, active: bool) -> Callable | None:
-        """The await an active tile's finish takes, its own tile's copies'; None where none were issued."""
-        return self.waits.pop() if active and self.waits else None
+    def issue(self, walk, wg, tile: tuple, *, active: bool) -> None:
+        """An active tile's side copies for consumer `wg` at its side tiles' origins and group (`at`),
+        issued now where `early`, the role walking it (`walk`, a `persistent.PersistentWalk`) finishes it,
+        and its program owns it (`owned`)."""
+        if active and self.early and walk.finishing:
+            copies, held = _side_copies(self.sides, *self.at(tile, wg), wg)
+            owned, shared = self.owned(tile)
+            self.waits.append((self.family.loading(copies, **held, issued=owned), owned, shared))
+
+    def awaited(self, active: bool) -> Callable[[Callable[[], None]], None] | None:
+        """How an active tile's finish takes its side tiles (`_finished`'s `awaited`): its own tile's copies
+        awaited where its program owns it, else loaded there (`late`); None where none were issued, the
+        finish loading them itself."""
+        if not (active and self.waits):
+            return None
+        wait, owned, shared = self.waits.pop()
+
+        def taken(late: Callable[[], None]) -> None:
+            if owned is True:
+                wait()
+                return
+            pl.when(owned)(wait)
+            pl.when(shared)(late)
+
+        return taken
+
+
+def _gmm_side_awaits(family: mosaic.Family, sides: tuple, tiles: Tiles, part: tuple, read: int | None, g: int,
+                     *, tailed: bool) -> _SideAwaits:
+    """A `gmm` walk's epilogue side tiles' copies (`_SideAwaits`), each at a consumer's share of its tile
+    (`_side_origins`), a balanced tail's tile's walkers its fifth entry's first two (`tail.Tail.segment`)."""
+    return _SideAwaits(family, sides, part[1], read, at=lambda tile, wg: _side_origins(
+        tile, part=part, share_row=tiles.share_row(wg), g=g),
+        walkers=(lambda tile: tile[4][:2]) if tailed else None)
 
 
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',
@@ -582,7 +626,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             held=prefetch_held(tiles, k, dtype, generation.gpu_target()), formed=tables[4])
         def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, windows, *, streams):
             sides = tuple(zip(side_gmems, epilogue_axes, side_smems, side_barriers, strict=True))
-            awaits = _SideAwaits(family, sides, tailed=tail is not None)
+            awaits = _gmm_side_awaits(family, sides, tiles, part, reading.columns, g, tailed=tail is not None)
             def issue(wg, tile, walk, *, active):
                 group, row_start, *_ = tile
                 if tail is not None and not active:
@@ -591,7 +635,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                 if active and not rewritten:
                     _fixed_loaded(family, prologue_gmems, prologue_axes, fixed, fixed_refs, fixed_barriers,
                                   wg=wg, rows=pl.ds(row_start, block_m))
-                awaits.issue(tile, wg, active=active, part=part, share_row=tiles.share_row(wg), g=g)
+                awaits.issue(walk, wg, tile, active=active)
                 step, prefetch = stepped_at(wg, tile, fixed_tiles=dict(zip(fixed, fixed_refs, strict=True)),
                     read_tiles=_reads(prologue_gmems, prologue_axes, read, group, g),
                     decoded=packing.decoding(decoded, tiles, wg, bool(interpret), weight_fmt=decode))
@@ -918,7 +962,8 @@ def _declared(lhs, rhs, gather, shape: tuple[int, int, int | None], splits: int,
 def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family, part: tuple, share_row,
                   m: int, g: int, dense: bool, row_tile: int, epilogue, o_gmems: tuple, sides: tuple,
                   partials, flags: tuple = (None, 1, 1, 1), whole: bool = False, reading=NO_READ_OUT,
-                  awaited: Callable | None = None, parts: tuple | None = None) -> None:
+                  awaited: Callable[[Callable[[], None]], None] | None = None,
+                  parts: tuple | None = None) -> None:
     """Dew: a consumer's share of a `gmm` tile stored (`_finished`) from its accumulators: at once, or,
     a balanced tail's tile (`partials`: its workspace and readiness flags), once its program's partial and
     the other programs' are added (`mosaic.Family.fixed_up`); with `flags` (`chained.flags_declared`'s, the
@@ -1048,7 +1093,7 @@ def _side_copies(sides: tuple, origins: dict, group, wg) -> tuple[list, dict]:
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
 
 
-def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict, object]:
+def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict, jax.Array]:
     """Dew: where a consumer's share of a `gmm` tile reads its side tiles (`_finished`'s `origins`) and the
     group a side operand by group is read at (`_side_group`)."""
     group, row_start, ni, *_ = tile
@@ -1058,7 +1103,8 @@ def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict,
 
 def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store, sides: tuple, origins: dict,
               group, place: tuple, nonfinite=None, reading=NO_READ_OUT, column_tile=0,
-              awaited: Callable | None = None, runs: int = 1, offset: tuple[int, int] | None = None,
+              awaited: Callable[[Callable[[], None]], None] | None = None, runs: int = 1,
+              offset: tuple[int, int] | None = None,
               seen: list | None = None) -> None:
     """Dew: a consumer's share of a `gmm` tile from its accumulators (`accs`), read out a chunk of columns
     at a time (`mosaic.Issuer.chunks`: all of them at once where its registers hold them; an epilogue's in a
@@ -1075,9 +1121,10 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     error, 2^-24 each) is: a superset of the tiles whose ordered merge of `runs` partials can overflow (row
     13740). An
     output `reading` narrows stored at its own column (`column_tile` times its stored width); a hook takes
-    `reading.columns` at a time (`read_out`), its issuer's own read-out where None. `awaited`, the await of
-    its side tiles' copies issued before its walk (`Family.loading`, `_gmm_mainloop`'s `issue`), their
-    latency under its products; where None, they are loaded here (`Family.loaded`). `offset`, a part of the
+    `reading.columns` at a time (`read_out`), its issuer's own read-out where None. `awaited`, how it takes
+    its side tiles copied before its walk (`_SideAwaits.awaited`: awaited, their latency under its products,
+    or, a tail tile several programs walk, loaded here by the one combining it, the loading it is handed);
+    where None, they are loaded here (`Family.loaded`). `offset`, a part of the
     tile's columns (`parts_staged`): its first column and the tile's width, its chunks stored from there as
     that part of the tile's chunks (`stores.staged_chunks`' `within`); with `seen`, whether any value it
     stores is non-finite appended there, not written (a tile's parts flagged together, by its caller)."""
@@ -1087,11 +1134,15 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     staged = side_columns(family, width, reading.columns, tuple(side_axes for _, side_axes, _, _ in sides))
     if staged < width:
         assert awaited is None, "a side tile staged in chunks is copied as each chunk is read out"
-    elif awaited is None:
-        copies, held = _side_copies(sides, origins, group, wg)
-        family.loaded(copies, **held)
     else:
-        awaited()
+        def late() -> None:
+            copies, held = _side_copies(sides, origins, group, wg)
+            family.loaded(copies, **held)
+
+        if awaited is None:
+            late()
+        else:
+            awaited(late)
     rows = origins['rows'].size
     row_start, first, stored, column, *ladder = place
     layout = family.layout if family.budgets_registers else None

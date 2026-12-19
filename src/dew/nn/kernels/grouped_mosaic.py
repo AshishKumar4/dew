@@ -100,6 +100,16 @@ def _rows_bytes(ba) -> int:
         jnp.dtype(side.dtype).itemsize for side, side_axes in sides if len(held_axes(side_axes)) > 1)
 
 
+def _epilogue_sides(ba) -> tuple:
+    """Each of a launch's epilogue side operands' axes and dtype (`pricing.side_awaits`'), none where it runs
+    no epilogue."""
+    hooks = ba.arguments['hooks']
+    if hooks.epilogue is None:
+        return ()
+    return tuple((side_axes, side.dtype) for side, side_axes in zip(
+        ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes, strict=True))
+
+
 def _stored_bytes(ba, rows: int, width: int) -> float:
     """The bytes a product's epilogue moves an element of its `rows` x `width` output
     (`pricing.Walk.priced`'s `stored`): its outputs' as stored (`quantized.output_bytes`), and its epilogue
@@ -569,15 +579,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         divide its block's parts (`_parts_staged`)."""
         from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import column_local
+        from .templates.gemm.hooks import local_unit
 
         hooks = ba.arguments['hooks']
-        if hooks.epilogue is not None and column_local(hooks.epilogue):
+        unit = None if hooks.epilogue is None else local_unit(hooks.epilogue)
+        if unit is not None:
             held = hooks.accumulators + sum(len(held_axes(axes)) > 1 and run_index(axes) == 0
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
-            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms), target)
+            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms, unit), target)
         return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
 
     def _read_out(self, ba, tile: tiling.Tiles, stagings: tuple, target) -> tiling.Tiles:
@@ -1897,13 +1908,19 @@ class MosaicGmm(_Mosaic):
         formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
                                                outputs=held * out_width)
         summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
+        tail = self._planned_tail(ba, tile, target)
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
                            uniform_depth=bool(ba.arguments.get('dense')),
                            stored=_stored_bytes(ba, rows, width), itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
-                           tail=self._planned_tail(ba, tile, target), finishing=finishing)
+                           tail=tail, finishing=finishing,
+                           awaited=pricing.side_awaits(
+                               family, (unswapped.share, pricing.tile_columns(unswapped, family)),
+                               self._read(ba, unswapped, family), _epilogue_sides(ba), target,
+                               turns=pricing.walk_turns(unswapped, family),
+                               tail=None if tail is None else tail.tail))
 
     def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
                       outputs: int) -> tuple[float, float]:
@@ -1912,7 +1929,7 @@ class MosaicGmm(_Mosaic):
         multiprocessor's rates), which every program forms again for each column tile it walks of them, as
         each step's wait past its products (`SplitWalk.serial`; where a rewriting warpgroup forms it beside
         the products, `rewritten`, its excess over a step's alone), and its epilogue's over the `outputs`
-        values of its product it reads out, at the device's rates (`SplitWalk.stored`'s `finishing`). A
+        values of its product it reads out, at the device's rates (`SplitWalk.finishing`). A
         gated residual's up product (a low-rank gate's 256 columns), its silu formed in a prologue, formed it
         again for each of its 128 column tiles at 64 columns a tile: bound by its special functions, 920 us a
         launch on an H100, where the walk priced none of them."""
