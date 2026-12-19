@@ -1,6 +1,6 @@
 """Which launch and route a dense or grouped product's call takes (`gemm`'s): whether its pieces run as one
 launch (`_one_launch`, `_keeps_launch`, `_prologue_keeps_launch`), the route Mosaic GPU's grouped launch takes
-it by (`_launch_route`, `_mosaic_route`, a pin's refusal `_pin_refuses`), and whether its bf16 parts are
+it by (`_launch_route`, `_mosaic_route`, a pin's refusal its binding's), and whether its bf16 parts are
 launched (`part_counts`, `_parts_launched`). A launch-side module: it reads the grouped launches
 (`grouped_matmul`), which `gemm`'s callers import where a call decides, so a model's import of the product's
 front door loads no launch machinery (row 5556)."""
@@ -95,28 +95,28 @@ def _launch_route(d, matrix, form: dict, group_sizes, dtype, options: dict, whol
                                precision=options['precision'], dense=options['dense'],
                                paired=form.get('paired'), first=options['first'], gather=None, scatter=None,
                                summed_as=(dtype,), joined=form.get('joined'), chained=form.get('chained', ()))
-    return _mosaic_route(call, product, whole)
+    return _mosaic_route(grouped_matmul.grouped_case(*call, product=product, whole=whole))
 
 
-def _mosaic_route(call: tuple, product, whole: bool,
+def _mosaic_route(case: grouped_matmul.GroupedCase,
                   launch: type = grouped_matmul.MosaicGmm) -> generation.Route | Literal[False]:
-    """The route `grouped_matmul.GROUPED` selects Mosaic GPU's launch for `call` (`_gemm_call`'s: products
-    in one launch, `side_by_side`'s and `_one_launch`'s; `grouped_matmul.tgmm_call`'s kernel gradients side
-    by side, `launch` its `MosaicTgmm`) of `product` by, its operands seen `whole`, decided and reported
-    nowhere (`selection.decided`: the dispatch that runs it publishes it), else False: another kernel's, a
-    refusal of a named kernel, or a pin the launch's own resolution refuses for the call
-    (`tuning.KernelOp.pin_refuses`: a chain narrowing a 64-column pin to 16). Each is the products' decision
-    to run apart, as before."""
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+    """The route `grouped_matmul.GROUPED` selects Mosaic GPU's launch for the call bound as `case`
+    (`grouped_matmul.grouped_case` of `_gemm_call`'s: products in one launch, `_one_launch`'s; of
+    `grouped_matmul.tgmm_call`'s kernel gradients side by side, `launch` its `MosaicTgmm`) by, decided and
+    reported nowhere (`selection.decided`: the dispatch that runs it publishes it), else False: another
+    kernel's, a refusal of a named kernel, or a pin the launch's own binding refuses for the call
+    (`tuning.KernelOp.pin_refuses`: a chain narrowing a 64-column pin to 16), as `side_by_side` reads its
+    candidate's. Each is the products' decision to run apart, as before."""
     try:
         route = selection.decided(grouped_matmul.GROUPED, case)
     except selection.KernelRefused:
         # A named kernel refusing the products in one launch: they run apart, each through its own call,
         # where that refusal is reported if it refuses one.
         return False
-    if route.kernel != launch.name or _pin_refuses(call, launch):
+    if route.kernel != launch.name:
         return False
-    return route
+    implementation, bound = case.call.bound[route.kernel]
+    return False if implementation.pin_refuses(bound) else route
 
 
 def beside_pays(candidate: Beside) -> bool:
@@ -148,14 +148,6 @@ def _mosaic_seconds(case, target) -> float | None:
     implementation, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
     assert isinstance(implementation, grouped_matmul.MosaicGmm)  # the call binds Mosaic GPU's launch by name
     return implementation.derived_seconds(bound, target)
-
-
-def _pin_refuses(call: tuple, launch: type = grouped_matmul.MosaicGmm) -> bool:
-    """Whether a pin of Mosaic GPU's `launch` refuses `call` (`_gemm_call`'s, `tgmm_call`'s) as the launch
-    resolves it (`tuning.KernelOp.pin_refuses`): products one launch would take whole an optional form, whose
-    refusal runs them apart; none where no pin is held."""
-    resolving = launch()
-    return resolving.pin_refuses(resolving.bind(*call[1], **call[2]))
 
 
 def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed_as: tuple,
@@ -800,30 +792,33 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
     product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, first.dtype))
 
     def routed(lhs, sizes, table, *cotangents, interpret):
-        # Their one launch's call, its operands' placement and the route Mosaic GPU's takes it by
-        # (`_mosaic_route`: an optional form, as matrices side by side are), False where it takes them apart.
+        # Their one launch's call bound once (`grouped_matmul.grouped_case`, its operands' placement read),
+        # the one binding its route (`_mosaic_route`: an optional form, as matrices side by side are; False
+        # where Mosaic GPU's takes them apart), its pin, its admission and its launch read in this context
+        # (the admission's, and each `together`'s), as the forward's candidate is (`beside_candidate`).
         tables = None if table is None else (table, None)
         call = grouped_matmul.tgmm_call(
             lhs.astype(compute), cotangents[0].astype(compute), sizes, (), tables, out_dtype=out_dtype,
             hooks=NO_HOOKS if epilogue is None else Hooks(None, (), epilogue, ()), interpret=interpret,
             promoted=product.promoted, dense=dense, summed_as=None if epilogue is None else summed,
             beside=tuple(each.astype(compute) for each in cotangents[1:]))
-        whole = launched_whole(lhs, sizes, table, *cotangents)
-        return call, whole, _mosaic_route(call, product, whole, grouped_matmul.MosaicTgmm)
+        case = grouped_matmul.grouped_case(*call, product=product,
+                                           whole=launched_whole(lhs, sizes, table, *cotangents))
+        return case, _mosaic_route(case, grouped_matmul.MosaicTgmm)
 
     # Hooked, admitted only where the launch each item runs takes it (`together`), as it decides, unreported
     # (`grouped_matmul.takes_launch`: the call counted where it runs alone).
     if epilogue is not None:
-        call, whole, route = routed(lhs, sizes, table, *cotangents, interpret=False)
-        if not (route and grouped_matmul.takes_launch(*call, product=product, whole=whole, selected=route)):
+        case, route = routed(lhs, sizes, table, *cotangents, interpret=False)
+        if not (route and grouped_matmul.takes_launch(case, selected=route)):
             raise _matrix_refused()
 
     def together(lhs, sizes, table, *cotangents, interpret):
         # Mosaic GPU's launch refusing the cotangents side by side, or another route chosen, runs them apart
         # unhooked; a hooked one (admitted by the same decision) never runs its hook on each apart, the
         # portable pair a stand-in for its launch only where weighed unbuilt.
-        call, whole, route = routed(lhs, sizes, table, *cotangents, interpret=interpret)
-        launched = route and grouped_matmul.launched(*call, product=product, whole=whole, selected=route)
+        case, route = routed(lhs, sizes, table, *cotangents, interpret=interpret)
+        launched = route and grouped_matmul.case_launch(case, selected=route)
         if callable(launched) and not _UNBUILT.get():
             return tuple(launched())
         if epilogue is not None and not callable(launched):

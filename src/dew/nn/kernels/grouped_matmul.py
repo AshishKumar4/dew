@@ -90,6 +90,10 @@ class GroupedCase:
     side by side (`beside`) or products chained (`chained`), which Mosaic GPU's launch alone takes."""
     groups: int = 1
     """Its group sizes' count (`gmm_call`'s and `tgmm_call`'s third argument), a dense call's one."""
+    stated: tuple = dataclasses.field(default=((), {}), compare=False, repr=False)
+    """The arguments and options its call was bound from (`gmm_call`'s, `tgmm_call`'s), which its launch
+    takes as stated where the route hands its epilogue off (`_output_launch`): the one statement of the call
+    its bindings and its launch read (`case_launch`)."""
 
     @property
     def gathered(self) -> bool:
@@ -375,7 +379,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None,
-                       groups=groups)
+                       groups=groups, stated=(arguments, options))
 
 
 def _compound(call) -> tuple[str, tuple] | None:
@@ -485,20 +489,28 @@ def _hands_off(call) -> bool:
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, visible_epilogue: bool = False):
-    """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it,
-    ready to call, `APART` where a paired call runs apart or its epilogue after its products, `XLA` where the
-    hook needs the complete call
-    with its original row tables, or None where the usual transport retry or XLA program takes it:
-    on the call's target, a CPU process's own (whose
-    kernels run nowhere, so XLA's program takes every call and a kernel `generation.chosen` names raises)
-    or the GPU it states (`generation.assumed`). Every branch insists on a named kernel. `selected`, the
-    route a caller's own selection of this call found unreported (a reverse pass's one launch for several
-    products, `gemm_route._one_launch`): taken and reported as it is, the call selected once (row 8735)."""
-    case = grouped_case(launches, arguments, options, product=product, whole=whole)
-    selected = _chosen(case, whole=whole, selected=selected)
+    """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it
+    (`case_launch`, its case bound here)."""
+    return case_launch(grouped_case(launches, arguments, options, product=product, whole=whole),
+                       selected=selected, visible_epilogue=visible_epilogue)
+
+
+def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
+                visible_epilogue: bool = False):
+    """The launch that runs the call bound as `case` (`grouped_case`, a caller's one binding of it:
+    `gemm_route.kernel_gradients_beside`'s, whose route and admission read it too; its arguments and
+    options as stated, `GroupedCase.stated`) as `GROUPED` selects it, ready to call, `APART` where a paired
+    call runs apart or its epilogue after its products, `XLA` where the hook needs the complete call with
+    its original row tables, or None where the usual transport retry or XLA program takes it: on the call's
+    target, a CPU process's own (whose kernels run nowhere, so XLA's program takes every call and a kernel
+    `generation.chosen` names raises) or the GPU it states (`generation.assumed`). Every branch insists on
+    a named kernel. `selected`, the route a caller's own selection of this call found unreported (a reverse
+    pass's one launch for several products, `gemm_route._one_launch`): taken and reported as it is, the
+    call selected once (row 8735)."""
+    selected = _chosen(case, selected=selected)
     finish = None
     if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
-        selected, finish = _output_launch(case.call, selected, arguments, options)
+        selected, finish = _output_launch(case.call, selected, *case.stated)
     route = generation.published(selected)
     collected, bare = _cache.KERNEL_WEIGHED.value, _cache.KERNEL_BARE.value
     if collected is not None or bare is not None:
@@ -523,24 +535,22 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     return functools.partial(implementation, *bound.args, **bound.kwargs)
 
 
-def _chosen(case: GroupedCase, *, whole: bool, selected: generation.Route | None) -> generation.Route:
-    """`launched`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it found
-    it unless it names a launch its operands' placement refuses (`whole`; a preview of their shapes alone,
-    row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
-    if selected is None or (not whole and selected.kernel not in ('xla', APART.name)) or (
+def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
+    """`case_launch`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it
+    found it unless it names a launch its operands' placement refuses (`GroupedCase.whole`; a preview of
+    their shapes alone, row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
+    if selected is None or (not case.whole and selected.kernel not in ('xla', APART.name)) or (
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
         return selection.decided(GROUPED, case)
     return selected
 
 
-def takes_launch(launches, arguments, options, *, product: Product, whole: bool,
-                 selected: generation.Route | None = None) -> bool:
-    """Whether `launched` runs the call on a template's own launch, its epilogue in it (never apart, XLA's
-    program or an epilogue handed off whole), decided as `launched` decides it but unreported: nothing
-    published, weighed or bound, so a caller's admission before it runs (a hooked call's,
-    `gemm_route.kernel_gradients_beside`) counts no launch the call never makes."""
-    case = grouped_case(launches, arguments, options, product=product, whole=whole)
-    chosen = _chosen(case, whole=whole, selected=selected)
+def takes_launch(case: GroupedCase, *, selected: generation.Route | None = None) -> bool:
+    """Whether `case_launch` runs the call bound as `case` on a template's own launch, its epilogue in it
+    (never apart, XLA's program or an epilogue handed off whole), decided as `case_launch` decides it but
+    unreported: nothing published, weighed or bound, so a caller's admission before it runs (a hooked
+    call's, `gemm_route.kernel_gradients_beside`) counts no launch the call never makes."""
+    chosen = _chosen(case, selected=selected)
     handed = chosen.kernel == MosaicGmm.name and _hands_off(case.call)
     return chosen.kernel in case.call.bound and not handed
 
