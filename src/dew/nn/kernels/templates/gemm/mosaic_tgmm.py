@@ -195,9 +195,10 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         lhs = rows_padded(lhs, 1, block_m)
     walk_tables = _stacked_groups(row_tiles.walk_tables(sizes, block_k, origin))
     # A tile summed across programs adds their exact partials by IEEE adds (`Family.fixed_up`), as a split's.
-    # Cotangents side by side, or an epilogue's side tiles, a tile one program stores: no partials fixed up.
+    # Cotangents side by side a tile one program stores: no partials fixed up. An epilogue's side tiles are
+    # taken by a tail tile's combiner (`_tgmm_finishing`).
     tail = _dense_tail(tiles, lhs.dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
-                       balanced=dense and side_by_side is None and not epilogue_operands and balanced,
+                       balanced=dense and side_by_side is None and balanced,
                        stored=out_dtype.itemsize, gradient=True, plain=unstaged and not exact_sums)
     # Its tiles' CTAs: a pair's tile (`tile_rows`, `tile_columns`) each of its cluster's multiprocessors'.
     programs = launched(family, multiprocessors, walk.slots * tiles.cluster, tail)
@@ -661,15 +662,18 @@ def _tgmm_outputs(lhs, cotangents: tuple, groups, shape: tuple, out_dtype, k_maj
 def _tgmm_finishing(family: mosaic.Family, tiles: Tiles, sides: tuple, *, partials, beside: Beside | None,
                     epilogue: tuple, **finished) -> tuple[_SideAwaits, Callable]:
     """Dew: a `tgmm` walk's finish (`mosaic.Family.persist`'s, `_tgmm_finished`) beside its epilogue's side
-    tiles' copies (`sides`: their refs, staging and barriers, `mosaic_gpu._SideAwaits`), which only a tile
-    one program stores whole reads (no balanced tail's `partials`, no cotangents `beside`), each a
-    consumer's share of the tile's depth rows by its columns (`_tgmm_side_origins`), staged whole: issued
-    as its walk's `issue` meets the tile and taken as its finish reads them."""
+    tiles' copies (`sides`: their refs, staging and barriers, `mosaic_gpu._SideAwaits`), no cotangents
+    `beside`, each a consumer's share of the tile's depth rows by its columns (`_tgmm_side_origins`), staged
+    whole: issued as its walk's `issue` meets a tile its program owns and taken as its finish reads them; a
+    balanced tail's tile several programs walk (`partials`, its walkers the tile's table entry's first two:
+    `tail.Tail.segment`) loaded by the program combining it as it stores the merged tile, as `gmm`'s are
+    (row 17896)."""
     gmems, smems, barriers = sides
-    read = partials is None and beside is None
+    read = beside is None
     awaits = _SideAwaits(family, tuple(zip(gmems, epilogue[1], smems, barriers, strict=True)) if read else (),
                          tile_columns(tiles, family), None,
-                         at=lambda tile, wg: _tgmm_side_origins(tile, wg, tiles, family))
+                         at=lambda tile, wg: _tgmm_side_origins(tile, wg, tiles, family),
+                         walkers=None if partials is None else (lambda tile: tile[5][:2]))
 
     def finish(wg, tile: tuple, summed, store, *, active) -> None:
         _tgmm_finished(wg, tile, summed, store, active=active, family=family, tiles=tiles, partials=partials,
@@ -699,8 +703,8 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     its columns in parts (`summed` a tuple, `column_parts`: stored once each, no partials nor cotangents
     beside), each at its own columns (`_stored_parts`); every value stored through `epilogue` where given, a
     balanced tail's after its partials are added (`epilogue`, its function and its side operands' axes),
-    beside its side tiles (`sides`: their refs, staging and barriers, `_side_tiles`; of a tile one program
-    stores whole, none beside, taken as `awaited` hands them where its walk copied them,
+    beside its side tiles (`sides`: their refs, staging and barriers, `_side_tiles`; none beside, taken as
+    `awaited` hands them where its walk copied them, or loaded by a tail tile's combiner,
     `_tgmm_finishing`), an empty group's too; each a chunk of `read` columns at a time where its epilogue's
     read-out narrows its issuer's (`_read_out_columns`)."""
     finish, side_axes = epilogue
@@ -732,10 +736,14 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered
     cta = mosaic.cluster_index(tiles.cluster)
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
-    # The merged tile stored as its family reads it out (`_stored_chunks`: tensor memory's a chunk at a time).
+    # The merged tile stored as its family reads it out (`_stored_chunks`: tensor memory's a chunk at a time),
+    # its side tiles taken there: copied under its walk where its program owns it, else loaded by the program
+    # combining it (`awaited`).
     def stored(value) -> None:
+        sides_at = None if not sides else _side_tiles(family, sides, wg, *_tgmm_side_origins(
+            tile, wg, tiles, family), tiles.share, awaited)
         _stored_chunks(family, value, lambda chunk, at: store(0, chunk, out_gmem, at), place, finish,
-                       columns=read)
+                       sides_at, columns=read)
 
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
                     stored, firsts=firsts, slot=slot, exchange=store.partials)

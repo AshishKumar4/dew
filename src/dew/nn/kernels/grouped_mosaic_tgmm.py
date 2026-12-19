@@ -73,10 +73,6 @@ class MosaicTgmm(_Mosaic):
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
             scale_loads=scale_loads)
 
-    def _merging_dense(self, ba) -> bool:
-        # A tile its epilogue reads side tiles of is stored by one program (`mosaic_tgmm.tgmm`): no tail.
-        return super()._merging_dense(ba) and not ba.arguments.get('epilogue_operands')
-
     def _plain(self, ba) -> bool:
         # Its stages read as loaded (`unstaged`), summed by its tensor cores, unscaled, no cotangents beside,
         # ungathered (`unstaged`'s): its cotangent in parts (`_parts`).
@@ -386,7 +382,8 @@ class MosaicTgmm(_Mosaic):
                            serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
                            else 0.0, tail=tail,
                            awaited=pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
-                                                       turns=pricing.walk_turns(tile, family)))
+                                                       turns=pricing.walk_turns(tile, family),
+                                                       tail=None if tail is None else tail.tail))
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a
