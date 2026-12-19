@@ -113,15 +113,19 @@ def _epilogue_sides(ba) -> tuple:
 def _stored_bytes(ba, rows: int, width: int, *, sides: bool = True) -> float:
     """The bytes a product's epilogue moves an element of its `rows` x `width` output
     (`pricing.Walk.priced`'s `stored`): its outputs' as stored (`quantized.output_bytes`), and, with `sides`,
-    its epilogue operands' bytes over the output's elements (an [rows, columns] operand's an element, a
-    column vector's a row's share): none where its finish's copies charge them (`pricing.Awaits.moved`)."""
-    from dew._rime import facts as cost
-
+    its side reads' (`_side_bytes`): none where its finish's copies charge them (`pricing.Awaits.moved`)."""
     from .templates.gemm import quantized
 
-    read = cost.stored(*ba.arguments.get('epilogue_operands', ())) if sides else 0
     stored = quantized.output_bytes(_stored_dtypes(ba), ba.arguments['hooks'].out_forms)
-    return stored + read / max(rows * width, 1)
+    return stored + (_side_bytes(ba, rows, width) if sides else 0.0)
+
+
+def _side_bytes(ba, rows: int, width: int) -> float:
+    """A product's epilogue operands' bytes over its `rows` x `width` output's elements (an [rows, columns]
+    operand's an element, a column vector's a row's share)."""
+    from dew._rime import facts as cost
+
+    return cost.stored(*ba.arguments.get('epilogue_operands', ())) / max(rows * width, 1)
 
 def _matrix_extents(ba) -> tuple[int, int]:
     """A bound product call's depth and width as its matrix lies (`trans_rhs`'s `[width, depth]`), its width
@@ -1984,7 +1988,8 @@ class MosaicGmm(_Mosaic):
                                      tail=None if tail is None else tail.tail)
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
                            uniform_depth=bool(ba.arguments.get('dense')),
-                           stored=_stored_bytes(ba, rows, width, sides=not awaits.moved), itemsizes=itemsizes,
+                           stored=_stored_bytes(ba, rows, width, sides=not awaits.moved),
+                           copied=_side_bytes(ba, rows, width) if awaits.moved else 0.0, itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,

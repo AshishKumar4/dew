@@ -376,11 +376,12 @@ class MosaicTgmm(_Mosaic):
                                      turns=pricing.walk_turns(tile, family),
                                      tail=None if tail is None else tail.tail)
         # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.moved`).
-        read = 0 if awaits.moved else cost.stored(*ba.arguments.get('epilogue_operands', ()))
+        read = cost.stored(*ba.arguments.get('epilogue_operands', ())) / max(groups * depth * width, 1)
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
                            stored=jnp.dtype(ba.arguments['out_dtype']).itemsize
-                           + read / max(groups * depth * width, 1),
+                           + (0.0 if awaits.moved else read),
+                           copied=read if awaits.moved else 0.0,
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target),
