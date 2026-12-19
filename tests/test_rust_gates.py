@@ -305,7 +305,13 @@ def _assert_shards_plan_handoff(
         for s in run_job["steps"]
     )
 
-    plan_script_raw = next(s for s in plan_job["steps"] if s.get("id") == "rust")["run"]
+    plan_script = next(s for s in plan_job["steps"] if s.get("id") == "rust")["run"]
+    assert any(
+        s.get("uses", "").startswith("actions/checkout@")
+        and (s.get("with") or {}).get("path") == ".gha-workflow-tools"
+        and (s.get("with") or {}).get("sparse-checkout") == "tools/armada/capabilities.py"
+        for s in run_job["steps"]
+    )
     orig_toolchain = (
         'echo "cargo ran" >> "$CARGO_LOG"\n'
         'mkdir -p "$CARGO_TARGET_DIR/release"\n'
@@ -330,7 +336,7 @@ def _assert_shards_plan_handoff(
     })
     for name in ("build_rust.sh", "sync_tree.py", "rust_inputs.py"):
         shutil.copy(TOOL.parent / name, repo / "tools" / name)
-    for name in ("capabilities.json", "invocation.py", "session.py", "shard_task.py"):
+    for name in ("capabilities.json", "capabilities.py", "invocation.py", "session.py", "shard_task.py"):
         shutil.copy(TOOL.parent / "armada" / name, repo / "tools/armada" / name)
     for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
                 ["git", "config", "user.name", "t"], ["git", "add", "."], ["git", "commit", "-qm", "modern"]):
@@ -356,39 +362,44 @@ def _assert_shards_plan_handoff(
     (repo / "src/_rime.abi3.so").unlink()
     cargo_log.write_text("")
 
-    plan_script_hit = plan_script_raw.replace("${{ steps.restore-rust.outputs.cache-hit }}", "true")
-    subprocess.run(["bash", "-c", plan_script_hit], cwd=repo, env=plan_env, check=True)
+    subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
     assert "artifact=true" in gh_out.read_text().splitlines()
     assert cargo_log.read_text().splitlines() == ["cargo ran"]
     assert [p.name for p in (runner_tmp / "rust-handoff/prebuilt").iterdir()] == [real_key]
     assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
+    # Row 17994: only the proven-bad keyed entry was invalidated; unrelated cache entries stay intact.
+    assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
+    # A fresh build that fails to load (or loader failure) exits immediately with 1 build (no retry)
+    # and does not touch unrelated cache entries (row 17994).
     bad_out, bad_tmp = tmp_path / "plan-gh-out-bad", tmp_path / "runner-tmp-bad"
     bad_out.write_text("")
     bad_tmp.mkdir()
     (repo / "tools/rust_toolchain.sh").write_text(
+        'echo "bad build" >> "$CARGO_LOG"\n'
         'mkdir -p "$CARGO_TARGET_DIR/release" && echo bad-elf > "$CARGO_TARGET_DIR/release/lib_rime.so"\n',
     )
     (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").unlink()
-    plan_script_miss = plan_script_raw.replace("${{ steps.restore-rust.outputs.cache-hit }}", "false")
+    cargo_log.write_text("")
     bad_plan = subprocess.run(
-        ["bash", "-c", plan_script_miss], cwd=repo, capture_output=True, text=True,
+        ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
         env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out)},
     )
     assert bad_plan.returncode != 0 and bad_out.read_text() == ""
-    # A producer exit failure (even after writing a valid `src/_rime.abi3.so`) must abort immediately,
-    # never masked by `if !` or retried on `cache-hit == true`.
+    assert cargo_log.read_text().splitlines() == ["bad build"]
+    assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
+    # A producer exit failure (even after writing a valid `src/_rime.abi3.so`) must abort immediately.
     (repo / "tools/rust_toolchain.sh").write_text(
         orig_toolchain
         + f'cp "$CARGO_TARGET_DIR/release/lib_rime.so" {str(repo / "src/_rime.abi3.so")!r}\nexit 1\n',
     )
     bad_prod = subprocess.run(
-        ["bash", "-c", plan_script_hit], cwd=repo, capture_output=True, text=True,
+        ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
         env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out)},
     )
     assert bad_prod.returncode != 0 and bad_out.read_text() == ""
     (repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
-    return repo, runner_tmp, cargo_log, plan_env, plan_script_miss, orig_toolchain, real_key
+    return repo, runner_tmp, cargo_log, plan_env, plan_script, orig_toolchain, real_key
 
 
 def _assert_historical_home_cache_handoff(
@@ -442,6 +453,7 @@ def _assert_historical_home_cache_handoff(
             **plan_env, "HOME": str(shard_home), "RUNNER_TEMP": str(hist_tmp), "INPUT_SHA": hist_sha,
             "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0", "RUST_ARTIFACT": "true",
             "DEW_SHARD_WORKERS": "1",
+            "WORKFLOW_CAPABILITIES": str(TOOL.parent / "armada/capabilities.py"),
         },
     )
     assert res_hist_ok.returncode == 0, res_hist_ok.stdout + res_hist_ok.stderr
@@ -476,6 +488,7 @@ def _assert_shards_run_handoff(
             **plan_env, "RUNNER_TEMP": str(rtmp), "INPUT_SHA": sha,
             "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0",
             "RUST_ARTIFACT": "true", "DEW_SHARD_WORKERS": "1",
+            "WORKFLOW_CAPABILITIES": str(TOOL.parent / "armada/capabilities.py"),
         }
         return subprocess.run(
             ["bash", "-c", run_script], cwd=target_repo, capture_output=True, text=True, env=shard_env,
@@ -498,6 +511,7 @@ def _assert_shards_run_handoff(
     legacy_repo = tmp_path / "legacy-handoff-repo"
     shutil.copytree(repo, legacy_repo)
     (legacy_repo / "tools/armada/capabilities.json").unlink()
+    (legacy_repo / "tools/armada/capabilities.py").unlink()
     (legacy_repo / "tools/rust_inputs.py").unlink()
     (legacy_repo / "tools/build_rust.sh").write_text(
         '#!/bin/sh\nset -eu\n'
@@ -555,7 +569,49 @@ def _assert_shards_run_handoff(
     assert cargo_log.read_text() == ""
 
 
+def _assert_capabilities_parser(tmp_path: Path) -> None:
+    """Shared pinned-blob capability parser (`tools/armada/capabilities.py`, row 17995) accepts only
+    regular Git blobs and integer opt-ins, rejecting symlinks, floats, and invalid JSON."""
+    spec = importlib.util.spec_from_file_location("armada_caps", TOOL.parent / "armada/capabilities.py")
+    assert spec is not None and spec.loader is not None
+    caps_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(caps_mod)
+    cap_repo = tmp_path / "caps-repo"
+    cap_repo.mkdir()
+    for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
+                ["git", "config", "user.name", "t"]):
+        subprocess.run(cmd, cwd=cap_repo, check=True)
+
+    def commit_cap(content: str | None, *, symlink_to: Path | None = None) -> str:
+        target = cap_repo / "tools/armada/capabilities.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        if symlink_to is not None:
+            target.symlink_to(symlink_to)
+        elif content is not None:
+            target.write_text(content)
+        else:
+            (cap_repo / "README").write_text("base\n")
+        subprocess.run(["git", "add", "-A"], cwd=cap_repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "cap"], cwd=cap_repo, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cap_repo, text=True).strip()
+
+    assert caps_mod.gang_rust_ready(cap_repo, commit_cap(None)) is False
+    assert caps_mod.gang_rust_ready(cap_repo, commit_cap("{}")) is False
+    assert caps_mod.gang_rust_ready(cap_repo, commit_cap('{"gang_rust_ready": 1}')) is True
+    assert caps_mod.gang_rust_ready(cap_repo, commit_cap('{"gang_rust_ready": 2}')) is False
+    for bad_content in ('{"gang_rust_ready": 1.0}', '{"gang_rust_ready": true}', "{bad"):
+        with pytest.raises(ValueError):
+            caps_mod.gang_rust_ready(cap_repo, commit_cap(bad_content))
+    host_file = tmp_path / "host-caps.json"
+    host_file.write_text('{"gang_rust_ready": 1}\n')
+    with pytest.raises(ValueError):
+        caps_mod.gang_rust_ready(cap_repo, commit_cap(None, symlink_to=host_file))
+
+
 def _assert_shards_plan_and_run_handoff(workflow: dict, tmp_path: Path) -> None:
+    _assert_capabilities_parser(tmp_path)
     real_so = TOOL.parents[1] / "src/_rime.abi3.so"
     assert real_so.is_file() and real_so.stat().st_size > 0
     repo, runner_tmp, cargo_log, plan_env, plan_script_miss, orig_toolchain, _ = _assert_shards_plan_handoff(

@@ -614,15 +614,22 @@ jobs:
         run: |
           set -euo pipefail
           handoff="$RUNNER_TEMP/rust-handoff"
+          cache_root="$HOME/.cache/dew/rust-artifacts"
           verify_ext() {
             [ -s src/_rime.abi3.so ] && python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("_rime", "src/_rime.abi3.so"); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)'
           }
+          before_entries=$(find "$cache_root" -mindepth 2 -maxdepth 2 -type f -name '_rime.abi3.so' 2>/dev/null || true)
           rm -rf "$handoff"
           mkdir -p "$handoff/prebuilt"
           DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
           if ! verify_ext; then
-            if [ "${{ steps.restore-rust.outputs.cache-hit }}" = "true" ]; then
-              rm -rf ~/.cache/dew/rust-artifacts src/_rime.abi3.so "$handoff"
+            built_prebuilt=$(find "$handoff/prebuilt" -mindepth 2 -maxdepth 2 -type f -name '_rime.abi3.so' | head -n 1 || true)
+            built_key=${built_prebuilt:+$(basename "$(dirname "$built_prebuilt")")}
+            cached_entry=${built_key:+$cache_root/$built_key/_rime.abi3.so}
+            # Invalidate ONLY a proven-bad restored keyed entry (never cache-wide deletion, and never
+            # retry when a fresh build or broken loader failed to import; row 17994).
+            if [ -n "$cached_entry" ] && printf '%s\n' "$before_entries" | grep -Fxq "$cached_entry" && cmp -s src/_rime.abi3.so "$cached_entry"; then
+              rm -rf "$(dirname "$cached_entry")" src/_rime.abi3.so "$handoff"
               mkdir -p "$handoff/prebuilt"
               DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
               verify_ext
@@ -631,9 +638,9 @@ jobs:
             fi
           fi
           cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
-          if [ -z "$(find "$handoff/prebuilt" -type f -name '_rime.abi3.so' -size +0c)" ] && [ -d ~/.cache/dew/rust-artifacts ]; then
+          if [ -z "$(find "$handoff/prebuilt" -type f -name '_rime.abi3.so' -size +0c)" ] && [ -d "$cache_root" ]; then
             mkdir -p "$handoff/kept"
-            cp -a ~/.cache/dew/rust-artifacts/. "$handoff/kept/"
+            cp -a "$cache_root/." "$handoff/kept/"
             rm -rf "$handoff/kept/.tmp"
           fi
           echo "artifact=true" >> "$GITHUB_OUTPUT"
@@ -704,6 +711,15 @@ jobs:
         with:
           name: rust-artifacts-${{ inputs.nonce }}
           path: ${{ runner.temp }}/rust-handoff
+      # Checkout the single Platform-owned capability parser from the trusted workflow ref (row 17995).
+      - uses: actions/checkout@v4
+        if: needs.shards-plan.outputs.rust_artifact == 'true'
+        with:
+          path: .gha-workflow-tools
+          fetch-depth: 1
+          sparse-checkout: tools/armada/capabilities.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - id: pythons
         name: Choose the shard's Pythons
         env:
@@ -734,6 +750,7 @@ jobs:
           INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
           SHARD_ID: ${{ matrix.shard_id }}
           RUST_ARTIFACT: ${{ needs.shards-plan.outputs.rust_artifact }}
+          WORKFLOW_CAPABILITIES: ${{ github.workspace }}/.gha-workflow-tools/tools/armada/capabilities.py
         shell: bash
         run: |
           set -uo pipefail
@@ -789,31 +806,17 @@ jobs:
               check=True,
             )
             rust_handoff_so = handoff_so
-            listed = subprocess.run(
-              ["git", "-C", str(base_repo), "ls-tree", input_sha, "--", "tools/armada/capabilities.json"],
-              check=True, capture_output=True, text=True,
-            ).stdout.splitlines()
-            if listed:
-              hdr, _, _ = listed[0].partition("\t")
-              mode, kind, oid = hdr.split()
-              if kind != "blob" or mode not in ("100644", "100755"):
-                raise SystemExit(f"shards-run: invalid tools/armada/capabilities.json mode {mode} {kind}")
-              try:
-                caps = json.loads(
-                  subprocess.run(
-                    ["git", "-C", str(base_repo), "cat-file", "blob", oid],
-                    check=True, capture_output=True,
-                  ).stdout.decode("utf-8")
-                )
-              except (OSError, subprocess.SubprocessError, ValueError) as exc:
-                raise SystemExit(f"shards-run: invalid tools/armada/capabilities.json: {exc}") from exc
-              if not isinstance(caps, dict):
-                raise SystemExit("shards-run: tools/armada/capabilities.json must be a JSON object")
-              if "gang_rust_ready" in caps:
-                val = caps["gang_rust_ready"]
-                if type(val) is not int or val < 0:
-                  raise SystemExit(f"shards-run: invalid gang_rust_ready capability {val!r}")
-                rust_direct_ready = val == 1
+            import importlib.util as _ilu
+            caps_mod_path = Path(os.environ.get("WORKFLOW_CAPABILITIES") or (base_repo / "tools/armada/capabilities.py"))
+            caps_spec = _ilu.spec_from_file_location("armada_capabilities", caps_mod_path)
+            if caps_spec is None or caps_spec.loader is None:
+              raise SystemExit(f"shards-run: missing capability parser at {caps_mod_path}")
+            caps_mod = _ilu.module_from_spec(caps_spec)
+            caps_spec.loader.exec_module(caps_mod)
+            try:
+              rust_direct_ready = caps_mod.gang_rust_ready(base_repo, input_sha)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+              raise SystemExit(f"shards-run: invalid tools/armada/capabilities.json: {exc}") from exc
             if not rust_direct_ready:
               no_cargo = runner_tmp / "no-shard-cargo"
               no_cargo.write_text("cargo disabled in shard runners\n")
