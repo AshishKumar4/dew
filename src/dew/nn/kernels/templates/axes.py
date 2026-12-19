@@ -80,7 +80,12 @@ def entries(value, axes: Sequence[str]):
     if isinstance(value, jax.ShapeDtypeStruct):
         entry = jax.ShapeDtypeStruct(value.shape[:at] + value.shape[at + 1:], value.dtype)
         return (entry,) * value.shape[at]
-    return tuple(jax.lax.index_in_dim(value, index, at, keepdims=False) for index in range(value.shape[at]))
+    from dew.nn.sharding import whole_along
+
+    # The axis whole on every device first (an Explicit split of it gathered once, its other dimensions
+    # placed as they were), each entry then its own slice.
+    whole = whole_along(value, at)
+    return tuple(jax.lax.index_in_dim(whole, index, at, keepdims=False) for index in range(value.shape[at]))
 
 
 def entry_axes(axes: Sequence[str]) -> tuple[str, ...]:

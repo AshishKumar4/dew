@@ -341,7 +341,10 @@ def _no_depth_outputs(beside: Beside | None, shape: tuple, group_sizes, paired, 
     hook, operands, axes_of = epilogue
     zeros = (jnp.zeros((rows, n), jnp.float32),) * (1 if paired is None else 2)
     def read(side, side_axes):
-        # A group's value at each row; a run's columns of its flattened runs (`axes.run_axis`).
+        # A group's value at each row; a run's columns of its flattened runs (`axes.run_axis`); a side held
+        # whole the tuple of its entries, as every route hands it (`axes.entries`).
+        if any(map(axes.is_whole, side_axes)):
+            return axes.entries(side, side_axes)
         if axes.GROUPS in side_axes:
             return axes.at_rows(side, side_axes, group_sizes, rows)
         runs, width = axes.runs_in(side_axes), side.shape[-1]
