@@ -607,9 +607,9 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
     summed = _summed_dtype(epilogue, out_dtype)
     product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, first.dtype))
 
-    def routed(lhs, sizes, table, *cotangents, interpret):
-        # Their one launch's call and the route Mosaic GPU's takes it by (`_mosaic_route`: an optional form,
-        # as matrices side by side are), False where it takes them apart.
+    def launch(lhs, sizes, table, *cotangents, interpret):
+        # Their one launch where Mosaic GPU's takes the cotangents side by side by its route (`_mosaic_route`:
+        # an optional form, as matrices side by side are), else None.
         tables = None if table is None else (table, None)
         call = grouped_matmul.tgmm_call(
             lhs.astype(compute), cotangents[0].astype(compute), sizes, (), tables, out_dtype=out_dtype,
@@ -617,17 +617,24 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
             promoted=product.promoted, dense=dense, summed_as=None if epilogue is None else summed,
             beside=tuple(each.astype(compute) for each in cotangents[1:]))
         whole = launched_whole(lhs, sizes, table, *cotangents)
-        return call, whole, _mosaic_route(call, product, whole, grouped_matmul.MosaicTgmm)
+        route = _mosaic_route(call, product, whole, grouped_matmul.MosaicTgmm)
+        launched = route and grouped_matmul.launched(*call, product=product, whole=whole, selected=route)
+        return launched if callable(launched) else None
 
-    if epilogue is not None and not routed(lhs, sizes, table, *cotangents, interpret=False)[2]:
+    # Hooked, admitted only where the launch each item runs takes it (`together`), as it executes.
+    if epilogue is not None and launch(lhs, sizes, table, *cotangents, interpret=False) is None:
         raise _matrix_refused()
 
     def together(lhs, sizes, table, *cotangents, interpret):
-        # Mosaic GPU's launch refusing the cotangents side by side, or another route chosen, runs them apart.
-        call, whole, route = routed(lhs, sizes, table, *cotangents, interpret=interpret)
-        launch = route and grouped_matmul.launched(*call, product=product, whole=whole, selected=route)
-        return (tuple(launch()) if callable(launch) and not _UNBUILT.get()
-                else apart(lhs, sizes, table, *cotangents))
+        # Mosaic GPU's launch refusing the cotangents side by side, or another route chosen, runs them apart
+        # unhooked; a hooked one (admitted by the same launch) never runs its hook on each apart, the
+        # portable pair a stand-in for its launch only where weighed unbuilt.
+        launched = launch(lhs, sizes, table, *cotangents, interpret=interpret)
+        if launched is not None and not _UNBUILT.get():
+            return tuple(launched())
+        if epilogue is not None and launched is None:
+            raise _matrix_refused()
+        return apart(lhs, sizes, table, *cotangents)
 
     # The groups and the table operands of the call (a vmapped grouped pullback's, each batch's own), never
     # constants it closes over (`custom_vmap` lifts none batched).
@@ -638,11 +645,15 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
 
     @dispatched.def_vmap
     def batched(axis_size, in_batched, lhs, sizes, table, *cotangents):
-        del axis_size
         if not any(jax.tree.leaves(in_batched)):
             return dispatched(lhs, sizes, table, *cotangents), (False,) * len(cotangents)
-        axes = tuple(jax.tree.map(lambda batched: 0 if batched else None, each) for each in in_batched)
-        return jax.vmap(apart, in_axes=axes)(lhs, sizes, table, *cotangents), (True,) * len(cotangents)
+        if epilogue is None:
+            axes = tuple(jax.tree.map(lambda batched: 0 if batched else None, each) for each in in_batched)
+            return jax.vmap(apart, in_axes=axes)(lhs, sizes, table, *cotangents), (True,) * len(cotangents)
+        # Hooked: each item its own one launch (`together`, as admitted), never the hook run on each apart.
+        items = jax.tree.map(lambda value, batched: value if batched else jnp.broadcast_to(
+            value, (axis_size, *jnp.shape(value))), (lhs, sizes, table, *cotangents), tuple(in_batched))
+        return jax.lax.map(lambda item: dispatched(*item), items), (True,) * len(cotangents)
 
     differentiable = bind(
         Statement("test_a_paired_products_kernel_gradients_hold_every_order", meaning=apart),

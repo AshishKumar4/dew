@@ -528,6 +528,74 @@ def test_a_pairs_kernel_gradients_store_through_one_hook_in_their_one_launch(gat
         np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
 
 
+def _wide_doubled(gradient):
+    """A gradient doubled where 128 columns wide, as it is else: a hook whose program reads its domain."""
+    return gradient * 2 if gradient.shape[-1] == 128 else gradient
+
+
+def _hooked_beside(tokens, cotangents: tuple, hook: Callable):
+    """`gemm_route.kernel_gradients_beside` of `tokens` with `cotangents` over two groups (96 and 160 rows),
+    each gradient stored through `hook` (`MatrixCotangent`), interpreted."""
+    from dew.nn.kernels.templates.gemm.hooks import MatrixCotangent
+
+    return gemm_route.kernel_gradients_beside(
+        tokens, cotangents, jnp.asarray((96, 160), jnp.int32), None, out_dtype=jnp.float32, precision=None,
+        interpret_on_cpu=True, epilogue=MatrixCotangent(hook, "float32"))
+
+
+def _grouped_sums(tokens, cotangent) -> jax.Array:
+    """`_hooked_beside`'s groups' kernel gradient of `cotangent`, exactly, in fp32."""
+    rows, wide = np.asarray(tokens, np.float64), np.asarray(cotangent, np.float64)
+    return jnp.asarray(np.stack([rows[start:end].T @ wide[start:end]
+                                 for start, end in itertools.pairwise((0, 96, 256))]), jnp.float32)
+
+
+def _hooked_together(launches) -> list:
+    """The hooked kernel gradient launches `launches` saw, each with whether it reads cotangents beside."""
+    return [bool(seen.arguments.arguments.get("beside")) for seen in launches
+            if isinstance(seen.op, grouped_matmul.MosaicTgmm) and seen.arguments.arguments["hooks"].epilogue]
+
+
+@runs("sm90")
+def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_binding_each_width():
+    """`gemm_route.kernel_gradients_beside` of a query's and a key's cotangents (128 and 64 columns, a
+    grouped-query projection's) through one epilogue (row 17770): bound at each gradient's own width
+    (`locality.bound`), one launch runs it where every width's binding is one cell's program, each gradient
+    exactly the hook of its sums; a hook reading its width binds two programs, which no launch shares, so it
+    refuses (`KernelRefused`), never the first width's program run on the other's gradient."""
+    from dew.nn.kernels import selection
+
+    draw = np.random.default_rng(1964)
+    tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (128, 64))
+    with generation.assumed("sm90"), tuning.seen() as launches:
+        got = _hooked_beside(tokens, cotangents, _round_trip)
+    assert _hooked_together(launches) and all(_hooked_together(launches)), _hooked_together(launches)
+    for found, cotangent in zip(got, cotangents, strict=True):
+        want = _round_trip(_grouped_sums(tokens, cotangent))
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
+    with generation.assumed("sm90"), pytest.raises(selection.KernelRefused):
+        _hooked_beside(tokens, cotangents, _wide_doubled)
+
+
+@runs("sm90")
+def test_a_vmapped_pairs_hooked_kernel_gradients_run_each_items_one_launch():
+    """`gemm_route.kernel_gradients_beside` through an epilogue, vmapped over two items (row 17770): each
+    item its own one launch over its cotangents side by side, as the call admitted it, never the hook run on
+    each gradient apart; each gradient exactly the hook of its item's sums."""
+    draw = np.random.default_rng(1965)
+    tokens = jnp.asarray(draw.integers(-2, 3, (2, 256, 128)), jnp.bfloat16)
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (2, 256, 128)), jnp.bfloat16) for _ in range(2))
+    with generation.assumed("sm90"), tuning.seen() as launches:
+        got = jax.vmap(lambda tokens, *cotangents: _hooked_beside(tokens, cotangents, _round_trip))(
+            tokens, *cotangents)
+    assert _hooked_together(launches) and all(_hooked_together(launches)), _hooked_together(launches)
+    for found, cotangent in zip(got, cotangents, strict=True):
+        for item in range(2):
+            want = _round_trip(_grouped_sums(tokens[item], cotangent[item]))
+            np.testing.assert_array_equal(np.asarray(found[item]), np.asarray(want))
+
+
 def _hooked_pullback(product, operands: tuple, cotangents: tuple):
     """`product`'s launch's hooked pullback as the algebra's pass calls it (`hooked._call`): its span's glue
     (`KernelGlue`, its `hooked` called through its `layout`) and the span's operands, typed."""

@@ -755,17 +755,44 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         # program stores it.
         kernel = 'kernel' in ba
         extent = routed if kernel else ba['tokens'].shape[-1] // hooks.ranges
-        width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if kernel else ba['cotangent'].shape[-1]
+        first, *beside = (each.shape[-2 if ba.get('trans_rhs') else -1] if kernel else each.shape[-1]
+                          for each in (ba['kernel' if kernel else 'cotangent'], *(ba.get('beside') or ())))
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))
-        after = bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit)
-        if not ba.get('dense') and not _restricts_whole(after):
+        after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
+        # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
+        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding is the
+        # first's program (`_alike`), sideless (a side's extents the first's), else no launch runs it.
+        if set(beside) - {first} and (ba.get('epilogue_operands') or not all(
+                _alike(after, bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit))
+                for width in set(beside) - {first})):
+            after, handed = None, hooks.epilogue
+        elif not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
             after, handed = None, hooks.epilogue
     return dataclasses.replace(
         hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
         if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
+
+
+def _alike(first, other) -> bool:
+    """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
+    every tile: the same binding (a hook declared local, or one domain's), or restrictions each computed by a
+    cell (`RowProgram.cell`) whose bodies are one program, so any tile of either is that cell's map."""
+    if other is first:
+        return True
+    cells = []
+    for binding in (first, other):
+        rule = _program(binding)
+        rule = rule.row if isinstance(rule, DenseProgram) else rule
+        if not isinstance(rule, RowProgram) or rule.cell is None:
+            return False
+        cells.append(tiled_body(rule.cell, *(
+            jax.ShapeDtypeStruct(tuple(1 if axis is None else (1, rule.unit)[axis] for axis in dims),
+                                 full.dtype)
+            for dims, full in zip(rule.axes, rule.inputs, strict=True))))
+    return str(cells[0]) == str(cells[1])
 
 
 def _restricts_whole(epilogue) -> bool:
