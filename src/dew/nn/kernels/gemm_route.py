@@ -224,8 +224,8 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
     prologue side's along the rows' columns, its 'depth'), the one set of mesh axes splitting each (None where
     none does), and an operand splitting one. The product's operands place their dimension; a hook's side
     another way resharded to it (a gain split on `(fsdp, tensor)` beside features on `fsdp`), its split
-    placing a dimension the product's operands leave whole. None where another dimension is split, a side's
-    kept one by two sets of axes the product's leave whole, or none."""
+    placing a dimension the product's operands leave whole on the axes they leave. None where another
+    dimension is split, a side's kept one by two sets of the axes the product's leave, or none."""
     from dew.mesh import mesh_axes, placed_once
     from dew.nn.sharding import explicit_spec
 
@@ -240,8 +240,8 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
     product: dict[str, dict] = {'rows': {}, 'columns': {}}
     sided: dict[str, dict] = {'rows': {}, 'columns': {}}
     for place, operand in enumerate(operands):
-        placed = None if operand is None else explicit_spec(operand)
-        entries = () if placed is None else placed.spec.partitions
+        spec = None if operand is None else explicit_spec(operand)
+        entries = () if spec is None else spec.spec.partitions
         dims = {at[place]: name for name, at in kept.items() if place in at}
         if any(entry is not None for at, entry in enumerate(entries) if at not in dims):
             return None
@@ -249,13 +249,22 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
             if at < len(entries) and entries[at] is not None:
                 (product if place < 2 else sided)[name].setdefault(entries[at], operand)
     names = ('rows', 'columns')
-    if any(len(product[name]) > 1 or (not product[name] and len(sided[name]) > 1) for name in names):
+    if any(len(product[name]) > 1 for name in names):
         return None
-    # The product's operands place their dimensions first, the rows' before the columns'; a side's split
-    # then places a dimension they leave whole on the axes they leave (`placed_once`), the side resharded.
-    placed = placed_once((*(next(iter(product[name]), None) for name in names),
-                          *(None if product[name] else next(iter(sided[name]), None) for name in names)))
-    splits = {name: placed[at] or placed[at + len(names)] for at, name in enumerate(names)}
+    # The product's operands place their dimensions first, the rows' before the columns' (`placed_once`); a
+    # side's split then places a dimension they leave whole on the axes they leave, the side resharded: two
+    # sides' splits of it alike on those axes one split.
+    placed = dict(zip(names, placed_once(tuple(next(iter(product[name]), None) for name in names)),
+                      strict=True))
+    reserved = {axis for entry in placed.values() for axis in mesh_axes(entry)}
+    left = {name: {free: operand for entry, operand in sided[name].items()
+                   if (free := tuple(axis for axis in mesh_axes(entry) if axis not in reserved))}
+            for name in names if placed[name] is None and not product[name]}
+    if any(len(each) > 1 for each in left.values()):
+        return None
+    beside = dict(zip(names, placed_once(tuple(next(iter(left.get(name, {})), None) for name in names)),
+                      strict=True))
+    splits = {name: placed[name] or beside[name] for name in names}
     splitting = next((operand for name in names for entry, operand in (*product[name].items(),
                                                                          *sided[name].items())
                       if set(mesh_axes(entry)) & set(mesh_axes(splits[name]))), None)
