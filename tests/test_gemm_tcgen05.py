@@ -921,11 +921,11 @@ def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
 def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them():
     """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048), its streams' tiles
     staged a read-out chunk at a time at a pair's 128 x 64 tile of one, two and three programs a
-    multiprocessor at one accumulator turn: two stagings of each (`Tiles.side_slots`), each next chunk's copied into one as the last
-    one's is read out of the other, taken wherever the call holds them at its ring and programs (`legal`:
-    the planner holding the second staging's shared memory), at several programs too, and priced under one
-    staging's (row 17914's review: a second staging at three programs held no third program's shared
-    memory, which its plan refuses, not its count of programs)."""
+    multiprocessor at one accumulator turn: two stagings of each (`Tiles.side_slots`), each next chunk's
+    copied into one as the last one's is read out of the other, taken wherever the call holds them at its
+    ring and programs (`legal`: the planner holding the second staging's shared memory), at several
+    programs too, and priced under one staging's (row 17914's review: a second staging at three programs
+    held no third program's shared memory, which its plan refuses, not its count of programs)."""
     step, shapes = _streams_read(rows=32768)
     with generation.assumed("sm103"), tuning.seen() as seen:
         target = generation.gpu_target()
@@ -936,8 +936,8 @@ def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them
         derived = op.derived(ba, target)
         held = {}
         for programs in (1, 2, 3):
-            tile = dataclasses.replace(derived, block_n=64, cluster=2, family="tcgen05.pair", programs=programs,
-                                       turns=1, side_slots=1)
+            tile = dataclasses.replace(derived, block_n=64, cluster=2, family="tcgen05.pair",
+                                       programs=programs, turns=1, side_slots=1)
             slotted = dataclasses.replace(tile, side_slots=2)
             if op.legal(ba, tile, target) and op.legal(ba, slotted, target):
                 held[programs] = op._walk_seconds(ba, slotted, target), op._walk_seconds(ba, tile, target)
