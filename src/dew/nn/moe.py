@@ -1916,25 +1916,25 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     table). Each round's rows go back over its runs into the rounds' total (`_exchanged`, into rows no other
     round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
     (`overflow_rounds`)."""
-    send = routed()
-    wired = None if wire is None else wired_rows(
-        wire, send if wire_dtype is None else send.astype(wire_dtype))
     leaves, wide, read = _read_wide(parameters)
-    sent, received, held_runs = runs_of(0)
-    arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
-                         updates=updates, wired=wired)
-    rows, observed = projected(arrived, read(leaves, wide), held_runs)
-    returned = _exchanged(rows, jnp.zeros((slots, rows.shape[-1]), rows.dtype), received, sent,
-                          updates=updates)
     if most <= share:
+        send = routed()
+        wired = None if wire is None else wired_rows(
+            wire, send if wire_dtype is None else send.astype(wire_dtype))
+        sent, received, held_runs = runs_of(0)
+        arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                             updates=updates, wired=wired)
+        rows, observed = projected(arrived, read(leaves, wide), held_runs)
+        returned = _exchanged(rows, jnp.zeros((slots, rows.shape[-1]), rows.dtype), received, sent,
+                              updates=updates)
         return returned, observed
 
     def read_projected(rows, leaves, wide, runs):
         return projected(rows, read(leaves, wide), runs)
 
-    return overflow_rounds(runs_of, read_projected, routed, (returned, observed), (arrived, held_runs),
-                           rounds, send, leaves, wide, wired, most_rounds=-(-most // share), share=share,
-                           updates=updates)
+    return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
+                           slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
+                           share=share, updates=updates, wire=wire, wire_dtype=wire_dtype)
 
 
 def _exchange_combined[Parameters](
@@ -2019,7 +2019,7 @@ def _exchange_combined[Parameters](
         weight = _exchanged(weights, jnp.zeros((held,), weights.dtype), landed.sent, landed.received,
                             updates=updates)
         grouped = landed.grouped.astype(experts.dtype)
-        real = grouped < per_shard
+        real = jnp.arange(held, dtype=jnp.int32) < jnp.sum(landed.groups)
         # Each landed row's slots, sorted by row, at most `reach` a row: a row past its slots reads the
         # padding slot past the round's (`held`), whose projection no sum reads and which weighs nothing.
         keys = jnp.where(real, place, landing)
