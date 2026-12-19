@@ -898,7 +898,8 @@ def test_a_b300s_plain_two_sided_epilogue_reads_its_tile_out_a_chunk_at_a_time()
     hooks = [each.arguments.arguments["hooks"] for each in launches]
     assert launches and all(column_local(each.epilogue) for each in hooks), hooks
     tiles = {each.config for each in launches}
-    assert all(tile is not None and tile.family.startswith("tcgen05") and tile.staging for tile in tiles), tiles
+    assert all(tile is not None and tile.family.startswith("tcgen05") and tile.staging
+               for tile in tiles), tiles
 
 
 @COMPILES_ON_CPU
