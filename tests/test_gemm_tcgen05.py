@@ -837,9 +837,12 @@ def test_a_b300s_one_turn_tile_of_two_programs_prices_each_ones_finish_beside_th
                      and each.arguments.arguments["hooks"].epilogue is not None]
         one_cta = dataclasses.replace(op.derived(ba, target), block_n=64, stages=3, cluster=1,
                                       family="tcgen05", programs=2)
-        seconds = {name: op._priced(ba, dataclasses.replace(one_cta, **fields), target).seconds(1)
-                   for name, fields in (("two turns", {}), ("one turn", {"turns": 1}),
-                                        ("one program one turn", {"turns": 1, "programs": 1}))}
+        tiles = {name: dataclasses.replace(one_cta, **fields)
+                 for name, fields in (("two turns", {"turns": 2}), ("one turn", {"turns": 1}),
+                                      ("one program one turn", {"turns": 1, "programs": 1}))}
+        assert all(op._admits(ba, tile, target) and op.legal(ba, tile, target)
+                   for tile in tiles.values()), tiles
+        seconds = {name: op._priced(ba, tile, target).seconds(1) for name, tile in tiles.items()}
     assert seconds["one turn"] <= 1.1 * seconds["two turns"], seconds
     assert seconds["one turn"] < seconds["one program one turn"], seconds
 

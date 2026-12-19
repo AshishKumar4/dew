@@ -1099,7 +1099,9 @@ class SplitWalk:
         the other turn, the first tile's products before any (its fill) and the last wave's after every
         product and every read (its drain). A multiprocessor of several programs at one turn each overlaps
         alike, one program's finish beside another's products (a B300's one-CTA 128 x 64 read at two programs
-        ran 343.8 us at one turn against 332 at two, wave 28, where its one turn priced 600). Unsplit, a
+        ran 343.8 us at one turn against 332 at two, wave 28, where its one turn priced 600). One wave
+        overlaps none of it: a program walks one tile, and the programs a multiprocessor holds start
+        together, their products sharing its tensor cores, then their finishes together. Unsplit, a
         balanced tail's saving (`saved`) comes off it."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waited = self.busiest(splits) * self.serial
