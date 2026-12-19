@@ -725,7 +725,7 @@ fn term_at(types: &[NodeType], c: usize) -> Result<&Aval, Fault> {
 }
 
 /// `v` as an index below `len`.
-fn index_of(v: i64, len: usize) -> Option<usize> {
+pub(crate) fn index_of(v: i64, len: usize) -> Option<usize> {
     if v >= 0 && (v as u64) < (len as u64) {
         Some(v as u64 as usize)
     } else {

@@ -9,9 +9,12 @@ without this module: outside a tuning run, nothing here is loaded."""
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import dataclasses
+import functools
 import json
 import logging
+import statistics
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
@@ -51,6 +54,7 @@ from dew.nn.kernels.tuning import (
 )
 
 if TYPE_CHECKING:
+    from dew._rime import facts as cost
     from dew.nn.kernels.pick_store import _Fresh, _Store
     from dew.nn.kernels.templates import assembled
 
@@ -59,6 +63,15 @@ _log = logging.getLogger(__name__)
 
 REPEATS = 5
 """The timed launches of each config."""
+
+CALIBRATED = 8
+"""The configs of a GPU model's family its calibration holds measured beside their prices before it ranks a
+sweep (`_ranked`): fewer, and every candidate is measured."""
+
+LIKELY = 0.05
+"""The least chance of being the fastest a candidate's calibrated price leaves it for a sweep to measure it
+(`_ranked`, rime's `select_candidates`): on the cost-model benchmark's 63 candidate groups (row 17602),
+measuring those kept 4.5 of 7.2 a group at a 1.4% mean regret, against 6% trusting the price's pick."""
 
 
 class Untunable(ValueError):
@@ -191,13 +204,210 @@ def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> boo
     return op.pinnable(ba, completed) and not report.certified(op, ba, completed)
 
 
+class _Calibration:
+    """A GPU model's calibration of Dew's prices over a process's tuning runs: the rows its stores held when a
+    sweep first asked (`_stored_rows`), each config measured here since added as it is measured (`measured`),
+    fitted again only once rows were added (rime's `ResidualCalibrator`: a log bias a family, shrunk toward
+    the GPU model's, and its spread)."""
+
+    def __init__(self, rows: list[tuple[str, str, float, float]]):
+        self.rows, self._fitted = rows, None
+
+    def counted(self, family: str) -> int:
+        """The configs of `family` measured beside their prices."""
+        return sum(row[1] == family for row in self.rows)
+
+    def fitted(self) -> cost.ResidualCalibrator:
+        """The calibration of its rows; Dew's prices as they are where none is measured yet."""
+        from dew._rime import facts as cost
+
+        if self._fitted is None:
+            self._fitted = (cost.ResidualCalibrator.fit(self.rows) if self.rows
+                            else cost.ResidualCalibrator.pure_physics())
+        return self._fitted
+
+    def measured(self, rows: Sequence[tuple[str, str, float, float]]) -> None:
+        """`rows` measured here, the next fit's."""
+        if rows:
+            self.rows, self._fitted = [*self.rows, *rows], None
+
+
+_CALIBRATIONS: dict[tuple[str, bool], _Calibration] = {}
+"""Each GPU model's calibration (`_calibration`), its stores read once a process; a process ignoring
+tokamax's cache its own apart."""
+
+
+def _calibration(kind: str) -> _Calibration:
+    """The calibration of Dew's prices on GPUs of `kind`, its stores read on its first sweep; where tokamax's
+    cache is ignored (`--tokamax_ignore_autotuning_cache`, as `_timings_of` ignores the stored picks), none
+    read, its rows this process's measurements alone."""
+    ignored = bool(tokamax_config.ignore_autotuning_cache.value)
+    if (held := _CALIBRATIONS.get((kind, ignored))) is None:
+        held = _CALIBRATIONS[kind, ignored] = _Calibration([] if ignored else _stored_rows(kind))
+    return held
+
+
+def _stored_rows(kind: str) -> list[tuple[str, str, float, float]]:
+    """Every config the stores of GPUs of `kind` hold measured beside its price (`_benchmarks`'
+    `priced_seconds`), a calibration row each (`_measured_row`)."""
+    from dew.nn.kernels.pick_store import _stored_picks
+
+    return [row for (op, _), picks in _stored_picks(kind).items() if isinstance(op, KernelOp)
+            for timings in picks.values() for _, timing in timings._ran()
+            if (row := _measured_row(kind, _family(op), timing)) is not None]
+
+
+def _measured_row(kind: str, family: str, timing: tokamax.BenchmarkData
+                  ) -> tuple[str, str, float, float] | None:
+    """A measured config's calibration row, `(kind, family, priced seconds, median measured seconds)`; None
+    where Dew priced it not."""
+    priced = timing.metadata.get("priced_seconds")
+    if not isinstance(priced, float) or priced <= 0 or not timing.evaluation_times_ms:
+        return None
+    ran = sorted(timing.evaluation_times_ms)
+    return kind, family, priced, ran[len(ran) // 2] * 1e-3
+
+
+def _family(op: KernelOp) -> str:
+    """The family a calibration groups a launch's prices by: its op's module (a GEMM's, an attention's, a
+    recurrence's, a row kernel's)."""
+    return type(op).__module__.rsplit(".", 1)[-1]
+
+
+NVML_CLOCK_SM = 1
+"""`nvmlClockType_t`'s SM clock (nvml.h)."""
+
+
+@functools.cache
+def _nvml() -> ctypes.CDLL | None:
+    """NVML, loaded and started once a process; None where it loads or starts none (a CPU's, a TPU's
+    process)."""
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+    except OSError as error:
+        _log.debug("no NVML library loads here (%s): its measurements record no SM clock", error)
+        return None
+    if status := nvml.nvmlInit_v2():
+        _log.info("NVML starts none here (status %d): its measurements record no SM clock", status)
+        return None
+    return nvml
+
+
+def _clock_reader(device) -> Callable[[], int | None] | None:
+    """A reading of the SM clock (MHz) of the GPU `device` is, through NVML (`nvmlDeviceGetClockInfo`) at the
+    PCI bus the CUDA driver states of its ordinal (`_devices.device_handle`: the GPU it maps the ordinal to
+    under `CUDA_VISIBLE_DEVICES`, by index or UUID, where NVML's own index counts every GPU); None where no
+    NVML or driver loads here, or either places the GPU nowhere."""
+    from dew import _devices
+
+    if device.platform != "gpu" or (nvml := _nvml()) is None:
+        return None
+    if (driver := _devices.device_handle(device.local_hardware_id)) is None:
+        return None
+    cuda, ordinal = driver
+    bus, gpu = ctypes.create_string_buffer(32), ctypes.c_void_p()
+    if status := cuda.cuDeviceGetPCIBusId(bus, len(bus), ordinal) or nvml.nvmlDeviceGetHandleByPciBusId_v2(
+            bus, ctypes.byref(gpu)):
+        _log.info("no NVML handle of %s (status %d): its measurements record no SM clock", device, status)
+        return None
+
+    def read() -> int | None:
+        clock = ctypes.c_uint()
+        return None if nvml.nvmlDeviceGetClockInfo(gpu, NVML_CLOCK_SM, ctypes.byref(clock)) else clock.value
+    return read
+
+
+def _timed(op: KernelOp, fill: Callable, config: Hashable, replays: Mapping | None) -> Callable | None:
+    """The program a sweep times `config` of `op`'s launch by, on the arrays `fill` places (`materialized`):
+    the launch as its call runs it, a pulled op's forward and pullback together (`report.reversed_run`, as
+    certification compiles it), or with `replays` (an admitted call's, `tuning_evidence.bound_replays`) its
+    replay of the call's own program, None where it holds none. The one program a config is priced by
+    (`_price`) and measured by (`_measured`)."""
+    from dew.nn.kernels.templates import report
+
+    if replays is not None:
+        return replays.get(config)
+    configured = op.replace(config=config)
+
+    def run(*arrays):
+        args, kwargs = fill(list(arrays))
+        return configured(*args, **kwargs)
+    return report.reversed_run(run) if op.pulled else run
+
+
+def _price(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> float | None:
+    """The seconds Dew prices the program `timed` at on `specs` on the GPU in effect: each kernel launch its
+    trace takes (`launches.priced_trace`) as emission counts it (`emission.launched_kernels`), each
+    `cost.launch_seconds` at the programs its multiprocessors hold of it; None where emission counts some
+    launch's work in none, or the launch's pricing refuses it."""
+    from dew._rime import facts as cost
+    from dew.nn.kernels import launches
+    from dew.nn.kernels.templates import emission
+
+    if timed is None:
+        return None
+    try:
+        found = emission.launched_kernels(launches.priced_trace(timed, *specs).jaxpr)
+    except ValueError as error:
+        _log.info("no price of %s (%s): its sweep ranks no config", timed, error)
+        return None
+    if not found:
+        return None
+    target = generation.gpu_target()
+
+    def held(kernel) -> int:
+        return emission.resident_at(kernel, emission.resident_of(kernel), target)
+    return sum(cost.launch_seconds(counted.work, emission.launch_programs(kernel), target,
+                                   resident=held(kernel), warps=counted.warps)
+               for kernel, counted in found)
+
+
+def _ranked(space: Sequence[Hashable], prices: Mapping[Hashable, float | None], derived: Hashable,
+            calibration: _Calibration, kind: str, family: str) -> tuple[list[Hashable], int]:
+    """`space` in the order a sweep measures it, and how many of it the sweep measures (`_swept`): first
+    those whose calibrated price leaves a chance of `LIKELY` or more of being the fastest (rime's
+    `select_candidates`) and the launch's `derived` config, then the rest in reserve, each in its order of
+    expected relative regret; every one, in its own order, where Dew prices some not or its GPU model's
+    `family` holds fewer than `CALIBRATED` measured configs. An empty space is empty."""
+    from dew._rime import facts as cost
+
+    priced = [price for config in space if (price := prices.get(config)) is not None]
+    if not space or calibration.counted(family) < CALIBRATED or len(priced) < len(space):
+        return list(space), len(space)
+    fitted = calibration.fitted()
+    estimates = [fitted.predict(price, sku=kind, family=family) for price in priced]
+    chosen = cost.select_candidates(estimates, min_prob_best=LIKELY)
+    kept = {*chosen.shortlist, *(at for at, config in enumerate(space) if config == derived)}
+    order = sorted(range(len(space)), key=lambda at: (at not in kept, chosen.expected_regret[at]))
+    return [space[at] for at in order], len(kept)
+
+
+def _swept[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed],
+                     compiled: Callable[[Hashable], Compiled], ranked: Sequence[Hashable], wanted: int,
+                     measure: Callable[[dict[Hashable, Compiled]], int]) -> None:
+    """Compile and measure `ranked`'s configs in turn (`_candidate_compiles`; `measure`, how many of those
+    compiled it measured): its first `wanted`, then as many more of the rest, in order, as those before were
+    refused (certification's spill, or the measurement's own refusal), until `wanted` are measured or none
+    remain: a refused pick and derived config never empty a sweep a viable config remains to."""
+    pending, held = list(ranked), 0
+    while pending and held < wanted:
+        batch, pending = pending[:wanted - held], pending[wanted - held:]
+        held += measure(_candidate_compiles(op, ba, calls, compiled, batch))
+
+
+def _space(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
+    """The configs a launch's sweep takes: those every one of `calls` takes (`_takes`), else its bucket's."""
+    return _takes(calls) if calls else list(_live_bucket(op, ba).autotuning_configs)
+
+
 def _candidate_compiles[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed],
-                                  compiled: Callable[[Hashable], Compiled]
-                                  ) -> dict[Hashable, Compiled]:
-    """As soon as a config passes certification at each placement, compile it at the first.
-    The tuner takes the results in proposal order after all compiles finish."""
+                                  compiled: Callable[[Hashable], Compiled],
+                                  configs: Sequence[Hashable] | None = None) -> dict[Hashable, Compiled]:
+    """As soon as a config of `configs` (the launch's space where None, `_space`) passes certification at
+    each placement, compile it at the first. The tuner takes the results in proposal order after all
+    compiles finish."""
     bucket = _live_bucket(op, ba)
-    configs = _takes(calls) if calls else list(bucket.autotuning_configs)
+    configs = _space(op, ba, calls) if configs is None else configs
     placed = calls[0].placed if calls else Placement.current()
 
     def candidate(config):
@@ -224,26 +434,21 @@ def _timeable_at(call: Observed, config: Hashable) -> bool:
 def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
     """Time admitted candidates individually on the device, with an eviction before each run.
     Each configuration pays for its own kernels (`dew.telemetry.benchmark.device_time`)."""
-    from dew.nn.kernels.templates import report
     from dew.telemetry.benchmark import CuptiHeld, NoKernels, behind, device_time, eviction
 
     arrays, fill = materialized(op, ba)
     flush = eviction()
     admission = calls[0].admission if calls else None
-    replays = tuning_evidence.bound_replays(admission)
+    replays = tuning_evidence.bound_replays(admission) if admission is not None else None
+    placed = calls[0].placed if calls else Placement.current()
+    device = get_default_device()
+    kind, family, read_clock = device.device_kind, _family(op), _clock_reader(device)
 
     def compiled(config):
-        configured = op.replace(config=config)
-
-        def run(*arrays):
-            args, kwargs = fill(list(arrays))
-            return configured(*args, **kwargs)
-
-        # A pulled op's call timed as reverse mode runs it (`report.reversed_run`), as certification compiles
-        # it: backward's kernels beside forward's, since a forward's time alone picks its backward unseen.
-        timed = report.reversed_run(run) if op.pulled else run
-        if admission is not None:
-            timed = replays[config]
+        # A pulled op's call timed as reverse mode runs it, as certification compiles it: backward's kernels
+        # beside forward's, since a forward's time alone picks its backward unseen; an admitted call's replay.
+        timed = _timed(op, fill, config, replays)
+        assert timed is not None  # an admitted call's configs certified are those it replays (`_timeable_at`)
 
         def launched(arrays):
             return timed(*arrays)
@@ -267,59 +472,108 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         except jax.errors.JaxRuntimeError as error:
             return error
 
+    # Each config priced as the program it is timed by, at the call's placement, and the space ranked by its
+    # calibrated prices: a sweep measures the configs it leaves a chance, a refused one's place the next's.
+    space = _space(op, ba, calls)
+    specs = [jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays]
+    with _placed_in(placed):
+        prices = {config: _price(_timed(op, fill, config, replays), specs) for config in space}
+    ranked, wanted = _ranked(space, prices, _live_bucket(op, ba).heuristics_config, _calibration(kind), kind,
+                             family)
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
     read = {}
-    candidates = _candidate_compiles(op, ba, calls, attempted)
-    # The device reads every run, the flush's own first. CUPTI takes one subscriber, a TPU one capture, so
-    # where a profile capture holds it on any run, the launch keeps its heuristic until a later compile.
+    clocks: dict[Hashable, float | None] = {}
+    def timed_on(timer, candidates) -> None:
+        for config, built in candidates.items():
+            try:
+                if isinstance(built, Exception):
+                    raise built
+                executable, lowering, compiled_ms = built
+                # Judge the actual replay executable, not a certification at a different shape or
+                # a queued verdict from the enclosing capture. Never time a spilling candidate.
+                if jax.default_backend() == "gpu":
+                    # Its binaries read on a GPU alone: a CPU run or a server settling its picks loads no
+                    # binary reader.
+                    from dew.nn.kernels.templates import assembled
+
+                    binaries = assembled.binaries(executable)
+                    if past := past_block(binaries, generation.gpu_target().multiprocessor):
+                        timings[config] = ValueError(f"candidate binaries no block launches: {past}")
+                        continue
+                    refused = [b.kernel for b in binaries if b.refused] if admission is not None else []
+                    if refused:
+                        timings[config] = ValueError(f"candidate binaries refused: {refused}")
+                        continue
+                runs, after = [], []
+                for _ in range(REPEATS):
+                    runs.append(timer.behind(executable, flush, arrays))
+                    # Read as each timed run returns: a post-run observation, not its clock while it ran.
+                    if read_clock is not None and (clock := read_clock()) is not None:
+                        after.append(clock)
+                clocks[config] = statistics.median(after) if after else None
+            except jax.errors.JaxRuntimeError as error:
+                if not _resource_exhausted(error.payloads):
+                    raise
+                timings[config] = error
+                continue
+            except NoKernels as error:
+                # The device read none of the config's own kernels: its time would read as zero, so no
+                # pick.
+                timings[config] = error
+                continue
+            read[config] = runs, lowering, compiled_ms
+
     try:
-        with device_time() as device:
-            for config, built in candidates.items():
-                try:
-                    if isinstance(built, Exception):
-                        raise built
-                    executable, lowering, compiled_ms = built
-                    # Judge the actual replay executable, not a certification at a different shape or
-                    # a queued verdict from the enclosing capture. Never time a spilling candidate.
-                    if jax.default_backend() == "gpu":
-                        # Its binaries read on a GPU alone: a CPU run or a server settling its picks loads no
-                        # binary reader.
-                        from dew.nn.kernels.templates import assembled
-
-                        binaries = assembled.binaries(executable)
-                        if past := past_block(binaries, generation.gpu_target().multiprocessor):
-                            timings[config] = ValueError(f"candidate binaries no block launches: {past}")
-                            continue
-                        refused = [b.kernel for b in binaries if b.refused] if admission is not None else []
-                        if refused:
-                            timings[config] = ValueError(f"candidate binaries refused: {refused}")
-                            continue
-                    runs = [device.behind(executable, flush, arrays) for _ in range(REPEATS)]
-                except jax.errors.JaxRuntimeError as error:
-                    if not _resource_exhausted(error.payloads):
-                        raise
-                    timings[config] = error
-                    continue
-                except NoKernels as error:
-                    # The device read none of the config's own kernels: its time would read as zero, so no
-                    # pick.
-                    timings[config] = error
-                    continue
-                read[config] = runs, lowering, compiled_ms
+        _swept(op, ba, calls, attempted, ranked, wanted, _measuring(read, timings, timed_on, device_time))
     except CuptiHeld as error:
-        return Timings(dict.fromkeys(candidates, error))
+        # The session's profiler held: the configs read before it kept, the batch it held marked (`measure`),
+        # the reserve's never compiled.
+        _log.info("%s's sweep stopped at a held profiler (%s): %d configs read", type(op).__name__, error,
+                  len(read))
     evidence = {} if admission is None else admission.programs
-    return Timings({**timings, **_benchmarks(read, evidence)})
+    measured = _benchmarks(read, evidence, prices, clocks)
+    # Each config measured beside its price, this process's calibration's from its next sweep.
+    _calibration(kind).measured([row for timing in measured.values()
+                                 if (row := _measured_row(kind, family, timing)) is not None])
+    return Timings({**timings, **measured})
 
 
-def _benchmarks(read: Mapping, programs: Mapping) -> dict[Hashable, tokamax.BenchmarkData]:
+def _measuring(read: Mapping, timings: dict, timed_on: Callable, timing: Callable) -> Callable[[dict], int]:
+    """The batch measurement a sweep takes (`_swept`'s `measure`): a batch's compiled candidates timed under
+    one of `timing`'s sessions (`device_time`: the device reads every run, the flush's own first) by
+    `timed_on`, which fills `read`; how many it read. CUPTI takes one subscriber, a TPU one capture, so where
+    a profile capture holds it (`CuptiHeld`) the batch's unread candidates take its error into `timings`
+    and it passes on: the sweep stops, no later config compiled, every config read before it kept."""
+    from dew.telemetry.benchmark import CuptiHeld
+
+    def measure(candidates) -> int:
+        before = len(read)
+        try:
+            with timing() as timer:
+                timed_on(timer, candidates)
+        except CuptiHeld as error:
+            timings.update(dict.fromkeys((config for config in candidates if config not in read), error))
+            raise
+        return len(read) - before
+    return measure
+
+
+def _benchmarks(read: Mapping, programs: Mapping, prices: Mapping | None = None, clocks: Mapping | None = None
+                ) -> dict[Hashable, tokamax.BenchmarkData]:
     """The configs `_measured` timed, each run's time the sum of its own kernels' (`DeviceTime.behind`),
-    the kernels it ran named in its metadata (`kernels`: a pulled op's backward among them)."""
+    the kernels it ran named in its metadata (`kernels`: a pulled op's backward among them), and Dew's price
+    of it where it prices it (`priced_seconds`, the calibration's rows, `_measured_row`) and the median SM
+    clock NVML read as each of its runs returned (`sm_clock_after_mhz`, a post-run observation)."""
+    prices, clocks = prices or {}, clocks or {}
     return {config: tokamax.BenchmarkData(compile_time_ms=compiled_ms, lower_time_ms=lowering,
                                           metadata={"kernels": sorted({kernel.name for run in runs
                                                                        for kernel in run}),
                                                     **({"program": programs[config]}
-                                                       if config in programs else {})},
+                                                       if config in programs else {}),
+                                                    **({"priced_seconds": float(prices[config])}
+                                                       if prices.get(config) is not None else {}),
+                                                    **({"sm_clock_after_mhz": clocks[config]}
+                                                       if clocks.get(config) is not None else {})},
                                           evaluation_times_ms=tuple(sum(kernel.milliseconds for kernel in run)
                                                                     for run in runs))
             for config, (runs, lowering, compiled_ms) in read.items()}

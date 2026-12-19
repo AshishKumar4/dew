@@ -142,7 +142,7 @@ pub fn axis_moves(
                 .zip(target.iter())
                 .all(|(&s, &t)| lay[s] == after[t])
         {
-            for (s, t) in source.into_iter().zip(target.into_iter()) {
+            for (s, t) in source.into_iter().zip(target) {
                 moves[s] = Some(t);
             }
         }
@@ -455,11 +455,9 @@ impl<'a> Anchored<'a> {
             if let Some(f) = Self::positive_literal_of(graph, laid_off_map, rhs) {
                 factor = f;
                 argument = laid_off_map[lhs];
-            } else if let Some(f) = Self::positive_literal_of(graph, laid_off_map, lhs) {
-                factor = f;
-                argument = laid_off_map[rhs];
             } else {
-                return None;
+                factor = Self::positive_literal_of(graph, laid_off_map, lhs)?;
+                argument = laid_off_map[rhs];
             }
         }
 
@@ -1339,7 +1337,7 @@ mod tests {
         // Out-of-range destination axis in a composed `TermShaped` move MUST fail closed (`Ok(false)`).
         let mut bad_dst = mk_softmax_graph(false, false, 1.0);
         bad_dst.param_moves[1] = Some(vec![vec![Some(99)]]);
-        assert_eq!(lag_cancels(&bad_dst).unwrap(), false);
+        assert!(!lag_cancels(&bad_dst).unwrap());
 
         // 64 shared squarings (`2^64` factor multiplicity) MUST fail closed instead of wrapping to 0/1!
         let mut sq = mk_softmax_graph(false, false, 1.0);
@@ -1369,7 +1367,7 @@ mod tests {
             dtype: Some("float32".into()),
         });
         sq.nodes[6].children[0] = wrapped;
-        assert_eq!(lag_cancels(&sq).unwrap(), false);
+        assert!(!lag_cancels(&sq).unwrap());
 
         // Deep valid 20,000-node linear DAG MUST complete iteratively with zero stack overflow.
         let mut deep = mk_softmax_graph(false, false, 1.0);
@@ -1398,7 +1396,7 @@ mod tests {
             chain = nxt;
         }
         deep.nodes[6].children[0] = chain;
-        assert_eq!(lag_cancels(&deep).unwrap(), true);
+        assert!(lag_cancels(&deep).unwrap());
     }
 
     #[test]

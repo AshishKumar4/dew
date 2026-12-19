@@ -2,6 +2,7 @@
 folded in by template push piece 7, and its two-CTA pair `mosaic_sm100.PAIR`."""
 
 
+import contextlib
 import dataclasses
 import functools
 
@@ -274,6 +275,30 @@ def _mx_gradient():
 
     return gradient, (jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
                       jax.ShapeDtypeStruct((8192, 768), jnp.bfloat16))
+
+
+def _column_local_gradient(depth: int = 2048, width: int = 2048):
+    """A dense kernel gradient (8192 rows of `depth` by `width`) through a column-local momentum update (a
+    momentum tile, decay and scale columns, a depth row's scale, `test_gemm_template._momentum`) at a
+    three-stage tile staged 32 columns wide: its finish reads tensor memory out 32 columns at a time, each
+    side tile's same columns beside it, the read-out its pricing plans (row 17765). At the default
+    precision, as a step asks a bf16 gradient: the suite's highest would promote its sums a window at a
+    time (`Tcgen05Rings._promoted`), a mainloop's read of its own chunks."""
+    from test_gemm_template import _momentum
+
+    tile = dataclasses.replace(TILE, stages=3, staging=(32, 2))
+
+    def gradient(x, dy, momentum, decay, scale, rows):
+        sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                 Side(scale, ("columns",)), Side(rows, ("rows",)))
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, precision=jax.lax.Precision.DEFAULT,
+                               epilogue=Hook(ColumnLocal(_momentum), sides))
+
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+    return gradient, (bf16((8192, depth)), bf16((8192, width)), f32((1, depth, width)), f32((width,)),
+                      f32((width,)), f32((depth,)))
 
 
 def _mxfp8_pair():
@@ -591,6 +616,28 @@ def _pulled_sides():
     return step, (shaped((rows, depth)), shaped((experts, width, depth)), *(shaped((rows, width)),) * 2)
 
 
+def _adapted_shift(sources: int, *, named: bool = True):
+    """An adapted anchored read's shift (row 17674) at a looped decoder's shapes: two batch rows of 4096
+    tokens of 2048, the adapters' three rows of rank 32 (`[8192, 96] @ [96, 2048]`, grouped by batch row),
+    its epilogue reading the state, `sources` sources, each one's share and batch row's `c_s`, its starts
+    the site's own (`kernels.adapted_read.shifted`), the template `named` or chosen by default: six a looped
+    read's sources, seventeen a long loop's."""
+    from dew.nn.kernels import adapted_read
+
+    tokens, width, depth, groups = 8192, 2048, 96, 2
+
+    def shifted(low, matrix, state, shares, betas, *values):
+        with generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext():
+            return adapted_read.shifted(values, shares, low, matrix, starts=(1.0,) * sources, betas=betas,
+                                        state=state)
+
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+    return shifted, (bf16((tokens, depth)), bf16((depth, width)), bf16((tokens, width)),
+                     f32((tokens, sources)), f32((groups, sources, width)),
+                     *(bf16((tokens, width)),) * sources)
+
+
 def _combined_pulled():
     """A mixture's down projection of a SwiGLU its prologue (`activations.gated_hook`, the up its side) at a
     B300 step's shapes (4096 tokens of 8 routes over 32 experts, 512 to 2048), its rows weighed and summed
@@ -616,6 +663,27 @@ def _combined_pulled():
         jax.ShapeDtypeStruct((tokens * top_k,), jnp.int32),
         jax.ShapeDtypeStruct((tokens, top_k), jnp.int32), jax.ShapeDtypeStruct((experts,), jnp.int32),
         jax.ShapeDtypeStruct((tokens, width), jnp.float32))
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_adapted_shift_takes_the_template_where_its_sides_fit_and_xla_past_them():
+    """A B300's adapted anchored read's shift (`_adapted_shift`, row 17674), its launch chosen by default: of
+    six sources, one tcgen05 launch of its second product, its column-local epilogue read out 32 columns at
+    a time (`hooks.read_out`), its sources' tiles within a consumer's registers (`COMPILED`'s case compiles
+    it spill-free); of seventeen, its sides past the B300's shared memory and a consumer's registers at
+    every tile, XLA's arithmetic of the same shift, no refusal raised."""
+    for sources, taken in ((6, True), (17, False)):
+        shifted, shapes = _adapted_shift(sources, named=False)
+        with generation.assumed("sm103"), tuning.seen() as launches:
+            jax.eval_shape(shifted, *shapes)
+        hooked = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+                  and each.arguments.arguments["hooks"].epilogue is not None]
+        if taken:
+            [config] = hooked
+            assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
+            assert config.staging is not None and config.staging[0] == 32, config
+        else:
+            assert not hooked, (sources, launches)
 
 
 @COMPILES_ON_CPU
@@ -739,6 +807,7 @@ COMPILED = {
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
+    "column-local kernel gradient read out narrow, B300": ("sm103", _column_local_gradient),
     "mxfp8 projection, pair": ("sm100", _mxfp8_pair),
     "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
@@ -754,13 +823,15 @@ COMPILED = {
     "blockwise fp8 kernel gradient windows, B200": ("sm100", _blockwise_gradient),
     "blockwise fp8 kernel gradient windows, B300": ("sm103", _blockwise_gradient),
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
+    "adapted read's shift of six sources, B300": ("sm103", lambda: _adapted_shift(6)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_stagings` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail`; delayed NVFP4 up
 projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B attention's q, k and v
 side by side on the pair, each step's block the column tile's own matrix's (`PairedRing.load` of a chosen
 source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel gradient's scale tiles streamed beside
-its rings; an MXFP8 projection at its derived tile, the pair's, its scales copied to both CTAs' tensor memory
+its rings, a kernel gradient's column-local epilogue at its narrowed read-out (row 17765); an MXFP8
+projection at its derived tile, the pair's, its scales copied to both CTAs' tensor memory
 by the leader (row 16506); a hyper-connection's four streams read by its gates' product's epilogue, each
 stream a run of one side, at its derived tile (row 16710); a dense product's rows' partial sums stored a
 block a row of a transposed buffer (`quantized.BlockRows`); a mixture's down projection's input gradient
@@ -769,6 +840,28 @@ product, each window's partial scaled by its fp32 scales as its epilogue promote
 as its plan does (row 17541; at seventeen windows too, its last load the rest), and its kernel gradient's, a
 window a group's step (row 17619), and an FP8 product summed exactly a window at a time on tcgen05's rings (a
 pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
+
+
+def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out():
+    """A B300's kernel gradient through a column-local update at a tile staged 32 columns wide
+    (`_column_local_gradient`, row 17765), its 4736 by 512 gradient 148 tiles, one wave of the B300's
+    multiprocessors and no balanced tail's partials moved: every tensor-memory load its native launch traces
+    is a consumer's 128 rows by the 32 columns its read-out plans (`hooks.read_out`, which its pricing traces
+    its hook at and its register model holds), never tcgen05's 64-column chunk an emitter of its own read."""
+    from jax._src.pallas.mosaic_gpu import primitives as gpu_prims
+    from jax.core import ShapedArray
+
+    from dew.nn import programs
+
+    gradient, shapes = _column_local_gradient(depth=37 * 128, width=4 * 128)
+    with generation.assumed("sm103"):
+        traced = jax.make_jaxpr(gradient)(*shapes)
+    loads = set()
+    for eqn in programs.equations(traced.jaxpr, distinct=True):
+        aval = eqn.outvars[0].aval if eqn.outvars else None
+        if eqn.primitive is gpu_prims.async_load_tmem_p and isinstance(aval, ShapedArray):
+            loads.add(aval.shape)
+    assert loads == {(128, 32)}, loads
 
 
 @COMPILES_ON_CPU

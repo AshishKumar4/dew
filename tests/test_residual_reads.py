@@ -929,20 +929,27 @@ def test_a_bf16_reads_adapters_contract_its_sources_bf16_into_float32():
     """A read of bf16 sources (`anchored_departure`) contracts its adapters' maps (`ReadTables.adapter_a`,
     `adapter_b`, `[rows, D, r]` and `[rows, r, D]`) as the run computes a layer's small products
     (`precision.computed_einsum`): bf16 operands, a bf16 run's Tensor Cores, summed in float32, where each
-    took its float32 stream and maps at the run's float32 matmul level."""
+    took its float32 stream and maps at the run's float32 matmul level; a read whose time rows weigh every
+    token alike (here a scalar time's) the second as its one product's (`kernels.adapted_read`, its rows'
+    ranks `rows·r` its contraction), its time rows each token's (`[B, S, rows]`) as XLA's einsum."""
+    from jax._src.lax import lax as lax_internal
+
     from dew.nn.programs import dtype_of, equations, shape_of
 
-    rank = 4
-    tables = ReadTables(jnp.zeros((2, 16)), jnp.zeros((2, 2, 16)), jnp.ones((2, 16, rank)),
-                        jnp.ones((2, rank, 16)))
+    rows, rank = 2, 4
+    tables = ReadTables(jnp.zeros((rows, 16)), jnp.zeros((rows, 2, 16)), jnp.ones((rows, 16, rank)),
+                        jnp.ones((rows, rank, 16)))
     sources = tuple(jnp.ones((2, 3, 16), jnp.bfloat16) for _ in range(2))
-    program = jax.make_jaxpr(lambda sources: anchored_departure(sources, (1.0, 0.5), jnp.array([0.25, 0.75]),
-                                                                tables, norm_eps=1e-6))(sources)
-    adapters = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.dot_general_p
-                and any(rank in shape_of(var) for var in eqn.invars)]
-    assert len(adapters) == 2, adapters
-    assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars), adapters
-    assert all(dtype_of(var) == jnp.float32 for eqn in adapters for var in eqn.outvars), adapters
+    contractions = (jax.lax.dot_general_p, lax_internal.ragged_dot_general_p)
+    for at in (jnp.array([0.25, 0.75]), jnp.full((2, 3, rows), 0.5)):
+        program = jax.make_jaxpr(lambda sources, at=at: anchored_departure(sources, (1.0, 0.5), at, tables,
+                                                                           norm_eps=1e-6))(sources)
+        adapters = [eqn for eqn in equations(program.jaxpr, distinct=True) if eqn.primitive in contractions
+                    and any({rank, rows * rank} & set(shape_of(var)) for var in eqn.invars)]
+        assert len(adapters) >= 2, adapters
+        # A ragged product's operands its first two, its groups' sizes after them.
+        assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars[:2]), adapters
+        assert all(dtype_of(var) == jnp.float32 for eqn in adapters for var in eqn.outvars), adapters
 
 
 def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
@@ -975,6 +982,184 @@ def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
                 for eqn in jaxpr.eqns if eqn.primitive is jax.lax.optimization_barrier_p]
     cotangent = math.prod(values[0].shape)
     assert sorted([cotangent, *held]) in barriers, (held, barriers)
+
+
+STARTS = (1.0, 0.5, 0.5, 1.0)
+"""An adapted read's starts (`ω`): its anchor and its stream's whole, two halves between."""
+
+
+@pytest.mark.parametrize("traced", [False, True], ids=["its site's starts", "an array of starts"])
+@pytest.mark.parametrize("offset", [True, False], ids=["its stream's partial offset", "whole sources"])
+@pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
+def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset, traced):
+    """An adapted anchored read's shift (`attention_residuals._adapted_shift`, row 17674) of the stream
+    `state` it departs from, its last source that stream's partial offset (a later layer's read) or its
+    sources whole beside it (a first layer's), its starts operands as a scan's layer row is (traced), on an
+    sm90 with both its seams interpreted as they run there: its shares and normalized stream one row walk
+    (`mixed_sources.adapter_inputs`), its adapters' second product one launch of the template, grouped by
+    batch row, its epilogue reading the state, the sources and each one's row and column weights
+    (`kernels.adapted_read`), no wide departure written; its shifted stream, its departure alone (no
+    `state`) and their gradients of the sources and tables as exact as XLA's arithmetic of the same read
+    gives them (`_formed_departure` plus the state; check 1, against it in float64), over 37 tokens a batch
+    row (no whole 128-row tile)."""
+    from dew.nn import attention_residuals
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels.mixed_sources import Partial
+
+    batch, tokens, width, rows, rank = 2, 37, 64, 3, 8
+    count = 4
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        # The sources but the last, then the stream and the last source (its anchor, where an offset).
+        streams = tuple(rng.standard_normal((batch, tokens, width)).astype(jnp.bfloat16)
+                        for _ in range(count + 1))
+        starts = np.asarray(STARTS, np.float32)
+        at = np.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), np.float32)
+        queries, bias = ((0.5 * rng.standard_normal(shape)).astype(np.float32)
+                         for shape in ((rows, width), (rows, count, width)))
+        adapters = tuple((rng.standard_normal(shape) / 8).astype(np.float32)
+                         for shape in ((rows, width, rank), (rows, rank, width)))
+        cotangent = rng.standard_normal((batch, tokens, width)).astype(np.float32)
+        return streams, starts, at, queries, bias, *adapters, cotangent
+
+    def formed(streams):
+        *values, state, last = streams
+        sources = (*values, Partial(state, last) if offset else last)
+        return tuple(attention_residuals._formed(each) for each in sources), state
+
+    def read(sources, state, starts, at, tables):
+        # A site's starts the floats it states, a constant of the shift's program; an array its data.
+        return attention_residuals._adapted_shift(sources, at, state, starts if traced else STARTS, tables,
+                                                  None, norm_eps=1e-6, scaled=True, interpret=True)
+
+    def apart(sources, state, starts, at, tables):
+        departure = attention_residuals._formed_departure(sources, starts, at, tables, norm_eps=1e-6)
+        return departure if state is None else (state.astype(departure.dtype) + departure).astype(state.dtype)
+
+    def stepped(fn):
+        """The read's shifted stream, its departure and the departure's gradients of the streams and
+        tables, `fn` the read (`read`, `apart`)."""
+        def step(streams, starts, at, queries, bias, adapter_a, adapter_b, cotangent):
+            def departed(streams, tables, shifted=False):
+                sources, state = formed(streams)
+                return fn(sources, state if shifted else None, starts, at, tables)
+
+            tables = ReadTables(queries, None if mixture else bias, adapter_a, adapter_b)
+            departure, pull = jax.vjp(departed, streams, tables)
+            return departed(streams, tables, shifted=True), departure, pull(cotangent.astype(departure.dtype))
+        return step
+
+    def interpreted(*drawn):
+        """The read with its seams an sm90's, interpreted: its forward's and its reverse's."""
+        with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+            return stepped(read)(*drawn)
+
+    with tuning.seen() as launched:
+        jax.eval_shape(interpreted, *draw(0))
+    hooked = [each.arguments.arguments["epilogue_operands"] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicGmm) and each.arguments.arguments["hooks"].epilogue
+              is not None]
+    # The shifted read's one launch and the departure's: each source's tile and its row's share (a mixture's
+    # weight), an anchored read's batch row's columns, an array of starts its anchored rows' second values,
+    # beside the shifted read's state.
+    sides = count * (2 + (not mixture) * (1 + traced))
+    assert sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched
+    assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",
+                    seeds=8)
+
+
+@pytest.mark.parametrize("block, layers, depth", [(1, None, 4), (4, None, 8), (4, (4, 8), 8)],
+                         ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
+def test_an_adapted_loops_reads_shift_their_stream_in_their_second_products_epilogue(block, layers, depth):
+    """A residual-read loop with low-rank adapters (`ResidualReads(adapter_rank=8)`, its time rows a batch
+    row's, `TimeReads`), its step lowered for H100s, each launch its selector's: each read's shift is its
+    adapters' second product's launch (`kernels.adapted_read`), its epilogue reading the stream it shifts,
+    wherever the read runs: a read a layer (`DepthAttention.shifted`, a first layer's of whole sources among
+    them), a pass's sub-blocks one scan (`PeriodReads`, its starts a traced layer row) and a sub-block's
+    later layers one bank (`ReadBank`), forward and reverse (row 17674)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import generation, tuning
+
+    rule = ResidualReads(block, TimeReads(3), adapter_rank=8)
+    looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
+        num_layers=depth, emb_features=128, dtype=jnp.bfloat16, residual_in_fp32=False)
+    tokens = ids(length=16)
+    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+    specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
+             jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
+    # Each launch its selector's (no kernel named for the step's every product).
+    with generation.assumed("sm90"), tuning.seen() as launched:
+        lowered_for(_stepped(looped), specs, "sm90", None)
+    _assert_shifts_launch(launched, tokens.size, 3 * 8, looped.emb_features, jnp.bfloat16)
+
+
+def test_an_adapted_loops_reads_shift_on_a_tpus_launch_where_its_template_is_named():
+    """An adapted residual-read loop's step (`ResidualReads(adapter_rank=128)`, its time rows a batch row's)
+    on a v5e, the grouped launches named: each read's shift is its adapters' second product's launch on the
+    MXU, its epilogue reading the stream it shifts, forward and reverse
+    (`attention_residuals._shift_launches`: the product's own capability, not the GPU row walks' its inputs
+    may take), as on a GPU (row 17674)."""
+    from dew.nn.kernels import generation, tuning
+
+    rule = ResidualReads(1, TimeReads(3), adapter_rank=128)
+    looped = decoder(Loop(3, step_norm=False, rule=rule)).clone(emb_features=128, dtype=jnp.bfloat16,
+                                                                residual_in_fp32=False)
+    tokens = ids(length=16)
+    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+    specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
+             jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
+    with generation.assumed("v5e"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
+        jax.eval_shape(_stepped(looped), *specs)
+    _assert_shifts_launch(launched, tokens.size, 3 * 128, looped.emb_features, looped.dtype)
+
+
+@pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
+def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
+    """An adapted residual-read loop's step (`ResidualReads(adapter_rank=8)`, its time rows a batch row's),
+    lowered for H100s, each launch its selector's, on one device and on an automatic data axis splitting its
+    rows: each read's shift is its adapters' second product's launch on its shard's own rows, its batch rows
+    its groups (`mixed_sources.rows_per_shard`, as a mixed read's own), forward and reverse (row
+    17674), not XLA's program of the whole rows."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.kernels import generation, tuning
+
+    rule = ResidualReads(1, TimeReads(3), adapter_rank=8)
+    looped = decoder(Loop(3, step_norm=False, rule=rule)).clone(emb_features=128, dtype=jnp.bfloat16,
+                                                                residual_in_fp32=False)
+    tokens = ids(length=16)
+    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+    specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
+             jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
+    placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
+                                                                 PartitionSpec("data")), frozenset())
+    # Each launch its selector's (no kernel named for the step's every product).
+    with generation.assumed("sm90"), tuning.seen() as launched:
+        lowered_for(_stepped(looped), specs, "sm90", placed)
+    _assert_shifts_launch(launched, tokens.size // rows, 3 * 8, looped.emb_features, looped.dtype)
+
+
+def _assert_shifts_launch(launched, rows: int, depth: int, width: int, dtype) -> None:
+    """The adapters' second products a step launched (`tuning.seen`'s), each its `rows` tokens' `[rows,
+    depth]` (the read's time rows' ranks) by `[depth, width]`: every one shifts its stream in its epilogue,
+    the stream its first side and its output in the stream's `dtype` (no wide departure handed out and added
+    apart, `attention_residuals._bound_shift`), and each one's reverse launched (its matrix's gradient, a
+    kernel gradient over those rows)."""
+    from dew.nn.kernels import grouped_matmul
+
+    products = [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+                and each.arguments.arguments["tokens"].shape == (rows, depth)
+                and each.arguments.arguments["kernel"].shape[-1] == width]
+    assert products, launched
+    for call in products:
+        state, *_ = call["epilogue_operands"]
+        assert state.shape == (rows, width) and state.dtype == dtype, call
+        assert jnp.dtype(call["out_dtype"]) == dtype, call
+    assert any(isinstance(each.op, grouped_matmul.MosaicTgmm) and each.arguments.arguments["tokens"].shape
+               == (rows, depth) for each in launched), launched
 
 
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],

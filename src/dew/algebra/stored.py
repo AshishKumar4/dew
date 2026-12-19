@@ -8,11 +8,11 @@ A derivation is a pure function of what it reads: its declaration's traced progr
 `terms.jaxpr_digest`, and its captured constants' values), its walked axes, its tile's shapes and dtypes,
 its numerics' class and limits, the context its forms are priced and traced in (`setting.context`), the rule
 sets it saturates with (by name, each as the source registers it, immutable, `rules.sourced`; a set
-registered at run time stores nothing), the code a derivation runs (`DERIVING`) and egglog's and JAX's
-versions, each its exact build's (Dew's patched egglog build where pyproject.toml pins one, upstream's
-release elsewhere): an entry is read only by the egglog that derived it, so a shipped one is read where the
-package's build was derived and derived afresh elsewhere, never an entry another build could saturate or
-extract otherwise. The program's digest states each primitive by its name, so a program is keyed only where
+registered at run time stores nothing), the code a derivation runs (`DERIVING`) and Rime's and JAX's
+versions, each its exact build's: an entry is read only by the Rime build that derived it, so a shipped one
+is read where the package's build was derived and derived afresh elsewhere, never an entry another build
+could saturate or extract otherwise. The program's digest states each primitive by its name, so a program is
+keyed only where
 each of its primitives, at every depth, is the one JAX binds to its name (`named_primitives`): a region tells
 primitives apart by identity (`terms.OPERATIONS`), and a user's primitive of a JAX name is not keyed.
 An entry is keyed by all of them (`key`, each part by the algebra's structural key, `terms.plain_key`: an
@@ -23,7 +23,7 @@ is explicit or manual (`terms.unplaced_equation`, a tangent sum's add), never it
 and one on eight read one entry (its forms in a process, which hold their mesh's avals, are kept per mesh,
 `setting.context`). Written whole (`dew._files.write_atomically`) and read back exactly: each chosen term
 through the Term language's constructors (`CONSTRUCTORS`, `get_callable_args`), its arguments as their
-literals, a vector as written (egglog writes it typed or not, each a term of its own), each term once in a
+literals, a vector as written (each typed vector a term of its own), each term once in a
 table its forms index (`_Writer`: a term its forms share is written once); the parameters, literals and shapes
 the derivation appended to its region past its trace by their primitive's name and their values' types, in
 their order (the shapes it appended, its appended literals' own, `_appended`), the region itself traced
@@ -133,7 +133,7 @@ def key(closed, indexed: tuple[list, Mapping[Hashable, int]] | None, sets: Seque
     """The entry's name of a derivation of the traced `closed` saturated with the source's rule sets named
     `sets` (`rules.sourced`), in their order, beside `parts` (everything else it reads, `derive._derived`'s),
     each by the algebra's structural key (`terms.plain_key`), every mesh among them by its axes' names and
-    types (`terms.unsized`), and egglog's, JAX's, NumPy's and Python's versions and the code a derivation
+    types (`terms.unsized`), and Rime's, JAX's, NumPy's and Python's versions and the code a derivation
     runs (`derive`'s closure within `DERIVING`, `dew._code.code_digest`), so a store shared across
     machines reads an entry only where every input of its derivation is the reader's, and an edit of other
     code (a model's, a training loop's, a product's traced again) keeps it; None where a primitive cannot be
@@ -188,7 +188,7 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     declaration's own rescale reads, `_operated`); None where none is stored or the entry is not its own
     (`Torn`: a write a crash cut short, which no writer wrote). Read from Dew's cache where it holds the
     entry, else from the read-only ones (`shipped`). An entry that fails to open, or of its own text fails to
-    decode, raises, its path named: entries are keyed by the code, egglog and JAX that read them (`key`), so
+    decode, raises, its path named: entries are keyed by the code, Rime and JAX that read them (`key`), so
     such an entry is no state a run leaves, and none is ever read in its region's place."""
     try:
         found = _rime.algebra_store_read_from_dirs(
@@ -218,7 +218,7 @@ def bound(record: Mapping, region: terms.Region, assembled: Callable[..., _Forms
     `rescaled`, `_operated`; each appended parameter's values `resized` where given, a record of another
     size of the region's class, `dew.algebra.derive._classed`): the region extended past what it traced once
     every form decodes, and left as traced where one fails (`KeyError`, `TypeError`, `ValueError`,
-    `IndexError`, `OverflowError`, `RecursionError` or egglog's `ConvertError`)."""
+    `IndexError`, `OverflowError`, or `RecursionError`)."""
     if (record.get("params_from"), record.get("literals_from"), record.get("shapes_from")) != (
             len(region.params), len(region.literals), len(region.shapes)):
         raise ValueError("an entry of another trace's region")
@@ -328,7 +328,7 @@ def stored(name: str, region: terms.Region, params_from: int, literals_from: int
     try:
         record = record_of(region, params_from, literals_from, shapes_from, encoded)
         written(name, record)
-    except (Unstated, OSError) as unstated:
+    except (Unstated, OSError, _rime.StoreTornError) as unstated:
         _log.info("a derivation not stored: %s", unstated)
         records.record_stored("unstorable")
         return record
@@ -428,7 +428,7 @@ def _called(term) -> tuple[str, tuple]:
 class _Writer:
     """An entry's terms as it writes them: each term once, in a table (`table`) of its constructor's name and
     its arguments, a term argument by its index there, every argument of an entry's before it; a form by its
-    term's index (`term`). A term its forms share is written once, as egglog holds it once (`terms.key`)."""
+    term's index (`term`). A term its forms share is written once, as the e-graph holds it (`terms.key`)."""
 
     def __init__(self):
         self.table: list[list] = []

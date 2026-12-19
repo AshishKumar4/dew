@@ -2026,12 +2026,12 @@ pub fn builtin_scan_static_rulesets() -> &'static BTreeMap<String, CompiledRules
     })
 }
 
+type ChunkRulesetPair = Arc<(CompiledRuleset, CompiledRuleset)>;
+type ChunkRulesetCache = Mutex<HashMap<ChunkSpec, ChunkRulesetPair>>;
+
 /// Cached compiled chunk rulesets keyed by exact `ChunkSpec`.
-pub fn cached_chunk_rulesets(
-    spec: ChunkSpec,
-) -> Result<Arc<(CompiledRuleset, CompiledRuleset)>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<ChunkSpec, Arc<(CompiledRuleset, CompiledRuleset)>>>> =
-        OnceLock::new();
+pub fn cached_chunk_rulesets(spec: ChunkSpec) -> Result<ChunkRulesetPair, String> {
+    static CACHE: OnceLock<ChunkRulesetCache> = OnceLock::new();
     let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = mutex.lock()
         && let Some(hit) = guard.get(&spec)

@@ -15,7 +15,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use rime_ptx::leaf::{FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GemmLeafMeta};
+use rime_ptx::leaf::{
+    FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL,
+    GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, GemmLeafMeta,
+};
 
 use crate::bundle::{ImageEntry, LaunchDescriptor};
 use crate::registry;
@@ -82,37 +85,45 @@ pub fn probe_snapshot() -> ExtensionProbeSnapshot {
 /// Per-call-site executable state owned by XLA and freed via `site_state_deleter`.
 struct SiteState {
     desc: LaunchDescriptor,
+    launch_dims: XLA_FFI_LaunchDims,
     image: Arc<ImageEntry>,
     /// Executable-owned kernel handle returned by XLA `KernelRegistry::register_kernel`.
     xla_kernel: AtomicPtr<XLA_FFI_Kernel>,
 }
 
-/// Converts a `LaunchDescriptor`'s dimensions into `XLA_FFI_LaunchDims`, collapsing trivial
-/// `1x1x1` clusters to `(0, 0, 0)` ("no cluster dims" per `kernel_c_api.h:68-69`).
-fn launch_dims_for(desc: &LaunchDescriptor) -> XLA_FFI_LaunchDims {
+/// Validates a `LaunchDescriptor` via the single shared [`LaunchDescriptor::validate_geometry`]
+/// boundary and packs it into `XLA_FFI_LaunchDims`, collapsing trivial `1x1x1` clusters to
+/// `(0, 0, 0)`.
+fn validate_launch_dims(desc: &LaunchDescriptor) -> Result<XLA_FFI_LaunchDims, String> {
+    desc.validate_geometry().map_err(|e| e.to_string())?;
+    let [gx, gy, gz] = desc.grid;
+    let [bx, by, bz] = desc.block;
     let [cx, cy, cz] = desc.cluster;
-    let has_cluster = cx > 0 && cy > 0 && cz > 0 && (cx > 1 || cy > 1 || cz > 1);
-    XLA_FFI_LaunchDims {
+    let to_i32 = |v: u32, label: &str| -> Result<i32, String> {
+        i32::try_from(v).map_err(|_| format!("launch dimension {label}={v} exceeds i32::MAX"))
+    };
+    let cluster = if (cx == 0 && cy == 0 && cz == 0) || (cx == 1 && cy == 1 && cz == 1) {
+        XLA_FFI_Dim3 { x: 0, y: 0, z: 0 }
+    } else {
+        XLA_FFI_Dim3 {
+            x: to_i32(cx, "cluster.x")?,
+            y: to_i32(cy, "cluster.y")?,
+            z: to_i32(cz, "cluster.z")?,
+        }
+    };
+    Ok(XLA_FFI_LaunchDims {
         grid: XLA_FFI_Dim3 {
-            x: desc.grid[0] as i32,
-            y: desc.grid[1] as i32,
-            z: desc.grid[2] as i32,
+            x: to_i32(gx, "grid.x")?,
+            y: to_i32(gy, "grid.y")?,
+            z: to_i32(gz, "grid.z")?,
         },
         block: XLA_FFI_Dim3 {
-            x: desc.block[0] as i32,
-            y: desc.block[1] as i32,
-            z: desc.block[2] as i32,
+            x: to_i32(bx, "block.x")?,
+            y: to_i32(by, "block.y")?,
+            z: to_i32(bz, "block.z")?,
         },
-        cluster: if has_cluster {
-            XLA_FFI_Dim3 {
-                x: cx as i32,
-                y: cy as i32,
-                z: cz as i32,
-            }
-        } else {
-            XLA_FFI_Dim3 { x: 0, y: 0, z: 0 }
-        },
-    }
+        cluster,
+    })
 }
 
 unsafe extern "C" fn site_state_deleter(ptr: *mut c_void) {
@@ -266,6 +277,32 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
     };
 
+    if desc.entry_symbol != GEMM_BF16_LEAF_SYMBOL {
+        let msg = format!(
+            "unsupported leaf entry symbol {:?}: handler requires {:?}",
+            desc.entry_symbol, GEMM_BF16_LEAF_SYMBOL
+        );
+        return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
+    }
+    if desc.block != [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1] {
+        let msg = format!(
+            "unsupported leaf block {:?}: handler requires [{GEMM_LEAF_TILE}, {GEMM_LEAF_TILE}, 1]",
+            desc.block
+        );
+        return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
+    }
+    if desc.smem_bytes < GEMM_LEAF_SMEM_BYTES {
+        let msg = format!(
+            "insufficient leaf shared memory {} B (requires at least {GEMM_LEAF_SMEM_BYTES} B)",
+            desc.smem_bytes
+        );
+        return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) };
+    }
+    let launch_dims = match validate_launch_dims(&desc) {
+        Ok(dims) => dims,
+        Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
+    };
+
     // Resolve and cryptographically re-verify image BEFORE any kernel launch can occur.
     let image = match registry::get_verified(&desc.image_digest) {
         Ok(img) => img,
@@ -274,19 +311,28 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
     if let Err(err) = image.verify() {
         return unsafe { make_error(api, XLA_FFI_ERR_DATA_LOSS, &err.to_string()) };
     }
-    if image.target_sm != desc.target_sm {
+    if image.record.target_sm != desc.target_sm {
         let msg = format!(
             "target mismatch: launch descriptor expects {}, verified image is {}",
-            desc.target_sm, image.target_sm
+            desc.target_sm, image.record.target_sm
         );
         return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
     }
-    if image.entry_symbol != desc.entry_symbol {
+    if image.record.entry_symbol != desc.entry_symbol {
         let msg = format!(
             "entry symbol mismatch: descriptor expects {}, image has {}",
-            desc.entry_symbol, image.entry_symbol
+            desc.entry_symbol, image.record.entry_symbol
         );
         return unsafe { make_error(api, XLA_FFI_ERR_FAILED_PRECONDITION, &msg) };
+    }
+    if image.record.recipe_key != desc.recipe_key {
+        return unsafe {
+            make_error(
+                api,
+                XLA_FFI_ERR_FAILED_PRECONDITION,
+                "recipe_key mismatch between launch descriptor and verified launch record",
+            )
+        };
     }
 
     let mut type_id = match unsafe { ensure_state_type_id(api) } {
@@ -299,6 +345,7 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
 
     let boxed = Box::into_raw(Box::new(SiteState {
         desc,
+        launch_dims,
         image,
         xla_kernel: AtomicPtr::new(ptr::null_mut()),
     }));
@@ -446,13 +493,29 @@ unsafe fn extract_gemm_buffers_and_meta(
     let b_dims = unsafe { std::slice::from_raw_parts(buf_b.dims, 2) };
     let c_dims = unsafe { std::slice::from_raw_parts(buf_c.dims, 2) };
 
-    let m = c_dims[0] as u32;
-    let n = c_dims[1] as u32;
-    let k = a_dims[1] as u32;
+    let parse_dim = |v: i64, label: &str| -> Result<u64, String> {
+        u64::try_from(v).map_err(|_| format!("negative GEMM dimension {label}={v}"))
+    };
+    let a_m = parse_dim(a_dims[0], "A[0]")?;
+    let a_k = parse_dim(a_dims[1], "A[1]")?;
+    let b_k = parse_dim(b_dims[0], "B[0]")?;
+    let b_n = parse_dim(b_dims[1], "B[1]")?;
+    let m = parse_dim(c_dims[0], "C[0]")?;
+    let n = parse_dim(c_dims[1], "C[1]")?;
+    let k = a_k;
 
-    if a_dims[0] as u32 != m || b_dims[0] as u32 != k || b_dims[1] as u32 != n {
+    if a_m != m || b_k != k || b_n != n {
         return Err(format!(
             "GEMM shape mismatch: A={a_dims:?}, B={b_dims:?}, C={c_dims:?}"
+        ));
+    }
+
+    // Grid-stride leaf covers arbitrary 64-bit `(m, n)` from any legal non-zero 16x16 grid.
+    let _ = validate_launch_dims(&state.desc)?;
+    if state.desc.block != [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1] {
+        return Err(format!(
+            "GEMM leaf requires block [{GEMM_LEAF_TILE}, {GEMM_LEAF_TILE}, 1], got {:?}",
+            state.desc.block
         ));
     }
 
@@ -491,6 +554,10 @@ unsafe fn extract_gemm_buffers_and_meta(
 }
 
 /// CUDA XLA FFI v0.5 handler bundle (`INSTANTIATE`, `PREPARE`, `INITIALIZE`, `EXECUTE`, `RECORD`).
+///
+/// # Safety
+/// `frame` must be a valid, non-null `XLA_FFI_CallFrame` constructed by XLA FFI v0.5 whose
+/// `api`, arguments, results, attributes, and execution context obey the XLA FFI ABI contract.
 pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     let traits =
         XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE | XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY;
@@ -543,8 +610,8 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 struct_size: xla_struct_size!(XLA_FFI_KernelSpec, format),
                 extension_start: ptr::null_mut(),
                 name: XLA_FFI_ByteSpan {
-                    ptr: state.image.entry_symbol.as_ptr() as *const c_char,
-                    len: state.image.entry_symbol.len(),
+                    ptr: state.image.record.entry_symbol.as_ptr() as *const c_char,
+                    len: state.image.record.entry_symbol.len(),
                 },
                 data: state.image.cubin.as_ptr() as *const c_void,
                 size: state.image.cubin.len(),
@@ -565,8 +632,8 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 extension_start: ptr::null_mut(),
                 state: unsafe { (*ext_ptr).state },
                 kernel_spec: &spec,
-                uses_pdl: i32::from(state.image.uses_pdl),
-                required_features: state.image.required_features,
+                uses_pdl: i32::from(state.image.record.uses_pdl),
+                required_features: state.image.record.required_features,
                 existing_kernel: cached,
                 result: &mut result,
             };
@@ -663,7 +730,7 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
             let params = XLA_FFI_KernelLaunchParams {
                 struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
                 extension_start: ptr::null_mut(),
-                launch_dims: launch_dims_for(&state.desc),
+                launch_dims: state.launch_dims,
                 shared_mem_bytes: state.desc.smem_bytes,
                 args: &kargs,
             };
@@ -783,7 +850,7 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 let params = XLA_FFI_KernelLaunchParams {
                     struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
                     extension_start: ptr::null_mut(),
-                    launch_dims: launch_dims_for(&state.desc),
+                    launch_dims: state.launch_dims,
                     shared_mem_bytes: state.desc.smem_bytes,
                     args: &kargs,
                 };
@@ -847,6 +914,10 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
 /// `INSTANTIATE` image-digest + ELF64 CUBIN verification, `SiteState` lifecycle, buffer
 /// donation aliasing check (`rets[0].data == args[2].data`), and transposed layout indexing
 /// directly on CPU workers (distinct from real GPU CUBIN execution).
+///
+/// # Safety
+/// `frame` must be a valid, non-null `XLA_FFI_CallFrame` constructed by XLA FFI v0.5 whose
+/// `api`, arguments, results, attributes, and execution context obey the XLA FFI ABI contract.
 pub unsafe extern "C" fn rime_cpu_abi_handler(
     frame: *mut XLA_FFI_CallFrame,
 ) -> *mut XLA_FFI_Error {
@@ -873,20 +944,49 @@ pub unsafe extern "C" fn rime_cpu_abi_handler(
                     Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
                 };
 
-            let m = meta.m as usize;
-            let n = meta.n as usize;
-            let k = meta.k as usize;
-            let lda = meta.lda as usize;
-            let ldb = meta.ldb as usize;
-            let ldc = meta.ldc as usize;
+            let m = match usize::try_from(meta.m) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "M exceeds usize") },
+            };
+            let n = match usize::try_from(meta.n) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "N exceeds usize") },
+            };
+            let k = match usize::try_from(meta.k) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "K exceeds usize") },
+            };
+            let lda = match usize::try_from(meta.lda) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "lda exceeds usize") },
+            };
+            let ldb = match usize::try_from(meta.ldb) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "ldb exceeds usize") },
+            };
+            let ldc = match usize::try_from(meta.ldc) {
+                Ok(v) => v,
+                Err(_) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, "ldc exceeds usize") },
+            };
+            let (Some(a_len), Some(b_len), Some(c_len)) =
+                (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
+            else {
+                return unsafe {
+                    make_error(
+                        api,
+                        XLA_FFI_ERR_INVALID_ARGUMENT,
+                        "GEMM buffer element count overflows usize",
+                    )
+                };
+            };
             let trans_a = (meta.flags & FLAG_TRANSPOSE_A) != 0;
             let trans_b = (meta.flags & FLAG_TRANSPOSE_B) != 0;
             let accumulate = (meta.flags & FLAG_ACCUMULATE_INPLACE) != 0;
 
             // SAFETY: XLA guarantees valid, properly aligned CPU buffers matching validated dims.
-            let a = unsafe { std::slice::from_raw_parts(ptr_a as *const u16, m * k) };
-            let b = unsafe { std::slice::from_raw_parts(ptr_b as *const u16, k * n) };
-            let c = unsafe { std::slice::from_raw_parts_mut(ptr_c as *mut u16, m * n) };
+            let a = unsafe { std::slice::from_raw_parts(ptr_a as *const u16, a_len) };
+            let b = unsafe { std::slice::from_raw_parts(ptr_b as *const u16, b_len) };
+            let c = unsafe { std::slice::from_raw_parts_mut(ptr_c as *mut u16, c_len) };
 
             for row in 0..m {
                 for col in 0..n {
@@ -930,4 +1030,251 @@ fn f32_to_bf16_rn(val: f32) -> u16 {
     let lsb = (bits >> 16) & 1;
     let rounding_bias = 0x7fffu32 + lsb;
     ((bits.wrapping_add(rounding_bias)) >> 16) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::tests::minimal_elf_cubin_for_symbol;
+    use rime_facts::TargetSm;
+    use rime_ptx::leaf::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
+
+    fn sample_site_state(grid: [u32; 3], flags: u32) -> SiteState {
+        let cubin = minimal_elf_cubin_for_symbol(GEMM_BF16_LEAF_SYMBOL);
+        let image = Arc::new(ImageEntry::new(
+            cubin,
+            [0x11; 32],
+            TargetSm::Sm90a,
+            GEMM_BF16_LEAF_SYMBOL.into(),
+            GEMM_LEAF_SMEM_BYTES,
+            false,
+            0,
+            32,
+            0,
+        ));
+        let digest = image.record.image_digest;
+        let desc = LaunchDescriptor {
+            abi_version: crate::bundle::LAUNCH_ABI_VERSION,
+            image_digest: digest,
+            recipe_key: [0x11; 32],
+            target_sm: TargetSm::Sm90a,
+            entry_symbol: GEMM_BF16_LEAF_SYMBOL.into(),
+            grid,
+            block: [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1],
+            cluster: [0, 0, 0],
+            smem_bytes: GEMM_LEAF_SMEM_BYTES,
+            flags,
+            expected_args: 2,
+            expected_rets: 1,
+        };
+        let launch_dims = validate_launch_dims(&desc).unwrap_or(XLA_FFI_LaunchDims {
+            grid: XLA_FFI_Dim3 { x: 0, y: 0, z: 0 },
+            block: XLA_FFI_Dim3 { x: 0, y: 0, z: 0 },
+            cluster: XLA_FFI_Dim3 { x: 0, y: 0, z: 0 },
+        });
+        SiteState {
+            desc,
+            launch_dims,
+            image,
+            xla_kernel: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    fn make_buffer(data: *mut c_void, dims: &mut [i64; 2]) -> XLA_FFI_Buffer {
+        XLA_FFI_Buffer {
+            struct_size: std::mem::size_of::<XLA_FFI_Buffer>(),
+            extension_start: ptr::null_mut(),
+            dtype: XLA_FFI_DTYPE_BF16,
+            data,
+            rank: 2,
+            dims: dims.as_mut_ptr(),
+        }
+    }
+
+    #[test]
+    fn extract_gemm_meta_preserves_64bit_k_at_u32_max_and_2_pow_32_without_truncation() {
+        let state = sample_site_state([1, 1, 1], 0);
+        let mut dummy_a = 0u16;
+        let mut dummy_b = 0u16;
+        let mut dummy_c = 0u16;
+        for k_dim in [i64::from(u32::MAX), 1i64 << 32, (1i64 << 32) + 7] {
+            let mut a_dims = [1i64, k_dim];
+            let mut b_dims = [k_dim, 1i64];
+            let mut c_dims = [1i64, 1i64];
+            let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &mut a_dims);
+            let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &mut b_dims);
+            let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &mut c_dims);
+            let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
+            let mut arg_ptrs = [
+                (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
+                (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            ];
+            let mut ret_types = [XLA_FFI_RET_BUFFER];
+            let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
+            let mut frame = XLA_FFI_CallFrame {
+                struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
+                extension_start: ptr::null_mut(),
+                api: ptr::null(),
+                ctx: ptr::null_mut(),
+                stage: XLA_FFI_STAGE_EXECUTE,
+                args: XLA_FFI_Args {
+                    struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+                    extension_start: ptr::null_mut(),
+                    size: 2,
+                    types: arg_types.as_mut_ptr(),
+                    args: arg_ptrs.as_mut_ptr(),
+                },
+                rets: XLA_FFI_Rets {
+                    struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+                    extension_start: ptr::null_mut(),
+                    size: 1,
+                    types: ret_types.as_mut_ptr(),
+                    rets: ret_ptrs.as_mut_ptr(),
+                },
+                attrs: XLA_FFI_Attrs {
+                    struct_size: std::mem::size_of::<XLA_FFI_Attrs>(),
+                    extension_start: ptr::null_mut(),
+                    size: 0,
+                    types: ptr::null_mut(),
+                    names: ptr::null_mut(),
+                    attrs: ptr::null_mut(),
+                },
+                future: ptr::null_mut(),
+            };
+            let (_, _, _, meta) =
+                unsafe { extract_gemm_buffers_and_meta(&mut frame, &state) }.unwrap();
+            assert_eq!(meta.m, 1);
+            assert_eq!(meta.n, 1);
+            assert_eq!(meta.k, k_dim as u64);
+            assert_eq!(meta.lda, k_dim as u64);
+            assert_eq!(meta.ldb, 1);
+            assert_eq!(meta.ldc, 1);
+        }
+
+        // Mismatch where A[1] = 2^32 vs B[0] = 0 (equal modulo 2^32!) MUST be rejected.
+        let mut a_dims = [1i64, 1i64 << 32];
+        let mut b_dims = [0i64, 1i64];
+        let mut c_dims = [1i64, 1i64];
+        let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &mut a_dims);
+        let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &mut b_dims);
+        let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &mut c_dims);
+        let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
+        let mut arg_ptrs = [
+            (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut ret_types = [XLA_FFI_RET_BUFFER];
+        let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        let mut frame = XLA_FFI_CallFrame {
+            struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
+            extension_start: ptr::null_mut(),
+            api: ptr::null(),
+            ctx: ptr::null_mut(),
+            stage: XLA_FFI_STAGE_EXECUTE,
+            args: XLA_FFI_Args {
+                struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+                extension_start: ptr::null_mut(),
+                size: 2,
+                types: arg_types.as_mut_ptr(),
+                args: arg_ptrs.as_mut_ptr(),
+            },
+            rets: XLA_FFI_Rets {
+                struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+                extension_start: ptr::null_mut(),
+                size: 1,
+                types: ret_types.as_mut_ptr(),
+                rets: ret_ptrs.as_mut_ptr(),
+            },
+            attrs: XLA_FFI_Attrs {
+                struct_size: std::mem::size_of::<XLA_FFI_Attrs>(),
+                extension_start: ptr::null_mut(),
+                size: 0,
+                types: ptr::null_mut(),
+                names: ptr::null_mut(),
+                attrs: ptr::null_mut(),
+            },
+            future: ptr::null_mut(),
+        };
+        assert!(unsafe { extract_gemm_buffers_and_meta(&mut frame, &state) }.is_err());
+    }
+
+    #[test]
+    fn launch_dims_validate_cuda_grid_limits_and_allow_grid_stride_skinny_matrices() {
+        // Skinny M = 1_048_561, N = 1, K = 1 maps to legal grid [1, 65_535, 1] and passes FFI check.
+        let skinny_grid = rime_ptx::leaf::gemm_leaf_grid_dims(1_048_561, 1);
+        assert_eq!(skinny_grid, [1, CUDA_MAX_GRID_Y, 1]);
+        let skinny_state = sample_site_state(skinny_grid, 0);
+        let dims = validate_launch_dims(&skinny_state.desc).expect("legal skinny grid");
+        assert_eq!(dims.grid.x, 1);
+        assert_eq!(dims.grid.y, 65_535);
+        assert_eq!(dims.grid.z, 1);
+
+        let mut dummy_a = 0u16;
+        let mut dummy_b = 0u16;
+        let mut dummy_c = 0u16;
+        let mut a_dims = [1_048_561i64, 1i64];
+        let mut b_dims = [1i64, 1i64];
+        let mut c_dims = [1_048_561i64, 1i64];
+        let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &mut a_dims);
+        let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &mut b_dims);
+        let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &mut c_dims);
+        let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
+        let mut arg_ptrs = [
+            (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
+            (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
+        ];
+        let mut ret_types = [XLA_FFI_RET_BUFFER];
+        let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
+        let mut frame = XLA_FFI_CallFrame {
+            struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
+            extension_start: ptr::null_mut(),
+            api: ptr::null(),
+            ctx: ptr::null_mut(),
+            stage: XLA_FFI_STAGE_EXECUTE,
+            args: XLA_FFI_Args {
+                struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+                extension_start: ptr::null_mut(),
+                size: 2,
+                types: arg_types.as_mut_ptr(),
+                args: arg_ptrs.as_mut_ptr(),
+            },
+            rets: XLA_FFI_Rets {
+                struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+                extension_start: ptr::null_mut(),
+                size: 1,
+                types: ret_types.as_mut_ptr(),
+                rets: ret_ptrs.as_mut_ptr(),
+            },
+            attrs: XLA_FFI_Attrs {
+                struct_size: std::mem::size_of::<XLA_FFI_Attrs>(),
+                extension_start: ptr::null_mut(),
+                size: 0,
+                types: ptr::null_mut(),
+                names: ptr::null_mut(),
+                attrs: ptr::null_mut(),
+            },
+            future: ptr::null_mut(),
+        };
+        let (_, _, _, meta) =
+            unsafe { extract_gemm_buffers_and_meta(&mut frame, &skinny_state) }.unwrap();
+        assert_eq!(meta.m, 1_048_561);
+        assert_eq!(meta.n, 1);
+
+        // Exceeding CUDA limits, signed i32 grid.x, or grid.z > 1 on the 2D leaf MUST be rejected.
+        for bad_grid in [
+            [0, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+            [1, 1, 2],
+            [CUDA_MAX_GRID_X + 1, 1, 1],
+            [1, CUDA_MAX_GRID_Y + 1, 1],
+            [1, 1, CUDA_MAX_GRID_Z + 1],
+        ] {
+            let bad_state = sample_site_state(bad_grid, 0);
+            assert!(
+                validate_launch_dims(&bad_state.desc).is_err(),
+                "must reject illegal CUDA grid {bad_grid:?}"
+            );
+        }
+    }
 }

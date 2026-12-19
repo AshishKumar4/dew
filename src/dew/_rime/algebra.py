@@ -1,4 +1,4 @@
-"""Zero-egglog Python seam for Rime's native Rust algebra engine (`rime-algebra`).
+"""Python seam for Rime's native Rust algebra engine (`rime-algebra`).
 
 Provides:
 - Hash-consed immutable DAG nodes (`Term`, `Token`, `Affine`, `Chunk`) with O(1) identity
@@ -13,6 +13,7 @@ Provides:
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 import struct
@@ -40,10 +41,7 @@ type PatternExpr = AlgebraNode | FactCall | int | float | str | bool | tuple[Pat
 type RuleFactClause = EqFact | FactCall | AlgebraNode
 type RuleActionClause = UnionAction | SetAction | FactCall | AlgebraNode
 type TypedNodeEntry = (
-    tuple[int, int]
-    | tuple[int, float]
-    | tuple[int, str]
-    | tuple[int, list[int]]
+    tuple[int, int | float | str | list[int]]
     | tuple[int, int, list[int]]
 )
 type TypedSeedEntry = (
@@ -211,7 +209,7 @@ def _axes_arg(axes: Sequence[int] | PatternVar) -> tuple[int, ...] | PatternVar:
 
 
 class Term(AlgebraNode):
-    """Native DAG representation of Dew's `Term` sort (replaces `egglog.Expr` `Term`)."""
+    """Native DAG representation of Dew's `Term` sort."""
 
     __slots__ = ()
 
@@ -314,32 +312,6 @@ def var(name: str, sort: SortClass = Term) -> PatternVar:
     return PatternVar(name, sort)
 
 
-def vars_(names: str, sort: SortClass = Term) -> tuple[PatternVar, ...]:
-    """Declares space-separated pattern variables for a runtime-registered algebraic rule."""
-    return tuple(PatternVar(part, sort) for part in names.split())
-
-
-Term._CONSTRUCTOR_OPS = {
-    "leaf": "TermLeaf",
-    "literal": "TermLiteral",
-    "bundle": "TermBundle",
-    "binary": "TermBinary",
-    "compare": "TermCompare",
-    "unary": "TermUnary",
-    "select": "TermSelect",
-    "clamp": "TermClamp",
-    "convert": "TermConvert",
-    "shaped": "TermShaped",
-    "reduce": "TermReduce",
-    "dot": "TermDot",
-    "state": "TermState",
-    "held": "TermHeld",
-    "stepped": "TermStepped",
-    "merged": "TermMerged",
-    "finished": "TermFinished",
-}
-
-
 class Token(AlgebraNode):
     """Native DAG representation of `linear_scan.Token`."""
 
@@ -402,25 +374,6 @@ class Token(AlgebraNode):
     @classmethod
     def exp2(cls, value: Token) -> Token:
         return cls("TokenExp2", (value,))
-
-
-Token._CONSTRUCTOR_OPS = {
-    "state": "TokenState",
-    "second": "TokenSecond",
-    "pair": "TokenPair",
-    "value": "TokenValue",
-    "literal": "TokenLiteral",
-    "zero": "TokenZero",
-    "scalar": "TokenScalar",
-    "column": "TokenColumn",
-    "row": "TokenRow",
-    "times": "TokenTimes",
-    "plus": "TokenPlus",
-    "read": "TokenRead",
-    "applied": "TokenApplied",
-    "exp": "TokenExp",
-    "exp2": "TokenExp2",
-}
 
 
 class Affine(AlgebraNode):
@@ -486,18 +439,6 @@ class Affine(AlgebraNode):
     @classmethod
     def applied(cls, reader: Token, free: Token) -> Affine:
         return cls("AffineApplied", (reader, free))
-
-
-Affine._CONSTRUCTOR_OPS = {
-    "decayed": "AffineDecayed",
-    "decayed_across": "AffineDecayedAcross",
-    "corrected": "AffineCorrected",
-    "erased_before": "AffineErasedBefore",
-    "corrected_before": "AffineCorrectedBefore",
-    "coupled": "AffineCoupled",
-    "readout": "AffineReadout",
-    "applied": "AffineApplied",
-}
 
 
 class Chunk(AlgebraNode):
@@ -603,43 +544,32 @@ class Chunk(AlgebraNode):
         return cls("ChunkSubstituted", (lower, given))
 
 
-Chunk._CONSTRUCTOR_OPS = {
-    "token": "ChunkToken",
-    "entering": "ChunkEntering",
-    "prefix": "ChunkPrefix",
-    "decay": "ChunkDecay",
-    "across_prefix": "ChunkAcrossPrefix",
-    "across": "ChunkAcross",
-    "loop": "ChunkLoop",
-    "plain": "ChunkPlain",
-    "pair": "ChunkPair",
-    "outputs": "ChunkOutputs",
-    "state": "ChunkState",
-    "gram": "ChunkGram",
-    "rows": "ChunkRows",
-    "times": "ChunkTimes",
-    "matmul": "ChunkMatmul",
-    "plus": "ChunkPlus",
-    "minus": "ChunkMinus",
-    "spread": "ChunkSpread",
-    "weighed": "ChunkWeighed",
-    "columns": "ChunkColumns",
-    "applied": "ChunkApplied",
-    "decayed": "ChunkDecayed",
-    "written": "ChunkWritten",
-    "solve": "ChunkSolve",
-    "doubled": "ChunkDoubled",
-    "substituted": "ChunkSubstituted",
-}
+_SORT_CLASSES: tuple[type[AlgebraNode], ...] = (Term, Token, Affine, Chunk)
 
-_OP_TO_CLS: dict[str, type[AlgebraNode]] = {}
-for _cls in (Term, Token, Affine, Chunk):
-    for _op in _cls._CONSTRUCTOR_OPS.values():
-        _OP_TO_CLS[_op] = _cls
+
+def _derived_ops(cls: type[AlgebraNode]) -> dict[str, str]:
+    prefix = cls.__name__
+    valid = _schema_ids()[0]
+    ops: dict[str, str] = {}
+    for name in cls.__dict__:
+        if name.startswith("_"):
+            continue
+        op = f"{prefix}{''.join(part.capitalize() for part in name.split('_'))}"
+        if op in valid:
+            ops[name] = op
+    return ops
+
+
+for _cls in _SORT_CLASSES:
+    _cls._CONSTRUCTOR_OPS = _derived_ops(_cls)
+
+_OP_TO_CLS: dict[str, type[AlgebraNode]] = {
+    op: cls for cls in _SORT_CLASSES for op in cls._CONSTRUCTOR_OPS.values()
+}
 
 
 def ref_of(constructor: ConstructorRef) -> str:
-    """Canonical constructor op tag matching `terms.ref` without egglog."""
+    """Canonical constructor op tag derived from `rime-algebra`'s schema."""
     if isinstance(constructor, str):
         return constructor
     if isinstance(constructor, types.MethodType):
@@ -651,7 +581,7 @@ def ref_of(constructor: ConstructorRef) -> str:
     if isinstance(constructor, types.FunctionType):
         qualname = constructor.__qualname__
         method_name = constructor.__name__
-        for cls in (Term, Token, Affine, Chunk):
+        for cls in _SORT_CLASSES:
             if qualname.startswith(f"{cls.__name__}."):
                 op = cls._CONSTRUCTOR_OPS.get(method_name)
                 if op is not None:
@@ -724,50 +654,39 @@ class TypedJobBuilder:
         self._nodes.append(entry)
         return node_id
 
-    def _bind_int(self, value: int) -> int:
-        v = int(value)
-        existing = self._int_ids.get(v)
+    def _intern_scalar[K](self, cache: dict[K, int], key: K, tag: int, value: int | float | str) -> int:
+        existing = cache.get(key)
         if existing is not None:
             return existing
-        node_id = self._emit_node((0, v))
-        self._int_ids[v] = node_id
+        node_id = self._emit_node((tag, value))
+        cache[key] = node_id
         return node_id
+
+    def _intern_vec(self, cache: dict[tuple[int, ...], int], key: tuple[int, ...], tag: int) -> int:
+        existing = cache.get(key)
+        if existing is not None:
+            return existing
+        node_id = self._emit_node((tag, list(key)))
+        cache[key] = node_id
+        return node_id
+
+    def _bind_int(self, value: int) -> int:
+        v = int(value)
+        return self._intern_scalar(self._int_ids, v, 0, v)
 
     def _bind_float(self, value: float) -> int:
         f = float(value)
         key = b"nan" if math.isnan(f) else struct.pack(">d", f)
-        existing = self._float_ids.get(key)
-        if existing is not None:
-            return existing
-        node_id = self._emit_node((1, f))
-        self._float_ids[key] = node_id
-        return node_id
+        return self._intern_scalar(self._float_ids, key, 1, f)
 
     def _bind_str(self, value: str) -> int:
-        existing = self._str_ids.get(value)
-        if existing is not None:
-            return existing
-        node_id = self._emit_node((2, value))
-        self._str_ids[value] = node_id
-        return node_id
+        return self._intern_scalar(self._str_ids, value, 2, value)
 
     def _bind_int_vec(self, values: Sequence[int]) -> int:
-        key = tuple(int(v) for v in values)
-        existing = self._ivec_ids.get(key)
-        if existing is not None:
-            return existing
-        node_id = self._emit_node((3, list(key)))
-        self._ivec_ids[key] = node_id
-        return node_id
+        return self._intern_vec(self._ivec_ids, tuple(int(v) for v in values), 3)
 
     def _bind_term_vec(self, child_ids: Sequence[int]) -> int:
-        key = tuple(child_ids)
-        existing = self._tvec_ids.get(key)
-        if existing is not None:
-            return existing
-        node_id = self._emit_node((4, list(key)))
-        self._tvec_ids[key] = node_id
-        return node_id
+        return self._intern_vec(self._tvec_ids, tuple(child_ids), 4)
 
     def bind(self, node: AlgebraNode) -> int:
         """Emits postorder typed node definitions for `node` and returns its dense node index."""
@@ -1166,8 +1085,8 @@ def build_region_contract(
     roots: Sequence[Term] | None = None,
 ) -> tuple[list[tuple[list[int], str]], list[tuple[list[int] | None, str | None]] | None]:
     """Freezes independent `(literals, expected_roots)` typing contracts directly from `region`
-    BEFORE `egglog` runs so the Rust `CheckedDag` boundary validates outputs against the input
-    region without trusting `egglog`'s own fact tables."""
+    BEFORE saturation runs so the Rust `CheckedDag` boundary validates outputs against the input
+    region without trusting the e-graph's own fact tables."""
     extents = region.extents
     dtypes = region.dtypes
     literals_out: list[tuple[list[int], str]] = []
@@ -1254,34 +1173,28 @@ def _expr_to_ast(expr: PatternExpr) -> AstDict:
     raise TypeError(f"unsupported pattern expression {expr!r}")
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class FactCall:
     """Symbolic call to an e-graph fact/relation function in a runtime rule."""
 
-    __slots__ = ("args", "name")
-
-    def __init__(self, name: str, args: tuple[PatternExpr, ...]) -> None:
-        self.name = name
-        self.args = args
+    name: str
+    args: tuple[PatternExpr, ...]
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class EqFact:
     """Equality predicate `(= lhs rhs)` in a runtime rule."""
 
-    __slots__ = ("left", "right")
-
-    def __init__(self, left: PatternExpr, right: PatternExpr) -> None:
-        self.left = left
-        self.right = right
+    left: PatternExpr
+    right: PatternExpr
 
     def to_ast_dict(self) -> AstDict:
         return {"kind": "eq", "lhs": _expr_to_ast(self.left), "rhs": _expr_to_ast(self.right)}
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class _EqBuilder:
-    __slots__ = ("_left",)
-
-    def __init__(self, left: PatternExpr) -> None:
-        self._left = left
+    _left: PatternExpr
 
     def to(self, right: PatternExpr) -> EqFact:
         return EqFact(self._left, right)
@@ -1291,24 +1204,20 @@ def eq(left: PatternExpr) -> _EqBuilder:
     return _EqBuilder(left)
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class UnionAction:
     """Union action `(union lhs rhs)` in a runtime rule."""
 
-    __slots__ = ("left", "right")
-
-    def __init__(self, left: PatternExpr, right: PatternExpr) -> None:
-        self.left = left
-        self.right = right
+    left: PatternExpr
+    right: PatternExpr
 
     def to_ast_dict(self) -> AstDict:
         return {"kind": "union", "lhs": _expr_to_ast(self.left), "rhs": _expr_to_ast(self.right)}
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class _UnionBuilder:
-    __slots__ = ("_left",)
-
-    def __init__(self, left: PatternExpr) -> None:
-        self._left = left
+    _left: PatternExpr
 
     def with_(self, right: PatternExpr) -> UnionAction:
         return UnionAction(self._left, right)
@@ -1318,14 +1227,12 @@ def union(left: PatternExpr) -> _UnionBuilder:
     return _UnionBuilder(left)
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class SetAction:
     """Set action `(set lhs rhs)` in a runtime rule."""
 
-    __slots__ = ("left", "right")
-
-    def __init__(self, left: FactCall, right: PatternExpr) -> None:
-        self.left = left
-        self.right = right
+    left: FactCall
+    right: PatternExpr
 
     def to_ast_dict(self) -> AstDict:
         return {
@@ -1336,11 +1243,9 @@ class SetAction:
         }
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class _SetBuilder:
-    __slots__ = ("_left",)
-
-    def __init__(self, left: FactCall) -> None:
-        self._left = left
+    _left: FactCall
 
     def to(self, right: PatternExpr) -> SetAction:
         return SetAction(self._left, right)
@@ -1351,36 +1256,30 @@ def set_(left: FactCall) -> _SetBuilder:
 
 
 def _fact_to_ast(clause: RuleFactClause) -> AstDict:
-    if isinstance(clause, EqFact):
-        return clause.to_ast_dict()
-    return {"kind": "expr", "expr": _expr_to_ast(clause)}
+    return (
+        clause.to_ast_dict()
+        if isinstance(clause, EqFact)
+        else {"kind": "expr", "expr": _expr_to_ast(clause)}
+    )
 
 
 def _action_to_ast(clause: RuleActionClause) -> AstDict:
-    if isinstance(clause, (UnionAction, SetAction)):
-        return clause.to_ast_dict()
-    return {"kind": "expr", "expr": _expr_to_ast(clause)}
+    return (
+        clause.to_ast_dict()
+        if isinstance(clause, (UnionAction, SetAction))
+        else {"kind": "expr", "expr": _expr_to_ast(clause)}
+    )
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class RuleSpec:
     """Thin runtime rule AST node (`rewrite`, `birewrite`, or `rule`) compiled natively in Rust."""
 
-    __slots__ = ("actions", "facts", "kind", "lhs", "rhs")
-
-    def __init__(
-        self,
-        kind: str,
-        *,
-        lhs: PatternExpr | None = None,
-        rhs: PatternExpr | None = None,
-        facts: tuple[RuleFactClause, ...] = (),
-        actions: tuple[RuleActionClause, ...] = (),
-    ) -> None:
-        self.kind = kind
-        self.lhs = lhs
-        self.rhs = rhs
-        self.facts = facts
-        self.actions = actions
+    kind: str
+    lhs: PatternExpr | None = None
+    rhs: PatternExpr | None = None
+    facts: tuple[RuleFactClause, ...] = ()
+    actions: tuple[RuleActionClause, ...] = ()
 
     def to_ast_dict(self) -> AstDict:
         """Serializes this rule to the canonical Rust `rime_algebra::ast::RuleSpec` dict."""
@@ -1400,12 +1299,10 @@ class RuleSpec:
         }
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class _RewriteBuilder:
-    __slots__ = ("_kind", "_lhs")
-
-    def __init__(self, kind: str, lhs: PatternExpr) -> None:
-        self._kind = kind
-        self._lhs = lhs
+    _kind: str
+    _lhs: PatternExpr
 
     def to(self, rhs: PatternExpr, *facts: RuleFactClause) -> RuleSpec:
         return RuleSpec(self._kind, lhs=self._lhs, rhs=rhs, facts=facts)
@@ -1419,11 +1316,9 @@ def birewrite(lhs: PatternExpr) -> _RewriteBuilder:
     return _RewriteBuilder("birewrite", lhs)
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
 class _RuleBuilder:
-    __slots__ = ("_facts",)
-
-    def __init__(self, facts: tuple[RuleFactClause, ...]) -> None:
-        self._facts = facts
+    _facts: tuple[RuleFactClause, ...]
 
     def then(self, *actions: RuleActionClause) -> RuleSpec:
         return RuleSpec("rule", facts=self._facts, actions=actions)

@@ -460,17 +460,19 @@ def exp_rounded(x, fmt: Format) -> np.ndarray:
 def exp2_rounded(x, fmt: Format) -> np.ndarray:
     """RN(2^x) in `fmt` for values of a format no wider than fp32, verified as `exp_rounded` is, from
     `_exp2_enclosed`: 2^x of a non-integer rational is irrational, never a midpoint, and of an integer
-    is a power of two, rounded exactly (`fraction_rounded`, which takes a tie, half the least
-    subnormal, to even). At -150 and below the result is 0 in every format no wider than fp32 (2^-150
-    is half fp32's least subnormal, and bf16's is larger), at 128 and above inf; NaN is NaN."""
+    is a power of two, exact in float64 and rounded exactly: itself from fmt's least subnormal to its
+    largest exponent, inf past it, and 0 below it (half the least subnormal a tie taken to even, zero;
+    `fraction_rounded`'s rounding, element by element in rationals, took most of a witness's walk:
+    row 17718). At -150 and below the result is 0 in every format no wider than fp32 (2^-150 is half
+    fp32's least subnormal, and bf16's is larger), at 128 and above inf; NaN is NaN."""
     x = np.asarray(x, np.float64)
     inside = (x > -150) & (x < 128)
     whole = inside & (x == np.rint(x))
     hi, lo = _exp2_enclosed(np.where(inside & ~whole, x, 0.0))
     result = _enclosure_rounded(x, hi, lo, inside & ~whole, x >= 128,
                                 lambda iv, value: iv.exp(value * iv.log(2)), "exp2", fmt)
-    for index in np.flatnonzero(whole):
-        result.flat[index] = fraction_rounded(fractions.Fraction(2) ** int(x.flat[index]), fmt)
-    return result
+    power = np.ldexp(1.0, np.where(whole, x, 0.0).astype(np.int64))
+    least = fmt.emin - (fmt.precision - 1)
+    return np.where(whole, np.where(x < least, 0.0, np.where(power > fmt.largest, np.inf, power)), result)
 
 

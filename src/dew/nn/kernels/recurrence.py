@@ -912,7 +912,8 @@ def cumulated(g, *, chunk: int = 64, scale: float | None = None, reverse: bool =
     Forward is the prefix summed and scaled in float64 and rounded once (fla's is plain fp32), whose
     difference between two positions every kernel takes as a range's exponent, or where `compensated`
     its `(hi, lo)` halves, the remainder below the rounding too (`algebra.apart`); `reverse` the sums
-    from the end, each rounded once. fla autotunes only `num_warps` over 1, 2, 4 and 8 here."""
+    from the end in fp32 as fla's, compensated and each rounded once under the run's accurate forms
+    (`generation.exact_sums`). fla autotunes only `num_warps` over 1, 2, 4 and 8 here."""
     from . import chunked_launch
 
     batch, length = g.shape[:2]

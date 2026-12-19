@@ -6,6 +6,7 @@
 //! and closed primitive symbol conversions; zero duplicated shape, dtype, layout, or phase-scoping
 //! logic lives here.
 
+pub mod choice;
 pub mod kernel;
 pub mod replay;
 
@@ -414,10 +415,14 @@ fn build_param_contract(p: &ParamPriceInfo, dtypes: &mut DtypeInterner) -> Param
     }
 }
 
+/// Expected root `(shape, dtype)` override passed to [`build_term_contract`] and
+/// [`validate_checked_term_dag_with_spec`].
+pub type ExpectedRootSpec = (Option<Vec<usize>>, Option<String>);
+
 /// Builds a frozen [`kernel::TermContract`] directly from [`RegionPriceSpec`].
 pub fn build_term_contract(
     spec: &RegionPriceSpec,
-    expected_root_override: Option<&[(Option<Vec<usize>>, Option<String>)]>,
+    expected_root_override: Option<&[ExpectedRootSpec]>,
     trailing_roots: bool,
 ) -> Result<TermContract, ValidationError> {
     let mut dtypes = DtypeInterner::new();
@@ -535,7 +540,7 @@ pub fn build_term_contract(
 pub fn validate_checked_term_dag_with_spec(
     dag: &CheckedDag,
     spec: &RegionPriceSpec,
-    expected_root_override: Option<&[(Option<Vec<usize>>, Option<String>)]>,
+    expected_root_override: Option<&[ExpectedRootSpec]>,
     trailing_roots: bool,
 ) -> Result<Vec<NodeType>, ValidationError> {
     let contract = build_term_contract(spec, expected_root_override, trailing_roots)?;

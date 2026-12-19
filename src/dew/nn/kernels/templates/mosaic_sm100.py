@@ -397,9 +397,11 @@ class PairedRing(CommittedRing):
 
     def _copied(self, tile) -> tuple:
         """A step's tile's source and its copy's partition over the pair: the pair's block, each CTA its half
-        (`Topology.copied`)."""
+        (`Topology.copied`); a block of no pair's indices each CTA's whole, its own load into its own slot at
+        its own load barrier, which its own readers wait on (a keys-first walk's rows' statistics, which each
+        CTA's compute warpgroups read whole: `attention_mosaic_dkv.streamed_statistics`)."""
         if not isinstance(tile, rings.Split):
-            raise ValueError(f"a pair's step is the pair's block (`rings.Paired` indices), not {tile}")
+            return tile, {}
         return tile.ref, self.topology.copied(tile.along)
 
     def release(self, turn: rings.Turn) -> None:

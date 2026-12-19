@@ -19,6 +19,7 @@ from dew._rime.facts import (
     INTEGER_PER_CLOCK,
     SETMAXNREG,
     SHARED_BUDGET,
+    Architecture,
     Control,
     Multiprocessor,
     RegisterRaises,
@@ -28,88 +29,8 @@ from dew._rime.facts import (
 
 
 @dataclasses.dataclass(frozen=True)
-class Architecture:
-    """Instruction-family legality, per-clock throughput rates, multiprocessor limits, and control costs."""
-
-    issuers: tuple[str, ...]
-    tensor_rates: Mapping[str, int] = dataclasses.field(default_factory=dict)
-    multiprocessor: Multiprocessor | None = dataclasses.field(default_factory=Multiprocessor)
-    vector_per_clock: float | None = None
-    exponentials_per_clock: float | None = None
-    integer_per_clock: float | None = None
-    integer_multiply_adds_per_clock: float | None = None
-    global_reduction_requests_per_clock: float | None = None
-    whole_reduction_requests_per_clock: float | None = None
-    pair_reduction_requests_per_clock: float | None = None
-    l2_reduction_bytes_per_clock: float | None = None
-    l2_shares_reductions: bool = False
-    control: Control | None = None
-    tma: bool = False
-    dependent_launch: bool = False
-    tmem_columns: int | None = None
-    scoped_vmem: int | None = None
-    vmem_bytes: int | None = None
-    deep_left_copy: float = 1.0
-    cluster: int = 1
-    portable_max_cluster_ctas: int = 1
-    nonportable_max_cluster_ctas: int = 1
-    block_scales: bool = False
-    float16: bool = True
-    fp32_by_bf16_precise: bool = True
-    accurate_exp: bool = True
-
-    @property
-    def family(self) -> str | None:
-        return self.issuers[0] if self.issuers else None
-
-    @property
-    def wgmma(self) -> bool:
-        return "wgmma" in self.issuers
-
-    @property
-    def fp8(self) -> bool:
-        return "8bit" in self.tensor_rates
-
-
-@functools.cache
-def architecture(generation: str) -> Architecture | None:
-    """Strict instruction-family lookup from Rust `rime-facts` (never guesses unknown future SMs)."""
-    raw = _facts.architecture_raw(generation)
-    if raw is None:
-        return None
-    return Architecture(
-        issuers=raw["issuers"],
-        tensor_rates=MappingProxyType(dict(raw["tensor_rates"])),
-        multiprocessor=raw["multiprocessor"],
-        vector_per_clock=raw["vector_per_clock"],
-        exponentials_per_clock=raw["exponentials_per_clock"],
-        integer_per_clock=raw["integer_per_clock"],
-        integer_multiply_adds_per_clock=raw["integer_multiply_adds_per_clock"],
-        global_reduction_requests_per_clock=raw["global_reduction_requests_per_clock"],
-        whole_reduction_requests_per_clock=raw["whole_reduction_requests_per_clock"],
-        pair_reduction_requests_per_clock=raw["pair_reduction_requests_per_clock"],
-        l2_reduction_bytes_per_clock=raw["l2_reduction_bytes_per_clock"],
-        l2_shares_reductions=raw["l2_shares_reductions"],
-        control=raw["control"],
-        tma=raw["tma"],
-        dependent_launch=raw["dependent_launch"],
-        tmem_columns=raw["tmem_columns"],
-        scoped_vmem=raw["scoped_vmem"],
-        vmem_bytes=raw["vmem_bytes"],
-        deep_left_copy=raw["deep_left_copy"],
-        cluster=raw["cluster"],
-        portable_max_cluster_ctas=raw["portable_max_cluster_ctas"],
-        nonportable_max_cluster_ctas=raw["nonportable_max_cluster_ctas"],
-        block_scales=raw["block_scales"],
-        float16=raw["float16"],
-        fp32_by_bf16_precise=raw["fp32_by_bf16_precise"],
-        accurate_exp=raw["accurate_exp"],
-    )
-
-
-@dataclasses.dataclass(frozen=True)
 class Measured:
-    """Part-specific measured memory-system and launch telemetry."""
+    """Measured deployment telemetry for one GPU model, round-tripped by field name with Rust."""
 
     fixed: float | None = None
     bytes_per_second: float | None = None
@@ -123,7 +44,7 @@ class Measured:
 
 @dataclasses.dataclass(frozen=True)
 class Clocked:
-    """Die-specific step and in-kernel dependent-path latencies at its measured clock."""
+    """Clocked per-die instruction and transfer latencies, round-tripped by field name with Rust."""
 
     step: float | None = None
     kernel_step: float | None = None
@@ -138,6 +59,12 @@ class Clocked:
 
 
 UNCLOCKED = Clocked()
+
+
+@functools.cache
+def architecture(generation: str) -> Architecture | None:
+    """Strict instruction-family lookup from Rust `rime-facts` (never guesses unknown future SMs)."""
+    return _facts.architecture_for(generation)
 
 
 class Frozen(Mapping):
@@ -206,13 +133,42 @@ class GpuTarget:
     host_links: Mapping[str, float] = dataclasses.field(kw_only=True, hash=False)
     clocks: Clocked = dataclasses.field(init=False, repr=False, compare=False, hash=False, default=UNCLOCKED)
 
+    @classmethod
+    def _from_handle(cls, handle: _facts.TargetHandle) -> GpuTarget:
+        made = object.__new__(cls)
+        object.__setattr__(made, "_native_target", handle)
+        object.__setattr__(made, "generation", handle.generation)
+        object.__setattr__(made, "device_kind", handle.device_kind)
+        object.__setattr__(made, "shared_limit", handle.shared_limit)
+        object.__setattr__(made, "dense_peaks", _frozen(handle.dense_peaks))
+        object.__setattr__(made, "aliases", handle.aliases)
+        object.__setattr__(made, "multiprocessors", handle.multiprocessors)
+        object.__setattr__(made, "clock_hz", handle.clock_hz)
+        object.__setattr__(made, "memory_bandwidth", handle.memory_bandwidth)
+        object.__setattr__(made, "memory", handle.memory)
+        object.__setattr__(made, "l2_bytes", handle.l2_bytes)
+        object.__setattr__(made, "l2_partitions", handle.l2_partitions)
+        object.__setattr__(
+            made, "measured", _frozen({k: Measured(**v) for k, v in handle.measured.items()})
+        )
+        object.__setattr__(
+            made, "clocked", _frozen({k: Clocked(**v) for k, v in handle.clocked.items()})
+        )
+        object.__setattr__(made, "int8_triton_gemm", handle.int8_triton_gemm)
+        object.__setattr__(made, "triton_gemm_fusions", handle.triton_gemm_fusions)
+        object.__setattr__(made, "dot_merger", handle.dot_merger)
+        object.__setattr__(made, "vmem_rate", handle.vmem_rate)
+        object.__setattr__(made, "compile_topology", handle.compile_topology)
+        object.__setattr__(made, "host_links", _frozen(handle.host_links))
+        object.__setattr__(made, "clocks", Clocked(**handle.clocks()))
+        return made
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "dense_peaks", _frozen(self.dense_peaks))
         object.__setattr__(self, "measured", _frozen(self.measured))
         object.__setattr__(self, "clocked", _frozen(self.clocked))
         object.__setattr__(self, "host_links", _frozen(self.host_links))
-        key = self._rime_handle.clocked_key()
-        object.__setattr__(self, "clocks", self.clocked[key] if key is not None else UNCLOCKED)
+        object.__setattr__(self, "clocks", Clocked(**self._rime_handle.clocks()))
 
     def __getstate__(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if k != "_native_target"}
@@ -237,34 +193,8 @@ class GpuTarget:
             self.memory,
             self.l2_bytes,
             self.l2_partitions,
-            {
-                k: (
-                    m.fixed,
-                    m.bytes_per_second,
-                    m.launch,
-                    m.handoff,
-                    m.loaded_clock,
-                    m.l2_bytes_per_second,
-                    m.copy,
-                    m.summed_walks,
-                )
-                for k, m in self.measured.items()
-            },
-            {
-                k: (
-                    c.step,
-                    c.kernel_step,
-                    c.product,
-                    c.barrier,
-                    c.copy,
-                    c.mma,
-                    c.fence,
-                    c.store,
-                    c.store_reduce,
-                    c.gather,
-                )
-                for k, c in self.clocked.items()
-            },
+            self.measured,
+            self.clocked,
             self.int8_triton_gemm,
             self.triton_gemm_fusions,
             self.dot_merger,
@@ -344,8 +274,8 @@ class GpuTarget:
 
     @property
     def part(self) -> Measured | None:
-        key = self._rime_handle.measured_key()
-        return self.measured[key] if key is not None else None
+        raw = self._rime_handle.part()
+        return None if raw is None else Measured(**raw)
 
     @property
     def memory_rate(self) -> float | None:
@@ -433,40 +363,12 @@ class GpuTarget:
         return self._rime_handle.tensor_rate(mode)
 
 
-def _target_from_row(row: Mapping) -> GpuTarget:
-    return GpuTarget(
-        row["generation"],
-        row["device_kind"],
-        row["shared_limit"],
-        dense_peaks=row["dense_peaks"],
-        aliases=row["aliases"],
-        multiprocessors=row["multiprocessors"],
-        clock_hz=row["clock_hz"],
-        memory_bandwidth=row["memory_bandwidth"],
-        memory=row["memory"],
-        l2_bytes=row["l2_bytes"],
-        l2_partitions=row["l2_partitions"],
-        measured={k: Measured(*vals) for k, vals in row["measured"].items()},
-        clocked={k: Clocked(*vals) for k, vals in row["clocked"].items()},
-        int8_triton_gemm=row["int8_triton_gemm"],
-        triton_gemm_fusions=row["triton_gemm_fusions"],
-        dot_merger=row["dot_merger"],
-        vmem_rate=row["vmem_rate"],
-        compile_topology=row["compile_topology"],
-        host_links=row["host_links"],
-    )
-
-
-def _build_catalog() -> dict[str, GpuTarget]:
-    return {gen: _target_from_row(row) for gen, row in _facts.catalog_targets_raw().items()}
-
-
-def _build_sku_catalog() -> dict[tuple[str, str], GpuTarget]:
-    return {key: _target_from_row(row) for key, row in _facts.catalog_skus_raw().items()}
-
-
-TARGETS: dict[str, GpuTarget] = _build_catalog()
-SKU_TARGETS: dict[tuple[str, str], GpuTarget] = _build_sku_catalog()
+TARGETS: dict[str, GpuTarget] = {
+    gen: GpuTarget._from_handle(handle) for gen, handle in _facts.catalog_targets().items()
+}
+SKU_TARGETS: dict[tuple[str, str], GpuTarget] = {
+    key: GpuTarget._from_handle(handle) for key, handle in _facts.catalog_skus().items()
+}
 
 
 def sku_target(identifier: str) -> GpuTarget | None:

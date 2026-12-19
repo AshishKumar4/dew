@@ -141,7 +141,7 @@ pub const WHOLE: Apart = Apart {
 /// Validates that an untrusted `Apart.sign` is strictly in `{-1, 0, 1}`.
 pub const fn validate_sign(sign: i8) -> Result<i8, ProofError> {
     match sign {
-        -1 | 0 | 1 => Ok(sign),
+        -1..=1 => Ok(sign),
         _ => Err(ProofError::InvalidDomain("Apart.sign must be -1, 0, or 1")),
     }
 }
@@ -914,7 +914,7 @@ pub fn reshape_kept_checked(
         return Ok(None);
     }
     let mut mapped = vec![None; out_shape.len()];
-    for ((in_ax, _), (out_ax, _)) in in_non1.into_iter().zip(out_non1.into_iter()) {
+    for ((in_ax, _), (out_ax, _)) in in_non1.into_iter().zip(out_non1) {
         mapped[out_ax] = kept[in_ax];
     }
     Ok(Some(mapped))

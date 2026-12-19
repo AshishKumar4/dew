@@ -2,6 +2,8 @@
 source must start on a 128-byte unit (row 14182), which a share's rows of narrower staged rows meet only
 from the tile's first row."""
 
+import re
+
 import fla_gdn_support as support
 import jax
 import jax.numpy as jnp
@@ -19,7 +21,7 @@ def test_a_grouped_tile_whose_staged_rows_start_off_a_tensor_copys_unit_stores_i
     by the warpgroup's threads, a share of every row by one copy from its first (`stores._rows_share`):
     every width a candidate, as a depth split's, a scattered output's, an A100's and a dense call's are,
     and the grouped launch at 160 columns lowers through ptxas for a compile-only sm120."""
-    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from kernel_compile import PTX, compile_mosaic_kernels, mosaic_failures
 
     gmm = grouped_matmul.MosaicGmm()
     x = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
@@ -43,3 +45,10 @@ def test_a_grouped_tile_whose_staged_rows_start_off_a_tensor_copys_unit_stores_i
                                                        lambda: (launched, (x, w, sizes)))], "sm120")
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
     assert found and all(record.get("kernels") for record in found), found
+    # Its tiles' shares copied whole by one tensor copy on some tiles and stored by the threads on others, so
+    # a chunk's buffer waits for every TMA store before it, not a count of groups that one tile's threaded
+    # share issued none of (row 17739: a full share's two groups, then a partial share's second chunk
+    # waiting for one outstanding, wrote the buffer the first tile's last copy was still reading).
+    waits = [int(count) for text in PTX.values() if tiling.GMM in text
+             for count in re.findall(r"cp\.async\.bulk\.wait_group\.read\s+(\d+)", text)]
+    assert waits and set(waits) == {0}, waits

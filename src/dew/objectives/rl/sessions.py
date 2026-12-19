@@ -809,7 +809,8 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
          estimator: str = "group", truncation: str = "mask", credit: str = "session",
          support_capacity: int | None = None, overlong: tuple[int, int] | None = None,
          shaping: Mapping[int, Sequence[float]] | None = None,
-         whitening: tuple[float, float] | None = None, share: bool = False) -> dict[str, np.ndarray]:
+         whitening: tuple[float, float] | None = None, share: bool = False,
+         centered: bool = False) -> dict[str, np.ndarray]:
     """Strictly merge each trained session's calls, then pack the chains into `[rows, width]`.
 
     A call joins the chain of the call before it only when its prompt ids
@@ -855,7 +856,10 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
     and for each one the column of the sampled id it belongs to, both
     padded with -1. `support_capacity`, required when any call recorded a
     support, fixes the per-row length of these two arrays, so every batch
-    has one shape and the step compiles once.
+    has one shape and the step compiles once. Where the batch trains under
+    score centering (`centered`, `GRPOObjective.score_centering`), every
+    trained sampled id carries its sampler's head (`Sampling.head`), a
+    pack refusing one that does not (`_heads`).
     """
     if type(width) is not int or width < 2:
         raise ValueError("a packed row holds at least two ids")
@@ -911,7 +915,7 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
         RESPONSE_MASK_KEY: mask, BEHAVIOR_LOG_PROBS_KEY: behavior, VERSIONS_KEY: versions,
         SESSION_INDEX_KEY: session_index, CALL_INDEX_KEY: call_index,
         ADVANTAGES_KEY: advantage, TOKEN_REWARDS_KEY: token_rewards, SESSION_WEIGHTS_KEY: weights,
-        **_engine_records(laid, built, slots, shape, support_capacity, _head_size(sessions)),
+        **_engine_records(laid, built, slots, shape, support_capacity, _head_size(sessions), centered),
     }
     if share:
         # The parents of a pack that shares no prompt are none, of as many documents as its rows hold.
@@ -1008,8 +1012,8 @@ def _empty_support(rows: int, capacity: int) -> dict[str, np.ndarray]:
 
 
 def _engine_records(laid: ForkedRows | None, built: Sequence[_Chain], slots: Sequence[tuple[int, np.ndarray]],
-                    shape: tuple[int, int], support_capacity: int | None, head: int | None
-                    ) -> dict[str, np.ndarray]:
+                    shape: tuple[int, int], support_capacity: int | None, head: int | None,
+                    centered: bool = False) -> dict[str, np.ndarray]:
     """The packed routing and support arrays, present only when a call recorded them.
 
     `routed_experts` is `[rows, width, layers, top_k]` in the engines' dtype,
@@ -1034,7 +1038,7 @@ def _engine_records(laid: ForkedRows | None, built: Sequence[_Chain], slots: Seq
     for row, column, ids in standing:
         kept[row].append(ids)
         owners[row].append(column)
-    out.update(_heads(built, slots, shape, head))
+    out.update(_heads(built, slots, shape, head, centered))
     if any(kept):
         totals = [sum(len(group) for group in groups) for groups in kept]
         if support_capacity is None:
@@ -1066,11 +1070,27 @@ def _head_size(sessions: Sequence[Session]) -> int | None:
     return sizes.pop() if sizes else None
 
 
-def _heads(built: Sequence[_Chain], slots, shape: tuple[int, int], size: int | None) -> dict[str, np.ndarray]:
+def _heads(built: Sequence[_Chain], slots, shape: tuple[int, int], size: int | None,
+           centered: bool = False) -> dict[str, np.ndarray]:
     """The packed heads (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), each sampled id's at its column, of `size` ids
     where the sessions' calls recorded heads (`_head_size`), a call no pack trains on among them: a pack of
     none but masked sessions keeps the columns, of no mass (row 17700: it dropped them, and score centering
-    refused the batch)."""
+    refused the batch). Under score centering (`centered`) every trained sampled id's head is its own call's
+    record of some mass (an id with a finite likelihood), a call that recorded none, or a head of absent
+    entries alone (each -1 at -inf), refused: its ids would read heads of no mass, and centering would
+    correct none of them (row 17775: a masked session's heads alone gave the pack its columns)."""
+    def massless(head) -> bool:
+        return head is None or not any(token >= 0 and np.isfinite(mass)
+                                       for token, mass in zip(*head, strict=True))
+
+    if centered:
+        headless = sorted({(chain.session, call) for chain in built
+                           for call, head in zip(chain.calls, chain.heads, strict=True)
+                           if call >= 0 and massless(head)})
+        if headless:
+            raise ValueError(f"score centering reads each trained sampled id's sampler head, which the calls "
+                             f"(session, call) {headless} recorded none of, or none of any mass: roll out "
+                             "under Sampling(head=K)")
     if size is None:
         return {}
     ids, log_probs = _empty_heads(shape, size)

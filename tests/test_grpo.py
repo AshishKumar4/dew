@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, assert_rows_near, with_gradients
 from rl_support import TinyHead, assert_filled_batch_invariants
 from steady_state import steady_state
 
@@ -76,7 +76,10 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
     (`LOOP_PASSES`), which its scoring and its step's microbatches read: the scheduler is handed the run's
     draw (`PhasePasses.draw`, `RolloutScheduler.draws_passes`) before the run's first step (row 17291); a
     later fit through the same scheduler that draws no count draws its batches at every pass (row 17291's
-    review: the scheduler kept the earlier fit's draw)."""
+    review: the scheduler kept the earlier fit's draw). Each batch's sampled ids hold the likelihoods the
+    policy scores them at its step's count, a scoring of its own handed that count, not those it scores at
+    every pass where the count is fewer (row 17697: the count the scheduler stamped was read, never the one
+    its draws ran at)."""
     import optax
     from model_support import TINY_DECODER
 
@@ -94,13 +97,23 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
                               **{**TINY_DECODER, "num_layers": 2}, dtype="float32",
                               loop=Loop(3, step_norm=False))
     objective = GRPOObjective(model, 8 + 4 - 1)
-    drawn = []
+    drawn, scored = [], []
 
     class Recorded(RolloutScheduler):
         def __call__(self, state, batch, key, further=None, *, objective):
             packed = super().__call__(state, batch, key, further, objective=objective)
             counts = packed.get(LOOP_PASSES)
             drawn.append((int(state.step), None if counts is None else np.asarray(counts)))
+            if counts is not None:
+                # The draws' likelihoods beside the policy's at the count and at every pass, its sampled ids'.
+                assert isinstance(objective, GRPOObjective)
+                params = state.variables
+                every = {key: value for key, value in packed.items() if key != LOOP_PASSES}
+                response = np.asarray(packed[RESPONSE_MASK_KEY]) != 0
+                scored.append((int(np.asarray(counts).flat[0]),
+                               *(np.asarray(held, np.float32)[response] for held in (
+                                   packed[BEHAVIOR_LOG_PROBS_KEY], objective.packed_log_probs(params, packed),
+                                   objective.packed_log_probs(params, every)))))
             return packed
 
     sampled = SampledPasses(2.0, 0.5, 3)
@@ -116,6 +129,12 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
     for step, counts in drawn:
         assert counts is not None, step
         np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
+    assert len(scored) == 3 and any(count < 3 for count, *_ in scored), scored
+    for count, recorded, counted, every in scored:
+        assert_rows_near(recorded, counted, f"{count} passes' draws", scaled=1e-4)
+        if count < 3:
+            with pytest.raises(AssertionError):
+                assert_rows_near(recorded, every, f"{count} passes' draws at every pass", scaled=1e-4)
     drawn.clear()
     fixed = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), rollout=rollout)
     Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), advanced=fixed).fit(data, steps=1)
@@ -515,12 +534,37 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         loss(centering, params, {key: value for key, value in batch.items() if key != HEAD_IDS_KEY})
 
 
+def test_a_packed_rollout_batch_counts_its_tokens_as_its_scorer_lays_them_out():
+    """A packed rollout batch (`pack`), which holds no text field, counts its tokens as the scorer lays its
+    rows out (`packed_coordinates`): each chain's real inputs (`real_lengths`) and each row's sampled ids,
+    the targets its loss scores (`scored_tokens`), none of a prompt's (row 17565: each read a text field,
+    refusing a PPO actor's batch)."""
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.rl.sessions import Call, Session, Status, pack
+
+    model = CausalTransformer(vocab_size=VOCAB, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
+                              mlp_features=32, max_seq_len=16, dtype="float32")
+    objective = GRPOObjective(model, 15)
+    calls = (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0),
+             Call((4, 5), (6, 7, 1), (-0.5,) * 3, "stop", 0), Call((1, 2), (3,), (-1.5,), "stop", 0))
+    batch = pack([Session("t", str(group), group, 0, (call,), Status.COMPLETED, 1.0)
+                  for group, call in enumerate(calls)], 16, rows=2)
+    np.testing.assert_array_equal(np.sort(objective.real_lengths(batch)),
+                                  sorted(len(call.prompt) + len(call.tokens) for call in calls))
+    scored = objective.scored_tokens(batch)
+    assert scored.shape == (2,) and int(scored.sum()) == sum(len(call.tokens) for call in calls), scored
+
+
 def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     """A session's calls recording their sampler's heads (`Draw.head_ids`, `head_log_probs`) pack them at
     their sampled ids' columns (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`), every other column of no mass; a
     head of another size than its id's tokens, or an id of no mass holding a probability, is refused. A pack
     of none but sessions its truncation masks keeps the heads' columns, of no mass, as a trainable pack's of
-    the same shapes (row 17700: it dropped them, and score centering refused the batch)."""
+    the same shapes (row 17700: it dropped them, and score centering refused the batch). A pack under score
+    centering (`centered`) whose trained call recorded no head, or heads of absent entries alone, is refused,
+    the masked session's heads beside it giving the columns or not, as its ids would read heads of no mass
+    (row 17775: the masked session's heads alone gave the trained ids empty heads, and centering corrected
+    none of them)."""
     from dew.objectives.rl.sessions import Call, Session, Status, pack
 
     heads = ((3, 5, -1), (7, 2, 1))
@@ -537,6 +581,20 @@ def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     assert {key: np.shape(value) for key, value in masked.items()} == {
         key: np.shape(value) for key, value in packed.items()}
     assert (masked[HEAD_IDS_KEY] == -1).all() and np.isneginf(masked[HEAD_LOG_PROBS_KEY]).all()
+    truncated = Session("t", "g", 0, 0, (call,), Status.TRUNCATED, 1.0)
+    headless = Session("t", "g", 0, 1, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0),),
+                       Status.COMPLETED, 1.0)
+    assert set(pack([truncated], 8, rows=1, centered=True)) == set(masked)
+    assert set(pack([truncated, headless], 8, rows=2)) >= {HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY}
+    absent = ((-1, -1, -1), (-1, -1, -1))
+    massless = Session("t", "g", 0, 2, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, head_ids=absent,
+                                             head_log_probs=((-np.inf,) * 3,) * 2),), Status.COMPLETED, 1.0)
+    for sessions in ([truncated, headless], [headless], [massless]):
+        with pytest.raises(ValueError):
+            pack(sessions, 8, rows=2, centered=True)
+    completed = Session("t", "g", 0, 0, (call,), Status.COMPLETED, 1.0)
+    np.testing.assert_array_equal(pack([completed], 8, rows=1, centered=True)[HEAD_IDS_KEY],
+                                  packed[HEAD_IDS_KEY])
     for wrong in ({"head_ids": heads[:1], "head_log_probs": logs[:1]},
                   {"head_ids": heads, "head_log_probs": ((-0.25, -1.5, -2.0), logs[1])}):
         with pytest.raises(ValueError):

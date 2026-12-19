@@ -9,8 +9,9 @@
 //! - 9 pure partial primitives (`PrimId`: `+`, `-`, `max`, `<=`, `vec-empty`, `vec-of`,
 //!   `vec-length`, `vec-get`, `vec-remove`).
 //!
-//! Replaces all `declare_*_language()` s-expression strings, `parse_checked_op`, `is_extractable_op`,
-//! and string-keyed `EGraphFactTables` parsing with one compile-time table.
+//! Each symbol table derives its enum discriminants, count, `ALL_*` table, signature metadata,
+//! and name lookup from one declaration per symbol so order or name drift is structurally
+//! impossible.
 
 use crate::validate::{
     CheckedOp, binary_prim_str, compare_prim_str, parse_binary_prim, parse_compare_prim,
@@ -112,166 +113,217 @@ pub struct RelSig {
     pub args: &'static [Sort],
 }
 
-/// All 67 closed e-graph constructors (`66` extractable + `FormOf` search/proof-only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum CtorId {
-    // Term language (17 extractable)
-    TermLeaf = 0,
-    TermLiteral = 1,
-    TermBinary = 2,
-    TermCompare = 3,
-    TermUnary = 4,
-    TermSelect = 5,
-    TermClamp = 6,
-    TermConvert = 7,
-    TermShaped = 8,
-    TermReduce = 9,
-    TermDot = 10,
-    TermState = 11,
-    TermHeld = 12,
-    TermStepped = 13,
-    TermMerged = 14,
-    TermFinished = 15,
-    TermBundle = 16,
-    // Token language (15 extractable)
-    TokenState = 17,
-    TokenSecond = 18,
-    TokenPair = 19,
-    TokenValue = 20,
-    TokenLiteral = 21,
-    TokenZero = 22,
-    TokenScalar = 23,
-    TokenColumn = 24,
-    TokenRow = 25,
-    TokenTimes = 26,
-    TokenPlus = 27,
-    TokenRead = 28,
-    TokenApplied = 29,
-    TokenExp = 30,
-    TokenExp2 = 31,
-    // Affine language (8 extractable + 1 non-extractable FormOf)
-    AffineDecayed = 32,
-    AffineDecayedAcross = 33,
-    AffineCorrected = 34,
-    AffineErasedBefore = 35,
-    AffineCorrectedBefore = 36,
-    AffineCoupled = 37,
-    AffineReadout = 38,
-    AffineApplied = 39,
-    FormOf = 40,
-    // Chunk language (26 extractable)
-    ChunkToken = 41,
-    ChunkEntering = 42,
-    ChunkPrefix = 43,
-    ChunkDecay = 44,
-    ChunkAcrossPrefix = 45,
-    ChunkAcross = 46,
-    ChunkLoop = 47,
-    ChunkPlain = 48,
-    ChunkPair = 49,
-    ChunkOutputs = 50,
-    ChunkState = 51,
-    ChunkGram = 52,
-    ChunkRows = 53,
-    ChunkTimes = 54,
-    ChunkMatmul = 55,
-    ChunkPlus = 56,
-    ChunkMinus = 57,
-    ChunkSpread = 58,
-    ChunkWeighed = 59,
-    ChunkColumns = 60,
-    ChunkApplied = 61,
-    ChunkDecayed = 62,
-    ChunkWritten = 63,
-    ChunkSolve = 64,
-    ChunkDoubled = 65,
-    ChunkSubstituted = 66,
+macro_rules! define_ctors {
+    ( $( $variant:ident => ($name:literal, [$($arg:expr),* $(,)?], $ret:expr, $cost:expr, $extractable:expr) ),* $(,)? ) => {
+        /// All closed e-graph constructors (`66` extractable + `FormOf` search/proof-only).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(u8)]
+        pub enum CtorId {
+            $( $variant ),*
+        }
+
+        pub const CTOR_COUNT: usize = [ $( CtorId::$variant ),* ].len();
+        pub const ALL_CTORS: [CtorId; CTOR_COUNT] = [ $( CtorId::$variant ),* ];
+
+        const CTOR_SIGS: [CtorSig; CTOR_COUNT] = [
+            $(
+                CtorSig {
+                    name: $name,
+                    args: &[$($arg),*],
+                    ret: $ret,
+                    default_cost: $cost,
+                    extractable: $extractable,
+                }
+            ),*
+        ];
+
+        pub const EXTRACTABLE_CTOR_COUNT: usize = {
+            let mut count = 0usize;
+            let mut i = 0usize;
+            while i < CTOR_COUNT {
+                if CTOR_SIGS[i].extractable {
+                    count += 1;
+                }
+                i += 1;
+            }
+            count
+        };
+
+        impl CtorId {
+            #[inline]
+            pub const fn sig(self) -> &'static CtorSig {
+                &CTOR_SIGS[self as usize]
+            }
+
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $( $name => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-pub const CTOR_COUNT: usize = 67;
-pub const EXTRACTABLE_CTOR_COUNT: usize = 66;
+macro_rules! define_funcs {
+    ( $( $variant:ident => ($name:literal, [$($arg:expr),* $(,)?], $ret:expr) ),* $(,)? ) => {
+        /// All closed `:merge old` function tables (`25` term + `21` derive + `5` scan).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(u8)]
+        pub enum FuncId {
+            $( $variant ),*
+        }
 
-const CTOR_SIGS: [CtorSig; CTOR_COUNT] = [
-    // Term (17)
-    CtorSig { name: "TermLeaf", args: &[Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermLiteral", args: &[Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermBinary", args: &[Sort::Term, Sort::Str, Sort::Term, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermCompare", args: &[Sort::Term, Sort::Str, Sort::Term, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermUnary", args: &[Sort::Term, Sort::Str, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermSelect", args: &[Sort::Term, Sort::Term, Sort::Term], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermClamp", args: &[Sort::Term, Sort::Term, Sort::Term], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermConvert", args: &[Sort::Term, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermShaped", args: &[Sort::Term, Sort::Str, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermReduce", args: &[Sort::Term, Sort::Str, Sort::I64Vec, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermDot", args: &[Sort::Term, Sort::Term, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermState", args: &[Sort::I64, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermHeld", args: &[Sort::Term, Sort::I64], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermStepped", args: &[Sort::Term], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermMerged", args: &[Sort::Term], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermFinished", args: &[Sort::Term], ret: Sort::Term, default_cost: 1, extractable: true },
-    CtorSig { name: "TermBundle", args: &[Sort::TermVec], ret: Sort::Term, default_cost: 1, extractable: true },
-    // Token (15)
-    CtorSig { name: "TokenState", args: &[], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenSecond", args: &[], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenPair", args: &[Sort::Token, Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenValue", args: &[Sort::I64], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenLiteral", args: &[Sort::F64], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenZero", args: &[], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenScalar", args: &[Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenColumn", args: &[Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenRow", args: &[Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenTimes", args: &[Sort::Token, Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenPlus", args: &[Sort::Token, Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenRead", args: &[Sort::Token, Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenApplied", args: &[Sort::Token, Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenExp", args: &[Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    CtorSig { name: "TokenExp2", args: &[Sort::Token], ret: Sort::Token, default_cost: 1, extractable: true },
-    // Affine (8 + FormOf)
-    CtorSig { name: "AffineDecayed", args: &[Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token], ret: Sort::Affine, default_cost: 1, extractable: true },
-    CtorSig { name: "AffineDecayedAcross", args: &[Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token], ret: Sort::Affine, default_cost: 1, extractable: true },
-    CtorSig { name: "AffineCorrected", args: &[Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token], ret: Sort::Affine, default_cost: 1, extractable: true },
-    CtorSig { name: "AffineErasedBefore", args: &[Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token, Sort::Token], ret: Sort::Affine, default_cost: 3, extractable: true },
-    CtorSig { name: "AffineCorrectedBefore", args: &[Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token], ret: Sort::Affine, default_cost: 2, extractable: true },
-    CtorSig { name: "AffineCoupled", args: &[Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token, Sort::Token, Sort::Token], ret: Sort::Affine, default_cost: 1, extractable: true },
-    CtorSig { name: "AffineReadout", args: &[Sort::Token, Sort::Token], ret: Sort::Affine, default_cost: 1, extractable: true },
-    CtorSig { name: "AffineApplied", args: &[Sort::Token, Sort::Token], ret: Sort::Affine, default_cost: 1, extractable: true },
-    CtorSig { name: "form_of", args: &[Sort::Token], ret: Sort::Affine, default_cost: 1u64 << 40, extractable: false },
-    // Chunk (26)
-    CtorSig { name: "ChunkToken", args: &[Sort::Str], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkEntering", args: &[], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkPrefix", args: &[], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkDecay", args: &[Sort::Str, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkAcrossPrefix", args: &[], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkAcross", args: &[Sort::Str, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkLoop", args: &[Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkPlain", args: &[Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkPair", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkOutputs", args: &[Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkState", args: &[Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkGram", args: &[Sort::Chunk, Sort::Chunk, Sort::I64, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkRows", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkTimes", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkMatmul", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkPlus", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkMinus", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkSpread", args: &[Sort::Chunk, Sort::Chunk, Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkWeighed", args: &[Sort::Chunk, Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkColumns", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkApplied", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkDecayed", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkWritten", args: &[Sort::Chunk, Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkSolve", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkDoubled", args: &[Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-    CtorSig { name: "ChunkSubstituted", args: &[Sort::Chunk, Sort::Chunk], ret: Sort::Chunk, default_cost: 1, extractable: true },
-];
+        pub const FUNC_COUNT: usize = [ $( FuncId::$variant ),* ].len();
+        pub const ALL_FUNCS: [FuncId; FUNC_COUNT] = [ $( FuncId::$variant ),* ];
+
+        const FUNC_SIGS: [FuncSig; FUNC_COUNT] = [
+            $( FuncSig { name: $name, args: &[$($arg),*], ret: $ret } ),*
+        ];
+
+        impl FuncId {
+            #[inline]
+            pub const fn sig(self) -> &'static FuncSig {
+                &FUNC_SIGS[self as usize]
+            }
+
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $( $name => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+macro_rules! define_rels {
+    ( $( $variant:ident => ($name:literal, [$($arg:expr),* $(,)?]) ),* $(,)? ) => {
+        /// All closed finite relation tables (`14` term + `48` derive + `1` scan).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(u8)]
+        pub enum RelId {
+            $( $variant ),*
+        }
+
+        pub const REL_COUNT: usize = [ $( RelId::$variant ),* ].len();
+        pub const ALL_RELS: [RelId; REL_COUNT] = [ $( RelId::$variant ),* ];
+
+        const REL_SIGS: [RelSig; REL_COUNT] = [
+            $( RelSig { name: $name, args: &[$($arg),*] } ),*
+        ];
+
+        impl RelId {
+            #[inline]
+            pub const fn sig(self) -> &'static RelSig {
+                &REL_SIGS[self as usize]
+            }
+
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $( $name => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+macro_rules! define_prims {
+    ( $( $variant:ident => $name:literal ),* $(,)? ) => {
+        /// All 9 built-in partial primitive operations (`<=` is a predicate, never a Boolean value).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum PrimId {
+            $( $variant ),*
+        }
+
+        impl PrimId {
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $( $name => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_ctors! {
+    // Term language (17 extractable)
+    TermLeaf => ("TermLeaf", [Sort::I64], Sort::Term, 1, true),
+    TermLiteral => ("TermLiteral", [Sort::I64], Sort::Term, 1, true),
+    TermBinary => ("TermBinary", [Sort::Term, Sort::Str, Sort::Term, Sort::I64], Sort::Term, 1, true),
+    TermCompare => ("TermCompare", [Sort::Term, Sort::Str, Sort::Term, Sort::I64], Sort::Term, 1, true),
+    TermUnary => ("TermUnary", [Sort::Term, Sort::Str, Sort::I64], Sort::Term, 1, true),
+    TermSelect => ("TermSelect", [Sort::Term, Sort::Term, Sort::Term], Sort::Term, 1, true),
+    TermClamp => ("TermClamp", [Sort::Term, Sort::Term, Sort::Term], Sort::Term, 1, true),
+    TermConvert => ("TermConvert", [Sort::Term, Sort::I64], Sort::Term, 1, true),
+    TermShaped => ("TermShaped", [Sort::Term, Sort::Str, Sort::I64], Sort::Term, 1, true),
+    TermReduce => ("TermReduce", [Sort::Term, Sort::Str, Sort::I64Vec, Sort::I64], Sort::Term, 1, true),
+    TermDot => ("TermDot", [Sort::Term, Sort::Term, Sort::I64], Sort::Term, 1, true),
+    TermState => ("TermState", [Sort::I64, Sort::I64], Sort::Term, 1, true),
+    TermHeld => ("TermHeld", [Sort::Term, Sort::I64], Sort::Term, 1, true),
+    TermStepped => ("TermStepped", [Sort::Term], Sort::Term, 1, true),
+    TermMerged => ("TermMerged", [Sort::Term], Sort::Term, 1, true),
+    TermFinished => ("TermFinished", [Sort::Term], Sort::Term, 1, true),
+    TermBundle => ("TermBundle", [Sort::TermVec], Sort::Term, 1, true),
+    // Token language (15 extractable)
+    TokenState => ("TokenState", [], Sort::Token, 1, true),
+    TokenSecond => ("TokenSecond", [], Sort::Token, 1, true),
+    TokenPair => ("TokenPair", [Sort::Token, Sort::Token], Sort::Token, 1, true),
+    TokenValue => ("TokenValue", [Sort::I64], Sort::Token, 1, true),
+    TokenLiteral => ("TokenLiteral", [Sort::F64], Sort::Token, 1, true),
+    TokenZero => ("TokenZero", [], Sort::Token, 1, true),
+    TokenScalar => ("TokenScalar", [Sort::Token], Sort::Token, 1, true),
+    TokenColumn => ("TokenColumn", [Sort::Token], Sort::Token, 1, true),
+    TokenRow => ("TokenRow", [Sort::Token], Sort::Token, 1, true),
+    TokenTimes => ("TokenTimes", [Sort::Token, Sort::Token], Sort::Token, 1, true),
+    TokenPlus => ("TokenPlus", [Sort::Token, Sort::Token], Sort::Token, 1, true),
+    TokenRead => ("TokenRead", [Sort::Token, Sort::Token], Sort::Token, 1, true),
+    TokenApplied => ("TokenApplied", [Sort::Token, Sort::Token], Sort::Token, 1, true),
+    TokenExp => ("TokenExp", [Sort::Token], Sort::Token, 1, true),
+    TokenExp2 => ("TokenExp2", [Sort::Token], Sort::Token, 1, true),
+    // Affine language (8 extractable + 1 non-extractable FormOf)
+    AffineDecayed => ("AffineDecayed", [Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token], Sort::Affine, 1, true),
+    AffineDecayedAcross => ("AffineDecayedAcross", [Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token], Sort::Affine, 1, true),
+    AffineCorrected => ("AffineCorrected", [Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token], Sort::Affine, 1, true),
+    AffineErasedBefore => ("AffineErasedBefore", [Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token, Sort::Token], Sort::Affine, 3, true),
+    AffineCorrectedBefore => ("AffineCorrectedBefore", [Sort::I64, Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token], Sort::Affine, 2, true),
+    AffineCoupled => ("AffineCoupled", [Sort::I64, Sort::Token, Sort::Token, Sort::Token, Sort::Token, Sort::Token, Sort::Token], Sort::Affine, 1, true),
+    AffineReadout => ("AffineReadout", [Sort::Token, Sort::Token], Sort::Affine, 1, true),
+    AffineApplied => ("AffineApplied", [Sort::Token, Sort::Token], Sort::Affine, 1, true),
+    FormOf => ("form_of", [Sort::Token], Sort::Affine, 1u64 << 40, false),
+    // Chunk language (26 extractable)
+    ChunkToken => ("ChunkToken", [Sort::Str], Sort::Chunk, 1, true),
+    ChunkEntering => ("ChunkEntering", [], Sort::Chunk, 1, true),
+    ChunkPrefix => ("ChunkPrefix", [], Sort::Chunk, 1, true),
+    ChunkDecay => ("ChunkDecay", [Sort::Str, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkAcrossPrefix => ("ChunkAcrossPrefix", [], Sort::Chunk, 1, true),
+    ChunkAcross => ("ChunkAcross", [Sort::Str, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkLoop => ("ChunkLoop", [Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkPlain => ("ChunkPlain", [Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkPair => ("ChunkPair", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkOutputs => ("ChunkOutputs", [Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkState => ("ChunkState", [Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkGram => ("ChunkGram", [Sort::Chunk, Sort::Chunk, Sort::I64, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkRows => ("ChunkRows", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkTimes => ("ChunkTimes", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkMatmul => ("ChunkMatmul", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkPlus => ("ChunkPlus", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkMinus => ("ChunkMinus", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkSpread => ("ChunkSpread", [Sort::Chunk, Sort::Chunk, Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkWeighed => ("ChunkWeighed", [Sort::Chunk, Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkColumns => ("ChunkColumns", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkApplied => ("ChunkApplied", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkDecayed => ("ChunkDecayed", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkWritten => ("ChunkWritten", [Sort::Chunk, Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkSolve => ("ChunkSolve", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkDoubled => ("ChunkDoubled", [Sort::Chunk], Sort::Chunk, 1, true),
+    ChunkSubstituted => ("ChunkSubstituted", [Sort::Chunk, Sort::Chunk], Sort::Chunk, 1, true),
+}
 
 impl CtorId {
-    #[inline]
-    pub const fn sig(self) -> &'static CtorSig {
-        &CTOR_SIGS[self as usize]
-    }
-
     /// Whether this constructor carries its primitive/monoid symbol at e-graph arg index 1, which
     /// is lifted into the closed `CheckedOp` enum in `validate::kernel::CheckedDag`.
     #[inline]
@@ -439,406 +491,144 @@ impl CtorId {
             | CheckedOp::VecOf => None,
         }
     }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        let mut i = 0usize;
-        while i < CTOR_COUNT {
-            if CTOR_SIGS[i].name == name {
-                // SAFETY-free exhaustive index conversion.
-                return ALL_CTORS.get(i).copied();
-            }
-            i += 1;
-        }
-        None
-    }
 }
 
-pub const ALL_CTORS: [CtorId; CTOR_COUNT] = [
-    CtorId::TermLeaf, CtorId::TermLiteral, CtorId::TermBinary, CtorId::TermCompare,
-    CtorId::TermUnary, CtorId::TermSelect, CtorId::TermClamp, CtorId::TermConvert,
-    CtorId::TermShaped, CtorId::TermReduce, CtorId::TermDot, CtorId::TermState,
-    CtorId::TermHeld, CtorId::TermStepped, CtorId::TermMerged, CtorId::TermFinished,
-    CtorId::TermBundle,
-    CtorId::TokenState, CtorId::TokenSecond, CtorId::TokenPair, CtorId::TokenValue,
-    CtorId::TokenLiteral, CtorId::TokenZero, CtorId::TokenScalar, CtorId::TokenColumn,
-    CtorId::TokenRow, CtorId::TokenTimes, CtorId::TokenPlus, CtorId::TokenRead,
-    CtorId::TokenApplied, CtorId::TokenExp, CtorId::TokenExp2,
-    CtorId::AffineDecayed, CtorId::AffineDecayedAcross, CtorId::AffineCorrected,
-    CtorId::AffineErasedBefore, CtorId::AffineCorrectedBefore, CtorId::AffineCoupled,
-    CtorId::AffineReadout, CtorId::AffineApplied, CtorId::FormOf,
-    CtorId::ChunkToken, CtorId::ChunkEntering, CtorId::ChunkPrefix, CtorId::ChunkDecay,
-    CtorId::ChunkAcrossPrefix, CtorId::ChunkAcross, CtorId::ChunkLoop, CtorId::ChunkPlain,
-    CtorId::ChunkPair, CtorId::ChunkOutputs, CtorId::ChunkState, CtorId::ChunkGram,
-    CtorId::ChunkRows, CtorId::ChunkTimes, CtorId::ChunkMatmul, CtorId::ChunkPlus,
-    CtorId::ChunkMinus, CtorId::ChunkSpread, CtorId::ChunkWeighed, CtorId::ChunkColumns,
-    CtorId::ChunkApplied, CtorId::ChunkDecayed, CtorId::ChunkWritten, CtorId::ChunkSolve,
-    CtorId::ChunkDoubled, CtorId::ChunkSubstituted,
-];
-
-/// All 51 closed `:merge old` function tables (`25` term + `21` derive + `5` scan).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum FuncId {
+define_funcs! {
     // Term & carry (25)
-    Shape = 0,
-    Dtype = 1,
-    ParamDtype = 2,
-    MatrixProduct = 3,
-    Lifted = 4,
-    SummedExtent = 5,
-    SummedAxes = 6,
-    SummedSum = 7,
-    SummedSpread = 8,
-    SummedLaid = 9,
-    SummedLaidExtent = 10,
-    Stock = 11,
-    Log2Bound = 12,
-    Log2Floor = 13,
-    Least = 14,
-    Narrowed = 15,
-    Reach = 16,
-    Log2Of = 17,
-    ModePower = 18,
-    ContractedLength = 19,
-    SumLength = 20,
-    Reads = 21,
-    PlainOf = 22,
-    SwapOf = 23,
-    RimeRoot = 24,
+    Shape => ("shape", [Sort::Term], Sort::I64Vec),
+    Dtype => ("dtype", [Sort::Term], Sort::Str),
+    ParamDtype => ("param_dtype", [Sort::I64], Sort::Str),
+    MatrixProduct => ("matrix_product", [Sort::I64], Sort::I64),
+    Lifted => ("lifted", [Sort::I64Vec, Sort::I64], Sort::I64),
+    SummedExtent => ("summed_extent", [Sort::I64, Sort::I64Vec, Sort::I64Vec], Sort::I64Vec),
+    SummedAxes => ("summed_axes", [Sort::I64, Sort::I64Vec, Sort::I64Vec], Sort::I64Vec),
+    SummedSum => ("summed_sum", [Sort::I64, Sort::I64Vec, Sort::I64Vec], Sort::I64),
+    SummedSpread => ("summed_spread", [Sort::I64, Sort::I64Vec, Sort::I64Vec, Sort::I64], Sort::I64),
+    SummedLaid => ("summed_laid", [Sort::I64, Sort::I64Vec, Sort::I64Vec, Sort::I64], Sort::I64),
+    SummedLaidExtent => ("summed_laid_extent", [Sort::I64, Sort::I64Vec, Sort::I64Vec, Sort::I64], Sort::I64Vec),
+    Stock => ("stock", [Sort::Str], Sort::I64),
+    Log2Bound => ("log2_bound", [Sort::Term], Sort::I64),
+    Log2Floor => ("log2_floor", [Sort::Term], Sort::I64),
+    Least => ("least", [], Sort::I64),
+    Narrowed => ("narrowed", [Sort::Term], Sort::I64),
+    Reach => ("reach", [], Sort::I64),
+    Log2Of => ("log2_of", [Sort::I64], Sort::I64),
+    ModePower => ("mode_power", [Sort::I64], Sort::I64),
+    ContractedLength => ("contracted_length", [Sort::Term], Sort::I64),
+    SumLength => ("sum_length", [Sort::Term], Sort::I64),
+    Reads => ("reads", [Sort::Term], Sort::I64),
+    PlainOf => ("plain_of", [Sort::I64], Sort::I64),
+    SwapOf => ("swap_of", [Sort::I64], Sort::I64),
+    RimeRoot => ("rime_root", [Sort::Str], Sort::Term),
     // Derive & moments (21)
-    Walked = 25,
-    Anchored = 26,
-    Lifts = 27,
-    Retype = 28,
-    LeastAnchor = 29,
-    RescaledBy = 30,
-    Weighed = 31,
-    Weighted = 32,
-    Summand = 33,
-    MergeFactors = 34,
-    MergeSecond = 35,
-    SummedTerms = 36,
-    Slot = 37,
-    AtLeast = 38,
-    FloorOf = 39,
-    Lagging = 40,
-    ZeroOf = 41,
-    OneOf = 42,
-    Filled = 43,
-    Unreduced = 44,
-    CompGt = 45,
+    Walked => ("walked", [Sort::Term], Sort::I64),
+    Anchored => ("anchored", [Sort::Term], Sort::I64),
+    Lifts => ("lifts", [Sort::I64Vec, Sort::I64Vec, Sort::I64], Sort::I64),
+    Retype => ("retype", [Sort::I64], Sort::I64),
+    LeastAnchor => ("least_anchor", [Sort::Term], Sort::I64),
+    RescaledBy => ("rescaled_by", [Sort::Term], Sort::Term),
+    Weighed => ("weighed", [Sort::Term], Sort::Term),
+    Weighted => ("weighted", [Sort::Term], Sort::Term),
+    Summand => ("summand", [Sort::Term], Sort::Term),
+    MergeFactors => ("merge_factors", [Sort::Term], Sort::Term),
+    MergeSecond => ("merge_second", [Sort::Term], Sort::Term),
+    SummedTerms => ("summed_terms", [Sort::Term], Sort::Term),
+    Slot => ("slot", [Sort::Term], Sort::I64),
+    AtLeast => ("at_least", [Sort::Term], Sort::I64),
+    FloorOf => ("floor_of", [Sort::Term], Sort::I64),
+    Lagging => ("lagging", [Sort::Term], Sort::I64),
+    ZeroOf => ("zero_of", [Sort::Term], Sort::I64),
+    OneOf => ("one_of", [Sort::Term], Sort::I64),
+    Filled => ("filled", [Sort::I64Vec], Sort::I64),
+    Unreduced => ("unreduced", [Sort::I64Vec, Sort::I64], Sort::I64),
+    CompGt => ("comp_gt", [], Sort::I64),
     // Scan Token/Chunk (5)
-    RimeTokenRoot = 46,
-    RowsOf = 47,
-    ColumnsOf = 48,
-    Stateful = 49,
-    RimeChunkRoot = 50,
+    RimeTokenRoot => ("rime_token_root", [Sort::Str], Sort::Affine),
+    RowsOf => ("rows_of", [Sort::Chunk], Sort::I64),
+    ColumnsOf => ("columns_of", [Sort::Chunk], Sort::I64),
+    Stateful => ("stateful", [Sort::Chunk], Sort::I64),
+    RimeChunkRoot => ("rime_chunk_root", [Sort::Str], Sort::Chunk),
 }
 
-pub const FUNC_COUNT: usize = 51;
-
-const FUNC_SIGS: [FuncSig; FUNC_COUNT] = [
-    // Term & carry (25)
-    FuncSig { name: "shape", args: &[Sort::Term], ret: Sort::I64Vec },
-    FuncSig { name: "dtype", args: &[Sort::Term], ret: Sort::Str },
-    FuncSig { name: "param_dtype", args: &[Sort::I64], ret: Sort::Str },
-    FuncSig { name: "matrix_product", args: &[Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "lifted", args: &[Sort::I64Vec, Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "summed_extent", args: &[Sort::I64, Sort::I64Vec, Sort::I64Vec], ret: Sort::I64Vec },
-    FuncSig { name: "summed_axes", args: &[Sort::I64, Sort::I64Vec, Sort::I64Vec], ret: Sort::I64Vec },
-    FuncSig { name: "summed_sum", args: &[Sort::I64, Sort::I64Vec, Sort::I64Vec], ret: Sort::I64 },
-    FuncSig { name: "summed_spread", args: &[Sort::I64, Sort::I64Vec, Sort::I64Vec, Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "summed_laid", args: &[Sort::I64, Sort::I64Vec, Sort::I64Vec, Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "summed_laid_extent", args: &[Sort::I64, Sort::I64Vec, Sort::I64Vec, Sort::I64], ret: Sort::I64Vec },
-    FuncSig { name: "stock", args: &[Sort::Str], ret: Sort::I64 },
-    FuncSig { name: "log2_bound", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "log2_floor", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "least", args: &[], ret: Sort::I64 },
-    FuncSig { name: "narrowed", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "reach", args: &[], ret: Sort::I64 },
-    FuncSig { name: "log2_of", args: &[Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "mode_power", args: &[Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "contracted_length", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "sum_length", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "reads", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "plain_of", args: &[Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "swap_of", args: &[Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "rime_root", args: &[Sort::Str], ret: Sort::Term },
-    // Derive & moments (21)
-    FuncSig { name: "walked", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "anchored", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "lifts", args: &[Sort::I64Vec, Sort::I64Vec, Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "retype", args: &[Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "least_anchor", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "rescaled_by", args: &[Sort::Term], ret: Sort::Term },
-    FuncSig { name: "weighed", args: &[Sort::Term], ret: Sort::Term },
-    FuncSig { name: "weighted", args: &[Sort::Term], ret: Sort::Term },
-    FuncSig { name: "summand", args: &[Sort::Term], ret: Sort::Term },
-    FuncSig { name: "merge_factors", args: &[Sort::Term], ret: Sort::Term },
-    FuncSig { name: "merge_second", args: &[Sort::Term], ret: Sort::Term },
-    FuncSig { name: "summed_terms", args: &[Sort::Term], ret: Sort::Term },
-    FuncSig { name: "slot", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "at_least", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "floor_of", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "lagging", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "zero_of", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "one_of", args: &[Sort::Term], ret: Sort::I64 },
-    FuncSig { name: "filled", args: &[Sort::I64Vec], ret: Sort::I64 },
-    FuncSig { name: "unreduced", args: &[Sort::I64Vec, Sort::I64], ret: Sort::I64 },
-    FuncSig { name: "comp_gt", args: &[], ret: Sort::I64 },
-    // Scan (5)
-    FuncSig { name: "rime_token_root", args: &[Sort::Str], ret: Sort::Affine },
-    FuncSig { name: "rows_of", args: &[Sort::Chunk], ret: Sort::I64 },
-    FuncSig { name: "columns_of", args: &[Sort::Chunk], ret: Sort::I64 },
-    FuncSig { name: "stateful", args: &[Sort::Chunk], ret: Sort::I64 },
-    FuncSig { name: "rime_chunk_root", args: &[Sort::Str], ret: Sort::Chunk },
-];
-
-pub const ALL_FUNCS: [FuncId; FUNC_COUNT] = [
-    FuncId::Shape, FuncId::Dtype, FuncId::ParamDtype, FuncId::MatrixProduct,
-    FuncId::Lifted, FuncId::SummedExtent, FuncId::SummedAxes, FuncId::SummedSum,
-    FuncId::SummedSpread, FuncId::SummedLaid, FuncId::SummedLaidExtent, FuncId::Stock,
-    FuncId::Log2Bound, FuncId::Log2Floor, FuncId::Least, FuncId::Narrowed,
-    FuncId::Reach, FuncId::Log2Of, FuncId::ModePower, FuncId::ContractedLength,
-    FuncId::SumLength, FuncId::Reads, FuncId::PlainOf, FuncId::SwapOf, FuncId::RimeRoot,
-    FuncId::Walked, FuncId::Anchored, FuncId::Lifts, FuncId::Retype, FuncId::LeastAnchor,
-    FuncId::RescaledBy, FuncId::Weighed, FuncId::Weighted, FuncId::Summand,
-    FuncId::MergeFactors, FuncId::MergeSecond, FuncId::SummedTerms, FuncId::Slot,
-    FuncId::AtLeast, FuncId::FloorOf, FuncId::Lagging, FuncId::ZeroOf, FuncId::OneOf,
-    FuncId::Filled, FuncId::Unreduced, FuncId::CompGt,
-    FuncId::RimeTokenRoot, FuncId::RowsOf, FuncId::ColumnsOf, FuncId::Stateful,
-    FuncId::RimeChunkRoot,
-];
-
-impl FuncId {
-    #[inline]
-    pub const fn sig(self) -> &'static FuncSig {
-        &FUNC_SIGS[self as usize]
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        let mut i = 0usize;
-        while i < FUNC_COUNT {
-            if FUNC_SIGS[i].name == name {
-                return ALL_FUNCS.get(i).copied();
-            }
-            i += 1;
-        }
-        None
-    }
-}
-
-/// All 63 closed finite relation tables (`14` term + `48` derive + `1` scan).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum RelId {
+define_rels! {
     // Term (14)
-    SameDtype = 0,
-    Along = 1,
-    ExactInt8Product = 2,
-    Int8Values = 3,
-    ExactRoundtrip = 4,
-    DyadicScale = 5,
-    Matrix = 6,
-    SummedDirect = 7,
-    Plain = 8,
-    Unit = 9,
-    PositiveScale = 10,
-    NormalScale = 11,
-    CountingSum = 12,
-    Positive = 13,
+    SameDtype => ("same_dtype", [Sort::I64]),
+    Along => ("along", [Sort::I64, Sort::I64]),
+    ExactInt8Product => ("exact_int8_product", [Sort::Term]),
+    Int8Values => ("int8_values", [Sort::Term]),
+    ExactRoundtrip => ("exact_roundtrip", [Sort::Term, Sort::Term]),
+    DyadicScale => ("dyadic_scale", [Sort::Term]),
+    Matrix => ("matrix", [Sort::Term]),
+    SummedDirect => ("summed_direct", [Sort::I64, Sort::I64Vec, Sort::I64Vec]),
+    Plain => ("plain", [Sort::I64]),
+    Unit => ("unit", [Sort::Term]),
+    PositiveScale => ("positive_scale", [Sort::Term]),
+    NormalScale => ("normal_scale", [Sort::Term]),
+    CountingSum => ("counting_sum", [Sort::Term]),
+    Positive => ("positive", [Sort::Term]),
     // Derive & moments (48)
-    Keeps = 14,
-    Lays = 15,
-    Reduces = 16,
-    LeftOf = 17,
-    RightOf = 18,
-    ContractsLeft = 19,
-    ContractsRight = 20,
-    Local = 21,
-    Unwalked = 22,
-    Summed = 23,
-    Peaked = 24,
-    Anchor = 25,
-    Scales = 26,
-    Zero = 27,
-    LocalOf = 28,
-    Prompt = 29,
-    UnitArray = 30,
-    Boolean = 31,
-    Nonnegative = 32,
-    IsSquare = 33,
-    InsertsAxis = 34,
-    IdentityBroadcast = 35,
-    PositiveGuard = 36,
-    Indicator = 37,
-    Counts = 38,
-    MaskedCounts = 39,
-    FirstSum = 40,
-    MaskedFirstSum = 41,
-    SafeCount = 42,
-    GuardedCount = 43,
-    CountLifted = 44,
-    SafeCountLifted = 45,
-    GuardedCountLifted = 46,
-    FirstLifted = 47,
-    MaskedFirstLifted = 48,
-    MeanOf = 49,
-    MaskedMeanOf = 50,
-    MeanLifted = 51,
-    MaskedMeanLifted = 52,
-    Centered = 53,
-    MaskedCentered = 54,
-    CenteredPair = 55,
-    MaskedCenteredPair = 56,
-    WeightedCentral = 57,
-    MaskedWeightedCentral = 58,
-    CentralMoment = 59,
-    MaskedCentralMoment = 60,
-    MomentSecondOf = 61,
+    Keeps => ("keeps", [Sort::I64]),
+    Lays => ("lays", [Sort::I64, Sort::I64, Sort::I64]),
+    Reduces => ("reduces", [Sort::I64, Sort::I64, Sort::I64]),
+    LeftOf => ("left_of", [Sort::I64, Sort::I64, Sort::I64]),
+    RightOf => ("right_of", [Sort::I64, Sort::I64, Sort::I64]),
+    ContractsLeft => ("contracts_left", [Sort::I64, Sort::I64]),
+    ContractsRight => ("contracts_right", [Sort::I64, Sort::I64]),
+    Local => ("local", [Sort::Term]),
+    Unwalked => ("unwalked", [Sort::Term]),
+    Summed => ("summed", [Sort::Term]),
+    Peaked => ("peaked", [Sort::Term]),
+    Anchor => ("anchor", [Sort::Term]),
+    Scales => ("scales", [Sort::Term, Sort::Term, Sort::Str, Sort::I64, Sort::I64, Sort::I64]),
+    Zero => ("zero", [Sort::Term]),
+    LocalOf => ("local_of", [Sort::Term]),
+    Prompt => ("prompt", [Sort::Term]),
+    UnitArray => ("unit_array", [Sort::Term]),
+    Boolean => ("boolean", [Sort::Term]),
+    Nonnegative => ("nonnegative", [Sort::Term]),
+    IsSquare => ("is_square", [Sort::I64]),
+    InsertsAxis => ("inserts_axis", [Sort::I64, Sort::I64]),
+    IdentityBroadcast => ("identity_broadcast", [Sort::I64]),
+    PositiveGuard => ("positive_guard", [Sort::Term]),
+    Indicator => ("indicator", [Sort::Term, Sort::Term]),
+    Counts => ("counts", [Sort::Term, Sort::Term, Sort::I64]),
+    MaskedCounts => ("masked_counts", [Sort::Term, Sort::Term, Sort::I64]),
+    FirstSum => ("first_sum", [Sort::Term, Sort::Term, Sort::Term, Sort::I64]),
+    MaskedFirstSum => ("masked_first_sum", [Sort::Term, Sort::Term, Sort::Term, Sort::I64]),
+    SafeCount => ("safe_count", [Sort::Term, Sort::Term]),
+    GuardedCount => ("guarded_count", [Sort::Term, Sort::Term]),
+    CountLifted => ("count_lifted", [Sort::Term, Sort::Term, Sort::I64]),
+    SafeCountLifted => ("safe_count_lifted", [Sort::Term, Sort::Term, Sort::I64]),
+    GuardedCountLifted => ("guarded_count_lifted", [Sort::Term, Sort::Term, Sort::I64]),
+    FirstLifted => ("first_lifted", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64]),
+    MaskedFirstLifted => ("masked_first_lifted", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64]),
+    MeanOf => ("mean_of", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64]),
+    MaskedMeanOf => ("masked_mean_of", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64]),
+    MeanLifted => ("mean_lifted", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64]),
+    MaskedMeanLifted => ("masked_mean_lifted", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64]),
+    Centered => ("centered", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
+    MaskedCentered => ("masked_centered", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
+    CenteredPair => ("centered_pair", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
+    MaskedCenteredPair => ("masked_centered_pair", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
+    WeightedCentral => ("weighted_central", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
+    MaskedWeightedCentral => ("masked_weighted_central", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
+    CentralMoment => ("central_moment", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
+    MaskedCentralMoment => ("masked_central_moment", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
+    MomentSecondOf => ("moment_second_of", [Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64]),
     // Scan (1)
-    Free = 62,
+    Free => ("free", [Sort::Token]),
 }
 
-pub const REL_COUNT: usize = 63;
-
-const REL_SIGS: [RelSig; REL_COUNT] = [
-    // Term (14)
-    RelSig { name: "same_dtype", args: &[Sort::I64] },
-    RelSig { name: "along", args: &[Sort::I64, Sort::I64] },
-    RelSig { name: "exact_int8_product", args: &[Sort::Term] },
-    RelSig { name: "int8_values", args: &[Sort::Term] },
-    RelSig { name: "exact_roundtrip", args: &[Sort::Term, Sort::Term] },
-    RelSig { name: "dyadic_scale", args: &[Sort::Term] },
-    RelSig { name: "matrix", args: &[Sort::Term] },
-    RelSig { name: "summed_direct", args: &[Sort::I64, Sort::I64Vec, Sort::I64Vec] },
-    RelSig { name: "plain", args: &[Sort::I64] },
-    RelSig { name: "unit", args: &[Sort::Term] },
-    RelSig { name: "positive_scale", args: &[Sort::Term] },
-    RelSig { name: "normal_scale", args: &[Sort::Term] },
-    RelSig { name: "counting_sum", args: &[Sort::Term] },
-    RelSig { name: "positive", args: &[Sort::Term] },
-    // Derive & moments (48)
-    RelSig { name: "keeps", args: &[Sort::I64] },
-    RelSig { name: "lays", args: &[Sort::I64, Sort::I64, Sort::I64] },
-    RelSig { name: "reduces", args: &[Sort::I64, Sort::I64, Sort::I64] },
-    RelSig { name: "left_of", args: &[Sort::I64, Sort::I64, Sort::I64] },
-    RelSig { name: "right_of", args: &[Sort::I64, Sort::I64, Sort::I64] },
-    RelSig { name: "contracts_left", args: &[Sort::I64, Sort::I64] },
-    RelSig { name: "contracts_right", args: &[Sort::I64, Sort::I64] },
-    RelSig { name: "local", args: &[Sort::Term] },
-    RelSig { name: "unwalked", args: &[Sort::Term] },
-    RelSig { name: "summed", args: &[Sort::Term] },
-    RelSig { name: "peaked", args: &[Sort::Term] },
-    RelSig { name: "anchor", args: &[Sort::Term] },
-    RelSig { name: "scales", args: &[Sort::Term, Sort::Term, Sort::Str, Sort::I64, Sort::I64, Sort::I64] },
-    RelSig { name: "zero", args: &[Sort::Term] },
-    RelSig { name: "local_of", args: &[Sort::Term] },
-    RelSig { name: "prompt", args: &[Sort::Term] },
-    RelSig { name: "unit_array", args: &[Sort::Term] },
-    RelSig { name: "boolean", args: &[Sort::Term] },
-    RelSig { name: "nonnegative", args: &[Sort::Term] },
-    RelSig { name: "is_square", args: &[Sort::I64] },
-    RelSig { name: "inserts_axis", args: &[Sort::I64, Sort::I64] },
-    RelSig { name: "identity_broadcast", args: &[Sort::I64] },
-    RelSig { name: "positive_guard", args: &[Sort::Term] },
-    RelSig { name: "indicator", args: &[Sort::Term, Sort::Term] },
-    RelSig { name: "counts", args: &[Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "masked_counts", args: &[Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "first_sum", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "masked_first_sum", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "safe_count", args: &[Sort::Term, Sort::Term] },
-    RelSig { name: "guarded_count", args: &[Sort::Term, Sort::Term] },
-    RelSig { name: "count_lifted", args: &[Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "safe_count_lifted", args: &[Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "guarded_count_lifted", args: &[Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "first_lifted", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "masked_first_lifted", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "mean_of", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "masked_mean_of", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "mean_lifted", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "masked_mean_lifted", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64] },
-    RelSig { name: "centered", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    RelSig { name: "masked_centered", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    RelSig { name: "centered_pair", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    RelSig { name: "masked_centered_pair", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    RelSig { name: "weighted_central", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    RelSig { name: "masked_weighted_central", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    RelSig { name: "central_moment", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    RelSig { name: "masked_central_moment", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    RelSig { name: "moment_second_of", args: &[Sort::Term, Sort::Term, Sort::Term, Sort::Term, Sort::I64, Sort::I64] },
-    // Scan (1)
-    RelSig { name: "free", args: &[Sort::Token] },
-];
-
-pub const ALL_RELS: [RelId; REL_COUNT] = [
-    RelId::SameDtype, RelId::Along, RelId::ExactInt8Product, RelId::Int8Values,
-    RelId::ExactRoundtrip, RelId::DyadicScale, RelId::Matrix, RelId::SummedDirect,
-    RelId::Plain, RelId::Unit, RelId::PositiveScale, RelId::NormalScale,
-    RelId::CountingSum, RelId::Positive,
-    RelId::Keeps, RelId::Lays, RelId::Reduces, RelId::LeftOf, RelId::RightOf,
-    RelId::ContractsLeft, RelId::ContractsRight, RelId::Local, RelId::Unwalked,
-    RelId::Summed, RelId::Peaked, RelId::Anchor, RelId::Scales, RelId::Zero,
-    RelId::LocalOf, RelId::Prompt, RelId::UnitArray, RelId::Boolean, RelId::Nonnegative,
-    RelId::IsSquare, RelId::InsertsAxis, RelId::IdentityBroadcast, RelId::PositiveGuard,
-    RelId::Indicator, RelId::Counts, RelId::MaskedCounts, RelId::FirstSum,
-    RelId::MaskedFirstSum, RelId::SafeCount, RelId::GuardedCount, RelId::CountLifted,
-    RelId::SafeCountLifted, RelId::GuardedCountLifted, RelId::FirstLifted,
-    RelId::MaskedFirstLifted, RelId::MeanOf, RelId::MaskedMeanOf, RelId::MeanLifted,
-    RelId::MaskedMeanLifted, RelId::Centered, RelId::MaskedCentered, RelId::CenteredPair,
-    RelId::MaskedCenteredPair, RelId::WeightedCentral, RelId::MaskedWeightedCentral,
-    RelId::CentralMoment, RelId::MaskedCentralMoment, RelId::MomentSecondOf,
-    RelId::Free,
-];
-
-impl RelId {
-    #[inline]
-    pub const fn sig(self) -> &'static RelSig {
-        &REL_SIGS[self as usize]
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        let mut i = 0usize;
-        while i < REL_COUNT {
-            if REL_SIGS[i].name == name {
-                return ALL_RELS.get(i).copied();
-            }
-            i += 1;
-        }
-        None
-    }
-}
-
-/// All 9 built-in partial primitive operations (`<=` is a predicate, never a Boolean value).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum PrimId {
-    AddI64 = 0,
-    SubI64 = 1,
-    MaxI64 = 2,
-    LeI64 = 3,
-    VecEmpty = 4,
-    VecOf = 5,
-    VecLength = 6,
-    VecGet = 7,
-    VecRemove = 8,
-}
-
-impl PrimId {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "+" => Some(Self::AddI64),
-            "-" => Some(Self::SubI64),
-            "max" => Some(Self::MaxI64),
-            "<=" => Some(Self::LeI64),
-            "vec-empty" => Some(Self::VecEmpty),
-            "vec-of" => Some(Self::VecOf),
-            "vec-length" => Some(Self::VecLength),
-            "vec-get" => Some(Self::VecGet),
-            "vec-remove" => Some(Self::VecRemove),
-            _ => None,
-        }
-    }
+define_prims! {
+    AddI64 => "+",
+    SubI64 => "-",
+    MaxI64 => "max",
+    LeI64 => "<=",
+    VecEmpty => "vec-empty",
+    VecOf => "vec-of",
+    VecLength => "vec-length",
+    VecGet => "vec-get",
+    VecRemove => "vec-remove",
 }
 
 /// Closed lookup across constructors, `:merge old` functions, finite relations, and primitives.
@@ -862,5 +652,42 @@ impl Symbol {
             return Some(Self::Rel(r));
         }
         PrimId::from_name(name).map(Self::Prim)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn schema_symbol_tables_are_bijective_and_disjoint() {
+        let mut seen = HashSet::new();
+        assert_eq!(CTOR_COUNT, 67);
+        assert_eq!(EXTRACTABLE_CTOR_COUNT, 66);
+        for (idx, &ctor) in ALL_CTORS.iter().enumerate() {
+            assert_eq!(ctor as usize, idx);
+            let name = ctor.sig().name;
+            assert!(seen.insert(name), "duplicate symbol name {name}");
+            assert_eq!(CtorId::from_name(name), Some(ctor));
+            assert_eq!(Symbol::from_name(name), Some(Symbol::Ctor(ctor)));
+        }
+        assert_eq!(FUNC_COUNT, 51);
+        for (idx, &func) in ALL_FUNCS.iter().enumerate() {
+            assert_eq!(func as usize, idx);
+            let name = func.sig().name;
+            assert!(seen.insert(name), "duplicate symbol name {name}");
+            assert_eq!(FuncId::from_name(name), Some(func));
+            assert_eq!(Symbol::from_name(name), Some(Symbol::Func(func)));
+        }
+        assert_eq!(REL_COUNT, 63);
+        for (idx, &rel) in ALL_RELS.iter().enumerate() {
+            assert_eq!(rel as usize, idx);
+            let name = rel.sig().name;
+            assert!(seen.insert(name), "duplicate symbol name {name}");
+            assert_eq!(RelId::from_name(name), Some(rel));
+            assert_eq!(Symbol::from_name(name), Some(Symbol::Rel(rel)));
+        }
     }
 }

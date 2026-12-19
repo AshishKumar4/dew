@@ -895,12 +895,14 @@ class Tcgen05Walked(Tcgen05Placed):
 
     def issuing(self, streams, products: Sequence[mosaic.Product], lo, hi, *, first,
                 lefts: Sequence[Mapping], ready: Sequence, reaches: Sequence[tuple] | None = None,
-                shares: Mapping | None = None) -> None:
+                shares: Mapping | None = None, given_back: Sequence[str] = ()) -> None:
         # Once the resident tiles are in (`ready`, their barriers), the walk's steps as `issued` runs them: a
         # step's scores and their cotangents fresh into its turn, then the kept products onto their sums
         # (`WalkedProducts.kept`, in their declared order) once its compute warpgroup gives their lefts, but
         # at the walk's first step, whose sums are its products' alone; each stream's slot given back by
-        # the commit of the step's last product that reads it (`CommittedRing`); the walk's end committed
+        # the commit of the step's last product that reads it (`CommittedRing`), a stream no product reads
+        # (`given_back`: rows' statistics its compute warpgroups read before they give their lefts) by the
+        # commit of the step's kept products, which follow its lefts; the walk's end committed
         # once its last are issued. A kept product reads its program's share of its right's columns
         # (`shares[into]`, `(first, count)`; the whole where it has none). A fused walk's dQ over the step's
         # turns once their compute warpgroup read the step before last's.
@@ -949,6 +951,8 @@ class Tcgen05Walked(Tcgen05Placed):
                 self.products(dataclasses.replace(sums[product.into], accumulate=n > 0),
                               self.turn_of(left, turn, narrowed=True), shared(slot, product))
                 release()
+            for name in given_back:
+                streams[name].release(streams[name].turn(index - first))
             if placed.fused is not None:
                 # dQ over the step's turns once their products are read (tcgen05's products from one thread
                 # run in order), committed (`dq_ready`).
@@ -1052,10 +1056,10 @@ class Tcgen05PairedKeys(Tcgen05KeysFirst):
 
     def issuing(self, streams, products: Sequence[mosaic.Product], lo, hi, *, first,
                 lefts: Sequence[Mapping], ready: Sequence, reaches: Sequence[tuple] | None = None,
-                shares: Mapping | None = None) -> None:
+                shares: Mapping | None = None, given_back: Sequence[str] = ()) -> None:
         # The leader's product warp alone: every product, commit and slot release spans the pair.
         issue = functools.partial(super().issuing, streams, products, lo, hi, first=first, lefts=lefts,
-                                  ready=ready, reaches=reaches, shares=shares)
+                                  ready=ready, reaches=reaches, shares=shares, given_back=given_back)
         pl.when(self.topology.leads())(issue)
 
     def loading(self, copies, *, issued: jax.Array | bool = True, axes: tuple | None = None

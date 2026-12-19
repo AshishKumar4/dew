@@ -199,9 +199,9 @@ def read_position(table: dict, where: str, share: DataPartition) -> bytes:
     # Row order, not set order: bytes hash differently per interpreter, and
     # which of the refusals below a broken checkpoint gets is a diagnostic.
     rows = [_row(table, index) for index in range(written)]
-    if _position.translates(rows[0]):
-        from dew.data.balance import shares_held
+    from dew.data.balance import shares_held
 
+    if _position.translates(rows[0]):
         first = _position.place(rows[0])
         if any(_position.place(row) != first for row in rows[1:]):
             raise ValueError(
@@ -229,4 +229,6 @@ def read_position(table: dict, where: str, share: DataPartition) -> bytes:
             f"of {share.count} that differ between the processes that read it; "
             f"a share's readers read the same records, so no one of them is "
             f"where the share stopped.")
-    return mine[0]
+    # Its share's own, read over the share count its writers read, which a position saved before its plan
+    # stated that count holds (row 17627's review: a read of phases' finished phases read none).
+    return shares_held(mine[0], share.count)

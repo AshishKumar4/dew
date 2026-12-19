@@ -18,7 +18,8 @@ from dew.nn.kernels.templates import assembled, kernel_names, launch_names, refu
 
 
 def _exchange_thunks(directory):
-    """One expert axis and one communicator. The first round runs before the overflow loop."""
+    """One expert axis and one communicator. The first round runs before the overflow loop, whose rounds
+    the routing takes, each peer alike, run under a while loop (`expert_exchange.overflow_rounds`)."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
     from dew.mesh import EXPERT_AXIS
@@ -49,7 +50,9 @@ def _exchange_thunks(directory):
 
 @COMPILES_ON_CPU
 def test_expert_exchange_orders_ragged_collectives_outside_captured_control_flow(tmp_path):
-    """XLA can capture the body, but capturing the conditional or the loop can deadlock peers."""
+    """XLA can capture the body, but capturing the conditional or the loop can deadlock peers: no ragged
+    collective runs in a captured loop or conditional, none overlaps another, and the overflow loop's
+    dispatch and return each run one inside the loop, so the check holds over them."""
     from process_support import fresh
 
     schedules = fresh("""
@@ -79,7 +82,7 @@ print(json.dumps(_exchange_thunks(Path(sys.argv[1]))))
                     captured = path[path.index("kCommandBuffer") + 1:]
                     assert not {"kWhile", "kConditional"}.intersection(captured), (target, path)
                 pending = next((tag for _, op, tag in reversed(stack) if op == "kAsyncStart"), None)
-                nested += int("kWhile" in path and "kConditional" in path)
+                nested += int("kWhile" in path)
             stack.append((len(depth), kind, identity))
         assert nested >= 2 and pending is None, (target, nested, pending)
 

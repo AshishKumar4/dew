@@ -7,7 +7,9 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 
-from dew.nn.protocols import OutputTable
+from dew.nn.backbones.decoder_stack import Loop
+from dew.nn.block_draft import CheckedPasses
+from dew.nn.protocols import ExitPasses, OutputTable
 
 # Compact tool vocabulary: a call, a tool result, a final answer, and EOS.
 PAD, START, CALL_THREE, EOS, NINE, ANSWER_NINE, WRONG, CALL_FOUR, SIXTEEN, ANSWER_SIXTEEN = range(10)
@@ -61,3 +63,28 @@ class ToolPolicy(nn.Module):
                      else coordinates.valid)
             self.put_variable("cache", "seen", seen + valid.sum(-1))
         return self.hidden_states(tokens) @ self.table
+
+
+PASSES = 3
+"""The passes a looped tool policy's table is the sum of (`LoopedToolPolicy`)."""
+
+
+class LoopedToolPolicy(ToolPolicy):
+    """A tool policy whose logits its loop's passes sum (`loop`), each pass adding a `PASSES`th of its
+    table: a looped model whose call at a count of its passes (`loop_passes`, each row's) draws from that
+    many passes' logits, as a policy whose loop runs that many draws at every pass, a count of two of three
+    another distribution than every pass's."""
+
+    loop: Loop = Loop(PASSES)
+
+    def exit_passes(self, collections) -> ExitPasses:
+        """No exits: its passes' last state is its head's."""
+        del collections
+        return ExitPasses((), (), ())
+
+    def __call__(self, tokens, train=False, decode=False, coordinates=None, loop_passes=None):
+        logits = super().__call__(tokens, train, decode, coordinates)
+        passes = (self.loop.steps if loop_passes is None
+                  else loop_passes.counts if isinstance(loop_passes, CheckedPasses) else loop_passes)
+        ran = jnp.broadcast_to(jnp.asarray(passes, logits.dtype), tokens.shape[:1])
+        return logits * (ran / PASSES)[:, None, None]

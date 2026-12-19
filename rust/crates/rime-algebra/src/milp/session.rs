@@ -995,160 +995,158 @@ impl MilpSession {
                 "next_step called while a MILP step is still awaiting submit_solution".into(),
             ));
         }
-        loop {
-            if self.phase == MilpPhase::Done {
-                return Ok(None);
-            }
-            if self.phase == MilpPhase::RetryInfProbe {
-                let mut inf_obj = vec![0.0; self.total_width];
-                for &col in &self.pending_inf_cols {
-                    if self.var_upper[col] > 0.0 {
-                        inf_obj[col] = 1.0;
-                    }
+        if self.phase == MilpPhase::Done {
+            return Ok(None);
+        }
+        if self.phase == MilpPhase::RetryInfProbe {
+            let mut inf_obj = vec![0.0; self.total_width];
+            for &col in &self.pending_inf_cols {
+                if self.var_upper[col] > 0.0 {
+                    inf_obj[col] = 1.0;
                 }
+            }
+            let step = self.build_step_problem(inf_obj);
+            self.phase = MilpPhase::InfProbe;
+            self.pending_step = Some(step.clone());
+            return Ok(Some(step));
+        }
+        if self.phase == MilpPhase::RetryLevel {
+            let step = self.build_step_problem(self.pending_objective.clone());
+            self.phase = MilpPhase::LevelSolve;
+            self.pending_step = Some(step.clone());
+            return Ok(Some(step));
+        }
+        if self.depth >= self.base.num_levels {
+            if self.kept_choices.is_none() {
+                let step = self.build_step_problem(vec![0.0; self.total_width]);
+                self.phase = MilpPhase::FallbackFeasible;
+                self.pending_step = Some(step.clone());
+                return Ok(Some(step));
+            }
+            self.phase = MilpPhase::Done;
+            return Ok(None);
+        }
+
+        let depth = self.depth;
+        let num_nodes = self.base.candidate_node_ids.len();
+        let bound_var = num_nodes + self.base.num_order_vars + depth;
+
+        if self.phase == MilpPhase::StartLevel {
+            let mut inf_cols = Vec::new();
+            for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
+                if self.var_upper[col] <= 0.0 {
+                    continue;
+                }
+                if self.node_is_infinite_at_level(nid, depth) {
+                    inf_cols.push(col);
+                }
+            }
+            if !inf_cols.is_empty() {
+                let mut inf_obj = vec![0.0; self.total_width];
+                for &col in &inf_cols {
+                    inf_obj[col] = 1.0;
+                }
+                self.pending_inf_cols = inf_cols;
                 let step = self.build_step_problem(inf_obj);
                 self.phase = MilpPhase::InfProbe;
                 self.pending_step = Some(step.clone());
                 return Ok(Some(step));
             }
-            if self.phase == MilpPhase::RetryLevel {
-                let step = self.build_step_problem(self.pending_objective.clone());
-                self.phase = MilpPhase::LevelSolve;
-                self.pending_step = Some(step.clone());
-                return Ok(Some(step));
-            }
-            if self.depth >= self.base.num_levels {
-                if self.kept_choices.is_none() {
-                    let step = self.build_step_problem(vec![0.0; self.total_width]);
-                    self.phase = MilpPhase::FallbackFeasible;
-                    self.pending_step = Some(step.clone());
-                    return Ok(Some(step));
-                }
-                self.phase = MilpPhase::Done;
-                return Ok(None);
-            }
-
-            let depth = self.depth;
-            let num_nodes = self.base.candidate_node_ids.len();
-            let bound_var = num_nodes + self.base.num_order_vars + depth;
-
-            if self.phase == MilpPhase::StartLevel {
-                let mut inf_cols = Vec::new();
-                for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
-                    if self.var_upper[col] <= 0.0 {
-                        continue;
-                    }
-                    if self.node_is_infinite_at_level(nid, depth) {
-                        inf_cols.push(col);
-                    }
-                }
-                if !inf_cols.is_empty() {
-                    let mut inf_obj = vec![0.0; self.total_width];
-                    for &col in &inf_cols {
-                        inf_obj[col] = 1.0;
-                    }
-                    self.pending_inf_cols = inf_cols;
-                    let step = self.build_step_problem(inf_obj);
-                    self.phase = MilpPhase::InfProbe;
-                    self.pending_step = Some(step.clone());
-                    return Ok(Some(step));
-                }
-            }
-
-            // Scale level `depth` in units of `greedy_cost`'s level value so picosecond / nanosecond
-            // TPU levels and large byte/FLOP levels are both O(1.0) in HiGHS.
-            let raw_unit = self.greedy_cost.levels.get(depth).map_or(1.0, |lvl| {
-                let base = lvl.summed.iter().copied().fold(lvl.peak, f64::max);
-                let add = if lvl.added.is_finite() { lvl.added } else { 0.0 };
-                base + add
-            });
-            let unit = if raw_unit > 0.0 && raw_unit.is_finite() {
-                raw_unit
-            } else {
-                1.0
-            };
-
-            // Build level `depth` objective and bounding constraints from sound directed-downward
-            // lower-bound raw-work coefficients (`L_lo(y) <= E_canon(y)[depth] / unit`).
-            let mut objective = vec![0.0; self.total_width];
-            let mut per_col_coeffs: Vec<(usize, Vec<f64>, f64, f64)> = Vec::new();
-            let mut n_summed = 0usize;
-            for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
-                if self.var_upper[col] <= 0.0 {
-                    continue;
-                }
-                let (summed, peak, added) = self.node_level_coeffs(nid, depth, unit)?;
-                n_summed = n_summed.max(summed.len());
-                per_col_coeffs.push((col, summed, peak, added));
-            }
-            let mut summed_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_summed];
-            let mut has_peak = false;
-            let mut peak_rows: Vec<(usize, f64)> = Vec::new();
-
-            for (col, summed, peak, added) in per_col_coeffs {
-                if added != 0.0 && added.is_finite() {
-                    objective[col] += added;
-                }
-                for (s_idx, val) in summed.into_iter().enumerate() {
-                    if val != 0.0 && val.is_finite() {
-                        summed_rows[s_idx].push((col, -val));
-                    }
-                }
-                if peak != 0.0 && peak.is_finite() {
-                    has_peak = true;
-                    peak_rows.push((col, -peak));
-                }
-            }
-
-            // In Chunk mode at level 0, link `bound_var` directly to the longest dependency-chain
-            // span variable `t_{root_class}` with directed-downward latency coefficient.
-            let chunk_span_link = if depth == 0 {
-                match (self.chunk_root_span_var, self.chunk_step_lat) {
-                    (Some(root_t_col), Some(lat)) => {
-                        let lat_lo = lower_bound_margin_down(lower_div_real(lat, 1.0, unit));
-                        if lat_lo > 0.0 && lat_lo.is_finite() {
-                            Some((root_t_col, lat_lo))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if chunk_span_link.is_some() {
-                has_peak = true;
-            }
-
-            let has_summed = summed_rows.iter().any(|r| !r.is_empty());
-            if has_summed || has_peak {
-                objective[bound_var] = 1.0;
-                for mut row in summed_rows {
-                    if !row.is_empty() {
-                        row.push((bound_var, 1.0));
-                        self.push_extra_row(&row, 0.0, f64::INFINITY);
-                    }
-                }
-                for (col, neg_pk) in peak_rows {
-                    self.push_extra_row(&[(col, neg_pk), (bound_var, 1.0)], 0.0, f64::INFINITY);
-                }
-                if let Some((root_t_col, lat_lo)) = chunk_span_link {
-                    self.push_extra_row(
-                        &[(root_t_col, -lat_lo), (bound_var, 1.0)],
-                        0.0,
-                        f64::INFINITY,
-                    );
-                }
-            }
-
-            self.pending_objective = objective.clone();
-            self.pending_unit = unit;
-            let step = self.build_step_problem(objective);
-            self.phase = MilpPhase::LevelSolve;
-            self.pending_step = Some(step.clone());
-            return Ok(Some(step));
         }
+
+        // Scale level `depth` in units of `greedy_cost`'s level value so picosecond / nanosecond
+        // TPU levels and large byte/FLOP levels are both O(1.0) in HiGHS.
+        let raw_unit = self.greedy_cost.levels.get(depth).map_or(1.0, |lvl| {
+            let base = lvl.summed.iter().copied().fold(lvl.peak, f64::max);
+            let add = if lvl.added.is_finite() { lvl.added } else { 0.0 };
+            base + add
+        });
+        let unit = if raw_unit > 0.0 && raw_unit.is_finite() {
+            raw_unit
+        } else {
+            1.0
+        };
+
+        // Build level `depth` objective and bounding constraints from sound directed-downward
+        // lower-bound raw-work coefficients (`L_lo(y) <= E_canon(y)[depth] / unit`).
+        let mut objective = vec![0.0; self.total_width];
+        let mut per_col_coeffs: Vec<(usize, Vec<f64>, f64, f64)> = Vec::new();
+        let mut n_summed = 0usize;
+        for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
+            if self.var_upper[col] <= 0.0 {
+                continue;
+            }
+            let (summed, peak, added) = self.node_level_coeffs(nid, depth, unit)?;
+            n_summed = n_summed.max(summed.len());
+            per_col_coeffs.push((col, summed, peak, added));
+        }
+        let mut summed_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_summed];
+        let mut has_peak = false;
+        let mut peak_rows: Vec<(usize, f64)> = Vec::new();
+
+        for (col, summed, peak, added) in per_col_coeffs {
+            if added != 0.0 && added.is_finite() {
+                objective[col] += added;
+            }
+            for (s_idx, val) in summed.into_iter().enumerate() {
+                if val != 0.0 && val.is_finite() {
+                    summed_rows[s_idx].push((col, -val));
+                }
+            }
+            if peak != 0.0 && peak.is_finite() {
+                has_peak = true;
+                peak_rows.push((col, -peak));
+            }
+        }
+
+        // In Chunk mode at level 0, link `bound_var` directly to the longest dependency-chain
+        // span variable `t_{root_class}` with directed-downward latency coefficient.
+        let chunk_span_link = if depth == 0 {
+            match (self.chunk_root_span_var, self.chunk_step_lat) {
+                (Some(root_t_col), Some(lat)) => {
+                    let lat_lo = lower_bound_margin_down(lower_div_real(lat, 1.0, unit));
+                    if lat_lo > 0.0 && lat_lo.is_finite() {
+                        Some((root_t_col, lat_lo))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if chunk_span_link.is_some() {
+            has_peak = true;
+        }
+
+        let has_summed = summed_rows.iter().any(|r| !r.is_empty());
+        if has_summed || has_peak {
+            objective[bound_var] = 1.0;
+            for mut row in summed_rows {
+                if !row.is_empty() {
+                    row.push((bound_var, 1.0));
+                    self.push_extra_row(&row, 0.0, f64::INFINITY);
+                }
+            }
+            for (col, neg_pk) in peak_rows {
+                self.push_extra_row(&[(col, neg_pk), (bound_var, 1.0)], 0.0, f64::INFINITY);
+            }
+            if let Some((root_t_col, lat_lo)) = chunk_span_link {
+                self.push_extra_row(
+                    &[(root_t_col, -lat_lo), (bound_var, 1.0)],
+                    0.0,
+                    f64::INFINITY,
+                );
+            }
+        }
+
+        self.pending_objective = objective.clone();
+        self.pending_unit = unit;
+        let step = self.build_step_problem(objective);
+        self.phase = MilpPhase::LevelSolve;
+        self.pending_step = Some(step.clone());
+        Ok(Some(step))
     }
 
     /// Consumes and fully validates the solver output `(opt_value, sol, dual_bound)` for the

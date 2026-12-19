@@ -12,7 +12,7 @@ import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, current_thread
 
 import jax
 import jax.numpy as jnp
@@ -125,25 +125,28 @@ def test_a_run_whose_validation_compiles_on_the_live_path_lands_its_step_first(t
     there, and a later evaluation of the suites it compiled at that rung compiles nothing: a failing compile
     then loses no training (row 17535: an 8 x B300 run's first evaluation ran out of memory with only its
     unsaved steps behind it). Where that save landed short of room (`Landing`), the evaluation is not run,
-    and the next one lands its own first. A run its warm compiled them for compiles none midway. What had
-    committed is read as each compile traces its scoring (`_validation_report`)."""
+    and the next one lands its own first. A run its warm compiled them for compiles none midway, its loop
+    none at all. What had committed, and whether the loop compiled, is read as each validation program
+    traces (`validation_loss`), not as each batch is scored: a scored step's save, landing as a later
+    evaluation scores, would read as that evaluation's compile (row 17751)."""
     from room_support import Landing
 
     checkpoints = Landing(str(tmp_path / "run"), {2} if short else set(), keep=10)
-    landed: set[tuple[int, ...]] = set()
+    loop = current_thread()
+    traced: set[tuple[tuple[int, ...], bool]] = set()
 
     class Landed(Regression):
-        def _validation_report(self, variables, batch, step, *, loss, evaluate):
-            landed.add(tuple(checkpoints.committed()))
-            return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+        def validation_loss(self, variables, batch, step):
+            traced.add((tuple(checkpoints.committed()), current_thread() is loop))
+            return super().validation_loss(variables, batch, step)
 
     trainer = Trainer(Landed(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
                       advanced=dataclasses.replace(LOOSE, tune_kernels=tuned))
     trainer.fit(dataset(val=val_batches(3)), steps=5, eval_every=2, checkpoint_every=5)
-    # The warm's and the midway evaluations' traces; the final evaluation's follows the run's last save, 5.
+    # The warm's and the midway evaluations' compiles; the final evaluation's follows the run's last save, 5.
     # Each scored step is saved after its evaluation as its keep's candidate, as any run's is.
-    midway = {committed for committed in landed if 5 not in committed}
-    assert midway == ({(4,)} if short else {(2,)} if tuned else {()}), landed
+    midway = {seen for seen in traced if 5 not in seen[0]}
+    assert midway == ({((4,), True)} if short else {((2,), True)} if tuned else {((), False)}), traced
 
 
 class RowMeanRegression(Regression):

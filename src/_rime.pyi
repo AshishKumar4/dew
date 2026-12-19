@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -15,14 +15,19 @@ CPU_ABI_TARGET_NAME: str
 GEMM_BF16_LEAF_SYMBOL: str
 GEMM_LEAF_TILE: int
 GEMM_LEAF_SMEM_BYTES: int
+CUDA_MAX_GRID_X: int
+CUDA_MAX_GRID_Y: int
+CUDA_MAX_GRID_Z: int
 FLAG_ACCUMULATE_INPLACE: int
 FLAG_TRANSPOSE_A: int
 FLAG_TRANSPOSE_B: int
+CANON_NODE_KINDS: dict[str, int]
 CUDA_EXPONENTIALS: float
 INTEGER_PER_CLOCK: float
 SHARED_BUDGET: int
 SUMMED_UNITS: list[str]
 ISSUED_UNITS: list[str]
+RESIDUAL_FEATURE_NAMES: list[str]
 
 class PtxasProbe(TypedDict):
     version: tuple[int, int, int]
@@ -31,7 +36,9 @@ class PtxasProbe(TypedDict):
 
 class KernelCubinDict(TypedDict):
     name: str
+    is_kernel_entry: bool
     registers: int
+    has_regcount: bool
     frame_bytes: int
     min_stack_bytes: int
     static_smem_bytes: int
@@ -74,81 +81,27 @@ class FfiProbeSnapshot(TypedDict):
     kernel_registry_already_loaded_hits: int
     donated_alias_verified_calls: int
 
-class ArchitectureRawDict(TypedDict):
-    issuers: tuple[str, ...]
-    tensor_rates: dict[str, int]
-    multiprocessor: Multiprocessor | None
-    vector_per_clock: float | None
-    exponentials_per_clock: float | None
-    integer_per_clock: float | None
-    integer_multiply_adds_per_clock: float | None
-    global_reduction_requests_per_clock: float | None
-    whole_reduction_requests_per_clock: float | None
-    pair_reduction_requests_per_clock: float | None
-    l2_reduction_bytes_per_clock: float | None
-    l2_shares_reductions: bool
-    control: Control | None
-    tma: bool
-    dependent_launch: bool
-    tmem_columns: int | None
-    scoped_vmem: int | None
-    vmem_bytes: int | None
-    deep_left_copy: float
-    cluster: int
-    portable_max_cluster_ctas: int
-    nonportable_max_cluster_ctas: int
-    block_scales: bool
-    float16: bool
-    fp32_by_bf16_precise: bool
-    accurate_exp: bool
+class SkuBoundsSummaryDict(TypedDict):
+    sku: str
+    sms: int
+    smsps: int
+    clock_mhz: int
+    dram_bytes_per_cycle: float | None
+    l1_bytes_per_cycle: float | None
+    sm_in_bytes_per_cycle: float | None
+    tma_bytes_per_cycle: float | None
+    tensor_macs_16_per_cycle: float | None
+    tensor_macs_tf32_per_cycle: float | None
+    tensor_macs_8_per_cycle: float | None
+    pipes: dict[str, tuple[int, int]]
 
-class TargetCatalogRow(TypedDict):
-    generation: str
-    device_kind: str
-    shared_limit: int | None
-    dense_peaks: dict[str, dict[str, float]]
-    aliases: tuple[str, ...]
-    multiprocessors: int | None
-    clock_hz: float | None
-    memory_bandwidth: float | None
-    memory: int | None
-    l2_bytes: int | None
-    l2_partitions: int | None
-    measured: dict[
-        str,
-        tuple[
-            float | None,
-            float | None,
-            float | None,
-            float | None,
-            float | None,
-            float | None,
-            tuple[float, float] | None,
-            bool,
-        ],
-    ]
-    clocked: dict[
-        str,
-        tuple[
-            float | None,
-            float | None,
-            tuple[float, float] | None,
-            float | None,
-            tuple[float, float] | None,
-            tuple[float, float] | None,
-            tuple[float, float] | None,
-            tuple[float, float] | None,
-            tuple[float, float] | None,
-            tuple[float, float] | None,
-        ],
-    ]
-    int8_triton_gemm: bool
-    triton_gemm_fusions: bool
-    dot_merger: bool
-    vmem_rate: float | None
-    compile_topology: str | None
-    host_links: dict[str, float]
-    provenance: list[tuple[str, str, str, str, str]]
+class SkuRooflineBoundDict(TypedDict):
+    spec: str
+    gpu: str
+    cycles: int
+    seconds: float
+    binding: str | None
+    terms: list[tuple[str, str, int, float]]
 
 class FactConflictDict(TypedDict):
     field: str
@@ -185,6 +138,7 @@ class LaunchDescriptorDict(TypedDict):
 
 class BundleEntryDict(TypedDict):
     image_digest: str
+    cubin_digest: str
     recipe_key: str
     target_sm: str
     entry_symbol: str
@@ -466,7 +420,272 @@ class Serial:
     def hidden(self, tensor: float, issue: float) -> float: ...
     def replace(self, **kwargs: int | float) -> Serial: ...
 
+class MeasuredDict(TypedDict):
+    fixed: float | None
+    bytes_per_second: float | None
+    launch: float | None
+    handoff: float | None
+    loaded_clock: float | None
+    l2_bytes_per_second: float | None
+    copy: tuple[float, float] | None
+    summed_walks: bool
+
+class MeasuredLike(Protocol):
+    @property
+    def fixed(self) -> float | None: ...
+    @property
+    def bytes_per_second(self) -> float | None: ...
+    @property
+    def launch(self) -> float | None: ...
+    @property
+    def handoff(self) -> float | None: ...
+    @property
+    def loaded_clock(self) -> float | None: ...
+    @property
+    def l2_bytes_per_second(self) -> float | None: ...
+    @property
+    def copy(self) -> tuple[float, float] | None: ...
+    @property
+    def summed_walks(self) -> bool: ...
+
+class ClockedDict(TypedDict):
+    step: float | None
+    kernel_step: float | None
+    product: tuple[float, float] | None
+    barrier: float | None
+    copy: tuple[float, float] | None
+    mma: tuple[float, float] | None
+    fence: tuple[float, float] | None
+    store: tuple[float, float] | None
+    store_reduce: tuple[float, float] | None
+    gather: tuple[float, float] | None
+
+class ClockedLike(Protocol):
+    @property
+    def step(self) -> float | None: ...
+    @property
+    def kernel_step(self) -> float | None: ...
+    @property
+    def product(self) -> tuple[float, float] | None: ...
+    @property
+    def barrier(self) -> float | None: ...
+    @property
+    def copy(self) -> tuple[float, float] | None: ...
+    @property
+    def mma(self) -> tuple[float, float] | None: ...
+    @property
+    def fence(self) -> tuple[float, float] | None: ...
+    @property
+    def store(self) -> tuple[float, float] | None: ...
+    @property
+    def store_reduce(self) -> tuple[float, float] | None: ...
+    @property
+    def gather(self) -> tuple[float, float] | None: ...
+
+class Architecture:
+    issuers: tuple[str, ...]
+    tensor_rates: Mapping[str, int]
+    multiprocessor: Multiprocessor | None
+    vector_per_clock: float | None
+    exponentials_per_clock: float | None
+    integer_per_clock: float | None
+    integer_multiply_adds_per_clock: float | None
+    global_reduction_requests_per_clock: float | None
+    whole_reduction_requests_per_clock: float | None
+    pair_reduction_requests_per_clock: float | None
+    l2_reduction_bytes_per_clock: float | None
+    l2_shares_reductions: bool
+    control: Control | None
+    tma: bool
+    dependent_launch: bool
+    tmem_columns: int | None
+    scoped_vmem: int | None
+    vmem_bytes: int | None
+    deep_left_copy: float
+    cluster: int
+    portable_max_cluster_ctas: int
+    nonportable_max_cluster_ctas: int
+    block_scales: bool
+    float16: bool
+    fp32_by_bf16_precise: bool
+    accurate_exp: bool
+    @property
+    def family(self) -> str | None: ...
+    @property
+    def wgmma(self) -> bool: ...
+    @property
+    def fp8(self) -> bool: ...
+    def __init__(
+        self,
+        issuers: Sequence[str],
+        tensor_rates: Mapping[str, int] = ...,
+        multiprocessor: Multiprocessor | None = ...,
+        vector_per_clock: float | None = None,
+        exponentials_per_clock: float | None = None,
+        integer_per_clock: float | None = None,
+        integer_multiply_adds_per_clock: float | None = None,
+        global_reduction_requests_per_clock: float | None = None,
+        whole_reduction_requests_per_clock: float | None = None,
+        pair_reduction_requests_per_clock: float | None = None,
+        l2_reduction_bytes_per_clock: float | None = None,
+        l2_shares_reductions: bool = False,
+        control: Control | None = None,
+        tma: bool = False,
+        dependent_launch: bool = False,
+        tmem_columns: int | None = None,
+        scoped_vmem: int | None = None,
+        vmem_bytes: int | None = None,
+        deep_left_copy: float = 1.0,
+        cluster: int = 1,
+        portable_max_cluster_ctas: int = 1,
+        nonportable_max_cluster_ctas: int = 1,
+        block_scales: bool = False,
+        float16: bool = True,
+        fp32_by_bf16_precise: bool = True,
+        accurate_exp: bool = True,
+    ) -> None: ...
+
+class ResidualEstimate:
+    physics_seconds: float
+    mu_seconds: float
+    sigma_seconds: float
+    log_mu: float
+    log_sigma: float
+    @staticmethod
+    def from_lognormal(
+        physics_seconds: float, log_mu: float, log_sigma: float
+    ) -> ResidualEstimate: ...
+
+class CandidateSelection:
+    prob_best: list[float]
+    expected_regret: list[float]
+    best_regret_index: int
+    shortlist: list[int]
+
+class GbdtMemberDict(TypedDict):
+    base_score: float
+    trees: list[list[tuple[int, int, int, float]]]
+
+class GbdtDict(TypedDict):
+    feature_dim: int
+    oob_var: float
+    min_target: float
+    max_target: float
+    members: list[GbdtMemberDict]
+
+class ResidualCalibratorDict(TypedDict):
+    global_bias: float
+    global_var: float
+    global_count: int
+    min_log_residual: float
+    max_log_residual: float
+    sku_cells: dict[str, tuple[float, float, int]]
+    family_cells: dict[str, tuple[float, float, int]]
+    pair_cells: list[tuple[str, str, float, float, int]]
+    feature_cell_counts: list[tuple[str, str, int]]
+    min_gbdt_cell_rows: int
+    gbdt: GbdtDict | None
+
+class LaunchFeatureDict(TypedDict):
+    work: Work
+    programs: int
+    resident: int
+    warps: float
+    live_regs: NotRequired[float]
+    shared_bytes_cta: NotRequired[int]
+
+class ResidualCalibrator:
+    global_bias: float
+    global_var: float
+    global_count: int
+    min_log_residual: float
+    max_log_residual: float
+    has_gbdt: bool
+    feature_dim: int | None
+    min_gbdt_cell_rows: int
+    feature_cell_counts: dict[tuple[str, str], int]
+    sku_cells: dict[str, tuple[float, float, int]]
+    family_cells: dict[str, tuple[float, float, int]]
+    pair_cells: dict[tuple[str, str], tuple[float, float, int]]
+    def __init__(
+        self,
+        global_bias: float = 0.0,
+        global_var: float = 0.0,
+        global_count: int = 0,
+        min_log_residual: float = 0.0,
+        max_log_residual: float = 0.0,
+        sku_cells: Sequence[tuple[str, float, float, int]] = (),
+        family_cells: Sequence[tuple[str, float, float, int]] = (),
+        pair_cells: Sequence[tuple[str, str, float, float, int]] = (),
+        feature_cell_counts: Sequence[tuple[str, str, int]] = (),
+        min_gbdt_cell_rows: int = 8,
+        gbdt: GbdtDict | None = None,
+    ) -> None: ...
+    @staticmethod
+    def pure_physics() -> ResidualCalibrator: ...
+    @staticmethod
+    def fit(
+        observations: Sequence[
+            tuple[str, str, float, float]
+            | tuple[str, str, float, float, Sequence[float] | None]
+            | tuple[str, str, float, float, Sequence[float] | None, bool]
+        ],
+        prior_weight: float = 1.0,
+        family_shrinkage: float = 3.0,
+        sku_shrinkage: float = 3.0,
+        cell_shrinkage: float = 5.0,
+        var_prior_weight: float = 4.0,
+        min_gbdt_cell_rows: int = 8,
+        gbdt_members: int = 16,
+        gbdt_max_trees: int = 160,
+        gbdt_learning_rate: float = 0.05,
+        gbdt_max_leaf_nodes: int = 15,
+        gbdt_max_depth: int = 6,
+        gbdt_min_samples_leaf: int = 8,
+        gbdt_l2: float = 1.0,
+        gbdt_max_bins: int = 64,
+        gbdt_seed: int = 0,
+    ) -> ResidualCalibrator: ...
+    def gbdt_active_for(
+        self,
+        sku: str | None = None,
+        family: str | None = None,
+        features: Sequence[float] | None = None,
+        base_is_rime: bool | None = None,
+    ) -> bool: ...
+    def predict(
+        self,
+        physics_seconds: float,
+        sku: str | None = None,
+        family: str | None = None,
+        features: Sequence[float] | None = None,
+        base_is_rime: bool | None = None,
+    ) -> ResidualEstimate: ...
+    def to_dict(self) -> ResidualCalibratorDict: ...
+    @staticmethod
+    def from_dict(data: Mapping[str, object]) -> ResidualCalibrator: ...
+
 class TargetHandle:
+    generation: str
+    device_kind: str
+    shared_limit: int | None
+    dense_peaks: dict[str, dict[str, float]]
+    aliases: tuple[str, ...]
+    multiprocessors: int | None
+    clock_hz: float | None
+    memory_bandwidth: float | None
+    memory: int | None
+    l2_bytes: int | None
+    l2_partitions: int | None
+    measured: dict[str, MeasuredDict]
+    clocked: dict[str, ClockedDict]
+    int8_triton_gemm: bool
+    triton_gemm_fusions: bool
+    dot_merger: bool
+    vmem_rate: float | None
+    compile_topology: str | None
+    host_links: dict[str, float]
+    provenance: list[tuple[str, str, str, str, str]]
     def __init__(
         self,
         generation: str,
@@ -480,8 +699,8 @@ class TargetHandle:
         memory: int | None = None,
         l2_bytes: int | None = None,
         l2_partitions: int | None = None,
-        measured: Mapping[str, tuple] = ...,
-        clocked: Mapping[str, tuple] = ...,
+        measured: Mapping[str, MeasuredDict | MeasuredLike] | None = None,
+        clocked: Mapping[str, ClockedDict | ClockedLike] | None = None,
         int8_triton_gemm: bool = False,
         triton_gemm_fusions: bool = True,
         dot_merger: bool = False,
@@ -489,6 +708,9 @@ class TargetHandle:
         compile_topology: str | None = None,
         host_links: Mapping[str, float] = ...,
     ) -> None: ...
+    def architecture(self) -> Architecture: ...
+    def clocks(self) -> ClockedDict: ...
+    def part(self) -> MeasuredDict | None: ...
     def measured_key(self) -> str | None: ...
     def clocked_key(self) -> str | None: ...
     def peaks_key(self) -> str | None: ...
@@ -587,6 +809,7 @@ def derive_target_artifact_key(
 ) -> str: ...
 def fresh_local_exec_key() -> int: ...
 def emit_gemm_bf16_leaf(target_sm: str) -> str: ...
+def gemm_leaf_grid(m: int, n: int) -> tuple[int, int, int]: ...
 def probe_ptxas_binary(ptxas_path: str, flags: Sequence[str]) -> PtxasProbe: ...
 def assemble_and_inspect(
     ptx: str,
@@ -622,8 +845,9 @@ def encode_launch_descriptor(
     num_outputs: int,
 ) -> str: ...
 def decode_launch_descriptor(raw: bytes) -> LaunchDescriptorDict: ...
-def set_persistent_cache_dir(dir: str | None = None) -> None: ...
+def set_persistent_cache_dir(dir: str | None = None, subdir: str | None = None) -> None: ...
 def persistent_cache_dir() -> str | None: ...
+def persistent_cache_location() -> tuple[str, str | None] | None: ...
 def install_schedule_ref(schedule_key_hex: str, image_digest_hex: str) -> None: ...
 def lookup_schedule_ref_verified(schedule_key_hex: str) -> BundleEntryDict | None: ...
 def export_kernel_bundle(digest_hexes: Sequence[str]) -> bytes: ...
@@ -638,12 +862,46 @@ def reset_ffi_probe() -> None: ...
 def ffi_probe_snapshot() -> FfiProbeSnapshot: ...
 
 def facts_capability(generation: str) -> tuple[int, int] | None: ...
-def facts_architecture_for(generation: str) -> ArchitectureRawDict | None: ...
+def facts_architecture_for(generation: str) -> Architecture | None: ...
 def facts_family_for(generation: str) -> str | None: ...
-def facts_catalog_targets() -> dict[str, TargetCatalogRow]: ...
-def facts_catalog_skus() -> dict[tuple[str, str], TargetCatalogRow]: ...
-def facts_target_by_sku(sku_id: str, isa: str) -> TargetCatalogRow: ...
+def facts_catalog_targets() -> dict[str, TargetHandle]: ...
+def facts_catalog_skus() -> dict[tuple[str, str], TargetHandle]: ...
+def facts_target_by_sku(sku_id: str, isa: str) -> TargetHandle: ...
+def facts_sku_bounds_summary(sku: str) -> SkuBoundsSummaryDict: ...
+def facts_sku_roofline_bound(
+    sku: str,
+    spec: str,
+    *,
+    dram_bytes: int = 0,
+    l1_bytes: int = 0,
+    sm_in_bytes: int = 0,
+    tma_bytes: int = 0,
+    macs_16: int = 0,
+    macs_tf32: int = 0,
+    macs_8: int = 0,
+    macs_f64: int = 0,
+    issued_warps: int = 0,
+    pipe_warps: Mapping[str, int] = ...,
+    chain_latencies: Sequence[int] = (),
+) -> SkuRooflineBoundDict: ...
+def facts_select_candidates(
+    estimates: Sequence[ResidualEstimate],
+    min_prob_best: float = 0.05,
+    num_draws: int = 256,
+    seed: int = 0,
+) -> CandidateSelection: ...
+def facts_extract_residual_features(
+    sku: str,
+    launches: Sequence[LaunchFeatureDict],
+    rime_seconds: float | None = None,
+    sm_clock_mhz: float | None = None,
+) -> tuple[float, list[float]]: ...
 def facts_is_free_primitive(prim_name: str) -> bool: ...
+def facts_operation_prim_names() -> list[str]: ...
+def facts_reduction_prim_names() -> list[str]: ...
+def facts_special_prim_names() -> list[str]: ...
+def facts_extra_elementwise_prim_names() -> list[str]: ...
+def facts_form_prim_names() -> list[str]: ...
 def facts_dtype_lossless_in(src_name: str, dst_name: str) -> bool: ...
 def reconcile_nvgpu_lean_facts(json_text: str, sku_id: str, isa: str) -> ReconcileReportDict: ...
 def facts_followed(first: Sequence[Chain], then: Sequence[Chain]) -> tuple[Chain, ...]: ...
@@ -1111,10 +1369,6 @@ def algebra_store_read_from_dirs(
 ) -> tuple[str, bytes] | None: ...
 def algebra_store_verify_verdict_bytes(name: str, raw: bytes) -> bool: ...
 def algebra_store_verify_verdict_file(name: str, path: str) -> bool: ...
-def algebra_store_read_verdict_file(
-    name: str, path: str
-) -> tuple[float, list[float], float | None] | None: ...
-def algebra_store_write_verdict_file(name: str, path: str, payload: bytes) -> bool: ...
 def algebra_log2_ceil(value: float) -> int: ...
 def algebra_floor_log2(value: float) -> int: ...
 def algebra_count_log2_ceil(n: int) -> int: ...

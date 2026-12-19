@@ -224,6 +224,54 @@ a page of four tokens' keys (512 bytes, beside their values' bounds), so a host 
 pages."""
 
 
+def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_each_wait():
+    """A server's decode step compiled for an H100 (sm90, compile-only), its weights its entry parameters
+    stated settled (`serving_kernel.settled_executable`, `bodies.settled`): its projections' launches read
+    their matrices ahead of their waits (`compiling.SETTLED`, programmatic dependent launch: a launch's weight
+    stream beside the one before it), and the compiled step writes none of them first
+    (`compiling.settled_reads`); compiled stating none, none reads ahead (row 17550: the engine stated none,
+    so no launch read ahead)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import compiling
+    from dew.telemetry import hlo
+
+    model = CausalTransformer(vocab_size=128, emb_features=2048, num_layers=1, num_heads=16, num_kv_heads=4,
+                              head_dim=128, mlp_features=2048, max_seq_len=256, dtype="bfloat16")
+    # Its weights held in the dtype its projections read, each read as it is held.
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                          jax.jit(model.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
+    server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)), slots=2,
+                              capacity=64)
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm90")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+
+    def placed(tree):
+        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), tree)
+
+    arguments = (server.model, placed(server.variables), server.pad_id, server.rows.placement, 1,
+                 placed(server._resident), placed(server._carried), None, server.transforms, server.stopping,
+                 server.grammar, server.progress, server.sampling.head)
+    step = jax.jit(serving_kernel._stepped, static_argnums=(0, 2, 3, 4, 12, 13))
+
+    def settled_reads(*, settled: bool) -> int:
+        # The launches the compiled step declares reading an operand ahead of their waits, each checked, its
+        # kernels lowered as on the compile-only GPU (`compiling_for`).
+        with compiling_for("sm90", mesh):
+            compiled = step.trace(*arguments, settled).lower().compile()
+        compiling.settled_reads(compiled)
+        (module,) = hlo.compiled_modules(compiled)
+        return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))
+                   for computation in hlo.walk(module).computations for each in computation.instructions
+                   if each.opcode == "custom-call")
+
+    assert settled_reads(settled=True) > 0
+    assert settled_reads(settled=False) == 0
+
+
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:
     """Qwen3.5's stack at toy size: two gated-delta-net layers (`delta_net`'s fields), whose recurrent
     memory and conv tail are each row's own state, and one full-attention layer, whose keys a paged server

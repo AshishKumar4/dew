@@ -35,7 +35,7 @@ use crate::pricing::{
 use crate::scan_rules::ChunkSpec;
 use crate::schema::{CtorId, FuncId};
 use crate::validate::{
-    CheckedDag, validate_checked_chunk_dag, validate_checked_term_dag_with_spec,
+    CheckedDag, ExpectedRootSpec, validate_checked_chunk_dag, validate_checked_term_dag_with_spec,
     validate_checked_token_dag,
 };
 use rime_facts::work::Work;
@@ -114,7 +114,7 @@ fn reconstruct_and_validate_term(
     root_cls: usize,
     chosen: &BTreeMap<usize, usize>,
     spec: &RegionPriceSpec,
-    expected_override: Option<&[(Option<Vec<usize>>, Option<String>)]>,
+    expected_override: Option<&[ExpectedRootSpec]>,
     trailing_roots: bool,
 ) -> Result<CheckedDag, AlgebraError> {
     let (dag, _) = reconstruct_native_checked_dag(egraph, bundle, root_cls, chosen)

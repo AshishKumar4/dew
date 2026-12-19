@@ -917,6 +917,7 @@ class Trainer(Generic[Loss, Effects]):
                                                          start.shardings, start.resume)
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
+            self.phase_passes.keyed(None)
             if self.host_master:
                 from dew.training.execution import placed_host
                 return (placed_host(self.objective, lambda: self._staged_start(initializer, key),

@@ -1130,54 +1130,164 @@ def _rounded(sums):
     return sums.astype(jnp.bfloat16)
 
 
-def _momentum(dw, momentum, decay, scale):
+def _momentum(dw, momentum, decay, scale, rows):
     """A matrix's momentum updated from its kernel gradient rounded to bf16 as it is stored (`gemm.gemm_t`'s
-    `Hook`): the momentum a tile beside it, its decay and the gradient's scale a value a column."""
-    return momentum * decay + dw.astype(jnp.bfloat16).astype(jnp.float32) * scale
+    `Hook`): the momentum a tile beside it, its decay and the gradient's scale a value a column, each depth
+    row's scale a value a row."""
+    return momentum * decay + dw.astype(jnp.bfloat16).astype(jnp.float32) * scale * rows[:, None]
 
 
 @INTERPRETS
-@pytest.mark.parametrize(("kernel", "dense", "tile"), [
-    ("mosaic", False, COOPERATIVE), ("mosaic", True, COOPERATIVE),
-    ("mosaic", False, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma")), ("xla", False, None)],
-    ids=["grouped", "dense", "grouped split", "xla"])
-def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile(kernel, dense, tile):
+@pytest.mark.parametrize(("kernel", "dense", "tile", "gpu"), [
+    ("mosaic", False, COOPERATIVE, "sm90"), ("mosaic", True, COOPERATIVE, "sm90"),
+    ("mosaic", False, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma"), "sm90"),
+    ("xla", False, None, "sm90"), ("mosaic", False, None, "sm80"),
+    ("mosaic", False, tiling.Tiles(128, 128, 64, 2, 1, family="tcgen05", staging=(32, 2)), "sm103")],
+    ids=["grouped", "dense", "grouped split", "xla", "an A100's fp32 parts", "a B300's narrowed read-out"])
+def test_a_kernel_gradients_epilogue_reads_its_side_tiles_as_it_stores_each_tile(kernel, dense, tile, gpu):
     """`gemm.gemm_t`'s `epilogue` a `Hook` of side operands on the gradient's axes (`sides.gradient_sides`):
     a matrix's momentum updated from its kernel gradient as each tile is stored (the momentum a tile, its
     decay and scale a value a column), by one launch of an sm90's template (interpreted: grouped, dense, and
     a split's runs, its epilogue after their sum), its side tiles read at each tile
     (`mosaic_tgmm._side_tiles`), an empty group's momentum decayed too, or XLA's program
     (`gemm_xla.transposed_mainloop`): bitwise the update of the gradient XLA sums, every sum and product
-    exact."""
+    exact. A depth row's value a row on every route (row 17735), and the launch's tuning key its sides at
+    their own extents, their 'rows' the gradient's depth, never the tokens' bucket (row 17737). An A100's
+    fp32 gradient at the highest precision its bf16 parts' launches, none handed the epilogue's sides, the
+    epilogue once on their sum (row 17764). A B300's tile staged 32 columns wide reads its tensor memory out
+    a narrowed chunk at a time through the column-local update, each side tile's same columns beside it,
+    the read-out its pricing plans (row 17765)."""
     sizes, groups = (None, 1) if dense else (SIZES, len(SIZES))
     pinned = {} if tile is None else {grouped_matmul.MosaicTgmm: tile}
+    wide = gpu == "sm80"
+    rows_dtype = jnp.float32 if wide else jnp.bfloat16
 
     def draw(seed):
         rng = np.random.default_rng([17541, seed])
-        return (jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16),
-                jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16),
+        return (jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), rows_dtype),
+                jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), rows_dtype),
                 jnp.asarray(rng.integers(-8, 9, (groups, DEPTH, WIDTH)), jnp.float32),
                 jnp.asarray(rng.integers(0, 4, WIDTH) / 4, jnp.float32),
-                jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32))
+                jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32),
+                jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32))
 
-    def updated(x, dy, momentum, decay, scale):
-        epilogue = Hook(_momentum, (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
-                                    Side(scale, ("columns",))))
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
+    def updated(x, dy, momentum, decay, scale, rows):
+        update = hooks.ColumnLocal(_momentum) if gpu == "sm103" else _momentum
+        epilogue = Hook(update, (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                                 Side(scale, ("columns",)), Side(rows, ("rows",))))
+        with generation.assumed(gpu), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
             return gemm.gemm_t(x, dy, None if dense else jnp.asarray(SIZES), out_dtype=jnp.float32,
-                               epilogue=epilogue, interpret_on_cpu=True)
+                               epilogue=epilogue, interpret_on_cpu=True,
+                               precision=jax.lax.Precision.HIGHEST if wide else None)
 
-    def truth(x, dy, momentum, decay, scale):
-        return _momentum(_kernel_gradient(x, dy, sizes), momentum, decay, scale)
+    def truth(x, dy, momentum, decay, scale, rows):
+        return _momentum(_kernel_gradient(x, dy, sizes), momentum, decay, scale, rows)
 
     with tuning.seen() as launched:
         jax.eval_shape(updated, *draw(0))
-    templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
-                 and each.arguments.arguments.get("epilogue_operands")]
-    assert len(templated) == (kernel == "mosaic"), launched
+    gradients = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    templated = [each for each in gradients if each.arguments.arguments.get("epilogue_operands")]
+    assert (len(templated), bool(gradients)) == (kernel == "mosaic" and not wide, kernel == "mosaic"), (
+        launched)
+    for each in templated:
+        keyed = each.op.keyed(each.arguments).arguments["epilogue_operands"]
+        assert [side.shape for side in keyed] == [(groups, DEPTH, WIDTH), (WIDTH,), (WIDTH,), (DEPTH,)], keyed
     for seed in range(2):
         np.testing.assert_array_equal(np.asarray(jax.jit(updated)(*draw(seed))),
                                       np.asarray(jax.jit(truth)(*draw(seed))))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_depth_split_grouped_kernel_gradients_epilogue_runs_each_groups_matrix_on_xla():
+    """A grouped kernel gradient on XLA's program (`gemm_xla.stored_through`) over an Explicit mesh splitting
+    its rows' features, so its gradient lands depth-split (`P(None, 'tensor', None)`), its epilogue updating
+    each matrix's momentum a tile and a depth row's scale a row: each group's matrix the epilogue's one tile
+    (`sides.gradient_epilogue`), its group axis never merged with the split depth (row 17735), the gradient
+    kept depth-split, bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(17735)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), DEPTH, WIDTH)), jnp.float32)
+    decay, scale = (jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32) for _ in range(2))
+    rows = jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32)
+    want = _momentum(_kernel_gradient(x, dy, SIZES), momentum, decay, scale, rows)
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh):
+        x = jax.device_put(x, NamedSharding(mesh, PartitionSpec(None, "tensor")))
+        momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, "tensor", None)))
+
+        @jax.jit
+        def updated(x, dy, momentum):
+            sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                     Side(scale, ("columns",)), Side(rows, ("rows",)))
+            with generation.chosen(grouped_matmul="xla"):
+                epilogue = Hook(_momentum, sides)
+                return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32, epilogue=epilogue)
+
+        got = updated(x, dy, momentum)
+        assert tuple(jax.typeof(got).sharding.spec)[:2] == (None, "tensor"), jax.typeof(got).sharding
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("named", [True, False], ids=["the template named", "by default"])
+@pytest.mark.parametrize("column", [False, True], ids=["mapped rows", "a matrix's own column"])
+def test_vmapped_dense_kernel_gradients_epilogues_fold_onto_one_grouped_launch(column, named):
+    """A batch of dense kernel gradients (`jax.vmap` of `gemm.gemm_t`), each updating its own matrix's
+    momentum (a mapped tile) and its own depth rows' scale (mapped rows), its decay a value a column, shared
+    or its own matrix's (a mapped column, its epilogue indexing it `[None, :]`), its scale shared: one
+    grouped launch of an sm90's template, the template named or chosen by default, its batch the launch's
+    groups and each mapped side its group's (`batched._folded_sides`), its kernel gradient's every tile one
+    group's, so a mapped column reaches its hook a column at its tile's group (`Hooks.group_tiles`), not a
+    tile of the group's rows alike (row 17738): no matrix's own launch emitted, and bitwise each matrix's
+    update."""
+    batch, rng = 3, np.random.default_rng(17738)
+    x = jnp.asarray(rng.integers(-2, 3, (batch, ROWS, DEPTH)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (batch, ROWS, WIDTH)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (batch, DEPTH, WIDTH)), jnp.float32)
+    decay = jnp.asarray(rng.integers(1, 5, (batch, WIDTH) if column else WIDTH) / 8, jnp.float32)
+    scale = jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32)
+    rows = jnp.asarray(rng.integers(1, 3, (batch, DEPTH)) / 2, jnp.float32)
+    mapped = (0, 0, 0, 0 if column else None, 0)
+
+    def ranked(dw, momentum, decay, scale, rows):
+        return _momentum(dw, momentum, decay[None, :], scale, rows)
+
+    def one(x, dy, momentum, decay, rows, *, interpret=True):
+        epilogue = Hook(ranked, (Side(momentum, ("rows", "columns")), Side(decay, ("columns",)),
+                                 Side(scale, ("columns",)), Side(rows, ("rows",))))
+        chosen = generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext()
+        with generation.assumed("sm90"), chosen:
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32, epilogue=epilogue,
+                               interpret_on_cpu=interpret)
+
+    arguments = (x, dy, momentum, decay, rows)
+    # Its native launches as an sm90 runs them (no interpreter's loops): one, over the batch's rows, and no
+    # loop over the matrices around it (each native kernel's own body opaque, `programs.opaque`).
+    with tuning.seen() as launched:
+        program = jax.make_jaxpr(jax.vmap(functools.partial(one, interpret=False), in_axes=mapped))(
+            *arguments)
+    folded = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
+              and each.arguments.arguments.get("epilogue_operands")
+              and each.arguments.arguments["tokens"].shape[0] == batch * ROWS]
+
+    def native(jaxpr):
+        for eqn in jaxpr.eqns:
+            if programs.opaque(eqn) or eqn.primitive.name == "scan":
+                yield "launch" if programs.opaque(eqn) else "scan"
+            for body in programs.bodies(eqn):
+                yield from native(body)
+
+    assert len(folded) == 1 and list(native(program.jaxpr)) == ["launch"], (folded, list(native(
+        program.jaxpr)))
+
+    def truth(x, dy, momentum, decay, rows):
+        return _momentum(_kernel_gradient(x, dy, None), momentum[None], decay, scale, rows)
+
+    np.testing.assert_array_equal(np.asarray(jax.jit(jax.vmap(one, in_axes=mapped))(*arguments)),
+                                  np.asarray(jax.jit(jax.vmap(truth, in_axes=mapped))(*arguments)))
 
 
 @INTERPRETS

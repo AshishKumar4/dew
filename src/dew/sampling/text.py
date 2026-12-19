@@ -70,6 +70,7 @@ from dew.nn.kv_cache import (
     with_rounding_keys_of,
     write_cache,
 )
+from dew.nn.moe import inference_exchanges
 from dew.nn.precision import ROUNDING_STREAM
 from dew.nn.progress import END, Progress, progressed
 from dew.nn.protocols import (
@@ -1236,6 +1237,7 @@ def _checked(model: nn.Module, params: Variables, inputs: ModelInputs, keys: jax
 _DEFAULT_SAMPLING = Sampling()
 
 
+@inference_exchanges()
 def generate(model: nn.Module, params: Variables,
              inputs: ModelInputs | ArrayLike | Sequence[Sequence[int]], max_new_tokens: int,
              *, key: int | jax.Array,

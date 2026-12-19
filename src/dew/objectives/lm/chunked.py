@@ -1717,6 +1717,24 @@ SUPPORT_BLOCK = 1 << 15
 """Kept ids one rematerialized step of `support_log_probs` scores, over all rows."""
 
 
+def _selected_scoring(head: OutputTable, hidden, temperature: float):
+    """`head`'s scoring of its rows a token selects, the one policy the support losses score by
+    (`support_log_probs`, `support_sums`), as the whole head scores every row: `hidden`'s states as the head
+    reads them (`OutputTable.states`), its table vocabulary-major, and a scorer of states against the rows
+    `chosen` by `subscripts`, the head's own product (`head_product`, at its precision and compute), each
+    logit scaled and biased by its row's terms (`OutputTable.scale`, `bias`), then capped and tempered
+    (`capped_logits`)."""
+    held = jnp.asarray(head.scored_matrix())
+    table = held if head.vocab_major else held.T
+
+    def scored(subscripts: str, states: jax.Array, chosen: jax.Array) -> jax.Array:
+        logits = head_product(subscripts, states, table[chosen], head.precision, compute=head.compute)
+        scale, bias = (None if terms is None else terms[chosen] for terms in (head.scale, head.bias))
+        return capped_logits(scaled_logits(logits, scale, bias), head.softcap, temperature)
+
+    return head.states(hidden), table, scored
+
+
 def support_log_probs(hidden, head: OutputTable, targets, support_ids, support_columns, *,
                       temperature: float = 1.0):
     """Each target's log-probability renormalized over its recorded sampling support.
@@ -1737,9 +1755,7 @@ def support_log_probs(hidden, head: OutputTable, targets, support_ids, support_c
     outside its support, and whether each target had one; a target with none
     scores 0.0 here.
     """
-    hidden = head.states(hidden)
-    held = jnp.asarray(head.scored_matrix())
-    table = held if head.vocab_major else held.T
+    hidden, _, scored = _selected_scoring(head, hidden, temperature)
     kept = support_ids.shape[1]
     block = max(1, min(kept, SUPPORT_BLOCK // targets.shape[0]))
     blocks = -(-kept // block)
@@ -1751,12 +1767,7 @@ def support_log_probs(hidden, head: OutputTable, targets, support_ids, support_c
     def chunk(args):
         chosen, owner = args
         state = jnp.take_along_axis(hidden, jnp.maximum(owner, 0)[..., None], axis=1)
-        # The full head's product (`head_product`), over the kept rows only.
-        logits = head_product('bcd,bcd->bc', state, table[jnp.maximum(chosen, 0)], head.precision,
-                              compute=head.compute)
-        scale, bias = (None if terms is None else terms[jnp.maximum(chosen, 0)]
-                       for terms in (head.scale, head.bias))
-        return capped_logits(scaled_logits(logits, scale, bias), head.softcap, temperature)
+        return scored('bcd,bcd->bc', state, jnp.maximum(chosen, 0))
 
     pieces = (
         ids.reshape(-1, blocks, block).swapaxes(0, 1),
@@ -1802,9 +1813,7 @@ def support_sums(hidden, head: OutputTable, support_ids, pieces, per_block, *, c
     scan
     on-policy reverse distillation (`oprd_surrogate_loss`) and score centering (`centered_score_loss`) sum
     their terms by."""
-    hidden = head.states(hidden)
-    held = jnp.asarray(head.scored_matrix())
-    table = held if head.vocab_major else held.T
+    hidden, table, scored = _selected_scoring(head, hidden, temperature)
     rows, width, kept = support_ids.shape
     block = max(1, min(width, SUPPORT_BLOCK // max(1, rows * kept)))
     blocks = -(-width // block)
@@ -1817,11 +1826,7 @@ def support_sums(hidden, head: OutputTable, support_ids, pieces, per_block, *, c
     @jax.checkpoint
     def chunk(carried, piece):
         states, ids, *given = piece
-        chosen = jnp.maximum(ids, 0)
-        logits = head_product('btd,btkd->btk', states, table[chosen], head.precision, compute=head.compute)
-        scale, bias = (None if terms is None else terms[chosen] for terms in (head.scale, head.bias))
-        z = capped_logits(scaled_logits(logits, scale, bias), head.softcap, temperature)
-        sums = per_block(z, ids, *given)
+        sums = per_block(scored('btd,btkd->btk', states, jnp.maximum(ids, 0)), ids, *given)
         return tuple(each + value.astype(each.dtype) for each, value in zip(carried, sums, strict=True)), None
 
     # The sums carried at the logits' width, at least float32 (a float64 twin's in float64).

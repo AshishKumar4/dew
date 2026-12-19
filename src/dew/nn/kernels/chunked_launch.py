@@ -776,8 +776,9 @@ def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, sc
     of two positions as a range's exponent. With a second output (`rest`), the float64 sum's remainder
     below its fp32 rounding, so a range's exponent is the his' difference and the los' (`algebra.apart`):
     a steep step's rounding otherwise loses the mild steps after it. `reverse`, the decay's gradient,
-    sums from the end compensated, each running sum a `(hi, lo)` pair (`compensated_add`) taken token
-    by token and stored rounded once."""
+    sums from the end token by token in fp32, as fla's reverse cumulative sum does; under the run's accurate
+    forms (`generation.exact_sums`) compensated, each running sum a `(hi, lo)` pair (`compensated_add`)
+    stored rounded once."""
     start, count = _chunk_of(chunk_ref, chunk, aligned)
     if not reverse:
         @pl.when(count > 0)
@@ -793,17 +794,23 @@ def _cumsum_kernel(chunk_ref, s_ref, o_ref, *rest, chunk: int, aligned: bool, sc
                 write_rows(_rows(lo_ref, start, chunk), count, remainder)
         return
 
+    exact = generation.exact_sums()
+
     def step(i, total):
         row = start + count - 1 - i
         token = _rows(s_ref, row, 1)[...].astype(jnp.float32)
         if scale is not None:
             token = token * scale
-        total = compensated_add(total, (token, jnp.zeros_like(token)))
-        _rows(o_ref, row, 1)[...] = total[0] + total[1]
+        total = compensated_add(total, (token, jnp.zeros_like(token))) if exact else (total[0] + token,)
+        _rows(o_ref, row, 1)[...] = sum(total[1:], total[0])
         return total
 
+    # Its tokens counted as its chunk's table counts them, an aligned chunk's whole count too: a constant
+    # count let the compiler unroll the plain walk whole, its every token's load live at once (240 registers
+    # at two warps, a multiprocessor's programs four where its compensated walk's 64 held sixteen).
+    walked = chunk_ref[column(ChunkSpan, "taken")]
     zero = jnp.zeros((1, *s_ref.shape[1:]), jnp.float32)
-    jax.lax.fori_loop(0, count, step, (zero, zero))
+    jax.lax.fori_loop(0, walked, step, (zero,) * (1 + exact))
 
 
 @dataclasses.dataclass(frozen=True)

@@ -1622,7 +1622,9 @@ def _store_chunked_output(program: _Program, spec: algebra.Forward, state: algeb
             elif smem.shape[-1] == chunk:
                 family.stored((out_chunk,), (out_view.at[:, sl],), smem=smem)
             else:
-                family.stage_output(out_chunk, smem.at[:, sl])
+                # Within the store's own barrier and commit (`stores.StagedWriter.ordered`), as its writer
+                # is: no store barriers of Pallas's a chunk where its transport's stores take none.
+                family.stage_output(out_chunk, smem.at[:, sl], ordered=True)
 
     def write_chunks(smem):
         _with_settled(spec, state, functools.partial(emit_chunks, smem),
@@ -1630,7 +1632,7 @@ def _store_chunked_output(program: _Program, spec: algebra.Forward, state: algeb
 
     out_stage(lambda stage: write_chunks(None) if stage is None
               else write_chunks(stage) if stage.shape[-1] == chunk
-              else family.stored((stores.StagedWriter(write_chunks),), (out_view,), smem=stage))
+              else family.stored((stores.StagedWriter(write_chunks, ordered=True),), (out_view,), smem=stage))
     return maximum, denominator
 
 

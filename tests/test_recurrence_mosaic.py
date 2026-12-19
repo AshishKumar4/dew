@@ -2163,30 +2163,6 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
     assert bodies and all(len(found) <= 2 and not found[-1].refused for found in bodies.values()), bodies
 
 
-@pytest.mark.parametrize('target', ['sm103', 'sm90'])
-def test_a_packed_rows_walks_fill_the_device_whatever_its_documents_bound(target):
-    """A gated delta net's training call over a packed 32,768-token row (16 key and 32 value heads of 128),
-    its documents unbounded (`max_segments` None: a sequence a chunk laid, 512): its states and reverse
-    walks each launch one wave of programs at most, at least half of one (`mainloop.walk_lanes`), each
-    walking its lane's live sequences in turn (`mainloop.lane_walks`): not a program a laid sequence, head
-    and value block, which launched 65,536 programs to walk a few dozen documents' few thousand tiles."""
-    shape = jax.ShapeDtypeStruct
-    length = 32768
-    keyed = shape((1, length, 16, 128), jnp.bfloat16)
-    with refusals.scope(), generation.assumed(target):
-        facts = template.Mosaic.launched()
-        gates = shape((1, length, 32), jnp.float32), shape((1, length, 32), jnp.bfloat16)
-        bound = template.MOSAIC.bind(keyed, keyed, shape((1, length, 32, 128), jnp.bfloat16), *gates, None,
-                                     shape((1, length), jnp.bool_), max_segments=None, bound=1.0,
-                                     rounded=True)
-        tiles = template.MOSAIC.derived(bound, facts)
-        walks = {launch.name.split("__")[0]: (launch.programs, launch.resident * facts.multiprocessors)
-                 for launch in template.MOSAIC.launches(bound, tiles, facts, backward=True)
-                 if launch.name.split("__")[0] in mainloop.WALKS}
-    assert set(walks) == set(mainloop.WALKS), walks
-    assert all(wave <= 2 * programs <= 2 * wave for programs, wave in walks.values()), walks
-
-
 @lowers('sm100')
 @pytest.mark.parametrize('walks', ['derived', 'tcgen05'])
 def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice(walks):

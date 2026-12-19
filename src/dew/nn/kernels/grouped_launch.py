@@ -85,20 +85,18 @@ def epilogue_extent(hooks: Hooks) -> int:
         hooks.out_forms, hooks.out_dtypes or ()) if form is not None and form.narrowed))
 
 
-def hook_operands(hook, axes_of: tuple, dtypes: tuple, tiles: int = 1,
+def hook_operands(hooks: Hooks, name: str, tiles: int = 1,
                   extent: int = TRACED_TILE) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """The operands a kernel traces `hook` on at an `extent` square tile (`_GroupedLaunch.traced`'s, a
-    launch's walk's pricing of its hooks): its `tiles` tiles of `dtypes`' first, then each side tile as its
-    axes (`axes_of`) lay it out there, of the dtypes after."""
-    from .templates.gemm.hooks import side_shape
+    """The operands a kernel traces `hooks`' `name` hook ('prologue', 'epilogue') on at an `extent` square
+    tile (`_GroupedLaunch.traced`'s, a launch's walk's pricing of its hooks): its `tiles` tiles of its first
+    dtype, then each side tile as the hook takes it there (`Hooks.side_tiles`), of the dtypes after."""
     from .templates.gemm.locality import dense_hook_shape
 
-    tile, *sides = dtypes
+    hook = hooks.after() if name == 'epilogue' else hooks.before()
+    tile, *sides = getattr(hooks, name + '_dtypes')
     rows, columns = dense_hook_shape(hook, (extent, extent))
     sizes = {'rows': rows, 'groups': rows, 'depth': columns, 'columns': columns}
-    return ((jax.ShapeDtypeStruct((rows, columns), tile),) * tiles
-            + tuple(jax.ShapeDtypeStruct(side_shape(axes, sizes), dtype)
-                    for axes, dtype in zip(axes_of, sides, strict=True)))
+    return (jax.ShapeDtypeStruct((rows, columns), tile),) * tiles + hooks.side_tiles(name, sizes, sides)
 
 
 class _GroupedLaunch[Config: Hashable](base.Template[Config]):
@@ -146,7 +144,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                 ba.arguments['tokens'], *ba.arguments.get('prologue_operands', ()))),
             epilogue_dtypes=hooks.epilogue_dtypes or (() if hooks.epilogue is None else (
                 'float32', *named(*ba.arguments.get('epilogue_operands', ())))),
-            accumulators=1 if ba.arguments.get('paired') is None else 2)
+            accumulators=1 if ba.arguments.get('paired') is None else 2,
+            # Its epilogue's sides by group read at a tile's one group (`Hooks.group_tiles`): stated of an
+            # epilogue alone, so a call of no hooks binds `NO_HOOKS` as it is, which its plans compare with.
+            group_tiles=self.GROUP_TILES and hooks.epilogue is not None)
         if self.name == 'mosaic' and (stated.prologue is not None or stated.epilogue is not None):
             from .templates.gemm.locality import bound
             # Its epilogue bound too, a grouped call's alike (row 15311): eligibility, derivation, tuning and
@@ -183,6 +184,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         return admitted(hooks, epilogue=self.binds_epilogue(ba))
 
     ROWS: ClassVar[tuple[str, ...]]
+    GROUP_TILES: ClassVar[bool] = False
+    """Whether each tile is one group's (a kernel gradient's `[depth, width]` matrix), which its binding
+    states in its hooks (`Hooks.group_tiles`): its epilogue's sides by group read at the tile's group
+    (row 17738), and its epilogue's 'rows' the gradient's depth, not tokens (`token_sides`, row 17737)."""
     """The operands whose rows the launch's groups split: a product's `tokens`, a kernel gradient's
     `tokens` and `cotangent`."""
 
@@ -243,23 +248,21 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
 
         traced = epilogue_extent(value)
 
-        def program(hook, axes_of: tuple, dtypes: tuple, tiles: int = 1,
-                    extent: int = TRACED_TILE) -> str | None:
-            if hook is None:
+        def program(name: str, tiles: int = 1, extent: int = TRACED_TILE) -> str | None:
+            hook = value.after() if name == 'epilogue' else value.before()
+            if not callable(hook):
                 return None
             if not tile_callable(hook):
                 # A user's hook not yet restricted to a tile (a grouped epilogue before its route binds it)
                 # is never called at a tile's shape (row 15228), nor keyed by its code: an unbound hook
                 # keys alike, its sides' axes and dtypes beside; its restriction keys the launch it emits.
                 return 'unbound hook'
-            return tuning.program(hook, *hook_operands(hook, axes_of, dtypes, tiles, extent))
+            return tuning.program(hook, *hook_operands(value, name, tiles, extent))
 
         # A column-local epilogue (`hooks.ColumnLocal`) is read out a chunk at a time, another kernel than
         # the same hook read out whole: keyed apart, every other hook's key as it was.
         local = ('column-local',) if column_local(value.epilogue) else ()
-        return "hooks:" + repr((program(value.before(), value.prologue_axes, value.prologue_dtypes),
-                                program(value.after(), value.epilogue_axes, value.epilogue_dtypes,
-                                        value.accumulators, traced),
+        return "hooks:" + repr((program('prologue'), program('epilogue', value.accumulators, traced),
                                 value.prologue_axes, value.epilogue_axes, value.out_dtypes,
                                 value.prologue_broadcast, value.epilogue_broadcast, value.accumulators,
                                 value.out_forms, *local))
@@ -278,7 +281,9 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         hooks = ba.arguments.get('hooks', NO_HOOKS)
         for name, axes_of in (('prologue_operands', hooks.prologue_axes),
                               ('epilogue_operands', hooks.epilogue_axes)):
-            if name in arguments:
+            # The sides whose 'rows' are the tokens': a product's prologue's and epilogue's, a kernel
+            # gradient's prologue's alone (`GROUP_TILES`: its epilogue's 'rows' its depth, row 17737).
+            if name in arguments and (name == 'prologue_operands' or not self.GROUP_TILES):
                 arguments[name] = tuple(
                     jax.ShapeDtypeStruct(tuple(rows if axis == 'rows' else extent
                                                for axis, extent in zip(axes, side.shape, strict=True)),
