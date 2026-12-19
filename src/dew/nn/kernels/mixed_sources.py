@@ -39,10 +39,9 @@ from dew.nn.sharding import (
     explicit_spec,
     manual_map,
     reduced_by,
-    reductions_dropped,
     spec_partitions,
-    sums_first,
     typed_mesh,
+    whole_first,
 )
 
 KINDS = ("anchored", "mixture")
@@ -134,7 +133,7 @@ class _Operands(NamedTuple):
     valid: jax.Array | None
 
 
-@sums_first
+@whole_first
 def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=None, valid=None,
                   norm_eps: float, scaled: bool, stream: bool = False, shifted: bool = False, axes=None,
                   interpret=None) -> tuple[jax.Array, ...]:
@@ -159,18 +158,15 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     if shifted and not isinstance(values[-1], Partial):
         raise ValueError("a read hands on a shifted stream of its partial source alone: its last source is "
                          "a Partial")
-    # Its operands whole on every device as both routes take them (`sharding.reductions_dropped`).
-    operands = reductions_dropped((values, jnp.asarray(at), queries, jnp.asarray(starts),
-                                   *(None if each is None else jnp.asarray(each)
-                                     for each in (bias, known, valid))))
-    values = operands[0]
+    operands = (values, jnp.asarray(at), queries, jnp.asarray(starts),
+                *(None if each is None else jnp.asarray(each) for each in (bias, known, valid)))
     walked = walks(values, interpret)
     read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted,
                              interpret=interpret, walked=walked)
     return rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if walked else read(*operands)
 
 
-@sums_first
+@whole_first
 def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=None, norm_eps: float,
                    scaled: bool, dtype, axes=None, interpret=None) -> tuple[jax.Array, jax.Array]:
     """An adapted read's operands of its adapters' products (row 17674: the departure's terms formed in their
@@ -181,9 +177,8 @@ def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=
     `Partial` last source, formed in-tile). One pass over the sources on a GPU (`rows.row_walk`) where a
     warpgroup walks their rows whole, else XLA's arithmetic, which its reverse is (`_adapted`)."""
     kind = "mixture" if bias is None else "anchored"
-    operands = reductions_dropped((tuple(values), jnp.asarray(at), queries, jnp.asarray(starts),
-                                   *(None if each is None else jnp.asarray(each)
-                                     for each in (bias, known, valid))))
+    operands = (tuple(values), jnp.asarray(at), queries, jnp.asarray(starts),
+                *(None if each is None else jnp.asarray(each) for each in (bias, known, valid)))
     walked = walks(values, interpret)
     read = functools.partial(_adapted, kind=kind, eps=norm_eps, scaled=scaled, dtype=jnp.dtype(dtype),
                              interpret=interpret, walked=walked)
@@ -508,7 +503,7 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     by an extent, which `n == D` would confuse: the one placement every read of a stream's rows takes. Its
     map on the context's mesh, else on the one its sources' type places them on (`sharding.typed_mesh`, row
     17924), its rows and outputs `reduced` as its sources' types all are (`sharding.reduced_by`, row 17929;
-    its public reads take partial sums first, `sharding.sums_first`)."""
+    its public reads take their operands whole first, `sharding.whole_first`)."""
     sources, at = operands[:2]
     leaf = _leaves(sources[0])[0]
     with typed_mesh(leaf):

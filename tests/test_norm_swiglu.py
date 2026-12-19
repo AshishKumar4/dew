@@ -878,11 +878,12 @@ def test_a_sinkhorn_and_a_lanes_blend_of_partial_sums_are_their_sums():
 def test_a_mixed_reads_reduced_sources_beside_replicated_queries_read_alike_on_both_routes():
     """A mixture read (`mixed_sources.mixed_sources`) of sources typed `reduced` over the data axis
     (`_contracted`'s "reduced", fp32 small integers), their tokens split on an Explicit batch axis beside it,
-    its row weights and queries replicated: its operands retyped whole on every device once before it
-    dispatches (`sharding.reductions_dropped`), its walks' map (`rows_per_shard`, interpreted) and XLA's
-    program place its departure and its sources' cotangents alike, each reading the departure of the
-    sources' sums bitwise, where XLA's program refused the replicated queries beside reduced sources (row
-    17929's review)."""
+    its row weights and queries replicated: its operands retyped whole on every device as the read takes
+    them (`sharding.whole_first`, every public read's ingress), its walks' map (`rows_per_shard`,
+    interpreted) and XLA's program place its departure and its sources' cotangents alike, each reading the
+    departure of the sources' sums bitwise, called in the mesh's context or outside it on sources already
+    placed, where XLA's program refused the replicated queries beside reduced sources (row 17929's
+    review)."""
     mesh, (x, w) = _split_products(jnp.float32, values=True, batch=True)
     rng = np.random.default_rng(17929)
     at, queries = (jnp.asarray(rng.uniform(size=shape), jnp.float32) for shape in ((2,), (2, 128)))
@@ -903,9 +904,16 @@ def test_a_mixed_reads_reduced_sources_beside_replicated_queries_read_alike_on_b
         read = {(name, form): jax.jit(lambda x, w, route=route, form=form: run(
             x, w, interpret=route, form=form)[0])(x, w) for name, route in routes.items()
                 for form in ("reduced", "summed")}
+        sources = jax.jit(lambda x, w: tuple(_contracted("tk,kd->td", "reduced", x, w[:, part])
+                                             for part in (0, 1)))(x, w)
+    # Sources already placed, read outside the mesh's context.
+    outside = {name: jax.jit(lambda *each, route=route: mixed_sources.mixed_sources(
+        each, at, queries, kind="mixture", starts=(1.0, 1.0), norm_eps=1e-6, scaled=True,
+        interpret=route)[0])(*sources) for name, route in routes.items()}
     assert specs["walked"] == specs["portable"], specs
     for name in routes:
-        np.testing.assert_array_equal(np.asarray(read[name, "reduced"]), np.asarray(read[name, "summed"]))
+        for got in (read[name, "reduced"], outside[name]):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(read[name, "summed"]))
 
 
 @pytest.mark.mesh(devices=4)

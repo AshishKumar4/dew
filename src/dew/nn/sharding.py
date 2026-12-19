@@ -1330,9 +1330,24 @@ def reductions_dropped[T](tree: T) -> T:
         placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
         if placed is None or not placed.spec.reduced:
             return leaf
-        return jax.sharding.reshard(leaf, placed.spec.update(reduced=frozenset()))
+        # On its own mesh, as a call outside any mesh context places it.
+        return jax.sharding.reshard(leaf, jax.sharding.NamedSharding(
+            placed.mesh, placed.spec.update(reduced=frozenset())))
 
     return jax.tree.map(dropped, tree)
+
+
+def whole_first[**Arguments, Result](read: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
+    """A public read of rows (`mixed_sources.mixed_sources`, `adapter_inputs`,
+    `attention_residuals.anchored_departure`) of its operands' sums where they hold partial ones
+    (`sums_taken`) and whole on every device where typed `reduced` (`reductions_dropped`), the one placement
+    its walks' map and XLA's program both read (row 17929's review)."""
+    @functools.wraps(read)
+    def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        args, kwargs = reductions_dropped(sums_taken((args, kwargs)))
+        return read(*args, **kwargs)
+
+    return taken
 
 
 def reduced_by(*arrays) -> frozenset[str]:
