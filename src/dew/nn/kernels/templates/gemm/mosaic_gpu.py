@@ -1091,7 +1091,7 @@ def _side_copies(sides: tuple, origins: dict, group, wg) -> tuple[list, dict]:
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
 
 
-def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict, object]:
+def _side_origins(tile: tuple, *, part: tuple, share_row, g: int) -> tuple[dict, jax.Array]:
     """Dew: where a consumer's share of a `gmm` tile reads its side tiles (`_finished`'s `origins`) and the
     group a side operand by group is read at (`_side_group`)."""
     group, row_start, ni, *_ = tile

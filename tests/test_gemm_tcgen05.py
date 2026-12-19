@@ -725,8 +725,7 @@ def _launch_tables(function, operands: tuple) -> dict[int, np.ndarray]:
     from dew.nn.programs import called
 
     def launched(jaxpr: jcore.Jaxpr, consts, values: list) -> list:
-        held = {**dict(zip(jaxpr.constvars, consts, strict=True)), **dict(zip(jaxpr.invars, values,
-                                                                               strict=True))}
+        held = dict(zip((*jaxpr.constvars, *jaxpr.invars), (*consts, *values), strict=True))
         for equation in jaxpr.eqns:
             read = [atom.val if isinstance(atom, jcore.Literal) else held[atom] for atom in equation.invars]
             if equation.primitive.name == "mpmd_map":
@@ -792,10 +791,11 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
                      and each.arguments.arguments["hooks"].epilogue is not None]
         derived = op.derived(ba, target)
         pair, one = "tcgen05.pair", "tcgen05"
+        one_cta = {"block_n": 64, "stages": 3, "cluster": 1, "family": one, "programs": 2}
         pins = {"derived": {},
-                "pair 128 one program": dict(block_n=128, stages=4, cluster=2, family=pair, programs=1),
-                "one-CTA 64": dict(block_n=64, stages=3, cluster=1, family=one, programs=2),
-                "one-CTA 64 one turn": dict(block_n=64, stages=3, cluster=1, family=one, programs=2, turns=1)}
+                "pair 128 one program": {**one_cta, "block_n": 128, "stages": 4, "cluster": 2, "family": pair,
+                                         "programs": 1},
+                "one-CTA 64": one_cta, "one-CTA 64 one turn": {**one_cta, "turns": 1}}
         read = {name: op._priced(ba, dataclasses.replace(derived, **tile), target)
                 for name, tile in pins.items()}
         family = pricing.family_of(tiling.Tiles(128, 64, 64, 3, 1, family=one), jnp.bfloat16, target)
