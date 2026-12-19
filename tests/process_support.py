@@ -969,7 +969,8 @@ def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 60
         return [[next(reports) for _ in outs] for outs in launched]
 
 
-def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float) -> list[dict]:
+def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float,
+                 *, on_armed: Callable[[], None] | None = None) -> list[dict]:
     """Each of `pool`'s workers' report, written to its place in `outs`, in their order, once all have ended:
     the first to exit non-zero fails the pool at once, with its output, and one still running with no
     milestone of its own for `timeout` seconds (`Waited`) aborts the pool for its stacks (`stuck`), a slow
@@ -977,6 +978,8 @@ def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float) -
     later worker hold the pool for its own `timeout` past an earlier one's, and an early failure wait behind
     an earlier worker still running."""
     waited = Waited(outs, timeout)
+    if on_armed is not None:
+        on_armed()
     while True:
         exits = [process.poll() for process in pool]
         failed = next((index for index, code in enumerate(exits) if code), None)
