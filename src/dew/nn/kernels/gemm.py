@@ -918,8 +918,9 @@ def _pulled_by(meaning: Callable) -> Callable:
 def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, given: tuple, group_sizes,
                         compute, works: tuple, plain: dict) -> list | None:
     """The kernel gradients of a call's matrices, a pair's or those side by side, from one launch over their
-    cotangents side by side (`_gemm_t_beside`), the rows read once for them all, at their table where
-    gathered (a mixture's gate and up over its tokens where they lie), each in its matrix's own shape; None
+    cotangents side by side (`_gemm_t_beside`: each cotangent's column tiles reading the rows as its own
+    launch would, one launch's ramp and tail for them all), at their table where gathered (a mixture's gate
+    and up over its tokens where they lie), each in its matrix's own shape; None
     where any is not the plain one `_made_kernel_gradient` forms apart (a prologue, the cotangents' table, a
     stack's matrix, a transposed one, a wider cotangent, a dtype of its own, an output no reverse pass
     reaches), each then its own."""
@@ -938,8 +939,8 @@ def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, g
 def _gemm_t_beside(lhs, cotangents: tuple, group_sizes, table: jax.Array | Gather | None = None, *, out_dtype,
                    precision: PrecisionLike, interpret_on_cpu: bool) -> tuple:
     """`gemm_t` of `lhs` with each of `cotangents` (one dtype and count of rows): their kernel gradients from
-    one launch over the cotangents side by side where Mosaic GPU's takes it (`tgmm_call`'s `beside`: the rows
-    read once, a gated MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is
+    one launch over the cotangents side by side where Mosaic GPU's takes it (`tgmm_call`'s `beside`: a gated
+    MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is
     bound by (`derivatives.bind`), which a vmapped call and every reverse order run. The rows are `lhs`'s at
     `table`'s entries where given (`gemm_t`'s `gather` of the rows: a mixture's tokens where they lie), read
     there by the one launch."""
