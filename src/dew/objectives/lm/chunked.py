@@ -95,7 +95,7 @@ from dew.nn.protocols import (
     head_table,
     logits_width,
 )
-from dew.nn.sharding import manual_map, narrowly
+from dew.nn.sharding import manual_map, narrowly, spec_partitions
 
 
 def tile_columns(vocab_size: int, chunks: int, columns: int) -> int:
@@ -978,7 +978,7 @@ def token_spec(shape: tuple[int, ...]) -> P:
     mesh = jax.sharding.get_abstract_mesh()
     names = ("activation_batch", "activation_length", *[None] * len(shape))[:len(shape)]
     spec = logical_spec(names, shape)
-    entries = [list(mesh_axes(entry)) for entry in (*spec, *[None] * (len(shape) - len(spec)))]
+    entries = [list(mesh_axes(entry)) for entry in spec_partitions(spec, len(shape))]
     for axis in mesh.axis_names:
         if (mesh.shape[axis] == 1 or axis in mesh.manual_axes
                 or any(axis in entry for entry in entries)):
