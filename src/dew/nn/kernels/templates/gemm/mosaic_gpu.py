@@ -245,9 +245,8 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                        transpose_lhs=transpose_lhs, exact_sums=exact_sums)
     walked, unit = _gmm_walked(lhs, gather, scatter, joined, tiles, dtype, transpose_lhs, dense, interpret)
     lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
-    row_tile = tiles.block_m * tiles.cluster
-    table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, matrices)
-    census = None if dense else row_tiles.census(group_sizes, m, row_tile, unit, matrices, tiles.share, first)
+    table, census = (None, None) if dense else _laid(group_sizes, first, matrices, tiles, fam, lhs,
+                                                     (m, g, unit), interpret, gather, (packed_rows, linked))
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
     prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
         prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
@@ -713,11 +712,31 @@ def _walk(tiles: Tiles, family, shape: tuple, rows: int | None, table, lhs, join
                     stated=census)
     if census is None:
         return walk
-    read = () if gather is not None else tuple(each for each in (lhs, joined) if each is not None)
+    read = () if gather is not None else ((lhs, census.rows_reached), *(() if joined is None else (
+        (joined, census.reached),)))
     banks = tuple(each for each in (rhs, paired, *(formed or ()), *beside) if each is not None)
     return dataclasses.replace(walk, unread=sum(
-        census.unread_rows(each.shape[0]) * unit_cost.stored(each) for each in read) + sum(
+        census.unread_rows(each.shape[0], reached) * unit_cost.stored(each) for each, reached in read) + sum(
         census.unread_matrices(bank.shape[0]) * unit_cost.stored(bank) for bank in banks))
+
+
+def _laid(group_sizes, first, matrices: int, tiles: Tiles, family: mosaic.Family, lhs, shape: tuple,
+          interpret, gather, flags: tuple) -> tuple:
+    """Dew: a grouped `gmm`'s tile table (`row_tiles.grouped_table`) over its `shape` (`[m, groups,
+    unit]`) and its stated groups' census (`row_tiles.census`: its table where its host lays it, else laid
+    relative to a traced stack layer's first matrix), each tile's window as `_gmm_scheduled` reads it:
+    within its rows `lhs` where its family's loads may not read past them (`windowed`), its rows read at
+    the rung holding a tile's live rows where its tiles read them alone (`reads_live_rows`, its rows packed
+    and its products chained, `Chained`, as `flags` states)."""
+    (m, g, unit), (packed_rows, chained) = shape, flags
+    row_tile = tiles.block_m * tiles.cluster
+    table = row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, matrices)
+    live = reads_live_rows(family, tiles, dense=False, packed_rows=packed_rows, chained=chained is not None,
+                           rows=m, groups=g)
+    return table, row_tiles.census(
+        group_sizes, m, row_tile, unit, matrices, tiles.share, first, table=table,
+        within=lhs.shape[0] if windowed(family, bool(interpret), gather is not None) else None,
+        rungs=tuple(rows for _, rows in rings.live_rungs(tiles.block_m)) if live else None)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:
