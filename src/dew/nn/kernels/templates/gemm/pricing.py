@@ -1019,8 +1019,8 @@ class SplitWalk:
     """The steps a tile's consumer waits on its epilogue side tiles' copies past its products, which they
     run after (`side_awaits`), in turn with its other tiles' on its program."""
     awaited_tiles: int | None = None
-    """The tiles of a program's walk that wait so (`side_awaits`: a balanced tail's tiles it combines), every
-    one where None."""
+    """The tiles of one program's walk that wait so, in series (`side_awaits`: a balanced tail's tiles its
+    busiest combiner loads), every tile of the busiest multiprocessor's over its programs where None."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1065,15 +1065,18 @@ class SplitWalk:
         scheduler's whole rate where as many warps hide that wait. Its tiles are the output's, once each
         whatever its slices (a split's epilogue runs once on their sum). Each of its programs' tiles waits on
         its side tiles' copies in turn past its products (`awaited`), the programs a wave holds waiting
-        apart."""
+        apart, but a balanced tail's that one program combines (`awaited_tiles`), in series."""
         if not self.finishing and not self.awaited:
             return 0.0
         tiles = unit_cost.busiest_programs(self.output, self.wave, self.multiprocessors)
         held = self.wave // self.multiprocessors
         resident = held if self.target is None else unit_cost.sharing(self.output, held, self.target)
         share = self.finishing * self.multiprocessors * tiles / self.output
-        waiting = tiles if self.awaited_tiles is None else min(tiles, self.awaited_tiles)
-        return share * max(1.0, self.issue / (resident * self.consumers)) + waiting / resident * self.awaited
+        # Every tile's waits, the busiest multiprocessor's spread over its resident programs; a tail's, the
+        # one program's that combines them, in series whatever shares its multiprocessor.
+        waiting = tiles / resident
+        waiting = waiting if self.awaited_tiles is None else min(waiting, self.awaited_tiles)
+        return share * max(1.0, self.issue / (resident * self.consumers)) + waiting * self.awaited
 
     def seconds(self, splits: int) -> float:
         """The call's time at `splits` slices a tile: its busiest program's walk, its epilogue's store of the

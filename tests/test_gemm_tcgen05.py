@@ -779,8 +779,8 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
     wave 26 measured it 327 us against 329 us copied as it finished) or after. At one turn, where its next
     products wait on its finish, the one-CTA tile's copies run under them, priced none, but on a balanced
     tail's tiles several programs walk, as many as the busiest program's range reaches, each of which it may
-    combine, arriving last (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the middle one both;
-    row 17645)."""
+    combine, arriving last (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the middle one both),
+    in series at two programs a multiprocessor (row 17645)."""
     from dew.nn.kernels.templates import tail
     from dew.nn.kernels.templates.gemm import pricing
 
@@ -815,6 +815,11 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
                                                                 steps=4))
                  for partitions in (2, 3)}
     assert waits[2][1] == 0 and waits[3][1] == 2 and waits[3][0] >= fixed, waits
+    # The middle range's combiner loads both tiles in series, though its multiprocessor holds two programs.
+    walk = read["one-CTA 64 one turn"]
+    shared = dataclasses.replace(walk, awaited=waits[3][0] / walk.step_seconds, awaited_tiles=waits[3][1])
+    unshared = dataclasses.replace(shared, awaited=0.0)
+    assert shared.finished() - unshared.finished() > 1.5 * shared.awaited, (shared, unshared)
 
 
 def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait_hides():
