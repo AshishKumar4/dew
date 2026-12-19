@@ -100,8 +100,10 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
     flags = computation_flags()
     allocator = sorted(f"{name}={value}" for name, value in os.environ.items()
                        if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR')))
-    # Include the actual or compile-only target, including its multiprocessor count.
-    target = (repr(gpu_target()) if jax.default_backend() == 'gpu' or assumption() is not None
+    # Include the actual or compile-only target's complete semantic facts (including SM count,
+    # memory, clocks, and telemetry) via a deterministic cross-process digest.
+    target = (gpu_target()._rime_handle.semantic_key()
+              if jax.default_backend() == 'gpu' or assumption() is not None
               else jax.default_backend())
     try:
         code = _code(settings, [*modules, *device], step)

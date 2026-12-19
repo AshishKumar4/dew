@@ -123,7 +123,7 @@ class RoutedValues(nn.Module):
             project, x, indices, (kernel, *scales), (VALUE_EXPERT_AXES, *((),) * len(scales)),
             num_experts=self.spec.experts, dispatch=self.mixture.dispatch,
             capacity_factor=self.mixture.capacity_factor, initializing=self.is_initializing(),
-            output_dtype=compute)
+            output_dtype=compute, wire_dtype=compute)
         # What its projection quantized, recorded here, outside the dispatch's transformations.
         for amax in observed:
             noted_amax(self.projection, 'amax_history', amax)

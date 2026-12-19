@@ -92,7 +92,7 @@ def record_verdict_telemetry(telemetry: _rime.VerdictTelemetryDict | Mapping[str
     """Replays Rust's per-outcome MILP verdict counters into `records.record_verdict`."""
     if not telemetry:
         return
-    outcomes: tuple[records.VerdictOutcome, ...] = ("held", "solved", "refused", "unkeyable")
+    outcomes: tuple[records.VerdictOutcome, ...] = ("held", "solved", "refused", "unkeyable", "write_failed")
     for kind in outcomes:
         for _ in range(int(telemetry.get(kind, 0))):
             records.record_verdict(kind)

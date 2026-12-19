@@ -254,6 +254,7 @@ dependencies = [
  "cc",
  "cmake",
  "rime-algebra",
+ "rime-fs",
 ]
 
 [[package]]

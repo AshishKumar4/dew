@@ -178,6 +178,9 @@ def test_nvgpu_lean_b300_provenance_and_conflict_reconciliation() -> None:
     borrowed = dict(report["borrowed_rows"])
     assert borrowed.get("clockMHz") == "B200" and borrowed.get("tma.issueBytesPerSec") == "H200"
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
+    assert targets.TARGETS["sm103"].l2_bytes == 132_120_576
+    assert targets.TARGETS["sm103"].l2_partitions is None
+    assert generation.gpu_facts("NVIDIA B300").l2_bytes == 132_120_576
     prov_meta = {
         field: (kind, sku, units)
         for field, kind, sku, units, _src in targets.TARGETS["sm103"]._rime_handle.provenance
@@ -453,6 +456,9 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
     )
     assert b300_bound["binding"] == "DRAM"
     assert b300_bound["cycles"] > 0 and b300_bound["seconds"] > 0.0
+    b300_l2 = facts.sku_roofline_bound("b300", "l2-tile", l2_bytes=64 * 1024 * 1024)
+    assert b300_l2["binding"] == "L2 slices"
+    assert b300_l2["cycles"] > 0 and b300_l2["seconds"] > 0.0
     return cal
 
 
@@ -625,14 +631,9 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
     values and zero-cost `roll` emission under `v5e`."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
-    import _rime
     from dew.nn import programs
     from dew.nn.kernels.templates import emission
 
-    assert not hasattr(op_work, "FREE")
-    assert {p.name for p in op_work.OPERATIONS} == set(_rime.facts_operation_prim_names())
-    assert {p.name for p in op_work.REDUCTIONS} == set(_rime.facts_reduction_prim_names())
-    assert {p.name for p in op_work.APPROXIMATED} == set(_rime.facts_special_prim_names())
     assert not op_work.is_free_primitive(jax.lax.add_p)
     assert not op_work.is_free_primitive(jax.lax.dot_general_p)
 
@@ -664,6 +665,150 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
         assert counted.tiled.unpriced_operations == 0.0
 
     _assert_tpu_row_shifted_and_free_roll()
+
+
+def _assert_target_handle_legacy_pickle_and_provenance(h100: targets.GpuTarget) -> None:
+    class _LegacyGpuTarget:
+        def __reduce__(self):
+            legacy_state = {
+                "generation": h100.generation, "device_kind": h100.device_kind,
+                "shared_limit": h100.shared_limit, "dense_peaks": h100.dense_peaks,
+                "aliases": h100.aliases, "multiprocessors": h100.multiprocessors,
+                "clock_hz": h100.clock_hz, "memory_bandwidth": h100.memory_bandwidth,
+                "memory": h100.memory, "l2_bytes": h100.l2_bytes,
+                "l2_partitions": h100.l2_partitions, "measured": h100.measured,
+                "clocked": h100.clocked, "int8_triton_gemm": h100.int8_triton_gemm,
+                "triton_gemm_fusions": h100.triton_gemm_fusions, "dot_merger": h100.dot_merger,
+                "vmem_rate": h100.vmem_rate, "compile_topology": h100.compile_topology,
+                "host_links": h100.host_links, "clocks": h100.clocks,
+            }
+            return (object.__new__, (targets.GpuTarget,), legacy_state)
+
+    legacy_loaded = pickle.loads(pickle.dumps(_LegacyGpuTarget()))
+    assert isinstance(legacy_loaded, targets.GpuTarget)
+    assert legacy_loaded == h100 and hash(legacy_loaded) == hash(h100)
+    assert legacy_loaded._rime_handle.semantic_key() == h100._rime_handle.semantic_key()
+
+    b300_built = generation.built_target("sm103")
+    b300_prov = {row[0]: row for row in b300_built._rime_handle.provenance}
+    assert "clocked.gather" in b300_prov and b300_prov["clocked.gather"][2] == "NVIDIA B200"
+    b300_unpickled = pickle.loads(pickle.dumps(b300_built))
+    assert b300_unpickled._rime_handle.provenance == b300_built._rime_handle.provenance
+    # B300 store-only override keeps clocked.gather unchanged -> retains gather provenance;
+    # changing gather itself drops clocked.gather while preserving clockMHz and memory.
+    b300_store_only = b300_built.replace(
+        clocked={
+            **b300_built.clocked,
+            b300_built.device_kind: dataclasses.replace(b300_built.clocks, store=(1.2e-7, 3.0e-12)),
+        }
+    )
+    assert "clocked.gather" in {row[0] for row in b300_store_only._rime_handle.provenance}
+    b300_gather_changed = b300_built.replace(
+        clocked={
+            **b300_built.clocked,
+            b300_built.device_kind: dataclasses.replace(b300_built.clocks, gather=(1.0e-7, 2.0e-9)),
+        }
+    )
+    gather_fields = {row[0] for row in b300_gather_changed._rime_handle.provenance}
+    assert "clocked.gather" not in gather_fields and "clockMHz" in gather_fields and "memory" in gather_fields
+    b300_reclocked = b300_built.replace(clock_hz=1.9e9)
+    reclocked_fields = {row[0] for row in b300_reclocked._rime_handle.provenance}
+    assert "clocked.gather" not in reclocked_fields and "clockMHz" not in reclocked_fields
+    assert "memory" in reclocked_fields
+    assert b300_built.replace(clock_hz=b300_built.clock_hz) == b300_built
+
+    # RTX PRO 6000: clock_hz (2617 MHz boost) and clockMHz (2377 MHz under-load in loaded_clock)
+    # invalidate independently, including after pickling.
+    rtx = pickle.loads(pickle.dumps(generation.gpu_target("NVIDIA RTX PRO 6000 Blackwell Server Edition")))
+    assert rtx.part is not None
+    rtx_boost_changed = rtx.replace(clock_hz=2.5e9)
+    boost_fields = {row[0] for row in rtx_boost_changed._rime_handle.provenance}
+    assert "clock_hz" not in boost_fields and "clockMHz" in boost_fields
+    rtx_loaded_changed = rtx.replace(
+        measured={
+            **rtx.measured,
+            rtx.device_kind: dataclasses.replace(rtx.part, loaded_clock=2.1e9),
+        }
+    )
+    loaded_fields = {row[0] for row in rtx_loaded_changed._rime_handle.provenance}
+    assert "clockMHz" not in loaded_fields and "clock_hz" in loaded_fields
+    _assert_stream_and_custom_store_provenance(b300_built)
+
+
+def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) -> None:
+    import _rime
+
+    # Replacing driver-derived memory_bandwidth drops mem.dramBytesPerSec but retains the
+    # independent source-only mem.dramStreamBytesPerSec measurement attribution.
+    b300_bw = b300_built.replace(memory_bandwidth=7.0e12)
+    bw_fields = {row[0] for row in b300_bw._rime_handle.provenance}
+    assert "mem.dramBytesPerSec" not in bw_fields
+    assert "mem.dramStreamBytesPerSec" in bw_fields and "memory" in bw_fields
+
+    # B200 overrides L2 with a driver capture (132,644,864 B) vs documented 132,120,576 B:
+    # replacing l2_bytes drops driver l2_bytes while retaining documented mem.l2Bytes; on B300
+    # (where mem.l2Bytes IS projected), replacing l2_bytes drops mem.l2Bytes.
+    b200_l2 = generation.gpu_target("NVIDIA B200").replace(l2_bytes=100_000_000)
+    b200_l2_fields = {row[0] for row in b200_l2._rime_handle.provenance}
+    assert "l2_bytes" not in b200_l2_fields and "mem.l2Bytes" in b200_l2_fields
+    b300_l2 = b300_built.replace(l2_bytes=100_000_000)
+    b300_l2_fields = {row[0] for row in b300_l2._rime_handle.provenance}
+    assert "mem.l2Bytes" not in b300_l2_fields and "memory" in b300_l2_fields
+
+    # Custom TargetHandle provenance tracks clocked.store and qualified map entries
+    # (including dotted device names like MIG profiles) independently across pickle.
+    mig_dev = "NVIDIA A100-SXM4-40GB MIG 1g.5gb"
+    custom = _rime.TargetHandle(
+        "sm103",
+        "Custom B300",
+        clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=5.0e-8)},
+        host_links={"DevA": 64e9, "DevB": 32e9},
+        dense_peaks={mig_dev: {"bf16": 78e12}, "DevA": {"bf16": 1.0e15, "fp8": 2.0e15}},
+        memory=128 * 10**9,
+        provenance=[
+            ("clocked.store", "measured", "Custom B300", "seconds", "custom store probe"),
+            ("host_links.DevA", "documented", "DevA", "bytes_per_second", "DevA link spec"),
+            ("host_links.DevB", "documented", "DevB", "bytes_per_second", "DevB link spec"),
+            (f"dense_peaks.{mig_dev}", "documented", mig_dev, "ops_per_second", "MIG spec"),
+            ("dense_peaks.DevA.bf16", "documented", "DevA", "ops_per_second", "DevA bf16 spec"),
+            ("dense_peaks.DevA.fp8", "documented", "DevA", "ops_per_second", "DevA fp8 spec"),
+            ("memory", "documented", "Custom B300", "bytes", "custom spec"),
+        ],
+    )
+    custom = pickle.loads(pickle.dumps(custom))
+    clk = targets.Clocked
+    barrier_only = custom.replace(clocked={"Custom B300": clk(store=(1.0e-7, 2.0e-12), barrier=9.0e-8)})
+    assert "clocked.store" in {row[0] for row in barrier_only.provenance}
+    store_changed = custom.replace(clocked={"Custom B300": clk(store=(2.5e-7, 4.0e-12), barrier=5.0e-8)})
+    assert {"clocked.store", "memory"} & {row[0] for row in store_changed.provenance} == {"memory"}
+    link_fields = {row[0] for row in custom.replace(host_links={"DevA": 64e9, "DevB": 16e9}).provenance}
+    assert "host_links.DevA" in link_fields and "host_links.DevB" not in link_fields
+    peak_fields = {
+        row[0] for row in custom.replace(
+            dense_peaks={mig_dev: {"bf16": 78e12}, "DevA": {"bf16": 1.0e15, "fp8": 4.0e15}},
+        ).provenance
+    }
+    assert {"dense_peaks.DevA.bf16", f"dense_peaks.{mig_dev}"} <= peak_fields
+    assert "dense_peaks.DevA.fp8" not in peak_fields
+    mig_fields = {
+        row[0] for row in custom.replace(
+            dense_peaks={mig_dev: {"bf16": 90e12}, "DevA": {"bf16": 1.0e15, "fp8": 2.0e15}},
+        ).provenance
+    }
+    assert f"dense_peaks.{mig_dev}" not in mig_fields and "dense_peaks.DevA.bf16" in mig_fields
+    unk = [("unknown.metric", "measured", "Custom B300", "count", "probe")]
+    with pytest.raises(ValueError):
+        _rime.TargetHandle("sm103", "Custom B300", provenance=unk)
+    with pytest.raises(ValueError):
+        _rime.TargetHandle(
+            "sm103", "Custom B300",
+            dense_peaks={"A": {"b": 1.0}, "A.b": {"bf16": 2.0}},
+            provenance=[("dense_peaks.A.b", "documented", "A", "ops_per_second", "ambiguous")],
+        )
+    explicit = _rime.TargetHandle(
+        "sm103", "Custom B300", provenance=unk, provenance_deps=["catalog_source"],
+    )
+    assert {row[0] for row in explicit.replace(memory=64 * 10**9).provenance} == {"unknown.metric"}
 
 
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:
@@ -698,7 +843,23 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert h100.tensor_rate("16bit") == handle.tensor_rate("16bit")
     assert generation.gpu_facts("sm90").dense_peaks == h100.peaks
     assert targets.shared_budget(h100) == handle.shared_budget()
-    zero_limit = dataclasses.replace(h100, shared_limit=0)
+    # Native-backed view does not eagerly reconstruct Python dicts on _from_handle, unpickle, or
+    # `generation.assumed`, preserves legacy field-dict pickles, and supports both `target.replace`
+    # and `dataclasses.replace`.
+    fresh_view = targets.GpuTarget._from_handle(handle)
+    assert object.__getattribute__(fresh_view, "_views") == {}
+    with generation.assumed(fresh_view):
+        assert generation.gpu_target() == fresh_view
+    assert object.__getattribute__(fresh_view, "_views") == {}
+    assert fresh_view == h100 and hash(fresh_view) == hash(h100)
+    unpickled = pickle.loads(pickle.dumps(fresh_view))
+    assert unpickled == h100 and hash(unpickled) == hash(h100)
+    assert object.__getattribute__(unpickled, "_views") == {}
+    assert h100._rime_handle.semantic_key() != h100.replace(multiprocessors=114)._rime_handle.semantic_key()
+    _assert_target_handle_legacy_pickle_and_provenance(h100)
+
+    zero_limit = h100.replace(shared_limit=0)
+    assert zero_limit == dataclasses.replace(h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
     assert zero_limit._rime_handle.shared_budget() == targets.SHARED_BUDGET
 

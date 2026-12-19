@@ -1331,11 +1331,25 @@ def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
 
 
 def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:
-    """`table`'s rows at `index` (`jnp.take` on its first axis), placed as `index` is where an Explicit
-    axis splits it: a replicated table read by each device's own indices, as a schedule's is by each
-    example's time (`dew.objectives.base.Step.sample`)."""
-    placed = explicit_spec(jnp.asarray(index), table.ndim - 1)
-    return jnp.take(table, index, axis=0) if placed is None else table.at[index].get(out_sharding=placed)
+    """`table`'s rows at `index` (`jnp.take` on its first axis), composing disjoint Explicit placements
+    from `index` on the leading axes and `table`'s trailing axes on the payload dimensions, which JAX's
+    gather does not infer."""
+    ids = jnp.asarray(index)
+    ids_placed = explicit_spec(ids)
+    table_placed = explicit_spec(table)
+    if ids_placed is None and table_placed is None:
+        return jnp.take(table, index, axis=0)
+    if ids_placed is not None:
+        mesh, lead = ids_placed.mesh, tuple(ids_placed.spec)
+    else:
+        assert table_placed is not None
+        mesh, lead = table_placed.mesh, (None,) * ids.ndim
+    used = spec_axes(jax.sharding.PartitionSpec(*lead))
+    tail = (jax.sharding.PartitionSpec(*(None,) * (table.ndim - 1)) if table_placed is None
+            else kept_axes(jax.sharding.PartitionSpec(*tuple(table_placed.spec)[1:]),
+                           lambda axis: axis not in used))
+    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*lead, *tail))
+    return table.at[index].get(out_sharding=placed)
 
 
 def rows_read(table: jax.Array, index: tuple[jax.Array, ...]) -> jax.Array:
@@ -1368,6 +1382,38 @@ def rows_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     return jax.sharding.NamedSharding(placed.mesh, rows)
 
 
+def placed_on_mesh(array, names: LogicalAxes, *,
+                   apart: Collection[str] = ()) -> jax.sharding.PartitionSpec:
+    """Place `array`'s leading `len(names)` dimensions by keeping each dimension's typed Explicit axes
+    (excluding `apart`) and appending Auto axes from `logical_spec(names, ...)` that are outside `apart`
+    and unused on any dimension and divide what the Explicit axes leave of that dimension."""
+    mesh = jax.sharding.get_abstract_mesh()
+    lead = len(names)
+    placed = explicit_placement(jax.typeof(array))
+    kept = () if placed is None else tuple(kept_axes(placed.spec, lambda axis: axis not in apart))
+    used = set(apart) | spec_axes(jax.sharding.PartitionSpec(*kept))
+    stated = (*kept, *(None,) * lead)[:lead]
+    laid = (*logical_spec(names, array.shape[:lead]), *(None,) * lead)[:lead]
+
+    def joined(explicit_entry, logical_entry, size: int):
+        explicit, logical = mesh_axes(explicit_entry), mesh_axes(logical_entry)
+        room, fits = size // math.prod(mesh.shape[axis] for axis in explicit), []
+        for axis in logical:
+            if axis in mesh.auto_axes and axis not in used and room % mesh.shape[axis] == 0:
+                fits.append(axis)
+                used.add(axis)
+                room //= mesh.shape[axis]
+        if [axis for axis in logical if axis in explicit] == list(explicit):
+            axes = tuple(axis for axis in logical if axis in explicit or axis in fits)
+        else:
+            axes = explicit + tuple(fits)
+        return None if not axes else axes[0] if len(axes) == 1 else axes
+
+    return jax.sharding.PartitionSpec(*(
+        joined(each, logical, size)
+        for each, logical, size in zip(stated, laid, array.shape[:lead], strict=True)))
+
+
 def rows_on_mesh(array) -> jax.sharding.PartitionSpec:
     """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two (a
     selection's or scores' `[B, Q, T]` batch and queries, an indexer's query heads' `[B, Q, H, D]`, a `[R,
@@ -1380,27 +1426,7 @@ def rows_on_mesh(array) -> jax.sharding.PartitionSpec:
     replicated past their batch). A projection's rows (`projections.rows_split`) and a selection's
     (`sparse_selection`) split alike."""
     lead = min(array.ndim - 1, 2)
-    mesh = jax.sharding.get_abstract_mesh()
-    placed = explicit_placement(jax.typeof(array))
-    stated = (*(() if placed is None else placed.spec), *(None,) * lead)[:lead]
-    laid = (*logical_spec(RESIDUAL[:lead], array.shape[:lead]), *(None,) * lead)[:lead]
-
-    def joined(explicit, logical, size: int):
-        explicit, logical = mesh_axes(explicit), mesh_axes(logical)
-        room, fits = size // math.prod(mesh.shape[axis] for axis in explicit), []
-        for axis in logical:
-            if axis in mesh.auto_axes and axis not in explicit and room % mesh.shape[axis] == 0:
-                fits.append(axis)
-                room //= mesh.shape[axis]
-        if [axis for axis in logical if axis in explicit] == list(explicit):
-            axes = tuple(axis for axis in logical if axis in explicit or axis in fits)
-        else:
-            axes = explicit + tuple(fits)
-        return None if not axes else axes[0] if len(axes) == 1 else axes
-
-    return jax.sharding.PartitionSpec(*(joined(each, logical, size)
-                                        for each, logical, size in zip(stated, laid, array.shape[:lead],
-                                                                       strict=True)))
+    return placed_on_mesh(array, RESIDUAL[:lead])
 
 
 def whole_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:

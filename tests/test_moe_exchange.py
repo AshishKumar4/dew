@@ -527,18 +527,19 @@ def _hlo_exchange_programs(seen) -> list[tuple[str, set[str]]]:
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("family", ["expert_mlp", "gpt_oss", "value_experts"])
+@pytest.mark.parametrize("family", ["expert_mlp", "gpt_oss", "value_experts",
+                                    "value_experts_fp32_residual"])
 def test_an_expert_layer_moves_its_rows_wired_in_a_draw_alone(family):
     """Public generation (`sampling.generate`), serving prefill/decode (`Server`), and cache-writing training
-    on a 4-way expert mesh under BF16 MXFP8 across all three MoE families (`ExpertMLP`, GPT-OSS `GptOssMLP`,
-    and MoVA `ValueExperts`): generation and serving emit encoded `u8` expert exchanges for eligible banks
-    (and stay plain for ineligible banks), while cache-writing training moves plain rows with gradients
-    matching an unwired global dispatch."""
+    on a 4-way expert mesh under BF16 MXFP8 across MoE families (`ExpertMLP`, GPT-OSS `GptOssMLP`, and MoVA
+    `ValueExperts`, including `residual_in_fp32=True, pre_norms=False`): generation and serving emit encoded
+    `u8` expert exchanges for eligible banks (rounding FP32 residuals to BF16 before encoding on the sender
+    and matching unwired `global` dispatch), stay plain for ineligible banks, and keep plain FP32/BF16 rows
+    in cache-writing training with gradients matching an unwired dispatch."""
     from flax import linen as nn
 
     from dew.inference import TextGeneration
     from dew.inference.loading import place
-    from dew.inference.serving import Server
     from dew.mesh import DEFAULT_RULES
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import Mixture
@@ -546,8 +547,7 @@ def test_an_expert_layer_moves_its_rows_wired_in_a_draw_alone(family):
     from dew.nn.kernels.lowered import read_operations, typed
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
     from dew.nn.value_experts import ValueExperts
-    from dew.sampling import Sampling, generate
-    from dew.telemetry.compiles import Compiles
+    from dew.sampling import Sampling
     from dew.training import Layout
 
     mesh = MeshSpec(expert=4).build(jax.devices()[:4])
@@ -561,9 +561,12 @@ def test_an_expert_layer_moves_its_rows_wired_in_a_draw_alone(family):
         mlp_features = 128
         if family == "gpt_oss":
             extra["mlp"] = "swigluoai"
-        elif family == "value_experts":
+        elif family in ("value_experts", "value_experts_fp32_residual"):
             extra["value_experts"] = ValueExperts(experts=4, top_k=2)
             mlp_features = 48
+            if family == "value_experts_fp32_residual":
+                extra["residual_in_fp32"] = True
+                extra["pre_norms"] = False
         return CausalTransformer(
             vocab_size=32, emb_features=emb_features, num_layers=1, num_heads=4, num_kv_heads=4,
             head_dim=32, mlp_features=mlp_features, max_seq_len=16, dtype="bfloat16",
@@ -606,32 +609,120 @@ def test_an_expert_layer_moves_its_rows_wired_in_a_draw_alone(family):
             np.testing.assert_array_equal(np.asarray(one), np.asarray(other),
                                           err_msg=f"{family}:{jax.tree_util.keystr(path)}")
 
-        with Compiles(None) as gen_compiles:
-            drawn = generate(model, placed_params, prompts, 3, key=jax.random.key(0), sampling=greedy)
-        gen_progs = _hlo_exchange_programs(gen_compiles)
-        assert gen_progs and all("u8" in dtypes for _, dtypes in gen_progs), (family, gen_progs)
+        _check_wired_draws(family, model, make_model, placed, placed_params, prompts, greedy, mesh, layout)
 
-        with Compiles(None) as init_compiles:
-            server = Server.from_task(placed, slots=4, capacity=16)
-        tickets = [server.submit(np.asarray(row), 3, key=0) for row in prompts]
-        with Compiles(None) as admit_compiles:
-            server.step()
-        with Compiles(None) as decode_compiles:
-            server.run()
-        admit_progs = _hlo_exchange_programs(admit_compiles)
-        steady_progs = _hlo_exchange_programs(init_compiles) + _hlo_exchange_programs(decode_compiles)
-        assert admit_progs and all("u8" in dtypes for _, dtypes in admit_progs), (family, admit_progs)
-        assert steady_progs and all("u8" in dtypes for _, dtypes in steady_progs), (family, steady_progs)
-        served_tokens = np.stack([t.result().host().tokens[0] for t in tickets])
-        np.testing.assert_array_equal(served_tokens, np.asarray(drawn.host().tokens), err_msg=family)
 
-        if family == "gpt_oss":
-            plain_model = make_model(dispatch="exchange", emb_features=48)
-            plain_params = place(jax.jit(plain_model.init)(jax.random.key(1), prompts), mesh, layout)
-            with Compiles(None) as plain_compiles:
-                generate(plain_model, plain_params, prompts, 2, key=jax.random.key(0), sampling=greedy)
-            plain_progs = _hlo_exchange_programs(plain_compiles)
-            assert plain_progs and all("u8" not in dtypes for _, dtypes in plain_progs), plain_progs
+def _check_wired_draws(family: str, model, make_model, placed, placed_params, prompts, greedy, mesh,
+                       layout) -> None:
+    """Verify `sampling.generate` and `Server` prefill/decode emit `u8` exchanges, check FP32-residual
+    wired parity against unwired `global` dispatch, and confirm ineligible banks stay plain."""
+    from dew.inference.loading import place
+    from dew.inference.serving import Server
+    from dew.nn.moe import inference_exchanges
+    from dew.sampling import generate
+    from dew.telemetry.compiles import Compiles
+
+    with Compiles(None) as gen_compiles:
+        drawn = generate(model, placed_params, prompts, 3, key=jax.random.key(0), sampling=greedy)
+    gen_progs = _hlo_exchange_programs(gen_compiles)
+    assert gen_progs and all("u8" in dtypes for _, dtypes in gen_progs), (family, gen_progs)
+
+    with Compiles(None) as init_compiles:
+        server = Server.from_task(placed, slots=4, capacity=16)
+    tickets = [server.submit(np.asarray(row), 3, key=0) for row in prompts]
+    with Compiles(None) as admit_compiles:
+        server.step()
+    with Compiles(None) as decode_compiles:
+        server.run()
+    admit_progs = _hlo_exchange_programs(admit_compiles)
+    steady_progs = _hlo_exchange_programs(init_compiles) + _hlo_exchange_programs(decode_compiles)
+    assert admit_progs and all("u8" in dtypes for _, dtypes in admit_progs), (family, admit_progs)
+    assert steady_progs and all("u8" in dtypes for _, dtypes in steady_progs), (family, steady_progs)
+    served_tokens = np.stack([t.result().host().tokens[0] for t in tickets])
+    np.testing.assert_array_equal(served_tokens, np.asarray(drawn.host().tokens), err_msg=family)
+    if family == "value_experts_fp32_residual":
+        with inference_exchanges():
+            wired_logits = jax.jit(lambda p, x: model.apply(p, x, decode=False))(placed_params, prompts)
+        unwired_logits = jax.jit(lambda p, x: model.apply(p, x, decode=False))(placed_params, prompts)
+        np.testing.assert_array_equal(np.asarray(wired_logits), np.asarray(unwired_logits), err_msg=family)
+        _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, prompts, mesh)
+    if family == "gpt_oss":
+        plain_model = make_model(dispatch="exchange", emb_features=48)
+        plain_params = place(jax.jit(plain_model.init)(jax.random.key(1), prompts), mesh, layout)
+        with Compiles(None) as plain_compiles:
+            generate(plain_model, plain_params, prompts, 2, key=jax.random.key(0), sampling=greedy)
+        plain_progs = _hlo_exchange_programs(plain_compiles)
+        assert plain_progs and all("u8" not in dtypes for _, dtypes in plain_progs), plain_progs
+
+
+def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, prompts, cpu_mesh) -> None:
+    """Verify compiled 4x B300 (`sm103`) HLO for the FP32-residual MoVA model switches its `ragged-all-to-all`
+    from `f32` to `u8` without inflating temp bytes, and that explicit `wire='mxfp8'` with `wire_dtype=None`
+    preserves FP32 row quantization even when `output_dtype=bfloat16`."""
+    import contextlib
+
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.expert_exchange import wire_decoded, wired_rows
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.moe import expert_dispatch, inference_exchanges
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    b300 = MeshSpec(expert=4).build(compile_only_gpus("sm103", 4))
+
+    def on_b300(leaf):
+        spec = leaf.sharding.spec if hasattr(leaf, "sharding") else P()
+        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(b300, spec))
+
+    param_specs = jax.tree.map(on_b300, placed_params)
+    prompt_spec = jax.ShapeDtypeStruct(prompts.shape, prompts.dtype, sharding=NamedSharding(b300, P()))
+
+    def compile_ragged(*, wired: bool):
+        ctx = inference_exchanges() if wired else contextlib.nullcontext()
+        with compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx:
+            exe = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
+                param_specs, prompt_spec).lower().compile()
+        ragged = [inst.element for inst in hlo_instructions(exe).values()
+                  if inst.op == "ragged-all-to-all" and inst.element]
+        return ragged.count("f32"), ragged.count("u8"), exe.memory_analysis().temp_size_in_bytes
+
+    plain_f32, plain_u8, plain_temp = compile_ragged(wired=False)
+    wired_f32, wired_u8, wired_temp = compile_ragged(wired=True)
+    # The fixture keeps the width-48 ExpertMLP unwired (sending FP32), so wiring RoutedValues replaces
+    # its FP32 activation ragged-all-to-all with a u8 send while leaving ExpertMLP's f32 sends intact.
+    assert plain_u8 == 0 and wired_u8 >= 1, (plain_f32, plain_u8, wired_f32, wired_u8)
+    assert wired_f32 < plain_f32, (plain_f32, plain_u8, wired_f32, wired_u8)
+    assert wired_temp <= plain_temp, (wired_temp, plain_temp)
+
+    # Explicit `wire='mxfp8'` with `output_dtype=bfloat16` and `wire_dtype=None` keeps FP32 row quantization:
+    # at block max 448.0 (unit MXFP8 scale), 1.0625 + 2**-10 rounds to 1.125 in FP32 vs 1.0 via BF16 tie.
+    x_fp32 = (jnp.zeros((4, 32), jnp.float32)
+              .at[:, 0].set(np.float32(1.0625 + 2.0 ** -10))
+              .at[:, 1].set(np.float32(448.0)))
+    indices = jnp.zeros((4, 1), jnp.int32)
+    bank = jnp.ones((4, 32, 32), jnp.bfloat16)
+
+    def identity_project(rows, _sizes, _ids, _params):
+        return rows.astype(jnp.bfloat16), ()
+
+    def run_explicit(wire_dtype):
+        with jax.set_mesh(cpu_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            return jax.jit(lambda x, i, b: expert_dispatch(
+                identity_project, x, i, (b,), (("exp", "embed", "mlp"),), num_experts=4,
+                dispatch="exchange", output_dtype=jnp.bfloat16, wire="mxfp8",
+                wire_dtype=wire_dtype)[0])(x_fp32, indices, bank)
+
+    fp32_out = run_explicit(None)[:, 0, :]
+    bf16_out = run_explicit(jnp.bfloat16)[:, 0, :]
+    expect_fp32 = wire_decoded("mxfp8", wired_rows("mxfp8", x_fp32).payload, 32, jnp.bfloat16)
+    expect_bf16 = wire_decoded("mxfp8", wired_rows("mxfp8", x_fp32.astype(jnp.bfloat16)).payload,
+                               32, jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(fp32_out), np.asarray(expect_fp32))
+    np.testing.assert_array_equal(np.asarray(bf16_out), np.asarray(expect_bf16))
+    assert not np.array_equal(np.asarray(fp32_out), np.asarray(bf16_out))
 
 
 @pytest.mark.mesh(devices=4)

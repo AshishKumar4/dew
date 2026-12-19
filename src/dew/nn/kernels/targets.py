@@ -109,102 +109,182 @@ def _frozen(value):
     return value
 
 
-@dataclasses.dataclass(frozen=True)
+_NATIVE_SCALAR_FIELDS = frozenset({
+    "generation",
+    "device_kind",
+    "shared_limit",
+    "aliases",
+    "multiprocessors",
+    "clock_hz",
+    "memory_bandwidth",
+    "memory",
+    "l2_bytes",
+    "l2_partitions",
+    "int8_triton_gemm",
+    "triton_gemm_fusions",
+    "dot_merger",
+    "vmem_rate",
+    "compile_topology",
+})
+
+
+@dataclasses.dataclass(frozen=True, init=False, eq=False, repr=False)
 class GpuTarget:
-    """One generation's device prefixes, peaks, block memory, and measured deployment telemetry."""
+    """Native-backed view over Rust `rime_facts::TargetHandle` (zero eager Python field copies,
+    single override path via `replace`, single serialization path via `TargetHandle`)."""
+
+    __slots__ = ("_native_target", "_views")
 
     generation: str
     device_kind: str
-    shared_limit: int | None = None
-    dense_peaks: Mapping[str, Mapping[str, float]] = dataclasses.field(default_factory=dict, hash=False)
-    aliases: tuple[str, ...] = ()
-    multiprocessors: int | None = None
-    clock_hz: float | None = None
-    memory_bandwidth: float | None = None
-    memory: int | None = None
-    l2_bytes: int | None = None
-    l2_partitions: int | None = None
+    shared_limit: int | None = dataclasses.field(default_factory=lambda: None)
+    dense_peaks: Mapping[str, Mapping[str, float]] = dataclasses.field(
+        default_factory=dict, hash=False
+    )
+    aliases: tuple[str, ...] = dataclasses.field(default_factory=tuple)
+    multiprocessors: int | None = dataclasses.field(default_factory=lambda: None)
+    clock_hz: float | None = dataclasses.field(default_factory=lambda: None)
+    memory_bandwidth: float | None = dataclasses.field(default_factory=lambda: None)
+    memory: int | None = dataclasses.field(default_factory=lambda: None)
+    l2_bytes: int | None = dataclasses.field(default_factory=lambda: None)
+    l2_partitions: int | None = dataclasses.field(default_factory=lambda: None)
     measured: Mapping[str, Measured] = dataclasses.field(default_factory=dict, hash=False)
     clocked: Mapping[str, Clocked] = dataclasses.field(default_factory=dict, hash=False)
-    int8_triton_gemm: bool = False
-    triton_gemm_fusions: bool = True
-    dot_merger: bool = False
-    vmem_rate: float | None = None
-    compile_topology: str | None = None
+    int8_triton_gemm: bool = dataclasses.field(default_factory=lambda: False)
+    triton_gemm_fusions: bool = dataclasses.field(default_factory=lambda: True)
+    dot_merger: bool = dataclasses.field(default_factory=lambda: False)
+    vmem_rate: float | None = dataclasses.field(default_factory=lambda: None)
+    compile_topology: str | None = dataclasses.field(default_factory=lambda: None)
     host_links: Mapping[str, float] = dataclasses.field(kw_only=True, hash=False)
-    clocks: Clocked = dataclasses.field(init=False, repr=False, compare=False, hash=False, default=UNCLOCKED)
+    clocks: Clocked = dataclasses.field(
+        init=False, repr=False, compare=False, hash=False, default_factory=lambda: UNCLOCKED
+    )
+
+    def __init__(
+        self,
+        generation: str,
+        device_kind: str,
+        shared_limit: int | None = None,
+        dense_peaks: Mapping[str, Mapping[str, float]] | None = None,
+        aliases: tuple[str, ...] = (),
+        multiprocessors: int | None = None,
+        clock_hz: float | None = None,
+        memory_bandwidth: float | None = None,
+        memory: int | None = None,
+        l2_bytes: int | None = None,
+        l2_partitions: int | None = None,
+        measured: Mapping[str, Measured] | None = None,
+        clocked: Mapping[str, Clocked] | None = None,
+        int8_triton_gemm: bool = False,
+        triton_gemm_fusions: bool = True,
+        dot_merger: bool = False,
+        vmem_rate: float | None = None,
+        compile_topology: str | None = None,
+        *,
+        host_links: Mapping[str, float],
+    ) -> None:
+        handle = _facts.TargetHandle(
+            generation,
+            device_kind,
+            shared_limit,
+            dense_peaks or None,
+            list(aliases),
+            multiprocessors,
+            clock_hz,
+            memory_bandwidth,
+            memory,
+            l2_bytes,
+            l2_partitions,
+            measured,
+            clocked,
+            int8_triton_gemm,
+            triton_gemm_fusions,
+            dot_merger,
+            vmem_rate,
+            compile_topology,
+            host_links,
+        )
+        object.__setattr__(self, "_native_target", handle)
+        object.__setattr__(self, "_views", {})
 
     @classmethod
     def _from_handle(cls, handle: _facts.TargetHandle) -> GpuTarget:
         made = object.__new__(cls)
         object.__setattr__(made, "_native_target", handle)
-        object.__setattr__(made, "generation", handle.generation)
-        object.__setattr__(made, "device_kind", handle.device_kind)
-        object.__setattr__(made, "shared_limit", handle.shared_limit)
-        object.__setattr__(made, "dense_peaks", _frozen(handle.dense_peaks))
-        object.__setattr__(made, "aliases", handle.aliases)
-        object.__setattr__(made, "multiprocessors", handle.multiprocessors)
-        object.__setattr__(made, "clock_hz", handle.clock_hz)
-        object.__setattr__(made, "memory_bandwidth", handle.memory_bandwidth)
-        object.__setattr__(made, "memory", handle.memory)
-        object.__setattr__(made, "l2_bytes", handle.l2_bytes)
-        object.__setattr__(made, "l2_partitions", handle.l2_partitions)
-        object.__setattr__(
-            made, "measured", _frozen({k: Measured(**v) for k, v in handle.measured.items()})
-        )
-        object.__setattr__(
-            made, "clocked", _frozen({k: Clocked(**v) for k, v in handle.clocked.items()})
-        )
-        object.__setattr__(made, "int8_triton_gemm", handle.int8_triton_gemm)
-        object.__setattr__(made, "triton_gemm_fusions", handle.triton_gemm_fusions)
-        object.__setattr__(made, "dot_merger", handle.dot_merger)
-        object.__setattr__(made, "vmem_rate", handle.vmem_rate)
-        object.__setattr__(made, "compile_topology", handle.compile_topology)
-        object.__setattr__(made, "host_links", _frozen(handle.host_links))
-        object.__setattr__(made, "clocks", Clocked(**handle.clocks()))
+        object.__setattr__(made, "_views", {})
         return made
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "dense_peaks", _frozen(self.dense_peaks))
-        object.__setattr__(self, "measured", _frozen(self.measured))
-        object.__setattr__(self, "clocked", _frozen(self.clocked))
-        object.__setattr__(self, "host_links", _frozen(self.host_links))
-        object.__setattr__(self, "clocks", Clocked(**self._rime_handle.clocks()))
+    def replace(self, **changes) -> GpuTarget:
+        return GpuTarget._from_handle(self._native_target.replace(**changes))
 
-    def __getstate__(self) -> dict:
-        return {k: v for k, v in self.__dict__.items() if k != "_native_target"}
+    __replace__ = replace
+
+    def __getattr__(self, name: str):
+        handle: _facts.TargetHandle = object.__getattribute__(self, "_native_target")
+        if name in _NATIVE_SCALAR_FIELDS:
+            return getattr(handle, name)
+        views: dict[str, object] = object.__getattribute__(self, "_views")
+        if name in views:
+            return views[name]
+        if name == "dense_peaks":
+            views[name] = _frozen(handle.dense_peaks)
+        elif name == "measured":
+            views[name] = _frozen({k: Measured(**v) for k, v in handle.measured.items()})
+        elif name == "clocked":
+            views[name] = _frozen({k: Clocked(**v) for k, v in handle.clocked.items()})
+        elif name == "host_links":
+            views[name] = _frozen(handle.host_links)
+        elif name == "clocks":
+            views[name] = Clocked(**handle.clocks())
+        else:
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        return views[name]
+
+    def __reduce__(self) -> tuple:
+        return (GpuTarget._from_handle, (self._native_target,))
 
     def __setstate__(self, state: dict) -> None:
-        self.__dict__.update(state)
+        if "_native_target" in state:
+            handle = state["_native_target"]
+        else:
+            handle = _facts.TargetHandle(
+                state["generation"],
+                state["device_kind"],
+                state.get("shared_limit"),
+                state.get("dense_peaks") or None,
+                list(state.get("aliases", ())),
+                state.get("multiprocessors"),
+                state.get("clock_hz"),
+                state.get("memory_bandwidth"),
+                state.get("memory"),
+                state.get("l2_bytes"),
+                state.get("l2_partitions"),
+                state.get("measured") or None,
+                state.get("clocked") or None,
+                state.get("int8_triton_gemm", False),
+                state.get("triton_gemm_fusions", True),
+                state.get("dot_merger", False),
+                state.get("vmem_rate"),
+                state.get("compile_topology"),
+                state.get("host_links") or None,
+            )
+        object.__setattr__(self, "_native_target", handle)
+        object.__setattr__(self, "_views", {})
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, GpuTarget):
+            return NotImplemented
+        return self._native_target == other._native_target
+
+    def __hash__(self) -> int:
+        return hash(self._native_target)
+
+    def __repr__(self) -> str:
+        return f"GpuTarget({self.generation!r}, {self.device_kind!r})"
 
     @property
     def _rime_handle(self) -> _facts.TargetHandle:
-        held = self.__dict__.get("_native_target")
-        if held is not None:
-            return held
-        handle = _facts.TargetHandle(
-            self.generation,
-            self.device_kind,
-            self.shared_limit,
-            {k: dict(v) for k, v in self.dense_peaks.items()},
-            list(self.aliases),
-            self.multiprocessors,
-            self.clock_hz,
-            self.memory_bandwidth,
-            self.memory,
-            self.l2_bytes,
-            self.l2_partitions,
-            self.measured,
-            self.clocked,
-            self.int8_triton_gemm,
-            self.triton_gemm_fusions,
-            self.dot_merger,
-            self.vmem_rate,
-            self.compile_topology,
-            dict(self.host_links),
-        )
-        object.__setattr__(self, "_native_target", handle)
-        return handle
+        return self._native_target
 
     @property
     def architecture(self) -> Architecture:

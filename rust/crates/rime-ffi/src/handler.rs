@@ -303,14 +303,11 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         Err(msg) => return unsafe { make_error(api, XLA_FFI_ERR_INVALID_ARGUMENT, &msg) },
     };
 
-    // Resolve and cryptographically re-verify image BEFORE any kernel launch can occur.
+    // Resolve immutable registry entry verified at install/load, then verify descriptor binding.
     let image = match registry::get_verified(&desc.image_digest) {
         Ok(img) => img,
         Err(err) => return unsafe { make_error(api, XLA_FFI_ERR_NOT_FOUND, &err.to_string()) },
     };
-    if let Err(err) = image.verify() {
-        return unsafe { make_error(api, XLA_FFI_ERR_DATA_LOSS, &err.to_string()) };
-    }
     if image.record.target_sm != desc.target_sm {
         let msg = format!(
             "target mismatch: launch descriptor expects {}, verified image is {}",
@@ -510,15 +507,6 @@ unsafe fn extract_gemm_buffers_and_meta(
         ));
     }
 
-    // Grid-stride leaf covers arbitrary 64-bit `(m, n)` from any legal non-zero 16x16 grid.
-    let _ = validate_launch_dims(&state.desc)?;
-    if state.desc.block != [GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1] {
-        return Err(format!(
-            "GEMM leaf requires block [{GEMM_LEAF_TILE}, {GEMM_LEAF_TILE}, 1], got {:?}",
-            state.desc.block
-        ));
-    }
-
     if donate {
         if n_args < 3 {
             return Err("in-place accumulate flag set without donated C operand".into());
@@ -547,7 +535,7 @@ unsafe fn extract_gemm_buffers_and_meta(
         ldb,
         ldc,
         flags: state.desc.flags,
-        _pad: 0,
+        _pad: [0; 3],
     };
 
     Ok((buf_a.data, buf_b.data, buf_c.data, meta))
@@ -1259,6 +1247,16 @@ mod tests {
             unsafe { extract_gemm_buffers_and_meta(&mut frame, &skinny_state) }.unwrap();
         assert_eq!(meta.m, 1_048_561);
         assert_eq!(meta.n, 1);
+        // Every byte of the 64-byte HostValue passed by value to CUDA EXECUTE/RECORD must be
+        // initialized (Miri flags reading uninitialized tail padding as UB).
+        let raw_meta = unsafe {
+            std::slice::from_raw_parts(
+                (&meta as *const GemmLeafMeta).cast::<u8>(),
+                std::mem::size_of::<GemmLeafMeta>(),
+            )
+        };
+        assert_eq!(raw_meta.len(), 64);
+        assert_eq!(&raw_meta[52..64], &[0u8; 12]);
 
         // Exceeding CUDA limits, signed i32 grid.x, or grid.z > 1 on the 2D leaf MUST be rejected.
         for bad_grid in [

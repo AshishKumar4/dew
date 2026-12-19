@@ -158,12 +158,9 @@ def stated_context(context: tuple) -> str | None:
 
 @functools.lru_cache(maxsize=32)
 def _target(target: targets.GpuTarget) -> str:
-    """`target` as a price's key holds it: every field, as the derivations' context states a target
-    (`setting.context`, `cost.pricing_key`), its rates a function of them and of the code the seal names
-    (`_key`). A hand-kept inventory of its fields drifted from them: it left out `l2_partitions`, which the
-    GEMM template's derived depth reads (`templates.gemm.pricing`), so a price kept for one partitioning was
-    read for another."""
-    return _data(target)
+    """`target` as a price's key holds it: every semantic field, hashed canonically in Rust so
+    neither field drift nor eager Python view materialization can occur."""
+    return target._rime_handle.semantic_key()
 
 
 def _data(value) -> str:

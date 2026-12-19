@@ -340,19 +340,23 @@ def test_a_decoder_dense_projections_rows_cotangents_consumers_run_in_its_input_
                    for held in fences), fences
 
 
-@pytest.mark.parametrize("split", [pytest.param(("data",), marks=pytest.mark.mesh(devices=2)),
-                                   pytest.param(("data", "sequence"), marks=pytest.mark.mesh(devices=4))],
-                         ids=["one map", "a map within a map"])
+@pytest.mark.parametrize(("split", "explicit_replicated"), [
+    pytest.param(("data",), False, marks=pytest.mark.mesh(devices=2)),
+    pytest.param(("data", "sequence"), False, marks=pytest.mark.mesh(devices=4)),
+    pytest.param(("data",), True, marks=pytest.mark.mesh(devices=2)),
+], ids=["one map", "a map within a map", "Explicit replicated residual"])
 def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both_from_its_hooked_launch(
-        split):
+        split, explicit_replicated):
     """A bf16 product's pullback a manual mesh's map runs on each device's rows (`jax.shard_map`), the map
     returning its input gradient flat (`[rows, depth]`) beside its rows' view (`[batch, sequence, depth]`)
     whose consumers (a residual's contribution added, the sum scaled by its row's scale, narrowed) run as its
     launch's epilogue through the view (`algebra.hooked`), differentiated through its compile point
     (`dew.jit`) on an H100's launch interpreted: the hook stores the flat result too, which the map returns
-    from that store (`_Reached.stores_first`), both results bitwise the step as written (`jax.jit`); and so
+    from that store (`_Reached.stores_first`), both results bitwise the step as written (`jax.jit`); so
     within a map over another axis handing both results on as they are, the view and the store its inner
-    map's (each map splitting the rows by its own axis, the inner one merging its sides)."""
+    map's (each map splitting the rows by its own axis, the inner one merging its sides); and on an Explicit
+    data mesh where the outside residual and scale are replicated, `_held_call` places them via
+    `sharding.placed_for_map` for the map's newly manual axes without raising (row 17846)."""
     import dew
     from dew.nn.kernels import grouped_matmul, tuning
 
@@ -365,8 +369,9 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
                 jax.random.normal(keys[2], (batch * sequence, width), bf16),
                 jax.random.normal(keys[3], (batch, sequence, depth), bf16),
                 jax.random.normal(keys[4], (batch, sequence), f32))
+    axis_type = jax.sharding.AxisType.Explicit if explicit_replicated else jax.sharding.AxisType.Auto
     mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:devices]).reshape((2,) * len(split)), split,
-                             axis_types=(jax.sharding.AxisType.Auto,) * len(split))
+                             axis_types=(axis_type,) * len(split))
     whole = jax.sharding.PartitionSpec()
 
     def pulled(x, w, dy):
@@ -387,10 +392,13 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
         read = (viewed.astype(f32) + residual.astype(f32)) * scale[..., None]
         return read.astype(bf16), flat
 
-    # The weight whole on each device, every other operand split by its rows over the outer map's axis.
+    # The weight whole on each device (and, on Explicit, the outside residual and scale replicated); every
+    # other operand split by its rows over the outer map's axis.
     outer = jax.sharding.PartitionSpec(split[0])
-    placed = tuple(jax.device_put(each, jax.sharding.NamedSharding(mesh, whole if at == 1 else outer))
-                   for at, each in enumerate(operands))
+    replicated_at = {1, 3, 4} if explicit_replicated else {1}
+    placed = tuple(
+        jax.device_put(each, jax.sharding.NamedSharding(mesh, whole if at in replicated_at else outer))
+        for at, each in enumerate(operands))
     chosen = generation.chosen(grouped_matmul="mosaic")
     with generation.assumed("sm90", interpreted=True), chosen, jax.set_mesh(mesh):
         written = jax.jit(step)(*placed)
@@ -464,3 +472,344 @@ def test_a_gathered_products_fused_matrix_update_leaves_fenced_with_its_rows_cot
     fences = [op[2] for op in _operations(lowered) if op[0] == "stablehlo.optimization_barrier"]
     assert any(((tokens, depth), "bf16") in held and ((2, depth, width), "f32") in held
                for held in fences), fences
+
+
+def _sm103_tgmm_compiled(fn, operands: tuple):
+    """Compile `dew.jit(fn)` and `jax.jit(fn)` directly for `sm103` (keeping `dew.jit` top-level so
+    `LOWERED_AS_REWRITTEN` runs), verify zero spills on every Mosaic kernel, and return
+    `(dew_outputs, jax_outputs, dew_temp_bytes, jax_temp_bytes)` from compiled HLO."""
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.templates import assembled
+    from dew.telemetry.instrumentation import PALLAS, custom_call_kind, hlo_instructions
+
+    def pallas_outputs(executable) -> list[tuple[tuple[int, ...], str]]:
+        return [(shape, dtype) for inst in hlo_instructions(executable).values()
+                if inst.op == "custom-call" and custom_call_kind(inst.target) in PALLAS
+                for shape, dtype in zip(inst.shapes, inst.arrays, strict=True)]
+
+    b300 = jax.sharding.Mesh(compile_only_gpus("sm103", 1), ("data",))
+    sharded = jax.sharding.NamedSharding(b300, jax.sharding.PartitionSpec())
+    specs = tuple(jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=sharded) for arr in operands)
+    with compiling_for("sm103", b300), generation.chosen(grouped_matmul="mosaic"):
+        dew_exec = dew.jit(fn).trace(*specs).lower().compile()
+        jax_exec = jax.jit(fn).trace(*specs).lower().compile()
+    entries = assembled.carried_entries(assembled.executable_thunks(dew_exec))
+    assert entries and all(not binary.spills for binary, _ in entries), entries
+    return (pallas_outputs(dew_exec), pallas_outputs(jax_exec),
+            dew_exec.memory_analysis().temp_size_in_bytes, jax_exec.memory_analysis().temp_size_in_bytes)
+
+
+def test_a_paired_products_shared_matrix_casts_fuse_into_one_gradient_launch_and_never_one_alone():
+    """A gathered paired product (`gemm.gemm(paired=, gather=)`, an MoE gate/up projection) differentiated in
+    its rows and both `float32` master matrices through `dew.jit`: each matrix gradient's `bf16 -> f32` cast
+    (the longest shared side-free prefix before distinct per-matrix moment updates) fuses into the pair's one
+    `MosaicTgmm` launch (`hooked._hooked_together`, `ColumnLocal`, row 17770), storing `float32` directly and
+    leaving the distinct moment updates outside, bitwise `jax.jit`; where only one matrix has a consumer, the
+    pair is left unsplit with no hook epilogue."""
+    from kernel_compile import compiling_for
+    from test_lowering import _operations
+
+    import dew
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth, width, groups = 256, 128, 128, 2
+    sizes = np.array([128, 128], np.int32)
+    rng = np.random.default_rng(17770)
+    gather = jnp.asarray(rng.permutation(rows), jnp.int32)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    operands = (small((rows, depth), bf16), small((groups, depth, width), f32),
+                small((groups, depth, width), f32), small((rows, width), bf16), small((rows, width), bf16),
+                small((groups, depth, width), f32), small((groups, depth, width), f32))
+
+    def make_step(*, interpret: bool):
+        def step(x, gate, up, dy_gate, dy_up, m_gate, m_up):
+            _, pull = jax.vjp(lambda x, g, u: gemm.gemm(x, g.astype(bf16), sizes, paired=u.astype(bf16),
+                                                        gather=gather, out_dtype=bf16,
+                                                        out_dtypes=(bf16, bf16), interpret_on_cpu=interpret),
+                              x, gate, up)
+            dx, d_gate, d_up = pull((dy_gate, dy_up))
+            return dx, m_gate * 0.875 + d_gate * 0.125, m_up * 0.875 + d_up * 0.125
+
+        return step
+
+    step = make_step(interpret=True)
+
+    def make_one_cast(*, interpret: bool):
+        def one_cast(x, gate, up, dy_gate, dy_up):
+            _, pull = jax.vjp(lambda g, u: gemm.gemm(x, g, sizes, paired=u, gather=gather, out_dtype=bf16,
+                                                     out_dtypes=(bf16, bf16), interpret_on_cpu=interpret),
+                              gate, up)
+            d_gate, d_up = pull((dy_gate, dy_up))
+            return d_gate.astype(f32), d_up
+
+        return one_cast
+
+    one_cast_interp = make_one_cast(interpret=True)
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
+        bf16_ops = (operands[0], operands[1].astype(bf16), operands[2].astype(bf16), operands[3], operands[4])
+        with tuning.seen() as alone_launches:
+            alone_hooked = dew.jit(one_cast_interp)(*bf16_ops)
+        alone_written = jax.jit(one_cast_interp)(*bf16_ops)
+    tgmms = [launch.arguments.arguments for launch in launches
+             if isinstance(launch.op, grouped_matmul.MosaicTgmm)]
+    fused = [args for args in tgmms if args.get("beside") and args["hooks"].epilogue is not None]
+    assert fused, tgmms
+    assert all(str(jnp.dtype((args["hooks"].out_dtypes or (args["out_dtype"],))[0])) == "float32"
+               for args in fused), fused
+    for got, expected in zip(hooked, written, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    alone_tgmms = [launch.arguments.arguments for launch in alone_launches
+                   if isinstance(launch.op, grouped_matmul.MosaicTgmm)]
+    assert any(args.get("beside") and args["hooks"].epilogue is None for args in alone_tgmms), alone_tgmms
+    assert not any(args.get("beside") and args["hooks"].epilogue is not None
+                   for args in alone_tgmms), alone_tgmms
+    dew_outs, jax_outs, _, _ = _sm103_tgmm_compiled(make_step(interpret=False), operands)
+    assert dew_outs.count(((groups, depth, width), "f32")) == 2, dew_outs
+    assert ((groups, depth, width), "bf16") not in dew_outs, dew_outs
+    assert jax_outs.count(((groups, depth, width), "bf16")) == 2, jax_outs
+
+    b300 = jax.sharding.Mesh(compile_only_gpus("sm103", 1), ("data",))
+    alone_specs = tuple(jax.ShapeDtypeStruct(arr.shape, arr.dtype) for arr in bf16_ops)
+    with compiling_for("sm103", b300), generation.chosen(grouped_matmul="mosaic"):
+        alone_lowered = dew.jit(make_one_cast(interpret=False)).trace(*alone_specs).lower()
+    alone_calls = [call.name.split("__")[0] for call in kernel_calls(alone_lowered, unrun=True)
+                   if "tgmm" in call.name.lower()]
+    assert len(alone_calls) == 1, alone_calls
+    alone_converts = [op for op in _operations(alone_lowered) if op[0] == "stablehlo.convert"
+                      and any(shape == (groups, depth, width) for shape, _ in op[2])
+                      and any(dtype == "f32" for _, dtype in op[3])]
+    assert len(alone_converts) == 1, alone_converts
+    for got, expected in zip(alone_hooked, alone_written, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+
+@pytest.mark.mesh(devices=2)
+def test_side_by_side_unequal_width_matrix_consumers_fuse_via_column_local_and_respect_nonunit_psum():
+    """Unequal-width matrices side by side (`gemm.gemm(beside=)`, GQA widths 128/64/64) differentiated
+    through `dew.jit` on flat spans, wrapped calls (`_held_pullback`), and a `derivatives.formed_together`
+    fence: matching side-free entrywise chains (`bf16 -> f32`, literal scale) fuse into one `ColumnLocal`
+    `MosaicTgmm` launch storing `float32` (row 17770), bitwise `jax.jit` (and verified on `sm103` AOT without
+    residual `bf16 -> f32` weight casts); a 2-device `shard_map` `psum` over `bf16` gradients is never crossed
+    by an outer `float32` cast."""
+    from test_lowering import _operations
+
+    import dew
+    from dew.nn import derivatives
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth = 256, 128
+    rng = np.random.default_rng(17771)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    x = small((rows, depth), bf16)
+    wq, wk, wv = small((depth, 128), f32), small((depth, 64), f32), small((depth, 64), f32)
+    dq, dk, dv = small((rows, 128), bf16), small((rows, 64), bf16), small((rows, 64), bf16)
+
+    def make_flat_step(*, interpret: bool):
+        def flat_step(x, wq, wk, wv, dq, dk, dv):
+            def fwd(x, q, k, v):
+                x, (qb, kb, vb) = derivatives.formed_together(
+                    x, (q.astype(bf16), k.astype(bf16), v.astype(bf16)))
+                return gemm.gemm(x, qb, beside=(kb, vb), out_dtype=bf16, interpret_on_cpu=interpret)
+
+            _, pull = jax.vjp(fwd, x, wq, wk, wv)
+            dx, gq, gk, gv = pull((dq, dk, dv))
+            return dx, gq * 0.5, gk * 0.5, gv * 0.5
+
+        return flat_step
+
+    flat_step = make_flat_step(interpret=True)
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with tuning.seen() as launches:
+            hooked = dew.jit(flat_step)(x, wq, wk, wv, dq, dk, dv)
+        written = jax.jit(flat_step)(x, wq, wk, wv, dq, dk, dv)
+    fused = [launch.arguments.arguments for launch in launches
+             if isinstance(launch.op, grouped_matmul.MosaicTgmm)
+             and len(launch.arguments.arguments.get("beside") or ()) == 2
+             and launch.arguments.arguments["hooks"].epilogue is not None]
+    assert fused, launches
+    assert all(str(jnp.dtype((args["hooks"].out_dtypes or (args["out_dtype"],))[0])) == "float32"
+               for args in fused), fused
+    for got, expected in zip(hooked, written, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+    dew_outs, jax_outs, dew_temp, jax_temp = _sm103_tgmm_compiled(
+        make_flat_step(interpret=False), (x, wq, wk, wv, dq, dk, dv))
+    assert dew_outs.count(((1, depth, 128), "f32")) == 1 and dew_outs.count(((1, depth, 64), "f32")) == 2, (
+        dew_outs)
+    assert ((1, depth, 128), "bf16") not in dew_outs and ((1, depth, 64), "bf16") not in dew_outs, dew_outs
+    assert jax_outs.count(((1, depth, 128), "bf16")) == 1 and jax_outs.count(((1, depth, 64), "bf16")) == 2, (
+        jax_outs)
+    assert dew_temp <= jax_temp, (dew_temp, jax_temp)
+
+    # Unit-axis shard_map (`_held_pullback` + `_held_call`): outer bf16->f32 casts fuse across unit psum.
+    one = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("data",),
+                            axis_types=(jax.sharding.AxisType.Auto,))
+    whole, split = jax.sharding.PartitionSpec(), jax.sharding.PartitionSpec("data")
+
+    def mapped_fwd(x, q, k):
+        return gemm.gemm(x, q, beside=(k,), out_dtype=bf16, interpret_on_cpu=True)
+
+    def mapped_step(mapped):
+        def step(x, wq, wk, dq, dk):
+            _, pull = jax.vjp(lambda q, k: mapped(x, q.astype(bf16), k.astype(bf16)), wq, wk)
+            return pull((dq, dk))
+
+        return step
+
+    unit_map = jax.shard_map(mapped_fwd, mesh=one, in_specs=(split, whole, whole),
+                             out_specs=(split, split), axis_names={"data"})
+    unit_step = mapped_step(unit_map)
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with jax.set_mesh(one), tuning.seen() as unit_launches:
+            unit_hooked = dew.jit(unit_step)(x, wq, wk, dq, dk)
+        with jax.set_mesh(one):
+            unit_written = jax.jit(unit_step)(x, wq, wk, dq, dk)
+    unit_fused = [launch.arguments.arguments for launch in unit_launches
+                  if isinstance(launch.op, grouped_matmul.MosaicTgmm)
+                  and launch.arguments.arguments.get("beside")
+                  and launch.arguments.arguments["hooks"].epilogue is not None]
+    assert unit_fused, [(type(launch.op).__name__, bool(launch.arguments.arguments.get("beside")),
+                         launch.arguments.arguments["hooks"].epilogue is not None
+                         if "hooks" in launch.arguments.arguments else None) for launch in unit_launches]
+    for got, expected in zip(unit_hooked, unit_written, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+    # Non-unit 2-device shard_map psum in bf16 must NOT be crossed by an outer bf16->f32 cast.
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",),
+                             axis_types=(jax.sharding.AxisType.Auto,))
+    sharded = jax.shard_map(mapped_fwd, mesh=mesh, in_specs=(split, whole, whole),
+                            out_specs=(split, split), axis_names={"data"})
+    sharded_step = mapped_step(sharded)
+
+    x_s = jax.ShapeDtypeStruct(x.shape, bf16, sharding=jax.sharding.NamedSharding(mesh, split))
+    dq_s = jax.ShapeDtypeStruct(dq.shape, bf16, sharding=jax.sharding.NamedSharding(mesh, split))
+    dk_s = jax.ShapeDtypeStruct(dk.shape, bf16, sharding=jax.sharding.NamedSharding(mesh, split))
+    wq_s = jax.ShapeDtypeStruct(wq.shape, f32, sharding=jax.sharding.NamedSharding(mesh, whole))
+    wk_s = jax.ShapeDtypeStruct(wk.shape, f32, sharding=jax.sharding.NamedSharding(mesh, whole))
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          jax.set_mesh(mesh), tuning.seen() as sharded_launches):
+        sharded_lowered = dew.jit(sharded_step).trace(x_s, wq_s, wk_s, dq_s, dk_s).lower()
+    sharded_tgmms = [launch.arguments.arguments for launch in sharded_launches
+                     if isinstance(launch.op, grouped_matmul.MosaicTgmm)]
+    assert sharded_tgmms and all(args["hooks"].epilogue is None for args in sharded_tgmms), sharded_tgmms
+    kept_converts = [op for op in _operations(sharded_lowered) if op[0] == "stablehlo.convert"
+                     and any(shape in ((depth, 128), (depth, 64)) for shape, _ in op[2])
+                     and any(dtype == "f32" for _, dtype in op[3])]
+    assert len(kept_converts) == 2, kept_converts
+
+
+def test_partially_frozen_side_by_side_live_cohorts_and_xla_metadata_consumers():
+    """On a partially frozen side-by-side QKV product, hooking follows the live gradient cohort: a single live
+    matrix (whether Q at index 0 or K at index 1) fuses its cast and sided moment update into one `MosaicTgmm`
+    launch without splitting anything, and a 2-of-3 live subset (Q+K with V frozen) co-hooks into one
+    side-by-side launch; a direct entrywise consumer carrying `set_xla_metadata` on one gradient is never
+    replayed without its metadata in either single-matrix or co-hooked launches."""
+    from jax.experimental.xla_metadata import set_xla_metadata
+
+    import dew
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    rows, depth = 256, 128
+    rng = np.random.default_rng(17772)
+
+    def small(shape, dtype):
+        return jnp.asarray(rng.integers(-2, 3, shape), dtype)
+
+    x = small((rows, depth), bf16)
+    wq, wk, wv = small((depth, 128), f32), small((depth, 64), f32), small((depth, 64), f32)
+    dq, dk, dv = small((rows, 128), bf16), small((rows, 64), bf16), small((rows, 64), bf16)
+    mq, mk = small((depth, 128), f32), small((depth, 64), f32)
+
+    def only_q(x, q, k, v, dq, dk, dv, m):
+        _, pull = jax.vjp(lambda q: gemm.gemm(x, q.astype(bf16), beside=(k, v), out_dtype=bf16,
+                                              interpret_on_cpu=True), q)
+        (gq,) = pull((dq, dk, dv))
+        return m * 0.875 + gq * 0.125
+
+    def only_k(x, q, k, v, dq, dk, dv, m):
+        _, pull = jax.vjp(lambda k: gemm.gemm(x, q, beside=(k.astype(bf16), v), out_dtype=bf16,
+                                              interpret_on_cpu=True), k)
+        (gk,) = pull((dq, dk, dv))
+        return m * 0.875 + gk * 0.125
+
+    def q_and_k(x, q, k, v, dq, dk, dv):
+        _, pull = jax.vjp(lambda q, k: gemm.gemm(x, q.astype(bf16), beside=(k.astype(bf16), v),
+                                                 out_dtype=bf16, interpret_on_cpu=True), q, k)
+        gq, gk = pull((dq, dk, dv))
+        return gq * 0.5, gk * 0.5
+
+    def aux_qk_loss(x, q, k, v, dq, dk):
+        def loss(x, q, k, v):
+            yq, yk, _yv = gemm.gemm(x, q.astype(bf16), beside=(k.astype(bf16), v.astype(bf16)),
+                                    out_dtype=bf16, interpret_on_cpu=True)
+            return jnp.sum(yq * dq) + jnp.sum(yk * dk)
+
+        dx, gq, gk, gv = jax.grad(loss, argnums=(0, 1, 2, 3))(x, q, k, v)
+        return dx, gq * 0.5, gk * 0.5, gv * 0.5
+
+    def dce_dropped_v(x, q, k, v, dq, dk, dv):
+        _, pull = jax.vjp(lambda q, k, v: gemm.gemm(x, q.astype(bf16),
+                                                    beside=(k.astype(bf16), v.astype(bf16)),
+                                                    out_dtype=bf16, interpret_on_cpu=True), q, k, v)
+        gq, gk, _gv = pull((dq, dk, dv))
+        return gq * 0.5, gk * 0.5
+
+    def marked_second(x, q, k, dq, dk):
+        _, pull = jax.vjp(lambda q, k: gemm.gemm(x, q, beside=(k,), out_dtype=bf16,
+                                                 interpret_on_cpu=True), q, k)
+        gq, gk = pull((dq, dk))
+        with set_xla_metadata(no_contract="1"):
+            gk_f32 = gk.astype(f32)
+        return gq.astype(f32), gk_f32
+
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        for label, fn, args, expect_beside in (
+            ("only_q", only_q, (x, wq, wk.astype(bf16), wv.astype(bf16), dq, dk, dv, mq), False),
+            ("only_k", only_k, (x, wq.astype(bf16), wk, wv.astype(bf16), dq, dk, dv, mk), False),
+            ("q_and_k", q_and_k, (x, wq, wk, wv.astype(bf16), dq, dk, dv), True),
+            ("aux_qk_loss", aux_qk_loss, (x, wq, wk, wv, dq, dk), True),
+            ("dce_dropped_v", dce_dropped_v, (x, wq, wk, wv, dq, dk, dv), True),
+        ):
+            with tuning.seen() as launches:
+                got = dew.jit(fn)(*args)
+            want = jax.jit(fn)(*args)
+            fused = [each.arguments.arguments for each in launches
+                     if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                     and each.arguments.arguments["hooks"].epilogue is not None
+                     and bool(each.arguments.arguments.get("beside")) == expect_beside]
+            assert fused, (label, launches)
+            for one, other in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+                np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=label)
+
+        with tuning.seen() as marked_launches:
+            marked_lowered = dew.jit(marked_second).trace(
+                x, wq.astype(bf16), wk.astype(bf16), dq, dk).lower()
+    from dew.nn.kernels.lowered import frontend_attributes, read_operations
+
+    marked_tgmms = [each.arguments.arguments for each in marked_launches
+                    if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert marked_tgmms and all(args["hooks"].epilogue is None for args in marked_tgmms), marked_tgmms
+    marked_ops = read_operations(
+        marked_lowered,
+        lambda op: op.name if frontend_attributes(op).get("no_contract") == "1" else None,
+    )
+    assert "stablehlo.convert" in marked_ops, marked_ops

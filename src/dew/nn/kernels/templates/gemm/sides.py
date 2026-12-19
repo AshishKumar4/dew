@@ -180,6 +180,19 @@ def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
     return tuple(tile[dim] for dim in tile_dims(axes))
 
 
+def gradient_probe(epilogue: Callable, sides: tuple, axes_of: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
+    """The operands a kernel gradient's `epilogue` is traced at for what it stores (`gemm._summed_dtype`): an
+    fp32 tile of 8 rows by 8 columns as the hook takes one (`locality.dense_hook_shape`: whole units of a
+    unit it is declared local at, a block-wise update's 32), and each of `sides` at that tile on its axes
+    (`gradient_tile`)."""
+    from dew.nn.kernels.templates.gemm.locality import dense_hook_shape
+
+    tile = dense_hook_shape(epilogue, (8, 8))
+    return (jax.ShapeDtypeStruct(tile, jnp.float32), *(
+        jax.ShapeDtypeStruct(gradient_tile(axes, tile), side.dtype)
+        for side, axes in zip(sides, axes_of, strict=True)))
+
+
 def tile_dims(axes: tuple) -> tuple[int, ...]:
     """The dimensions of its tile a kernel gradient's epilogue side on `axes` spans as every launch and XLA's
     program hand it (`gradient_tile`): both, a row's value its rows', or a column's its columns'."""
