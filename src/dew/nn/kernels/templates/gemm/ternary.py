@@ -75,7 +75,7 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
         # The codes decoded in the product, its derivative's too: what it holds is the words (row 14220);
         # the codes alone, no scale, so a derivative rule closes over no differentiated value.
         product = functools.partial(gemm.decoded_product, interpret_on_cpu=interpret_on_cpu)
-        operands = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), group_sizes)
+        operands = (dataclasses.replace(weights, scale=jnp.ones((), jnp.float32)), None if dense else sizes)
     run = functools.partial(gemm._interpreted, product, interpret_on_cpu)
 
     def factor_of(scale_arr: jax.Array) -> jax.Array:

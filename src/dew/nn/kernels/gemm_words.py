@@ -15,7 +15,7 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels import generation, selection, xla_products
 from dew.nn.kernels.gemm import _UNBUILT, _abstract, _planned, decoded_matrix, wide_transpose
-from dew.nn.kernels.templates.gemm import as_groups, grouped_spec
+from dew.nn.kernels.templates.gemm import as_groups, grouped_spec, product_sizes
 
 if TYPE_CHECKING:
     from dew.nn.kernels import grouped_quantized
@@ -73,13 +73,16 @@ def word_packed(op: selection.Op[WordPackedCase], launch: grouped_quantized.Mosa
     reads them (a dense matrix its one group), its bank of its words and `second` leaf (`bank(words,
     second)`: the call's own static fields over its leaves, its tree's structure alone held, so a rule
     closing over it fingerprints no plane on the host), and whether `op` takes `launch` (planned on the
-    rows as bf16, `whole(words, sizes)` its `WordPackedCase.whole`)."""
+    rows as bf16, `whole(words, sizes)` its `WordPackedCase.whole`); the sizes every route of it takes, a bank
+    its groups share one group of the routed rows (`product_sizes`)."""
     packed.admitted()
     dense = group_sizes is None
     if len(packed.shape) != (2 if dense else 3):
         raise ValueError(f"{name} weight rank mismatch for dense={dense}: {packed.shape}")
     words = jnp.asarray(packed.words)
-    sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if dense else group_sizes.astype(jnp.int32)
+    # A bank its groups share, one group of the routed rows on every route (`product_sizes`, row 17892).
+    sizes = (jnp.asarray([lhs.shape[0]], jnp.int32) if dense
+             else product_sizes(group_sizes.astype(jnp.int32), packed.shape[0]))
     structure = jax.tree.structure(packed)
 
     def bank(words, second):
