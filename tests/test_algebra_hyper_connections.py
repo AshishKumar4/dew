@@ -698,16 +698,16 @@ def _check_gated_read_dtypes(b300, hc: int, width: int, rank: int, bf16) -> None
 
     wide_dim = hc * width
 
-    def gated_prod(g, w, n):
+    def gated_prod(g, w, n, ways: int = hc):
         up = jax.lax.dot_general(g, w, (((2,), (0,)), ((), ())),
                                  preferred_element_type=jnp.float32).astype(bf16)
-        streams = (*up.shape[:-1], hc, width)
+        streams = (*up.shape[:-1], ways, width)
         return activations.logistic(up).reshape(streams) * n.reshape(streams)
 
-    def narrow_mean_f32(gates, w_up, normed, d_read):
+    def narrow_mean_f32(gates, w_up, normed, d_read, ways: int = hc):
         out, pull = jax.vjp(
-            lambda g, w, n: (jax.lax.reduce_sum(gated_prod(g, w, n), (2,)) / bf16(hc)).astype(jnp.float32),
-            gates, w_up, normed)
+            lambda g, w, n: (jax.lax.reduce_sum(gated_prod(g, w, n, ways), (2,)) / bf16(ways)
+                             ).astype(jnp.float32), gates, w_up, normed)
         return out, pull(d_read)
 
     nm_streams = (jnp.zeros((1, 8, hc, width), bf16).at[:, :, 0, :].set(bf16(2.0))
@@ -728,6 +728,17 @@ def _check_gated_read_dtypes(b300, hc: int, width: int, rank: int, bf16) -> None
         nm_calls = [call.name.split("__")[0]
                     for call in kernel_calls(dew.jit(narrow_mean_f32).trace(*nm_specs).lower(), unrun=True)]
     assert "gated_read_reverse" in nm_calls, nm_calls
+
+    # Eight-stream narrow reduce/divide accumulates wide and rounds once to bf16 before dividing (0.12890625
+    # vs float64 truth 0.12841796875), never left-folding bf16 additions back to 0.125 (row 17872).
+    hc8 = 8
+    s8 = (jnp.full((1, 8, hc8, width), bf16(1.0 / 128.0)).at[:, :, 0, :].set(bf16(2.0))
+          .reshape(1, 8, hc8 * width))
+    nm8_args = (jnp.zeros((1, 8, rank), bf16), jnp.zeros((rank, hc8 * width), bf16), s8,
+                jnp.ones((1, 8, width), jnp.float32))
+    with generation.assumed("sm90", interpreted=True):
+        nm8_got, _ = dew.jit(lambda g, w, n, d: narrow_mean_f32(g, w, n, d, hc8))(*nm8_args)
+    assert float(np.asarray(nm8_got, np.float64).flat[0]) == 0.12890625, nm8_got
 
     def wide_mean_f32(gates, w_up, normed, d_read_bf16):
         out, pull = jax.vjp(lambda g, w, n: jnp.mean(gated_prod(g, w, n), axis=-2, dtype=jnp.float32),

@@ -1852,45 +1852,61 @@ def spread_scalar(equation: jcore.JaxprEqn) -> bool:
             and not shape_of(equation.invars[0]))
 
 
-def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, saved: bool, returned: bool):
-    """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
-    (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
-    the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
-    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the launch."""
+class NarrowedRead(NamedTuple):
+    """Matched narrowed-read plan shared by `fusion._narrowed_epilogue` and `gated_read`."""
+
+    rounding: jcore.Var
+    chain: tuple[jcore.JaxprEqn, ...]
+    split: jcore.JaxprEqn
+    tail: tuple[int, ...]
+    total: int
+    sides: tuple[jcore.Var, ...]
+    ways: int
+
+
+def narrowed_epilogue(jaxpr: jcore.Jaxpr, plan: NarrowedRead, sides: Sequence, *, saved: bool,
+                      returned: bool):
+    """A narrowed read's `wide.Narrowed` epilogue: replays `plan.chain` and pre-sum `plan.tail`, accumulates
+    in wide precision rounding once to `sum_dtype`, then replays post-sum `plan.tail`."""
     from dew.nn.kernels.templates.axes import RUNS
     from dew.nn.kernels.templates.gemm import wide
     from dew.nn.kernels.templates.hooks import Hook, Side
 
-    plan = region.narrowed
-    assert plan is not None
-    chain = [jaxpr.eqns[place] for place in plan.chain]
-    split = jaxpr.eqns[plan.split]
-    streams = [jaxpr.eqns[place] for place in plan.tail if plan.split < place < plan.total]
-    total = jaxpr.eqns[plan.total]
-    after = [jaxpr.eqns[place] for place in plan.tail if place > plan.total]
-    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
-    ways, count = plan.ways, len(plan.sides)
+    streams = [jaxpr.eqns[place] for place in plan.tail if place < plan.total]
+    total_eq, after = jaxpr.eqns[plan.total], [jaxpr.eqns[place] for place in plan.tail if place > plan.total]
+    (final,), count = jaxpr.eqns[plan.tail[-1]].outvars, len(plan.sides)
+    sum_dtype = forms.aval(total_eq.outvars[0]).dtype
+    wide_dtype = (jnp.promote_types(sum_dtype, jnp.float32) if jnp.issubdtype(sum_dtype, jnp.floating)
+                  else sum_dtype)
 
     def combine(*tiles):
-        parts, rows = tiles[:ways], tiles[ways:]
+        parts, rows = tiles[:plan.ways], tiles[plan.ways:]
 
         def read(way):
-            values = stages_bound(chain, {plan.rounding: parts[way]}, parts[way].shape)
-            values[split.outvars[0]] = values[split.invars[0]]
-            # A runs side's tile of this stream, laid as the stream's part is (its run axis of one dropped).
-            values.update(zip(plan.sides, (rows[side * ways + way].reshape(parts[way].shape)
+            values = stages_bound(plan.chain, {plan.rounding: parts[way]}, parts[way].shape)
+            values[plan.split.outvars[0]] = values[plan.split.invars[0]]
+            values.update(zip(plan.sides, (rows[side * plan.ways + way].reshape(parts[way].shape)
                                            for side in range(count)), strict=True))
-            return stages_bound(streams, values, parts[way].shape)[total.invars[0]]
+            return stages_bound(streams, values, parts[way].shape)[total_eq.invars[0]]
 
-        # The streams summed in their order, as the program's sum adds them.
-        summed = read(0)
-        for way in range(1, ways):
-            summed = summed + read(way)
-        return stages_bound(after, {total.outvars[0]: summed}, summed.shape)[final]
+        summed = read(0).astype(wide_dtype)
+        for way in range(1, plan.ways):
+            summed = summed + read(way).astype(wide_dtype)
+        return stages_bound(after, {total_eq.outvars[0]: summed.astype(sum_dtype)}, summed.shape)[final]
 
-    epilogue = wide.Narrowed(combine, ways, forms.aval(final).dtype, rounded=forms.aval(plan.rounding).dtype,
-                             saved=saved, returned=returned)
+    epilogue = wide.Narrowed(combine, plan.ways, forms.aval(final).dtype,
+                             rounded=forms.aval(plan.rounding).dtype, saved=saved, returned=returned)
     return Hook(epilogue, tuple(Side(side, ("rows", RUNS, "columns")) for side in sides))
+
+
+def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, saved: bool, returned: bool):
+    """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`narrowed_epilogue`)."""
+    plan = region.narrowed
+    assert plan is not None
+    return narrowed_epilogue(jaxpr, NarrowedRead(
+        plan.rounding, tuple(jaxpr.eqns[place] for place in plan.chain), jaxpr.eqns[plan.split],
+        tuple(place for place in plan.tail if place > plan.split), plan.total, plan.sides, plan.ways),
+        sides, saved=saved, returned=returned)
 
 
 def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None) -> Callable:
