@@ -617,16 +617,15 @@ jobs:
           verify_ext() {
             [ -s src/_rime.abi3.so ] && python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("_rime", "src/_rime.abi3.so"); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)'
           }
-          stage_handoff() {
-            rm -rf "$handoff"
-            mkdir -p "$handoff/prebuilt"
-            DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
-            verify_ext
-          }
-          if ! stage_handoff; then
+          rm -rf "$handoff"
+          mkdir -p "$handoff/prebuilt"
+          DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
+          if ! verify_ext; then
             if [ "${{ steps.restore-rust.outputs.cache-hit }}" = "true" ]; then
-              rm -rf ~/.cache/dew/rust-artifacts src/_rime.abi3.so
-              stage_handoff
+              rm -rf ~/.cache/dew/rust-artifacts src/_rime.abi3.so "$handoff"
+              mkdir -p "$handoff/prebuilt"
+              DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
+              verify_ext
             else
               exit 1
             fi
@@ -820,6 +819,12 @@ jobs:
               no_cargo.write_text("cargo disabled in shard runners\n")
               prebuilt_dir = handoff_dir / "prebuilt"
               kept_dir = handoff_dir / "kept" if (handoff_dir / "kept").is_dir() else prebuilt_dir
+              # Historical home-cache pins (e.g. 16654b00924) read only $HOME/.cache/dew/rust-artifacts/<key>
+              # and ignore DEW_RUST_PREBUILT/DEW_RUST_KEPT: stage the exact planner handoff there too.
+              home_kept = Path.home() / ".cache" / "dew" / "rust-artifacts"
+              shutil.rmtree(home_kept, ignore_errors=True)
+              if kept_dir.is_dir():
+                shutil.copytree(kept_dir, home_kept)
               rust_legacy_env = {
                 "DEW_RUST_PREBUILT": str(prebuilt_dir),
                 "DEW_RUST_KEPT": str(kept_dir),

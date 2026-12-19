@@ -348,7 +348,7 @@ def _assert_shards_plan_handoff(
         "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), "CARGO_LOG": str(cargo_log),
     }
     subprocess.run(["sh", "tools/build_rust.sh"], cwd=repo, env=plan_env, check=True)
-    real_key = next((plan_home / ".cache/dew/rust-artifacts").iterdir()).name
+    real_key = next((plan_home / ".cache/dew/rust-artifacts").glob("*/_rime.abi3.so")).parent.name
     (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").write_bytes(b"corrupt-cache")
     stale_dir = plan_home / ".cache/dew/rust-artifacts" / ("f" * 32)
     stale_dir.mkdir(parents=True)
@@ -376,8 +376,71 @@ def _assert_shards_plan_handoff(
         env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out)},
     )
     assert bad_plan.returncode != 0 and bad_out.read_text() == ""
+    # A producer exit failure (even after writing a valid `src/_rime.abi3.so`) must abort immediately,
+    # never masked by `if !` or retried on `cache-hit == true`.
+    (repo / "tools/rust_toolchain.sh").write_text(
+        orig_toolchain + f'cp "$CARGO_TARGET_DIR/release/lib_rime.so" {str(repo / "src/_rime.abi3.so")!r}\nexit 1\n',
+    )
+    bad_prod = subprocess.run(
+        ["bash", "-c", plan_script_hit], cwd=repo, capture_output=True, text=True,
+        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out)},
+    )
+    assert bad_prod.returncode != 0 and bad_out.read_text() == ""
     (repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
     return repo, runner_tmp, cargo_log, plan_env, plan_script_miss, orig_toolchain, real_key
+
+
+def _assert_historical_home_cache_handoff(
+    tmp_path: Path, legacy_repo: Path, cargo_log: Path, plan_env: dict[str, str],
+    plan_script_miss: str, run_script: str, orig_toolchain: str, shards_payload: str,
+) -> None:
+    """Historical home-cache-only pin (ignores DEW_RUST_PREBUILT/DEW_RUST_KEPT, reads only
+    `$HOME/.cache/dew/rust-artifacts/<key>/_rime.abi3.so`): valid handoff passes with zero Cargo."""
+    hist_repo = tmp_path / "historical-home-cache-repo"
+    shutil.copytree(legacy_repo, hist_repo)
+    (hist_repo / "tools/build_rust.sh").write_text(
+        '#!/bin/sh\nset -eu\n'
+        'key=$(sha256sum rust/Cargo.toml | cut -c1-32)\n'
+        'dest="${DEW_RUST_DESTINATION:-src}/_rime.abi3.so"\n'
+        'kept="$HOME/.cache/dew/rust-artifacts/$key/_rime.abi3.so"\n'
+        'mkdir -p "$(dirname "$dest")" "$(dirname "$kept")"\n'
+        'if [ -s "$kept" ]; then cp "$kept" "$dest"; exit 0; fi\n'
+        'mkdir -p "${DEW_RUST_HOME:-$HOME/.cache/dew/rust}/src" "$CARGO_TARGET_DIR/release"\n'
+        'sh tools/rust_toolchain.sh\n'
+        'cp "$CARGO_TARGET_DIR/release/lib_rime.so" "$kept"\n'
+        'cp "$kept" "$dest"\n',
+    )
+    (hist_repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
+    subprocess.run(["git", "add", "-A"], cwd=hist_repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "historical home-cache build"], cwd=hist_repo, check=True)
+    hist_home, hist_tmp, hist_out = tmp_path / "hist-plan-home", tmp_path / "hist-plan-tmp", tmp_path / "hist-out"
+    hist_tmp.mkdir()
+    hist_out.write_text("")
+    subprocess.run(
+        ["bash", "-c", plan_script_miss], cwd=hist_repo, check=True,
+        env={**plan_env, "HOME": str(hist_home), "RUNNER_TEMP": str(hist_tmp), "GITHUB_OUTPUT": str(hist_out)},
+    )
+    assert "artifact=true" in hist_out.read_text().splitlines()
+    assert list((hist_tmp / "rust-handoff/kept").glob("*/_rime.abi3.so"))
+    (hist_repo / "tools/rust_toolchain.sh").write_text('echo "unexpected-hist-cargo" >> "$CARGO_LOG"\nexit 99\n')
+    subprocess.run(["git", "add", "tools/rust_toolchain.sh"], cwd=hist_repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "trap hist cargo"], cwd=hist_repo, check=True)
+    hist_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=hist_repo, text=True).strip()
+
+    cargo_log.write_text("")
+    shard_home = tmp_path / "hist-shard-home"
+    shard_home.mkdir()
+    res_hist_ok = subprocess.run(
+        ["bash", "-c", run_script], cwd=hist_repo, capture_output=True, text=True,
+        env={
+            **plan_env, "HOME": str(shard_home), "RUNNER_TEMP": str(hist_tmp), "INPUT_SHA": hist_sha,
+            "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0", "RUST_ARTIFACT": "true",
+            "DEW_SHARD_WORKERS": "1",
+        },
+    )
+    assert res_hist_ok.returncode == 0, res_hist_ok.stdout + res_hist_ok.stderr
+    assert json.loads((hist_tmp / "shard-out/shard-0.json").read_text())["0"]["exit"] == 0
+    assert cargo_log.read_text() == ""
 
 
 def _assert_shards_run_handoff(
@@ -464,9 +527,13 @@ def _assert_shards_run_handoff(
     assert json.loads((leg_tmp / "shard-out/shard-0.json").read_text())["0"]["exit"] == 0
     assert cargo_log.read_text() == ""
 
+    _assert_historical_home_cache_handoff(
+        tmp_path, legacy_repo, cargo_log, plan_env, plan_script_miss, run_script, orig_toolchain, shards_payload,
+    )
+
     wrong_tmp = tmp_path / "legacy-wrong-key"
     shutil.copytree(leg_tmp / "rust-handoff", wrong_tmp / "rust-handoff")
-    only_key = next((wrong_tmp / "rust-handoff/prebuilt").iterdir())
+    only_key = next((wrong_tmp / "rust-handoff/prebuilt").glob("*/_rime.abi3.so")).parent
     only_key.rename(only_key.with_name("0" * 32))
     res_leg_wrong = run_shard(legacy_repo, legacy_sha, wrong_tmp)
     assert res_leg_wrong.returncode == 0, res_leg_wrong.stdout + res_leg_wrong.stderr
