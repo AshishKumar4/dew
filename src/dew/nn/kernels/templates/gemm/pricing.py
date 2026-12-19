@@ -633,16 +633,18 @@ def best_splits(walk: "SplitWalk | None", stages: int) -> int:
     return min([1, *filter(walk.holds, counts)], key=walk.seconds)
 
 
-def hook_stagings(tiles: "Tiles", family: mosaic.Family, held: int,
-                  forms: tuple = ()) -> tuple[tuple[int, int] | None, ...]:
+def hook_stagings(tiles: "Tiles", family: mosaic.Family, held: int, forms: tuple = (),
+                  unit: int = 1) -> tuple[tuple[int, int] | None, ...]:
     """The stagings a column-local hook (`hooks.ColumnLocal`) may read its tile out at on a family reading
     its accumulators out of tensor memory (`mosaic.Issuer.tensor_columns`: tcgen05's), widest first: from
     the chunk its `held` fp32 `[rows, columns]` tiles of each chunk beside each other share (its
     accumulators, a paired product's two, and its side tiles of the tile's shape: `Issuer.shared_chunk`),
     None where that is the tile's own read-out or stated chunk, halving down to the narrowest its issuer
     reads out at once (`shared_chunk` of a chunk's every column: tcgen05's one 32-column load), each
-    whole units of its outputs' forms (`read_holds`), its buffers the tile's (`stores.OUTPUT_BUFFERS` where
-    it states none); none on a family holding its accumulators in registers. The launch takes the first
+    whole units of its outputs' forms (`read_holds`) and of the hook's own (`unit`, `hooks.local_unit`: a
+    hook its restriction proves local at a block of columns, its tile's own read-out among them only where it
+    holds whole blocks too), its buffers the tile's (`stores.OUTPUT_BUFFERS` where it states none); none on
+    a family holding its accumulators in registers. The launch takes the first
     whose hook's traced live set its registers hold (`grouped_mosaic._Mosaic._read_out`): under JAX
     0.12.1.post4 a B200's gated NVFP4 up projection (its product beside its gate's tile, the activation
     quantized in its epilogue) spilled read out 64 columns at a time, and a paired SwiGLU at 128 x 128 too,
@@ -659,8 +661,9 @@ def hook_stagings(tiles: "Tiles", family: mosaic.Family, held: int,
     least, first = family.shared_chunk(columns, columns), family.shared_chunk(columns, held)
     chunks = (first >> shift for shift in range(first.bit_length()) if first >> shift >= least)
     narrowest = min(native, stated)
-    return tuple(dict.fromkeys(None if chunk >= narrowest else (chunk, buffers)
-                               for chunk in chunks if chunk >= narrowest or read_holds(chunk, forms)))
+    held_units = (chunk for chunk in chunks if (chunk >= narrowest or read_holds(chunk, forms))
+                  and min(chunk, narrowest) % unit == 0)
+    return tuple(dict.fromkeys(None if chunk >= narrowest else (chunk, buffers) for chunk in held_units))
 
 
 def summed_block(tiles: "Tiles", family: mosaic.Family, dtype) -> int:
@@ -684,26 +687,28 @@ def read_holds(chunk: int, forms: tuple) -> bool:
 
 
 def read_out_columns(family: mosaic.Family, columns: int, staging: tuple[int, int] | None, forms: tuple = (),
-                     *, local: bool) -> int:
+                     *, local: int | None) -> int:
     """The columns of a `columns`-wide tile's accumulators a consumer holds at once as its epilogue reads
     them out (`Issuer.chunks`): its issuer's chunk (`chunk_columns`: a register accumulator's whole,
-    tcgen05's 64), or a column-local hook's (`local`) reading tensor memory out at a stated narrower
+    tcgen05's 64), or a local hook's (`local`, the columns it computes its own slices of in whole multiples
+    of: `hooks.local_unit`, None where it is not) reading tensor memory out at a stated narrower
     staging's chunk, no narrower than its issuer reads out at least (`Issuer.shared_chunk` of a chunk's every
     column: tcgen05's one 32-column load, so a hook's 16-column NVFP4 blocks stay whole under an 8-column
     staging), where its outputs' forms hold it (`hook_stagings`, `read_holds`): the one read-out the kernel's
     hook takes (`hook_chunk`) and its register model holds."""
     native = family.chunk_columns(columns)
-    if not local or not family.tensor_columns(columns, 1) or staging is None or staging[0] >= native:
+    if local is None or not family.tensor_columns(columns, 1) or staging is None or staging[0] >= native:
         return native
     read = max(staging[0], family.shared_chunk(columns, native))
-    return read if read < native and read_holds(read, forms) else native
+    return read if read < native and read_holds(read, forms) and read % local == 0 else native
 
 
 def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = (), forms: tuple = (),
-               staging: tuple[int, int] | None = None, *, local: bool = False) -> int:
+               staging: tuple[int, int] | None = None, *, local: int | None = None) -> int:
     """The columns an epilogue's hook takes at a time on `family` (`hooks.read_out`, the one decision its
     kernel and its register model read): a column-local hook's tensor-memory read-out at its stated
-    narrower staging (`read_out_columns`); where the hook is column-local (`local`, `hooks.ColumnLocal`) and
+    narrower staging (`read_out_columns`, at whole units of a hook local at a block of columns); where the
+    hook is column-local at any slice (`local` of one, `hooks.ColumnLocal`) and
     its family's stores take chunks (`mosaic.Transport.stores_chunks`), a
     hook's chunk (`Issuer.hook_columns`) widened to whole staged chunks of each of its outputs (each output's
     own `stores.output_staging` of its dtype and form, `share` rows a consumer's), so a chunk's values fill
@@ -716,7 +721,7 @@ def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = 
     if (read := read_out_columns(family, columns, staging, forms, local=local)) < native:
         return read
     chunk = family.hook_columns(columns)
-    if (not local or not family.stores_chunks or chunk >= native or not dtypes
+    if (local != 1 or not family.stores_chunks or chunk >= native or not dtypes
             or any(form is not None and (form.narrowed or form.transposed) for form in forms)):
         return native
     piece = native

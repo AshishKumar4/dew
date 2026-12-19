@@ -243,7 +243,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         if not isinstance(value, Hooks):
             return value if isinstance(value, str) else None
 
-        from .templates.gemm.hooks import column_local
+        from .templates.gemm.hooks import local_unit
         from .templates.gemm.locality import tile_callable
 
         traced = epilogue_extent(value)
@@ -260,8 +260,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             return tuning.program(hook, *hook_operands(value, name, tiles, extent))
 
         # A column-local epilogue (`hooks.ColumnLocal`) is read out a chunk at a time, another kernel than
-        # the same hook read out whole: keyed apart, every other hook's key as it was.
-        local = ('column-local',) if column_local(value.epilogue) else ()
+        # the same hook read out whole: keyed apart, at its unit where a block of columns (`local_unit`),
+        # every other hook's key as it was.
+        unit = local_unit(value.epilogue)
+        local = () if unit is None else ('column-local',) if unit == 1 else ('column-local', unit)
         return "hooks:" + repr((program('prologue'), program('epilogue', value.accumulators, traced),
                                 value.prologue_axes, value.epilogue_axes, value.out_dtypes,
                                 value.prologue_broadcast, value.epilogue_broadcast, value.accumulators,
