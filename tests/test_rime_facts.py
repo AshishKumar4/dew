@@ -668,8 +668,6 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
 
 
 def _assert_target_handle_legacy_pickle_and_provenance(h100: targets.GpuTarget) -> None:
-    import copyreg
-
     class _LegacyGpuTarget:
         def __reduce__(self):
             legacy_state = {
@@ -694,7 +692,7 @@ def _assert_target_handle_legacy_pickle_and_provenance(h100: targets.GpuTarget) 
                 "host_links": h100.host_links,
                 "clocks": h100.clocks,
             }
-            return (copyreg.__newobj__, (targets.GpuTarget,), legacy_state)
+            return (object.__new__, (targets.GpuTarget,), legacy_state)
 
     legacy_loaded = pickle.loads(pickle.dumps(_LegacyGpuTarget()))
     assert isinstance(legacy_loaded, targets.GpuTarget)
