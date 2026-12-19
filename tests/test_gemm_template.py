@@ -1323,7 +1323,8 @@ def test_an_fp32_kernel_gradients_part_launches_read_no_split_side_of_its_epilog
     x, dy = (jax.device_put(each.astype(jnp.float32), whole) for each in (x, dy))
     with generation.assumed("sm90"), tuning.seen() as launched:
         jax.make_jaxpr(functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows,
-                                         interpret=False, precision=jax.lax.Precision.HIGHEST))(x, dy, momentum)
+                                         interpret=False,
+                                         precision=jax.lax.Precision.HIGHEST))(x, dy, momentum)
     parts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
              and jnp.dtype(each.arguments.arguments["tokens"].dtype) == jnp.bfloat16]
     assert parts, [type(each.op).__name__ for each in launched]
