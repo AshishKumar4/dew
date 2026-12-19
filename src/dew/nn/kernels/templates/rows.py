@@ -336,6 +336,12 @@ def warpgroups(target, mosaic: bool) -> bool:
     return mosaic and bundles.of(target.generation, jnp.bfloat16, scoped=True) is not None
 
 
+def has_gpu_backend() -> bool:
+    """Whether the current GPU target admits either Mosaic warpgroup walks or Pallas Triton (`sm80+`/ROCm),
+    excluding targets like T4 (`sm75`) that have neither backend (row 17799)."""
+    return warpgroups(_target(), mosaic=True) or generation.triton_runs()
+
+
 def block_shape(block: int) -> tuple[int, int]:
     """Fit whole scale groups on either axis, the tile its two live fp32 vectors' register budget holds
     (`_capacity`): a warp's rows (at least a warpgroup's threads a row), its columns the budget's rest."""
