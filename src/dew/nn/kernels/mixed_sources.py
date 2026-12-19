@@ -433,7 +433,7 @@ def table_weight_gradients(sources, table: jax.Array, coeffs: jax.Array, *, per:
         return rows.ColumnWalk(
             rowed=(1,) * (leaves_n + (out_bar is not None)), scalars=(size,),
             tables=(count * size if per_source else count,), outputs=(), sums=count, accumulated=(),
-            held=2)
+            held=2, width=width)
 
     tiles = _tiles(n, r, walk_of)
     by_row: dict[int, list[jax.Array]] = {}
@@ -883,7 +883,8 @@ def _sums(read: _Read, sources, rests: Callable[[_Tile], tuple], weights, querie
         return rows.ColumnWalk(rowed=(1,) * (len(_rowed(sources[tile.span])) + len(rests(tile))),
                                scalars=(table,),
                                tables=(table, *((table * size,) if biased else ())), outputs=(),
-                               sums=len(counts(tile)) * size, accumulated=(), held=1 + biased)
+                               sums=len(counts(tile)) * size, accumulated=(), held=1 + biased,
+                               width=read.width)
 
     tiles, found = _tiles(read.n, read.r, walk_of), []
     for tile in tiles:
