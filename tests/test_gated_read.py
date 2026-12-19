@@ -79,6 +79,27 @@ def test_a_gated_reads_reverse_holds_to_its_float64_truth(walked, lead, ways, wi
                          "read_reverse", scaled=2e-6)
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("walked", [True, False], ids=["interpreted", "XLA's arithmetic"])
+def test_a_gated_reads_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float64_truth(walked):
+    """A gated read's reverse on two devices whose Explicit data axis splits its batch of tokens (each
+    operand placed so): each device's launch reads its own rows (`gated_read._per_shard`), or XLA's
+    arithmetic over the batch as the mesh places it; both cotangents within a float32 rounding of their
+    float64 truth, each placed as its operand is."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    operands = _operands((4, 8), 4, 256, jnp.float32, other=True)
+    with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh):
+        placed = tuple(jax.device_put(each, NamedSharding(mesh, PartitionSpec("data"))) for each in operands)
+        got = gated_read.read_reverse(*placed, interpret=True if walked else None)
+    assert [each.sharding.spec for each in got] == [PartitionSpec("data")] * 2, got
+    for found, truth in zip(got, _truth(*operands), strict=True):
+        found = np.asarray(found, np.float64)
+        assert_rows_near(found.reshape(-1, found.shape[-1]), truth.reshape(-1, truth.shape[-1]),
+                         "read_reverse", scaled=2e-6)
+
+
 def test_a_bf16_gated_reads_reverse_is_as_exact_as_xlas_reverse_of_the_read():
     """A bf16 gated read's reverse (four streams of 256 over 128 tokens, the other cotangent added),
     interpreted: each cotangent rounded once from fp32, as near its float64 truth as XLA's reverse of the

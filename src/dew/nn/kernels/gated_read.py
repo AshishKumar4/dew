@@ -22,6 +22,7 @@ from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import outputs
 from dew.nn.kernels.templates.gemm import wide
 from dew.nn.precision import logistic_and_slope
+from dew.nn.sharding import automatic_axes, explicit_spec, manual_map
 
 ROWS = 8
 """The rows a program reads."""
@@ -31,7 +32,7 @@ streams 16 columns a run), sixteen a thread of its four warps."""
 
 
 def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: jax.Array | None = None, *,
-                 interpret: bool | None = None) -> tuple[jax.Array, jax.Array]:
+                 axes=None, interpret: bool | None = None) -> tuple[jax.Array, jax.Array]:
     """`(d_up, d_streams)`, the cotangents of `_gated_read(ways, up, streams)`'s operands given its read's
     cotangent `d_read`: `up` `[..., ways * width]` its wide matrix's runs (`wide.interleaved`: each stream's
     `wide.run_columns(ways)` columns a turn), `streams` `[..., ways, width]`, `d_read` `[..., width]`; the up
@@ -42,19 +43,51 @@ def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: ja
 
     `s` the one logistic and `s'` its slope as the run's numerics form it (`precision.logistic_and_slope`),
     each formed in fp32 and rounded once. A launch's on a GPU or interpreted (`interpret`), XLA's arithmetic
-    of the same elsewhere (`_arithmetic`)."""
+    of the same elsewhere (`_arithmetic`). On a mesh a launch reads each device's own rows (`_per_shard`:
+    the rows the streams' logical `axes`, `[..., ways, width]`'s, and their own placement place), each
+    cotangent placed back as its operand was; XLA's arithmetic runs over the mesh as it is."""
     *lead, ways, width = streams.shape
     if up.shape != (*lead, ways * width) or d_read.shape != (*lead, width) or (
             other is not None and other.shape != streams.shape):
         raise ValueError(f"a gated read's reverse takes the up product [..., ways * width], its streams "
                          f"[..., ways, width] and the read's cotangent [..., width] of one rows, not "
                          f"{up.shape}, {streams.shape}, {d_read.shape}")
+    walked = interpret is not None or generation.backend() == "gpu"
+    if walked and automatic_axes():
+        return _per_shard(up, streams, d_read, other, axes=axes, interpret=bool(interpret))
+    return _flat(up, streams, d_read, other, walked=walked, interpret=bool(interpret))
+
+
+def _flat(up, streams, d_read, other, *, walked: bool, interpret: bool) -> tuple[jax.Array, jax.Array]:
+    """`read_reverse` over its operands' rows flattened: a launch's (`walked`) or XLA's arithmetic, each
+    cotangent laid back as its operand is."""
+    *lead, ways, width = streams.shape
     rows = math.prod(lead)
     flat = (up.reshape(rows, ways * width), streams.reshape(rows, ways, width), d_read.reshape(rows, width),
             None if other is None else other.reshape(rows, ways, width))
-    walked = interpret is not None or generation.backend() == "gpu"
-    d_up, d_streams = (_launched(*flat, interpret=bool(interpret)) if walked else _arithmetic(*flat))
+    d_up, d_streams = _launched(*flat, interpret=interpret) if walked else _arithmetic(*flat)
     return d_up.reshape(up.shape), d_streams.reshape(streams.shape)
+
+
+def _per_shard(up, streams, d_read, other, *, axes, interpret: bool) -> tuple[jax.Array, jax.Array]:
+    """`read_reverse`'s launch on each shard's whole rows (`norm_swiglu.whole_rows` of the streams: a split
+    of a stream or its features moved onto their rows), the up product, the read's cotangent and the other
+    cotangent placed as the streams' rows are, each cotangent placed back as its operand was."""
+    from dew.nn.kernels.norm_swiglu import whole_rows
+
+    given = (explicit_spec(up), explicit_spec(streams))
+    streams, entries, _ = whole_rows(streams, axes, 2)
+    place = jax.sharding.PartitionSpec
+    rowed, streamed = place(*entries, None), place(*entries, None, None)
+
+    def local(up, streams, d_read, *rest):
+        return _flat(up, streams, d_read, rest[0] if rest else None, walked=True, interpret=interpret)
+
+    operands = (up, streams, d_read, *(() if other is None else (other,)))
+    specs = (rowed, streamed, rowed, *(() if other is None else (streamed,)))
+    d_up, d_streams = manual_map(local, specs, (rowed, streamed))(*operands)
+    return (d_up if given[0] is None else jax.sharding.reshard(d_up, given[0]),
+            d_streams if given[1] is None else jax.sharding.reshard(d_streams, given[1]))
 
 
 def _arithmetic(up, streams, d_read, other) -> tuple[jax.Array, jax.Array]:
