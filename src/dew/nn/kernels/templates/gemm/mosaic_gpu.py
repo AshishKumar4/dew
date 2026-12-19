@@ -211,8 +211,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     fam = family_of(tiles, dtype := _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     block_n = tile_columns(tiles, fam)
     (k, rows), (matrices, k2, n) = lhs.shape if transpose_lhs else lhs.shape[::-1], rhs.shape
-    g = matrices if group_sizes is None else group_sizes.shape[0]
-    k2, n = (n, k2) if transpose_rhs else (k2, n)
+    g, (k2, n) = matrices if group_sizes is None else len(group_sizes), (n, k2) if transpose_rhs else (k2, n)
     side_by_side = Beside.taken((rhs, *beside), tiles, fam, transpose_rhs=transpose_rhs,
                                 parts=(prologue, epilogue, paired, joined, scales, step_scales, mx_scales,
                                        gather, scatter, transpose_lhs or None, packed_rows or None))
@@ -247,6 +246,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
     row_tile = tiles.block_m * tiles.cluster
     table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, matrices)
+    census = row_tiles.table_census(table, g)  # its stated groups' work (its table the host's)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
     prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
         prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
@@ -258,7 +258,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                        plain=prologue is None and not exact_sums)
     walked = row_grid(tiles, fam, m, 0 if dense else g) * -(-n // block_n) * tiles.cluster * tiles.splits
     walk = functools.partial(
-        _gmm_mainloop, lhs, rhs, table, (m, n, k, g), tiles=tiles, transpose_rhs=transpose_rhs,
+        _gmm_mainloop, lhs, rhs, table, (m, n, k, g, census), tiles=tiles, transpose_rhs=transpose_rhs,
         dtypes=dtypes if tiles.splits == 1 else (jnp.dtype(jnp.float32),), interpret=interpret, dense=dense,
         paired=paired, joined=joined, exact_sums=exact_sums, transpose_lhs=transpose_lhs, scales=scales,
         step_scales=step_scales, scale_per=per, mx_scales=mx_scales, gather=gather, scatter=scatter,
@@ -585,7 +585,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
-    (m, n, k, g), block_m, block_n = shape, tiles.block_m, tile_columns(tiles, family)
+    (m, n, k, g, _), block_m, block_n = shape, tiles.block_m, tile_columns(tiles, family)
     consumers, pair, part = tiles.warpgroups, tiles.cluster, (tiles.share, block_n)
     pairs, (stepped, read, fixed) = multiprocessors // pair, stepped_sides(family, prologue_axes, 'depth')
     rewritten, bounded = prologue_rewritten(family, prologue), None if when is None else chained
@@ -698,14 +698,13 @@ def _typed(dtypes: tuple, out_forms: tuple, tiles: Tiles, group_sizes, dense: bo
 
 
 def _gmm_walk(tiles: Tiles, family, shape: tuple, rows: int | None, table, operands: tuple) -> Walk:
-    """Dew: `gmm`'s walk (`pricing.gmm_walk`) of a call of `shape` (`[m, n, k, groups]`, `rows` its called
-    rows) over its `table`, a dense call's none: where its table is the host's (its groups' sizes stated),
-    the census of the tiles it lays (`row_tiles.table_census`), its statement's work (rows 17902, 17903),
-    less the bytes of its `operands` that census reads none of (`Census.unread`): its rows past its routed
-    ones, and its banks' (its matrix, a paired one's, its formed parts and the matrices beside it, each a
-    matrix a group) past its routed groups' matrices (row 17904)."""
-    (m, n, k, g), (lhs, *banks) = shape, [each for each in operands if each is not None]
-    census = row_tiles.table_census(table, g)
+    """Dew: `gmm`'s walk (`pricing.gmm_walk`) of a call of `shape` (`[m, n, k, groups, census]`, `rows` its
+    called rows) over its `table`, a dense call's none: where `gmm` states its groups' census (its table the
+    host's as it traces, `row_tiles.table_census`; the launch traces it as an operand), its statement's work
+    (rows 17902, 17903), less the bytes of its `operands` that census reads none of (`Census.unread`): its
+    rows past its routed ones, and its banks' (its matrix, a paired one's, its formed parts and the matrices
+    beside it, each a matrix a group) past its routed groups' matrices (row 17904)."""
+    (m, n, k, g, census), (lhs, *banks) = shape, [each for each in operands if each is not None]
     walk = gmm_walk(tiles, family, rows=m, called=rows, width=n, depth=k, groups=None if table is None else g,
                     stated=census)
     if census is None:
