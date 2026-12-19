@@ -497,7 +497,7 @@ def _matrix_hooked(hook: Hook, stored_as: tuple, hooked: tuple, multiplied: tupl
     at = tuple(hooked[1].index(each) if each in hooked[1] else -1 for each in hooked[0])
     every = len(matrices) > 1 and sorted(at) == list(range(len(matrices))) and not hook.sides
     laid = hook_sides.matrix_sides(hook.sides, given[0].shape)
-    if (laid is None or hook.fn is None or not (at == (0,) and len(matrices) == 1 or every)
+    if (laid is None or hook.fn is None or not ((at == (0,) and len(matrices) == 1) or every)
             or any(d is None for d in d_products) or len(stored_as) != 1 or plain['transpose_rhs']
             or plain['first'] is not None
             or any(jnp.dtype(work) != jnp.dtype(compute) for work in works)):
