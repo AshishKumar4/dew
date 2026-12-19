@@ -2,6 +2,7 @@
 nothing else, a green is kept by its key and a red never, and every harness Kani's compiler lists is verified
 in its shard's time."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -367,7 +368,7 @@ def _assert_shards_plan_aborts(
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
     # Producer exit failure (even after writing valid `src/_rime.abi3.so`) aborts immediately.
-    real_entry.unlink()
+    real_entry.unlink(missing_ok=True)
     bad_prod = subprocess.run(
         ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
         env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
@@ -375,13 +376,83 @@ def _assert_shards_plan_aborts(
     )
     assert bad_prod.returncode != 0 and bad_out.read_text() == ""
 
+    # Zero-exit builder that leaves an empty `src/_rime.abi3.so` must still abort under `set -e`
+    # without emitting `artifact=true`.
+    empty_repo = tmp_path / "empty-dest-repo"
+    shutil.copytree(repo, empty_repo)
+    (empty_repo / "tools/build_rust.sh").write_text(
+        '#!/bin/sh\nset -eu\nmkdir -p src\n: > src/_rime.abi3.so\n'
+    )
+    (empty_repo / "tools/build_rust.sh").chmod(0o755)
+    empty_out, empty_tmp = tmp_path / "plan-gh-out-empty", tmp_path / "runner-tmp-empty"
+    empty_out.write_text("")
+    empty_tmp.mkdir()
+    empty_plan = subprocess.run(
+        ["bash", "-c", plan_script], cwd=empty_repo, capture_output=True, text=True,
+        env={**plan_env, "RUNNER_TEMP": str(empty_tmp), "GITHUB_OUTPUT": str(empty_out)},
+    )
+    assert empty_plan.returncode != 0 and empty_out.read_text() == ""
+
+
+def _assert_shards_plan_receipt_ingress(
+    plan_script: str, repo: Path, runner_tmp: Path, plan_env: dict[str, str], cargo_log: Path,
+    gh_out: Path, real_entry: Path, real_receipt: Path, real_so: Path, expected_so_sha: str,
+    stale_dir: Path, real_key: str,
+) -> None:
+    """Verify trusted cache-ingress receipt checks: importable byte mismatch rebuilds once,
+    receipt-verified warm hit builds nothing, and missing receipt rebuilds once."""
+    alt_so = real_so.read_bytes() + b"\x00"
+    assert hashlib.sha256(alt_so).hexdigest() != expected_so_sha
+    real_entry.parent.mkdir(parents=True, exist_ok=True)
+    real_entry.write_bytes(alt_so)
+    real_receipt.write_text(expected_so_sha + "\n")
+    # Prove the alternate entry imports on its own so post-import checks cannot catch it.
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "import importlib.util, sys; s = importlib.util.spec_from_file_location('_rime', sys.argv[1]); "
+            "assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)",
+            str(real_entry),
+        ],
+        check=True,
+    )
+    (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
+    cargo_log.write_text("")
+    subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
+    assert "artifact=true" in gh_out.read_text().splitlines()
+    assert cargo_log.read_text().splitlines() == ["cargo ran"]
+    assert [p.name for p in (runner_tmp / "rust-handoff/prebuilt").iterdir()] == [real_key]
+    assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
+    assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
+
+    # Valid warm hit matching the publisher receipt -> zero Cargo rebuilds.
+    real_receipt.write_text(expected_so_sha + "\n")
+    (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
+    cargo_log.write_text("")
+    gh_out.write_text("")
+    subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
+    assert "artifact=true" in gh_out.read_text().splitlines()
+    assert cargo_log.read_text() == ""
+    assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
+
+    # Missing receipt on an importable warm entry -> purged at ingress and rebuilt once.
+    real_receipt.unlink()
+    (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
+    cargo_log.write_text("")
+    gh_out.write_text("")
+    subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
+    assert "artifact=true" in gh_out.read_text().splitlines()
+    assert cargo_log.read_text().splitlines() == ["cargo ran"]
+    assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
+    assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
+
 
 def _assert_shards_plan_handoff(
     workflow: dict, tmp_path: Path, real_so: Path,
 ) -> tuple[Path, Path, Path, dict[str, str], str, str, str]:
-    """Execute the real `shards-plan` Rust-build step from `train-gha.yml`: warm corrupt cache is detected
-    via `_rime` import, rebuilt once, staged with exact key (excluding stale keys), and emits `artifact=true`;
-    verified receipt loader failures and unusable builds fail closed."""
+    """Execute the real `shards-plan` Rust-build step from `train-gha.yml`: importable mismatched
+    and unreceipted cache entries are purged at trusted ingress and rebuilt once, verified hits
+    stage with zero Cargo builds, and verified loader failures abort without rebuilding."""
     plan_script = _assert_shards_workflow_wiring(workflow)
     orig_toolchain = (
         'echo "${CARGO_TAG:-cargo ran}" >> "$CARGO_LOG"\n'
@@ -432,7 +503,6 @@ def _assert_shards_plan_handoff(
         "HOME": str(plan_home), "PATH": f"{py_bin}:{os.environ['PATH']}",
         "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), "CARGO_LOG": str(cargo_log),
     }
-    import hashlib
 
     warm_script = next(
         s for s in workflow["jobs"]["warm-cache"]["steps"] if s.get("name") == "Build rust/'s extension"
@@ -447,19 +517,14 @@ def _assert_shards_plan_handoff(
     stale_dir = plan_home / ".cache/dew/rust-artifacts" / ("f" * 32)
     stale_dir.mkdir(parents=True)
     (stale_dir / "_rime.abi3.so").write_bytes(b"stale-entry")
+    (stale_dir / "_rime.abi3.so.sha256").write_text(hashlib.sha256(b"stale-entry").hexdigest() + "\n")
     _assert_shards_plan_aborts(
         plan_script, repo, tmp_path, plan_env, cargo_log, real_entry, real_receipt, real_so, stale_dir,
     )
-    # Restore corrupt warm bytes mismatching the real publisher receipt -> rebuilds once, keeps `stale_dir`.
-    real_entry.write_bytes(b"corrupt-cache")
-    (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
-    cargo_log.write_text("")
-    subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
-    assert "artifact=true" in gh_out.read_text().splitlines()
-    assert cargo_log.read_text().splitlines() == ["cargo ran"]
-    assert [p.name for p in (runner_tmp / "rust-handoff/prebuilt").iterdir()] == [real_key]
-    assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
-    assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
+    _assert_shards_plan_receipt_ingress(
+        plan_script, repo, runner_tmp, plan_env, cargo_log, gh_out,
+        real_entry, real_receipt, real_so, expected_so_sha, stale_dir, real_key,
+    )
     return repo, runner_tmp, cargo_log, plan_env, plan_script, orig_toolchain, real_key
 
 
