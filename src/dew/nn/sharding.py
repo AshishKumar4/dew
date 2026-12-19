@@ -1059,13 +1059,14 @@ def auto_part(spec: jax.sharding.PartitionSpec,
 
 def typed_mesh(value) -> contextlib.AbstractContextManager:
     """The mesh a kernel's map over `value`'s rows runs on (`norm_swiglu.whole_rows`): the context's, else,
-    where it holds none, the one `value`'s type places it on with an Explicit axis (its devices', an array
-    run eagerly: `concrete_mesh`), so each device's launch reads its own rows, not every row on each device
-    before its outputs are placed back (row 17873)."""
+    where it holds none, the one `value`'s type places it on with an Explicit axis (its devices' when outside
+    any JAX trace via `concrete_mesh`, or its abstract mesh whenever a trace is active where JAX refuses
+    `set_mesh`), so each device's launch reads its own rows, not every row on each device before its outputs
+    are placed back (row 17873, row 17931)."""
     typed = explicit_placement(jax.typeof(value))
     if jax.sharding.get_abstract_mesh().axis_names or typed is None:
         return contextlib.nullcontext()
-    concrete = concrete_mesh(value)
+    concrete = concrete_mesh(value) if jax_core.trace_state_clean() else None
     return (jax.set_mesh(concrete) if concrete is not None
             else jax.sharding.use_abstract_mesh(typed.mesh.abstract_mesh))
 
@@ -1404,13 +1405,14 @@ def placed_on_mesh(array, names: LogicalAxes, *,
     """Place `array`'s leading `len(names)` dimensions by keeping each dimension's typed Explicit axes
     (excluding `apart`) and appending Auto axes from `logical_spec(names, ...)` that are outside `apart`
     and unused on any dimension and divide what the Explicit axes leave of that dimension."""
-    mesh = jax.sharding.get_abstract_mesh()
-    lead = len(names)
+    ambient = jax.sharding.get_abstract_mesh()
     placed = explicit_placement(jax.typeof(array))
+    mesh = placed.mesh.abstract_mesh if not ambient.axis_names and placed is not None else ambient
+    lead = len(names)
     kept = () if placed is None else spec_partitions(kept_axes(placed.spec, lambda axis: axis not in apart))
     used = set(apart) | spec_axes(jax.sharding.PartitionSpec(*kept))
     stated = (*kept, *(None,) * lead)[:lead]
-    laid = spec_partitions(logical_spec(names, array.shape[:lead]), lead)[:lead]
+    laid = spec_partitions(logical_spec(names, array.shape[:lead], mesh=mesh), lead)[:lead]
 
     def joined(explicit_entry, logical_entry, size: int):
         explicit, logical = mesh_axes(explicit_entry), mesh_axes(logical_entry)
