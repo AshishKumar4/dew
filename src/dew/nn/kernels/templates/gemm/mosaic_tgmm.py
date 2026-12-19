@@ -726,24 +726,21 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
         _stored_parts(family, summed, lambda value, at, **within: store(0, value, out_gmem, at, **within),
                       place, finish, columns=read)
         return
-    if partials is None:
-        sides_at = None if not sides else _side_tiles(family, sides, wg, *_tgmm_side_origins(
-            tile, wg, tiles, family), tiles.share, awaited)
-        _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place, finish,
-                       sides_at, columns=read)
-        return
-    (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered
-    cta = mosaic.cluster_index(tiles.cluster)
-    held, firsts = tail_of.slots(workspace, cta, wg, pairs)
-    # The merged tile stored as its family reads it out (`_stored_chunks`: tensor memory's a chunk at a time),
-    # its side tiles taken there: copied under its walk where its program owns it, else loaded by the program
-    # combining it (`awaited`).
+    # The tile stored as its family reads it out (`_stored_chunks`: tensor memory's a chunk at a time), its
+    # side tiles taken there: copied under its walk where its program owns it, else loaded by the program
+    # combining a balanced tail's tile (`awaited`).
     def stored(value) -> None:
         sides_at = None if not sides else _side_tiles(family, sides, wg, *_tgmm_side_origins(
             tile, wg, tiles, family), tiles.share, awaited)
         _stored_chunks(family, value, lambda chunk, at: store(0, chunk, out_gmem, at), place, finish,
                        sides_at, columns=read)
 
+    if partials is None:
+        stored(summed)
+        return
+    (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered
+    cta = mosaic.cluster_index(tiles.cluster)
+    held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
                     stored, firsts=firsts, slot=slot, exchange=store.partials)
 
