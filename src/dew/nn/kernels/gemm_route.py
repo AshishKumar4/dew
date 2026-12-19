@@ -272,9 +272,11 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     if not all(axis in mesh.axis_names and axis not in mesh.manual_axes for axis in held):
         return None
     prologued = splits['rows'] is not None and prologue is not None
-    bound = None
+    bound, formed = None, prologue
     if epilogue is not None or prologued:
-        # Both hooks as the whole call's launch binds them, its epilogue run as bound on each device's cells.
+        # Both hooks as the whole call's launch binds them, each run as bound on each device's cells: its
+        # whole program's restriction to a fragment of the whole call's domain, never retraced at a device's
+        # share of it (a prologue scaling by its rows' width, which a share's would halve).
         held = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
                             jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
                             out_dtype=out_dtype, precision=precision)
@@ -282,6 +284,7 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
                   for name, split in splits.items()}
         if prologued and not _prologue_follows(held, lhs.shape[-1], shards['rows']):
             return None
+        formed = held.prologue if prologued else prologue
         bound = None if held.handed is not None else held.epilogue
         unit = None if bound is None else cell_columns(bound)
         if epilogue is not None and (unit is None or rhs.shape[-1] % (shards['columns'] * unit)):
@@ -290,7 +293,7 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
 
     def local(lhs, rhs, group_sizes, *rest):
         held = rest[prologues:prologues + len(tables)]
-        return gradient(lhs, rhs, group_sizes, prologue_arrays=rest[:prologues],
+        return gradient(lhs, rhs, group_sizes, prologue=formed, prologue_arrays=rest[:prologues],
                         gather=jax.tree.unflatten(structure, held), epilogue=bound,
                         epilogue_sides=(rest[prologues + len(tables):], epilogue_axes))
 
