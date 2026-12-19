@@ -918,6 +918,26 @@ def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
     assert finished[2048][0] == finished[2048][1], finished
 
 
+def test_a_b300s_ragged_tile_prices_the_side_columns_its_last_piece_copies():
+    """A B300 tcgen05 tile 160 columns wide, read out 64 at a time, its epilogue's side of a tile's rows by
+    its columns staged a read-out chunk at a time beside a row's value staged once (`allocations.side_plan`):
+    the bytes its finish's copies move are its own columns', 64, 64 and its ragged last piece's 32
+    (`SidePlan.spans`, as `mosaic_gpu._spanned` copies them), its first piece's the row's and its first
+    chunk's, where three whole 64-column pieces were priced, a fifth more (row 18002)."""
+    from dew.nn.kernels.templates.gemm import pricing
+
+    tile = tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05", side_slots=2)
+    bf16, f32 = jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)
+    with generation.assumed("sm103"):
+        target = generation.gpu_target()
+        family = pricing.family_of(tile, bf16, target)
+        awaits = pricing.side_awaits(family, (128, 160), 64, ((("rows", "columns"), bf16), (("rows",), f32)),
+                                     target, turns=2, slots=2)
+    assert awaits.pieces == 3, awaits
+    assert awaits.moved == 128 * 160 * 2 + 128 * 4, awaits
+    assert awaits.first == 128 * 64 * 2 + 128 * 4, awaits
+
+
 def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them():
     """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048), its streams' tiles
     staged a read-out chunk at a time at a pair's 128 x 64 tile of one, two and three programs a

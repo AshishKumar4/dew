@@ -348,10 +348,14 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
     sized = [math.prod(shape) * jnp.dtype(dtype).itemsize
              for shape, (_, dtype) in zip(shapes, sides, strict=True)]
     if not plan.whole:
-        pieces = plan.pieces(part[1])
+        # Each piece's chunked bytes at its own columns, as its launch copies them (`SidePlan.spans`: a
+        # ragged width's last piece narrower).
+        spans = plan.spans(part[1])
         chunks = sum(size for size, chunked in zip(sized, plan.chunked, strict=True) if chunked)
-        return Awaits(pieces * fixed, pieces=pieces if slots > 1 else 1,
-                      moved=pieces * chunks + sum(sized) - chunks, first=sum(sized))
+        once = sum(sized) - chunks
+        return Awaits(len(spans) * fixed, pieces=len(spans) if slots > 1 else 1,
+                      moved=once + chunks * sum(spans) / plan.staged,
+                      first=once + chunks * spans[0] / plan.staged)
     if turns > 1 or not allocations.copied_early(family, whole=True):
         return Awaits(fixed, moved=sum(sized))
     seconds = fixed + per_byte * sum(sized)

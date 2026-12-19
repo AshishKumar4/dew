@@ -91,6 +91,7 @@ from dew.nn.kernels.templates.gemm.allocations import (
     multicast,
     operand_streams,
     parts_staged,
+    piece_columns,
     side_plan,
     stepped_sides,
     stores_whole,
@@ -1146,10 +1147,9 @@ def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int |
 
 
 def _spanned(start, staged: int, width: int) -> int:
-    """Dew: the columns of a `width`-wide tile's side tiles staged `staged` at a time a chunk from column
-    `start` reads: `staged`, a ragged width's last chunk what is left (`stores.column_spans`, row 17930); a
-    chunk at a traced column a whole one (`Issuer.rolled_chunks` rolls no ragged width)."""
-    return staged if not isinstance(start, int) else min(staged, width - start)
+    """Dew: the columns a chunk of a `width`-wide tile's side tiles staged `staged` at a time reads from
+    column `start` (`allocations.piece_columns`, the extents its price reads too)."""
+    return piece_columns(start, staged, width)
 
 
 def _staged_slots(side: tuple) -> int:
