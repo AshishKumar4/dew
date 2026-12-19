@@ -56,6 +56,7 @@ class Clocked:
     store: tuple[float, float] | None = None
     store_reduce: tuple[float, float] | None = None
     gather: tuple[float, float] | None = None
+    tmem_load: tuple[float, float] | None = None
 
 
 UNCLOCKED = Clocked()
@@ -318,6 +319,13 @@ class GpuTarget:
         """A TMA gather4's fixed seconds and seconds an instruction on one multiprocessor of this die at
         its clock (`Clocked.gather`); None where unmeasured."""
         return self.clocks.gather
+
+    @property
+    def tmem_load_latency(self) -> tuple[float, float] | None:
+        """A waited tcgen05.ld's fixed seconds and seconds per byte moved from tensor memory into one
+        warpgroup's registers (32x32b loads of a chunk's columns) on one multiprocessor at its clock
+        (`Clocked.tmem_load`); None where unmeasured."""
+        return self.clocks.tmem_load
 
     @property
     def fence_latency(self) -> tuple[float, float] | None:
