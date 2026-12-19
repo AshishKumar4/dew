@@ -645,8 +645,9 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("entries", "picked", "target"), [
-    (1024, 256, "sm90"), (8192, 256, "sm90"), (32768, 256, "sm90"), (32768, 256, "sm100"),
-    (32768, 256, "sm103"), (16384, 8192, "sm90"), (16384, 8192, "sm100"), (16384, 8192, "sm103")])
+    (1024, 256, "sm90"), (1024, 256, "sm103"), (8192, 256, "sm90"), (32768, 256, "sm90"),
+    (32768, 256, "sm100"), (32768, 256, "sm103"), (16384, 8192, "sm90"), (16384, 8192, "sm100"),
+    (16384, 8192, "sm103")])
 def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, picked, target):
     """`top_k_keys` of a QSA layer's window scores (`[2, 512, entries]`, its top `picked`; 8192 a
     32768-token call's 4-token blocks, 32768 a 131072-token one's, 16384 a 65536-token one's keeping 8192)
