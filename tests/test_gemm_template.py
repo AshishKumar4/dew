@@ -1290,8 +1290,9 @@ def _momentum_per_column(dw, momentum, decay, scale, rows):
 
 
 def _momentum_per_row(dw, momentum, decay, scale, rows):
-    """`_momentum` over the gradient's depth: an update reading its logical domain's rows."""
-    return _momentum(dw, momentum, decay, scale, rows) / dw.shape[0]
+    """`_momentum` over the gradient's depth (its rows, a matrix's or each group's): an update reading its
+    logical domain's rows."""
+    return _momentum(dw, momentum, decay, scale, rows) / dw.shape[-2]
 
 
 def _streams_summed(first, second):
