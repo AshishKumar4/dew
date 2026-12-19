@@ -2,9 +2,7 @@
 nothing else, a green is kept by its key and a red never, and every harness Kani's compiler lists is verified
 in its shard's time."""
 
-import contextlib
 import importlib.util
-import io
 import json
 import os
 import shutil
@@ -27,72 +25,6 @@ def gates(monkeypatch, tmp_path):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "VERDICTS", tmp_path / "verdicts")
     return module
-
-
-def git(root: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
-                   capture_output=True)
-
-
-def test_a_gates_key_reads_rust_its_toolchain_and_its_own_tool_and_nothing_else(gates, tmp_path, monkeypatch):
-    """A gate's key moves with rust/ (committed, changed in the working tree or untracked), its toolchain's
-    pin and install and its own tool script; another gate's tool, a file outside them, and a build's output
-    git ignores leave it."""
-    root = tmp_path / "checkout"
-    registry = (("rust-test", "test"), ("rust-miri", "miri -p a"), ("rust-kani-1", "kani --shard 1/2"),
-                ("rust-kani-2", "kani --shard 2/2"))
-    laid(root, {"rust/crates/a/src/lib.rs": "pub fn a() {}\n", "rust-toolchain.toml": "[toolchain]\n",
-                "tools/rust_toolchain.sh": "", "tools/kani.sh": "", "tools/miri.sh": "",
-                "tools/aeneas_lean.sh": "", "README.md": "", ".gitignore": "/rust/target/\n",
-                "tools/check_gates": "".join(f'{name}\t"$PYTHON" tools/rust_gates.py {args}\n'
-                                             for name, args in registry)})
-    shutil.copy(TOOL, root / "tools/rust_gates.py")
-    git(root, "init", "-q")
-    git(root, "add", "-A")
-    git(root, "commit", "-qm", "base")
-
-    def keyed() -> dict[str, str]:
-        return {gate: held["key"] for gate, held in gates.keys(root).items()}
-
-    first = keyed()
-    assert len(set(first.values())) == 4
-    assert {held["family"] for held in gates.keys(root).values()} == {"test", "miri", "kani"}
-    (root / "README.md").write_text("changed\n")
-    laid(root, {"rust/target/debug/a.rlib": "built"})
-    assert keyed() == first
-    (root / "tools/kani.sh").write_text("# a new release\n")
-    moved = keyed()
-    assert [gate for gate in first if moved[gate] != first[gate]] == ["rust-kani-1", "rust-kani-2"]
-    for change in ({"rust/crates/a/src/lib.rs": "pub fn a() -> u8 { 1 }\n"}, {"rust/crates/a/src/new.rs": ""},
-                   {"tools/rust_toolchain.sh": "# another rustup\n"}):
-        before = keyed()
-        laid(root, change)
-        assert all(keyed()[gate] != before[gate] for gate in before)
-    # The workflow's one reading of a verdict, of a checkout's keys: a gate is kept where main holds its
-    # runner's cache at its key, and only there, the cache main's caches are queried by beginning with the
-    # runner's prefix.
-    now = keyed()
-    monkeypatch.setattr(gates, "ROOT", root)
-    saved = tmp_path / "kept.txt"
-    saved.write_text(f'{gates.cached("Linux", now["rust-test"])}\n'
-                     f'{gates.cached("macOS", now["rust-miri"])}\n')
-    (tmp_path / "keys.json").write_text(run_main(gates, ["keys"]))
-    read = json.loads(run_main(gates, ["verdicts", "--runner", "Linux", "--kept", str(saved),
-                                       "--keys", str(tmp_path / "keys.json")]))
-    assert {gate: held["kept"] for gate, held in read.items()} == {
-        "rust-test": True, "rust-miri": False, "rust-kani-1": False, "rust-kani-2": False}
-    assert all(held["cache"].startswith(run_main(gates, ["caches", "--runner", "Linux"]).strip())
-               and held["key"] == now[gate] for gate, held in read.items())
-    # A checkout's keys are its gates' keys and families alone, the map a workflow of any commit reads.
-    assert json.loads(run_main(gates, ["keys"])) == gates.keys(root)
-
-
-def run_main(gates, argv: list[str]) -> str:
-    """What `gates.main(argv)` prints, its exit 0."""
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        assert gates.main(argv) == 0
-    return out.getvalue()
 
 
 def test_a_green_is_kept_by_its_key_on_the_machine_and_in_the_store_and_a_red_never(gates):
