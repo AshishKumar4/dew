@@ -1882,8 +1882,8 @@ class MosaicGmm(_Mosaic):
             # split over every group.
             census = None if dense else row_tiles.census(
                 sizes, self._output_rows(ba, unswapped, family), pricing.tile_rows(unswapped, family),
-                row_tiles.row_unit(family, self._operand_dtype(ba)), matrices=bank.shape[0],
-                share=unswapped.share, first=call.get('first'))
+                row_tiles.row_unit(family, self._operand_dtype(ba)), bank.shape[0], unswapped.share,
+                call.get('first'))
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
                                     groups=None if dense else groups, stated=census)
             routed, active = (rows, groups) if census is None else (census.rows, census.groups)

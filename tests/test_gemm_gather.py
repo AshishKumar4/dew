@@ -721,7 +721,7 @@ def test_a_staged_calls_unrouted_rows_are_stored_and_finished_and_never_read(gen
 def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_its_planner_prices(
         generation_name):
     """A scattered down projection of 32 experts' 8192 rows (2048 to 2048) states its work as its planner
-    prices it (`row_tiles.census`, `mosaic_gpu._gmm_walk`): in a 128-expert bank its launches' work as
+    prices it (`row_tiles.census`, `mosaic_gpu._walk`): in a 128-expert bank its launches' work as
     their emission counts it (`emission.work_of`) reads the 32 routed experts' matrices alone and
     walks their tiles alone, as in a 32-expert bank but for its table's slots, where it stated all 128
     matrices and every group's most tiles (row 17903); both at the pair's one tile, unsplit."""
@@ -784,9 +784,10 @@ def test_a_stacks_layer_at_a_traced_index_is_priced_and_stated_by_its_stated_gro
         walk = op._priced(call, pair, target)
         priced[name] = (walk.output, walk.stores, walk.operand_bytes)
     assert priced["layer"] == priced["bank"], priced
-    # Its statement's flops and bytes its bank's, but for the layer's index the launch reads.
+    # Its statement's flops and bytes its bank's, but for the layer's index the launch reads: none of the
+    # stack's other matrices.
     (layer_flops, layer_bytes), (bank_flops, bank_bytes) = stated["layer"], stated["bank"]
-    assert layer_flops == bank_flops and abs(layer_bytes - bank_bytes) < depth, stated
+    assert layer_flops == bank_flops and 0 <= layer_bytes - bank_bytes < depth * width * 2, stated
 
 
 def test_a_hopper_tiles_idle_consumers_issue_no_products_in_its_statement():

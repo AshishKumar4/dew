@@ -246,9 +246,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
     row_tile = tiles.block_m * tiles.cluster
     table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, matrices)
-    # Its stated groups' work as its planner counts it (`row_tiles.census`), however its table is traced.
-    census = None if dense else row_tiles.census(group_sizes, m, row_tile, unit, matrices=matrices,
-                                                 share=tiles.share, first=first)
+    census = None if dense else row_tiles.census(group_sizes, m, row_tile, unit, matrices, tiles.share, first)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
     prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
         prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
@@ -602,9 +600,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
         stores=(m, block_m * pair, dense or aligned, scatter is not None), read=reading.columns,
         forms=forms, plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)),
         scale_loads=scale_loads)
-    walk = _gmm_walk(tiles, family, shape, rows, table,
-                     () if gather is not None else tuple(each for each in (lhs, joined) if each is not None),
-                     (rhs, paired, *(formed or ()), *beside_matrices))
+    walk = _walk(tiles, family, shape, rows, table, lhs, joined, gather, rhs, paired, formed, beside_matrices)
     tables, guarded = _body_reads((step_scales, mx_scales, gather, scatter, formed), when, into, flagged)
     def body(*gmems):
         (table_gmem, lhs_gmem, matrix_gmems), (scale_gmems, mx_gmems, gather_gmem), refs = _gmm_refs(
@@ -701,23 +697,25 @@ def _typed(dtypes: tuple, out_forms: tuple, tiles: Tiles, group_sizes, dense: bo
                                      scattered=scatter is not None), aligned)
 
 
-def _gmm_walk(tiles: Tiles, family, shape: tuple, rows: int | None, table, row_operands: tuple,
-              banks: tuple) -> Walk:
+def _walk(tiles: Tiles, family, shape: tuple, rows: int | None, table, lhs, joined, gather, rhs, paired,
+          formed: tuple | None, beside: tuple) -> Walk:
     """Dew: `gmm`'s walk (`pricing.gmm_walk`) of a call of `shape` (`[m, n, k, groups, census]`, `rows` its
     called rows) over its `table`, a dense call's none: where `gmm` states its groups' census (its sizes the
     host's as it traces, `row_tiles.census`, whatever its table), its statement's work (rows 17902, 17903),
-    less the bytes of its operands that census reads none of: of its `row_operands` (its rows and its joined
-    rows; a gathered call's none, its table's rows the gather's slots, not its rows'), those past every
+    less the bytes of its operands that census reads none of: of its rows `lhs` and `joined` (a call
+    gathering them at `gather`, none: its table's rows the gather's slots, not its rows'), those past every
     routed tile's window (`Census.unread_rows`: a pair's last tile reads its whole window, past its routed
-    rows), and of its `banks` (its matrix, a paired one's, its formed parts and the matrices beside it, each
-    a matrix a group), those of no routed group (row 17904)."""
-    (m, n, k, g, census), banks = shape, [each for each in banks if each is not None]
+    rows), and of its banks (`rhs`, a `paired` one, its `formed` parts and the matrices `beside` it, each a
+    matrix a group), those of no routed group (row 17904)."""
+    m, n, k, g, census = shape
     walk = gmm_walk(tiles, family, rows=m, called=rows, width=n, depth=k, groups=None if table is None else g,
                     stated=census)
     if census is None:
         return walk
+    read = () if gather is not None else tuple(each for each in (lhs, joined) if each is not None)
+    banks = tuple(each for each in (rhs, paired, *(formed or ()), *beside) if each is not None)
     return dataclasses.replace(walk, unread=sum(
-        census.unread_rows(each.shape[0]) * unit_cost.stored(each) for each in row_operands) + sum(
+        census.unread_rows(each.shape[0]) * unit_cost.stored(each) for each in read) + sum(
         census.unread_matrices(bank.shape[0]) * unit_cost.stored(bank) for bank in banks))
 
 
