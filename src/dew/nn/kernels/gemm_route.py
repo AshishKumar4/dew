@@ -202,7 +202,6 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     of it (`locality.cell_columns`: a hook needing its whole output, or one reading 32-column blocks split at
     48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
     (`launched_whole`)."""
-    from dew.mesh import placed_once
     from dew.nn.sharding import typed_mesh
 
     prologue, prologue_arrays, prologue_axes = prologue
@@ -212,7 +211,6 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     if found is None:
         return None
     kept, splits, splitting = found
-    splits = dict(zip(splits, placed_once(tuple(splits.values())), strict=True))
     with typed_mesh(splitting):
         return _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
                              (tables, structure), epilogue, epilogue_sides, kept, splits,
@@ -228,6 +226,7 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
     another way resharded to it (a gain split on `(fsdp, tensor)` beside features on `fsdp`), its split
     placing a dimension the product's operands leave whole. None where another dimension is split, a side's
     kept one by two sets of axes the product's leave whole, or none."""
+    from dew.mesh import mesh_axes, placed_once
     from dew.nn.sharding import explicit_spec
 
     # The rows' columns are the gradient's rows; the cotangent's its columns.
@@ -237,8 +236,9 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
                    **{head + place: axes.index(name) for place, axes in enumerate(epilogue_axes)
                       if name in axes}}
             for name, own in (('rows', 0), ('columns', 1))}
-    found: dict[str, dict] = {'rows': {}, 'columns': {}}
-    placed_by_product: set[str] = set()
+    # Each dimension's splits: the product's operands' (its rows and cotangent, first), and its sides'.
+    product: dict[str, dict] = {'rows': {}, 'columns': {}}
+    sided: dict[str, dict] = {'rows': {}, 'columns': {}}
     for place, operand in enumerate(operands):
         placed = None if operand is None else explicit_spec(operand)
         entries = () if placed is None else placed.spec.partitions
@@ -246,15 +246,20 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
         if any(entry is not None for at, entry in enumerate(entries) if at not in dims):
             return None
         for at, name in dims.items():
-            # The product's operands (its rows and cotangent, first) place their dimension alone.
-            if at < len(entries) and entries[at] is not None and name not in placed_by_product:
-                found[name].setdefault(entries[at], operand)
-                if place < 2:
-                    placed_by_product.add(name)
-    if any(len(each) > 1 for each in found.values()) or not any(found.values()):
+            if at < len(entries) and entries[at] is not None:
+                (product if place < 2 else sided)[name].setdefault(entries[at], operand)
+    names = ('rows', 'columns')
+    if any(len(product[name]) > 1 or (not product[name] and len(sided[name]) > 1) for name in names):
         return None
-    splits = {name: next(iter(each), None) for name, each in found.items()}
-    return kept, splits, next(iter({**found['rows'], **found['columns']}.values()))
+    # The product's operands place their dimensions first, the rows' before the columns'; a side's split
+    # then places a dimension they leave whole on the axes they leave (`placed_once`), the side resharded.
+    placed = placed_once((*(next(iter(product[name]), None) for name in names),
+                          *(None if product[name] else next(iter(sided[name]), None) for name in names)))
+    splits = {name: placed[at] or placed[at + len(names)] for at, name in enumerate(names)}
+    splitting = next((operand for name in names for entry, operand in (*product[name].items(),
+                                                                         *sided[name].items())
+                      if set(mesh_axes(entry)) & set(mesh_axes(splits[name]))), None)
+    return None if splitting is None else (kept, splits, splitting)
 
 
 def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,

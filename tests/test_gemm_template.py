@@ -1532,7 +1532,8 @@ def _width_gained(rows, gain):
 @pytest.mark.parametrize("case", ["one axis on both", "a declared column-local prologue",
                                   "a proven column-local prologue", "a prologue reading its rows' width",
                                   "a proven prologue, an fp32 cotangent", "a gain split on both axes",
-                                  "columns split on both axes, the rows on one"])
+                                  "columns split on both axes, the rows on one",
+                                  "whole features, the depth rows' scale on the columns' axis"])
 def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_prologue(case):
     """A grouped kernel gradient (`gemm.gemm_t`) through a momentum update on eight devices of an fsdp axis
     of two and a tensor axis of four, Explicit, traced for a B300's native launch, each device's cells its
@@ -1548,7 +1549,9 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_pr
     the product's operands placing the cells and the gain resharded to them, where its own split refused
     the map; or the cotangent's columns split on both axes beside the rows on one, the columns keeping the
     axis the rows leave (`mesh.placed_once`, `ragged_placement`'s too), where the rule dropped them whole
-    (row 17944's train review)."""
+    (row 17944's train review); or whole features beside cotangent columns and the depth rows' scale on one
+    axis, the cotangent's columns keeping it as XLA's placement does, the scale gathered, where the side's
+    claim on the rows took it (the product's operands' axes reserved before a side's)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     depth, width = 256, 512
@@ -1564,7 +1567,8 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_pr
     mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("fsdp", "tensor"),
                 axis_types=(AxisType.Explicit,) * 2)
     shared = case == "one axis on both"
-    features, columns = ("tensor", None) if shared else ("fsdp", "tensor")
+    whole = case == "whole features, the depth rows' scale on the columns' axis"
+    features, columns = ("tensor", None) if shared else (None, "tensor") if whole else ("fsdp", "tensor")
     both = ("fsdp", "tensor")
     gained = both if case == "a gain split on both axes" else features
     cotangent = both if case == "columns split on both axes, the rows on one" else "tensor"
@@ -1572,7 +1576,7 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_pr
         place = functools.partial(NamedSharding, mesh)
         x, dy, gain, rows, momentum = (jax.device_put(each, place(spec)) for each, spec in (
             (x, PartitionSpec(None, features)), (dy, PartitionSpec(None, cotangent)),
-            (gain, PartitionSpec(gained)), (rows, PartitionSpec(features)),
+            (gain, PartitionSpec(gained)), (rows, PartitionSpec("tensor" if whole else features)),
             (momentum, PartitionSpec(None, features, columns))))
         decay, scale = (jax.device_put(each, place(PartitionSpec(columns))) for each in (decay, scale))
         prologue = None if formed is None else Hook(formed, (Side(gain, ("depth",)),))
@@ -1582,8 +1586,8 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_pr
         got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
     shapes = {(each.arguments.arguments["tokens"].shape, each.arguments.arguments["cotangent"].shape)
               for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)}
-    assert shapes == ({((ROWS, depth // 4), (ROWS, width))} if shared
-                      else {((ROWS, depth // 2), (ROWS, width // 4))}), shapes
+    split = (depth // 4, width) if shared else (depth, width // 4) if whole else (depth // 2, width // 4)
+    assert shapes == {((ROWS, split[0]), (ROWS, split[1]))}, shapes
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
