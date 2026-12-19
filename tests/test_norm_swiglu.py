@@ -1323,6 +1323,20 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["triton"] * 2
 
 
+def _hc_write_hook(old, comb, post, out, parts: int):
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    def mix(streams, comb_t, post_t, out_t):
+        def stream(k):
+            total = functools.reduce(jnp.add, (comb_t[j][k] * streams[j] for j in range(parts)))
+            return (post_t[k] * out_t).astype(jnp.bfloat16) + total.astype(jnp.bfloat16)
+
+        return tuple(stream(k) for k in range(parts))
+
+    return Hook(mix, (Side(old, ("rows", "parts", "columns")), Side(comb, ("rows", "parts", "parts")),
+                      Side(post, ("rows", "parts")), Side(out, ("rows", "columns"))))
+
+
 @pytest.mark.parametrize("mapped", [False, True], ids=["its squares", "its squares and the next map's sums"])
 @pytest.mark.parametrize("target", ["sm90", "sm103"])
 def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(target, mapped):
@@ -1337,22 +1351,12 @@ def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(ta
     from test_lowering import _operations
 
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates.hooks import Hook, Side
 
     tokens, parts, width = 8192, 4, 2048
 
-    def mix(streams, comb, post, out):
-        def stream(k):
-            total = functools.reduce(jnp.add, (comb[j][k] * streams[j] for j in range(parts)))
-            return (post[k] * out).astype(jnp.bfloat16) + total.astype(jnp.bfloat16)
-
-        return tuple(stream(k) for k in range(parts))
-
     def write(old, comb, post, out, table):
-        return norm_swiglu.formed_statistics(Hook(mix, (
-            Side(old, ("rows", "parts", "columns")), Side(comb, ("rows", "parts", "parts")),
-            Side(post, ("rows", "parts")), Side(out, ("rows", "columns")))), dtype=jnp.bfloat16,
-            table=table if mapped else None)
+        return norm_swiglu.formed_statistics(_hc_write_hook(old, comb, post, out, parts),
+                                             dtype=jnp.bfloat16, table=table if mapped else None)
 
     streams = jax.ShapeDtypeStruct((tokens, parts, width), jnp.bfloat16)
     specs = (streams, jax.ShapeDtypeStruct((tokens, parts, parts), jnp.bfloat16),
@@ -1367,6 +1371,178 @@ def test_a_hyper_connections_written_streams_and_their_squares_are_one_launch(ta
              if operation[0] in ("stablehlo.dot_general", "stablehlo.reduce")
              and any(math.prod(shape) >= tokens * width for shape, _ in operation[2])]
     assert not whole, whole
+
+
+def _two_comb_hc_hook(old, c1, c2, post, out, *, parts: int, extra_parts: frozenset[int], composed: bool):
+    """Two-matrix 16-stream hyper-connection hook: either skewed (`composed=False`) or composed two-stage
+    (`composed=True`, exceeding the single-output register budget)."""
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    def mix(streams, m1, m2, p, o):
+        if composed:
+            mid = tuple(functools.reduce(jnp.add, (m1[j][k] * streams[j] for j in range(parts)))
+                        for k in range(parts))
+            return tuple((p[k] * o).astype(jnp.bfloat16)
+                         + functools.reduce(jnp.add, (m2[j][k] * mid[j] for j in range(parts))
+                                            ).astype(jnp.bfloat16) for k in range(parts))
+        return tuple((p[k] * o).astype(jnp.bfloat16) + (
+            functools.reduce(jnp.add, (m1[j][k] * streams[j] for j in range(parts)))
+            + (functools.reduce(jnp.add, (m2[j][k] * streams[j] for j in range(parts)))
+               if k in extra_parts else 0.0)).astype(jnp.bfloat16) for k in range(parts))
+
+    return Hook(mix, (Side(old, ("rows", "parts", "columns")), Side(c1, ("rows", "parts", "parts")),
+                      Side(c2, ("rows", "parts", "parts")), Side(post, ("rows", "parts")),
+                      Side(out, ("rows", "columns"))))
+
+
+def _check_overbudget_formed_routes(specs, arrays, *, parts: int, extra_parts: frozenset[int]):
+    """Verify canonical `WRITTEN` route selection and algebra refusal on a 294-live single-output hook."""
+    import dew
+    from dew.nn import programs as dew_programs
+    from dew.nn.kernels.selection import KernelRefused
+
+    def composed_fn(*a, impl="auto"):
+        return norm_swiglu.formed_statistics(
+            _two_comb_hc_hook(*a, parts=parts, extra_parts=extra_parts, composed=True),
+            dtype=jnp.bfloat16, implementation=impl)
+
+    # 1. Forced `chosen(rms_norm="pallas")` raises `KernelRefused(register_budget)`.
+    with generation.assumed("sm103"), generation.chosen(rms_norm="pallas"), pytest.raises(
+            KernelRefused) as raised:
+        jax.make_jaxpr(composed_fn)(*specs)
+    assert raised.value.first.code == "register_budget", raised.value.first
+
+    # 2. Unforced `implementation="auto"` publishes `'xla'` (with refusal `'register_budget'`), zero launches.
+    with generation.assumed("sm103"), generation.routes() as seen_routes:
+        auto_traced = jax.make_jaxpr(composed_fn)(*specs)
+    norm_routes = [r for r in seen_routes if r.choice is generation.Choice.RMS_NORM]
+    assert norm_routes and all(r.kernel == "xla" and r.refusal is not None
+                               and r.refusal.code == "register_budget" for r in norm_routes), norm_routes
+    assert not any(eq.primitive in dew_programs.NATIVE_KERNELS
+                   for eq in dew_programs.equations(auto_traced.jaxpr))
+    with generation.assumed("sm103", interpreted=True):
+        composed_auto = composed_fn(*arrays, impl="auto")
+    for got_t, ref_t in zip(composed_auto, composed_fn(*arrays, impl="xla"), strict=True):
+        np.testing.assert_array_equal(np.asarray(got_t), np.asarray(ref_t))
+
+    # 3. Algebra `statistics.written` admits a fitting single-mix 16-stream region, and refuses the
+    # over-budget composed region (no rewrite and zero published RMSNorm routes; reverting the native request
+    # in `statistics._call` admits an XLA replacement and publishes an RMSNorm route).
+    def fitting_region(old, c1, post, out):
+        mixed = (post.astype(jnp.bfloat16)[..., None] * out[:, None, :]
+                 + jnp.einsum("tjk,tjd->tkd", c1.astype(jnp.float32), old.astype(jnp.float32)
+                              ).astype(jnp.bfloat16))
+        return mixed, jnp.sum(jnp.square(mixed.astype(jnp.float32)), axis=(-2, -1))
+
+    def composed_region(old, c1, c2, post, out):
+        mid = jnp.einsum("tjk,tjd->tkd", c1.astype(jnp.float32), old.astype(jnp.float32))
+        mixed = (post.astype(jnp.bfloat16)[..., None] * out[:, None, :]
+                 + jnp.einsum("tjk,tjd->tkd", c2.astype(jnp.float32), mid).astype(jnp.bfloat16))
+        return mixed, jnp.sum(jnp.square(mixed.astype(jnp.float32)), axis=(-2, -1))
+
+    fit_specs = (specs[0], specs[1], specs[3], specs[4])
+    with generation.assumed("sm103"), tuning.seen() as fit_launches:
+        dew.jit(fitting_region).trace(*fit_specs)
+    assert any(isinstance(each.op, norm_swiglu.FormedStatistics) for each in fit_launches), fit_launches
+    with generation.assumed("sm103"), generation.routes() as alg_routes, tuning.seen() as launches:
+        dew.jit(composed_region).trace(*specs)
+    assert not any(isinstance(each.op, norm_swiglu.FormedStatistics) for each in launches), launches
+    assert not [r for r in alg_routes if r.choice is generation.Choice.RMS_NORM], alg_routes
+
+
+def test_a_wide_hyper_connections_statistics_walk_tiles_overflow_mixes_without_spilling():
+    """An 8-stream hyper-connection (`parts=8, mixes=80`, row 17784) compiled for a compile-only B300 and
+    checked interpreted against XLA: `formed_statistics` runs once (owning the written streams and squares),
+    tiling overflow mixes across `(mixes, parts)` via `stream_map`'s register-budget planner so every B300
+    launch compiles with zero spills and matches XLA's `(streams, squares, sums)`."""
+    from kernel_compile import lowered_for
+    from reference_error import assert_rows_near
+
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled, refusals
+
+    parts, mixes = 8, 80
+
+    def write(old, comb, post, out, table, *, impl="auto"):
+        return norm_swiglu.formed_statistics(_hc_write_hook(old, comb, post, out, parts),
+                                             dtype=jnp.bfloat16, table=table, implementation=impl)
+
+    tokens, width = 1024, 2048
+    streams = jax.ShapeDtypeStruct((tokens, parts, width), jnp.bfloat16)
+    specs = (streams, jax.ShapeDtypeStruct((tokens, parts, parts), jnp.bfloat16),
+             jax.ShapeDtypeStruct((tokens, parts), jnp.bfloat16),
+             jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16),
+             jax.ShapeDtypeStruct((mixes, parts * width), jnp.float32))
+    with generation.assumed("sm103"), refusals.scope():
+        lowered = lowered_for(write, specs, "sm103")
+        calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
+        exe = lowered.compile()
+        assert not refusals.misses()
+        bins = [(b.kernel.split("__")[0], b.registers, b.frame) for b in assembled.binaries(exe)]
+    assert calls[0] == "formed_statistics" and calls.count("formed_statistics") == 1, calls
+    assert "formed_statistics_mixes" in calls, calls
+    assert bins and all(frame == 0 for _, _, frame in bins), bins
+
+    rng = np.random.default_rng(17784)
+    # Multi-tile width (512 > 128 column tile) verifies `group * tiles + tile` indexing in grouped tail.
+    small_t, small_w = 4, 512
+    old_a = jnp.asarray(rng.normal(size=(small_t, parts, small_w)) * 0.3, jnp.bfloat16)
+    comb_a = jnp.asarray(rng.normal(size=(small_t, parts, parts)) * 0.2, jnp.bfloat16)
+    post_a = jnp.asarray(rng.normal(size=(small_t, parts)) * 0.2, jnp.bfloat16)
+    out_a = jnp.asarray(rng.normal(size=(small_t, small_w)) * 0.3, jnp.bfloat16)
+    tbl_a = jnp.asarray(rng.normal(size=(mixes, parts * small_w)) * 0.1, jnp.float32)
+    with generation.assumed("sm103", interpreted=True):
+        got = norm_swiglu._written_statistics(_hc_write_hook(old_a, comb_a, post_a, out_a, parts), 0,
+                                              tbl_a, jnp.bfloat16, kernel="pallas", interpret=True)
+    ref = write(old_a, comb_a, post_a, out_a, tbl_a, impl="xla")
+    for g, r in zip(got, ref, strict=True):
+        g_arr, r_arr = np.asarray(g, np.float64), np.asarray(r, np.float64)
+        assert_rows_near(g_arr.reshape(small_t, -1), r_arr.reshape(small_t, -1), "hc8 stats", scaled=2e-3)
+
+    # Wide write-only (`hc_mult=16`, 308 live > 239), heterogeneous 16-part skew, and 2-stage composed mixes
+    # (294 live per single output): every launched walk stays within budget and compiles with zero spills.
+    wide_parts = 16
+    extra_parts = frozenset({0, 1, 2, 9, 10, 11, 12, 13})
+
+    def check_unspilled(fn, fn_specs, *, min_launches: int = 1):
+        with generation.assumed("sm103"), refusals.scope():
+            low = lowered_for(fn, fn_specs, "sm103")
+            names = [call.name.split("__")[0] for call in kernel_calls(low, unrun=True)]
+            exe_bins = [(b.kernel.split("__")[0], b.registers, b.frame)
+                        for b in assembled.binaries(low.compile())]
+            assert not refusals.misses()
+        assert names.count("formed_statistics") >= min_launches, names
+        assert exe_bins and all(frame == 0 for _, _, frame in exe_bins), exe_bins
+
+    def write16(old, comb, post, out, *, impl="auto"):
+        return norm_swiglu.formed_statistics(_hc_write_hook(old, comb, post, out, wide_parts),
+                                             dtype=jnp.bfloat16, implementation=impl)
+
+    specs16 = (jax.ShapeDtypeStruct((tokens, wide_parts, width), jnp.bfloat16),
+               jax.ShapeDtypeStruct((tokens, wide_parts, wide_parts), jnp.bfloat16),
+               jax.ShapeDtypeStruct((tokens, wide_parts), jnp.bfloat16),
+               jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16))
+    skew_specs = (specs16[0], specs16[1], specs16[1], specs16[2], specs16[3])
+    check_unspilled(write16, specs16, min_launches=2)
+    check_unspilled(
+        lambda *a: norm_swiglu.formed_statistics(
+            _two_comb_hc_hook(*a, parts=wide_parts, extra_parts=extra_parts, composed=False),
+            dtype=jnp.bfloat16),
+        skew_specs, min_launches=2)
+
+    old16 = jnp.asarray(rng.normal(size=(small_t, wide_parts, 256)) * 0.3, jnp.bfloat16)
+    comb16 = jnp.asarray(rng.normal(size=(small_t, wide_parts, wide_parts)) * 0.2, jnp.bfloat16)
+    comb2_16 = jnp.asarray(rng.normal(size=(small_t, wide_parts, wide_parts)) * 0.2, jnp.bfloat16)
+    post16 = jnp.asarray(rng.normal(size=(small_t, wide_parts)) * 0.2, jnp.bfloat16)
+    out16 = jnp.asarray(rng.normal(size=(small_t, 256)) * 0.3, jnp.bfloat16)
+    with generation.assumed("sm103", interpreted=True):
+        got16 = norm_swiglu._written_statistics(_hc_write_hook(old16, comb16, post16, out16, wide_parts), 0,
+                                                None, jnp.bfloat16, kernel="pallas", interpret=True)
+    for g, r in zip(got16, write16(old16, comb16, post16, out16, impl="xla"), strict=True):
+        assert_rows_near(np.asarray(g, np.float64).reshape(small_t, -1),
+                         np.asarray(r, np.float64).reshape(small_t, -1), "hc16 stats", scaled=2e-3)
+    _check_overbudget_formed_routes(skew_specs, (old16, comb16, comb2_16, post16, out16),
+                                    parts=wide_parts, extra_parts=extra_parts)
 
 
 def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_launch():
