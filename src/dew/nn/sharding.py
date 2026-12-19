@@ -1319,28 +1319,20 @@ def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> C
     return summed
 
 
-def reductions_aligned[T](tree: T) -> T:
-    """`tree`'s arrays each typed `reduced` over every mesh axis one of them is, where it lies whole along
-    the axis (`reduced_by`'s union): a row operation's reduced rows beside replicated weights, tables or
-    queries (a read's), which JAX's programs refuse together, taken alike by every route it dispatches to,
-    each operand's cotangent then summed over the axes as its type says (row 17929's review); `tree` as it
-    is where none is reduced."""
-    leaves, structure = jax.tree.flatten(tree)
-    placed = [explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
-              for leaf in leaves]
-    reduced = frozenset().union(*(each.spec.reduced for each in placed if each is not None))
-    if not reduced:
-        return tree
-
-    def aligned(leaf, own: jax.sharding.NamedSharding | None):
-        spec = jax.sharding.PartitionSpec() if own is None else own.spec
-        if not isinstance(leaf, jax.Array) or reduced <= spec.reduced or reduced & (
-                spec_axes(spec) | spec.unreduced):
+def reductions_dropped[T](tree: T) -> T:
+    """`tree`'s arrays typed `reduced` retyped whole on every device as their values are, each array as
+    placed otherwise, so an operation of them beside replicated weights, tables or queries (a read's) runs
+    alike on every route it dispatches to: XLA's program refuses reduced operands beside replicated ones, and
+    its contractions of reduced operands give replicated results, so no route can keep the reduction through
+    them; each operand's cotangent summed over the axes as its type says at the retyping (`reshard`'s
+    transpose; row 17929's review)."""
+    def dropped(leaf):
+        placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
+        if placed is None or not placed.spec.reduced:
             return leaf
-        return jax.sharding.reshard(leaf, spec.update(reduced=spec.reduced | reduced))
+        return jax.sharding.reshard(leaf, placed.spec.update(reduced=frozenset()))
 
-    return jax.tree.unflatten(structure, [aligned(leaf, own)
-                                          for leaf, own in zip(leaves, placed, strict=True)])
+    return jax.tree.map(dropped, tree)
 
 
 def reduced_by(*arrays) -> frozenset[str]:

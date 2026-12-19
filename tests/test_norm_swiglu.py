@@ -878,33 +878,34 @@ def test_a_sinkhorn_and_a_lanes_blend_of_partial_sums_are_their_sums():
 def test_a_mixed_reads_reduced_sources_beside_replicated_queries_read_alike_on_both_routes():
     """A mixture read (`mixed_sources.mixed_sources`) of sources typed `reduced` over the data axis
     (`_contracted`'s "reduced", fp32 small integers), their tokens split on an Explicit batch axis beside it,
-    its row weights and queries replicated: its operands' reductions aligned once before it dispatches
-    (`sharding.reductions_aligned`), its walks' map (`rows_per_shard`, interpreted) and XLA's program place
-    its departure and its sources' cotangents alike, the departure on the batch axis `reduced` over the data
-    axis, and read the same departure, where XLA's program refused the replicated queries beside reduced
-    sources and the map placed its departure back plain (row 17929's review)."""
+    its row weights and queries replicated: its operands retyped whole on every device once before it
+    dispatches (`sharding.reductions_dropped`), its walks' map (`rows_per_shard`, interpreted) and XLA's
+    program place its departure and its sources' cotangents alike, each reading the departure of the
+    sources' sums bitwise, where XLA's program refused the replicated queries beside reduced sources (row
+    17929's review)."""
     mesh, (x, w) = _split_products(jnp.float32, values=True, batch=True)
     rng = np.random.default_rng(17929)
     at, queries = (jnp.asarray(rng.uniform(size=shape), jnp.float32) for shape in ((2,), (2, 128)))
 
-    def run(x, w, *, interpret):
+    def run(x, w, *, interpret, form="reduced"):
         def read(*sources):
             (out,) = mixed_sources.mixed_sources(sources, at, queries, kind="mixture", starts=(1.0, 1.0),
                                                  norm_eps=1e-6, scaled=True, interpret=interpret)
             return out
 
-        sources = tuple(_contracted("tk,kd->td", "reduced", x, w[:, part]) for part in (0, 1))
+        sources = tuple(_contracted("tk,kd->td", form, x, w[:, part]) for part in (0, 1))
         return read(*sources), jax.grad(lambda *each: jnp.sum(read(*each)), argnums=(0, 1))(*sources)
 
     routes = {"walked": True, "portable": None}
     with jax.set_mesh(mesh):
         specs = {name: [each.sharding.spec for each in jax.tree.leaves(
             jax.eval_shape(functools.partial(run, interpret=route), x, w))] for name, route in routes.items()}
-        read = {name: jax.jit(lambda x, w, route=route: run(x, w, interpret=route)[0])(x, w)
-                for name, route in routes.items()}
+        read = {(name, form): jax.jit(lambda x, w, route=route, form=form: run(
+            x, w, interpret=route, form=form)[0])(x, w) for name, route in routes.items()
+                for form in ("reduced", "summed")}
     assert specs["walked"] == specs["portable"], specs
-    assert specs["walked"][0].partitions[:1] == ("batch",) and specs["walked"][0].reduced == {"data"}, specs
-    np.testing.assert_allclose(np.asarray(read["walked"]), np.asarray(read["portable"]), rtol=1e-5, atol=1e-5)
+    for name in routes:
+        np.testing.assert_array_equal(np.asarray(read[name, "reduced"]), np.asarray(read[name, "summed"]))
 
 
 @pytest.mark.mesh(devices=4)
