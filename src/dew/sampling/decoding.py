@@ -388,9 +388,10 @@ def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
         rows = tuple(kept) if kept else None
     if placed is None or (rows is None and vocab is None):
         return filtered(scores, None)
-    split = jax.sharding.PartitionSpec(rows, vocab)
+    split = placed.spec.update(partitions=(rows, vocab))
+    axes = frozenset(spec_axes(split)) | split.reduced | split.unreduced
     return jax.shard_map(lambda values: filtered(values, vocab), mesh=placed.mesh, in_specs=split,
-                         out_specs=split, axis_names=frozenset(spec_axes(split)), check_vma=False)(scores)
+                         out_specs=split, axis_names=axes, check_vma=False)(scores)
 
 
 _PIVOT_BITS = 4

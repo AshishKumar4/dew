@@ -443,5 +443,7 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
         scores_red = jax.device_put(raw_scores, NamedSharding(mesh, P(None, "fsdp", reduced={"data"})))
         assert _vocabulary_axes(scores_red) == "fsdp"
         got_kept = jax.jit(lambda s: top_k_top_p_kept(s, 2, 0.2))(scores_red)
+        assert isinstance(got_kept.sharding, NamedSharding)
+        assert got_kept.sharding.spec == P(None, "fsdp", reduced={"data"})
         ref_kept = top_k_top_p_kept(jax.device_put(raw_scores, NamedSharding(mesh, P())), 2, 0.2)
         np.testing.assert_array_equal(np.asarray(got_kept), np.asarray(ref_kept))
