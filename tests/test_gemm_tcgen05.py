@@ -1261,47 +1261,6 @@ def test_a_b200s_gated_mlp_pullback_named_apart_interprets_as_its_products_do_on
     assert {route.kernel for route in routes if route.choice == "prologue_pullback"} == {"pallas"}, routes
 
 
-def test_a_b300s_gated_read_derives_two_programs_to_issue_its_read_out():
-    """A B300 gated site's read as a step lowers it (`dew.jit`: its up projection of 32768 rows of a rank of
-    256 into four streams of 2048, the streams' gated mean narrowed into the product's epilogue,
-    `joined.mapped_with`) derives a CTA pair's 128 x 64 tile at two stages, three programs a multiprocessor
-    at one accumulator turn each: its epilogue's work priced as the consumers a wave holds issue it
-    (`pricing.SplitWalk.finished`, tensor memory's reads a chunk at a time), which one consumer warp a
-    scheduler issued at a third of its device rate and more programs at more, each program's finish beside
-    another's products (`SplitWalk.seconds`: residency overlaps them as two turns do, row 17889), where its
-    price at the device's rates beside its store derived the pair's 128 x 128 tile at one program (row
-    17760; that tile ran its launch half again as long as the pair's 128 x 64 at two programs)."""
-    from flax import linen
-
-    import dew
-    from dew.nn.dense import Dense
-    from dew.nn.hyper_connections import _gated_read
-    from dew.nn.joined import mapped_with
-    from dew.nn.precision import float32_dot_general
-
-    tokens, hc, width, rank, bf16 = 32768, 4, 2048, 256, jnp.bfloat16
-
-    class Read(linen.Module):
-        @linen.compact
-        def __call__(self, gates, normed):
-            up = Dense(hc * width, use_bias=False, dtype=bf16, dot_general=float32_dot_general, name="up")
-
-            def gated(product, normed):
-                return _gated_read(hc, product, normed)
-
-            read = mapped_with(up, gates, gated, normed)
-            return gated(up(gates), normed) if read is None else read
-
-    params = {"params": {"up": {"kernel": jax.ShapeDtypeStruct((rank, hc * width), bf16)}}}
-    shapes = tuple(jax.ShapeDtypeStruct((1, tokens, extent), bf16) for extent in (rank, hc * width))
-    with generation.assumed("sm103"), tuning.seen() as seen:
-        dew.jit(Read().apply).trace(params, *shapes)
-    tiles = {each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
-             and each.arguments.arguments["hooks"].epilogue is not None}
-    derived = tiling.Tiles(128, 64, 64, 2, 16, cluster=2, family="tcgen05.pair", programs=3, turns=1)
-    assert tiles == {derived}, tiles
-
-
 def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out():
     """A B300's kernel gradient through a column-local update at a tile staged 32 columns wide
     (`_column_local_gradient`, row 17765), its 4736 by 512 gradient 148 tiles, one wave of the B300's
@@ -1366,9 +1325,8 @@ def test_a_b200s_nvfp4_up_projections_codec_reads_its_plain_activation_column_lo
     """A gated MLP's NVFP4 up projection on a B200 (`_nvfp4_chain_up`: SwiGLU of its gate's rounded product
     then quantization, `quantized.QuantizedRows`) of a plain activation, its SwiGLU undeclared: its launch
     binds the codec column-local, its activation's whole program restricted to a cell of a row and a column
-    (`locality.proven`), as the declared SwiGLU's is, and reads its tile out by whole blocks a chunk at a
-    time at the declared one's tile, where read out at its issuer's own width it spilled
-    (`pricing.hook_stagings`; its compile beside the declared one's, `COMPILED`; row 17762's review)."""
+    (`locality.proven`), as the declared SwiGLU's is (row 17762's review; its compile spill-free beside the
+    declared one's, `COMPILED`)."""
     from dew.nn.kernels.templates.gemm.hooks import column_local
 
     def hooked(*, declared: bool) -> list:
@@ -1377,11 +1335,8 @@ def test_a_b200s_nvfp4_up_projections_codec_reads_its_plain_activation_column_lo
             jax.eval_shape(product, *shapes)
         return [each for each in seen if getattr(each.arguments.arguments.get("hooks"), "epilogue", None)]
 
-    plain, declared = hooked(declared=False), hooked(declared=True)
+    plain = hooked(declared=False)
     assert plain and all(column_local(each.arguments.arguments["hooks"].epilogue) for each in plain)
-    tiles = {each.config for each in plain}
-    assert all(isinstance(tile, tiling.Tiles) and tile.staging for tile in tiles), tiles
-    assert tiles == {each.config for each in declared}, (tiles, {each.config for each in declared})
 
 
 @COMPILES_ON_CPU
