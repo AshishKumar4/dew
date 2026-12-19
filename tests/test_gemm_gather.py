@@ -724,11 +724,12 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
     prices it (`row_tiles.table_census`, `mosaic_gpu._gmm_walk`): in a 128-expert bank its launch's work as
     its emission counts it (`emission.work_of`) reads the 32 routed experts' matrices alone and
     walks their tiles alone, as in a 32-expert bank but for its table's slots, where it stated all 128
-    matrices and every group's most tiles (row 17903)."""
+    matrices and every group's most tiles (row 17903); both at the pair's one tile, unsplit."""
     from dew.nn import programs
     from dew.nn.kernels.templates import emission
 
     bf16, depth, width = jnp.bfloat16, 2048, 2048
+    pair = tiling.Tiles(128, 128, 64, 6, 4, cluster=2, family="tcgen05.pair")
     estimates = {}
     for experts in (128, 32):
         counts = np.concatenate([np.full(32, 256, np.int32), np.zeros(experts - 32, np.int32)])
@@ -739,7 +740,8 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
         bank = jax.ShapeDtypeStruct((experts, depth, width), bf16)
         shapes = (jax.ShapeDtypeStruct((8192, depth), bf16), bank,
                   jax.ShapeDtypeStruct((8192,), jnp.int32))
-        with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
+        with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+              tuning.pinned({grouped_matmul.MosaicGmm: pair})):
             traced = jax.make_jaxpr(down)(*shapes)
         works = [emission.work_of(each) for each in programs.equations(traced.jaxpr)
                  if each.primitive in programs.NATIVE_KERNELS]
