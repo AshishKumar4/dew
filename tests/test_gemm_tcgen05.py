@@ -829,10 +829,11 @@ def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
     """A B200 gated site's read at a one-CTA 128 x 64 tile of two programs at one turn, its side tiles copied
     before its products (`pricing.Awaits.early`): of a rank of 64, one 64-deep step a tile, its walk hides
     little of a copy's wait, the rest priced past its products in its finish (row 17895: it was priced none);
-    of a rank of 2048, 32 steps a tile, its walk outlasts the copies, none priced past them."""
+    of a rank of 2048, 32 steps a tile, its walk outlasts the copies, none priced past them. Its 37888 rows
+    fill whole waves of its tiles (296 row tiles by 128 column tiles over 296 programs): no balanced tail."""
     finished = {}
     for rank in (64, 2048):
-        step, shapes = _streams_read(rows=32768, rank=rank)
+        step, shapes = _streams_read(rows=37888, rank=rank)
         with generation.assumed("sm100"), tuning.seen() as seen:
             target = generation.gpu_target()
             jax.eval_shape(step, *shapes)
@@ -864,12 +865,15 @@ def test_a_b300s_one_turn_tile_of_two_programs_prices_each_ones_finish_beside_th
                      and each.arguments.arguments["hooks"].epilogue is not None]
         one_cta = dataclasses.replace(op.derived(ba, target), block_n=64, stages=3, cluster=1,
                                       family="tcgen05", programs=2)
+        # Each arm's turns stated: its family's two (a tile states only fewer), or one.
         tiles = {name: dataclasses.replace(one_cta, **fields)
-                 for name, fields in (("two turns", {"turns": 2}), ("one turn", {"turns": 1}),
+                 for name, fields in (("two turns", {"turns": None}), ("one turn", {"turns": 1}),
                                       ("one program one turn", {"turns": 1, "programs": 1}))}
         assert all(op._admits(ba, tile, target) and op.legal(ba, tile, target)
                    for tile in tiles.values()), tiles
-        seconds = {name: op._priced(ba, tile, target).seconds(1) for name, tile in tiles.items()}
+        walks = {name: op._priced(ba, tile, target) for name, tile in tiles.items()}
+    assert [walk.turns for walk in walks.values()] == [2, 1, 1], walks
+    seconds = {name: walk.seconds(1) for name, walk in walks.items()}
     assert seconds["one turn"] <= 1.1 * seconds["two turns"], seconds
     assert seconds["one turn"] < seconds["one program one turn"], seconds
 
