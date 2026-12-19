@@ -1524,6 +1524,59 @@ def test_a_kernel_gradients_rows_and_columns_split_on_two_axes_run_each_devices_
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+def _gained(rows, gain):
+    """A prologue scaling each feature of the rows by its gain, rounded back to their dtype."""
+    return (rows.astype(jnp.float32) * gain).astype(rows.dtype)
+
+
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("case", ["one axis on both", "a column-local prologue"])
+def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_prologue(case):
+    """A grouped kernel gradient (`gemm.gemm_t`) through a momentum update on eight devices of an fsdp axis
+    of two and a tensor axis of four, Explicit, traced for a B300's native launch: its rows' features and
+    its cotangent's columns split on the one tensor axis, the rows keep it and the cotangent's columns are
+    gathered (`gemm_route.cells_mapped`, `ragged_placement`'s rule), each device's cells its quarter of the
+    rows' features by every column, where its map placed both on the axis, no placement (row 17944's
+    review); or its rows formed by a prologue declared column-local (`_gained`, a gain a feature split with
+    them on the fsdp axis), each device's cells formed from its own features, where any prologue kept the
+    call whole. Bitwise the update of the gradient XLA sums of the rows as formed."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(17945)
+    depth, width = 256, 512
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, depth)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, width)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), depth, width)), jnp.float32)
+    decay, scale = (jnp.asarray(rng.integers(1, 5, width) / 8, jnp.float32) for _ in range(2))
+    rows = jnp.asarray(rng.integers(1, 3, depth) / 2, jnp.float32)
+    gain = jnp.asarray(rng.integers(1, 4, depth) / 2, jnp.float32)
+    prologued = case == "a column-local prologue"
+    formed = _gained(x, gain) if prologued else x
+    want = _momentum(_kernel_gradient(formed, dy, SIZES), momentum, decay, scale, rows)
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("fsdp", "tensor"),
+                axis_types=(AxisType.Explicit,) * 2)
+    features, columns = ("fsdp", "tensor") if prologued else ("tensor", "tensor")
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        place = functools.partial(NamedSharding, mesh)
+        x, dy, rows, gain = (jax.device_put(each, place(spec)) for each, spec in (
+            (x, PartitionSpec(None, features)), (dy, PartitionSpec(None, columns)),
+            (rows, PartitionSpec(features)), (gain, PartitionSpec(features))))
+        momentum = jax.device_put(momentum,
+                                  place(PartitionSpec(None, features, columns if prologued else None)))
+        decay, scale = (jax.device_put(each, place(PartitionSpec(columns if prologued else None)))
+                        for each in (decay, scale))
+        prologue = Hook(hooks.ColumnLocal(_gained), (Side(gain, ("depth",)),)) if prologued else None
+        updated = functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows, prologue=prologue)
+        with tuning.seen() as launched:
+            jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
+        got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
+    shapes = {(each.arguments.arguments["tokens"].shape, each.arguments.arguments["cotangent"].shape)
+              for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert shapes == ({((ROWS, depth // 2), (ROWS, width // 4))} if prologued
+                      else {((ROWS, depth // 4), (ROWS, width))}), shapes
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @pytest.mark.mesh(devices=2)
 def test_an_fp32_kernel_gradients_part_launches_read_no_split_side_of_its_epilogue():
     """An fp32 grouped kernel gradient above the default precision (`gemm.gemm_t`) traced for an sm90 outside

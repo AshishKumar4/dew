@@ -37,10 +37,12 @@ from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
     Hooks,
+    Parted,
     PulledCombined,
     PulledPrologue,
     column_local,
     launch_parts,
+    local_unit,
 )
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
@@ -193,37 +195,49 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     depth: a prologue's ranges' one) reads the call's, not a device's; `prologue`, the call's prologue, its
     sides and their axes. The split read from the operands' types, the Explicit axes': a mesh's Auto axes the
     map holds manual too, every operand replicated over them (a data axis beside an Explicit tensor one, row
-    17871). None where no such split holds (the call whole, its contracted rows or tables split, another
-    split; the rows' columns split under a prologue, which reads them whole) or no cell computes the bound
-    epilogue, or a device's columns hold no whole cells of it (`locality.cell_columns`: a hook needing its
-    whole output, or one reading 32-column blocks split at 48 columns, keeps its whole-output path, row
-    17897): the call placed as its operands lie (`launched_whole`)."""
+    17871). A mesh axis splitting both, the rows' alone (`ragged_placement`'s rule: an axis places the first
+    dimension it splits), the columns gathered along it. The rows' columns split under a prologue only
+    where it computes each device's share of them from that share alone (`_prologue_follows`: a cast, a
+    scale a column, declared or proven column-local), its sides along them split alike. None where no such
+    split holds (the call whole, its contracted rows or tables split, another split; a prologue reading the
+    rows' columns whole) or no cell computes the bound epilogue, or a device's columns hold no whole cells
+    of it (`locality.cell_columns`: a hook needing its whole output, or one reading 32-column blocks split at
+    48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
+    (`launched_whole`)."""
+    from dew.mesh import mesh_axes
     from dew.nn.sharding import typed_mesh
 
     prologue, prologue_arrays, prologue_axes = prologue
     tables, structure = jax.tree.flatten(gather)
     operands = (lhs, rhs, group_sizes, *prologue_arrays, *tables, *epilogue_sides[0])
-    found = _kept_splits(operands, 3 + len(prologue_arrays) + len(tables), epilogue_sides[1])
-    if found is None or (found[1]['rows'] is not None and (prologue is not None or prologue_arrays)):
+    found = _kept_splits(operands, prologue_axes, 3 + len(prologue_arrays) + len(tables), epilogue_sides[1])
+    if found is None:
         return None
     kept, splits, splitting = found
+    rows = set(mesh_axes(splits['rows']))
+    columns = tuple(axis for axis in mesh_axes(splits['columns']) if axis not in rows)
+    splits = {**splits, 'columns': columns[0] if len(columns) == 1 else columns or None}
     with typed_mesh(splitting):
         return _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
                              (tables, structure), epilogue, epilogue_sides, kept, splits,
                              out_dtype=out_dtype, precision=precision)
 
 
-def _kept_splits(operands: tuple, head: int, epilogue_axes: tuple) -> tuple | None:
+def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple) -> tuple | None:
     """`cells_mapped`'s split of a kernel gradient's `operands` (its rows, cotangent and group sizes, then its
-    prologue's sides and tables, then its epilogue's sides from `head`, on `epilogue_axes`): each operand's
-    dimension following the gradient's rows and its columns (`kept`), the one set of mesh axes splitting each
-    (None where none does), and an operand splitting one; None where another dimension is split, a kept one
-    by two sets of axes, or none."""
+    prologue's sides on `prologue_axes` and its tables, then its epilogue's sides from `head`, on
+    `epilogue_axes`): each operand's dimension following the gradient's rows and its columns (`kept`: a
+    prologue side's along the rows' columns, its 'depth'), the one set of mesh axes splitting each (None where
+    none does), and an operand splitting one; None where another dimension is split, a kept one by two sets
+    of axes, or none."""
     from dew.nn.sharding import explicit_spec
 
     # The rows' columns are the gradient's rows; the cotangent's its columns.
-    kept = {name: {own: 1, **{head + place: axes.index(name) for place, axes in enumerate(epilogue_axes)
-                              if name in axes}}
+    prologued = {3 + place: axes.index('depth') for place, axes in enumerate(prologue_axes)
+                 if 'depth' in axes}
+    kept = {name: {own: 1, **(prologued if name == 'rows' else {}),
+                   **{head + place: axes.index(name) for place, axes in enumerate(epilogue_axes)
+                      if name in axes}}
             for name, own in (('rows', 0), ('columns', 1))}
     found: dict[str, dict] = {'rows': {}, 'columns': {}}
     for place, operand in enumerate(operands):
@@ -259,6 +273,9 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     held = [axis for split in splits.values() for axis in mesh_axes(split)]
     if not all(axis in mesh.axis_names and axis not in mesh.manual_axes for axis in held):
         return None
+    if splits['rows'] is not None and prologue is not None and not _prologue_follows(
+            prologue, lhs.shape[-1], math.prod(mesh.shape[axis] for axis in mesh_axes(splits['rows']))):
+        return None
     bound = None
     if epilogue is not None:
         bound = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
@@ -287,6 +304,16 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
                   for place, operand in enumerate(operands))
     return manual_map(local, specs, jax.sharding.PartitionSpec(None, splits['rows'], splits['columns']))(
         *operands)
+
+
+def _prologue_follows(prologue, depth: int, shards: int) -> bool:
+    """Whether a kernel gradient's `prologue` computes each of `shards` devices' share of its rows' `depth`
+    columns from that share alone, as its whole program does: its maker declares it column-local, or its
+    whole program's restriction proves it (`hooks.local_unit`: a cast, a scale a column; its extents read
+    nowhere), at a unit dividing each share, its rows in one range (a parted prologue's ranges read across
+    the shares, `hooks.Parted`)."""
+    unit = None if isinstance(prologue, Parted) else local_unit(prologue)
+    return unit is not None and depth % (shards * unit) == 0
 
 
 def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple, epilogue,
