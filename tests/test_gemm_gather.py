@@ -645,7 +645,8 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
         def down(x, w, slots, counts=counts):
             return gemm.gemm(x, w, counts, out_dtype=bf16, scatter=slots)
 
-        shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16),
+        shapes = (jax.ShapeDtypeStruct((rows, depth), bf16),
+                  jax.ShapeDtypeStruct((experts, depth, width), bf16),
                   jax.ShapeDtypeStruct((rows,), jnp.int32))
         with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
               tuning.seen() as launches):
