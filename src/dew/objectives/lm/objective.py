@@ -1992,8 +1992,8 @@ class LMObjective(TokenScorer):
             z_loss=self.z_loss if summed and self.fuses_head() else None, logits=logits,
             predict=predict, rows=rows, exits=exits, loop_passes=loop_passes_given(batch), amax=step.amax,
             refinement=refining, refined_at=refined_at, terms=terms)
-        losses, weights, log_z, correct, routing, depths = (scores.losses, scores.weights, scores.log_z,
-                                                            scores.correct, scores.routing, scores.depths)
+        losses, weights, log_z, correct, routing, depths = (
+            scores.losses, scores.weights, scores.log_z, scores.correct, scores.routing, scores.depths)
         qk, kls, sums, passes = scores.qk, scores.indexer, scores.total, scores.exits
         width, length = at_least_fp32(losses.dtype), losses.shape[1]
 
@@ -2031,17 +2031,13 @@ class LMObjective(TokenScorer):
             reported["exit_ce"] = Ratio(self.row_mean(expected, batch, weights=weights).total, counted)
             reported["exit_entropy"] = Ratio(self.row_mean(entropy, batch, weights=weights).total, counted)
         if self.z_loss:
-            # PaLM's auxiliary over the same counted targets as the cross
-            # entropy, so one Ratio carries both.
             z_total = self.z_loss * self.row_mean(jnp.square(log_z), batch, weights=weights).total
             units = units + self.z_loss * shares(jnp.square(log_z), weights)
             reported["z_loss"] = Ratio(z_total, counted)
             prediction = Ratio(prediction.total + z_total, mass)
         if sums is not None:
-            # The head's sum carries the gradient; the per-token terms above report.
             prediction = Ratio(sums, mass)
         if self.mtp_weight is not None:
-            # Depths retain the main target denominator and configured depth average.
             mtp_total = jnp.mean(jnp.stack([
                 self.row_mean(depth_losses, batch, weights=depth_weights).total if depth_sum is None
                 else depth_sum

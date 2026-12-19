@@ -67,3 +67,85 @@ def test_an_objective_holding_others_answers_each_capability_they_state(name):
                      and owner(type(wrapper), method) is Objective and method not in stated)
     assert not dropped, dropped
 
+
+@pytest.mark.mesh(devices=2)
+def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_updates():
+    """Public `PPOObjective` with a packed rollout, an unbanked four-pass actor (`Loop(gathered=False)`),
+    and a non-looped critic exposes the actor's loop and policy subtree for FSDP gathered planning,
+    honors saved gathered-rung replay, and matches sharded actor/critic updates (row 17953)."""
+    import jax.numpy as jnp
+    import numpy as np
+    import optax
+    from jax.sharding import NamedSharding, PartitionSpec
+    from reference_error import assert_computes_the_oracle, widened
+    from test_run_artifact import ppo_batch
+
+    from dew.distributed.batches import batch_shardings, shard_batch
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.objectives.rl import PPOObjective, ValueHead
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training._candidates import candidate_for
+    from dew.training.narrow import stored_root
+    from dew.training.planning import FitSearch
+
+    seq_len = 2
+    with jax.enable_x64(new_val=True):
+        actor_model = CausalTransformer(
+            vocab_size=32, emb_features=16, num_layers=4, num_heads=2, head_dim=8, mlp_features=32,
+            max_seq_len=32, dtype=jnp.float64, param_dtype=jnp.float64,
+            loop=Loop(4, layers=(1, 3), gathered=False))
+        critic_model = ValueHead(CausalTransformer(
+            vocab_size=32, emb_features=16, num_layers=2, num_heads=2, head_dim=8, mlp_features=32,
+            max_seq_len=32, dtype=jnp.float64, param_dtype=jnp.float64))
+        ppo = PPOObjective(actor_model, seq_len, critic=critic_model, beta=0.0)
+        sharded_ppo = PPOObjective(actor_model.clone(loop=Loop(4, layers=(1, 3), gathered="sharded")),
+                                   seq_len, critic=critic_model.clone(), beta=0.0)
+        mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+        advanced = TrainerAdvanced(layout=Layout(min_shard=1))
+        trainer_g = Trainer(ppo, optax.sgd(0.1), key=0, mesh=mesh, checkpoints=None, tracker=None,
+                            advanced=advanced)
+        trainer_s = Trainer(sharded_ppo, optax.sgd(0.1), key=0, mesh=mesh, checkpoints=None, tracker=None,
+                            advanced=advanced)
+        batch = shard_batch(mesh, widened(ppo_batch(ppo, trainer_g, count=2)))
+        assert ppo.loop_input_shape(batch) == (2, seq_len)
+
+        state_g, _, _ = trainer_g.place()
+        state_s, _, _ = trainer_s.place()
+        looped = ppo.looped(state_g.variables)
+        assert looped is not None and stored_root(state_g.variables, looped[1]) == ("policy",)
+
+        with trainer_g._traced_on(mesh) as schedule:
+            in_shard = batch_shardings(mesh, batch)
+            replicated = NamedSharding(mesh, PartitionSpec())
+            candidate = candidate_for(trainer_g._stepping(), state_g, batch, schedule,
+                                      in_shard, replicated, 1, narrow=False)
+            search = FitSearch(lambda split, narrow, *_: candidate_for(
+                trainer_g._stepping(), state_g, batch, schedule, in_shard, replicated, split, narrow),
+                lambda _: None, ppo, mesh, xla_defaults=False, narrow=False,
+                ns_group=None, base=None, resumed=None)
+            copy_bytes = search.gathered_copy(candidate)
+            assert copy_bytes is not None and copy_bytes > 0, copy_bytes
+
+        trainer_g._compiler.climb_to({"loop_gathered": True})
+        assert trainer_g._compiler.stated_gathering(trainer_g._stepping(), state_g.variables) is True
+        trainer_s._compiler.climb_to({"loop_gathered": True})
+        assert trainer_s._compiler.stated_gathering(trainer_s._stepping(), state_s.variables) is False
+
+        before = {part: [np.asarray(x) for x in jax.tree.leaves(state_g.variables["params"][part])]
+                  for part in ("policy", "critic")}
+        step_g = trainer_g.compile(state_g, batch)
+        step_s = trainer_s.compile(state_s, batch)
+        next_g, loss_g, *_ = step_g(state_g, batch)
+        next_s, loss_s, *_ = step_s(state_s, batch)
+        assert_computes_the_oracle(np.asarray(loss_g), np.asarray(loss_s),
+                                   "gathered vs sharded PPO loss", roundings=10_000)
+        for part_name in ("policy", "critic"):
+            g_leaves = jax.tree.leaves(next_g.variables["params"][part_name])
+            s_leaves = jax.tree.leaves(next_s.variables["params"][part_name])
+            assert any(not np.array_equal(np.asarray(a), b)
+                       for a, b in zip(g_leaves, before[part_name], strict=True))
+            for idx, (got, ref) in enumerate(zip(g_leaves, s_leaves, strict=True)):
+                assert_computes_the_oracle(np.asarray(got), np.asarray(ref),
+                                           f"PPO {part_name} leaf {idx}", roundings=10_000)
+

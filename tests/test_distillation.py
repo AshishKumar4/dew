@@ -25,7 +25,7 @@ import optax
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from reference_error import as_given, assert_as_exact, equations, widened
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, equations, widened
 
 from dew.batch import TEXT_KEY
 from dew.data.dataset import Loader, replayed
@@ -757,16 +757,9 @@ def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_ste
     resumed_fp8 = fp8_ops(placing.executable)
     step_fresh = placing.compile(states[1], tokens)
     fresh_fp8 = fp8_ops(placing.executable)
-    next_resumed, resumed_loss, *_ = step_resumed(states[0], tokens)
-    next_fresh, fresh_loss, *_ = step_fresh(states[1], tokens)
-    # Compare teacher-dependent loss and student parameter updates against an explicit reference teacher
-    # run under BF16 (matching fresh/named) vs FP8 (matching legacy unnamed resume).
-    with generation.run_precision(FP8):
-        ref_obj = objective if named else objective.resumed({**legacy_record, **numerics_record()})
-    _, ref_loss_resumed, *_ = Trainer(
-        ref_obj, optax.sgd(0.1), key=jax.random.key(0), advanced=TrainerAdvanced(numerics=FP8)
-    ).compile(states[0], tokens)(states[0], tokens)
-    np.testing.assert_array_equal(np.asarray(resumed_loss), np.asarray(ref_loss_resumed))
+    # Snapshot initial states before donated step calls mutate buffers in place.
+    ref_state0 = jax.tree.map(lambda x: jnp.array(x, copy=True) if isinstance(x, jax.Array) else x, states[0])
+    initial_fresh_params = jax.tree.map(np.asarray, states[1].variables["params"])
     with generation.run_precision(Numerics("bf16-mixed")):
         bf16_teacher_logits = objective.teacher.model.apply(
             states[1].variables["teacher"], tokens[TEXT_KEY][:, :-1], train=False)
@@ -775,21 +768,32 @@ def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_ste
             states[1].variables["teacher"], tokens[TEXT_KEY][:, :-1], train=False)
         fresh_student_logits = objective.student.model.apply(
             objective.student_variables(states[1].variables), tokens[TEXT_KEY][:, :-1], train=True)
+    # Compare teacher-dependent loss and student parameter updates against an explicit reference teacher
+    # run under BF16 (matching fresh/named) vs FP8 (matching legacy unnamed resume).
+    with generation.run_precision(FP8):
+        ref_obj = objective if named else objective.resumed({**legacy_record, **numerics_record()})
+    _, ref_loss_resumed, *_ = Trainer(
+        ref_obj, optax.sgd(0.1), key=jax.random.key(0), advanced=TrainerAdvanced(numerics=FP8)
+    ).compile(ref_state0, tokens)(ref_state0, tokens)
+    next_resumed, resumed_loss, *_ = step_resumed(states[0], tokens)
+    next_fresh, fresh_loss, *_ = step_fresh(states[1], tokens)
+    np.testing.assert_array_equal(np.asarray(resumed_loss), np.asarray(ref_loss_resumed))
+    t_f32 = bf16_teacher_logits.astype(jnp.float32)
+    s_f32 = fresh_student_logits.astype(jnp.float32)
     expected_kl = jnp.mean(jnp.sum(
-        jax.nn.softmax(bf16_teacher_logits)
-        * (jax.nn.log_softmax(bf16_teacher_logits) - jax.nn.log_softmax(fresh_student_logits)),
-        axis=-1))
-    np.testing.assert_allclose(np.asarray(fresh_loss), np.asarray(expected_kl), rtol=1e-2, atol=1e-2)
-    assert not np.allclose(np.asarray(bf16_teacher_logits), np.asarray(fp8_teacher_logits), atol=0.0)
-    assert any(not np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(
-        jax.tree.leaves(states[1].variables["params"]),
+        jax.nn.softmax(t_f32) * (jax.nn.log_softmax(t_f32) - jax.nn.log_softmax(s_f32)), axis=-1))
+    assert_fp32_reduction_bound(
+        float(fresh_loss), float(expected_kl), max(abs(float(expected_kl)), 1.0), bf16_teacher_logits.size)
+    assert not np.array_equal(np.asarray(bf16_teacher_logits), np.asarray(fp8_teacher_logits))
+    assert any(not np.array_equal(a, np.asarray(b)) for a, b in zip(
+        jax.tree.leaves(initial_fresh_params),
         jax.tree.leaves(next_fresh.variables["params"]), strict=True))
     placing.compile(next_resumed, tokens)
     stepped_fp8 = fp8_ops(placing.executable)
     assert fresh_fp8 > 0 and stepped_fp8 == resumed_fp8, (resumed_fp8, fresh_fp8, stepped_fp8)
     assert (resumed_fp8 == fresh_fp8) if named else (resumed_fp8 > fresh_fp8), (
         named, resumed_fp8, fresh_fp8)
-    _check_handoff_and_ahead(tmp_path, objective, FP8, next_resumed, states[1], tokens, fp8_ops,
+    _check_handoff_and_ahead(tmp_path, objective, FP8, next_resumed, next_fresh, tokens, fp8_ops,
                              resumed_fp8, fresh_fp8, unnamed, named=named)
 
 

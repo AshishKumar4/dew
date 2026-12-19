@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from model_support import TINY_DECODER
-from reference_error import assert_fp32_reduction_bound
+from reference_error import assert_computes_the_oracle, assert_fp32_reduction_bound, widened
 from test_residual_reads import VOCAB, decoder, ids, moved_reads
 from token_support import write_token_corpus
 
@@ -294,7 +294,8 @@ def test_two_microbatches_of_unequal_mass_pool_to_the_whole_update():
     np.testing.assert_array_equal(swapped.total, reported(part(refined, [2, 3])[1]).total)
 
 
-def test_normalized_probability_weights_keep_refinement_mass_and_distillation_weight():
+@pytest.mark.parametrize("floor", [0.25, 0.05])
+def test_normalized_probability_weights_keep_refinement_mass_and_distillation_weight(floor):
     """With `ProbabilityWeights(normalized=True)` and `RefinementLoss`, document refinement masses match the
     prediction's effective target mass across constant-floor weights, nonuniform weights, uneven microbatches,
     and distillation student weighting (row 17952)."""
@@ -302,9 +303,11 @@ def test_normalized_probability_weights_keep_refinement_mass_and_distillation_we
     from dew.objectives.lm import ProbabilityWeights
 
     rows = ids(4, 13, seed=11).at[1, 5:].set(0).at[3, 10:].set(0)
-    model = decoder(LOOP)
-    base_vars = moved_reads(LMObjective(model, 12, pad_id=0, ema_decay=None).init(jax.random.key(0)), 10)
-    for floor in (0.25, 0.05):
+    roundings = 10_000
+    with jax.enable_x64(new_val=True):
+        model = decoder(LOOP).clone(dtype=jnp.float64)
+        base_vars = widened(moved_reads(
+            LMObjective(model, 12, pad_id=0, ema_decay=None).init(jax.random.key(0)), 10))
         weighing = ProbabilityWeights(floor=floor, normalized=True)
         plain = LMObjective(model, 12, pad_id=0, ema_decay=None, token_weights=weighing)
         ref_obj = LMObjective(model, 12, pad_id=0, ema_decay=None, token_weights=weighing,
@@ -325,34 +328,36 @@ def test_normalized_probability_weights_keep_refinement_mass_and_distillation_we
         (loss, (pred_ratio, ref_ratio)), grad_got = jax.value_and_grad(
             scalar_with_ref, has_aux=True)(base_vars)
         expected_loss, grad_exp = jax.value_and_grad(scalar_task_plus_reported)(base_vars)
-        np.testing.assert_allclose(np.asarray(ref_ratio.mass), np.asarray(pred_ratio.mass), rtol=1e-6)
-        np.testing.assert_allclose(np.asarray(loss), np.asarray(expected_loss), rtol=1e-5, atol=1e-6)
-        for got_leaf, exp_leaf in zip(jax.tree.leaves(grad_got), jax.tree.leaves(grad_exp), strict=True):
-            np.testing.assert_allclose(np.asarray(got_leaf), np.asarray(exp_leaf), rtol=1e-5, atol=1e-5)
+        assert_computes_the_oracle(np.asarray(ref_ratio.mass), np.asarray(pred_ratio.mass),
+                                   "refinement mass", roundings=roundings)
+        assert_computes_the_oracle(np.asarray(loss), np.asarray(expected_loss),
+                                   "weighted refinement loss", roundings=roundings)
+        for (path, got_leaf), exp_leaf in zip(jax.tree_util.tree_leaves_with_path(grad_got),
+                                              jax.tree.leaves(grad_exp), strict=True):
+            assert_computes_the_oracle(np.asarray(got_leaf), np.asarray(exp_leaf),
+                                       f"refinement gradient at {jax.tree_util.keystr(path)}",
+                                       roundings=roundings)
 
-        # Uneven microbatches pool to the exact whole-batch loss.
         parts = [prediction_of(ref_obj.loss(base_vars, {TEXT_KEY: rows[jnp.asarray(p)]},
                                             step(len(p), places=p, count=4))[0])
                  for p in ([0, 1], [2, 3])]
         assert float(parts[0].mass) != float(parts[1].mass)
         pooled_loss, _ = Ratio.pooled(parts).mean()
-        np.testing.assert_allclose(np.asarray(pooled_loss), np.asarray(loss), rtol=1e-5, atol=1e-6)
+        assert_computes_the_oracle(np.asarray(pooled_loss), np.asarray(loss),
+                                   "pooled microbatch refinement loss", roundings=roundings)
 
-        # Distillation keeps exact `(1 - alpha)` student weighting on both task and refinement terms.
         teacher = LMObjective(model.clone(), 12, pad_id=0, ema_decay=None)
         dist_plain = DistillationObjective(plain, teacher, alpha=0.4)
         dist_ref = DistillationObjective(ref_obj, teacher, alpha=0.4)
-        joint = dist_ref.init(jax.random.key(2))
+        joint = widened(dist_ref.init(jax.random.key(2)))
         joint = {**joint, "params": base_vars["params"]}
         d_plain_loss, _ = dist_plain.scalar_loss(joint, {TEXT_KEY: rows}, step(4))
         d_ref_stats, d_ref_aux = dist_ref.loss(joint, {TEXT_KEY: rows}, step(4))
         d_ref_loss, _ = dist_ref.reduce_loss(d_ref_stats)
         d_ref_mean, _ = reported(d_ref_aux).mean()
-        np.testing.assert_allclose(
-            np.asarray(d_ref_loss - d_plain_loss),
-            np.asarray(0.6 * 0.5 * d_ref_mean),
-            rtol=1e-5, atol=1e-6,
-        )
+        assert_computes_the_oracle(np.asarray(d_ref_loss - d_plain_loss),
+                                   np.asarray(0.6 * 0.5 * d_ref_mean),
+                                   "distillation refinement term", roundings=roundings)
 
 
 @pytest.mark.mesh(devices=2)
