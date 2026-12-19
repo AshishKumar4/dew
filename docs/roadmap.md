@@ -77,6 +77,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 17943, 17952, 17984]
+- algebra.md and the engine agree. [17929]
 - Test-time training: continual levels and adaptation. [17967]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - One token layout, and every layout and placement trains and serves. [1903, 14631, 17955]
