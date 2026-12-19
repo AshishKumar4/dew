@@ -644,15 +644,29 @@ class SavedRun:
 
     @functools.cached_property
     def _legacy(self) -> _Legacy:
-        """How the step holds the model's leaves an earlier Dew wrote otherwise
-        (`checkpoints._legacy.migration`) and, for each leaf it holds more rows of, its path in the step and
-        the model's shape of it: read off the step's metadata once, the model drawn as shapes
+        """How the step holds the model's leaves an earlier Dew wrote otherwise (`_legacy_of`), read off its
+        metadata once."""
+        return self._legacy_of(self._held)
+
+    def model_shapes(self, held: Variables) -> Variables:
+        """The model's part of `held`, the step's leaves' shapes and dtypes as a checkpointer read them
+        (`Checkpoints.stored`: its local tier's, or its persistent one's), as the run's model holds them,
+        those an earlier Dew wrote otherwise migrated (`_legacy_of`; row 17554: a local copy's memory tables
+        under their earlier names reached a resume's held shapes as stored)."""
+        from dew.checkpoints._legacy import migrated
+
+        return migrated(self.objective.model_tree(held["variables"]), self._legacy_of(held).migration, None)
+
+    def _legacy_of(self, step_held: Variables) -> _Legacy:
+        """How `step_held`, the step's stored leaves (`Checkpoints.stored`), holds the model's leaves an
+        earlier Dew wrote otherwise (`checkpoints._legacy.migration`) and, for each leaf it holds more rows
+        of, its path in the step and the model's shape of it: the model drawn as shapes
         (`interop.drawn.initialized`) only for a step holding such a leaf (`holds_legacy`); none else."""
         from dew.checkpoints._legacy import Migration, holds_legacy, migrated_paths, migration
         from dew.checkpoints._packed import _names
         from dew.interop.drawn import initialized
 
-        stored = self._held["variables"]
+        stored = step_held["variables"]
         held = self.objective.model_tree(stored)
         if not holds_legacy(held):
             return _Legacy(Migration({}, {}, {}), {})
@@ -755,8 +769,7 @@ class ResumedStep:
         if record is None or 'unrecorded' in record:
             return None
         run = SavedRun.declared(directory, record, step)
-        return cls(run, run.objective.model_tree(checkpoints.stored(step)["variables"]),
-                   checkpoints.training(step))
+        return cls(run, run.model_shapes(checkpoints.stored(step)), checkpoints.training(step))
 
     def source(self, model: nn.Module) -> ResumedSource:
         """`model`, the one this step declares as a resume builds it, as the source a run resuming from the
@@ -1085,8 +1098,8 @@ def earlier_model(record: Mapping[str, object]) -> Mapping[str, object]:
             component["fields"] = {**fields, "hidden_size": width, "spatial_merge_size": merge,
                                    "width": width * merge ** 2, "bias": name == _EARLIER_PROJECTORS[0]}
         elif name in _DECODER:
-            component["fields"] = _decoder_fields(fields)
             defaults = component.get("defaults")
+            component["fields"] = _decoder_fields(fields, defaults if isinstance(defaults, Mapping) else {})
             if isinstance(defaults, Mapping):
                 component["defaults"] = _one_scaling(defaults)
         elif isinstance(name, str):
@@ -1166,14 +1179,18 @@ _LAYER_DISPATCH = ("implementation", "dispatch", "capacity_factor")
 the layer's `Mixture` alone today (`dew.nn.value_experts.RoutedValues.mixture`, ledger 2751)."""
 
 
-def _decoder_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+def _decoder_fields(fields: Mapping[str, object], defaulted: Mapping[str, object] | None = None
+                    ) -> Mapping[str, object]:
     """A decoder's fields and its layer kinds' with an earlier YaRN field read as their rope scaling
     (`_one_scaling`), an earlier lightning layer's place as its stack hands it (`_placed_lightning`), an
     earlier cross-attention, IDEFICS's block recorded by its fields alone when the field declared that
-    class, as its class record (`dew.nn.cross_attention.CrossBlocks`, ledger 2320), and earlier value
-    experts without the layer dispatch they recorded at its defaults (`_LAYER_DISPATCH`); the fields the
-    decoder lost since left out (`_removed_fields`), a decoder a wrapper records by its fields alone among
-    them (`MultimodalTransformer.language_model`, `DiffusionGemma.text`)."""
+    class, as its class record (`dew.nn.cross_attention.CrossBlocks`, ledger 2320), earlier value experts
+    without the layer dispatch they recorded at its defaults (`_LAYER_DISPATCH`), and the prediction
+    depths' final norm an earlier record left unstated as its depths built it (`_depth_norm`); the fields
+    the decoder lost since left out (`_removed_fields`), a decoder a wrapper records by its fields alone
+    among them (`MultimodalTransformer.language_model`, `DiffusionGemma.text`). `defaulted`, the fields a
+    run's model record holds at their defaults beside them (`ModelConfig`'s), which a record by its fields
+    alone holds among them."""
     removed = _removed_fields(_DECODER[0])
     fields = {key: field for key, field in fields.items() if key not in removed}
     kinds, cross, values = fields.get("kinds"), fields.get("cross_attention"), fields.get("value_experts")
@@ -1189,12 +1206,124 @@ def _decoder_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
             return _one_scaling(held)
         return {"class": recorded[0], "fields": _one_scaling(recorded[1])}
 
-    return {**_one_scaling(fields), **({"value_experts": _without_dispatch(values)}
-                                       if isinstance(values, Mapping) else {}), **({"kinds": {
+    return _depth_norm({**_one_scaling(fields), **({"value_experts": _without_dispatch(values)}
+                                                   if isinstance(values, Mapping) else {}), **({"kinds": {
         kind: _placed_lightning(kind, kind_of(held), types) if isinstance(held, Mapping) else held
         for kind, held in kinds.items()}} if isinstance(kinds, Mapping) else {}),
         **({"cross_attention": {"class": "dew.nn.cross_attention:CrossAttention", "fields": dict(cross)}}
-           if isinstance(cross, Mapping) and "class" not in cross else {})}
+           if isinstance(cross, Mapping) and "class" not in cross else {})}, defaulted or {})
+
+
+def _depth_norm(fields: Mapping[str, object], defaulted: Mapping[str, object]) -> Mapping[str, object]:
+    """A decoder's `fields` (beside those it holds `defaulted`) stating no final norm of its prediction
+    depths (`CausalTransformer.mtp_final_norm`, which a record before row 17555's predates) with the one its
+    depths built then where they read their streams by a gated head (`HyperConnections.head`, Qwen4-Exp's):
+    the trunk's `final_norm`, which a Dew taking that head normed each depth by until the depths' norm was a
+    field of its own (row 17555: such a checkpoint's depths, of no final norm under a trunk of none, resumed
+    changed and served asking a norm they never held). Any other decoder's fields as they are, its depths
+    normed then as now."""
+    from dew.registry import class_record
+
+    stated = {**defaulted, **fields}
+    streams = stated.get("mtp_hyper_connections")
+    held = (class_record(streams) or (None, streams))[1] if isinstance(streams, Mapping) else None
+    if ("mtp_final_norm" in stated or not stated.get("num_nextn_predict_layers")
+            or not isinstance(held, Mapping) or held.get("head") != "gated"):
+        return fields
+    return {**fields, "mtp_final_norm": stated.get("final_norm", True)}
+
+
+_RESIDUAL_READS = "dew.nn.pass_rules:ResidualReads"
+"""A residual-read rule's import path, as a loop's record names it (`Loop.rule`, a union's member)."""
+
+
+def _memory_rule(held: dict[str, JSON]) -> dict[str, JSON] | None:
+    """The fields of the residual-read rule `held` records (`dew.nn.pass_rules.ResidualReads`), by its class
+    record or by its fields alone (every record of one holds its block size, its reads and the previous
+    estimate's weight, which no messaged loop's `CrossPass` holds), where it reads memory lanes
+    (`memory_lanes` past zero); None for any other mapping."""
+    from dew.registry import class_record
+
+    named, inner = class_record(held), held.get("fields")
+    if named is not None:
+        fields = inner if named[0] == _RESIDUAL_READS and isinstance(inner, dict) else None
+    else:
+        fields = held if {"block_size", "read_at", "previous_weight"} <= held.keys() else None
+    if fields is None:
+        return None
+    lanes = fields.get("memory_lanes", 0)
+    return None if isinstance(lanes, bool) or not isinstance(lanes, int) or lanes < 1 else fields
+
+
+def _untimed_memory(held: dict[str, JSON]) -> dict[str, JSON] | None:
+    """The fields of the residual-read rule of memory lanes `held` records (`_memory_rule`) where they state
+    no `memory_timing`; None for any other mapping."""
+    fields = _memory_rule(held)
+    return None if fields is None or "memory_timing" in fields else fields
+
+
+def _memory_rules(value: JSON) -> Iterator[dict[str, JSON]]:
+    """The fields of each residual-read rule of memory lanes in `value` (a saved record's JSON), at any depth
+    (`_memory_rule`), in order, read where they lie: nothing copied."""
+    if isinstance(value, list):
+        for entry in value:
+            yield from _memory_rules(entry)
+    elif isinstance(value, dict):
+        if (fields := _memory_rule(value)) is not None:
+            yield fields
+        for entry in value.values():
+            yield from _memory_rules(entry)
+
+
+def _untimed_rules(value: JSON) -> Iterator[dict[str, JSON]]:
+    """The fields of each residual-read rule of memory lanes in `value` stating no timing
+    (`_memory_rules`)."""
+    return (fields for fields in _memory_rules(value) if "memory_timing" not in fields)
+
+
+def stated_memory_timing(value: JSON) -> str | None:
+    """The timing the first residual-read rule of memory lanes in `value` (a saved record's JSON, a step's
+    inference declaration) states, None where none states one (a record before row 17554's): what a step
+    this Dew saved says of its memory's timing before its tables' names are read (`Checkpoints.memory_timing`,
+    row 17554's review: a writer resumed and saved under its modern names read as a reader)."""
+    timing = next((fields["memory_timing"] for fields in _memory_rules(value) if "memory_timing" in fields),
+                  None)
+    return timing if isinstance(timing, str) else None
+
+
+def _memory_timed(value: JSON, timing: str) -> JSON:
+    """`value` (a saved record's JSON) with each residual-read rule of memory lanes stating no timing in it,
+    at any depth (`_untimed_memory`), stating `timing`: each list or mapping holding none of them the one it
+    was, only the path to one rebuilt."""
+    if isinstance(value, list):
+        walked = [_memory_timed(entry, timing) for entry in value]
+        return value if all(new is old for new, old in zip(walked, value, strict=True)) else walked
+    if not isinstance(value, dict):
+        return value
+    walked = {key: _memory_timed(entry, timing) for key, entry in value.items()}
+    held = value if all(walked[key] is entry for key, entry in value.items()) else walked
+    if (fields := _untimed_memory(value)) is None:
+        return held
+    timed: dict[str, JSON] = {**fields, "memory_timing": timing}
+    return {**held, "fields": timed} if fields is not value else timed
+
+
+def record_needs_memory_timing(value: JSON) -> bool:
+    """Whether `value`, a saved record's JSON (a run's, a model's, a loop's, a rule's), holds a residual-read
+    rule of memory lanes stating no `memory_timing` (`dew.nn.pass_rules.ResidualReads`, whose field a record
+    before row 17554's predates): one its checkpoint says the timing of (its memory's tables' names,
+    `dew.nn.pass_rules.legacy_named`), which `with_record_memory_timing` states; the first one found ends the
+    walk."""
+    return next(_untimed_rules(value), None) is not None
+
+
+def with_record_memory_timing(value: JSON, timing: str) -> JSON:
+    """`value`, a saved record's JSON, with each residual-read rule of memory lanes in it that states no
+    `memory_timing` (`record_needs_memory_timing`) stating `timing` ('reader' or 'writer'), by its class
+    record or by its fields alone; a rule stating one, and anything else, as it is."""
+    if timing not in ("reader", "writer"):
+        raise ValueError(f"a memory's timing is 'reader' or 'writer', got {timing!r}")
+    return _memory_timed(value, timing)
 
 
 _LIGHTNING = "dew.nn.mixers.lightning:LightningAttentionMixer"

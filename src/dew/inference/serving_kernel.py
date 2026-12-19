@@ -59,6 +59,7 @@ from dew.nn.kv_cache import (
     row_axis,
     with_rounding_keys,
 )
+from dew.nn.moe import inference_exchanges
 from dew.nn.progress import END, Progress, progressed
 from dew.nn.protocols import Serving
 from dew.nn.scatter import DROPPED
@@ -384,6 +385,7 @@ class Dense:
         return rows_prefilled(model, params, pad_id, admission, self.plan, self.prng, progress, self.counted)
 
 
+@inference_exchanges()
 def _prefilled_rows(model: nn.Module, params: Variables, pad_id: int, placement: Dense, admission: Admission,
                     progress: Progress) -> tuple[DecoderState, jax.Array]:
     return _rows_first(*placement.rows_prefilled(model, params, pad_id, admission, progress))
@@ -660,6 +662,7 @@ def joined(resident: Slots, carried: Slots) -> Slots:
                         is_leaf=lambda leaf: leaf is None)
 
 
+@inference_exchanges()
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],

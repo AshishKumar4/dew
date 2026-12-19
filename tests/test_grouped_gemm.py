@@ -799,6 +799,37 @@ def cutlass_runs_a_mapped_projection_as_exactly_as_xla_where_chosen(shared):
                     truth_fn=mapped("xla", jnp.float64))
 
 
+def _dense_call(rows: int, depth: int, widths: tuple[int, ...]):
+    """A dense bf16 product of `rows` by matrices of `widths` side by side (one, a single width), as `gemm`
+    binds it on Mosaic GPU's launch: the launch and its bound call."""
+    from dew.nn.kernels.gemm import _gemm_call
+
+    x = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16)
+    grouped = tuple(jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16) for width in widths)
+    call, product = _gemm_call(x, grouped[0], gemm_route.DENSE_SIZES, None, (), (), None, (), (),
+                               (jnp.dtype(jnp.bfloat16),) * len(widths), several=len(widths) > 1,
+                               transpose_rhs=False, interpret=False, precision=None, dense=True, paired=None,
+                               first=None, gather=None, scatter=None, summed_as=(), beside=grouped[1:])
+    launch, bound = grouped_matmul.grouped_case(*call, product=product, whole=True).call.bound[
+        grouped_matmul.MosaicGmm.name]
+    assert isinstance(launch, grouped_matmul.MosaicGmm)
+    return launch, bound
+
+
+def test_a_b300s_matrices_side_by_side_walk_their_emitted_widths():
+    """`MosaicGmm._priced` of matrices side by side (`gemm`'s `beside`), each padded to its own whole column
+    tiles as its launch emits them (`_aligned_extents`): a gated residual site's rank of 320 beside its 4-wide
+    inject at one CTA's 128-column tile walks four column tiles a row tile (384 and 128 columns), a third
+    more than their 324 columns concatenated walk (three), where the walk once priced them as three (row
+    17769)."""
+    tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
+    with generation.assumed("sm103"):
+        target = generation.gpu_target()
+        calls = (_dense_call(32768, 8192, (320, 4)), _dense_call(32768, 8192, (324,)))
+        beside, joined = (launch._priced(bound, tile, target) for launch, bound in calls)
+    assert beside.output * 3 == joined.output * 4, (beside.output, joined.output)
+
+
 def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_widths():
     """`derivation._derived_columns`: on gpt-oss's 2880-wide expert forward, 64 x 160 ran faster than the
     64 x 192 of the widest swizzle's widths and than 128 x 96; Qwen3-30B-A3B's 2048 keeps them."""

@@ -397,9 +397,11 @@ class PairedRing(CommittedRing):
 
     def _copied(self, tile) -> tuple:
         """A step's tile's source and its copy's partition over the pair: the pair's block, each CTA its half
-        (`Topology.copied`)."""
+        (`Topology.copied`); a block of no pair's indices each CTA's whole, its own load into its own slot at
+        its own load barrier, which its own readers wait on (a keys-first walk's rows' statistics, which each
+        CTA's compute warpgroups read whole: `attention_mosaic_dkv.streamed_statistics`)."""
         if not isinstance(tile, rings.Split):
-            raise ValueError(f"a pair's step is the pair's block (`rings.Paired` indices), not {tile}")
+            return tile, {}
         return tile.ref, self.topology.copied(tile.along)
 
     def release(self, turn: rings.Turn) -> None:
@@ -784,12 +786,29 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         # where a chunk's model holds 112 (the compile gate's caps scan, EM-least). Fewer where its hook
         # takes fewer (`columns`, `gemm.pricing.hook_chunk`: a narrower stated staging's), never more.
         width = accumulators[0].shape[1]
-        columns = self.chunk_columns(width) if columns is None else min(columns, self.chunk_columns(width))
+        columns = self._read_columns(width, columns)
         for first in range(0, width, columns):
             yield first, tuple(self.read(acc, first=first, columns=columns) for acc in accumulators)
 
-    def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0,
-             layout: plgpu_core.SomeLayout = STORED) -> jax.Array:
+    def rolled_chunks(self, accumulators: tuple, columns: int | None = None) -> tuple[int, int] | None:
+        # Tensor memory read at a traced column (`column_span`, a multiple of the chunk's: Mosaic GPU's view
+        # of it takes one it can prove divides its tiles), the chunks alike: a loop of them, one chunk's code.
+        # A B300's gated pullback unrolled over its tile's chunks, 11K instructions, waited on fetching them
+        # ten times as long as it issued (row 17762). An accumulator read whole (`Accumulator.whole`) or a
+        # ragged last chunk stays unrolled.
+        width = accumulators[0].shape[1]
+        columns = self._read_columns(width, columns)
+        if width == columns or width % columns or any(acc.whole is not None for acc in accumulators):
+            return None
+        return width // columns, columns
+
+    def _read_columns(self, width: int, columns: int | None) -> int:
+        """The columns a consumer reads out of a `width`-wide tile at once (`chunks`'): its chunk's, or its
+        hook's where fewer."""
+        return self.chunk_columns(width) if columns is None else min(columns, self.chunk_columns(width))
+
+    def read(self, acc: Accumulator, *, first: int | jax.Array = 0, columns: int | None = None,
+             pending: int = 0, layout: plgpu_core.SomeLayout = STORED) -> jax.Array:
         # Its columns out of tensor memory in `layout` (an epilogue's, `STORED`, or tensor memory's own,
         # `TMEM`), the load in flight until `wait_load_tmem` (`write` before overwriting tensor memory,
         # `Tensor.release` before releasing an accumulator); zeros for a tile that multiplies nothing. Its
@@ -797,7 +816,10 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         # `pending`.
         del pending
         rows, width = acc.shape
-        count = width - first if columns is None else columns
+        if columns is None:
+            assert isinstance(first, int), "a read from a traced column states its columns"
+            columns = width - first
+        count = columns
         if acc.ref is None:
             return self.zeros((rows, count))
         if acc.whole is not None:
@@ -1591,13 +1613,16 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
         del columns
         yield 0, tuple(self.read(acc) for acc in accumulators)
 
-    def read(self, acc: Accumulator, *, first: int = 0, columns: int | None = None, pending: int = 0,
-             layout: plgpu_core.SomeLayout | None = None) -> jax.Array:
+    def read(self, acc: Accumulator, *, first: int | jax.Array = 0, columns: int | None = None,
+             pending: int = 0, layout: plgpu_core.SomeLayout | None = None) -> jax.Array:
         # The whole tile out of half-lane tensor memory in the WGMMA layout, its load in flight until
         # `wait_load_tmem` (`Tensor.release`); zeros for a tile that multiplies nothing.
         del pending, layout
         rows, width = acc.shape
-        count = width - first if columns is None else columns
+        if columns is None:
+            assert isinstance(first, int), "a read from a traced column states its columns"
+            columns = width - first
+        count = columns
         if acc.ref is None:
             return self.zeros((rows, count))
         if (first, count) != (0, width):
@@ -1868,7 +1893,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         self._updated(acc, lambda whole: _spliced(whole, fn(*_columns(whole, first, first + count)), first),
                       interpret=False)
 
-    def read(self, acc: Accumulator | jax.Array, *, first: int = 0, columns: int | None = None,
+    def read(self, acc: Accumulator | jax.Array, *, first: int | jax.Array = 0, columns: int | None = None,
              pending: int = 0) -> jax.Array:
         # Sums kept in tensor memory read once their products are done (`_awaited`).
         if not isinstance(acc, Accumulator):

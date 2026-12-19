@@ -660,6 +660,37 @@ def test_a_keys_first_walk_of_each_key_heads_group_holds_check_1_interpreted():
                      target=lone)
 
 
+@pytest.mark.parametrize("family", ["tcgen05.keys", "tcgen05.keys.pair"])
+def test_a_folded_placed_walk_reads_its_rows_statistics_from_its_rings_alone(family):
+    """A B300's fused keys-first backward in the folded form, its dK/dV walked on one CTA or a pair
+    (`streamed_statistics`): its compute warpgroups read each step's rows' normalizer and centre from the
+    slot its producer loaded a step ahead (one ring of both, `FOLDED_ROWS`, so the pair's fused walk is
+    offered within its block), so its launch's body loads none of the rows' statistics from device memory,
+    where each part of each step loaded them there, its warpgroups waiting on each first use (a B300's 32
+    query heads over 8 at 32768 tokens: long scoreboard 63% of their samples)."""
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
+    tiles = (KEYS_TILES["fused"] if family == "tcgen05.keys"
+             else _paired_offer(query, key, lambda: spans, "sm103", fused=True))
+
+    def backward(q, k, v, dout, saved):
+        with tuning.pinned({attention_mosaic.MosaicBackward: tiles}):
+            grads = attention_mosaic.backward(q, k, v, spans, None, dout, residuals=saved, accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed("sm103"):
+        traced = jax.make_jaxpr(backward)(query, key, key, query, _abstract_residuals(query.shape))
+    loads = [eq for eq in programs.equations(traced.jaxpr) if eq.primitive.name in ("load", "get")]
+    assert loads, "the backward's kernels read their refs"
+    # A row statistic's array in fp32, `[batch, heads, queries]` (its folded rows stacked, `[batch, heads, 2,
+    # queries]`), where its rings' slots hold a query tile's rows.
+    arrays = {(1, 4, tokens), (1, 4, 2, tokens)}
+    read = [eq.invars[0].aval for eq in loads if getattr(eq.invars[0].aval, "dtype", None) == jnp.float32
+            and tuple(getattr(eq.invars[0].aval, "shape", ())) in arrays]
+    assert not read, read
+
+
 def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_interleaving():
     """Fused keys-first backward (`KEYS_TILES["fused"]`) dQ ring + reducer warps hold every interleaving."""
     from ring_protocol import explore, programs

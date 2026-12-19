@@ -165,7 +165,7 @@ def candidate(op, bucket, config):
         args, kwargs = fill(list(arrays))
         return configured(*args, **kwargs)
 
-    with _cache.KERNEL_SEEN(None), refusals.unblocked():
+    with generation.probing(), refusals.unblocked():
         # Trace the complete configured launch, including rewalks, deferred hooks and pulled products,
         # not merely the hook's nominal tile or the name carried by its kernel.
         return jax.make_jaxpr(report.reversed_run(run) if op.pulled else run)(*specs)

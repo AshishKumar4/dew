@@ -467,9 +467,9 @@ def rewrite(closed: jcore.Jaxpr, arguments: list, *, accurate: bool, saturation:
 
 
 CLUSTER = 64
-"""The most equations windows that share one join into, so no term is deeper than a few hundred frames of
-egglog's recursion however a program chains its heads: windows past it are held apart, the values one reads
-of another read from outside it."""
+"""The most equations windows that share one join into, so no term grows past a bounded depth however a
+program chains its heads: windows past it are held apart, the values one reads of another read from outside
+it."""
 
 
 def _windowed(jaxpr: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation,
@@ -920,7 +920,7 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     of the rewrite. A region no admitted set may change (`rules.firing`: one no reordering may touch, where
     no exact set past the saturation aids is admitted) builds no e-graph. The saturated
     graph's forms are extracted first; only where one differs from its root is the region as traced
-    extracted too, from the graph as it stood (egglog's `push`, `pop`): a region whose forms are its roots'
+    extracted too, from the graph as it stood (via `push`, `pop`): a region whose forms are its roots'
     (commutativity's alone) takes one extraction."""
     began = time.perf_counter()
     admitted = rules.admitted(accurate, post_ad=fusion.LOWERED_AS_REWRITTEN.get())
@@ -1226,6 +1226,10 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
     an enclosing `_read` (`_cleaned`) skip redundant recursive DCE passes."""
     read = closed if _cleaned else _read(closed)
     base = None if _scope is None else _scope.fusion_base
+    if kernels:
+        from dew.algebra import gated_read
+
+        read = gated_read.rewritten(read, _base=base)
     # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
     # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.
     made = _within(fusion.opened_launches(read, _base=base) if kernels else read, accurate, saturation,

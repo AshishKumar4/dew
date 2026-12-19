@@ -130,10 +130,13 @@ def unbuilt():
     """Within the block a call is weighed, not built: it selects and reports its launch as it would run, and
     its value is XLA's program of the same outputs, so a pass that reads only the routes and the shapes
     (`fused_gemm.analysis`) traces no launch's kernel, whose body is most of a call's trace (on a
-    compile-only H100, a 4B projection's and most of a fused region's)."""
+    compile-only H100, a 4B projection's and most of a fused region's). Built nowhere, it binds nothing a
+    block reading the calls a program's traces bind reads (`_cache.KERNEL_BOUND`): the call that builds its
+    launch binds it (`fused_gemm._fuse`'s fusible, called afresh with its fusions)."""
     token = _UNBUILT.set(True)
     try:
-        yield
+        with _cache.KERNEL_BOUND(None):
+            yield
     finally:
         _UNBUILT.reset(token)
 
@@ -290,12 +293,13 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     traces, a grouped call whose groups are whole tiles storing its outputs' forms, `row_tiles.whole_tiles`;
     by default an epilogue of Dew's own, `_no_change`): False where XLA's program runs it or a kernel the call
     names (`generation.chosen`) refuses the product or its hooked call (`selection.KernelRefused`: CUTLASS
-    takes no epilogue), where a layer runs its product and its own epilogue apart. Read reporting nothing
-    (`generation.routes`' `alone`): the rows, the matrix and the epilogue's side values eval_shape's
-    arguments, so the hook is called at its own signature alone. Credited by the GROUPED_MATMUL route the call
-    records. Decided once a key of the operands' and sides' abstract values, the sizes, the sides' axes, the
-    output's dtype, the precision and the context a kernel is chosen in, where the hook's function is a
-    module's own, closure-free (no captured value or user's equality held); probed afresh otherwise."""
+    takes no epilogue), where a layer runs its product and its own epilogue apart. Read as a probe, reporting,
+    recording and binding nothing (`generation.probing`): the rows, the matrix and the epilogue's side values
+    eval_shape's arguments, so the hook is called at its own signature alone. Credited by the GROUPED_MATMUL
+    route the call records. Decided once a key of the operands' and sides' abstract values, the sizes, the
+    sides' axes, the output's dtype, the precision and the context a kernel is chosen in, where the hook's
+    function is a module's own, closure-free (no captured value or user's equality held); probed afresh
+    otherwise."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
     hook = Hook(_no_change, ()) if epilogue is None else epilogue
@@ -304,7 +308,7 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
         def hooked(rows, matrix, hook):
             return gemm(rows, matrix, group_sizes, epilogue=hook, out_dtype=out_dtype, precision=precision)
 
-        with generation.routes(alone=True) as found:
+        with generation.probing() as found:
             try:
                 jax.eval_shape(hooked, rows, matrix, hook)
             except selection.KernelRefused:
@@ -851,8 +855,22 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     `epilogue` where given, beside its side operands and their axes (`epilogue_sides`,
     `sides.gradient_sides`')."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_launched, part_counts, product_dtype
+    from dew.nn.kernels.gemm_route import (
+        _parts_launched,
+        columns_mapped,
+        part_counts,
+        product_dtype,
+        transposed_hooks,
+    )
 
+    # A mesh splitting its matrices' columns alone (an Explicit tensor axis's: the cotangent and an epilogue's
+    # side of them), each device's columns its own launch over the rows whole (`columns_mapped`).
+    if (mapped := columns_mapped(functools.partial(
+            _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
+            interpret_on_cpu=interpret_on_cpu), lhs, rhs, group_sizes,
+            (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides, out_dtype=out_dtype,
+            precision=precision)) is not None:
+        return mapped
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
@@ -863,14 +881,10 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays, *, interpret):
         group_sizes = held(group_sizes)
         tabled = any(table is not None for table in tables)
-        whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
-        fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
-        sides, axes, broadcast = hook_sides.launchable(ops, along)
-        # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
-        # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
-        rewrite = (fn if fn is None or compute == jnp.dtype(lhs.dtype)
-                   else functools.partial(_in_dtype, fn, jnp.dtype(lhs.dtype)))
-        hooks = Hooks(rewrite, axes, epilogue, epilogue_axes, prologue_broadcast=broadcast, ranges=parts)
+        # Every operand the launch reads, the epilogue's sides too, as the forward's (`_gemm`).
+        whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
+        hooks, sides, (fn, axes, broadcast, parts) = transposed_hooks(
+            prologue, lhs, prologue_arrays, prologue_axes, epilogue, epilogue_axes, compute)
         # Promoted and summed as a rounding epilogue stores.
         summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
@@ -886,11 +900,13 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         if counts is not None and not _parts_launched(own, product, whole=whole):
             product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype))
             parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
-            # A part's launch takes no epilogue nor its sides: the epilogue runs once on the parts' sum.
+            # A part's launch takes no epilogue nor its sides: the epilogue runs once on the parts' sum, its
+            # launch placed as the operands it reads lie.
             if (prologue is None or counts[0] == 1) and _parts_launched(called(
                     lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
                     hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
-                    promoted=parted.promoted, epilogue_operands=()), parted, whole=whole):
+                    promoted=parted.promoted, epilogue_operands=()), parted,
+                    whole=launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)):
                 def part(left, right, epilogue, prior, axes, dtypes):
                     # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
                     del epilogue, axes, dtypes

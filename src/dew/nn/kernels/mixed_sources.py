@@ -433,7 +433,7 @@ def table_weight_gradients(sources, table: jax.Array, coeffs: jax.Array, *, per:
         return rows.ColumnWalk(
             rowed=(1,) * (leaves_n + (out_bar is not None)), scalars=(size,),
             tables=(count * size if per_source else count,), outputs=(), sums=count, accumulated=(),
-            held=2)
+            held=2, width=width)
 
     tiles = _tiles(n, r, walk_of)
     by_row: dict[int, list[jax.Array]] = {}
@@ -472,11 +472,12 @@ def table_weight_gradients(sources, table: jax.Array, coeffs: jax.Array, *, per:
 
 
 def walks(values, interpret=None) -> bool:
-    """Whether a read of `values` takes its walks: on a GPU (or interpreted, `interpret`), its sources each of
-    a dtype the walks compute (`norm_swiglu.DTYPES`: each load widened to float32, each store rounded). Any
-    other read is its meaning (`_reference`): a CPU's or a TPU's, and a float64 read's at its own width, which
-    the walks' float32 loads would round (row 17743)."""
-    placed = interpret is not None or generation.backend() == "gpu"
+    """Whether a read of `values` takes its walks: on a GPU with a supported row backend
+    (`rows.has_gpu_backend`, excluding T4/`sm75`, row 17799) or interpreted (`interpret`), its sources each
+    of a dtype the walks compute (`norm_swiglu.DTYPES`: each load widened to float32, each store rounded).
+    Any other read is its meaning (`_reference`): a CPU's, a TPU's, a T4's, and a float64 read's at its own
+    width (row 17743)."""
+    placed = interpret is not None or (generation.backend() == "gpu" and rows.has_gpu_backend())
     return placed and all(jnp.dtype(leaf.dtype) in DTYPES for leaf in _rowed(values))
 
 
@@ -693,18 +694,53 @@ def portable_departure(values, starts, at: jax.Array, queries: jax.Array, *, bia
     return departed, weighed if preserve else weighed.reshape(*lead, width)
 
 
+@dataclasses.dataclass(frozen=True)
+class _ScalarReciprocal:
+    """Hardware `rcp.approx.ftz.f32` of a range-qualified (`[1, n]`) warpgroup-uniform fp32 scalar."""
+
+    def __call__(self, ctx, value):
+        del ctx
+        from jax._src.lib.mlir.dialects import llvm
+        from jax.experimental.mosaic.gpu import fragmented_array as fa
+        from jax.extend.mlir import ir
+
+        [word] = value.registers.flat
+        recip = llvm.inline_asm(ir.F32Type.get(), [word], "rcp.approx.ftz.f32 $0, $1;", "=f,f")
+        return fa.FragmentedArray.splat(recip, (), is_signed=None)
+
+
+def _fast_row_math(read: _Read, traced: bool) -> bool:
+    """Whether scalar share/pullback math runs inside a default-mode Mosaic GPU `row_walk` (row 17800)."""
+    return (not traced and read.interpret is None and generation.backend() == "gpu"
+            and generation.numerics().forms == "fast")
+
+
+def _reciprocal(value: jax.Array, *, fast: bool) -> jax.Array:
+    """One shared reciprocal for a strictly normal `[1, n]` scalar: `rcp.approx.ftz.f32` inside default
+    Mosaic GPU row walks (`fast`), avoiding `div.full.f32`, else `1.0 / value` (row 17800)."""
+    if not fast:
+        return 1.0 / value
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    scalar = plgpu.Layout.WG_SPLAT(())
+    op = plgpu.inline_mgpu(
+        arg_types=(scalar,),
+        return_type=plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=scalar),
+    )(_ScalarReciprocal())
+    return op(jnp.asarray(value, jnp.float32))
+
+
 def _source_shares(read: _Read, dots: list, squares: list, known: list | None, reads: list | None, *,
                    traced: bool) -> tuple[list, list]:
     """Each source's inverse root mean square and share of a read (a value a source: a row's scalars in a
     row walk, every row's `[R]` in XLA's arithmetic), from its query dot and square sum: its score `dot x
     inverse x factor` plus its `known` term, minus infinity where `reads` marks it unread (so it takes no
-    share nor any cotangent through one); its share `anchored`'s `n softmax` over those it reads (their
-    exponents over their mean, their count those `reads` marks: no cotangent of it), a mixture's softmax;
-    `traced`, XLA's arithmetic a reverse differentiates, its scores' maximum taking no cotangent (a launch's
-    own, which no autodiff reads, binds no `stop_gradient` a kernel has no lowering of). The one statement
-    of the read's scores and shares, every path's."""
+    share nor any cotangent through one); its share `anchored`'s `n softmax` over those it reads (using one
+    shared reciprocal over `[1, n]` and preserving exact unit shares at equal scores, row 17800), a mixture's
+    softmax; `traced`, XLA's arithmetic a reverse differentiates, its scores' maximum taking no cotangent."""
     n = len(dots)
-    inverse = [jax.lax.rsqrt(squares[s] / read.width + read.eps) for s in range(n)]
+    inv_width = 1.0 / read.width
+    inverse = [jax.lax.rsqrt(squares[s] * inv_width + read.eps) for s in range(n)]
     scores = [dots[s] * inverse[s] * read.factor + (0.0 if known is None else known[s]) for s in range(n)]
     if reads is not None:
         scores = [jnp.where(reads[s], scores[s], -jnp.inf) for s in range(n)]
@@ -712,10 +748,14 @@ def _source_shares(read: _Read, dots: list, squares: list, known: list | None, r
     top = jax.lax.stop_gradient(top) if traced else top
     exponents = [jnp.exp(score - top) for score in scores]
     total = functools.reduce(jnp.add, exponents)
-    if read.anchored:
-        total = total / (n if reads is None else functools.reduce(jnp.add, [jnp.where(r, 1.0, 0.0)
-                                                                            for r in reads]))
-    return inverse, [e / total for e in exponents]
+    count = (float(n) if reads is None
+             else functools.reduce(jnp.add, [jnp.where(r, 1.0, 0.0) for r in reads]))
+    if traced:
+        scale = (count / total) if read.anchored else (1.0 / total)
+    else:
+        inv_total = _reciprocal(total, fast=_fast_row_math(read, traced=False))
+        scale = jnp.where(total == count, 1.0, count * inv_total) if read.anchored else inv_total
+    return inverse, [e * scale for e in exponents]
 
 
 def _read_shares(read: _Read, dots, squares, weights, known, valid) -> tuple[jax.Array, jax.Array]:
@@ -843,7 +883,8 @@ def _sums(read: _Read, sources, rests: Callable[[_Tile], tuple], weights, querie
         return rows.ColumnWalk(rowed=(1,) * (len(_rowed(sources[tile.span])) + len(rests(tile))),
                                scalars=(table,),
                                tables=(table, *((table * size,) if biased else ())), outputs=(),
-                               sums=len(counts(tile)) * size, accumulated=(), held=1 + biased)
+                               sums=len(counts(tile)) * size, accumulated=(), held=1 + biased,
+                               width=read.width)
 
     tiles, found = _tiles(read.n, read.r, walk_of), []
     for tile in tiles:
@@ -1103,23 +1144,31 @@ def _zeroed(cotangent, shape) -> jax.Array:
 
 
 def _softmax_cotangents(read: _Read, dots: list, inverse: list, shares: list, gained: list,
-                        reads: list | None) -> tuple[list, list, list]:
+                        reads: list | None, *, traced: bool = False) -> tuple[list, list, list]:
     """Each source's query-dot, inverse-root, and score cotangents from its share cotangent `gained`: shared
-    by `_score_cotangents` and `_adapted_reverse` (row 17766)."""
+    by `_score_cotangents` and `_adapted_reverse` (rows 17766, 17800)."""
     n = len(dots)
-    mean = (functools.reduce(jnp.add, [shares[s] * gained[s] for s in range(n)])
-            / functools.reduce(jnp.add, shares))
+    weighted = functools.reduce(jnp.add, [shares[s] * gained[s] for s in range(n)])
+    if not read.anchored:
+        mean = weighted
+    elif reads is None:
+        mean = weighted * (1.0 / n)
+    else:
+        count = functools.reduce(jnp.add, [jnp.where(r, 1.0, 0.0) for r in reads])
+        mean = weighted * _reciprocal(count, fast=_fast_row_math(read, traced))
     score_bar = [shares[s] * (gained[s] - mean) for s in range(n)]
     if reads is not None:
         score_bar = [jnp.where(reads[s], bar, 0.0) for s, bar in enumerate(score_bar)]
+    inv_width = 1.0 / read.width
     dot_bar = [bar * read.factor * inverse[s] for s, bar in enumerate(score_bar)]
-    rooted = [-bar * read.factor * dots[s] * inverse[s] ** 3 / read.width for s, bar in enumerate(score_bar)]
+    rooted = [-bar * read.factor * dots[s] * (inverse[s] ** 3) * inv_width
+              for s, bar in enumerate(score_bar)]
     return dot_bar, rooted, score_bar
 
 
 def _score_cotangents(read: _Read, dots: list, inverse: list, shares: list, omega: list, against: list,
-                      biased: list | None, streamed: list | None, reads: list | None
-                      ) -> tuple[list, list, list, list]:
+                      biased: list | None, streamed: list | None, reads: list | None, *,
+                      traced: bool = False) -> tuple[list, list, list, list]:
     """Each source's dot, root, score and start cotangents (a value a source: a row's scalars in
     `_row_reverse`, every row's `[R]` in `_reverse`), from its query dot, inverse root, share, start,
     cotangent dot (`against`), bias-weighted cotangent dot (`biased`, anchored), stream cotangent dot
@@ -1135,7 +1184,8 @@ def _score_cotangents(read: _Read, dots: list, inverse: list, shares: list, omeg
         omega_bar = [-a for a in against]
     if streamed is not None:
         omega_bar = [bar + s for bar, s in zip(omega_bar, streamed, strict=True)]
-    dot_bar, rooted, score_bar = _softmax_cotangents(read, dots, inverse, shares, gained, reads)
+    dot_bar, rooted, score_bar = _softmax_cotangents(read, dots, inverse, shares, gained, reads,
+                                                     traced=traced)
     return dot_bar, rooted, score_bar, omega_bar
 
 
@@ -1215,7 +1265,7 @@ def _reverse(read: _Read, operands, cotangents, *, weighed: bool) -> tuple | Non
         [against[:, s] for s in range(n)],
         None if biased is None else [biased[:, s] for s in range(n)],
         None if streamed is None else [streamed[:, s] for s in range(n)],
-        None if valid is None else [valid[s] > 0 for s in range(n)])
+        None if valid is None else [valid[s] > 0 for s in range(n)], traced=True)
     dot_bar = jnp.stack(dot_bars, axis=-1)
     rooted = jnp.stack(rooteds, axis=-1)
     score_bar = jnp.stack(score_bars, axis=-1)

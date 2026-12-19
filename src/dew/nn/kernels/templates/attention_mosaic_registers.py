@@ -140,7 +140,7 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
 
 def _placed_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
                       natural: bool, params: tuple, runs: int, started: bool, block_plan: BlockPlan | None,
-                      span_mask: list, bits: bool = False, ids: bool = False) -> int:
+                      span_mask: list, bits: bool = False, ids: bool = False, reduced: bool = True) -> int:
     """`forward_registers`' proposal for a role-placed family's consumer (`tcgen05.rows`): its step's logits
     and weights beside a score hook's tiles and a packed call's key ids (`_ids_registers`), and its store's
     blocks as they leave tensor memory beside an output hook's tiles at each."""
@@ -156,7 +156,8 @@ def _placed_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         stored += list(peak_hook_tiles(block_plan.program.jaxpr, block_plan.tile or (block_q, value_width),
                                        chunk=read))
     phases = [stored]
-    if natural:
+    if natural and reduced:
+        # The exponent's reduction (`natural_exp`): its conversion's two parts and the exponent's integer.
         phases.append([logits] * 2 + [(block_q, block_k, jnp.int32)])
     held = (_held_registers(family, block_q, params, residuals=residuals, natural=natural, ids=ids)
             + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
@@ -173,7 +174,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                       runs: int = 0, merged: bool = False, started: bool = False, dropped: bool = False,
                       weight_parts: int = 1, scaled_products: bool = False,
                       block_plan: BlockPlan | None = None, masked: bool = False, ahead: bool = False,
-                      bits: bool = False, ids: bool = False) -> int:
+                      bits: bool = False, ids: bool = False, reduced: bool = True) -> int:
     """Structural register proposal for forward tile selection, residency, and register-move planning
     (`resources.Counted` records emission's count at launch; ptxas certifies); `bits`, a call of packed
     keys (`KeySpans.bits`), whose union a tile reads as a streamed one's; `ids`, a call of documents
@@ -190,7 +191,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         # A role-placed walk starts from an initial state's rows (`_started`), a merged one's too.
         walked = _placed_registers(family, tiles, value_width, dtype, residuals, natural=natural,
                                    params=params, runs=runs, started=started or merged, block_plan=block_plan,
-                                   span_mask=span_mask, bits=bits, ids=ids)
+                                   span_mask=span_mask, bits=bits, ids=ids, reduced=reduced)
     else:
         hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
         drop_tiles = ([indices, logits] if weight_parts > 1 else [indices]) if dropped else []
@@ -226,8 +227,10 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         if family.operands_in_registers:
             phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
         if natural:
-            nat_logits = 2 if family.operands_in_registers else 3
-            phases.append([logits] * nat_logits + [indices] + ([*core, *scaled_terms] if scaled else []))
+            if reduced:
+                # The exponent's reduction (`natural_exp`) beside the step's tiles.
+                nat_logits = 2 if family.operands_in_registers else 3
+                phases.append([logits] * nat_logits + [indices] + ([*core, *scaled_terms] if scaled else []))
             if residuals:
                 phases.append([logits, weights, weights, indices, indices, *drop_tiles])
         kept = residuals and family.keeps_sums(value_width)
@@ -251,7 +254,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         if scoped and not residuals and not raw:
             chunk = (block_q, min(block_k, READ_BACK_COLUMNS), jnp.float32)
             phases.append([logits, logits, weights, chunk])
-            if natural:
+            if natural and reduced:
                 phases.append([*_natural_tiles(block_q, block_k), chunk])
         if ahead:
             carried.append((block_q, block_k, dtype))
@@ -352,6 +355,11 @@ class ForwardRegisters:
     out_dtype: Any = None
     output: tuple | None = None
     ids: bool = False
+    reduced: bool = True
+    """Whether its walk's exponentials reduce their exponent (`algebra.Forward.reduces_exponent`), its
+    proposal pricing their live tiles (`forward_registers`' `reduced`); a natural relaunch's where `accurate`
+    (its form `compensated`), the native exponential's else."""
+    accurate: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
@@ -394,6 +402,7 @@ class ForwardRegisters:
         return max(before, forward_registers(
             family, tiles, value_width, self.dtype, self.residuals, ahead=ahead,
             natural=tiles.natural_form or self.natural, params=self.params, width=width, parts=self.parts,
+            reduced=self.accurate if tiles.natural_form else self.reduced,
             scaled=self.scaled, codes=self.codes, positions=self.positions, per_span=self.per_span,
             runs=self.runs, bits=self.bits, merged=self.merged, started=self.started, dropped=self.dropped,
             weight_parts=self.weight_parts, scaled_products=self.scaled_products, block_plan=plan,

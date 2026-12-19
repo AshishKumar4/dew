@@ -879,14 +879,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile, one
         # CTA's 64-row layouts first where they fill no 128-row one (`derivation.paired_first`), each its own
-        # derivation, the first that holds a tile taken; a gathered call's pair's and one CTA's tiles each,
-        # its pair's products' too (a fused gate and up's), the one its walk prices less (a pair's CTA gathers
-        # its rows once each of the pair's column tiles, at most 256 columns, where one CTA's walks up to 512
-        # at one turn: a B300's gathered 512-column projection priced 514 us a call on the pair's 128 x 128,
-        # 317 on one CTA's 128 x 512), the pair's of a tie.
+        # derivation, the first that holds a tile taken; a call reading or writing its rows at a table (a
+        # gathered one's, its pair's products' too: a fused gate and up's; a scattered one's, an MoE's down
+        # projection storing its rows at their slots) its pair's and one CTA's tiles each, the one its walk
+        # prices less (a pair's CTA gathers its rows once each of the pair's column tiles, at most 256
+        # columns, where one CTA's walks up to 512 at one turn: a B300's gathered 512-column projection priced
+        # 514 us a call on the pair's 128 x 128, 317 on one CTA's 128 x 512), the pair's of a tie (row 17349).
         apart = call.arguments.get('beside') or call.arguments.get('chained')
+        tabled = self._gathered(ba) is not None or ba.arguments.get('scatter') is not None
         ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
-                  if self._gathered(ba) is not None and not apart else None)
+                  if tabled and not apart else None)
         for layouts in self._groups(ba, target):
             tiles = []
             for tried in derivation.paired_first(layouts, rows, narrower=True):
@@ -1835,11 +1837,15 @@ class MosaicGmm(_Mosaic):
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
             depth, width = whole.get('depth', depth), _width(whole, width)
-            if chained:
-                # A chained call's depth its products' together, each padded as its launch pads it
-                # (`_aligned_extents`), as its walk steps over them (`Chained.depth`).
+            if chained or ba.arguments.get('beside'):
+                # A chained call's depth its products' together, and matrices side by side their widths
+                # together, each padded as its launch pads it (`_aligned_extents`: a site's rank of 320 and
+                # its 4-wide inject 384 and 128 at a 128-column tile, four tiles), as its walk steps them.
                 _, aligned = self._aligned_extents(ba, layouts[0], target, config=tile)
-                depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
+                if chained:
+                    depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
+                else:
+                    width = _width(aligned, width)
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]

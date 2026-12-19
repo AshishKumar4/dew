@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -118,6 +118,37 @@ def _mosaic_route(call: tuple, product, whole: bool,
     return route
 
 
+def beside_pays(candidate: Beside) -> bool:
+    """Whether `candidate`'s matrices side by side (`side_by_side`'s launch, each matrix padded to its own
+    whole column tiles, `MosaicGmm._priced`) price no slower than one product of them concatenated (their
+    widths together, padded once) and its output split into each one's, read and written apart: the choice of
+    a caller whose alternative is that concatenation (`joined.concatenated_dense`), each launch's walk at the
+    tile it derives (`derived_seconds`); side by side where either prices nothing (a target stating no rate).
+    A B300 site's rank of 320 beside its 4-wide inject over 32768 rows of 8192 prices 198 us so, 169 us
+    concatenated."""
+    rows, matrices, out_dtype, precision, whole, case = candidate
+    target = generation.gpu_target()
+    beside = _mosaic_seconds(case, target)
+    width = sum(matrix.shape[-1] for matrix in matrices)
+    joined = jax.ShapeDtypeStruct((1, matrices[0].shape[0], width), matrices[0].dtype)
+    call, product = _gemm_call(rows, joined, DENSE_SIZES, None, (), (), None, (), (), (jnp.dtype(out_dtype),),
+                               several=False, transpose_rhs=False, interpret=False, precision=precision,
+                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=())
+    concatenated = _mosaic_seconds(grouped_matmul.grouped_case(*call, product=product, whole=whole), target)
+    if beside is None or concatenated is None or not target.memory_rate:
+        return True
+    split = 2 * rows.shape[0] * width * jnp.dtype(out_dtype).itemsize / target.memory_rate
+    return beside <= concatenated + split + (target.launch_seconds or 0.0)
+
+
+def _mosaic_seconds(case, target) -> float | None:
+    """The seconds Mosaic GPU's launch of `case` walks at the tile it derives (`MosaicGmm.derived_seconds`),
+    None where it derives none or the target states no rate."""
+    implementation, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
+    assert isinstance(implementation, grouped_matmul.MosaicGmm)  # the call binds Mosaic GPU's launch by name
+    return implementation.derived_seconds(bound, target)
+
+
 def _pin_refuses(call: tuple, launch: type = grouped_matmul.MosaicGmm) -> bool:
     """Whether a pin of Mosaic GPU's `launch` refuses `call` (`_gemm_call`'s, `tgmm_call`'s) as the launch
     resolves it (`tuning.KernelOp.pin_refuses`): products one launch would take whole an optional form, whose
@@ -142,6 +173,120 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     if found is None or found[0][0] != found[0][1]:
         return False
     return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1])
+
+
+def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
+                   epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike
+                   ) -> jax.Array | None:
+    """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
+    times `rhs`'s through `epilogue`, mapped over each device's columns (`sharding.on_shards`) where the
+    context's mesh splits them alone: `rhs`'s columns and those of every epilogue side spanning them, each
+    split by the one set of mesh axes or whole (an Explicit tensor axis's: a column-parallel projection's
+    cotangent and the momentum its update reads), and the rows, their prologue's sides, their tables
+    (`gather`'s), the group sizes and every side spanning no columns whole. Each device's columns are its own
+    launch over the rows whole, its gradient's columns split as theirs are (the columns independent: no sum
+    across them), its epilogue bound first on the call's whole logical domain as Mosaic GPU's launch binds
+    it (`_bound_whole`), so a hook reading its domain (an update scaled by the gradient's width, or by its
+    depth: a prologue's ranges' one) reads the call's, not a device's; `prologue`, the call's prologue, its
+    sides and their axes. None where no such split holds (the call whole, its rows or
+    tables split, another split, no mesh in context) or no cell computes the bound epilogue
+    (`locality.cell_computed`: a hook needing its whole output keeps its whole-output path): the call placed
+    as its operands lie (`launched_whole`)."""
+    from dew.nn.kernels.templates.gemm.locality import cell_computed
+    from dew.nn.sharding import explicit_spec, on_shards
+
+    prologue, prologue_arrays, prologue_axes = prologue
+    epilogue_arrays, epilogue_axes = epilogue_sides
+    mesh = jax.sharding.get_abstract_mesh()
+    # Each operand placed as its type states (an Explicit mesh's): an Auto axis splits as the partitioner
+    # places, which no type reads.
+    if any(mesh.shape[axis] > 1 and axis not in mesh.manual_axes and axis not in mesh.explicit_axes
+           for axis in mesh.axis_names):
+        return None
+    tables, structure = jax.tree.flatten(gather)
+    head = 3 + len(prologue_arrays) + len(tables)
+    columns = {1: 1, **{head + place: axes.index('columns')
+                        for place, axes in enumerate(epilogue_axes) if 'columns' in axes}}
+    operands = (lhs, rhs, group_sizes, *prologue_arrays, *tables, *epilogue_arrays)
+    splits = set()
+    for place, operand in enumerate(operands):
+        placed = None if operand is None else explicit_spec(operand)
+        entries = () if placed is None else tuple(placed.spec)
+        along = columns.get(place)
+        if any(entry is not None for at, entry in enumerate(entries) if at != along):
+            return None
+        if along is not None:
+            splits.add(entries[along] if along < len(entries) else None)
+    split = (splits - {None}).pop() if len(splits - {None}) == 1 else None
+    # Its axes the context's mesh's, none held manual already: else no map takes them (traced outside the
+    # mesh its operands' types name), the call placed as they lie.
+    if split is None or not all(axis in mesh.axis_names and axis not in mesh.manual_axes
+                                for axis in ((split,) if isinstance(split, str) else split)):
+        return None
+    bound = None
+    if epilogue is not None:
+        bound = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes), gather,
+                             epilogue, epilogue_sides, out_dtype=out_dtype, precision=precision)
+        if bound is None or not cell_computed(bound):
+            return None
+    prologues = len(prologue_arrays)
+
+    def local(lhs, rhs, group_sizes, *rest):
+        held = rest[prologues:prologues + len(tables)]
+        return gradient(lhs, rhs, group_sizes, prologue_arrays=rest[:prologues],
+                        gather=jax.tree.unflatten(structure, held), epilogue=bound,
+                        epilogue_sides=(rest[prologues + len(tables):], epilogue_axes))
+
+    return on_shards(local, jax.sharding.PartitionSpec(), operands, heads=columns, split=split,
+                     out_specs=jax.sharding.PartitionSpec(None, None, split))
+
+
+def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple, epilogue,
+                     epilogue_axes: tuple, compute) -> tuple:
+    """A kernel gradient's (`gemm._gemm_t`'s) launch's hooks of its `prologue` on `lhs`'s rows and its
+    `epilogue`: the prologue's launchable parts (`hooks.launch_parts`: its rows in column ranges, `ranges`)
+    and its sides laid as a launch takes them, the rows widened to the product's dtype after the prologue,
+    which reads and rounds them in their own (as the portable program's: `prologue(lhs).astype(lhs.dtype)`,
+    then the product). `(hooks, prologue sides, (function, axes, broadcast, ranges))`."""
+    from dew.nn.kernels.gemm import _in_dtype
+    from dew.nn.kernels.templates.gemm.hooks import launch_parts
+
+    fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
+    sides, axes, broadcast = hook_sides.launchable(ops, along)
+    rewrite = (fn if fn is None or compute == jnp.dtype(lhs.dtype)
+               else functools.partial(_in_dtype, fn, jnp.dtype(lhs.dtype)))
+    hooks = Hooks(rewrite, axes, epilogue, epilogue_axes, prologue_broadcast=broadcast, ranges=parts)
+    return hooks, sides, (fn, axes, broadcast, parts)
+
+
+def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable, epilogue_sides: tuple, *,
+                 out_dtype, precision: PrecisionLike):
+    """A kernel gradient's `epilogue` as Mosaic GPU's launch of the whole call binds it
+    (`locality.epilogue_restriction` of its `grouped_matmul.tgmm_call`, the launch's own hooks:
+    `transposed_hooks`, its prologue's ranges the gradient's depth), every operand abstract (its shape and
+    dtype alone: nothing formed to bind it), None where no fragment computes it."""
+    from dew.nn.kernels.gemm import _summed_dtype
+    from dew.nn.kernels.templates.gemm.locality import epilogue_restriction
+
+    def abstract(value, dtype=None):
+        return None if value is None else jax.ShapeDtypeStruct(value.shape, dtype or value.dtype)
+
+    prologue, prologue_arrays, prologue_axes = prologue
+    epilogue_arrays, epilogue_axes = epilogue_sides
+    dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
+    sizes = (jax.ShapeDtypeStruct((1,), jnp.int32) if dense
+             else jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32))
+    hooks, sides, _ = transposed_hooks(prologue, abstract(lhs), tuple(map(abstract, prologue_arrays)),
+                                       prologue_axes, epilogue, epilogue_axes, compute)
+    summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
+    tables = None if gather is None else jax.tree.map(abstract, tuple(gather))
+    call = grouped_matmul.tgmm_call(
+        abstract(lhs, compute), abstract(rhs, compute), sizes, sides, tables, out_dtype=out_dtype,
+        hooks=hooks, interpret=False, dense=dense, summed_as=summed,
+        epilogue_operands=tuple(map(abstract, epilogue_arrays)))
+    case = grouped_matmul.grouped_case(*call, product=declared(
+        compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype)), whole=False)
+    return epilogue_restriction(case.call.bound[grouped_matmul.MosaicTgmm.name][1])
 
 
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
@@ -546,33 +691,51 @@ def _parts_launched(call: tuple, product, *, whole: bool) -> bool:
         return False
 
 
-def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
-                 whole: bool) -> generation.Route | None:
-    """The forward's route where a launch takes `rows` (`[rows, depth]`) by `matrices` side by side (`gemm`'s
-    `beside`, each `[depth, width]`, one output each in `out_dtype`) as `gemm` binds them, else None: their
-    forward, or their input gradient whole (`_one_launch`, of cotangents in `out_dtype`), Mosaic GPU's launch
-    read unreported: the forward and the input gradient independent choices, but a forward that would not run
-    (a pin's refusal of it) none, a named kernel's refusal raised (`selection.KernelRefused`, as `gemm` would
-    raise it). The route, decided unreported (`selection.decided`), is the one the call runs and reports where
-    its caller hands it on (`gemm`'s `selected`), the call selected once. The
-    operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
-    automatic mesh axis splits them; a device's own rows where the caller maps them per shard): a layer's
-    choice of the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
-    sizes = DENSE_SIZES
+class Beside(NamedTuple):
+    """`rows` (`[rows, depth]`) by `matrices` side by side (`gemm`'s `beside`, each `[depth, width]`, one
+    output each in `out_dtype`) as `gemm` binds them, a dense call's (`beside`): its grouped case
+    (`grouped_matmul.grouped_case`), the one candidate `side_by_side`'s route, its pin's check and
+    `beside_pays`' price read.
+    The operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
+    automatic mesh axis splits them; a device's own rows where the caller maps them per shard)."""
+
+    rows: Any
+    matrices: tuple
+    out_dtype: Any
+    precision: PrecisionLike
+    whole: bool
+    case: Any
+
+
+def beside(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *, whole: bool) -> Beside:
+    """`rows` by `matrices` side by side as `gemm` binds them (`Beside`)."""
     grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
     dtypes = (jnp.dtype(out_dtype),) * len(matrices)
-    call, product = _gemm_call(rows, grouped[0], sizes, None, (), (), None, (), (), dtypes, several=True,
-                               transpose_rhs=False, interpret=False, precision=precision, dense=True,
-                               paired=None, first=None, gather=None, scatter=None, summed_as=(),
+    call, product = _gemm_call(rows, grouped[0], DENSE_SIZES, None, (), (), None, (), (), dtypes,
+                               several=True, transpose_rhs=False, interpret=False, precision=precision,
+                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=(),
                                beside=grouped[1:])
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+    return Beside(rows, matrices, out_dtype, precision, whole,
+                  grouped_matmul.grouped_case(*call, product=product, whole=whole))
+
+
+def side_by_side(candidate: Beside) -> generation.Route | None:
+    """The forward's route where a launch takes `candidate`'s matrices side by side, else None: their
+    forward, or their input gradient whole (`_one_launch`, of cotangents in its `out_dtype`), Mosaic GPU's
+    launch read unreported: the forward and the input gradient independent choices, but a forward that would
+    not run (a pin's refusal of it) none, a named kernel's refusal raised (`selection.KernelRefused`, as
+    `gemm` would raise it). The route, decided unreported (`selection.decided`), is the one the call runs and
+    reports where its caller hands it on (`gemm`'s `selected`), the call selected once: a layer's choice of
+    the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
+    rows, matrices, out_dtype, precision, whole, case = candidate
     forward = selection.decided(grouped_matmul.GROUPED, case)
     if forward.kernel == grouped_matmul.MosaicGmm.name:
         # Its forward a launch's, which runs where its pin does (a forward the pin refused raised where its
-        # input gradient alone was asked).
-        return None if _pin_refuses(call) else forward
-    reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype), matrix)
-               for matrix in grouped]
+        # input gradient alone was asked): the candidate's own binding of it (`tuning.KernelOp.pin_refuses`).
+        implementation, bound = case.call.bound[forward.kernel]
+        return None if implementation.pin_refuses(bound) else forward
+    reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype),
+                jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)) for matrix in matrices]
     options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
                'first': None, 'gather': None}
     return None if _one_launch(reached, None, rows.dtype, options, whole=whole) is None else forward

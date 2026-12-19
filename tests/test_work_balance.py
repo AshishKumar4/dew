@@ -395,10 +395,16 @@ def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before
     """A balance stating the microbatches it dealt a step's rows among (`WorkBalance.split`), as a run saved
     before balances dealt by row shard states it, orders each window, at any count of shares, and reads its
     batches as that Dew did, and a position that Dew saved inside a window resumes into the rows it would
-    have read, over one share or two, and under a ramp (row 17560: such a run's position was refused, its
+    have read, over one share or two, each stating the shares its checkpoint's processes read over, as the
+    checkpoint hands it on (`balance.shares_held`; row 17560: such a run's position was refused, its
     balance's field unknown, its order dealt by row shard, and a position its plan predates stated no count
-    of shares, which no position that Dew saved states)."""
-    from dew.data.balance import balanced_order
+    of shares, which no position that Dew saved states); its ramp's, which states no ramp's steps, is the
+    plan's change (row 17581's review)."""
+    from dew.data.balance import balanced_order, shares_held
+    from dew.data.plan import PlanChanged
+
+    def saved(position: dict, shares: int) -> bytes:
+        return shares_held(json.dumps(position).encode(), shares)
 
     works = [(index * 7) % 13 for index in range(26)]
     balance = WorkBalance(split=2, steps=3, seed=5)
@@ -411,7 +417,7 @@ def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before
         with contextlib.closing(data.train(DataPartition())) as stream:
             assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 9)] == given
         with contextlib.closing(data.train(DataPartition())) as resumed:
-            resumed.set_state(json.dumps(LEGACY_SPLIT["positions"][read]).encode())
+            resumed.set_state(saved(LEGACY_SPLIT["positions"][read], 1))
             assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 5)] == (
                 given[4:]), read
     # Over two shares, each share's batches as that Dew gave them, a position it saved resumed over the same
@@ -422,14 +428,15 @@ def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before
         with contextlib.closing(shared.train(DataPartition(int(share), 2))) as stream:
             assert indices(stream, 5) == held["batches"], share
         with contextlib.closing(shared.train(DataPartition(int(share), 2))) as resumed:
-            resumed.set_state(json.dumps(held["position"]).encode())
+            resumed.set_state(saved(held["position"], 2))
             assert indices(resumed, 3) == held["batches"][2:], share
     ramped = ramped_split()
     with contextlib.closing(ramped(DataPartition())) as stream:
         assert indices(stream, 6) == LEGACY_SPLIT["ramp"]["batches"]
-    with contextlib.closing(ramped(DataPartition())) as resumed:
-        resumed.set_state(json.dumps(LEGACY_SPLIT["ramp"]["position"]).encode())
-        assert indices(resumed, 3) == LEGACY_SPLIT["ramp"]["batches"][3:]
+    # Its ramp's position states no ramp's steps, which no byte of it tells: the plan's change (row 17581's
+    # review), which an exact resume refuses and a relaxed one starts its data again past.
+    with contextlib.closing(ramped(DataPartition())) as resumed, pytest.raises(PlanChanged):
+        resumed.set_state(saved(LEGACY_SPLIT["ramp"]["position"], 1))
 
 
 def ramped_split():
@@ -441,6 +448,123 @@ def ramped_split():
     data = compile(Memory(rows(48)).batch(8, balance=WorkBalance(split=2, steps=3)), read="indexed",
                    loading=READ)
     return ramped(data, Ramp(start=4, increment=4, samples=8)).train
+
+
+def split_read(kind: str):
+    """The training read's opener of 48 rows of uneven work, batched 8 a step and balanced among 2
+    microbatches (`WorkBalance.split`), whose position is `kind`'s (`SPLIT_READS`)."""
+    from dew.data.dataset import Ramp
+    from dew.data.pipeline import Phases
+    from dew.data.ramp import ramped
+
+    balance = WorkBalance(split=2, steps=3)
+    if kind == "a global order's":
+        return compile(Memory(rows(48)).batch(8, balance=balance), read="indexed", loading=READ).train
+    if kind in ("a read of phases' in one order", ON_THEIR_OWN):
+        # Shards of 8 rows, so a stream read over two shares holds one for each.
+        phased = tuple(Pipeline(Memory(rows(48), shard_rows=8), name="docs").repeat() for _ in range(2))
+        return compile(Pipeline(Phases(phased, (1, None))).batch(8, balance=balance),
+                       read="streamed" if kind == ON_THEIR_OWN else "memory", loading=READ).train
+    records = [{"index": np.asarray(index), "length": np.asarray(index % 5 + 1)} for index in range(48)]
+    elastic = compile(Pipeline(Memory(records)).repeat().filter(kept).map(texted).batch(8, balance=balance)
+                      .elastic(), loading=READ)
+    return elastic.train if kind == "an elastic read's" else ramped(elastic, Ramp(4, 4, 8)).train
+
+
+ON_THEIR_OWN = "a read of phases' each on its own stream, past its first"
+"""A read of phases each on its own stream (`dew.data.dataset.StepPhases`), whose position holds its finished
+phases' identities beside its own phase's reader's."""
+
+SPLIT_READS = ("a global order's", "a read of phases' in one order", ON_THEIR_OWN, "an elastic read's",
+               "a ramp's over an elastic read")
+"""The kinds of position a read balancing among microbatches writes, each its envelope (`dew._position`)."""
+
+
+def unstated_shares(monkeypatch, opened, partition: DataPartition, steps: int) -> bytes:
+    """The position of `opened`'s read over `partition` after `steps` steps as a Dew saved it before plans
+    stated a balance's count of shares: its plans identified without `BALANCE_SHARES` as it read (its finished
+    phases' identities among them), every plan its position holds without it, and a read of phases' position
+    stating no count it was read over (`dew._position.Phased.shares`)."""
+    from dew import _position
+    from dew.data.plan import BALANCE_SHARES, Plan
+
+    def unstated(plan):
+        return {**plan, "derived": {name: value for name, value in plan.get("derived", {}).items()
+                                    if name != BALANCE_SHARES}}
+
+    facts = Plan._facts
+
+    def earlier(plan, topology):
+        return unstated(facts(plan, topology))
+
+    with monkeypatch.context() as patched, contextlib.closing(opened(partition)) as saving:
+        patched.setattr(Plan, "_facts", earlier)
+        assert len(list(itertools.islice(saving, steps))) == steps
+        saved = json.loads(_position.replanned(saving.get_state(), unstated))
+    phases = {} if _position.STEP_PHASES not in saved else {_position.STEP_PHASES: {
+        name: value for name, value in saved[_position.STEP_PHASES].items() if name != "shares"}}
+    return json.dumps({**saved, **phases}).encode()
+
+
+@pytest.mark.parametrize("kind", SPLIT_READS)
+def test_an_earlier_dews_microbatch_balanced_position_resumes_only_over_the_shares_its_checkpoint_read(
+        kind, monkeypatch):
+    """A position of each kind a read balancing among microbatches (`WorkBalance.split`) writes, saved over
+    two shares as a Dew before plans stated their count saved it (`unstated_shares`): read from its
+    checkpoint's table (`read_position`, which states the count its writers read over), it resumes over two
+    and is refused over one, a reader's own cursor of another format read back as it was; stating none,
+    nothing holds an exact resume to the rows it dealt, and it is refused over two too, a read of phases each
+    on its own stream by the phase it finished (row 17627: the count was stated into a global order's
+    position alone, and one of no count resumed over any; its review: a finished phase's identity, which
+    states the count, refused a resume over the very shares that read it)."""
+    from dew.checkpoints._step_records import read_position
+    from dew.data.plan import PlanChanged
+
+    opened = split_read(kind)
+    state = unstated_shares(monkeypatch, opened, DataPartition(0, 2), 2)
+    # The position as a checkpoint's table of it holds it, its writer the first of two shares.
+    table = {"rows": np.frombuffer(state, np.uint8)[None], "lengths": np.asarray([len(state)]),
+             "shares": np.asarray([[0, 2]])}
+    with contextlib.closing(opened(DataPartition(0, 2))) as resumed:
+        resumed.set_state(read_position(table, "a checkpoint", DataPartition(0, 2)))
+        assert len(list(itertools.islice(resumed, 1))) == 1
+    # Over one share: a position of one share's reader cannot be read there (its topology), any other is
+    # refused by its count; a position nothing states the count of, by its count, a finished phase by itself.
+    for given, partition, name in (
+            (lambda: read_position(table, "a checkpoint", DataPartition()), DataPartition(),
+             "topology" if kind == ON_THEIR_OWN else "derived.balance_shares"),
+            (lambda: state, DataPartition(0, 2),
+             "phases" if kind == ON_THEIR_OWN else "derived.balance_shares")):
+        with contextlib.closing(opened(partition)) as resumed, pytest.raises(PlanChanged) as refused:
+            resumed.set_state(given())
+        assert name in refused.value.differs, refused.value.differs
+    # A reader's own cursor of another format (a handed batch's count of its steps) reads back as it was
+    # saved.
+    opaque = {"rows": np.frombuffer(b"1", np.uint8)[None], "lengths": np.asarray([1]),
+              "shares": table["shares"]}
+    assert read_position(opaque, "a checkpoint", DataPartition(0, 2)) == b"1"
+
+
+def test_a_phase_continuing_a_split_balanced_ramped_corpus_over_shares_trains_each_row_once():
+    """Two phases of one corpus read in one global order, a batch ramp stepping it (4 rows a step, then 8)
+    and its balance dealing a step's rows among 2 microbatches (`WorkBalance.split`), read over four shares,
+    the first phase ending inside a balanced batch: the second continues past the rows the first trained as
+    its shares were dealt them, so over every share no row trains twice (row 17633: the twin of the first
+    phase's draws dealt them as one share, and the second trained again rows the first had)."""
+    from dew.data.dataset import Ramp
+    from dew.data.pipeline import Phases
+    from dew.data.ramp import ramped
+
+    phased = tuple(Pipeline(Memory(rows(96)), name="docs").repeat() for _ in range(2))
+    data = compile(Pipeline(Phases(phased, (1, None))).batch(8, balance=WorkBalance(split=2, steps=2)),
+                   read="memory", seed=0, loading=READ)
+    train = ramped(data, Ramp(start=4, increment=4, samples=16)).train
+    shares = []
+    for share in range(4):
+        with contextlib.closing(train(DataPartition(share, 4))) as stream:
+            shares.append(indices(stream, 6))
+    trained = [index for steps in zip(*shares, strict=True) for step in steps for index in step]
+    assert len(set(trained)) == len(trained) == 32, shares
 
 
 @pytest.mark.parametrize("saved", ["its own", "an earlier Dew's, its checkpoint's shares stated"])

@@ -160,18 +160,18 @@ def refusal(tiles: Tiles, family: mosaic.Family, widths: tuple[int, ...], *,
     them (`pairs`: `gmm`'s do, each CTA's half of a pair's column tile within the one matrix the whole tile
     lies in; `tgmm`'s do not), or one whose transport selects no step's source among arrays
     (`Transport.selects_sources`: cp.async's pipeline takes each stream's one array, `mosaic_sm80`); and each
-    width whole column tiles (a pair's both CTAs' columns), one at least (a matrix of no columns is no column
-    tile of the launch, its products apart). Exact sums are a tile's accumulation alone, whichever matrix it
-    reads, so they are taken. The launch's refusal (`gmm`, `tgmm`) and the router's eligibility read it
-    alike."""
+    width one column at least (a matrix of no columns is no column tile of the launch, its products apart),
+    a width no whole column tiles (a hyper-connection's inject, four columns) padded to them by the launch
+    (`grouped_mosaic._beside_widths`), its own tiles alone. Exact sums are a tile's accumulation alone,
+    whichever matrix it reads, so they are taken. The launch's refusal (`gmm`, `tgmm`) and the router's
+    eligibility read it alike."""
     if any(part is not None for part in parts):
         return ("matrices side by side take no hooks, pair, scales, tables, transposed or packed rows, "
                 "swapped launch")
     if tiles.splits > 1 or (family.pairs_product and not pairs) or not family.selects_sources:
         return "matrices side by side take no depth split, a kernel gradient's pair or a pipeline's walk"
-    columns = tile_columns(tiles, family)
-    if any(width % columns or not width for width in widths):
-        return f"matrices side by side are whole tiles of {columns} columns each, one at least: {widths}"
+    if not all(widths):
+        return f"matrices side by side are one column each at least: {widths}"
     return None
 
 

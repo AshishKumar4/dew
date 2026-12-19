@@ -20,8 +20,9 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import functools
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from dew._records import JSON, boolean, integer, json_value, listed, record, text
 
@@ -186,6 +187,15 @@ writes the same one and any process count reads it back."""
 PLAN = "dew_data_plan"
 """The key an elastic read's position holds its data plan's record under (`dew.data.plan.Plan.record`)."""
 
+SHARE_COUNTERS = "counters"
+"""The key a per-share read's cursor states its counters' format under (`dew.data.readers`), beside its plan
+(`PLAN`) and its Grain iterator."""
+
+SHARE_READ = "dew_share_read"
+"""The key a bare per-share read's cursor Dew writes marks itself by (`dew.data.readers`; an elastic read's
+envelope, `REPLICATED`, marks its own), its format's whatever else it lost (`_dew_read`): a cursor that lost
+its plan is still Dew's (row 17824)."""
+
 
 def replicated(position: bytes) -> Mapping[str, object] | None:
     """The elastic read's position `position` holds (`REPLICATED`), or None for any other kind."""
@@ -202,8 +212,8 @@ def share_parts(held: Mapping[str, object]) -> tuple[Mapping[str, object], Mappi
     its read's own, which only a read of its lowering restores."""
     plan = record(held.get(PLAN), "saved data plan")
     integer(plan.get("version"), "saved data plan version")
-    if "counters" in held:
-        integer(held["counters"], "saved counters' format")
+    if SHARE_COUNTERS in held:
+        integer(held[SHARE_COUNTERS], "saved counters' format")
     iterator = record(held.get("iterator"), "saved Grain iterator")
     if not iterator:
         raise ValueError("the saved position's Grain iterator holds nothing, where its read writes its "
@@ -306,7 +316,8 @@ class Phased:
     the steps each phase it finished ended at (`ends`), each finished phase's plan identity as saved
     (`identities`), its phase's own reader's position (None for a phase it has read nothing of) and whether
     that position is its reader's bytes as they are (`encoded`) or their JSON, the steps it has read and the
-    committed tokens each finished phase ended at (`tokens`)."""
+    committed tokens each finished phase ended at (`tokens`); and the count of shares the checkpoint holding
+    it proves it was read over (`shares`, `dew.data.balance.shares_held`), None where none states it."""
 
     phase: int
     ends: tuple[int, ...]
@@ -315,6 +326,7 @@ class Phased:
     encoded: bool
     steps: int
     tokens: tuple[int, ...]
+    shares: int | None = None
 
 
 def phased(held: Mapping[str, object]) -> Phased:
@@ -350,7 +362,20 @@ def phased(held: Mapping[str, object]) -> Phased:
         # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
         raise MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no position of its "
                                 "reader: it was written by dew and is damaged")
-    return Phased(phase, ends, identities, own, encoded, steps, tokens)
+    shares = held.get("shares")
+    return Phased(phase, ends, identities, own, encoded, steps, tokens,
+                  None if shares is None else integer(shares, "the saved count of shares"))
+
+
+def shares_proven(position: bytes, count: int) -> bytes:
+    """`position`, a read of phases' (`STEP_PHASES`), holding `count`, the shares the checkpoint holding it
+    was read over (`Phased.shares`), which its finished phases' identities an earlier Dew saved without it
+    are read by (`dew.data.dataset.StepPhases`); whatever reader's position it holds, none on a token
+    clock's boundary among them. A position of any other kind, or one stating the count it was read over, as
+    it is."""
+    if (held := _enveloped(position, STEP_PHASES)) is None or "shares" in held:
+        return position
+    return json.dumps({STEP_PHASES: {**held, "shares": count}}).encode()
 
 
 def per_share(position: bytes) -> Mapping[str, object]:
@@ -433,33 +458,97 @@ def place(position: bytes) -> Mapping[str, object]:
     that mount one dataset at different paths read one order (`dew.data.plan.Plan.identity`) to one
     place, and save positions whose bytes differ only there; a ramp's read and a read of phases' own
     reader's position are read the same way."""
+    return _walked(position, None)[1]()
+
+
+def replanned(position: bytes, rewrite: Callable[[Mapping[str, object]], Mapping[str, object]]) -> bytes:
+    """`position` with each data plan's record it holds (`dew.data.plan.Plan.record`) rewritten by `rewrite`,
+    through every envelope a Dew read writes, as `place` reads them: a read of phases' own reader's
+    (`phased`), a global position's (`decode`; a read of phases' plans each, `_replanned`), a ramp's read's
+    (`ramped`), an elastic or per-share read's (`PLAN`, `per_share_read`); one that holds none, or whose
+    plans `rewrite` leaves as they are, as it is, byte for byte (row 17627: a share's own position read back
+    from its checkpoint was another's bytes)."""
+    return _walked(position, rewrite)[0]
+
+
+type _Rewrite = Callable[[Mapping[str, object]], Mapping[str, object]]
+
+
+def _walked(position: bytes, rewrite: _Rewrite | None) -> tuple[bytes, Callable[[], dict]]:
+    """The one walk of `position` through every envelope a Dew read writes (a read of phases' own reader's,
+    `phased`; a global position's, `decode`; a ramp's read's, `ramped`; an elastic or per-share read's,
+    `PLAN`, `per_share_read`), each child walked as its envelope holds it: its bytes with each data plan's
+    record rewritten by `rewrite` (`replanned`; byte for byte where none changes, or `rewrite` is None), and
+    its place, read where asked (`place`): every field its read restores by, each order and plan in it
+    unplaced (row 17823: the two walked it apart, and the ramp's place left out its origin)."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
         # Its phase's reader's position read whole as its own restore reads it (`phased`), so a checkpoint's
         # position table on another process count refuses a damaged one as the read would (row 17501).
         own = phased(held).position
-        return {STEP_PHASES: {**held, "position": None if own is None else place(own)}}
+        if own is None:
+            return position, lambda: {STEP_PHASES: {**held, "position": None}}
+        moved, placed = _walked(own, rewrite)
+        if moved != own:
+            written = {**held, "position": base64.b64encode(moved).decode()}
+            position = json.dumps({STEP_PHASES: written}).encode()
+        return position, lambda: {STEP_PHASES: {**held, "position": placed()}}
     if (globally := decode(position)) is not None:
-        completed = [[unplaced(json.loads(order)), end] for order, end in globally.completed]
-        return {ENVELOPE: {**dataclasses.asdict(globally), "order": unplaced(json.loads(globally.order)),
-                           "completed": completed,
-                           "plan": None if globally.plan is None else _unplaced_plan(globally.plan)}}
+        if globally.plan is not None and rewrite is not None:
+            plan = _replanned(globally.plan, rewrite)
+            if plan != globally.plan:
+                globally = dataclasses.replace(globally, plan=plan)
+                position = encode(globally)
+        return position, functools.partial(_global_place, globally)
     if (read := ramped(position)) is not None:
-        return {RAMPED: {"source": place(read.source), "skip": read.skip, "records": read.records}}
+        source, placed = _walked(read.source, rewrite)
+        if source != read.source:
+            read = dataclasses.replace(read, source=source)
+            position = encode_ramped(read)
+        return position, lambda: {RAMPED: {**dataclasses.asdict(read), "source": placed()}}
+    if rewrite is not None and _dew_read(position) and (shared := per_share_read(position)) is not None and (
+            PLAN in shared[1]):
+        elastic, state = shared
+        plan = record(state[PLAN], "saved data plan")
+        if (rewritten := rewrite(plan)) != plan:
+            state = {**state, PLAN: rewritten}
+            position = json.dumps({REPLICATED: state} if elastic else state).encode()
+    return position, functools.partial(_shared_place, position)
+
+
+def _global_place(globally: Global) -> dict:
+    """A global position's place (`place`): its order, each finished phase's and its plan's unplaced."""
+    completed = [[unplaced(json.loads(order)), end] for order, end in globally.completed]
+    return {ENVELOPE: {**dataclasses.asdict(globally), "order": unplaced(json.loads(globally.order)),
+                       "completed": completed,
+                       "plan": None if globally.plan is None else _unplaced_plan(globally.plan)}}
+
+
+def _shared_place(position: bytes) -> dict:
+    """An elastic read's place (`place`): its plan's order unplaced."""
     return {REPLICATED: {name: _unplaced_plan(value) if name == PLAN else value
                          for name, value in _held(position, REPLICATED).items()}}
 
 
-def _unplaced_plan(plan: Mapping[str, object]) -> Mapping[str, object]:
-    """A data plan's record (`dew.data.plan.Plan.record`) with its order unplaced (`unplaced`), or a
-    read of phases' plans (`dew.data.dataset.PhasedStream`: each phase's, None where it states none),
-    each so."""
+def _replanned(plan: Mapping[str, object], rewrite: Callable[[Mapping[str, object]], Mapping[str, object]]
+               ) -> Mapping[str, object]:
+    """A data plan's record rewritten by `rewrite`, or a read of phases' plans
+    (`dew.data.dataset.PhasedStream`: each phase's, None where it states none), each so."""
     held = record(plan, "saved data plan")
     if "phases" in held:
         def phased(phase: JSON, key: str) -> Mapping[str, object] | None:
-            return None if phase is None else _unplaced_plan(record(phase, key))
+            return None if phase is None else _replanned(record(phase, key), rewrite)
 
         return {"phases": listed(held["phases"], "saved phase plans", read=phased, what="phases' data plans")}
-    return {**held, "order": unplaced(json_value(held["order"], "saved plan order"))}
+    return rewrite(held)
+
+
+def _unplaced_plan(plan: Mapping[str, object]) -> Mapping[str, object]:
+    """A data plan's record (`dew.data.plan.Plan.record`) with its order unplaced (`unplaced`), or a
+    read of phases' plans, each so (`_replanned`)."""
+    def unplacing(held: Mapping[str, object]) -> Mapping[str, object]:
+        return {**held, "order": unplaced(json_value(held["order"], "saved plan order"))}
+
+    return _replanned(plan, unplacing)
 
 
 def _held(position: bytes, key: str) -> dict:
@@ -470,17 +559,55 @@ def _held(position: bytes, key: str) -> dict:
     return held
 
 
-def _enveloped(position: bytes, key: str) -> dict | None:
-    """The object `position` holds under dew's `key`, None where it is not JSON or holds no such key; a key
-    it holds of anything but an object refused, a damaged position of that kind, never another kind's (row
-    17501's review: `{"dew_step_phases": null}` was taken for one share's own offset)."""
+def _json_object(position: bytes) -> dict | None:
+    """The JSON object `position` holds, None where its bytes are no JSON or JSON of anything else: what each
+    reading of a position by the envelopes it names reads (`_dew_read`, `dew_owned`, `_enveloped`)."""
     try:
         stored = json.loads(position)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        # Bytes that are not JSON take the same path as JSON that is not this
-        # envelope, which is the one `decode` promises.
+        # Bytes that are no JSON take the path JSON that is no object takes: no envelope a Dew read writes, a
+        # reader's own (the one `decode` promises).
         stored = None
-    if not isinstance(stored, dict) or key not in stored:
+    return stored if isinstance(stored, dict) else None
+
+
+def _dew_read(position: bytes) -> bool:
+    """Whether `position` is a per-share or elastic read's of Dew's own (an object naming its plan, `PLAN`, an
+    elastic read's envelope, `REPLICATED`, or Dew's mark of its share reads, `SHARE_READ`, which a cursor
+    that lost its plan still holds), which its parser reads strictly (`per_share_read`, `reader_position`), a
+    damaged one refused; not a reader's own cursor of another format, a handed batch's count of steps or a
+    custom reader's (whatever names it gives its fields), which holds no mark of Dew's and is its reader's to
+    read, nor an earlier Dew's cursor that lost both its plan and any mark, which no byte of it tells from one
+    (row 17627's review: a share's own cursor was refused; row 17824: a share's cursor that lost its plan was
+    taken for a reader's own)."""
+    stored = _json_object(position)
+    return stored is not None and not stored.keys().isdisjoint((PLAN, REPLICATED, SHARE_READ))
+
+
+def dew_owned(position: bytes) -> bool:
+    """Whether `position` is read by a Dew read's own parser, strictly, a damaged one refused
+    (`reader_position`): any Dew read's, an object naming one of its envelopes (a global order's, a ramp's, a
+    phases' or a per-share or elastic read's, `_dew_read`), or bytes of no JSON at all, which no read Dew
+    writes nor a handed batch's count is, read as one cut short or replaced (rows 17437, 17475); not JSON of
+    another format (a handed batch's count of steps, a custom reader's object holding no mark of Dew's),
+    which another read takes for another lowering's (row 17579's review: a handed batch's count resumed
+    under a ramp was read as a damaged share's; its train: bytes of no JSON were taken for another
+    lowering's)."""
+    try:
+        stored = json.loads(position)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return True
+    return isinstance(stored, dict) and (_dew_read(position) or not stored.keys().isdisjoint(
+        (ENVELOPE, RAMPED, STEP_PHASES)))
+
+
+def _enveloped(position: bytes, key: str) -> dict | None:
+    """The object `position` holds under dew's `key`, None where it is not JSON or holds no such key (the
+    path bytes that are not JSON take too, the one `decode` promises); a key it holds of anything but an
+    object refused, a damaged position of that kind, never another kind's (row 17501's review:
+    `{"dew_step_phases": null}` was taken for one share's own offset)."""
+    stored = _json_object(position)
+    if stored is None or key not in stored:
         return None
     return dict(record(stored[key], f"the saved data position's {key}"))
 

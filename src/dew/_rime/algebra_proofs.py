@@ -31,8 +31,6 @@ Apart = _rime.Apart
 NOWHERE = _rime.ALGEBRA_NOWHERE
 WHOLE = _rime.ALGEBRA_WHOLE
 
-APART_BOUNDED = frozenset({"div", "sqrt", "rsqrt", "log", "log2", "pow"})
-
 
 class Proven(NamedTuple):
     """An input's proven magnitude bound and `Apart` facts for window boundaries."""
@@ -104,10 +102,6 @@ def _log2(value: float) -> int:
     return int(_rime.algebra_log2_ceil(float(value)))
 
 
-def _floor_log2(value: float) -> int:
-    return int(_rime.algebra_floor_log2(float(value)))
-
-
 def _magnitude(value) -> Magnitude | None:
     array = _host_array(value)
     if array is None or is_opaque_dtype(array.dtype):
@@ -168,10 +162,6 @@ def _declared_apart(declared: float | tuple[float, float] | Proven | None) -> Ap
     return _rime.algebra_declared_interval_apart(float(low), float(high))
 
 
-def _within(bound: Magnitude | None, dtype: ProofDType) -> bool:
-    return bool(_rime.algebra_within(bound, _dtype_name(dtype)))
-
-
 def _apart_of(atom: JaxAtom, apart: Mapping[jcore.Var, Apart]) -> Apart:
     if isinstance(atom, jcore.Literal):
         if isinstance(atom.aval, ShapedArray) and is_opaque_dtype(atom.aval.dtype):
@@ -181,48 +171,6 @@ def _apart_of(atom: JaxAtom, apart: Mapping[jcore.Var, Apart]) -> Apart:
         dtype: ProofDType = atom.val.dtype if typed_key(atom.val) else np.asarray(atom.val).dtype
         return _held_apart(_constant_apart(atom.val), dtype)
     return apart.get(atom, NOWHERE)
-
-
-def _side_matches(held: Apart, bound: Magnitude | None, side: int) -> bool:
-    return bool(_rime.algebra_side_matches(held, bound, int(side)))
-
-
-def _shared_sign(operands: Sequence[Apart], bounds: Sequence[Magnitude | None]) -> int:
-    return int(_rime.algebra_shared_sign(list(operands), list(bounds)))
-
-
-def _keeps_sign(source: JaxAtom, out: jcore.Var) -> bool:
-    if not (isinstance(source.aval, ShapedArray) and isinstance(out.aval, ShapedArray)):
-        return False
-    return bool(_rime.algebra_keeps_sign(_dtype_name(source.aval.dtype), _dtype_name(out.aval.dtype)))
-
-
-def _extremes(name: str, operands: list[Apart], bounds: list[Magnitude | None]) -> Apart:
-    return _rime.algebra_extremes(name, operands, bounds)
-
-
-def _transcendental_apart(name: str, first: Apart, bound: Magnitude | None) -> Apart:
-    return _rime.algebra_transcendental_apart(name, first, bound)
-
-
-def _power_apart(
-    equation: jcore.JaxprEqn, operand: Apart, bound: Magnitude | None, dtype: ProofDType
-) -> Apart:
-    power = 2 if equation.primitive is jax.lax.square_p else int(equation.params["y"])
-    return _rime.algebra_power_apart(power, operand, bound, _dtype_name(dtype))
-
-
-def _apart_bound(
-    equation: jcore.JaxprEqn,
-    name: str,
-    operands: list[Magnitude | None],
-    apart: list[Apart],
-    dtype: ProofDType,
-) -> Magnitude | None:
-    if is_opaque_dtype(dtype) or not jnp.issubdtype(dtype, jnp.floating):
-        return None
-    int_power = int(equation.params["y"]) if "y" in equation.params else None
-    return _rime.algebra_apart_bound(name, operands, apart, _dtype_name(dtype), int_power)
 
 
 def _lossless_float_cast(source: JaxAtom, out: jcore.Var) -> bool:

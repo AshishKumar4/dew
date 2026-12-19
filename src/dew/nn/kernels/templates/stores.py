@@ -447,10 +447,14 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     # A narrowed value and its place are its stored columns already (its caller's: a tile's column over the
     # divisor is no multiple of the stores' tiling the lowering can prove); a packed one's its tile's.
     chunks = column_chunks(value, width if narrowed else width * divisor)
-    # A part of its tile (`within`): its chunks the tile's from its first column's on, in that turn.
+    # A part of its tile (`within`): its chunks the tile's from its first column's on, in that turn; from a
+    # traced column (a rolled read-out's, `Issuer.rolled_chunks`), each chunk's wait its own count of the
+    # tile's schedule (`buffer_waits`), chosen by its traced place (`_scheduled_wait`).
     offset, total = (0, len(chunks)) if within is None else (
         within[0] // (width * divisor), -(-within[1] // (width * divisor)))
-    waits = buffer_waits(total, buffers)[offset:] if waits is None else waits
+    scheduled = buffer_waits(total, buffers) if waits is None else ()
+    if waits is None and isinstance(offset, int):
+        waits = scheduled[offset:]
     threaded = (not isinstance(ref, Scattered) and not narrowed and not transposed and registers is None
                 and _unaligned(width * jax.dtypes.itemsize_bits(smem.dtype) // 8, first, stored, ladder))
     if threaded and divisor > 1:
@@ -460,8 +464,12 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     # groups names no buffer's last store: every group drained before a buffer is written again (row 17739).
     counted = _counted(smem, ref, registers, threaded=threaded, partial=partial, transposed=transposed)
     for chunk, (start, piece) in enumerate(chunks):
-        if registers is None:
-            plgpu.wait_smem_to_gmem(waits[chunk] if counted else 0, wait_read_only=True)
+        if registers is None and not counted:
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
+        elif registers is None and waits is not None:
+            plgpu.wait_smem_to_gmem(waits[chunk], wait_read_only=True)
+        elif registers is None:
+            _scheduled_wait(scheduled, offset + chunk)
         elif chunk == 0 or buffers == 1:
             # The buffer's last copy (the tile before's, or the last chunk's) read by every thread; past the
             # first, two buffers' last copy precedes the meeting after the chunk between.
@@ -498,6 +506,19 @@ def _counted(smem, ref, registers, *, threaded: bool, partial: bool, transposed:
         return True
     buffer = smem.at[0]
     return clipped_rows(ref, buffer.shape[-1], buffer.shape[0], registers) is False
+
+
+def _scheduled_wait(scheduled: tuple[int, ...], index: jax.Array | int) -> None:
+    """A chunk's wait at its traced place `index` in its tile (a rolled read-out's, `staged`): the count its
+    place takes in the tile's schedule (`buffer_waits`), each count a branch of one switch on the place, so
+    no chunk waits on stores its own place leaves in flight (a 192-column tile's three chunks over two
+    buffers wait for 0, 2 and 1 groups, where the fewest of them, 0, drained both buffers twice a tile)."""
+    counts = tuple(dict.fromkeys(scheduled))
+    if len(counts) == 1:
+        plgpu.wait_smem_to_gmem(counts[0], wait_read_only=True)
+        return
+    jax.lax.switch(index, [functools.partial(plgpu.wait_smem_to_gmem, count, wait_read_only=True)
+                           for count in scheduled])
 
 
 def _unaligned(row_bytes: int, first, stored, ladder: list) -> bool:

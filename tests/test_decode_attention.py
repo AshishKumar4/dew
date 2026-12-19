@@ -347,6 +347,31 @@ def test_a_paged_decode_launch_refused_at_its_split_keeps_it():
         assert op.remaining(ba) == config and op.keeps(ba, config), config
 
 
+def test_a_paged_decode_over_fp32_pages_compensates_its_exponentials_only_in_an_accurate_call():
+    """Row 17649: a paged decode over fp32 pages (its walk's natural form, `decode_launch._spec`) traced for
+    an H100's Triton kernel: under the run's fast forms its weights and rescales are the native exponential
+    of their scaled difference, so its kernel reduces no exponent (`natural_exp`'s floor), where they took
+    the compensated conversion; under the accurate forms they keep it."""
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import Numerics
+
+    pages = jax.ShapeDtypeStruct((2, 8, 16, 64), jnp.float32)
+    operands = (jax.ShapeDtypeStruct((2, 4, 64), jnp.float32), pages, pages,
+                jax.ShapeDtypeStruct((2, 8), jnp.int32), jax.ShapeDtypeStruct((2,), jnp.int32))
+
+    def floors(forms: str) -> int:
+        with generation.assumed("sm90"), generation.run_precision(Numerics(forms=forms)):
+            traced = jax.make_jaxpr(decode_attention.attend_paged)(*operands)
+        bodies = [eq.params["jaxpr"] for eq in programs.equations(traced.jaxpr)
+                  if eq.primitive in programs.NATIVE_KERNELS and eq.params.get("jaxpr") is not None]
+        assert bodies, "the decode launches a kernel"
+        return sum(inner.primitive.name == "floor" for body in bodies
+                   for inner in programs.equations(getattr(body, "jaxpr", body)))
+
+    assert floors("fast") == 0 < floors("accurate"), (floors("fast"), floors("accurate"))
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm120"])
 def test_the_paged_decode_kernel_compiles_on_tritons_compiler_within_each_gpus_block(target):

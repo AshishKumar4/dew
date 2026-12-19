@@ -600,17 +600,11 @@ def _pulled_sides():
     form (`gemm._prologue_pulled`): each side staged a read-out chunk at a time (row 16796)."""
     rows, depth, width, experts = 196608, 2048, 512, 256
 
-    def pulled(acc, gate, up):
-        d = acc.astype(jnp.bfloat16).astype(jnp.float32)
-        g, u = gate.astype(jnp.float32), up.astype(jnp.float32)
-        s = jax.nn.sigmoid(g)
-        return (d * u * s * (1 + g * (1 - s))).astype(jnp.bfloat16), (d * g * s).astype(jnp.bfloat16)
-
     def step(dy, down, gate, up):
         sizes = jnp.full((experts,), rows // experts, jnp.int32)
         sides = tuple(Side(side, ("rows", "columns")) for side in (gate, up))
         return gemm.gemm(dy, down, sizes, transpose_rhs=True, out_dtype=jnp.bfloat16,
-                         out_dtypes=(jnp.bfloat16,) * 2, epilogue=Hook(pulled, sides))
+                         out_dtypes=(jnp.bfloat16,) * 2, epilogue=Hook(_swiglu_pulled, sides))
 
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     return step, (shaped((rows, depth)), shaped((experts, width, depth)), *(shaped((rows, width)),) * 2)
@@ -666,24 +660,16 @@ def _combined_pulled():
 
 
 @COMPILES_ON_CPU
-def test_a_b300s_adapted_shift_takes_the_template_where_its_sides_fit_and_xla_past_them():
-    """A B300's adapted anchored read's shift (`_adapted_shift`, row 17674), its launch chosen by default: of
-    six sources, one tcgen05 launch of its second product, its column-local epilogue read out 32 columns at
-    a time (`hooks.read_out`), its sources' tiles within a consumer's registers (`COMPILED`'s case compiles
-    it spill-free); of seventeen, its sides past the B300's shared memory and a consumer's registers at
-    every tile, XLA's arithmetic of the same shift, no refusal raised."""
-    for sources, taken in ((6, True), (17, False)):
-        shifted, shapes = _adapted_shift(sources, named=False)
-        with generation.assumed("sm103"), tuning.seen() as launches:
-            jax.eval_shape(shifted, *shapes)
-        hooked = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
-                  and each.arguments.arguments["hooks"].epilogue is not None]
-        if taken:
-            [config] = hooked
-            assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
-            assert config.staging is not None and config.staging[0] == 32, config
-        else:
-            assert not hooked, (sources, launches)
+def test_a_b300s_adapted_shift_takes_the_template_by_default():
+    """A B300's adapted anchored read's shift of six sources (`_adapted_shift`, row 17674), its launch chosen
+    by default: one tcgen05 launch of its second product through its epilogue (`COMPILED`'s case compiles
+    it spill-free; seventeen sources' arithmetic the residual reads' parity flow's)."""
+    shifted, shapes = _adapted_shift(6, named=False)
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        jax.eval_shape(shifted, *shapes)
+    [config] = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+                and each.arguments.arguments["hooks"].epilogue is not None]
+    assert isinstance(config, tiling.Tiles) and config.family.startswith("tcgen05"), config
 
 
 @COMPILES_ON_CPU
@@ -828,6 +814,10 @@ COMPILED = {
     "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
     "four streams' read, B200": ("sm100", lambda: _streams_read()),
+    "an epilogue's three chunks rolled, B200": ("sm100", lambda: _rolled_product(
+        tiling.Tiles(128, 192, 64, 2, 1, family='tcgen05'), 192)),
+    "an epilogue's three chunks rolled, B300": ("sm103", lambda: _rolled_product(
+        tiling.Tiles(128, 192, 64, 2, 1, family='tcgen05'), 192)),
     "row partials summed, B200": ("sm100", _row_partials),
     "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
     "gated pullback's sides by chunks, B200": ("sm100", _pulled_sides),
@@ -1188,6 +1178,80 @@ def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_pl
     with generation.assumed("sm100"):
         assert_as_exact(jax.jit(launched), jax.jit(plain()), draw,
                         "a gated MLP read out 32 columns at a time", seeds=SEEDS, truth_fn=plain(truth=True))
+
+
+def _swiglu_pulled(acc, gate, up, wide=jnp.float32):
+    """A SwiGLU's pullback through the product's rows' cotangent `acc` (rounded to bf16 first, as its stored
+    product is), its gate's and up's cotangents in bf16 (`_pulled_sides`' form), computed in `wide`."""
+    d = acc.astype(jnp.bfloat16).astype(wide)
+    g, u = gate.astype(wide), up.astype(wide)
+    s = jax.nn.sigmoid(g)
+    return (d * u * s * (1 + g * (1 - s))).astype(jnp.bfloat16), (d * g * s).astype(jnp.bfloat16)
+
+
+def _gate_pulled(acc, gate, wide=None):
+    """A gated product's pullback through its rows' cotangent `acc` beside its gate's side tile: its two
+    cotangents in bf16, `acc` rounded to bf16 first as its stored product is, computed in fp32; with `wide`
+    (a float64 truth's), its formula in `wide` throughout, no rounding."""
+    rounded = wide is None
+    wide = jnp.float32 if rounded else wide
+    d = (acc.astype(jnp.bfloat16) if rounded else acc).astype(wide)
+    s = jax.nn.sigmoid(gate.astype(wide))
+    out = jnp.bfloat16 if rounded else wide
+    return (d * s).astype(out), (d * (1 - s)).astype(out)
+
+
+def _rolled_product(tile, width: int, *, interpret: bool = False):
+    """A grouped product of 256 rows of 128 by a `width`-wide matrix on tcgen05 at `tile`, its epilogue a
+    gated pullback of one side tile and two outputs (`_gate_pulled`), copied a read-out chunk at a time: the
+    function and its operands' shapes."""
+    sizes = jnp.asarray([256], jnp.int32)
+
+    def run(x, w, gate):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,) * 2,
+                             epilogue=Hook(_gate_pulled, (Side(gate, ("rows", "columns")),)),
+                             interpret_on_cpu=interpret)
+
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    return run, (shaped((256, 128)), shaped((1, 128, width)), shaped((256, width)))
+
+
+@pytest.mark.parametrize("width", [128, 192], ids=["two chunks", "three chunks"])
+def test_a_tcgen05_epilogues_chunks_run_in_a_loop_as_one_chunks_program(width):
+    """A tcgen05 launch's epilogue of a side tile and two outputs (a gated product's pullback) read out of a
+    `width`-column tile a 64-column chunk at a time, its side copied as each chunk is read: its chunks run in
+    a loop (`Issuer.rolled_chunks`), its kernel holding one chunk's program, as a 64-column tile's does,
+    where unrolled it held each chunk's (a B300's gated pullback, 11K instructions so, stalled on fetching
+    them ten times as long as it issued: row 17762); three chunks over two store buffers each wait their own
+    place's count (`stores.buffer_waits`: 0, 2 and 1); interpreted on a B200, as exact as its program against
+    float64 (check 1)."""
+    from dew.nn import programs
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(1, 128, width)) / 16, jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(256, width)), jnp.bfloat16))
+
+    def plain(*, truth: bool = False):
+        def run(x, w, gate):
+            wide = jnp.float64 if truth else jnp.float32
+            return _gate_pulled(jnp.dot(x.astype(wide), w[0].astype(wide)), gate, wide if truth else None)
+        return run
+
+    def logistics(tile) -> int:
+        run, _ = _rolled_product(tile, width, interpret=True)
+        closed = jax.make_jaxpr(run)(*draw(0))
+        return sum(eqn.primitive is jax.lax.logistic_p for eqn in programs.equations(closed.jaxpr))
+
+    tile = tiling.Tiles(128, width, 64, 2, 1, family='tcgen05')
+    with generation.assumed("sm100"):
+        rolled, one = logistics(tile), logistics(dataclasses.replace(tile, block_n=64))
+        assert rolled == one > 0, (rolled, one)
+        launched, _ = _rolled_product(tile, width, interpret=True)
+        assert_as_exact(jax.jit(launched), jax.jit(plain()), draw, "an epilogue's chunks in a loop",
+                        seeds=SEEDS, truth_fn=plain(truth=True))
 
 
 @COMPILES_ON_CPU
