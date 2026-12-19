@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -107,24 +107,19 @@ def _mosaic_route(call: tuple, product, whole: bool,
     return route
 
 
-def beside_pays(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *, whole: bool) -> bool:
-    """Whether `rows` by `matrices` side by side (`side_by_side`'s launch, each matrix padded to its own whole
-    column tiles, `MosaicGmm._priced`) price no slower than one product of them concatenated (their widths
-    together, padded once) and its output split into each one's, read and written apart: the choice of a
-    caller whose alternative is that concatenation (`joined.concatenated_dense`), each launch's walk at the
+def beside_pays(candidate: Beside) -> bool:
+    """Whether `candidate`'s matrices side by side (`side_by_side`'s launch, each matrix padded to its own
+    whole column tiles, `MosaicGmm._priced`) price no slower than one product of them concatenated (their
+    widths together, padded once) and its output split into each one's, read and written apart: the choice of
+    a caller whose alternative is that concatenation (`joined.concatenated_dense`), each launch's walk at the
     tile it derives (`derived_seconds`); side by side where either prices nothing (a target stating no rate).
     A B300 site's rank of 320 beside its 4-wide inject over 32768 rows of 8192 prices 198 us so, 169 us
     concatenated."""
+    rows, matrices, out_dtype, precision, whole, case = candidate
     target = generation.gpu_target()
-    grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
-    dtypes = (jnp.dtype(out_dtype),) * len(matrices)
-    call, product = _gemm_call(rows, grouped[0], DENSE_SIZES, None, (), (), None, (), (), dtypes,
-                               several=True, transpose_rhs=False, interpret=False, precision=precision,
-                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=(),
-                               beside=grouped[1:])
-    beside = _mosaic_seconds(grouped_matmul.grouped_case(*call, product=product, whole=whole), target)
-    width = sum(matrix.shape[-1] for matrix in grouped)
-    joined = jax.ShapeDtypeStruct((1, grouped[0].shape[1], width), grouped[0].dtype)
+    beside = _mosaic_seconds(case, target)
+    width = sum(matrix.shape[-1] for matrix in matrices)
+    joined = jax.ShapeDtypeStruct((1, matrices[0].shape[0], width), matrices[0].dtype)
     call, product = _gemm_call(rows, joined, DENSE_SIZES, None, (), (), None, (), (), (jnp.dtype(out_dtype),),
                                several=False, transpose_rhs=False, interpret=False, precision=precision,
                                dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=())
@@ -685,33 +680,51 @@ def _parts_launched(call: tuple, product, *, whole: bool) -> bool:
         return False
 
 
-def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
-                 whole: bool) -> generation.Route | None:
-    """The forward's route where a launch takes `rows` (`[rows, depth]`) by `matrices` side by side (`gemm`'s
-    `beside`, each `[depth, width]`, one output each in `out_dtype`) as `gemm` binds them, else None: their
-    forward, or their input gradient whole (`_one_launch`, of cotangents in `out_dtype`), Mosaic GPU's launch
-    read unreported: the forward and the input gradient independent choices, but a forward that would not run
-    (a pin's refusal of it) none, a named kernel's refusal raised (`selection.KernelRefused`, as `gemm` would
-    raise it). The route, decided unreported (`selection.decided`), is the one the call runs and reports where
-    its caller hands it on (`gemm`'s `selected`), the call selected once. The
-    operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
-    automatic mesh axis splits them; a device's own rows where the caller maps them per shard): a layer's
-    choice of the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
-    sizes = DENSE_SIZES
+class Beside(NamedTuple):
+    """`rows` (`[rows, depth]`) by `matrices` side by side (`gemm`'s `beside`, each `[depth, width]`, one
+    output each in `out_dtype`) as `gemm` binds them, a dense call's (`beside`): its grouped case
+    (`grouped_matmul.grouped_case`), the one candidate `side_by_side`'s route, its pin's check and
+    `beside_pays`' price read.
+    The operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
+    automatic mesh axis splits them; a device's own rows where the caller maps them per shard)."""
+
+    rows: Any
+    matrices: tuple
+    out_dtype: Any
+    precision: PrecisionLike
+    whole: bool
+    case: Any
+
+
+def beside(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *, whole: bool) -> Beside:
+    """`rows` by `matrices` side by side as `gemm` binds them (`Beside`)."""
     grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
     dtypes = (jnp.dtype(out_dtype),) * len(matrices)
-    call, product = _gemm_call(rows, grouped[0], sizes, None, (), (), None, (), (), dtypes, several=True,
-                               transpose_rhs=False, interpret=False, precision=precision, dense=True,
-                               paired=None, first=None, gather=None, scatter=None, summed_as=(),
+    call, product = _gemm_call(rows, grouped[0], DENSE_SIZES, None, (), (), None, (), (), dtypes,
+                               several=True, transpose_rhs=False, interpret=False, precision=precision,
+                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=(),
                                beside=grouped[1:])
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+    return Beside(rows, matrices, out_dtype, precision, whole,
+                  grouped_matmul.grouped_case(*call, product=product, whole=whole))
+
+
+def side_by_side(candidate: Beside) -> generation.Route | None:
+    """The forward's route where a launch takes `candidate`'s matrices side by side, else None: their
+    forward, or their input gradient whole (`_one_launch`, of cotangents in its `out_dtype`), Mosaic GPU's
+    launch read unreported: the forward and the input gradient independent choices, but a forward that would
+    not run (a pin's refusal of it) none, a named kernel's refusal raised (`selection.KernelRefused`, as
+    `gemm` would raise it). The route, decided unreported (`selection.decided`), is the one the call runs and
+    reports where its caller hands it on (`gemm`'s `selected`), the call selected once: a layer's choice of
+    the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
+    rows, matrices, out_dtype, precision, whole, case = candidate
     forward = selection.decided(grouped_matmul.GROUPED, case)
     if forward.kernel == grouped_matmul.MosaicGmm.name:
         # Its forward a launch's, which runs where its pin does (a forward the pin refused raised where its
-        # input gradient alone was asked).
-        return None if _pin_refuses(call) else forward
-    reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype), matrix)
-               for matrix in grouped]
+        # input gradient alone was asked): the candidate's own binding of it (`tuning.KernelOp.pin_refuses`).
+        implementation, bound = case.call.bound[forward.kernel]
+        return None if implementation.pin_refuses(bound) else forward
+    reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype),
+                jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)) for matrix in matrices]
     options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
                'first': None, 'gather': None}
     return None if _one_launch(reached, None, rows.dtype, options, whole=whole) is None else forward

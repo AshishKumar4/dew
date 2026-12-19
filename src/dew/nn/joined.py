@@ -580,27 +580,30 @@ class BesideCase:
                        strict=True))
 
     @functools.cached_property
-    def launched(self) -> tuple:
-        """Their product as its launches read it: its rows (a device's own where a placement maps them), its
-        matrices and whether a launch sees them whole (where a placement maps the rows, else where the rows
-        and every kernel are, `launched_whole`, as `gemm`'s forward and input gradient read them: head review
-        of b68fc2382, replicated rows by a varying kernel in a shard_map took no compound launch there)."""
+    def candidate(self):
+        """Their product side by side as its launches read it (`gemm_route.Beside`, the one candidate their
+        route and its price read): its rows (a device's own where a placement maps them), its matrices and
+        whether a launch sees them whole (where a placement maps the rows, else where the rows and every
+        kernel are, `launched_whole`, as `gemm`'s forward and input gradient read them: head review of
+        b68fc2382, replicated rows by a varying kernel in a shard_map took no compound launch there)."""
+        # The grouped launches' routes read here alone, an ordinary projection's import loading none of them.
+        from .kernels import gemm_route
+
         inputs, kernels = self.plan.operands.inputs[0], self.plan.operands.kernels
         placement = self.plan.placement
         rows = (placement[2] if placement is not None
                 else jax.ShapeDtypeStruct((math.prod(inputs.shape[:-1]), inputs.shape[-1]), inputs.dtype))
         matrices = tuple(jax.ShapeDtypeStruct(kernel.shape, kernel.dtype) for kernel in kernels)
-        return rows, matrices, placement is not None or launched_whole(inputs, kernels)
+        whole = placement is not None or launched_whole(inputs, kernels)
+        return gemm_route.beside(rows, matrices, rows.dtype, self.plan.precision, whole=whole)
 
     @functools.cached_property
     def route(self) -> generation.Route | None:
-        # The grouped launches' routes read here alone, an ordinary projection's import loading none of them.
         from .kernels import gemm_route
 
-        rows, matrices, whole = self.launched
         with _launching(self.plan.named):
             try:
-                return gemm_route.side_by_side(rows, matrices, rows.dtype, self.plan.precision, whole=whole)
+                return gemm_route.side_by_side(self.candidate)
             except KernelRefused as refused:
                 # A kernel the call names refusing their forward side by side: they run apart, the refusal
                 # the selector's reason (`BESIDE_SUPPORTS`' `launched`).
@@ -610,11 +613,10 @@ class BesideCase:
     @functools.cached_property
     def pays(self) -> bool:
         """Whether their product side by side prices no slower than it concatenated and split
-        (`gemm_route.beside_pays`), its rows and placement `route`'s: `concatenated_dense`'s alternative."""
+        (`gemm_route.beside_pays`), the candidate `route` read: `concatenated_dense`'s alternative."""
         from .kernels import gemm_route
 
-        rows, matrices, whole = self.launched
-        return gemm_route.beside_pays(rows, matrices, rows.dtype, self.plan.precision, whole=whole)
+        return gemm_route.beside_pays(self.candidate)
 
 
 BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
