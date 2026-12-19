@@ -616,6 +616,62 @@ def _pulled_sides():
     return step, (shaped((rows, depth)), shaped((experts, width, depth)), *(shaped((rows, width)),) * 2)
 
 
+@INTERPRETS
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_grouped_products_epilogue_copies_its_side_tiles_under_its_products(generation_name):
+    """A grouped product's epilogue of two side tiles and two outputs (`_pulled_sides`' pullback, 3 groups
+    of 64 rows, 128 columns) interpreted as a B200's and a B300's at a one-CTA 128 x 64 tile, each side
+    staged whole: tcgen05's epilogue issues its side tiles' copies before it awaits the tile's products
+    (`mosaic_gpu._SideAwaits`, `persistent.PersistentWalk.finishing`), its product warp none, every tile
+    its own copies awaited in its finish; both outputs XLA's program's (row 17645)."""
+    rng = np.random.default_rng(17645)
+    rows, depth, width = 192, 128, 128
+    dy = jnp.asarray(rng.integers(-2, 3, (rows, depth)), jnp.bfloat16)
+    down = jnp.asarray(rng.integers(-2, 3, (3, width, depth)) / 4, jnp.bfloat16)
+    gate, up = (jnp.asarray(rng.integers(-4, 5, (rows, width)) / 4, jnp.bfloat16) for _ in range(2))
+    sizes = jnp.asarray([64, 64, 64], jnp.int32)
+
+    def summed(acc, gate, up):
+        return (acc * up).astype(jnp.bfloat16), (acc + gate).astype(jnp.bfloat16)
+
+    def product(kernel, tile):
+        sides = tuple(Side(side, ("rows", "columns")) for side in (gate, up))
+        with generation.chosen(grouped_matmul=kernel), tuning.pinned(
+                {} if tile is None else {grouped_matmul.MosaicGmm: tile}):
+            return gemm.gemm(dy, down, sizes, transpose_rhs=True, out_dtype=jnp.bfloat16,
+                             out_dtypes=(jnp.bfloat16,) * 2, epilogue=Hook(summed, sides),
+                             interpret_on_cpu=kernel == "mosaic")
+
+    with generation.assumed(generation_name, interpreted=True):
+        want = product("xla", None)
+        got = product("mosaic", tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05"))
+    for found, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
+
+
+def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wait():
+    """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048, a `runs` side) at
+    its derived tile, whose balanced tail's finish copies its streams' tiles as it finishes, past the
+    tile's products: its walk prices each tile's wait for them on its consumers' chain, at least a copy's
+    measured seconds a tile (`SplitWalk.awaited`, `MosaicGmm._side_awaits`), where the gated pullback's
+    sides, copied under its products (`allocations.copied_early`), price none (row 17645)."""
+    def walked(build) -> tuple:
+        step, shapes = build()
+        with generation.assumed("sm103"), tuning.seen() as seen:
+            target = generation.gpu_target()
+            jax.eval_shape(step, *shapes)
+            calls = [(each.op, each.arguments) for each in seen
+                     if isinstance(each.op, grouped_matmul.MosaicGmm)
+                     and each.arguments.arguments["hooks"].epilogue is not None]
+            return [op._priced(ba, op.derived(ba, target), target) for op, ba in calls], target
+
+    tailed, target = walked(lambda: _streams_read(rows=32768))
+    fixed, _ = target.copy_latency
+    assert tailed and all(walk.awaited * walk.step_seconds >= fixed for walk in tailed), tailed
+    under, _ = walked(_pulled_sides)
+    assert under and all(walk.awaited == 0 for walk in under), under
+
+
 def _adapted_shift(sources: int, *, named: bool = True):
     """An adapted anchored read's shift (row 17674) at a looped decoder's shapes: two batch rows of 4096
     tokens of 2048, the adapters' three rows of rank 32 (`[8192, 96] @ [96, 2048]`, grouped by batch row),
