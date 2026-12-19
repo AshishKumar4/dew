@@ -1167,6 +1167,20 @@ def spec_partitions(spec: jax.sharding.PartitionSpec, ndim: int | None = None) -
     return (*parts, *(None,) * (ndim - len(parts)))
 
 
+def with_partitions(spec: jax.sharding.PartitionSpec, partitions: tuple) -> jax.sharding.PartitionSpec:
+    """`spec` with `partitions`, preserving `reduced`, `unreduced`, and `unreduced_kind` on axes not placed
+    in `partitions` (never iterating `spec` directly)."""
+    used = {axis for entry in partitions for axis in mesh_axes(entry)}
+    reduced = spec.reduced - used
+    unreduced = spec.unreduced - used
+    if reduced == spec.reduced and unreduced == spec.unreduced:
+        return spec.update(partitions=partitions)
+    return jax.sharding.PartitionSpec(
+        *partitions, reduced=reduced, unreduced=unreduced,
+        **({"unreduced_kind": spec.unreduced_kind} if unreduced else {}),
+    )
+
+
 def leading_row(stacked, index: tuple[int, ...]):
     """`stacked`'s row at `index`, the indices of its leading (stacked) axes, taken where it lies: a JAX array
     an Explicit axis splits (a stage-local store's leaf on its `stage` axis, `StageLocal`) placed as its own

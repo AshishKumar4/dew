@@ -207,7 +207,7 @@ def _placements(index: Index, maps: Sequence[_LeafMap]) -> tuple[PartitionSpec, 
     if len(named) != 1:
         return None
     (mesh,) = named
-    if any((spec := forms.aval(var).sharding.spec).reduced or spec.unreduced for var in values):
+    if any(forms.aval(var).sharding.spec.unreduced for var in values):
         return None
     if all(name in mesh.manual_axes for name in mesh.axis_names if mesh.shape[name] > 1):
         return ()
@@ -226,8 +226,10 @@ def _placement(index: Index, leaf: _LeafMap, mesh) -> PartitionSpec | None:
     if len(found) != 1:
         return None
     (spec,) = found
+    from dew.nn.sharding import spec_partitions
+
     shape = forms.aval(arrays[0]).shape
-    for size, entry in zip(shape, spec, strict=False):
+    for size, entry in zip(shape, spec_partitions(spec), strict=False):
         names = () if entry is None else entry if isinstance(entry, tuple) else (entry,)
         if size % math.prod(mesh.shape[name] for name in names):
             return None
@@ -236,22 +238,31 @@ def _placement(index: Index, leaf: _LeafMap, mesh) -> PartitionSpec | None:
 
 def _stated_spec(index: Index, var: jcore.Var, mesh) -> PartitionSpec | None:
     """The placement `var`'s type states (on an explicit axis, or replicated on a mesh the partitioner
-    places none of), else the constraint making it states (a replicated one's too); None where neither
-    does, or one leaves a dimension to the partitioner (`UNCONSTRAINED`)."""
+    places none of), else the constraint making it states (a replicated one's too), preserving `reduced`
+    metadata; None where neither does, where a value carries `unreduced` partial sums, or where one leaves a
+    dimension to the partitioner (`UNCONSTRAINED`)."""
+    from dew.nn.sharding import spec_partitions, with_partitions
+
     spec = forms.aval(var).sharding.spec
-    if mesh.auto_axes and not any(isinstance(entry, str | tuple) for entry in spec):
+    if spec.unreduced:
+        return None
+    parts = spec_partitions(spec)
+    if mesh.auto_axes and not any(isinstance(entry, str | tuple) for entry in parts):
         place = index.producer.get(var)
         equation = None if place is None else index.jaxpr.eqns[place]
         if equation is None or equation.primitive.name != "sharding_constraint" or not isinstance(
                 sharding := equation.params["sharding"], NamedSharding):
             return None
-        spec = sharding.spec
-    if not all(entry is None or isinstance(entry, str | tuple) for entry in spec):
+        if sharding.spec.unreduced:
+            return None
+        parts = spec_partitions(sharding.spec)
+        spec = spec.update(reduced=spec.reduced | sharding.spec.reduced)
+    if not all(entry is None or isinstance(entry, str | tuple) for entry in parts):
         return None
-    entries = list(spec)
+    entries = list(parts)
     while entries and entries[-1] is None:
         entries.pop()
-    return PartitionSpec(*entries)
+    return with_partitions(spec, tuple(entries))
 
 
 def _word(value: jax.Array) -> jax.Array:

@@ -525,6 +525,87 @@ def _check_sharding_reduction_metadata_preserved(f32) -> None:
         gath_out = jax.eval_shape(lambda v: sharding.gathered_over(v, w_spec, "fsdp"), w_arr)
         assert gath_out.sharding.spec == P("seq", None, reduced={"fsdp"}, unreduced={"data"},
                                            unreduced_kind=uk_max), gath_out
+    _check_reduced_spec_consumers(f32, mesh2x2, uk_max)
+
+
+def _check_reduced_spec_consumers(f32, mesh2x2, uk_max) -> None:
+    """Algebra, attention, recurrence, and Mamba spec readers handle `PartitionSpec` with non-empty
+    `reduced`/`unreduced` via `spec_partitions`/`with_partitions` without crashing or dropping reduction
+    metadata on unrelated axes (row 17983)."""
+    from dew.algebra import fusion, leaves
+    from dew.nn import attention_masks, scatter
+    from dew.nn.kernels import recurrence_chunk, recurrence_inner
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.mixers import mamba
+
+    P = jax.sharding.PartitionSpec
+    NS = jax.sharding.NamedSharding
+    auto, exp = jax.sharding.AxisType.Auto, jax.sharding.AxisType.Explicit
+    mixed_mesh = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 8)).reshape(2, 2, 2),
+                                   ("auto_ax", "seq", "data"), axis_types=(auto, exp, exp))
+    with jax.set_mesh(mixed_mesh):
+        # 1. algebra/leaves._stated_spec preserves reduced metadata and refuses unreduced specs cleanly on
+        # both operand types and Auto sharding_constraint producers.
+        red2 = P("seq", None, reduced={"data"})
+        a_red2 = jax.ShapeDtypeStruct((4, 8), f32, sharding=NS(mixed_mesh, red2))
+        closed_red = jax.make_jaxpr(lambda v: v)(a_red2)
+        assert leaves._stated_spec(
+            fusion.Index(closed_red.jaxpr), closed_red.jaxpr.invars[0], mixed_mesh
+        ) == P("seq", reduced={"data"})
+        unred2 = P("seq", None, unreduced={"data"}, unreduced_kind=uk_max)
+        a_unred2 = jax.ShapeDtypeStruct((4, 8), f32, sharding=NS(mixed_mesh, unred2))
+        closed_unred = jax.make_jaxpr(lambda v: v)(a_unred2)
+        assert leaves._stated_spec(
+            fusion.Index(closed_unred.jaxpr), closed_unred.jaxpr.invars[0], mixed_mesh) is None
+        a_red_auto = jax.ShapeDtypeStruct(
+            (4, 8), f32, sharding=NS(mixed_mesh, P(None, None, reduced={"data"})))
+        closed_c = jax.make_jaxpr(
+            lambda v: jax.lax.with_sharding_constraint(v, NS(mixed_mesh, P("auto_ax", None)))
+        )(a_red_auto)
+        assert leaves._stated_spec(
+            fusion.Index(closed_c.jaxpr), closed_c.jaxpr.outvars[0], mixed_mesh
+        ) == P("auto_ax", reduced={"data"})
+
+    with jax.set_mesh(mesh2x2):
+        # 2. attention_masks.whole_beside gathers query's sequence split while preserving reduced metadata.
+        q_spec = P(None, "seq", None, None, reduced={"data"})
+        q_arr = jax.ShapeDtypeStruct((2, 4, 2, 4), f32, sharding=NS(mesh2x2, q_spec))
+        k_arr = jax.ShapeDtypeStruct((2, 4, 2, 4), f32, sharding=NS(mesh2x2, q_spec))
+        whole_k = jax.eval_shape(lambda q, k: attention_masks.whole_beside(q, k), q_arr, k_arr)
+        assert whole_k.sharding.spec == P(None, None, None, None, reduced={"data"}), whole_k
+
+        # 3. recurrence_chunk._mapped_alike and _rows_local preserve reduced metadata without spec indexing.
+        rec_spec = P("seq", None, None, None, reduced={"data"})
+        rec_arr = jax.ShapeDtypeStruct((2, 2, 2, 4), f32, sharding=NS(mesh2x2, rec_spec))
+        rep_arr = jax.ShapeDtypeStruct((2, 2, 2, 4), f32, sharding=NS(mesh2x2, P()))
+        mapped_red, mapped_rep = jax.eval_shape(
+            lambda a, b: recurrence_chunk._mapped_alike((a, b)), rec_arr, rep_arr)
+        assert mapped_red.sharding.spec == rec_spec, mapped_red
+        assert mapped_rep.sharding.spec == P("seq", None, None, None), mapped_rep
+        row_out = jax.eval_shape(
+            lambda a: recurrence_chunk._rows_local(lambda x, y: x, a)(a, a), rec_arr)
+        assert row_out.sharding.spec == rec_spec, row_out
+
+        # 4. recurrence_inner.placed_alike preserves reduced metadata on operands.
+        aff_arr = jax.ShapeDtypeStruct((2, 1, 4), f32, sharding=NS(mesh2x2, P()))
+        (aff_out,), (op_red, op_rep) = jax.eval_shape(
+            lambda af, a, b: recurrence_inner.placed_alike((af,), a, b), aff_arr, rec_arr, rep_arr)
+        assert aff_out.sharding.spec == P(None, None, None), aff_out
+        assert op_red.sharding.spec == rec_spec and op_rep.sharding.spec == P("seq", None, None, None)
+
+        # 5. mamba._readout aligns C's spread with reduced states without raw spec unpacking.
+        c_spec = P("seq", None, None, reduced={"data"})
+        st_arr = jax.ShapeDtypeStruct((2, 4, 4, 2), f32, sharding=NS(mesh2x2, rec_spec))
+        c_arr = jax.ShapeDtypeStruct((2, 4, 2), f32, sharding=NS(mesh2x2, c_spec))
+        read_out = jax.eval_shape(lambda st, c: mamba._readout(4, st, c), st_arr, c_arr)
+        assert read_out.sharding.spec == P("seq", None, None), read_out
+
+        # 6. scatter.token_placed preserves reduced metadata on values.
+        like3 = jax.ShapeDtypeStruct((2, 4, 4), f32, sharding=NS(mesh2x2, P("seq", None, None)))
+        val3 = jax.ShapeDtypeStruct(
+            (2, 4, 4), f32, sharding=NS(mesh2x2, P(None, None, None, reduced={"data"})))
+        placed3 = jax.eval_shape(lambda v, like: scatter.token_placed(v, like), val3, like3)
+        assert placed3.sharding.spec == P("seq", None, None, reduced={"data"}), placed3
 
 
 def test_a_square_products_consumer_of_both_its_gradients_stays_outside_its_input_gradients_hook():
