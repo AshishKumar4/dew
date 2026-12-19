@@ -33,6 +33,7 @@ import test_fp8_base as fp8_base
 import test_guidance as guidance_tests
 import test_host_evaluated as host_evaluated
 import test_lowering as lowering
+import test_mixed_sources as mixed_sources_tests
 import test_moe_precision as moe_precision
 import test_no_contract as no_contract
 import test_norm_swiglu as norm_swiglu_tests
@@ -125,6 +126,9 @@ def norm_cells(_) -> list[Cell]:
           for kernel in (norm_swiglu.SwigluForward, norm_swiglu.SwigluBackward) for dtype in DTYPES),
         Cell("a norm with Dew's silu after it holds the float64 gate",
              norm_swiglu_tests.a_norm_with_dews_silu_after_it_holds_the_float64_gate),
+        Cell("an anchored residual read preserves exact unit shares under default hardware reciprocal",
+             mixed_sources_tests.an_anchored_residual_read_preserves_exact_unit_shares_on_gpu,
+             fault=OWN, at_run="a bitwise hardware reciprocal check on Mosaic GPUs"),
     ]
 
 
