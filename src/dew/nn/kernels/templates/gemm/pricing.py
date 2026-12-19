@@ -307,17 +307,18 @@ class Awaits(NamedTuple):
 
 
 def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
-                turns: int, copying: int, tail: tail_of.Tail | None = None) -> Awaits:
+                turns: int, programs: int, consumers: int, tail: tail_of.Tail | None = None) -> Awaits:
     """The seconds a consumer's tile waits on its epilogue side tiles' copies past its products and the tiles
     of a program that wait so (`SplitWalk.awaited`, `awaited_tiles`), `sides` each side operand's axes and
     dtype, staged at its `part` of a tile at its read-out's `read` columns (`allocations.side_shapes`): each
     staged piece of every side copied in turn, at the target's measured seconds of a copy and of its bytes
     (`copy_latency`), its bytes no faster than its share of its multiprocessor's share of the memory's rate,
-    `copying` consumers a multiprocessor copying at once (its programs' each), as every one of a full wave's
+    its `programs`' `consumers` each copying at once, as every one of a full wave's
     does: a B300's copy alone moves 251 GB/s, nearly five times its multiprocessor's share, at which a one-CTA
     128 x 256 tile's seven sides of an adapted shift priced under its memory's floor's quote and ran at 0.60x
-    XLA's (row 17914). Staged a read-out chunk at a time, its `pieces` copied as it finishes, each next one's
-    as the last one's is read out (`allocations.side_slots`); staged whole, on every tile where they are
+    XLA's (row 17914). Staged a read-out chunk at a time, its pieces copied as it finishes, each next one's
+    as the last one's is read out where it holds two slots (`allocations.side_slots`: one program a
+    multiprocessor), else in turn; staged whole, on every tile where they are
     copied as it finishes, and where they are copied before its products are awaited
     (`allocations.copied_early`) but
     its walk takes its accumulators in two `turns`: its finish, behind the last tile's, finds the products
@@ -334,13 +335,13 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
     staged, shapes = allocations.side_shapes(family, part, read, tuple(side_axes for side_axes, _ in sides))
     fixed, per_byte = target.copy_latency
     if target.memory_rate and target.multiprocessors:
-        per_byte = max(per_byte, copying * target.multiprocessors / target.memory_rate)
+        per_byte = max(per_byte, programs * consumers * target.multiprocessors / target.memory_rate)
     moved = sum(math.prod(shape) * jnp.dtype(dtype).itemsize
                 for shape, (_, dtype) in zip(shapes, sides, strict=True))
     pieces = -(-part[1] // staged)
     seconds = pieces * (fixed + per_byte * moved)
     if pieces > 1:
-        return Awaits(seconds, pieces=pieces)
+        return Awaits(seconds, pieces=pieces if allocations.side_slots(staged, part[1], programs) > 1 else 1)
     if turns > 1 or not allocations.copied_early(family, whole=True):
         return Awaits(seconds)
     return Awaits(seconds, early=True) if tail is None else Awaits(seconds, _shared_reached(tail))

@@ -869,7 +869,8 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
 
     sides = (("rows", "columns"), jnp.bfloat16), (("rows", "columns"), jnp.bfloat16)
     with generation.assumed("sm103"):
-        waits = {partitions: pricing.side_awaits(family, (128, 64), 64, sides, target, turns=1, copying=2,
+        waits = {partitions: pricing.side_awaits(family, (128, 64), 64, sides, target, turns=1, programs=2,
+                                                 consumers=1,
                                                  tail=tail.Tail(waves=1, iterations=8, partitions=partitions,
                                                                 steps=4))
                  for partitions in (2, 3)}

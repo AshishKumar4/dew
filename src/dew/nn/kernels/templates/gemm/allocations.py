@@ -236,7 +236,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     staged, side_tiles = side_shapes(family, part, read, epilogue_axes)
     sides = family.staging('side', [(shape, typed(side))
                                     for shape, side in zip(side_tiles, epilogue_dtypes, strict=True)],
-                            tiles.warpgroups, side_slots(staged, part[1]))
+                            tiles.warpgroups, side_slots(staged, part[1], tiles.programs))
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     shared = packing.shared_decode(tiles, interpret=interpret)
@@ -329,15 +329,17 @@ def side_columns(family: mosaic.Family, columns: int, read: int | None, axes_of:
     return min(read, family.chunk_columns(columns))
 
 
-def side_slots(staged: int, columns: int) -> int:
+def side_slots(staged: int, columns: int, programs: int) -> int:
     """The stagings a consumer holds of each epilogue side operand staged `staged` columns at a time of its
-    `columns`-wide tile (`side_columns`): one where staged whole; two where staged a read-out chunk at a time,
-    each chunk's copies issued into one as the last chunk's are read out of the other
-    (`mosaic_gpu._finished`), their latency under its read-out. Copied into one as each chunk was read out
-    and awaited there, a B300's adapted shift of six sources at 32768 rows (its one-CTA 128 x 256 tile's
-    seven sides 32 columns a chunk) left its multiprocessor's copies idle through each chunk's epilogue and
-    ran at 0.60x XLA's (row 17914)."""
-    return 1 if staged >= columns else 2
+    `columns`-wide tile (`side_columns`) at `programs` programs a multiprocessor: two where staged a read-out
+    chunk at a time by one program, each chunk's copies issued into one as the last chunk's are read out of
+    the other (`mosaic_gpu._finished`), their latency under its read-out; else one, staged whole or where
+    its multiprocessor's other programs' work runs under one program's wait. Copied into one as each chunk
+    was read out and awaited there by one program, a B300's adapted shift of six sources at 32768 rows (its
+    one-CTA 128 x 256 tile's seven sides 32 columns a chunk) left its multiprocessor's copies idle through
+    each chunk's epilogue and ran at 0.60x XLA's (row 17914); a second slot at three programs of the pair's
+    128 x 64 (a gated read's, row 17889) took the shared memory that held the third."""
+    return 2 if staged < columns and programs == 1 else 1
 
 
 def side_shapes(family: mosaic.Family, part: tuple[int, int], read: int | None, axes_of: tuple

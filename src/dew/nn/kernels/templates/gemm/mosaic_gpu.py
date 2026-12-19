@@ -92,7 +92,6 @@ from dew.nn.kernels.templates.gemm.allocations import (
     operand_streams,
     parts_staged,
     side_columns,
-    side_slots,
     stepped_sides,
     stores_whole,
 )
@@ -1146,6 +1145,13 @@ def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int |
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
 
 
+def _staged_slots(sides: tuple) -> int:
+    """Dew: the slots a consumer's staging of each side holds (`allocations.side_slots`): its second axis
+    where it holds one past a consumer's tile's, else one."""
+    _, side_axes, smem, _ = sides[0]
+    return smem.shape[1] if len(smem.shape) == len(axes.held(side_axes)) + 2 else 1
+
+
 def _side_staging(smem, wg, slot: jax.Array | int | None = None):
     """Dew: consumer `wg`'s staging of a side operand, at its `slot` where it holds several
     (`allocations.side_slots`)."""
@@ -1191,23 +1197,23 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     stores is non-finite appended there, not written (a tile's parts flagged together, by its caller)."""
     width = accs[0].shape[-1]
     # Its side tiles staged a read-out chunk at a time where its family loads them as it finishes
-    # (`allocations.side_columns`), in two slots: the first chunk's copies issued here, each next chunk's as
-    # the last one's are read out (`finish`), so a chunk's copies run under the last chunk's epilogue and
-    # stores; else whole.
+    # (`allocations.side_columns`): in two slots, the first chunk's copies issued here, each next chunk's as
+    # the last one's are read out (`finish`), under the last chunk's epilogue and stores; in one, each
+    # chunk's as it is read out (`allocations.side_slots`); else whole.
     staged = side_columns(family, width, reading.columns, tuple(side_axes for _, side_axes, _, _ in sides))
-    slots = side_slots(staged, width)
+    slots = _staged_slots(sides) if sides else 1
 
     def chunk_copies(start, *, issued: jax.Array | bool) -> Callable[[], None]:
-        # The side tiles' copies of the chunk at column `start`, into its slot, issued where `issued` (a
-        # chunk the last one's finish issued, its await alone), and their await.
+        # The side tiles' copies of the chunk at column `start` into its slot, issued where `issued`; their await.
         copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
                                                                          staged)},
-                                    group, wg, start // staged % slots)
+                                    group, wg, start // staged % slots if slots > 1 else None)
         return family.loading(copies, **held, issued=issued)
 
     if staged < width:
         assert awaited is None, "a side tile staged in chunks is copied as each chunk is read out"
-        chunk_copies(0, issued=True)
+        if slots > 1:
+            chunk_copies(0, issued=True)
     else:
         def late() -> None:
             copies, held = _side_copies(sides, origins, group, wg)
@@ -1230,10 +1236,10 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
         columns, slot = {'columns': slice(start, start + chunk[0].shape[-1])}, None
         if staged < width:
             ahead = start + staged
-            if not isinstance(ahead, int) or ahead < width:
+            if slots > 1 and (not isinstance(ahead, int) or ahead < width):
                 chunk_copies(ahead, issued=ahead < width)
-            chunk_copies(start, issued=False)()
-            columns, slot = {'columns': slice(0, staged)}, start // staged % slots
+            chunk_copies(start, issued=slots == 1)()
+            columns, slot = {'columns': slice(0, staged)}, start // staged % slots if slots > 1 else None
         # The epilogue and each output's store in the accumulator's layout: a form's write reads it (a
         # packed output's pairs, `quantized.paired`).
         with quantized.epilogue_layout(layout):
