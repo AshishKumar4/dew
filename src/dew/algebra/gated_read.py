@@ -454,7 +454,10 @@ def _match_producers(index: Index, *, allow_dce_read: bool = False) -> list[_Pro
             places = tuple(sorted({*up_fwd.places, lp, gp, *tail_places}))
             forward_read = NarrowedRead(
                 up_fwd.up, (_logistic_primal_eqn(jaxpr, lp, up_fwd.up, gflat),), jaxpr.eqns[gp],
-                tuple(tail_places), total_place, (normed_s,), ways)
+                tuple(jaxpr.eqns[place] for place in tail_places if place < total_place),
+                jaxpr.eqns[total_place],
+                tuple(jaxpr.eqns[place] for place in tail_places if place > total_place),
+                (normed_s,), ways)
             found.append(_Producer(
                 up_fwd=up_fwd, places=places, logistic_place=lp, gate_reshape=gp, ways=ways, width=width,
                 rows=tuple(rows), normed=normed, normed_s=normed_s, gate_flat=gflat, gate_s=gate_s,
@@ -734,7 +737,7 @@ def _logistic_primal_eqn(jaxpr: jcore.Jaxpr, logistic_place: int, up: jcore.Var,
     return body.eqns[0].replace(invars=[up], outvars=[gate_flat])
 
 
-def _narrowed_interleaved_call(jaxpr: jcore.Jaxpr, prod: _Producer, plan: NarrowedRead):
+def _narrowed_interleaved_call(prod: _Producer, plan: NarrowedRead):
     """Forward `wide.Narrowed` call replaying `plan` via `fusion.narrowed_epilogue` and returning
     `(up_interleaved, read)` directly without transposing `up`."""
     from dew.nn.kernels import gemm
@@ -743,7 +746,7 @@ def _narrowed_interleaved_call(jaxpr: jcore.Jaxpr, prod: _Producer, plan: Narrow
         rows = gates.shape[:-1]
         w_inter = _interleaved_runs(w_up, prod.ways, prod.width)
         side = normed.reshape(-1, prod.ways, prod.width)
-        hook = narrowed_epilogue(jaxpr, plan, (side,), saved=True, returned=True)
+        hook = narrowed_epilogue(plan, (side,), saved=True, returned=True)
         assumed = generation.assumption()
         made = gemm.gemm(gates.reshape(-1, gates.shape[-1]), w_inter, None, epilogue=hook,
                          out_dtype=prod.out_dtype, out_dtypes=(prod.up_dtype, prod.out_dtype),
@@ -796,7 +799,7 @@ def _private_confined(index: Index, prod: _Producer, allowed_places: set[int],
                and (v not in index.escaping or v in allowed_escaping) for v in private)
 
 
-def _admitted(jaxpr: jcore.Jaxpr, prod: _Producer, *, mapped: shards.Shards | None = None,
+def _admitted(prod: _Producer, *, mapped: shards.Shards | None = None,
               manual_mesh=None) -> bool:
     """Unified capability and selector admission across flat, remat, and shard-map rewrites."""
     from dew.nn.kernels import fused_gemm, gemm
@@ -808,7 +811,7 @@ def _admitted(jaxpr: jcore.Jaxpr, prod: _Producer, *, mapped: shards.Shards | No
         return False
     if prod.forward_read is None:
         return True
-    call = _narrowed_interleaved_call(jaxpr, prod, prod.forward_read)
+    call = _narrowed_interleaved_call(prod, prod.forward_read)
     norm_tail = shape_of(prod.normed)[len(prod.rows):]
     if mapped is not None:
         local = mapped.plan.local or prod.rows
@@ -1012,14 +1015,14 @@ def _rewrite_flat(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
         if not _private_confined(index, prod, set(prod.places) | set(bwd.places), set()):
             continue
         mapped = None if prod.read is None else _flat_mapped(prod)
-        if not _admitted(jaxpr, prod, mapped=mapped):
+        if not _admitted(prod, mapped=mapped):
             continue
         first_up_bwd = min(bwd.up_bwd.places)
         other_plan = _find_independent_other(index, bwd.d_normed, {bwd.d_up}, before_place=first_up_bwd,
                                              removed=removed)
         w_inter: jcore.Var | None = None
         if prod.read is not None and prod.forward_read is not None:
-            fwd_call = _narrowed_interleaved_call(jaxpr, prod, prod.forward_read)
+            fwd_call = _narrowed_interleaved_call(prod, prod.forward_read)
             if mapped is not None:
                 fwd_call = shards.mapped(mapped, fwd_call)
             up_inter = jcore.Var(prod.up_fwd.up.aval)
@@ -1134,7 +1137,7 @@ def _try_rewrite_shard_pair(index: Index, fwd_eq: jcore.JaxprEqn, removed: set[i
         return None
     mesh = fwd_eq.params["mesh"]
     manual_mesh = mesh.update(axis_types=(jax.sharding.AxisType.Manual,) * len(mesh.axis_names))
-    if not _admitted(fwd_body, prod, manual_mesh=manual_mesh):
+    if not _admitted(prod, manual_mesh=manual_mesh):
         return None
     dn_out_i = bwd_body.outvars.index(bwd.d_normed)
     dn_outer = bwd_eq.outvars[dn_out_i]
@@ -1142,7 +1145,7 @@ def _try_rewrite_shard_pair(index: Index, fwd_eq: jcore.JaxprEqn, removed: set[i
                                          removed=removed)
     # Rebuild `smap_fwd` emitting `up_inter` in `res_out_i`'s slot and dropping `gate_out_i`.
     up_inter_inner = jcore.Var(prod.up_fwd.up.aval)
-    fwd_call = _narrowed_interleaved_call(fwd_body, prod, prod.forward_read)
+    fwd_call = _narrowed_interleaved_call(prod, prod.forward_read)
     fwd_eqns = _trace_eqns(fwd_call, (prod.up_fwd.gates, prod.up_fwd.w_up, prod.normed),
                            (up_inter_inner, prod.read), manual_mesh=manual_mesh)
     new_fwd_out = [up_inter_inner if pos == res_out_i else v
