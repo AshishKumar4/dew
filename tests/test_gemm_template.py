@@ -1167,16 +1167,16 @@ def _momentum(dw, momentum, decay, scale, rows):
     return momentum * decay + dw.astype(jnp.bfloat16).astype(jnp.float32) * scale * rows[:, None]
 
 
-def _momentum_drawn(seed: int) -> tuple:
-    """A grouped kernel gradient's operands, its momentum update's sides and the update XLA's sums give
-    (`_momentum` of `_kernel_gradient`), drawn small integers so every sum and product is exact: `(x, dy,
-    momentum, decay, scale, rows, want)`."""
+def _momentum_drawn(seed: int, depth: int = DEPTH, width: int = WIDTH) -> tuple:
+    """A grouped kernel gradient's operands, `depth` features of rows and `width` columns of cotangent, its
+    momentum update's sides and the update XLA's sums give (`_momentum` of `_kernel_gradient`), drawn small
+    integers so every sum and product is exact: `(x, dy, momentum, decay, scale, rows, want)`."""
     rng = np.random.default_rng(seed)
-    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
-    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16)
-    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), DEPTH, WIDTH)), jnp.float32)
-    decay, scale = (jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32) for _ in range(2))
-    rows = jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, depth)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, width)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), depth, width)), jnp.float32)
+    decay, scale = (jnp.asarray(rng.integers(1, 5, width) / 8, jnp.float32) for _ in range(2))
+    rows = jnp.asarray(rng.integers(1, 3, depth) / 2, jnp.float32)
     return x, dy, momentum, decay, scale, rows, _momentum(_kernel_gradient(x, dy, SIZES), momentum, decay,
                                                           scale, rows)
 
@@ -1497,14 +1497,8 @@ def test_a_kernel_gradients_rows_and_columns_split_on_two_axes_run_each_devices_
     call off its local launch (row 17944)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    rng = np.random.default_rng(17944)
     depth, width = 256, 512
-    x = jnp.asarray(rng.integers(-2, 3, (ROWS, depth)), jnp.bfloat16)
-    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, width)), jnp.bfloat16)
-    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), depth, width)), jnp.float32)
-    decay, scale = (jnp.asarray(rng.integers(1, 5, width) / 8, jnp.float32) for _ in range(2))
-    rows = jnp.asarray(rng.integers(1, 3, depth) / 2, jnp.float32)
-    want = _momentum(_kernel_gradient(x, dy, SIZES), momentum, decay, scale, rows)
+    x, dy, momentum, decay, scale, rows, want = _momentum_drawn(17944, depth, width)
     mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("fsdp", "tensor"),
                 axis_types=(AxisType.Explicit,) * 2)
     split = {"fsdp": PartitionSpec("fsdp"), "tensor": PartitionSpec("tensor")}
@@ -1542,14 +1536,9 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_pr
     call whole. Bitwise the update of the gradient XLA sums of the rows as formed."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    rng = np.random.default_rng(17945)
     depth, width = 256, 512
-    x = jnp.asarray(rng.integers(-2, 3, (ROWS, depth)), jnp.bfloat16)
-    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, width)), jnp.bfloat16)
-    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), depth, width)), jnp.float32)
-    decay, scale = (jnp.asarray(rng.integers(1, 5, width) / 8, jnp.float32) for _ in range(2))
-    rows = jnp.asarray(rng.integers(1, 3, depth) / 2, jnp.float32)
-    gain = jnp.asarray(rng.integers(1, 4, depth) / 2, jnp.float32)
+    x, dy, momentum, decay, scale, rows, _ = _momentum_drawn(17945, depth, width)
+    gain = jnp.asarray(np.random.default_rng(17945).integers(1, 4, depth) / 2, jnp.float32)
     prologued = case == "a column-local prologue"
     formed = _gained(x, gain) if prologued else x
     want = _momentum(_kernel_gradient(formed, dy, SIZES), momentum, decay, scale, rows)
