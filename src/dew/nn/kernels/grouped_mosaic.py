@@ -1858,10 +1858,15 @@ class MosaicGmm(_Mosaic):
             held, out_width = width, columns
         else:
             dense = bool(ba.arguments.get('dense'))
+            # Its groups' lengths where the call states them (`row_tiles.static`), its tile census theirs.
+            stated = (tuple(int(size) for size in ba.arguments['sizes'])
+                      if not dense and row_tiles.static(ba.arguments['sizes']) else None)
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
-                                    groups=None if dense else groups)
+                                    groups=None if dense else groups, sizes=stated)
+            matrices = groups if stated is None else max(sum(size > 0 for size in stated), 1)
             if groups > 0 and rows > groups * tile.block_m:
-                operand_bytes = depth * groups * (-(-rows // groups) * itemsizes[0] + width * itemsizes[1])
+                operand_bytes = depth * matrices * (-(-rows // matrices) * itemsizes[0]
+                                                    + width * itemsizes[1])
                 held = rows
             else:
                 active = min(groups, rows)
