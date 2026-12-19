@@ -71,6 +71,9 @@ from ..sharding import (
     explicit_spec,
     manual_map,
     on_shards,
+    ordered_axes,
+    reduced_by,
+    spec_partitions,
     summed_to,
     typed_mesh,
     whole_along,
@@ -329,15 +332,13 @@ def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
 
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
-    """Whether the kernel can run on its `operands`' shards: on a split mesh
-    `spec` places them (`shard_spec` or `_packed_specs`), each map's shard its
-    whole rows however the mesh splits them (`whole_rows`). In a `shard_map`
-    checking varying axes, each shard its own, the launch states its outputs'
-    varying type (`sharding.varied_alike`) where a GPU compiles it; Pallas's
-    interpreter evaluates the kernel's body on the shards' varying values, whose
-    gathers by unvarying indices JAX refuses, so an interpreted call runs XLA's
-    arithmetic there. Its mesh the context's, else the one its first operand's
-    type places it on (`sharding.typed_mesh`), as its launch maps it (row 17924)."""
+    """Whether the kernel can run on its `operands`' shards: on a split mesh `spec` places them (`shard_spec`
+    or `_packed_specs`), each map's shard its whole rows however the mesh splits them (`whole_rows`). In a
+    `shard_map` checking varying axes, each shard its own, the launch states its outputs' varying type
+    (`sharding.varied_alike`) where a GPU compiles it; Pallas's interpreter evaluates the kernel's body on the
+    shards' varying values, whose gathers by unvarying indices JAX refuses, so an interpreted call runs XLA's
+    arithmetic there. Its mesh the context's, else the one its first operand's type places it on
+    (`sharding.typed_mesh`), as its launch maps it (row 17924)."""
     if not generation.triton_runs() and any(
             jax.typeof(operand).mat.varying for operand in operands if operand is not None):
         return False
@@ -368,40 +369,42 @@ def shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
 
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
     """`(in_spec, out_spec)` for `packed_swiglu` (`[..., 2, H]` -> `[..., H]`) on a split mesh from
-    `gate_up`'s explicit sharding or logical `axes` (`shard_spec`), or None if unplaced, rank < 2, or an
-    Explicit axis splits the pair axis `-2` (row 822): a caller of the kernel's own whose pair a mesh axis
-    splits, as the gated product makes it whole before either product reads it
-    (`dew.nn.sharding.whole_along`, row 12224). Logical axes never split the pair: `packed_axes` names none
-    there."""
+    `gate_up`'s explicit sharding or logical `axes` (`shard_spec`), each dimension's Explicit axes and the
+    Auto ones `axes` name together as an unpacked SwiGLU's are (`whole_rows` of no whole dimension: a
+    logical spec naming its features' Auto axis alone gathered the batch its type splits, row 17935), each
+    its `reduced` axes (`sharding.reduced_by`, row 17929), or None if unplaced, rank < 2, or an Explicit
+    axis splits the pair axis `-2` (row 822): a caller of the kernel's own whose pair a mesh axis splits,
+    as the gated product makes it whole before either product reads it (`dew.nn.sharding.whole_along`, row
+    12224). Logical axes never split the pair: `packed_axes` names none there."""
     if gate_up.ndim < 2:
         return None
     placed = explicit_spec(gate_up)
-    if placed is not None and placed.spec[-2] is not None:
+    if placed is not None and spec_partitions(placed.spec, gate_up.ndim)[-2] is not None:
         return None
     packed_axes = _parted_axes(axes)
-    in_spec = shard_spec(packed_axes, gate_up)
-    if in_spec is None:
+    if shard_spec(packed_axes, gate_up) is None:
         return None
-    entries = (*in_spec, *(None,) * (gate_up.ndim - len(in_spec)))
-    return in_spec, jax.sharding.PartitionSpec(*entries[:-2], entries[-1])
+    _, entries, _ = whole_rows(gate_up, packed_axes, 0)
+    place = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(gate_up))
+    return place(*entries), place(*entries[:-2], entries[-1])
 
 
 def whole_rows(first, axes, whole: int) -> tuple:
     """`(first, entries, placed)`: `first` with its last `whole` dimensions whole on every device (a row's
     features its mean square reads, a token's streams, a matrix of Sinkhorn's), the spec entries of its
-    leading ones (its rows) each shard of a map holds, and its own Explicit placement (None where no
-    Explicit axis splits it). An Explicit split of a whole dimension moves, the last first, onto the last
-    leading dimension it divides together with the axes already splitting it (the Auto ones `axes` name
-    among them), else gathers (`whole_along`); each leading dimension is then split by its Explicit axes
-    and, where together they divide it, its Auto ones too (row 17036: one device's rows apart from
-    another's). With no `axes` beside an Auto axis, its rows as its type places them, each Auto axis whole
-    in a map (`shard_spec`, row 17873); refused (ValueError) where neither places it (an Auto mesh's, no axes
-    named)."""
+    leading ones (its rows) each shard of a map holds, and its own Explicit placement (None where no Explicit
+    axis splits it). An Explicit split of a whole dimension moves, the last first, onto the last leading
+    dimension it divides together with the axes already splitting it (the Auto ones `axes` name among them),
+    else gathers (`whole_along`); each leading dimension is then split by its Explicit axes and, where
+    together they divide it, its Auto ones too (row 17036: each device its own rows), in its layout's order
+    where that keeps its Explicit ones' (`sharding.ordered_axes`, row 17940). With no `axes` beside an Auto
+    axis, its rows as its type places them, each Auto axis whole in a map (`shard_spec`, row 17873); refused
+    (ValueError) where neither places it (an Auto mesh's, no axes named)."""
     lead, placed, spec = first.ndim - whole, explicit_spec(first), shard_spec(axes, first)
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")
-    entries = (*spec, *(None,) * first.ndim)[:lead]
+    entries = spec_partitions(spec, first.ndim)[:lead]
     if placed is None:
         return first, entries, None
     mesh, explicit = placed.mesh, set(placed.mesh.explicit_axes)
@@ -411,7 +414,7 @@ def whole_rows(first, axes, whole: int) -> tuple:
         return first.shape[dim] % math.prod(mesh.shape[axis] for axis in named) == 0
 
     def held() -> list[tuple[str, ...]]:
-        now = (*jax.typeof(first).sharding.spec, *(None,) * first.ndim)
+        now = spec_partitions(jax.typeof(first).sharding.spec, first.ndim)
         return [mesh_axes(entry) for entry in now[:first.ndim]]
 
     # Each whole dimension's split, the last first, to its own destination as the axes there leave room.
@@ -421,7 +424,8 @@ def whole_rows(first, axes, whole: int) -> tuple:
                      if divides(dim, (*auto[dim], *now[dim], *now[axis]))), None)
         first = whole_along(first, axis, onto=onto)
     now = held()
-    joined = [(*auto[dim], *now[dim]) if divides(dim, (*auto[dim], *now[dim])) else now[dim]
+    joined = [ordered_axes(now[dim], mesh_axes(entries[dim]),
+                           auto[dim] if divides(dim, (*auto[dim], *now[dim])) else ())
               for dim in range(lead)]
     entries = tuple(None if not named else named[0] if len(named) == 1 else named for named in joined)
     return first, entries, placed
@@ -437,26 +441,27 @@ def _per_shard(local, axes, operands, replicated, whole: int, kept: tuple[int, .
 
 
 def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tuple[int, ...] | None = None):
-    """`local(*operands)` as it runs: whole where no mesh axis splits, else on
-    each shard (`on_shards`) of whole rows, the first operand's last `whole`
-    dimensions whole on every device (`whole_rows`), the others placed as its
-    rows and those marked `replicated` (a norm's weight) whole on every shard,
-    widened (`_widened`), so the weight's gradient sums over the shards before
-    it is rounded to its own dtype. Every output takes the first operand's
-    place, an Explicit one's as it was given; with `kept`, each keeps only the
-    last `kept` of the first's whole dimensions (a collapsed read's features of
-    its streams'), or each output its own of a tuple (written streams beside a
-    value a row: `formed_statistics`). Its map on the context's mesh, else on the
-    one its first operand's type places it on (`sharding.typed_mesh`, row 17924)."""
+    """`local(*operands)` as it runs: whole where no mesh axis splits, else on each shard (`on_shards`) of
+    whole rows, the first operand's last `whole` dimensions whole on every device (`whole_rows`), the others
+    placed as its rows and those marked `replicated` (a norm's weight) whole on every shard, widened
+    (`_widened`), so the weight's gradient sums over the shards before it is rounded to its own dtype. Every
+    output takes the first operand's place, an Explicit one's as it was given; with `kept`, each keeps only
+    the last `kept` of the first's whole dimensions (a collapsed read's features of its streams'), or each
+    output its own of a tuple (written streams beside a value a row: `formed_statistics`). Its map on the
+    context's mesh, else on the one its first operand's type places it on (`sharding.typed_mesh`, row
+    17924); its rows and outputs `reduced` as its rows' types all are, on the map and placed back alike
+    (`sharding.reduced_by`, rows 17929 and 17979), its public dispatch taking partial sums
+    (`sharding.sums_first`)."""
     with typed_mesh(operands[0]):
         if not automatic_axes():
             return local(*operands)
         first, entries, placed = whole_rows(operands[0], axes, whole)
         kept = whole if kept is None else kept
         weights = {index for index, replicated in enumerate(replicated) if replicated}
+        reduced = reduced_by(*(operand for index, operand in enumerate(operands) if index not in weights))
 
         def kept_spec(dims: int) -> jax.sharding.PartitionSpec:
-            return jax.sharding.PartitionSpec(*entries, *(None,) * dims)
+            return jax.sharding.PartitionSpec(*entries, *(None,) * dims, reduced=reduced)
 
         specs = tuple(map(kept_spec, kept)) if isinstance(kept, tuple) else kept_spec(kept)
         outputs = on_shards(local, kept_spec(whole),
@@ -465,11 +470,11 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
                             out_specs=specs)
         if placed is None:
             return outputs
-        given = (*placed.spec, *(None,) * first.ndim)[:first.ndim]
+        given = spec_partitions(placed.spec, first.ndim)
 
         def back(dims: int) -> jax.sharding.NamedSharding:
             return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
-                *given[:first.ndim - whole], *given[first.ndim - dims:first.ndim]))
+                *given[:first.ndim - whole], *given[first.ndim - dims:], reduced=reduced))
 
         if isinstance(kept, tuple):
             return tuple(jax.sharding.reshard(each, back(dims))
@@ -626,12 +631,10 @@ writes them and reads them back for their squares and the next site's map, whate
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
                branch=None, axes=None, epilogue=None, inject=None) -> str:
-    """Resolve RMSNorm without changing its arithmetic, a mesh's split of its
-    features or groups moved onto its rows (`_per_shard`). Float64 and
-    input-dtype statistics belong to XLA, and so
-    do a residual `branch` the stream's own add would broadcast or cast and
-    an activation after the norm that is not `elementwise`. `axes`, `x`'s
-    logical axes, places the kernel on a mesh (`_placed`)."""
+    """Resolve RMSNorm without changing its arithmetic, a mesh's split of its features or groups moved onto
+    its rows (`_per_shard`). Float64 and input-dtype statistics belong to XLA, and so do a residual `branch`
+    the stream's own add would broadcast or cast and an activation after the norm that is not `elementwise`.
+    `axes`, `x`'s logical axes, places the kernel on a mesh (`_placed`)."""
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
                      fp32_statistics=fp32_statistics, inject=inject)
     return _selected(NORM, case, implementation)
@@ -692,9 +695,9 @@ the kernel). A kernel named per call or by `chosen` runs as named."""
 
 
 def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
-    """Resolve the SiLU product only. GeGLU and SiTU keep their own XLA
-    arithmetic; broadcasting or mixed operand dtypes also stay there.
-    `axes`, the operands' logical axes, places the kernel on a mesh (`_placed`)."""
+    """Resolve the SiLU product only. GeGLU and SiTU keep their own XLA arithmetic; broadcasting or mixed
+    operand dtypes also stay there. `axes`, the operands' logical axes, places the kernel on a mesh
+    (`_placed`)."""
     case = SwigluCase(dtypes=(jnp.dtype(gate.dtype), jnp.dtype(up.dtype)),
                       promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
@@ -1988,7 +1991,6 @@ def packed_swiglu(gate_up, portable, *, axes=None):
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
-
     with typed_mesh(gate_up):
         if not automatic_axes():
             return local(gate_up)
@@ -2488,9 +2490,11 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
             return local(lanes, mixing, rate, total)
         # Each operand placed by the total's rows (`whole_rows`: a split of its features moved onto them),
         # the lanes' own axis and the features whole; the blend placed back as its lanes were given.
+        # Every operand a token's own, the map and the blend placed back `reduced` as they all are.
+        P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(lanes, mixing, rate, total))
         total, leading, _ = whole_rows(total, axes, 1)
-        P = jax.sharding.PartitionSpec
         specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
         blended = manual_map(local, specs, specs[0])(lanes, mixing, rate, total)
     placed = explicit_spec(lanes)
-    return blended if placed is None else jax.sharding.reshard(blended, placed)
+    return blended if placed is None else jax.sharding.reshard(blended, jax.sharding.NamedSharding(
+        placed.mesh, placed.spec.update(reduced=specs[0].reduced)))

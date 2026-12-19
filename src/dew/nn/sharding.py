@@ -768,11 +768,13 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
     def placed(index: int, operand: jax.Array) -> jax.sharding.PartitionSpec:
         if index in gathered:
             return gathered[index]
-        entries = [] if index in whole else list(spec[:operand.ndim])
+        entries = [] if index in whole else list(spec_partitions(spec)[:operand.ndim])
         if index in heads:
             entries += [None] * (heads[index] + 1 - len(entries))
             entries[heads[index]] = split
-        return jax.sharding.PartitionSpec(*entries)
+        if index in whole:
+            return jax.sharding.PartitionSpec(*entries)
+        return spec.update(partitions=tuple(entries))
 
     specs = tuple(None if operand is None else placed(index, operand)
                   for index, operand in enumerate(operands))
@@ -931,8 +933,9 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     if x.ndim < 2 or not reduced:
         return jax.sharding.reshard(placed, kept)
     stacked = stacked_axes(mesh, dropped & explicit)
-    whole = jax.sharding.PartitionSpec(*kept, reduced=frozenset(stacked))
-    split = {dim: tuple(mesh_axes(entry)) for dim, entry in enumerate(jax.typeof(placed).sharding.spec)
+    whole = kept.update(reduced=kept.reduced | frozenset(stacked))
+    split = {dim: tuple(mesh_axes(entry))
+             for dim, entry in enumerate(spec_partitions(jax.typeof(placed).sharding.spec))
              if set(mesh_axes(entry)) & set(stacked)}
     if not stacked or any(not set(names) <= set(stacked) for names in split.values()):
         # A dimension the gathered axes split beside another axis: the partitioner's reduction of it.
@@ -1138,8 +1141,8 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
     the rows first, one its type places on no Explicit mesh among them (which `manual_map` would leave as it
     lies) and one of a single row the call's rows share broadcast to them; `whole` on every shard."""
     leaves = [leaf for leaf in jax.tree.leaves(operands) if isinstance(leaf, jax.Array)]
-    rows = next((placed.spec[0] for leaf in leaves
-                 if (placed := explicit_spec(leaf)) is not None and placed.spec[0] is not None), None)
+    rows = next((entry for leaf in leaves if (placed := explicit_spec(leaf)) is not None
+                 and (entry := placed.spec.partitions[0]) is not None), None)
     if rows is None:
         return local(*operands, *whole)
     spec, every = jax.sharding.PartitionSpec(rows), jax.sharding.PartitionSpec()
@@ -1155,6 +1158,29 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
     return manual_map(local, (spec,) * len(operands) + (every,) * len(whole), spec)(*operands, *whole)
 
 
+def spec_partitions(spec: jax.sharding.PartitionSpec, ndim: int | None = None) -> tuple:
+    """Dimension entries of `spec` without iterating `spec` directly (which JAX refuses when `unreduced` or
+    `reduced` is non-empty), padded with trailing `None`s to `ndim` when given."""
+    parts = tuple(spec.partitions)
+    if ndim is None or len(parts) >= ndim:
+        return parts
+    return (*parts, *(None,) * (ndim - len(parts)))
+
+
+def with_partitions(spec: jax.sharding.PartitionSpec, partitions: tuple) -> jax.sharding.PartitionSpec:
+    """`spec` with `partitions`, preserving `reduced`, `unreduced`, and `unreduced_kind` on axes not placed
+    in `partitions` (never iterating `spec` directly)."""
+    used = {axis for entry in partitions for axis in mesh_axes(entry)}
+    reduced = spec.reduced - used
+    unreduced = spec.unreduced - used
+    if reduced == spec.reduced and unreduced == spec.unreduced:
+        return spec.update(partitions=partitions)
+    return jax.sharding.PartitionSpec(
+        *partitions, reduced=reduced, unreduced=unreduced,
+        **({"unreduced_kind": spec.unreduced_kind} if unreduced else {}),
+    )
+
+
 def leading_row(stacked, index: tuple[int, ...]):
     """`stacked`'s row at `index`, the indices of its leading (stacked) axes, taken where it lies: a JAX array
     an Explicit axis splits (a stage-local store's leaf on its `stage` axis, `StageLocal`) placed as its own
@@ -1166,7 +1192,9 @@ def leading_row(stacked, index: tuple[int, ...]):
     placed = explicit_spec(stacked) if isinstance(stacked, jax.Array) else None
     if placed is None:
         return stacked[index]
-    past = jax.sharding.PartitionSpec(*tuple(placed.spec)[len(index):])
+    raw = explicit_placement(jax.typeof(stacked))
+    assert raw is not None
+    past = raw.spec.update(partitions=spec_partitions(placed.spec)[len(index):])
     return stacked.at[index].get(out_sharding=jax.sharding.NamedSharding(placed.mesh, past))
 
 
@@ -1180,10 +1208,9 @@ def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding
     if sharding is None:
         return None
     explicit = set(sharding.mesh.explicit_axes)
-    spec = tuple(sharding.spec.partitions)
     if not spec_axes(sharding.spec) & explicit:
         return None
-    padded = (*spec, *(None,) * (x.ndim - len(spec) + trailing))
+    padded = spec_partitions(sharding.spec, x.ndim + trailing)
     return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*padded))
 
 
@@ -1195,16 +1222,20 @@ def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
     dimension `onto`, after those splitting it already, where together they divide it (one all-to-all, each
     device keeping its share of the work, row 12225), else are gathered."""
     placed = explicit_spec(x)
-    if placed is None or placed.spec[axis] is None:
+    if placed is None:
         return x
-    entries = list(placed.spec)
+    entries = list(spec_partitions(placed.spec))
+    if entries[axis] is None:
+        return x
     moved, entries[axis] = mesh_axes(entries[axis]), None
     if onto is not None:
         joined = (*mesh_axes(entries[onto]), *moved)
         if x.shape[onto] % math.prod(placed.mesh.shape[name] for name in joined) == 0:
             entries[onto] = joined[0] if len(joined) == 1 else joined
-    return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh,
-                                                             jax.sharding.PartitionSpec(*entries)))
+    raw = explicit_placement(jax.typeof(x))
+    assert raw is not None
+    return jax.sharding.reshard(x, jax.sharding.NamedSharding(
+        placed.mesh, raw.spec.update(partitions=tuple(entries))))
 
 
 def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,
@@ -1237,7 +1268,7 @@ def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,
     mesh = next(each.mesh for each in placed if each is not None)
     ndim = operands[0].ndim
     entries = [((),) * ndim if each is None
-               else tuple(mesh_axes(entry) for entry in (*each.spec, *(None,) * (ndim - len(each.spec))))
+               else tuple(mesh_axes(entry) for entry in spec_partitions(each.spec, ndim))
                for each in placed]
     foreign = [not (own := aval.sharding.mesh).empty and own != mesh for aval in avals]
     if len(set(entries)) == 1 and not any(foreign):
@@ -1271,6 +1302,89 @@ def holds_sum(x: jax.Array) -> bool:
     return _holds_sum(explicit_placement(jax.typeof(x)))
 
 
+def sums_taken[T](tree: T) -> T:
+    """`tree` with each array whose type holds partial sums still to take over a mesh axis (`unreduced`:
+    each device its own term) resharded to their sum, its placement otherwise its type's, as a nonlinear
+    operation reads it, which JAX refuses on partial sums; one whose type states a `reduced` axis (its whole
+    value on each device, its cotangent summed over the axis) and every other leaf as it is. A row kernel's
+    operands and its XLA program's take it alike (`activations._dispatched`, `norm_swiglu._per_shard`, row
+    17929)."""
+    summed: dict[int, jax.Array] = {}
+
+    def taken(leaf):
+        sharding = jax.typeof(leaf).sharding if isinstance(leaf, jax.Array) else None
+        if not isinstance(sharding, jax.sharding.NamedSharding) or not sharding.spec.unreduced:
+            return leaf
+        # One sum an operand however often the call passes it, which the call then finds one value.
+        if id(leaf) not in summed:
+            with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
+                summed[id(leaf)] = jax.sharding.reshard(leaf, sharding.spec.update(
+                    unreduced=frozenset(), unreduced_kind=None))
+        return summed[id(leaf)]
+
+    return jax.tree.map(taken, tree)
+
+
+def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
+    """A public row operation (a norm, a SwiGLU's dispatch, a mixed-source read) of its operands' sums where
+    they hold partial ones (`sums_taken`), taken at the boundary every implementation it chooses shares: its
+    kernel's map and its XLA program alike, which JAX's nonlinear arithmetic refuses partial sums in (row
+    17929's review: the XLA program of a norm was handed them past its kernel's map)."""
+    @functools.wraps(operation)
+    def summed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        args, kwargs = sums_taken((args, kwargs))
+        return operation(*args, **kwargs)
+
+    return summed
+
+
+def reductions_dropped[T](tree: T) -> T:
+    """`tree`'s arrays typed `reduced` retyped whole on every device as their values are, each array as
+    placed otherwise, so an operation of them beside replicated weights, tables or queries (a read's) runs
+    alike on every route it dispatches to: XLA's program refuses reduced operands beside replicated ones, and
+    its contractions of reduced operands give replicated results, so no route can keep the reduction through
+    them; each operand's cotangent summed over the axes as its type says at the retyping (`reshard`'s
+    transpose; row 17929's review)."""
+    retyped: dict[int, jax.Array] = {}
+
+    def dropped(leaf):
+        placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
+        if placed is None or not placed.spec.reduced:
+            return leaf
+        # One retyping an operand however often the call passes it (a read's partial source's state, its
+        # `state` too), so the read still finds them one value; on its own mesh, as a call outside any mesh
+        # context places it.
+        if id(leaf) not in retyped:
+            retyped[id(leaf)] = jax.sharding.reshard(leaf, jax.sharding.NamedSharding(
+                placed.mesh, placed.spec.update(reduced=frozenset())))
+        return retyped[id(leaf)]
+
+    return jax.tree.map(dropped, tree)
+
+
+def whole_first[**Arguments, Result](read: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
+    """A public read of rows (`mixed_sources.mixed_sources`, `adapter_inputs`,
+    `attention_residuals.anchored_departure`) of its operands' sums where they hold partial ones
+    (`sums_taken`) and whole on every device where typed `reduced` (`reductions_dropped`), the one placement
+    its walks' map and XLA's program both read (row 17929's review)."""
+    @functools.wraps(read)
+    def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        args, kwargs = reductions_dropped(sums_taken((args, kwargs)))
+        return read(*args, **kwargs)
+
+    return taken
+
+
+def reduced_by(*arrays) -> frozenset[str]:
+    """The mesh axes every one of `arrays` states `reduced` over (its whole value on each device, its
+    cotangent summed over them), none where one states none: the reduction a map over them keeps on the
+    operands and the outputs it places alike (`norm_swiglu._per_shard`, `mixed_sources.rows_per_shard`), as
+    XLA's elementwise program keeps it, so their cotangents are summed as the types say."""
+    sets = [placed.spec.reduced if (placed := explicit_placement(jax.typeof(array))) is not None
+            else frozenset() for array in arrays if isinstance(array, jax.Array)]
+    return frozenset.intersection(*sets) if sets else frozenset()
+
+
 def _holds_sum(placed: jax.sharding.NamedSharding | None) -> bool:
     return placed is not None and bool(placed.spec.reduced or placed.spec.unreduced)
 
@@ -1298,8 +1412,8 @@ def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
     if left is None or right is None:
         return lhs, rhs, None
     (left_contracted, right_contracted), (left_batch, right_batch) = dimension_numbers
-    lefts = [*left.spec, *(None,) * (lhs.ndim - len(left.spec))]
-    rights = [*right.spec, *(None,) * (rhs.ndim - len(right.spec))]
+    lefts = list(spec_partitions(left.spec, lhs.ndim))
+    rights = list(spec_partitions(right.spec, rhs.ndim))
     summed: list[str] = []
     for a, b in zip(left_contracted, right_contracted, strict=True):
         mine, theirs = mesh_axes(lefts[a]), mesh_axes(rights[b])
@@ -1308,11 +1422,11 @@ def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
         common = tuple(name for name in mine if name in theirs)
         lefts[a] = rights[b] = (common[0] if len(common) == 1 else common) if common else None
         summed.extend(common)
-    if lefts != [*left.spec, *(None,) * (lhs.ndim - len(left.spec))]:
+    if lefts != list(spec_partitions(left.spec, lhs.ndim)):
         left_reduced = left_placed.spec.reduced if left_placed is not None else frozenset()
         lhs = jax.sharding.reshard(lhs, jax.sharding.NamedSharding(
             left.mesh, jax.sharding.PartitionSpec(*lefts, reduced=left_reduced)))
-    if rights != [*right.spec, *(None,) * (rhs.ndim - len(right.spec))]:
+    if rights != list(spec_partitions(right.spec, rhs.ndim)):
         right_reduced = right_placed.spec.reduced if right_placed is not None else frozenset()
         rhs = jax.sharding.reshard(rhs, jax.sharding.NamedSharding(
             right.mesh, jax.sharding.PartitionSpec(*rights, reduced=right_reduced)))
@@ -1340,13 +1454,13 @@ def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:
     if ids_placed is None and table_placed is None:
         return jnp.take(table, index, axis=0)
     if ids_placed is not None:
-        mesh, lead = ids_placed.mesh, tuple(ids_placed.spec)
+        mesh, lead = ids_placed.mesh, ids_placed.spec.partitions
     else:
         assert table_placed is not None
         mesh, lead = table_placed.mesh, (None,) * ids.ndim
     used = spec_axes(jax.sharding.PartitionSpec(*lead))
     tail = (jax.sharding.PartitionSpec(*(None,) * (table.ndim - 1)) if table_placed is None
-            else kept_axes(jax.sharding.PartitionSpec(*tuple(table_placed.spec)[1:]),
+            else kept_axes(jax.sharding.PartitionSpec(*table_placed.spec.partitions[1:]),
                            lambda axis: axis not in used))
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*lead, *tail))
     return table.at[index].get(out_sharding=placed)
@@ -1390,10 +1504,10 @@ def placed_on_mesh(array, names: LogicalAxes, *,
     mesh = jax.sharding.get_abstract_mesh()
     lead = len(names)
     placed = explicit_placement(jax.typeof(array))
-    kept = () if placed is None else tuple(kept_axes(placed.spec, lambda axis: axis not in apart))
+    kept = () if placed is None else spec_partitions(kept_axes(placed.spec, lambda axis: axis not in apart))
     used = set(apart) | spec_axes(jax.sharding.PartitionSpec(*kept))
     stated = (*kept, *(None,) * lead)[:lead]
-    laid = (*logical_spec(names, array.shape[:lead]), *(None,) * lead)[:lead]
+    laid = spec_partitions(logical_spec(names, array.shape[:lead]), lead)[:lead]
 
     def joined(explicit_entry, logical_entry, size: int):
         explicit, logical = mesh_axes(explicit_entry), mesh_axes(logical_entry)
@@ -1403,15 +1517,24 @@ def placed_on_mesh(array, names: LogicalAxes, *,
                 fits.append(axis)
                 used.add(axis)
                 room //= mesh.shape[axis]
-        if [axis for axis in logical if axis in explicit] == list(explicit):
-            axes = tuple(axis for axis in logical if axis in explicit or axis in fits)
-        else:
-            axes = explicit + tuple(fits)
+        axes = ordered_axes(explicit, logical, tuple(fits))
         return None if not axes else axes[0] if len(axes) == 1 else axes
 
     return jax.sharding.PartitionSpec(*(
         joined(each, logical, size)
         for each, logical, size in zip(stated, laid, array.shape[:lead], strict=True)))
+
+
+def ordered_axes(explicit: tuple[str, ...], logical: tuple[str, ...], fits: tuple[str, ...]
+                 ) -> tuple[str, ...]:
+    """A dimension's mesh axes from the Explicit ones its type places it on and the Auto ones its logical
+    layout names that fit beside them (`fits`): in the layout's order where it names the Explicit ones in
+    theirs, so a placement the layout made keeps its order, else the Explicit ones first. The one order a
+    row map's placement (`placed_on_mesh`, `norm_swiglu.whole_rows`) takes (row 17940: a batch rule's
+    `('data', 'fsdp')` reversed exchanged every shard of rows already placed so)."""
+    if [axis for axis in logical if axis in explicit] == list(explicit):
+        return tuple(axis for axis in logical if axis in explicit or axis in fits)
+    return (*explicit, *fits)
 
 
 def rows_on_mesh(array) -> jax.sharding.PartitionSpec:

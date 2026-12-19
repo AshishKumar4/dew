@@ -17,7 +17,7 @@ from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates.gemm import launched_whole, routed_rows
 from dew.nn.kernels.templates.gemm.hooks import PulledPrologue
 from dew.nn.kernels.templates.gemm.locality import RowProgram
-from dew.nn.sharding import explicit_spec, manual_map, rows_on_mesh
+from dew.nn.sharding import explicit_spec, manual_map, rows_on_mesh, spec_partitions
 
 
 @dataclasses.dataclass(frozen=True)
@@ -149,7 +149,7 @@ def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:
     type splits it (`sharding.explicit_spec`); None where they lie apart, or where no axis splits them."""
     def placed(operand) -> jax.sharding.PartitionSpec:
         explicit = explicit_spec(operand)
-        depth = None if explicit is None else explicit.spec[1]
+        depth = None if explicit is None else spec_partitions(explicit.spec)[1]
         return jax.sharding.PartitionSpec(*rows_on_mesh(operand), depth)
 
     specs = {placed(each) for each in operands}

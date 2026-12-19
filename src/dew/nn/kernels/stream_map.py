@@ -33,9 +33,18 @@ from dew.nn.kernels import formed_rows, generation
 from dew.nn.kernels.norm_swiglu import whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import float32_dot_general
-from dew.nn.sharding import automatic_axes, explicit_spec, manual_map, typed_mesh, whole_spec
+from dew.nn.sharding import (
+    automatic_axes,
+    explicit_spec,
+    manual_map,
+    reduced_by,
+    sums_first,
+    typed_mesh,
+    whole_spec,
+)
 
 
+@sums_first
 def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradient: bool = True,
                   interpret=None) -> tuple[jax.Array, jax.Array | None]:
     """`(dstreams, dtable)`: the streams' cotangent `[..., parts, width]` in `dtype` (the streams' own where
@@ -71,8 +80,11 @@ def _per_shard(reverse, operands, axes, gradient: bool) -> tuple[jax.Array, jax.
     were."""
     streams, scaled, coeff, table = operands
     given = explicit_spec(streams)
+    # The rows' operands and the streams' cotangent `reduced` as the rows' types all are, on the map and
+    # placed back alike (`sharding.reduced_by`).
+    reduced = reduced_by(streams, scaled, coeff)
     streams, entries, _ = whole_rows(streams, axes, 2)
-    place = jax.sharding.PartitionSpec
+    place = functools.partial(jax.sharding.PartitionSpec, reduced=reduced)
     split = tuple(axis for entry in entries if entry
                   for axis in ((entry,) if isinstance(entry, str) else entry))
 
@@ -82,12 +94,13 @@ def _per_shard(reverse, operands, axes, gradient: bool) -> tuple[jax.Array, jax.
             return (dstreams,)
         return dstreams, jax.lax.psum(dtable, split) if split else dtable
 
-    rowed = place(*entries, None, None)
-    specs = (rowed, place(*entries, None), place(*entries), place())
-    dstreams, *summed = manual_map(local, specs, (rowed, place()) if gradient else (rowed,))(
+    rowed, whole = place(*entries, None, None), jax.sharding.PartitionSpec()
+    specs = (rowed, place(*entries, None), place(*entries), whole)
+    dstreams, *summed = manual_map(local, specs, (rowed, whole) if gradient else (rowed,))(
         streams, scaled, coeff, table)
     dtable = summed[0] if summed else None
-    return (dstreams if given is None else jax.sharding.reshard(dstreams, given)), dtable
+    return (dstreams if given is None else jax.sharding.reshard(dstreams, jax.sharding.NamedSharding(
+        given.mesh, given.spec.update(reduced=reduced)))), dtable
 
 
 def _reverse(streams, scaled, coeff, table, *, parts: int, width: int, out, walked: bool, gradient: bool,

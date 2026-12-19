@@ -37,7 +37,16 @@ from .precision import (
     spread,
     widened_reduction,
 )
-from .sharding import LogicalAxes, constrain, declared, explicit_spec, residual_axes, whole_along
+from .sharding import (
+    LogicalAxes,
+    constrain,
+    declared,
+    explicit_spec,
+    residual_axes,
+    spec_partitions,
+    sums_first,
+    whole_along,
+)
 
 
 class NormSite(enum.StrEnum):
@@ -140,6 +149,7 @@ def rms_normalized(x, scale, epsilon: float, dtype, scale_offset: bool, scale_af
                                  weight_first=weight_first)[1]
 
 
+@sums_first
 def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset: bool,
                           scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
                           axes=None, activation=None, weight_first: bool = False):
@@ -191,6 +201,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                 Realization(portable, launch=True))(*operands)
 
 
+@sums_first
 def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_offset: bool,
                              scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
                              axes=None, activation=None, weight_first: bool = False):
@@ -239,6 +250,7 @@ class Injected(NamedTuple):
     injection: jax.Array
 
 
+@sums_first
 def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str, *,
                          implementation: str = 'auto', axes=None, form: str = 'gate after'):
     """Qwen3-Next's gated norm (`Qwen3NextRMSNormGated`,
@@ -339,6 +351,7 @@ def cosine(a: jax.Array, b: jax.Array, eps: float = 1e-12) -> jax.Array:
     return jnp.sum(l2_normalized(a.astype(wide), eps) * l2_normalized(b.astype(wide), eps), axis=-1)
 
 
+@sums_first
 def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: LogicalAxes | None = None):
     """Normalize the last axis by its root mean square, with no learned weight.
 
@@ -904,8 +917,10 @@ def _cuts_groups(x, axis: int, groups: int) -> bool:
     """Whether an Explicit axis splits `x`'s heads (its dimension `axis`) at other than a boundary of its
     `groups`: a split the groups' reshape cannot place from its operand."""
     placed = explicit_spec(x)
-    return placed is not None and groups % math.prod(placed.mesh.shape[name]
-                                                     for name in mesh_axes(placed.spec[axis])) != 0
+    if placed is None:
+        return False
+    parts = spec_partitions(placed.spec, x.ndim)
+    return groups % math.prod(placed.mesh.shape[name] for name in mesh_axes(parts[axis])) != 0
 
 
 def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
