@@ -139,6 +139,8 @@ jobs:
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
       # rust/'s extension built once for every shard, kept by what it is made of (tools/rust_inputs.py
       # extension-digest); a commit that leaves those inputs alone restores it and builds nothing.
+      # Pre-helper commits without tools/rust_inputs.py emit no key and fall through to shards-plan's
+      # single build + artifact handoff rather than aborting unrelated gates.
       - &rust-key
         id: rust-key
         name: Compute canonical Rust extension cache key
@@ -146,11 +148,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          digest=$(python3 tools/rust_inputs.py extension-digest)
-          [ -n "$digest" ]
-          echo "key=rust-v2-${{ runner.os }}-$digest" >> "$GITHUB_OUTPUT"
+          if [ -e tools/rust_inputs.py ] || [ -L tools/rust_inputs.py ]; then
+            digest=$(python3 tools/rust_inputs.py extension-digest)
+            [ -n "$digest" ]
+            echo "key=rust-v2-${{ runner.os }}-$digest" >> "$GITHUB_OUTPUT"
+          fi
       - id: restore-rust
-        if: hashFiles('rust/**') != ''
+        if: steps.rust-key.outputs.key != ''
         uses: actions/cache/restore@v4
         # The one statement of the kept extension's path and key, which every reader and the save alias.
         with: &rust-artifacts
@@ -161,7 +165,7 @@ jobs:
         shell: bash
         run: sh tools/build_rust.sh
       - uses: actions/cache/save@v4
-        if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
+        if: steps.rust-key.outputs.key != '' && steps.restore-rust.outputs.cache-hit != 'true'
         with: *rust-artifacts
 
   lint-plan:
@@ -291,7 +295,7 @@ jobs:
       # gates' tools/build_rust.sh copies a key restored here and builds only one missing.
       - *rust-key
       - uses: actions/cache/restore@v4
-        if: matrix.shard.collects && hashFiles('rust/**') != ''
+        if: matrix.shard.collects && steps.rust-key.outputs.key != ''
         with: *rust-artifacts
       - id: pythons
         name: Choose the shard's Python
@@ -599,7 +603,7 @@ jobs:
       # a workflow artifact so 32 parallel shard runners never slam external sources or recompile 32x.
       - *rust-key
       - id: restore-rust
-        if: hashFiles('rust/**') != ''
+        if: steps.rust-key.outputs.key != ''
         uses: actions/cache/restore@v4
         with: *rust-artifacts
       - id: rust
@@ -679,7 +683,7 @@ jobs:
             fixtures-
       - *rust-key
       - uses: actions/cache/restore@v4
-        if: hashFiles('rust/**') != '' && needs.shards-plan.outputs.rust_artifact != 'true'
+        if: steps.rust-key.outputs.key != '' && needs.shards-plan.outputs.rust_artifact != 'true'
         with: *rust-artifacts
       - uses: actions/download-artifact@v4
         if: needs.shards-plan.outputs.rust_artifact == 'true'

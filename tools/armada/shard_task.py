@@ -309,8 +309,7 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
             outer_expired = True
             os.close(ctrl_w)
             ctrl_w = -1
-            if not _wait_exited_unreaped(proc.pid, timeout=REAP_GRACE_SECONDS + 5.0):
-                _kill_group(proc.pid)
+            _wait_exited_unreaped(proc.pid, timeout=REAP_GRACE_SECONDS + 5.0)
     finally:
         if ctrl_w >= 0:
             os.close(ctrl_w)

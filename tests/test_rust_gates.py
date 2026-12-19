@@ -306,6 +306,36 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
         assert rust_cache_steps, job_name
         for step in rust_cache_steps:
             assert step["with"]["key"] == "${{ steps.rust-key.outputs.key }}", (job_name, step)
+            assert "steps.rust-key.outputs.key != ''" in str(step.get("if", "")), (job_name, step)
+    # Execute the actual `rust-key` step script on (a) a modern checkout with `tools/rust_inputs.py`,
+    # (b) a pre-helper Rust-bearing checkout without `tools/rust_inputs.py` (must exit 0 with empty output
+    # so legacy pins still reach their gates and single-build artifact handoff), and (c) a broken helper
+    # (must fail closed).
+    key_script = next(
+        s for s in workflow["jobs"]["warm-cache"]["steps"] if s.get("id") == "rust-key"
+    )["run"].replace("${{ runner.os }}", "Linux")
+    gh_out = tmp_path / "gh-out-modern"
+    gh_out.write_text("")
+    subprocess.run(["bash", "-c", key_script], cwd=root, check=True,
+                   env={**os.environ, "GITHUB_OUTPUT": str(gh_out)})
+    expected_digest = gates.rust_inputs.extension_digest(root).hex()
+    assert gh_out.read_text().strip() == f"key=rust-v2-Linux-{expected_digest}"
+
+    legacy_root = tmp_path / "legacy-pre-helper"
+    laid(legacy_root, {"rust/Cargo.toml": "[workspace]\n", "tools/build_rust.sh": "#!/bin/sh\n"})
+    gh_out_legacy = tmp_path / "gh-out-legacy"
+    gh_out_legacy.write_text("")
+    subprocess.run(["bash", "-c", key_script], cwd=legacy_root, check=True,
+                   env={**os.environ, "GITHUB_OUTPUT": str(gh_out_legacy)})
+    assert gh_out_legacy.read_text() == ""
+
+    (legacy_root / "tools/rust_inputs.py").write_text("raise SystemExit('broken helper')\n")
+    gh_out_broken = tmp_path / "gh-out-broken"
+    gh_out_broken.write_text("")
+    broken = subprocess.run(["bash", "-c", key_script], cwd=legacy_root, capture_output=True, text=True,
+                            env={**os.environ, "GITHUB_OUTPUT": str(gh_out_broken)})
+    assert broken.returncode != 0 and gh_out_broken.read_text() == ""
+
     plan_job = workflow["jobs"]["shards-plan"]
     run_job = workflow["jobs"]["shards-run"]
     assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
