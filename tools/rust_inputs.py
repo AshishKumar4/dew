@@ -14,7 +14,7 @@ import hashlib
 import os
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 RUST_ROOT = "rust"
@@ -91,8 +91,11 @@ def extension_digest(root: Path = Path(".")) -> bytes:
 
 
 WORKFLOW_PATH = Path(".github/workflows/train-gha.yml")
+MANIFEST_PATH = Path("MANIFEST.in")
 _WORKFLOW_BEGIN = "# BEGIN rust_inputs.gha_extension_globs (sync via: python3 tools/rust_inputs.py sync-workflow)"
 _WORKFLOW_END = "# END rust_inputs.gha_extension_globs"
+_MANIFEST_BEGIN = "# BEGIN rust_inputs.EXTENSION_BUILD (sync via: python3 tools/rust_inputs.py sync-manifest)"
+_MANIFEST_END = "# END rust_inputs.EXTENSION_BUILD"
 
 
 def gha_extension_globs() -> tuple[str, ...]:
@@ -105,20 +108,40 @@ def gha_extension_globs() -> tuple[str, ...]:
     )
 
 
+def _replace_marked_block(text: str, begin_marker: str, end_marker: str, body: list[str]) -> str:
+    lines = text.splitlines(keepends=True)
+    begin = next((i for i, line in enumerate(lines) if line.strip() == begin_marker), None)
+    end = next((i for i, line in enumerate(lines) if line.strip() == end_marker), None)
+    if begin is None or end is None or end <= begin:
+        raise ValueError(f"missing {begin_marker!r} .. {end_marker!r} markers")
+    indent = lines[begin][: len(lines[begin]) - len(lines[begin].lstrip(" "))]
+    rendered = [f"{indent}{entry}\n" for entry in body]
+    return "".join((*lines[: begin + 1], *rendered, *lines[end:]))
+
+
 def render_workflow_paths(text: str) -> str:
     """Rewrite the generated extension trigger-path block in `.github/workflows/train-gha.yml` from
     `gha_extension_globs()`, preserving surrounding lines and indentation."""
-    lines = text.splitlines(keepends=True)
-    begin = next((i for i, line in enumerate(lines) if line.strip() == _WORKFLOW_BEGIN), None)
-    end = next((i for i, line in enumerate(lines) if line.strip() == _WORKFLOW_END), None)
-    if begin is None or end is None or end <= begin:
-        raise ValueError(f"missing {_WORKFLOW_BEGIN!r} .. {_WORKFLOW_END!r} markers")
-    indent = lines[begin][: len(lines[begin]) - len(lines[begin].lstrip(" "))]
-    rendered = [
-        f"{indent}- '{glob}'\n" if glob.startswith("!") else f"{indent}- {glob}\n"
-        for glob in gha_extension_globs()
+    entries = [f"- '{glob}'" if glob.startswith("!") else f"- {glob}" for glob in gha_extension_globs()]
+    return _replace_marked_block(text, _WORKFLOW_BEGIN, _WORKFLOW_END, entries)
+
+
+def render_manifest(text: str) -> str:
+    """Rewrite the generated Rust source-package block in `MANIFEST.in` from `EXTENSION_BUILD` and
+    `CARGO_EXCLUDED_SUBDIRS` (row 17987)."""
+    entries = [
+        f"graft {RUST_ROOT}",
+        *(f"prune {RUST_ROOT}/{sub}" for sub in CARGO_EXCLUDED_SUBDIRS),
+        "include " + " ".join((*CARGO_EXTRA_FILES, *EXTENSION_TOOL_FILES)),
     ]
-    return "".join((*lines[: begin + 1], *rendered, *lines[end:]))
+    return _replace_marked_block(text, _MANIFEST_BEGIN, _MANIFEST_END, entries)
+
+
+def _sync_file(target: Path, renderer: Callable[[str], str]) -> None:
+    current = target.read_text()
+    updated = renderer(current)
+    if updated != current:
+        target.write_text(updated)
 
 
 if __name__ == "__main__":
@@ -128,10 +151,8 @@ if __name__ == "__main__":
     elif cmd == "sync-except":
         print("\n".join(CARGO_EXCLUDED_SUBDIRS))
     elif cmd == "sync-workflow":
-        target = Path(sys.argv[2]) if len(sys.argv) > 2 else WORKFLOW_PATH
-        current = target.read_text()
-        updated = render_workflow_paths(current)
-        if updated != current:
-            target.write_text(updated)
+        _sync_file(Path(sys.argv[2]) if len(sys.argv) > 2 else WORKFLOW_PATH, render_workflow_paths)
+    elif cmd == "sync-manifest":
+        _sync_file(Path(sys.argv[2]) if len(sys.argv) > 2 else MANIFEST_PATH, render_manifest)
     else:
-        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|sync-workflow [path]>")
+        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|sync-workflow|sync-manifest [path]>")

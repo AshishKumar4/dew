@@ -599,31 +599,49 @@ jobs:
             fh.write(f"shard_ids={json.dumps(shard_ids, separators=(',', ':'))}\n")
             fh.write(f"expected={json.dumps(expected, separators=(',', ':'))}\n")
           PY
-      # On a cold rust/ key, build _rime.abi3.so ONCE here and hand the ~4 MB extension to every shard via
-      # a workflow artifact so 32 parallel shard runners never slam external sources or recompile 32x.
+      # Ensure _rime.abi3.so is built/verified ONCE here (warming from Actions cache when available) and
+      # always hand the verified extension to every shard via a workflow-owned artifact so cache eviction
+      # or best-effort mirror misses can never trigger 32 parallel Cargo builds (row 17986).
       - *rust-key
       - id: restore-rust
         if: steps.rust-key.outputs.key != ''
         uses: actions/cache/restore@v4
         with: *rust-artifacts
       - id: rust
-        name: Build rust/'s extension once on cache miss
+        name: Build or verify rust/'s extension once for all shards
         if: hashFiles('rust/**') != ''
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ steps.restore-rust.outputs.cache-hit }}" = "true" ]; then
-            echo "artifact=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          handoff="$RUNNER_TEMP/rust-handoff"
+          verify_ext() {
+            [ -s src/_rime.abi3.so ] && python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("_rime", "src/_rime.abi3.so"); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)'
+          }
+          rm -rf "$handoff"
+          mkdir -p "$handoff/prebuilt"
+          DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
+          if ! verify_ext; then
+            if [ "${{ steps.restore-rust.outputs.cache-hit }}" = "true" ]; then
+              rm -rf ~/.cache/dew/rust-artifacts src/_rime.abi3.so "$handoff"
+              mkdir -p "$handoff/prebuilt"
+              DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
+              verify_ext
+            else
+              exit 1
+            fi
           fi
-          sh tools/build_rust.sh
-          rm -rf ~/.cache/dew/rust-artifacts/.tmp
+          cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
+          if [ -z "$(find "$handoff/prebuilt" -type f -name '_rime.abi3.so' -size +0c)" ] && [ -d ~/.cache/dew/rust-artifacts ]; then
+            mkdir -p "$handoff/kept"
+            cp -a ~/.cache/dew/rust-artifacts/. "$handoff/kept/"
+            rm -rf "$handoff/kept/.tmp"
+          fi
           echo "artifact=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: steps.rust.outputs.artifact == 'true'
         with:
           name: rust-artifacts-${{ inputs.nonce }}
-          path: ~/.cache/dew/rust-artifacts
+          path: ${{ runner.temp }}/rust-handoff
           retention-days: 1
 
   shards-run:
@@ -681,15 +699,11 @@ jobs:
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
           restore-keys: |
             fixtures-
-      - *rust-key
-      - uses: actions/cache/restore@v4
-        if: steps.rust-key.outputs.key != '' && needs.shards-plan.outputs.rust_artifact != 'true'
-        with: *rust-artifacts
       - uses: actions/download-artifact@v4
         if: needs.shards-plan.outputs.rust_artifact == 'true'
         with:
           name: rust-artifacts-${{ inputs.nonce }}
-          path: ~/.cache/dew/rust-artifacts
+          path: ${{ runner.temp }}/rust-handoff
       - id: pythons
         name: Choose the shard's Pythons
         env:
@@ -719,6 +733,7 @@ jobs:
           INPUT_SHA: ${{ inputs.sha }}
           INPUT_SHARDS_JSON: ${{ inputs.shards_json }}
           SHARD_ID: ${{ matrix.shard_id }}
+          RUST_ARTIFACT: ${{ needs.shards-plan.outputs.rust_artifact }}
         shell: bash
         run: |
           set -uo pipefail
@@ -756,6 +771,66 @@ jobs:
           venv_links = {p.name: p.resolve(strict=True) for p in base_repo.glob(".venv*")}
           fetched_src = base_repo / "tests" / "fixtures" / "fetched"
           base_src_caches = sorted((base_repo / "src").rglob("__pycache__")) if (base_repo / "src").is_dir() else []
+          rust_handoff_so = None
+          rust_direct_ready = False
+          rust_legacy_env = {}
+          if os.environ.get("RUST_ARTIFACT") == "true":
+            handoff_dir = runner_tmp / "rust-handoff"
+            handoff_so = handoff_dir / "_rime.abi3.so"
+            if not (handoff_so.is_file() and handoff_so.stat().st_size > 0):
+              raise SystemExit(f"shards-run: missing verified Rust handoff artifact at {handoff_so}")
+            subprocess.run(
+              [
+                sys.executable, "-c",
+                "import importlib.util, sys; s = importlib.util.spec_from_file_location('_rime', sys.argv[1]); "
+                "assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)",
+                str(handoff_so),
+              ],
+              check=True,
+            )
+            rust_handoff_so = handoff_so
+            listed = subprocess.run(
+              ["git", "-C", str(base_repo), "ls-tree", input_sha, "--", "tools/armada/capabilities.json"],
+              check=True, capture_output=True, text=True,
+            ).stdout.splitlines()
+            if listed:
+              hdr, _, _ = listed[0].partition("\t")
+              mode, kind, oid = hdr.split()
+              if kind != "blob" or mode not in ("100644", "100755"):
+                raise SystemExit(f"shards-run: invalid tools/armada/capabilities.json mode {mode} {kind}")
+              try:
+                caps = json.loads(
+                  subprocess.run(
+                    ["git", "-C", str(base_repo), "cat-file", "blob", oid],
+                    check=True, capture_output=True,
+                  ).stdout.decode("utf-8")
+                )
+              except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                raise SystemExit(f"shards-run: invalid tools/armada/capabilities.json: {exc}") from exc
+              if not isinstance(caps, dict):
+                raise SystemExit("shards-run: tools/armada/capabilities.json must be a JSON object")
+              if "gang_rust_ready" in caps:
+                val = caps["gang_rust_ready"]
+                if type(val) is not int or val < 0:
+                  raise SystemExit(f"shards-run: invalid gang_rust_ready capability {val!r}")
+                rust_direct_ready = val == 1
+            if not rust_direct_ready:
+              no_cargo = runner_tmp / "no-shard-cargo"
+              no_cargo.write_text("cargo disabled in shard runners\n")
+              prebuilt_dir = handoff_dir / "prebuilt"
+              kept_dir = handoff_dir / "kept" if (handoff_dir / "kept").is_dir() else prebuilt_dir
+              # Historical home-cache pins (e.g. 16654b00924) read only $HOME/.cache/dew/rust-artifacts/<key>
+              # and ignore DEW_RUST_PREBUILT/DEW_RUST_KEPT: stage the exact planner handoff there too.
+              home_kept = Path.home() / ".cache" / "dew" / "rust-artifacts"
+              shutil.rmtree(home_kept, ignore_errors=True)
+              if kept_dir.is_dir():
+                shutil.copytree(kept_dir, home_kept)
+              rust_legacy_env = {
+                "DEW_RUST_PREBUILT": str(prebuilt_dir),
+                "DEW_RUST_KEPT": str(kept_dir),
+                "DEW_RUST_HOME": str(no_cargo),
+                "CARGO_TARGET_DIR": str(no_cargo),
+              }
           shard_artifact_bytes = 0
           shard_artifact_files = 0
           archived_any = False
@@ -780,6 +855,7 @@ jobs:
               "DEW_MAINLINE": task.get("main") or mainline,
               "TMPDIR": str(task_tmp),
               "ARMADA_ARTIFACTS": str(task_art),
+              **({"DEW_RUST_READY": "1"} if rust_direct_ready else rust_legacy_env),
             }
             cmd = [
               "python3",
@@ -819,6 +895,9 @@ jobs:
                 if cache_dir.is_dir():
                   rel_cache = cache_dir.relative_to(base_repo)
                   shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
+              if rust_direct_ready and rust_handoff_so is not None:
+                (task_tree / "src").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(rust_handoff_so, task_tree / "src" / "_rime.abi3.so")
               # The task in a session of its own, killed whole past its 1200 s, and reaped (wait4) for its CPU,
               # user and system, its descendants' it waited for among them, whatever holds its output open
               # (tools/armada/shard_task.py): every task states what it spent, as a fleet task does.
