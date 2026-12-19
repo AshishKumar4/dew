@@ -72,8 +72,8 @@ from ..sharding import (
     manual_map,
     on_shards,
     spec_partitions,
-    sums_taken,
     summed_to,
+    sums_taken,
     typed_mesh,
     whole_along,
 )
