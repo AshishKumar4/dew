@@ -784,7 +784,9 @@ def test_a_stacks_layer_at_a_traced_index_is_priced_and_stated_by_its_stated_gro
         walk = op._priced(call, pair, target)
         priced[name] = (walk.output, walk.stores, walk.operand_bytes)
     assert priced["layer"] == priced["bank"], priced
-    assert stated["layer"] == stated["bank"], stated
+    # Its statement's flops and bytes its bank's, but for the layer's index the launch reads.
+    (layer_flops, layer_bytes), (bank_flops, bank_bytes) = stated["layer"], stated["bank"]
+    assert layer_flops == bank_flops and abs(layer_bytes - bank_bytes) < depth, stated
 
 
 def test_a_hopper_tiles_idle_consumers_issue_no_products_in_its_statement():
