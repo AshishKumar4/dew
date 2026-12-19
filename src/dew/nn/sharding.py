@@ -1142,8 +1142,8 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
     the rows first, one its type places on no Explicit mesh among them (which `manual_map` would leave as it
     lies) and one of a single row the call's rows share broadcast to them; `whole` on every shard."""
     leaves = [leaf for leaf in jax.tree.leaves(operands) if isinstance(leaf, jax.Array)]
-    rows = next((placed.spec[0] for leaf in leaves
-                 if (placed := explicit_spec(leaf)) is not None and placed.spec[0] is not None), None)
+    rows = next((entry for leaf in leaves if (placed := explicit_spec(leaf)) is not None
+                 and (entry := placed.spec.partitions[0]) is not None), None)
     if rows is None:
         return local(*operands, *whole)
     spec, every = jax.sharding.PartitionSpec(rows), jax.sharding.PartitionSpec()
@@ -1303,6 +1303,89 @@ def holds_sum(x: jax.Array) -> bool:
     return _holds_sum(explicit_placement(jax.typeof(x)))
 
 
+def sums_taken[T](tree: T) -> T:
+    """`tree` with each array whose type holds partial sums still to take over a mesh axis (`unreduced`:
+    each device its own term) resharded to their sum, its placement otherwise its type's, as a nonlinear
+    operation reads it, which JAX refuses on partial sums; one whose type states a `reduced` axis (its whole
+    value on each device, its cotangent summed over the axis) and every other leaf as it is. A row kernel's
+    operands and its XLA program's take it alike (`activations._dispatched`, `norm_swiglu._per_shard`, row
+    17929)."""
+    summed: dict[int, jax.Array] = {}
+
+    def taken(leaf):
+        sharding = jax.typeof(leaf).sharding if isinstance(leaf, jax.Array) else None
+        if not isinstance(sharding, jax.sharding.NamedSharding) or not sharding.spec.unreduced:
+            return leaf
+        # One sum an operand however often the call passes it, which the call then finds one value.
+        if id(leaf) not in summed:
+            with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
+                summed[id(leaf)] = jax.sharding.reshard(leaf, sharding.spec.update(
+                    unreduced=frozenset(), unreduced_kind=None))
+        return summed[id(leaf)]
+
+    return jax.tree.map(taken, tree)
+
+
+def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
+    """A public row operation (a norm, a SwiGLU's dispatch, a mixed-source read) of its operands' sums where
+    they hold partial ones (`sums_taken`), taken at the boundary every implementation it chooses shares: its
+    kernel's map and its XLA program alike, which JAX's nonlinear arithmetic refuses partial sums in (row
+    17929's review: the XLA program of a norm was handed them past its kernel's map)."""
+    @functools.wraps(operation)
+    def summed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        args, kwargs = sums_taken((args, kwargs))
+        return operation(*args, **kwargs)
+
+    return summed
+
+
+def reductions_dropped[T](tree: T) -> T:
+    """`tree`'s arrays typed `reduced` retyped whole on every device as their values are, each array as
+    placed otherwise, so an operation of them beside replicated weights, tables or queries (a read's) runs
+    alike on every route it dispatches to: XLA's program refuses reduced operands beside replicated ones, and
+    its contractions of reduced operands give replicated results, so no route can keep the reduction through
+    them; each operand's cotangent summed over the axes as its type says at the retyping (`reshard`'s
+    transpose; row 17929's review)."""
+    retyped: dict[int, jax.Array] = {}
+
+    def dropped(leaf):
+        placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
+        if placed is None or not placed.spec.reduced:
+            return leaf
+        # One retyping an operand however often the call passes it (a read's partial source's state, its
+        # `state` too), so the read still finds them one value; on its own mesh, as a call outside any mesh
+        # context places it.
+        if id(leaf) not in retyped:
+            retyped[id(leaf)] = jax.sharding.reshard(leaf, jax.sharding.NamedSharding(
+                placed.mesh, placed.spec.update(reduced=frozenset())))
+        return retyped[id(leaf)]
+
+    return jax.tree.map(dropped, tree)
+
+
+def whole_first[**Arguments, Result](read: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
+    """A public read of rows (`mixed_sources.mixed_sources`, `adapter_inputs`,
+    `attention_residuals.anchored_departure`) of its operands' sums where they hold partial ones
+    (`sums_taken`) and whole on every device where typed `reduced` (`reductions_dropped`), the one placement
+    its walks' map and XLA's program both read (row 17929's review)."""
+    @functools.wraps(read)
+    def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        args, kwargs = reductions_dropped(sums_taken((args, kwargs)))
+        return read(*args, **kwargs)
+
+    return taken
+
+
+def reduced_by(*arrays) -> frozenset[str]:
+    """The mesh axes every one of `arrays` states `reduced` over (its whole value on each device, its
+    cotangent summed over them), none where one states none: the reduction a map over them keeps on the
+    operands and the outputs it places alike (`norm_swiglu._per_shard`, `mixed_sources.rows_per_shard`), as
+    XLA's elementwise program keeps it, so their cotangents are summed as the types say."""
+    sets = [placed.spec.reduced if (placed := explicit_placement(jax.typeof(array))) is not None
+            else frozenset() for array in arrays if isinstance(array, jax.Array)]
+    return frozenset.intersection(*sets) if sets else frozenset()
+
+
 def _holds_sum(placed: jax.sharding.NamedSharding | None) -> bool:
     return placed is not None and bool(placed.spec.reduced or placed.spec.unreduced)
 
@@ -1372,13 +1455,13 @@ def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:
     if ids_placed is None and table_placed is None:
         return jnp.take(table, index, axis=0)
     if ids_placed is not None:
-        mesh, lead = ids_placed.mesh, tuple(ids_placed.spec)
+        mesh, lead = ids_placed.mesh, ids_placed.spec.partitions
     else:
         assert table_placed is not None
         mesh, lead = table_placed.mesh, (None,) * ids.ndim
     used = spec_axes(jax.sharding.PartitionSpec(*lead))
     tail = (jax.sharding.PartitionSpec(*(None,) * (table.ndim - 1)) if table_placed is None
-            else kept_axes(jax.sharding.PartitionSpec(*tuple(table_placed.spec)[1:]),
+            else kept_axes(jax.sharding.PartitionSpec(*table_placed.spec.partitions[1:]),
                            lambda axis: axis not in used))
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*lead, *tail))
     return table.at[index].get(out_sharding=placed)

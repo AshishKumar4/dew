@@ -62,7 +62,7 @@ from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import residual_rmsnorm
 from .precision import at_least_fp32, computed_einsum
-from .sharding import constrained, declared, residual_axes
+from .sharding import constrained, declared, residual_axes, whole_first
 
 
 @dataclasses.dataclass(frozen=True)
@@ -773,6 +773,7 @@ def _read(read, values, parameters, **options):
     return read(values, *parameters, **options)
 
 
+@whole_first
 def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
                        valid: jax.Array | None = None, state: jax.Array | None = None) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources

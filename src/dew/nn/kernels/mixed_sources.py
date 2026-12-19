@@ -34,7 +34,15 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.norm_swiglu import DTYPES, whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import rms_statistics
-from dew.nn.sharding import automatic_axes, explicit_spec, manual_map, typed_mesh
+from dew.nn.sharding import (
+    automatic_axes,
+    explicit_spec,
+    manual_map,
+    reduced_by,
+    spec_partitions,
+    typed_mesh,
+    whole_first,
+)
 
 KINDS = ("anchored", "mixture")
 """The reads a call takes (`mixed_sources`' `kind`)."""
@@ -125,6 +133,7 @@ class _Operands(NamedTuple):
     valid: jax.Array | None
 
 
+@whole_first
 def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=None, valid=None,
                   norm_eps: float, scaled: bool, stream: bool = False, shifted: bool = False, axes=None,
                   interpret=None) -> tuple[jax.Array, ...]:
@@ -157,6 +166,7 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     return rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if walked else read(*operands)
 
 
+@whole_first
 def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=None, norm_eps: float,
                    scaled: bool, dtype, axes=None, interpret=None) -> tuple[jax.Array, jax.Array]:
     """An adapted read's operands of its adapters' products (row 17674: the departure's terms formed in their
@@ -492,7 +502,8 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     value a row a source (`[..., n]`, an adapted read's shares) as their rows are, its sources whole; never
     by an extent, which `n == D` would confuse: the one placement every read of a stream's rows takes. Its
     map on the context's mesh, else on the one its sources' type places them on (`sharding.typed_mesh`, row
-    17924)."""
+    17924), its rows and outputs `reduced` as its sources' types all are (`sharding.reduced_by`, row 17929;
+    its public reads take their operands whole first, `sharding.whole_first`)."""
     sources, at = operands[:2]
     leaf = _leaves(sources[0])[0]
     with typed_mesh(leaf):
@@ -505,14 +516,18 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
         weighed = place() if at.ndim == 1 else place(*(
             entry if extent == placed.shape[axis] else None
             for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
-        rows_of = place(*lead, None)
+        reduced = reduced_by(*_rowed(sources))
+        rows_of = place(*lead, None, reduced=reduced)
         tables = len(operands) - 2 - rowed
         mapped = manual_map(read, (rows_of, weighed, *(rows_of,) * rowed, *(place(),) * tables),
                             (rows_of,) * len(featured))((first, *sources[1:]), *operands[1:])
         if given is None:
             return mapped
-        valued = jax.sharding.NamedSharding(given.mesh, place(*given.spec[:-1], None))
-        return tuple(jax.sharding.reshard(each, given if features else valued)
+        # Placed back with the map's reduction, which the sources' Explicit placement does not state.
+        entries = spec_partitions(given.spec)
+        featured_as, valued = (jax.sharding.NamedSharding(given.mesh, place(*kept, reduced=reduced))
+                               for kept in (entries, (*entries[:-1], None)))
+        return tuple(jax.sharding.reshard(each, featured_as if features else valued)
                      for each, features in zip(mapped, featured, strict=True))
 
 

@@ -76,7 +76,7 @@ from dew.nn.joined import concatenated_dense, concatenates, mapped_with
 from .flops import projection_flops
 from .norms import Injected, RMSNorm
 from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul, rms_statistics
-from .sharding import RESIDUAL
+from .sharding import RESIDUAL, sums_first
 
 __all__ = ["HyperConnections"]
 
@@ -217,10 +217,12 @@ def sinkhorn(comb, iters: int, eps: float):
     return jax.lax.fori_loop(0, iters - 1, normalized, comb)
 
 
+@sums_first
 def softmax_sinkhorn(logits, iters: int, eps: float, *, axes=None):
     """Each row's softmax of `logits` `[..., H, H]` plus `eps`, normalised alternately `iters` times
     (`sinkhorn`): one launch a pass where the selector runs the fused kernel (`norm_swiglu.softmax_sinkhorn`,
-    each matrix's every step in registers), XLA's loop of fusions over the whole tensor otherwise. `axes`, the
+    each matrix's every step in registers), XLA's loop of fusions over the whole tensor otherwise, of the
+    logits' sums where they hold a contraction's partial ones (`sharding.sums_first`). `axes`, the
     logits' logical axes, their tokens' and each matrix's whole (`(..., None, None)`), place the kernel on a
     mesh of automatic axes, as the selector asks and the launch runs on each shard."""
     from .kernels import norm_swiglu
