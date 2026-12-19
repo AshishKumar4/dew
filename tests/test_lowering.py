@@ -923,6 +923,146 @@ def test_a_packed_batchs_coordinates_in_a_step_over_an_explicit_sequence_split_a
             segments, valid, prefix, roles=roles, assistant=2, xp=np), err_msg=str(prefix))
 
 
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("mask", ["gapped, split alike", "gapped, whole along its row", "right padded"])
+def test_a_held_convolution_over_an_explicit_sequence_split_is_its_whole_rows_laid_as_they_lie(mask):
+    """A causal convolution of rows behind a held history (`held_conv1d`): rows whose real tokens hold gaps
+    (their real tokens gathered to the front by their order, `dew.layout.valid_order`, and back by their
+    rank), their mask split as the tokens are or whole along its row, or rows whose real tokens come first
+    (`right_padded`, convolved as they stand), in a step whose rows an Explicit data axis splits and whose
+    tokens an Explicit sequence axis splits: its outputs, the history it leaves and its inputs' gradient are
+    the unsplit call's, its outputs laid as its inputs lie (row 17787: the order sorted a split row, a row
+    gathered back from its whole convolution came back unsplit, and a right-padded row's history was read
+    off a split stream)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.linear import held_conv1d
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(4, 32, 8)).astype(np.float32)
+    kernel = rng.normal(size=(8, 4)).astype(np.float32)
+    places = np.arange(32)
+    padded = mask == "right padded"
+    valid = (places[None, :] < np.array([32, 28, 20, 9])[:, None] if padded else
+             np.stack([~np.isin(places, [3, 4, 17, 30])] * 2 + [~np.isin(places, [8, 9, 10, 11, 12])] * 2))
+
+    def convolved(x, valid):
+        def loss(x):
+            return jnp.sum(held_conv1d(x, jnp.asarray(kernel), valid, right_padded=padded)[0] ** 2)
+
+        out, history = held_conv1d(x, jnp.asarray(kernel), valid, right_padded=padded)
+        return out, history, jax.grad(loss)(x)
+
+    whole = jax.jit(convolved)(x, valid)
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    split = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    rows = NamedSharding(mesh, PartitionSpec("data", None))
+    masked = rows if mask == "gapped, whole along its row" else split
+    with jax.set_mesh(mesh):
+        taken = jax.jit(convolved)(jax.device_put(x, split), jax.device_put(valid, masked))
+    for name, one, other in zip(("outputs", "history", "gradient"), taken, whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
+    assert taken[0].sharding.spec == PartitionSpec("data", "sequence", None), taken[0].sharding
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("split", ["every operand", "its layout beside whole activations",
+                                   "its fork table alone"])
+@pytest.mark.parametrize("mask", ["gapped", "right padded"])
+def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_laid_as_they_lie(mask, split):
+    """A causal convolution over documents one continues another of (`forked_conv`, `dew.layout.Forks`),
+    rows whose real tokens hold gaps (gathered to the front by their order and back by their rank) or come
+    first (`right_padded`, convolved as they stand), in a step whose Explicit data and sequence axes split
+    its activations and its layout by rows and tokens, its layout alone beside whole activations, or its
+    fork table alone along its documents: its outputs and its inputs' gradient are the unsplit call's, within
+    the bound two fp32 sums of their products differ by, its outputs laid as its inputs lie (row 17787's
+    review: a right-padded fork padded its split row, and a layout or fork table split beside whole
+    activations was read as unsplit)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.layout import Coordinates, Forks
+    from dew.nn.linear import forked_conv
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(4, 32, 8)).astype(np.float32)
+    kernel = jnp.asarray(rng.normal(size=(8, 4)).astype(np.float32))
+    places = np.broadcast_to(np.arange(32), (4, 32))
+    padded = mask == "right padded"
+    segments = (np.where(places < 12, 1, np.where(places < 24, 2, 0)) if padded
+                else np.where(places < 16, 1, 2)).astype(np.int32)
+    valid = segments > 0 if padded else ~np.isin(places, [3, 4, 20, 27])
+    parents = np.asarray([[0, 1]] * 4, np.int32)
+    depth, held = Forks.depth_of(parents), Forks.held_of(parents)
+
+    def convolved(x, weights, segments, valid, parents):
+        laid = Coordinates(segments=segments, valid=valid, forks=Forks(parents, depth=depth, held=held),
+                           max_segments=2, right_padded=padded)
+
+        def conv(taps, x):
+            return forked_conv(x, taps, laid, activation=False)
+
+        def weighed(taps, weights):
+            return jax.grad(lambda x: jnp.sum(conv(taps, x) * weights))(x)
+
+        # Linear taps: each output and each input's gradient one sum of products, their magnitudes the same
+        # sums' of the products' absolute values (`assert_fp32_reduction_bound`).
+        return (conv(kernel, x), conv(jnp.abs(kernel), jnp.abs(x)), weighed(kernel, weights),
+                weighed(jnp.abs(kernel), jnp.abs(weights)))
+
+    weights = rng.normal(size=x.shape).astype(np.float32)
+    whole = jax.jit(convolved)(x, weights, segments, valid, parents)
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    rows, apart = NamedSharding(mesh, PartitionSpec("data", "sequence")), NamedSharding(mesh, PartitionSpec())
+    table = NamedSharding(mesh, PartitionSpec(None, "sequence"))
+    laid = {"every operand": (rows, rows, apart), "its layout beside whole activations": (apart, rows, apart),
+            "its fork table alone": (apart, apart, table)}[split]
+    with jax.set_mesh(mesh):
+        given = jax.device_put(x, laid[0])
+        fields = (jax.device_put(field, laid[1]) for field in (segments, valid))
+        taken = jax.jit(convolved)(given, jax.device_put(weights, laid[0]), *fields,
+                                   jax.device_put(parents, laid[2]))
+    # The partitioner sums the products in its own order: within two fp32 reductions' bound, an output of its
+    # taps, an input's gradient of its own document's taps and its child's history's.
+    taps = kernel.shape[1]
+    assert_fp32_reduction_bound(taken[0], whole[0], whole[1], terms=taps)
+    assert_fp32_reduction_bound(taken[2], whole[2], whole[3], terms=2 * taps)
+    assert taken[0].sharding.is_equivalent_to(given.sharding, 3), (taken[0].sharding, given.sharding)
+
+
+@pytest.mark.mesh(devices=4)
+def test_an_engram_lookback_of_gapped_rows_over_an_explicit_sequence_split_is_their_whole_rows():
+    """Engram's look-back over rows whose real tokens hold gaps, its positions one `[S]` vector the rows
+    share (a cached call's `Coordinates.positions`), in a step whose rows an Explicit data axis splits and
+    whose tokens an Explicit sequence axis splits: each token's ids, which of them are blocked, and the
+    history it leaves are the unsplit call's, its ids laid as its tokens lie (row 17787's review: the shared
+    vector was read along a second axis it has none of)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.engram import _lookback
+
+    rng = np.random.default_rng(0)
+    compressed = rng.integers(0, 50, size=(4, 32)).astype(np.int32)
+    places = np.arange(32)
+    valid = np.stack([~np.isin(places, [3, 4, 17, 30])] * 2 + [~np.isin(places, [8, 9, 10, 11, 12])] * 2)
+
+    def looked(compressed, valid, positions):
+        return _lookback(compressed, valid, positions, 3)
+
+    whole = jax.jit(looked)(compressed, valid, places.astype(np.int32))
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    split = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    with jax.set_mesh(mesh):
+        shared = jax.device_put(places.astype(np.int32), NamedSharding(mesh, PartitionSpec("sequence")))
+        taken = jax.jit(looked)(jax.device_put(compressed, split), jax.device_put(valid, split), shared)
+    for name, one, other in zip(("ids", "blocked", "history"), taken, whole, strict=True):
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
+    assert taken[0].sharding.spec == PartitionSpec("data", "sequence", None), taken[0].sharding
+
+
 def _topology_trainer(topology: str, checkpoints=None):
     """A tiny Llama's language-model trainer over the TPU `topology`'s compile-only devices
     (`compile_only_tpus`), its state sharded whole over them."""

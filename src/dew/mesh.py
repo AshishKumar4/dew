@@ -199,18 +199,24 @@ def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
     return sharding if explicit else None
 
 
-def inferred_like[**Given, Out](function: Callable[Given, Out], like: jax.Array) -> Callable[Given, Out]:
+def inferred_like[**Given, Out](function: Callable[Given, Out], like: jax.Array,
+                                *among: jax.Array | None) -> Callable[Given, Out]:
     """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
     results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
-    `like` (a gathered loop's passes, `dew.nn.backbones.looping`); `function` itself otherwise. A
+    `like` or any operand of it named `among` (a gathered loop's passes, `dew.nn.backbones.looping`; a
+    call's layout beside its activations, `dew.nn.linear.forked_conv`); `function` itself otherwise. A
     derivation of per-token tables from a call's token ids (`dew.layout.Forks`) reads tables of the row's
     documents beside the split ids, which no scatter, gather or selection of it could place."""
-    placed = explicit_placement(jax.typeof(like))
-    if placed is None or not spec_axes(placed.spec) & set(placed.mesh.explicit_axes):
+    placements = [explicit_placement(jax.typeof(operand))
+                  for operand in (like, *among) if operand is not None]
+    split = [placed for placed in placements
+             if placed is not None and spec_axes(placed.spec) & set(placed.mesh.explicit_axes)]
+    if not split:
         return function
-    # One spec for every result, its dimensions past `like`'s whole.
-    lead = (*placed.spec.partitions, *(None,) * like.ndim)[:like.ndim]
-    return jax.sharding.auto_axes(axes=placed.mesh.explicit_axes,
+    # One spec for every result, its dimensions past `like`'s whole (`like` whole: every one of them).
+    placed = placements[0]
+    lead = (*(() if placed is None else placed.spec.partitions), *(None,) * like.ndim)[:like.ndim]
+    return jax.sharding.auto_axes(axes=split[0].mesh.explicit_axes,
                                   out_sharding=jax.sharding.PartitionSpec(*lead))(function)
 
 
