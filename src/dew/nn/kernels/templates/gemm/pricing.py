@@ -175,7 +175,7 @@ class Walk:
                target: targets.GpuTarget | None = None,
                partial_bytes: float | None = None, serial: float = 0.0,
                tail: tail_of.Quote | None = None, finishing: float = 0.0,
-               awaited: float = 0.0) -> "SplitWalk | None":
+               awaited: tuple[float, int | None] = (0.0, None)) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -187,7 +187,8 @@ class Walk:
         its launch takes one (`dense_tail`), whose saving its walk deducts (`SplitWalk.saved`); `finishing`,
         the seconds its epilogue's own work takes over the whole output at its device's rates (a fused loss's
         reduction of every logit), which its consumers issue tile by tile (`SplitWalk.finished`); `awaited`,
-        the seconds each tile's consumer waits on its epilogue side tiles' copies past its products."""
+        the seconds a tile's consumer waits on its epilogue side tiles' copies past its products and the
+        tiles of a program that wait so, every one where None (`side_awaits`)."""
         output = self.tiles.cluster * self.routed
         if step_seconds is None or bandwidth is None or output == 0:
             return None
@@ -199,7 +200,7 @@ class Walk:
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
                          itemsizes, self.routed_steps if uniform_depth else 0, serial / step_seconds,
                          0.0 if tail is None else tail.saved, finishing / step_seconds, self.read_out_issue,
-                         self.tiles.warpgroups, awaited / step_seconds)
+                         self.tiles.warpgroups, awaited[0] / step_seconds, awaited[1])
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -260,6 +261,36 @@ def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, d
     routed_steps = -(-called // max(groups, 1) // tiles.block_k)
     return Walk(tiles, grid, grid[0] * grid[1], steps, sets, routed_steps, sets, bounded=bounded,
                 turns=walk_turns(tiles, family), read_out_issue=family.read_out_issue)
+
+
+def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
+                tail: tail_of.Tail | None = None) -> tuple[float, int | None]:
+    """The seconds a consumer's tile waits on its epilogue side tiles' copies past its products and the tiles
+    of a program that wait so (`SplitWalk.awaited`, `awaited_tiles`), `sides` each side operand's axes and
+    dtype, staged at its `part` of a tile at its read-out's `read` columns (`allocations.side_shapes`): each
+    staged piece of every side copied and awaited in turn, at the target's measured seconds of a copy and of
+    its bytes (`copy_latency`), on every tile where they are copied as it finishes (staged a read-out chunk
+    at a time), else on the tiles of its balanced `tail` that several programs walk, which the one combining
+    them loads as it finishes (`allocations.copied_early`), one each a program at most as its partitions
+    spread them; none where the target measures no copy. A B300's gated read beside its four streams, which
+    tcgen05's epilogue loaded only once the products were done, took its one-program tile half again as long
+    as its price, its copies' wait the cause (row 17645)."""
+    from dew.nn.kernels.templates.gemm import allocations
+
+    if not sides or target.copy_latency is None:
+        return 0.0, None
+    staged, shapes = allocations.side_shapes(family, part, read, tuple(side_axes for side_axes, _ in sides))
+    fixed, per_byte = target.copy_latency
+    moved = sum(math.prod(shape) * jnp.dtype(dtype).itemsize
+                for shape, (_, dtype) in zip(shapes, sides, strict=True))
+    seconds = -(-part[1] // staged) * (fixed + per_byte * moved)
+    if not allocations.copied_early(family, whole=staged >= part[1]):
+        return seconds, None
+    if tail is None:
+        return 0.0, None
+    # A tail tile several programs walk: one an interior bound of their ranges falls within, off its edges.
+    shared = {int(bound) // tail.steps for bound in tail.bounds()[1:-1] if bound % tail.steps}
+    return seconds, -(-len(shared) // tail.partitions)
 
 
 class Decoded(NamedTuple):
@@ -975,8 +1006,11 @@ class SplitWalk:
     consumers: int = 1
     """The consumer warpgroups of each of its programs (`Tiles.warpgroups`)."""
     awaited: float = 0.0
-    """The steps each tile's consumer waits on its epilogue side tiles' copies past its products, which they
-    run after (`grouped_mosaic._Mosaic._side_awaits`), in turn with its other tiles' on its program."""
+    """The steps a tile's consumer waits on its epilogue side tiles' copies past its products, which they
+    run after (`side_awaits`), in turn with its other tiles' on its program."""
+    awaited_tiles: int | None = None
+    """The tiles of a program's walk that wait so (`side_awaits`: a balanced tail's tiles it combines), every
+    one where None."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1028,7 +1062,8 @@ class SplitWalk:
         held = self.wave // self.multiprocessors
         resident = held if self.target is None else unit_cost.sharing(self.output, held, self.target)
         share = self.finishing * self.multiprocessors * tiles / self.output
-        return share * max(1.0, self.issue / (resident * self.consumers)) + tiles / resident * self.awaited
+        waiting = tiles if self.awaited_tiles is None else min(tiles, self.awaited_tiles)
+        return share * max(1.0, self.issue / (resident * self.consumers)) + waiting / resident * self.awaited
 
     def seconds(self, splits: int) -> float:
         """The call's time at `splits` slices a tile: its busiest program's walk, its epilogue's store of the

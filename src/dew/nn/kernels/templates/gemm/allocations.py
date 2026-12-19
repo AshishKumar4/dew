@@ -339,12 +339,13 @@ def side_shapes(family: mosaic.Family, part: tuple[int, int], read: int | None, 
         {'rows': part[0], 'columns': staged}, side_axes)) for side_axes in axes_of)
 
 
-def copied_early(family: mosaic.Family, *, whole: bool, tailed: bool) -> bool:
+def copied_early(family: mosaic.Family, *, whole: bool) -> bool:
     """Whether a tile's epilogue side tiles are copied under its products (`mosaic_gpu._SideAwaits.early`):
-    staged whole (`whole`), no balanced tail (whose fix-up may trace a finish twice, loading its own), and
-    a role that finishes the tile issuing them before it awaits the products: tcgen05's epilogue at any
-    turns, a family whose consumers issue their own products at one accumulator turn."""
-    return whole and not tailed and (not family.issues_in_consumers or family.turns == 1)
+    staged whole (`whole`), in a role that finishes the tile issuing them before it awaits the products:
+    tcgen05's epilogue at any turns, a family whose consumers issue their own products at one accumulator
+    turn. A balanced tail's tile more than one program walks (`tail.Tail.segment`'s walkers) is the
+    exception, whichever program combines it loading its own as it finishes (`_SideAwaits.awaited`)."""
+    return whole and (not family.issues_in_consumers or family.turns == 1)
 
 
 def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dtype,

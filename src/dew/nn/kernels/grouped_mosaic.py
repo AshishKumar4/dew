@@ -100,6 +100,16 @@ def _rows_bytes(ba) -> int:
         jnp.dtype(side.dtype).itemsize for side, side_axes in sides if len(held_axes(side_axes)) > 1)
 
 
+def _epilogue_sides(ba) -> tuple:
+    """Each of a launch's epilogue side operands' axes and dtype (`pricing.side_awaits`'), none where it runs
+    no epilogue."""
+    hooks = ba.arguments['hooks']
+    if hooks.epilogue is None:
+        return ()
+    return tuple((side_axes, side.dtype) for side, side_axes in zip(
+        ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes, strict=True))
+
+
 def _stored_bytes(ba, rows: int, width: int) -> float:
     """The bytes a product's epilogue moves an element of its `rows` x `width` output
     (`pricing.Walk.priced`'s `stored`): its outputs' as stored (`quantized.output_bytes`), and its epilogue
@@ -1886,30 +1896,10 @@ class MosaicGmm(_Mosaic):
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
                            tail=tail, finishing=finishing,
-                           awaited=self._side_awaits(ba, unswapped, family, target, tailed=tail is not None))
-
-    def _side_awaits(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, *, tailed: bool) -> float:
-        """The seconds a consumer's tile waits on its epilogue side tiles' copies past its products
-        (`SplitWalk.awaited`): none where they are copied under its products (`allocations.copied_early`),
-        else each staged piece of every side (`allocations.side_shapes`: a read-out chunk's columns, or the
-        tile's) copied and awaited in turn as it finishes, at the target's measured seconds of a copy and of
-        its bytes (`copy_latency`); none where the target measures none. A B300's gated read beside its four
-        streams, which tcgen05's epilogue loaded only once the products were done, took its one-program tile
-        half again as long as its price, its copies' wait the cause (row 17645)."""
-        from .templates.gemm import allocations, pricing
-
-        hooks, sides = ba.arguments['hooks'], ba.arguments.get('epilogue_operands', ())
-        if not sides or hooks.epilogue is None or target.copy_latency is None:
-            return 0.0
-        part = (tile.share, pricing.tile_columns(tile, family))
-        read = self._read(ba, tile, family)
-        staged, shapes = allocations.side_shapes(family, part, read, hooks.epilogue_axes)
-        if allocations.copied_early(family, whole=staged >= part[1], tailed=tailed):
-            return 0.0
-        fixed, per_byte = target.copy_latency
-        moved = sum(math.prod(shape) * jnp.dtype(side.dtype).itemsize
-                    for shape, side in zip(shapes, sides, strict=True))
-        return -(-part[1] // staged) * (fixed + per_byte * moved)
+                           awaited=pricing.side_awaits(
+                               family, (unswapped.share, pricing.tile_columns(unswapped, family)),
+                               self._read(ba, unswapped, family), _epilogue_sides(ba), target,
+                               tail=None if tail is None else tail.tail))
 
     def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
                       outputs: int) -> tuple[float, float]:
