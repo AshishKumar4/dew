@@ -13,7 +13,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 17949]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17525, 17827, 17914, 17915, 17916, 17947]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17525, 17827, 17914, 17915, 17947]
 - P0 findings. [16706]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
@@ -69,7 +69,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [16709]
 - RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [17804]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17809, 17951, 17957]
+- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17809, 17957]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
@@ -77,7 +77,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 17943, 17952, 17984]
-- algebra.md and the engine agree. [17929]
 - Test-time training: continual levels and adaptation. [17967]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - One token layout, and every layout and placement trains and serves. [1903, 14631, 17955]
