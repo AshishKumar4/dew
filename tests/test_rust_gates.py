@@ -317,28 +317,38 @@ def _assert_shards_workflow_wiring(workflow: dict) -> str:
 
 def _assert_shards_plan_aborts(
     plan_script: str, repo: Path, tmp_path: Path, plan_env: dict[str, str],
-    cargo_log: Path, real_entry: Path, real_receipt: Path, stale_dir: Path,
+    cargo_log: Path, real_entry: Path, real_receipt: Path, real_so: Path, stale_dir: Path,
 ) -> None:
-    """Verify `shards-plan` failure modes: verified receipt match aborts on loader error without rebuilding,
-    same-key 0-byte warm entry overwritten by fresh bad build exits after 1 build without retrying, and
-    producer failure aborts immediately without emitting `artifact=true`."""
-    import hashlib
-
-    # Verified cached bytes matching publisher receipt fail to load -> 0 rebuilds, both entries preserved.
-    real_entry.write_bytes(b"verified-unimportable")
-    real_receipt.write_text(hashlib.sha256(b"verified-unimportable").hexdigest() + "\n")
-    (repo / "src/_rime.abi3.so").unlink()
+    """Verify `shards-plan` failure modes: untouched publisher-verified binary failing to load aborts with
+    zero rebuilds, same-key 0-byte warm entry overwritten by fresh bad build exits after 1 build without
+    retrying, and producer failure aborts immediately without emitting `artifact=true`."""
+    # Untouched warm-cache binary + receipt failing import (runner loader error) -> 0 rebuilds, cache kept.
+    broken_bin = tmp_path / "broken-loader-bin"
+    broken_bin.mkdir()
+    py_wrap = broken_bin / "python3"
+    py_wrap.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *importlib.util*) echo "simulated runner loader error" >&2; exit 1 ;;\n'
+        f'  *) exec {sys.executable!r} "$@" ;;\n'
+        "esac\n",
+    )
+    py_wrap.chmod(0o755)
+    (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
     loader_out, loader_tmp = tmp_path / "plan-gh-out-loader", tmp_path / "runner-tmp-loader"
     loader_out.write_text("")
     loader_tmp.mkdir()
     cargo_log.write_text("")
     loader_fail = subprocess.run(
         ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
-        env={**plan_env, "RUNNER_TEMP": str(loader_tmp), "GITHUB_OUTPUT": str(loader_out)},
+        env={
+            **plan_env, "PATH": f"{broken_bin}:{plan_env['PATH']}",
+            "RUNNER_TEMP": str(loader_tmp), "GITHUB_OUTPUT": str(loader_out),
+        },
     )
     assert loader_fail.returncode != 0 and loader_out.read_text() == ""
     assert cargo_log.read_text() == ""
-    assert real_entry.read_bytes() == b"verified-unimportable"
+    assert real_entry.read_bytes() == real_so.read_bytes() and real_receipt.is_file()
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
     # Same-key 0-byte warm entry overwritten by fresh bad build -> 1 build only (zero retry).
@@ -422,6 +432,8 @@ def _assert_shards_plan_handoff(
         "HOME": str(plan_home), "PATH": f"{py_bin}:{os.environ['PATH']}",
         "RUNNER_TEMP": str(runner_tmp), "GITHUB_OUTPUT": str(gh_out), "CARGO_LOG": str(cargo_log),
     }
+    import hashlib
+
     warm_script = next(
         s for s in workflow["jobs"]["warm-cache"]["steps"] if s.get("name") == "Build rust/'s extension"
     )["run"]
@@ -429,12 +441,18 @@ def _assert_shards_plan_handoff(
     real_key = next((plan_home / ".cache/dew/rust-artifacts").glob("*/_rime.abi3.so")).parent.name
     real_entry = plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so"
     real_receipt = real_entry.with_name("_rime.abi3.so.sha256")
-    assert real_receipt.is_file() and len(real_receipt.read_text().strip()) == 64
+    expected_so_sha = hashlib.sha256(real_so.read_bytes()).hexdigest()
+    assert real_entry.read_bytes() == real_so.read_bytes()
+    assert real_receipt.read_text().strip() == expected_so_sha
     stale_dir = plan_home / ".cache/dew/rust-artifacts" / ("f" * 32)
     stale_dir.mkdir(parents=True)
     (stale_dir / "_rime.abi3.so").write_bytes(b"stale-entry")
+    _assert_shards_plan_aborts(
+        plan_script, repo, tmp_path, plan_env, cargo_log, real_entry, real_receipt, real_so, stale_dir,
+    )
+    # Restore corrupt warm bytes mismatching the real publisher receipt -> rebuilds once, keeps `stale_dir`.
     real_entry.write_bytes(b"corrupt-cache")
-    (repo / "src/_rime.abi3.so").unlink()
+    (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
     cargo_log.write_text("")
     subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
     assert "artifact=true" in gh_out.read_text().splitlines()
@@ -442,10 +460,6 @@ def _assert_shards_plan_handoff(
     assert [p.name for p in (runner_tmp / "rust-handoff/prebuilt").iterdir()] == [real_key]
     assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
-
-    _assert_shards_plan_aborts(
-        plan_script, repo, tmp_path, plan_env, cargo_log, real_entry, real_receipt, stale_dir,
-    )
     return repo, runner_tmp, cargo_log, plan_env, plan_script, orig_toolchain, real_key
 
 
