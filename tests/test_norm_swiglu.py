@@ -874,6 +874,30 @@ def test_a_sinkhorn_and_a_lanes_blend_of_partial_sums_are_their_sums():
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_reads_operand_passed_twice_reaches_it_as_one_value():
+    """A public read's ingress (`sharding.whole_first`) of one operand passed twice, each device's partial
+    sums or their sums typed `reduced` (`_contracted`'s forms): the read finds both one value, as its caller
+    passed them (`attention_residuals.anchored_departure`'s partial source's state and its `state`, which
+    its fused shift reads as one), where each was summed or retyped apart and the read lost its fused
+    shift (row 17929's review)."""
+    from dew.nn.sharding import whole_first
+
+    mesh, (x, w) = _split_products(jnp.float32, values=True)
+    found = []
+
+    @whole_first
+    def read(state, *, again):
+        found.append(state is again)
+        return state
+
+    with jax.set_mesh(mesh):
+        for form in ("unreduced", "reduced"):
+            jax.eval_shape(lambda x, w, form=form: read(state := _contracted("tk,kd->td", form, x, w[:, 0]),
+                                                         again=state), x, w)
+    assert found == [True, True], found
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_mixed_reads_reduced_sources_beside_replicated_queries_read_alike_on_both_routes():
     """A mixture read (`mixed_sources.mixed_sources`) of sources typed `reduced` over the data axis

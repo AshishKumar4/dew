@@ -1295,13 +1295,18 @@ def sums_taken[T](tree: T) -> T:
     value on each device, its cotangent summed over the axis) and every other leaf as it is. A row kernel's
     operands and its XLA program's take it alike (`activations._dispatched`, `norm_swiglu._per_shard`, row
     17929)."""
+    summed: dict[int, jax.Array] = {}
+
     def taken(leaf):
         sharding = jax.typeof(leaf).sharding if isinstance(leaf, jax.Array) else None
         if not isinstance(sharding, jax.sharding.NamedSharding) or not sharding.spec.unreduced:
             return leaf
-        with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
-            return jax.sharding.reshard(leaf, sharding.spec.update(unreduced=frozenset(),
-                                                                    unreduced_kind=None))
+        # One sum an operand however often the call passes it, which the call then finds one value.
+        if id(leaf) not in summed:
+            with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
+                summed[id(leaf)] = jax.sharding.reshard(leaf, sharding.spec.update(
+                    unreduced=frozenset(), unreduced_kind=None))
+        return summed[id(leaf)]
 
     return jax.tree.map(taken, tree)
 
@@ -1326,13 +1331,19 @@ def reductions_dropped[T](tree: T) -> T:
     its contractions of reduced operands give replicated results, so no route can keep the reduction through
     them; each operand's cotangent summed over the axes as its type says at the retyping (`reshard`'s
     transpose; row 17929's review)."""
+    retyped: dict[int, jax.Array] = {}
+
     def dropped(leaf):
         placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
         if placed is None or not placed.spec.reduced:
             return leaf
-        # On its own mesh, as a call outside any mesh context places it.
-        return jax.sharding.reshard(leaf, jax.sharding.NamedSharding(
-            placed.mesh, placed.spec.update(reduced=frozenset())))
+        # One retyping an operand however often the call passes it (a read's partial source's state, its
+        # `state` too), so the read still finds them one value; on its own mesh, as a call outside any mesh
+        # context places it.
+        if id(leaf) not in retyped:
+            retyped[id(leaf)] = jax.sharding.reshard(leaf, jax.sharding.NamedSharding(
+                placed.mesh, placed.spec.update(reduced=frozenset())))
+        return retyped[id(leaf)]
 
     return jax.tree.map(dropped, tree)
 
