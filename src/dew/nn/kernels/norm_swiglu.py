@@ -370,22 +370,24 @@ def shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
 
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
     """`(in_spec, out_spec)` for `packed_swiglu` (`[..., 2, H]` -> `[..., H]`) on a split mesh from
-    `gate_up`'s explicit sharding or logical `axes` (`shard_spec`), or None if unplaced, rank < 2, or an
-    Explicit axis splits the pair axis `-2` (row 822): a caller of the kernel's own whose pair a mesh axis
-    splits, as the gated product makes it whole before either product reads it
-    (`dew.nn.sharding.whole_along`, row 12224). Logical axes never split the pair: `packed_axes` names none
-    there."""
+    `gate_up`'s explicit sharding or logical `axes` (`shard_spec`), each dimension's Explicit axes and the
+    Auto ones `axes` name together as an unpacked SwiGLU's are (`whole_rows` of no whole dimension: a
+    logical spec naming its features' Auto axis alone gathered the batch its type splits, row 17935), or
+    None if unplaced, rank < 2, or an Explicit axis splits the pair axis `-2` (row 822): a caller of the
+    kernel's own whose pair a mesh axis splits, as the gated product makes it whole before either product
+    reads it (`dew.nn.sharding.whole_along`, row 12224). Logical axes never split the pair: `packed_axes`
+    names none there."""
     if gate_up.ndim < 2 or holds_sum(gate_up):
         return None
     placed = explicit_spec(gate_up)
     if placed is not None and spec_partitions(placed.spec, gate_up.ndim)[-2] is not None:
         return None
     packed_axes = _parted_axes(axes)
-    in_spec = shard_spec(packed_axes, gate_up)
-    if in_spec is None:
+    if shard_spec(packed_axes, gate_up) is None:
         return None
-    entries = spec_partitions(in_spec, gate_up.ndim)
-    return in_spec, jax.sharding.PartitionSpec(*entries[:-2], entries[-1])
+    _, entries, _ = whole_rows(gate_up, packed_axes, 0)
+    return (jax.sharding.PartitionSpec(*entries),
+            jax.sharding.PartitionSpec(*entries[:-2], entries[-1]))
 
 
 def whole_rows(first, axes, whole: int) -> tuple:
