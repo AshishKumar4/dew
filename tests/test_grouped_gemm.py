@@ -316,9 +316,10 @@ def test_groups_sharing_a_matrix_no_hook_reads_them_by_take_cutlass_named_as_one
 
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_each_groups(kernel):
-    """A lossless bf16 window (`Bf16Window`, `[1, 128, 128]`) its two groups share (40 and 70 rows of 128,
-    the last 18 past them): its product (`gemm.window_product`) named Mosaic GPU's (an H100's, interpreted)
-    and named XLA's alike take its groups as one of the routed rows (`templates.gemm.product_sizes`), where
+    """A lossless bf16 window (`Bf16Window`, `[1, 256, 128]`: one step of its stages, 256 deep) its two
+    groups share (40 and 70 rows of 128, the last 18 past them): its product (`gemm.window_product`) named
+    Mosaic GPU's (an H100's, interpreted) and named XLA's alike take its groups as one of the routed rows
+    (`templates.gemm.product_sizes`), where
     XLA's ragged dot was handed two groups of one decoded matrix and refused them (row 17892), a row past
     the groups none of it; and `gemm.gemm` of it through an epilogue of a column vector a group reads each
     logical group's vector, a row past the groups the last's; exact."""
@@ -326,8 +327,8 @@ def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_e
 
     rng = np.random.default_rng(17892)
     sizes = np.asarray([40, 70], np.int32)
-    rows = jnp.asarray(rng.integers(-2, 3, (128, 128)), jnp.bfloat16)
-    weights = np.asarray(rng.integers(-4, 5, (1, 128, 128)) / 4, jnp.bfloat16)
+    rows = jnp.asarray(rng.integers(-2, 3, (128, 256)), jnp.bfloat16)
+    weights = np.asarray(rng.integers(-4, 5, (1, 256, 128)) / 4, jnp.bfloat16)
     window = Bf16Window.of(weights)
     vectors = jnp.asarray(rng.integers(-4, 5, (2, 128)) / 4, jnp.float32)
 
