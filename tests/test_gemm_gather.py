@@ -835,7 +835,8 @@ def test_a_pairs_last_routed_tile_states_its_whole_window_read(joined):
     paired matrix beside), where it took those rows unread and its joined rows all read (row 17903's
     review)."""
     bf16, depth, width = jnp.bfloat16, 1024, 1024
-    pair = tiling.Tiles(128, 128, 64, 2, 4, cluster=2, family="tcgen05.pair")
+    # One accumulator turn: a joined pair's two accumulators fill the pair's tensor memory at one.
+    pair = tiling.Tiles(128, 128, 64, 2, 4, cluster=2, family="tcgen05.pair", turns=1)
     stated = {}
     for name, last in (("short", 129), ("whole", 256)):
         counts = np.concatenate([np.full(31, 256), [last], np.zeros(96)]).astype(np.int32)
