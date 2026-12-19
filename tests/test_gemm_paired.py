@@ -582,24 +582,42 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     """`gemm_route.kernel_gradients_beside` of a query's and a key's cotangents (128 and 64 columns, a
     grouped-query projection's) through one epilogue (row 17770): bound at each gradient's own width
     (`locality.bound`), one launch runs a hook declared local (`ColumnLocal`, bound as it is at every
-    width), each gradient exactly the hook of its sums; a plain hook binds each width's own program, which
-    no launch shares, so it refuses (`KernelRefused`), never the first width's program run on the other's
-    gradient: the round trip itself, and hooks reading their width by a branch or by a constant they
-    capture (in a nested program too)."""
+    width) and a plain one each width's binding of which is one cell's program, every value it captures the
+    same (`locality._alike`: the round trip through bf16, row 17883, each gradient exactly the hook of its
+    sums; a scale its trace holds, admitted as traced); a hook reading its width binds another program at
+    each, which no launch shares, so it refuses (`KernelRefused`), never the first width's program run on the
+    other's gradient: by a branch, by a constant it captures (in a nested program too), or by which of its
+    trace's scalars it takes, alike in shape and dtype."""
     from dew.nn.kernels import selection
 
     draw = np.random.default_rng(1964)
     tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (128, 64))
-    with generation.assumed("sm90"), tuning.seen() as launches:
-        got = _hooked_beside(tokens, cotangents, _round_trip, declared=True)
-    assert _hooked_apart_as_portable(launches), launches
-    for found, cotangent in zip(got, cotangents, strict=True):
-        want = _round_trip(_grouped_sums(tokens, cotangent))
-        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
-    for reading in (_round_trip, _wide_doubled, _width_scaled, _nested_width_scaled):
+    for declared in (True, False):
+        with generation.assumed("sm90"), tuning.seen() as launches:
+            got = _hooked_beside(tokens, cotangents, _round_trip, declared=declared)
+        assert _hooked_apart_as_portable(launches), (declared, launches)
+        for found, cotangent in zip(got, cotangents, strict=True):
+            want = _round_trip(_grouped_sums(tokens, cotangent))
+            np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
+    for reading in (_wide_doubled, _width_scaled, _nested_width_scaled):
         with generation.assumed("sm90"), pytest.raises(selection.KernelRefused):
             _hooked_beside(tokens, cotangents, reading)
+
+    def scaled(query_scale, key_scale, *, by_width: bool):
+        def hook(gradient):
+            return gradient * (key_scale if by_width and gradient.shape[-1] == 64 else query_scale)
+
+        return _hooked_beside(tokens, cotangents, hook)
+
+    # Traced alone (`jax.eval_shape`): its scalars are its trace's values, which the launch's admission reads.
+    scales = (jnp.float32(0.5), jnp.float32(0.25))
+    with generation.assumed("sm90"):
+        with tuning.seen() as launches:
+            jax.eval_shape(functools.partial(scaled, by_width=False), *scales)
+        assert _hooked_apart_as_portable(launches), launches
+        with pytest.raises(selection.KernelRefused):
+            jax.eval_shape(functools.partial(scaled, by_width=True), *scales)
 
 
 @runs("sm90")
@@ -689,9 +707,10 @@ def test_a_pairs_matrices_hooked_together_fuse_into_their_one_launch_and_never_o
 def test_a_query_and_keys_matrices_hooked_together_fuse_where_their_update_is_declared_local():
     """`gemm.gemm`'s pullback of a query's and a key's matrices side by side (`beside`, 128 and 64 columns,
     a grouped-query projection's) hooked at both (row 17770) on an assumed H100: an update its maker
-    declares local (`ColumnLocal`, kept through the kernel gradients' `MatrixCotangent`) one kernel gradient
-    launch over their cotangents side by side, one result each in the operands' order; a plain update, or
-    one reading its gradient's width, binds each width's own program, which no launch shares, so it refuses
+    declares local (`ColumnLocal`, kept through the kernel gradients' `MatrixCotangent`), and a plain one
+    whose binding at each width is one cell's program (`locality._alike`, row 17883), one kernel gradient
+    launch over their cotangents side by side, one result each in the operands' order; one reading its
+    gradient's width binds each width's own program, which no launch shares, so it refuses
     (`KernelRefused`), its consumers left as written."""
     from dew.nn.kernels import selection
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
@@ -713,14 +732,16 @@ def test_a_query_and_keys_matrices_hooked_together_fuse_where_their_update_is_de
         call = functools.partial(glue.hooked, hook=Hook(update), stored_as=("float32",), operand=matrices)
         return jax.eval_shape(functools.partial(glue.layout, call), *typed)
 
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
-        fused, _ = hooked(ColumnLocal(_round_trip, rows_local=True))
-    assert [each.shape for each in fused] == [(2, 128, 128), (2, 128, 64)], fused
-    together = [seen for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)
-                and seen.arguments.arguments.get("beside") and seen.arguments.arguments["hooks"].epilogue]
-    assert together, [type(seen.op).__name__ for seen in launches]
+    for update in (ColumnLocal(_round_trip, rows_local=True), _round_trip):
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+              tuning.seen() as launches):
+            fused, _ = hooked(update)
+        assert [each.shape for each in fused] == [(2, 128, 128), (2, 128, 64)], (update, fused)
+        together = [seen for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)
+                    and seen.arguments.arguments.get("beside") and seen.arguments.arguments["hooks"].epilogue]
+        assert together, (update, [type(seen.op).__name__ for seen in launches])
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        for update in (_round_trip, _wide_doubled, _width_scaled):
+        for update in (_wide_doubled, _width_scaled):
             with pytest.raises(selection.KernelRefused):
                 hooked(update)
 

@@ -27,6 +27,7 @@ from jax.experimental import pallas as pl
 
 from dew.nn.kernels import tables
 from dew.nn.kernels.templates import axes, mosaic
+from dew.nn.kernels.templates.gemm import shares_matrix
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.gemm.tiling import Tiles
@@ -125,37 +126,42 @@ class GroupInfo:
 
 
 def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tables.Column | None,
-                  unit: int = TMA_ROWS) -> tables.Column:
+                  unit: int = TMA_ROWS, matrices: int | None = None) -> tables.Column:
     """A grouped call's tile table (`TileGroup`'s columns, int32 `[cdiv(m, row_tile) + groups, 5]`) over its
     `m` padded rows at `row_tile`-row tiles. A group's tiles start at its first row (rounded down to the
     `unit` rows its family's copies start at, `row_unit`), whole tiles after it, so that a group fitting
     one tile reads its matrix once. When every routed row fits one tile, each group's slot is fixed:
     its bounds come from a single running sum of the sizes (`_one_tile`). Otherwise the tiles are
     packed in group order, the slots starting at a prefix sum of the tiles before them (`_packed`).
-    The last group's interval covers any remaining rows to `m`: these tiles multiply nothing. On the host
-    where the sizes are known as the call traces (`static`) and its first matrix is (none, or a constant),
-    a constant of the launch."""
+    The last group's interval covers any remaining rows to `m`: these tiles multiply nothing. Each group
+    reads its own matrix from `first`, every group the one where they share the call's `matrices`
+    (`shares_matrix`: its groups an epilogue's coordinates alone). On the host where the sizes are
+    known as the call traces (`static`) and its first matrix is (none, or a constant), a constant of the
+    launch."""
     sizes = group_sizes.astype(np.int32)
     xp = np if static(sizes) and (first is None or static(first)) else jnp
     matrix = xp.asarray(0 if first is None else first, np.int32)
+    shared = matrices is not None and shares_matrix(matrices, sizes.shape[0], stacked=first is not None)
+    last = 0 if shared else sizes.shape[0] - 1
     if m <= row_tile and sizes.shape[0]:
-        return _one_tile(sizes, m, matrix, xp)
-    return _packed(sizes, m, row_tile, pl.cdiv(m, row_tile) + sizes.shape[0], unit, matrix, xp)
+        return _one_tile(sizes, m, matrix, last, xp)
+    return _packed(sizes, m, row_tile, pl.cdiv(m, row_tile) + sizes.shape[0], unit, matrix, last, xp)
 
 
-def _one_tile(sizes: tables.Column, m: int, first: tables.Column, xp=jnp) -> tables.Column:
+def _one_tile(sizes: tables.Column, m: int, first: tables.Column, last: int, xp=jnp) -> tables.Column:
     """One slot per group plus the tail. Empty group slots stay zero, but the final slot always
-    describes the tail, even if the groups cover all rows and its interval is empty."""
+    describes the tail, even if the groups cover all rows and its interval is empty. A slot's matrix its
+    group's past `first`, the `last`th at most."""
     through = np.cumsum(sizes, dtype=np.int32) if xp is np else lax.cumsum(jnp.asarray(sizes))
     starts = xp.concatenate((xp.zeros((1,), sizes.dtype), through))
     ends = xp.concatenate((through, xp.asarray([m], sizes.dtype)))
     slots = xp.arange(sizes.shape[0] + 1, dtype=np.int32)
     active = xp.concatenate((sizes > 0, xp.ones((1,), np.bool_)))
-    entries = TileGroup(slots, starts, starts, ends, first + xp.minimum(slots, sizes.shape[0] - 1))
+    entries = TileGroup(slots, starts, starts, ends, first + xp.minimum(slots, last))
     return xp.where(active[:, None], tables.packed(entries, xp), 0)
 
 
-def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, first: tables.Column,
+def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, first: tables.Column, last: int,
             xp=jnp) -> tables.Column:
     """`grouped_table`'s in general, `[tiles, 5]`: the groups' ends one prefix sum (`prefix_sums`); each
     group's tiles' count and the slots it starts and ends at two more over its tiles; each slot's entry its
@@ -172,7 +178,7 @@ def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, firs
     # Each group's last slot's next and its first: the tiles through it, and before it.
     through = prefix_sums(counts)
     before = through - counts
-    matrix = xp.minimum(group, lengths.shape[0] - 2) + first
+    matrix = xp.minimum(group, last) + first
     return _owned(through, before, TileGroup(group, first_rows, starts, ends, matrix), tile, tiles, xp)
 
 

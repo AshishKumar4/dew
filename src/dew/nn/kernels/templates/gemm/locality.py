@@ -17,7 +17,7 @@ from typing import Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import ShapedArray
+from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import core
@@ -783,12 +783,14 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         unit = math.lcm(*(form.unit for form in forms if form is not None))
         after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
         # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
-        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding is the
-        # first's (a hook declared local, bound as it is at every width), sideless; another width's own
-        # domain binds another program, which no launch shares, so none runs it.
-        if set(beside) - {first} and (ba.get('epilogue_operands') or any(
-                bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit) is not after
-                for width in set(beside) - {first})):
+        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding runs
+        # the first's program (`_alike`: a hook declared local, bound as it is at every width, or one cell's
+        # program at every width, the same values captured), sideless; another width's own domain binds
+        # another program (a hook reading its width), which no launch shares, so none runs it.
+        widths = set(beside) - {first}
+        if widths and (ba.get('epilogue_operands') or not all(
+                _alike(after, bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit))
+                for width in widths)):
             after, handed = None, hooks.epilogue
         elif not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
@@ -797,6 +799,72 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
         if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
+
+
+def _alike(first, other) -> bool:
+    """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
+    every tile: the same binding (a hook declared local), or restrictions each computed by a cell
+    (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one:
+    their structure the same in this process (`terms.jaxpr_digest`'s in-process key: every equation, its
+    primitive, parameters and context, every nested program, by their identities) and each constant they
+    and their nested programs capture, in turn, one value (`_same`), so any tile of either is that cell's
+    map (row 17883: a grouped-query projection's round trip through bf16 at 128 query and 64 key
+    columns)."""
+    if other is first:
+        return True
+    mine, theirs = _cell(first), _cell(other)
+    if mine is None or theirs is None:
+        return False
+    (context, captured), (other_context, other_captured) = mine, theirs
+    return context == other_context and len(captured) == len(other_captured) and all(
+        _same(constant, held) for constant, held in zip(captured, other_captured, strict=True))
+
+
+def _cell(binding) -> tuple[tuple, list] | None:
+    """A binding's cell (`RowProgram.cell`, at traced block indices and its unit's operands) as `_alike`
+    compares it: its context beside its closed program's in-process structure, and the constants it and
+    its nested programs capture (`_captured`), held live, never read back; None where no cell computes it."""
+    from dew.algebra.terms import jaxpr_digest
+
+    rule = _program(binding)
+    rule = rule.row if isinstance(rule, DenseProgram) else rule
+    if not isinstance(rule, RowProgram) or rule.cell is None:
+        return None
+    cell = rule.cell
+    shapes = tuple(jax.ShapeDtypeStruct(tuple(1 if axis is None else (1, rule.unit)[axis] for axis in dims),
+                                        full.dtype)
+                   for dims, full in zip(rule.axes, rule.inputs, strict=True))
+    index = jax.ShapeDtypeStruct((), jnp.int32)
+
+    def cell_of(row, column, *tiles):
+        return cell((row, column), (), *tiles)
+
+    closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
+    structure = jaxpr_digest(closed, in_process=True)
+    return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes), structure), _captured(closed)
+
+
+def _captured(program: core.Jaxpr) -> list:
+    """The constants a program captures, then each nested program's, in its equations' order."""
+    found = list(program.consts)
+    for equation in program.eqns:
+        for inner in core.jaxprs_in_params(equation.params):
+            found.extend(_captured(inner))
+    return found
+
+
+def _same(constant, other) -> bool:
+    """Whether two cells' captured constants are one value: the same object, or host values of one shape,
+    dtype and bits. A live value (an enclosing trace's, a device array) is its identity: two apart differ
+    whatever they hold, as a hook choosing between two of its trace's scalars by its width binds two
+    programs, and none is read back to compare."""
+    if constant is other:
+        return True
+    if any(isinstance(each, (Tracer, jax.Array)) for each in (constant, other)):
+        return False
+    constant, other = np.asarray(constant), np.asarray(other)
+    return (constant.shape == other.shape and constant.dtype == other.dtype
+            and np.ascontiguousarray(constant).tobytes() == np.ascontiguousarray(other).tobytes())
 
 
 def cell_columns(epilogue) -> int | None:
