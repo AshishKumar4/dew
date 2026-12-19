@@ -30,9 +30,9 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from dew.batch import Batch
 from dew.distributed.placement import Placement
 from dew.mesh import DILOCO_AXIS
-from dew.nn.sharding import spec_partitions
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
+from dew.nn.sharding import spec_partitions
 from dew.state import REPLICA_FIELDS, Replicas, ReplicaState, TrainState
 from dew.training.transaction import example_groups, window_dropped
 

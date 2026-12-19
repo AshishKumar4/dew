@@ -356,9 +356,12 @@ def _check_sharding_transform_specs(mesh, P, uk_max) -> None:
         None, None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
     assert _sharded(s_red, mesh, ("fsdp",)).spec == P("fsdp", reduced={"data"})
 
-    # Layout.check_sharding and Layout.validate handle reduced specs without crashing.
+    # Layout.check and Layout.validate handle reduced specs without crashing.
+    from flax import linen as nn
+
     layout = Layout(min_shard=1)
-    layout.check_sharding(mesh, {"w": jax.ShapeDtypeStruct((4, 8), jnp.float32)}, {"w": s_red})
+    boxed_w = nn.Partitioned(jax.ShapeDtypeStruct((4, 8), jnp.float32), ("embed", None))
+    layout.check({"params": {"w": boxed_w}}, {"params": {"w": s_red}}, mesh)
     report = layout.validate(mesh, {"variables": {"params": {"w": leaf_red}}})
     assert "variables/params/w" in report.leaves
 
