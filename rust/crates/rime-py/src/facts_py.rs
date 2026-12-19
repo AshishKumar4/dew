@@ -16,8 +16,8 @@ use rime_facts::bounds::{
     ResidualObservation, SkuBounds, WorkloadDemands,
 };
 use rime_facts::catalog::{
-    self, Architecture, ArchitectureRates, Clocked, Control, FactProvenance, IsaLegality, Measured,
-    Multiprocessor, ProvenanceDep, RegisterRaises, SETMAXNREG, TargetSpec,
+    self, Architecture, ArchitectureRates, CatalogTarget, Clocked, Control, FactProvenance,
+    IsaLegality, Measured, Multiprocessor, ProvenanceDep, RegisterRaises, SETMAXNREG, TargetSpec,
 };
 use rime_facts::{Provenance, ProvenanceKind, UnitKind};
 
@@ -2555,7 +2555,11 @@ impl PyTargetHandle {
                     .map(|raw| ProvenanceDep::parse_exact(raw).map_err(val_err))
                     .collect::<PyResult<Vec<_>>>()?
             }
-            None => ProvenanceDep::deps_for_spec(&spec),
+            None => spec
+                .provenance
+                .iter()
+                .map(|p| ProvenanceDep::infer_for_custom_field(&p.field).map_err(val_err))
+                .collect::<PyResult<Vec<_>>>()?,
         };
         Self::from_spec(spec, parsed_deps)
     }
@@ -2932,16 +2936,15 @@ fn facts_family_for(generation: &str) -> Option<String> {
     catalog::family_for(generation)
 }
 
-fn target_handle_from_spec(spec: TargetSpec) -> PyResult<PyTargetHandle> {
-    let deps = ProvenanceDep::deps_for_spec(&spec);
-    PyTargetHandle::from_spec(spec, deps)
+fn target_handle_from_catalog(target: CatalogTarget) -> PyResult<PyTargetHandle> {
+    PyTargetHandle::from_spec(target.spec, target.provenance_deps)
 }
 
 #[pyfunction]
 fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    for (gen_key, spec) in catalog::catalog_targets() {
-        out.set_item(gen_key, target_handle_from_spec(spec)?)?;
+    for (gen_key, target) in catalog::catalog_targets_with_deps() {
+        out.set_item(gen_key, target_handle_from_catalog(target)?)?;
     }
     Ok(out)
 }
@@ -2949,16 +2952,16 @@ fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 #[pyfunction]
 fn facts_catalog_skus<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    for ((sku_id, isa), spec) in catalog::catalog_skus() {
-        out.set_item((sku_id, isa), target_handle_from_spec(spec)?)?;
+    for ((sku_id, isa), target) in catalog::catalog_skus_with_deps() {
+        out.set_item((sku_id, isa), target_handle_from_catalog(target)?)?;
     }
     Ok(out)
 }
 
 #[pyfunction]
 fn facts_target_by_sku(sku_id: &str, isa: &str) -> PyResult<PyTargetHandle> {
-    let spec = catalog::target_by_sku(sku_id, isa).map_err(val_err)?;
-    target_handle_from_spec(spec)
+    let target = catalog::target_with_deps_by_sku(sku_id, isa).map_err(val_err)?;
+    target_handle_from_catalog(target)
 }
 
 #[pyfunction]

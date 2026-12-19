@@ -226,13 +226,14 @@ pub struct Clocked {
     pub gather: Option<(f64, f64)>,
 }
 
-/// Leaf `TargetSpec` dependency that a [`FactProvenance`] entry attests to.
+/// Exact leaf `TargetSpec` dependency (or source-only catalog observation) that a
+/// [`FactProvenance`] row attests to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProvenanceDep {
-    DeviceIdentity,
+    /// Source-only catalog observation not projected into a mutable `TargetSpec` leaf;
+    /// invalidated only when `generation` or `device_kind` changes.
+    CatalogSource,
     ClockHz,
-    LoadedClock,
-    ClockedGather,
     MemoryBandwidth,
     Memory,
     Multiprocessors,
@@ -242,15 +243,40 @@ pub enum ProvenanceDep {
     DensePeaks,
     VmemRate,
     HostLinks,
+    CompileTopology,
+    Aliases,
+    Int8TritonGemm,
+    TritonGemmFusions,
+    DotMerger,
+    MeasuredAll,
+    MeasuredFixed,
+    MeasuredBytesPerSecond,
+    MeasuredLaunch,
+    MeasuredHandoff,
+    MeasuredLoadedClock,
+    MeasuredL2BytesPerSecond,
+    MeasuredCopy,
+    MeasuredSummedWalks,
+    ClockedAll,
+    ClockedStep,
+    ClockedKernelStep,
+    ClockedProduct,
+    ClockedBarrier,
+    ClockedCopy,
+    ClockedMma,
+    ClockedFence,
+    ClockedStore,
+    ClockedStoreReduce,
+    ClockedGather,
+    /// Clock-scaled gather latency (depends on both `clocks().gather` and `spec.clock_hz`).
+    ClockedGatherScaledByClock,
 }
 
 impl ProvenanceDep {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::DeviceIdentity => "device_identity",
+            Self::CatalogSource => "catalog_source",
             Self::ClockHz => "clock_hz",
-            Self::LoadedClock => "loaded_clock",
-            Self::ClockedGather => "clocked_gather",
             Self::MemoryBandwidth => "memory_bandwidth",
             Self::Memory => "memory",
             Self::Multiprocessors => "multiprocessors",
@@ -260,15 +286,39 @@ impl ProvenanceDep {
             Self::DensePeaks => "dense_peaks",
             Self::VmemRate => "vmem_rate",
             Self::HostLinks => "host_links",
+            Self::CompileTopology => "compile_topology",
+            Self::Aliases => "aliases",
+            Self::Int8TritonGemm => "int8_triton_gemm",
+            Self::TritonGemmFusions => "triton_gemm_fusions",
+            Self::DotMerger => "dot_merger",
+            Self::MeasuredAll => "measured",
+            Self::MeasuredFixed => "measured.fixed",
+            Self::MeasuredBytesPerSecond => "measured.bytes_per_second",
+            Self::MeasuredLaunch => "measured.launch",
+            Self::MeasuredHandoff => "measured.handoff",
+            Self::MeasuredLoadedClock => "measured.loaded_clock",
+            Self::MeasuredL2BytesPerSecond => "measured.l2_bytes_per_second",
+            Self::MeasuredCopy => "measured.copy",
+            Self::MeasuredSummedWalks => "measured.summed_walks",
+            Self::ClockedAll => "clocked",
+            Self::ClockedStep => "clocked.step",
+            Self::ClockedKernelStep => "clocked.kernel_step",
+            Self::ClockedProduct => "clocked.product",
+            Self::ClockedBarrier => "clocked.barrier",
+            Self::ClockedCopy => "clocked.copy",
+            Self::ClockedMma => "clocked.mma",
+            Self::ClockedFence => "clocked.fence",
+            Self::ClockedStore => "clocked.store",
+            Self::ClockedStoreReduce => "clocked.store_reduce",
+            Self::ClockedGather => "clocked.gather",
+            Self::ClockedGatherScaledByClock => "clocked.gather_scaled_by_clock",
         }
     }
 
     pub fn parse_exact(raw: &str) -> Result<Self, FactsError> {
         match raw {
-            "device_identity" => Ok(Self::DeviceIdentity),
+            "catalog_source" => Ok(Self::CatalogSource),
             "clock_hz" => Ok(Self::ClockHz),
-            "loaded_clock" => Ok(Self::LoadedClock),
-            "clocked_gather" => Ok(Self::ClockedGather),
             "memory_bandwidth" => Ok(Self::MemoryBandwidth),
             "memory" => Ok(Self::Memory),
             "multiprocessors" => Ok(Self::Multiprocessors),
@@ -278,50 +328,93 @@ impl ProvenanceDep {
             "dense_peaks" => Ok(Self::DensePeaks),
             "vmem_rate" => Ok(Self::VmemRate),
             "host_links" => Ok(Self::HostLinks),
+            "compile_topology" => Ok(Self::CompileTopology),
+            "aliases" => Ok(Self::Aliases),
+            "int8_triton_gemm" => Ok(Self::Int8TritonGemm),
+            "triton_gemm_fusions" => Ok(Self::TritonGemmFusions),
+            "dot_merger" => Ok(Self::DotMerger),
+            "measured" => Ok(Self::MeasuredAll),
+            "measured.fixed" => Ok(Self::MeasuredFixed),
+            "measured.bytes_per_second" => Ok(Self::MeasuredBytesPerSecond),
+            "measured.launch" => Ok(Self::MeasuredLaunch),
+            "measured.handoff" => Ok(Self::MeasuredHandoff),
+            "measured.loaded_clock" => Ok(Self::MeasuredLoadedClock),
+            "measured.l2_bytes_per_second" => Ok(Self::MeasuredL2BytesPerSecond),
+            "measured.copy" => Ok(Self::MeasuredCopy),
+            "measured.summed_walks" => Ok(Self::MeasuredSummedWalks),
+            "clocked" => Ok(Self::ClockedAll),
+            "clocked.step" => Ok(Self::ClockedStep),
+            "clocked.kernel_step" => Ok(Self::ClockedKernelStep),
+            "clocked.product" => Ok(Self::ClockedProduct),
+            "clocked.barrier" => Ok(Self::ClockedBarrier),
+            "clocked.copy" => Ok(Self::ClockedCopy),
+            "clocked.mma" => Ok(Self::ClockedMma),
+            "clocked.fence" => Ok(Self::ClockedFence),
+            "clocked.store" => Ok(Self::ClockedStore),
+            "clocked.store_reduce" => Ok(Self::ClockedStoreReduce),
+            "clocked.gather" => Ok(Self::ClockedGather),
+            "clocked.gather_scaled_by_clock" => Ok(Self::ClockedGatherScaledByClock),
             other => Err(FactsError::InvalidJson(format!(
                 "unknown provenance dependency {other:?}"
             ))),
         }
     }
 
-    pub fn default_for_field(field: &str) -> Self {
+    /// Infers the exact leaf dependency for a custom `TargetHandle` provenance field when
+    /// `provenance_deps` is omitted. Rejects unrecognized fields rather than silently binding
+    /// them as `CatalogSource`.
+    pub fn infer_for_custom_field(field: &str) -> Result<Self, FactsError> {
         match field {
-            "clock_hz" | "clockMHz" => Self::ClockHz,
-            "measured.loaded_clock" => Self::LoadedClock,
-            "clocked.gather" => Self::ClockedGather,
-            "memory_bandwidth" | "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" => {
-                Self::MemoryBandwidth
-            }
-            "memory" => Self::Memory,
-            "sms" | "multiprocessors" => Self::Multiprocessors,
-            "shared_limit" | "smemPerCtaMax" => Self::SharedLimit,
-            "l2_bytes" | "mem.l2Bytes" => Self::L2Bytes,
-            "l2_partitions" | "mem.l2Partitions" => Self::L2Partitions,
-            "dense_peaks" => Self::DensePeaks,
-            "vmem_rate" => Self::VmemRate,
-            "host_links" => Self::HostLinks,
-            f if f.starts_with("dense_peaks.") => Self::DensePeaks,
-            f if f.starts_with("host_links.") => Self::HostLinks,
-            _ => Self::DeviceIdentity,
+            "clock_hz" | "clockMHz" => Ok(Self::ClockHz),
+            "memory_bandwidth" | "mem.dramBytesPerSec" => Ok(Self::MemoryBandwidth),
+            "memory" => Ok(Self::Memory),
+            "sms" | "multiprocessors" => Ok(Self::Multiprocessors),
+            "shared_limit" | "smemPerCtaMax" => Ok(Self::SharedLimit),
+            "l2_bytes" | "mem.l2Bytes" => Ok(Self::L2Bytes),
+            "l2_partitions" | "mem.l2Partitions" => Ok(Self::L2Partitions),
+            "dense_peaks" => Ok(Self::DensePeaks),
+            "vmem_rate" => Ok(Self::VmemRate),
+            "host_links" => Ok(Self::HostLinks),
+            "compile_topology" => Ok(Self::CompileTopology),
+            "aliases" => Ok(Self::Aliases),
+            "int8_triton_gemm" => Ok(Self::Int8TritonGemm),
+            "triton_gemm_fusions" => Ok(Self::TritonGemmFusions),
+            "dot_merger" => Ok(Self::DotMerger),
+            "measured" => Ok(Self::MeasuredAll),
+            "measured.fixed" => Ok(Self::MeasuredFixed),
+            "measured.bytes_per_second" => Ok(Self::MeasuredBytesPerSecond),
+            "measured.launch" => Ok(Self::MeasuredLaunch),
+            "measured.handoff" => Ok(Self::MeasuredHandoff),
+            "measured.loaded_clock" => Ok(Self::MeasuredLoadedClock),
+            "measured.l2_bytes_per_second" => Ok(Self::MeasuredL2BytesPerSecond),
+            "measured.copy" => Ok(Self::MeasuredCopy),
+            "measured.summed_walks" => Ok(Self::MeasuredSummedWalks),
+            "clocked" | "clocks" => Ok(Self::ClockedAll),
+            "clocked.step" | "clocks.step" => Ok(Self::ClockedStep),
+            "clocked.kernel_step" | "clocks.kernel_step" => Ok(Self::ClockedKernelStep),
+            "clocked.product" | "clocks.product" => Ok(Self::ClockedProduct),
+            "clocked.barrier" | "clocks.barrier" => Ok(Self::ClockedBarrier),
+            "clocked.copy" | "clocks.copy" => Ok(Self::ClockedCopy),
+            "clocked.mma" | "clocks.mma" => Ok(Self::ClockedMma),
+            "clocked.fence" | "clocks.fence" => Ok(Self::ClockedFence),
+            "clocked.store" | "clocks.store" => Ok(Self::ClockedStore),
+            "clocked.store_reduce" | "clocks.store_reduce" => Ok(Self::ClockedStoreReduce),
+            "clocked.gather" | "clocks.gather" => Ok(Self::ClockedGather),
+            f if f.starts_with("dense_peaks.") => Ok(Self::DensePeaks),
+            f if f.starts_with("host_links.") => Ok(Self::HostLinks),
+            f if pinned_row_unit(f).is_some() => Ok(Self::CatalogSource),
+            other => Err(FactsError::InvalidJson(format!(
+                "unrecognized provenance field {other:?}; pass explicit provenance_deps"
+            ))),
         }
     }
+}
 
-    /// Derives the exact leaf dependencies for a constructed [`TargetSpec`]'s provenance entries
-    /// (binding RTX PRO 6000's under-load `clockMHz` row to `LoadedClock` rather than `ClockHz`).
-    pub fn deps_for_spec(spec: &TargetSpec) -> Vec<Self> {
-        let rtx_under_load_clock =
-            spec.device_kind == "NVIDIA RTX PRO 6000 Blackwell Server Edition";
-        spec.provenance
-            .iter()
-            .map(|entry| {
-                if rtx_under_load_clock && entry.field == "clockMHz" {
-                    Self::LoadedClock
-                } else {
-                    Self::default_for_field(&entry.field)
-                }
-            })
-            .collect()
-    }
+/// Catalog target paired with projection-bound leaf dependencies for each provenance row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogTarget {
+    pub spec: TargetSpec,
+    pub provenance_deps: Vec<ProvenanceDep>,
 }
 
 /// Named provenance entry recording origin and subject SKU for a target fact.
@@ -541,37 +634,74 @@ impl TargetSpec {
         let new_part = self.part();
         let old_clocks = old.clocks();
         let new_clocks = self.clocks();
-        let clock_hz_same = self.clock_hz == old.clock_hz;
-        let loaded_clock_same =
-            new_part.and_then(|m| m.loaded_clock) == old_part.and_then(|m| m.loaded_clock);
-        let gather_same = new_clocks.gather == old_clocks.gather && clock_hz_same;
-        let bw_same = self.memory_bandwidth == old.memory_bandwidth;
-        let mem_same = self.memory == old.memory;
-        let sm_same = self.multiprocessors == old.multiprocessors;
-        let shared_same = self.shared_limit == old.shared_limit;
-        let l2_bytes_same = self.l2_bytes == old.l2_bytes;
-        let l2_parts_same = self.l2_partitions == old.l2_partitions;
-        let peaks_same = self.dense_peaks == old.dense_peaks;
-        let vmem_same = self.vmem_rate == old.vmem_rate;
-        let links_same = self.host_links == old.host_links;
 
         let mut kept_prov = Vec::with_capacity(self.provenance.len());
         let mut kept_deps = Vec::with_capacity(deps.len());
         for (entry, dep) in self.provenance.drain(..).zip(deps.drain(..)) {
             let keep = match dep {
-                ProvenanceDep::DeviceIdentity => true,
-                ProvenanceDep::ClockHz => clock_hz_same,
-                ProvenanceDep::LoadedClock => loaded_clock_same,
-                ProvenanceDep::ClockedGather => gather_same,
-                ProvenanceDep::MemoryBandwidth => bw_same,
-                ProvenanceDep::Memory => mem_same,
-                ProvenanceDep::Multiprocessors => sm_same,
-                ProvenanceDep::SharedLimit => shared_same,
-                ProvenanceDep::L2Bytes => l2_bytes_same,
-                ProvenanceDep::L2Partitions => l2_parts_same,
-                ProvenanceDep::DensePeaks => peaks_same,
-                ProvenanceDep::VmemRate => vmem_same,
-                ProvenanceDep::HostLinks => links_same,
+                ProvenanceDep::CatalogSource => true,
+                ProvenanceDep::ClockHz => self.clock_hz == old.clock_hz,
+                ProvenanceDep::MemoryBandwidth => self.memory_bandwidth == old.memory_bandwidth,
+                ProvenanceDep::Memory => self.memory == old.memory,
+                ProvenanceDep::Multiprocessors => self.multiprocessors == old.multiprocessors,
+                ProvenanceDep::SharedLimit => self.shared_limit == old.shared_limit,
+                ProvenanceDep::L2Bytes => self.l2_bytes == old.l2_bytes,
+                ProvenanceDep::L2Partitions => self.l2_partitions == old.l2_partitions,
+                ProvenanceDep::DensePeaks => self.dense_peaks == old.dense_peaks,
+                ProvenanceDep::VmemRate => self.vmem_rate == old.vmem_rate,
+                ProvenanceDep::HostLinks => self.host_links == old.host_links,
+                ProvenanceDep::CompileTopology => self.compile_topology == old.compile_topology,
+                ProvenanceDep::Aliases => self.aliases == old.aliases,
+                ProvenanceDep::Int8TritonGemm => self.int8_triton_gemm == old.int8_triton_gemm,
+                ProvenanceDep::TritonGemmFusions => {
+                    self.triton_gemm_fusions == old.triton_gemm_fusions
+                }
+                ProvenanceDep::DotMerger => self.dot_merger == old.dot_merger,
+                ProvenanceDep::MeasuredAll => new_part == old_part,
+                ProvenanceDep::MeasuredFixed => {
+                    new_part.and_then(|m| m.fixed) == old_part.and_then(|m| m.fixed)
+                }
+                ProvenanceDep::MeasuredBytesPerSecond => {
+                    new_part.and_then(|m| m.bytes_per_second)
+                        == old_part.and_then(|m| m.bytes_per_second)
+                }
+                ProvenanceDep::MeasuredLaunch => {
+                    new_part.and_then(|m| m.launch) == old_part.and_then(|m| m.launch)
+                }
+                ProvenanceDep::MeasuredHandoff => {
+                    new_part.and_then(|m| m.handoff) == old_part.and_then(|m| m.handoff)
+                }
+                ProvenanceDep::MeasuredLoadedClock => {
+                    new_part.and_then(|m| m.loaded_clock) == old_part.and_then(|m| m.loaded_clock)
+                }
+                ProvenanceDep::MeasuredL2BytesPerSecond => {
+                    new_part.and_then(|m| m.l2_bytes_per_second)
+                        == old_part.and_then(|m| m.l2_bytes_per_second)
+                }
+                ProvenanceDep::MeasuredCopy => {
+                    new_part.and_then(|m| m.copy) == old_part.and_then(|m| m.copy)
+                }
+                ProvenanceDep::MeasuredSummedWalks => {
+                    new_part.map(|m| m.summed_walks) == old_part.map(|m| m.summed_walks)
+                }
+                ProvenanceDep::ClockedAll => new_clocks == old_clocks,
+                ProvenanceDep::ClockedStep => new_clocks.step == old_clocks.step,
+                ProvenanceDep::ClockedKernelStep => {
+                    new_clocks.kernel_step == old_clocks.kernel_step
+                }
+                ProvenanceDep::ClockedProduct => new_clocks.product == old_clocks.product,
+                ProvenanceDep::ClockedBarrier => new_clocks.barrier == old_clocks.barrier,
+                ProvenanceDep::ClockedCopy => new_clocks.copy == old_clocks.copy,
+                ProvenanceDep::ClockedMma => new_clocks.mma == old_clocks.mma,
+                ProvenanceDep::ClockedFence => new_clocks.fence == old_clocks.fence,
+                ProvenanceDep::ClockedStore => new_clocks.store == old_clocks.store,
+                ProvenanceDep::ClockedStoreReduce => {
+                    new_clocks.store_reduce == old_clocks.store_reduce
+                }
+                ProvenanceDep::ClockedGather => new_clocks.gather == old_clocks.gather,
+                ProvenanceDep::ClockedGatherScaledByClock => {
+                    new_clocks.gather == old_clocks.gather && self.clock_hz == old.clock_hz
+                }
             };
             if keep {
                 kept_prov.push(entry);
@@ -1208,31 +1338,54 @@ fn generation_for_isa(isa: &str) -> Result<String, FactsError> {
     }
 }
 
-fn provenance_from_facts(facts: &NvgpuLeanFacts, subject: &str) -> Vec<FactProvenance> {
+fn pinned_row_unit(name: &str) -> Option<UnitKind> {
+    match name {
+        "clockMHz" => Some(UnitKind::Megahertz),
+        "sms" | "smsps" | "maxClusterCtas" | "maxCtasPerSM" | "maxThreadsPerSM"
+        | "maxWarpsPerSM" | "regsPerSM" | "mem.l2Partitions" => Some(UnitKind::Count),
+        "smemPerSM" | "smemPerCtaMax" | "smemReservedPerCta" | "mem.l2Bytes" => {
+            Some(UnitKind::Bytes)
+        }
+        "mem.l1BytesPerCycle" | "mem.l2SliceBytesPerCycle" | "mem.xbarBytesPerCycle"
+        | "mem.gpcLinkBytesPerCycle" => Some(UnitKind::BytesPerCycle),
+        "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" | "tma.issueBytesPerSec" => {
+            Some(UnitKind::BytesPerSecond)
+        }
+        "tensor.fmaPerCycle16" | "tensor.fmaPerCycleTF32" | "tensor.fmaPerCycle8"
+        | "tensor.fmaPerCycleF64" => Some(UnitKind::FmaPerCyclePerSm),
+        "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
+        | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
+        | "sync.namedBarrierLatency" | "sync.fenceAcqRelSys" | "sync.atomAcqRelGpu"
+        | "sync.atomRelaxedGpu" | "sync.ldAcquireGpu" | "sync.redReleaseGpu"
+        | "FFMA" | "MUFU" | "MUFU.EX2" | "MUFU.EX2.F16x2" | "IMAD" | "IADD3" | "SHFL" => {
+            Some(UnitKind::Cycles)
+        }
+        "sync.flagHopPs" | "launch.emptyGraphPs" | "launch.kernelGapPs"
+        | "launch.kernelGapPdlPs" => Some(UnitKind::Picoseconds),
+        _ => None,
+    }
+}
+
+fn provenance_from_facts(
+    facts: &NvgpuLeanFacts,
+    subject: &str,
+    clock_mhz_dep: ProvenanceDep,
+    l2_partitions_projected: bool,
+) -> (Vec<FactProvenance>, Vec<ProvenanceDep>) {
     let mut out = Vec::new();
+    let mut deps = Vec::new();
     for row in &facts.rows {
-        let units = match row.name.as_str() {
-            "clockMHz" => UnitKind::Megahertz,
-            "sms" | "smsps" | "maxClusterCtas" | "maxCtasPerSM" | "maxThreadsPerSM"
-            | "maxWarpsPerSM" | "regsPerSM" | "mem.l2Partitions" => UnitKind::Count,
-            "smemPerSM" | "smemPerCtaMax" | "smemReservedPerCta" | "mem.l2Bytes" => UnitKind::Bytes,
-            "mem.l1BytesPerCycle" | "mem.l2SliceBytesPerCycle" | "mem.xbarBytesPerCycle"
-            | "mem.gpcLinkBytesPerCycle" => UnitKind::BytesPerCycle,
-            "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" | "tma.issueBytesPerSec" => {
-                UnitKind::BytesPerSecond
-            }
-            "tensor.fmaPerCycle16" | "tensor.fmaPerCycleTF32" | "tensor.fmaPerCycle8"
-            | "tensor.fmaPerCycleF64" => UnitKind::FmaPerCyclePerSm,
-            "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
-            | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
-            | "sync.namedBarrierLatency" | "sync.fenceAcqRelSys" | "sync.atomAcqRelGpu"
-            | "sync.atomRelaxedGpu" | "sync.ldAcquireGpu" | "sync.redReleaseGpu"
-            | "FFMA" | "MUFU" | "MUFU.EX2" | "MUFU.EX2.F16x2" | "IMAD" | "IADD3" | "SHFL" => {
-                UnitKind::Cycles
-            }
-            "sync.flagHopPs" | "launch.emptyGraphPs" | "launch.kernelGapPs"
-            | "launch.kernelGapPdlPs" => UnitKind::Picoseconds,
-            _ => continue,
+        let Some(units) = pinned_row_unit(&row.name) else {
+            continue;
+        };
+        let dep = match row.name.as_str() {
+            "clockMHz" => clock_mhz_dep,
+            "sms" => ProvenanceDep::Multiprocessors,
+            "smemPerCtaMax" => ProvenanceDep::SharedLimit,
+            "mem.dramBytesPerSec" => ProvenanceDep::MemoryBandwidth,
+            "mem.l2Bytes" => ProvenanceDep::L2Bytes,
+            "mem.l2Partitions" if l2_partitions_projected => ProvenanceDep::L2Partitions,
+            _ => ProvenanceDep::CatalogSource,
         };
         let sku = row
             .measured_on
@@ -1253,11 +1406,14 @@ fn provenance_from_facts(facts: &NvgpuLeanFacts, subject: &str) -> Vec<FactProve
                 source: src,
             },
         });
+        deps.push(dep);
     }
-    out
+    (out, deps)
 }
 
-fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Result<((String, String), TargetSpec), FactsError> {
+fn build_sku_from_pinned_facts(
+    facts: &crate::nvgpu_lean::NvgpuLeanFacts,
+) -> Result<((String, String), CatalogTarget), FactsError> {
     let sku = facts.part.to_ascii_lowercase();
     let isa = facts
         .target_isa
@@ -1636,56 +1792,85 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
         _ => {}
     }
 
-    spec.provenance = provenance_from_facts(facts, &spec.device_kind);
+    // Bind pinned-facts provenance rows directly to the leaves where their values were projected.
+    let clock_mhz_dep = match sku.as_str() {
+        "rtxpro6000" => ProvenanceDep::MeasuredLoadedClock,
+        "h100" => ProvenanceDep::CatalogSource,
+        _ => ProvenanceDep::ClockHz,
+    };
+    let (mut provenance, mut provenance_deps) = provenance_from_facts(
+        facts,
+        &spec.device_kind,
+        clock_mhz_dep,
+        spec.l2_partitions.is_some(),
+    );
+    let mut push_bound = |entry: FactProvenance, dep: ProvenanceDep| {
+        provenance.push(entry);
+        provenance_deps.push(dep);
+    };
     if sku == "b300" {
-        spec.provenance.push(prov(
-            "memory",
-            ProvenanceKind::Measured,
-            "NVIDIA B300 SXM6 AC",
-            UnitKind::Bytes,
-            "HGX B300 driver capture",
-        ));
-        spec.provenance.push(prov(
-            "clocked.gather",
-            ProvenanceKind::Inferred,
-            "NVIDIA B200",
-            UnitKind::Seconds,
-            "B200 TMA gather4 latency scaled by B200/B300 SM clock ratio pending native B300 gather4 capture",
-        ));
+        push_bound(
+            prov(
+                "memory",
+                ProvenanceKind::Measured,
+                "NVIDIA B300 SXM6 AC",
+                UnitKind::Bytes,
+                "HGX B300 driver capture",
+            ),
+            ProvenanceDep::Memory,
+        );
+        push_bound(
+            prov(
+                "clocked.gather",
+                ProvenanceKind::Inferred,
+                "NVIDIA B200",
+                UnitKind::Seconds,
+                "B200 TMA gather4 latency scaled by B200/B300 SM clock ratio pending native B300 gather4 capture",
+            ),
+            ProvenanceDep::ClockedGatherScaledByClock,
+        );
     } else if sku == "h100" {
-        spec.provenance.push(prov(
-            "clock_hz",
-            ProvenanceKind::Documented,
-            "NVIDIA H100 80GB HBM3",
-            UnitKind::Hertz,
-            "NVIDIA H100 SXM5 sustained datasheet override over boost 1980 MHz",
-        ));
+        push_bound(
+            prov(
+                "clock_hz",
+                ProvenanceKind::Documented,
+                "NVIDIA H100 80GB HBM3",
+                UnitKind::Hertz,
+                "NVIDIA H100 SXM5 sustained datasheet override over boost 1980 MHz",
+            ),
+            ProvenanceDep::ClockHz,
+        );
     } else if sku == "rtxpro6000" {
-        spec.provenance.push(prov(
-            "clock_hz",
-            ProvenanceKind::Documented,
-            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-            UnitKind::Hertz,
-            "NVIDIA RTX PRO 6000 Blackwell Server Edition datasheet boost clock (2617 MHz); under-load measured clock (2377 MHz) retained in loaded_clock",
-        ));
+        push_bound(
+            prov(
+                "clock_hz",
+                ProvenanceKind::Documented,
+                "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                UnitKind::Hertz,
+                "NVIDIA RTX PRO 6000 Blackwell Server Edition datasheet boost clock (2617 MHz); under-load measured clock (2377 MHz) retained in loaded_clock",
+            ),
+            ProvenanceDep::ClockHz,
+        );
     }
+    spec.provenance = provenance;
 
-    Ok(((sku, isa), spec))
+    Ok((
+        (sku, isa),
+        CatalogTarget {
+            spec,
+            provenance_deps,
+        },
+    ))
 }
 
-/// Single target-qualified catalog keyed by `(sku_id, isa)`.
-///
-/// Covered NVIDIA SKUs (`a100-40`, `a100-80`, `h100`, `h100-pcie`, `h100-nvl`, `h200`, `gh200`,
-/// `b200`, `b300`, `rtxpro6000`) load their factual hardware specs directly from
-/// `PINNED_SKU_FACTS_JSON` through `nvgpu_lean::parse_pinned_sku_facts_bundle`, layered with
-/// separately sourced runtime/deployment overrides; non-covered SKUs (`t4`, `a10`, `l4`, TPUs)
-/// live beside them in the same map with explicit provenance.
-pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
-    let mut map: BTreeMap<(String, String), TargetSpec> = BTreeMap::new();
+/// Single target-qualified catalog keyed by `(sku_id, isa)` paired with projection-bound
+/// provenance dependencies.
+pub fn catalog_skus_with_deps() -> BTreeMap<(String, String), CatalogTarget> {
+    let mut map: BTreeMap<(String, String), CatalogTarget> = BTreeMap::new();
     for doc in pinned_sku_facts() {
-        let (key, spec) =
+        let (key, target) =
             build_sku_from_pinned_facts(doc).expect("pinned SKU facts must build cleanly");
-        map.insert(key, spec);
+        map.insert(key, target);
     }
 
     let uncovered: Vec<((&str, &str), TargetSpec)> = vec![
@@ -1993,24 +2178,49 @@ pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
         ),
     ];
     for ((sku, isa), spec) in uncovered {
-        map.insert((sku.to_string(), isa.to_string()), spec);
+        let provenance_deps = spec
+            .provenance
+            .iter()
+            .map(|p| {
+                ProvenanceDep::infer_for_custom_field(&p.field)
+                    .expect("uncovered catalog provenance fields must map to known leaves")
+            })
+            .collect();
+        map.insert(
+            (sku.to_string(), isa.to_string()),
+            CatalogTarget {
+                spec,
+                provenance_deps,
+            },
+        );
     }
     map
 }
 
-/// Looks up one target strictly by `(sku_id, isa)` without cross-SKU or `sm_90 -> sm_90a` promotion.
-pub fn target_by_sku(sku_id: &str, isa: &str) -> Result<TargetSpec, FactsError> {
+/// Single target-qualified catalog keyed by `(sku_id, isa)`.
+pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
+    catalog_skus_with_deps()
+        .into_iter()
+        .map(|(k, t)| (k, t.spec))
+        .collect()
+}
+
+/// Looks up one catalog target (with projection-bound provenance deps) strictly by `(sku_id, isa)`.
+pub fn target_with_deps_by_sku(sku_id: &str, isa: &str) -> Result<CatalogTarget, FactsError> {
     let key = (sku_id.to_ascii_lowercase(), isa.to_string());
-    catalog_skus()
+    catalog_skus_with_deps()
         .remove(&key)
         .ok_or_else(|| FactsError::UnknownTarget(format!("{sku_id}@{isa}")))
 }
 
-/// Returns the generation-indexed view of the unified SKU catalog consumed by `targets.TARGETS`
-/// in canonical insertion order (`sm75`, `sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm103`,
-/// `sm120`, `v2`, `v3`, `v4`, `v5e`, `v5p`, `v6e`, `tpu7x`).
-pub fn catalog_targets() -> Vec<(String, TargetSpec)> {
-    let skus = catalog_skus();
+/// Looks up one target strictly by `(sku_id, isa)` without cross-SKU or `sm_90 -> sm_90a` promotion.
+pub fn target_by_sku(sku_id: &str, isa: &str) -> Result<TargetSpec, FactsError> {
+    target_with_deps_by_sku(sku_id, isa).map(|t| t.spec)
+}
+
+/// Generation-indexed catalog targets paired with projection-bound provenance dependencies.
+pub fn catalog_targets_with_deps() -> Vec<(String, CatalogTarget)> {
+    let skus = catalog_skus_with_deps();
     let defaults: &[(&str, &str, &str)] = &[
         ("sm75", "t4", "sm_75"),
         ("sm80", "a100-40", "sm_80"),
@@ -2030,26 +2240,40 @@ pub fn catalog_targets() -> Vec<(String, TargetSpec)> {
     ];
     let mut out = Vec::with_capacity(defaults.len());
     for &(generation, sku, isa) in defaults {
-        let mut spec = skus
+        let mut target = skus
             .get(&(sku.to_string(), isa.to_string()))
             .expect("default catalog SKU must exist")
             .clone();
         if generation == "sm80" {
             // Preserve the default `sm80` generation descriptor & aliases (`a100`).
-            spec.device_kind = "NVIDIA A100-SXM4-80GB".into();
-            spec.aliases = str_vec(&["gpu:a100", "a100"]);
+            target.spec.device_kind = "NVIDIA A100-SXM4-80GB".into();
+            target.spec.aliases = str_vec(&["gpu:a100", "a100"]);
         }
-        out.push((generation.to_string(), spec));
+        out.push((generation.to_string(), target));
     }
     out
 }
 
-pub fn target_by_generation(generation: &str) -> Result<TargetSpec, FactsError> {
-    catalog_targets()
+/// Returns the generation-indexed view of the unified SKU catalog consumed by `targets.TARGETS`
+/// in canonical insertion order (`sm75`, `sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm103`,
+/// `sm120`, `v2`, `v3`, `v4`, `v5e`, `v5p`, `v6e`, `tpu7x`).
+pub fn catalog_targets() -> Vec<(String, TargetSpec)> {
+    catalog_targets_with_deps()
+        .into_iter()
+        .map(|(g, t)| (g, t.spec))
+        .collect()
+}
+
+pub fn target_with_deps_by_generation(generation: &str) -> Result<CatalogTarget, FactsError> {
+    catalog_targets_with_deps()
         .into_iter()
         .find(|(gen_key, _)| gen_key == generation)
-        .map(|(_, spec)| spec)
+        .map(|(_, target)| target)
         .ok_or_else(|| FactsError::UnknownTarget(generation.to_string()))
+}
+
+pub fn target_by_generation(generation: &str) -> Result<TargetSpec, FactsError> {
+    target_with_deps_by_generation(generation).map(|t| t.spec)
 }
 
 #[cfg(test)]
@@ -2127,47 +2351,66 @@ mod tests {
 
     #[test]
     fn leaf_bound_provenance_tracks_rtx_clocks_and_b300_gather() {
-        let rtx = target_by_generation("sm120").unwrap();
         let has = |spec: &TargetSpec, field: &str| spec.provenance.iter().any(|p| p.field == field);
 
-        let mut boost_changed = rtx.clone();
-        let mut boost_deps = ProvenanceDep::deps_for_spec(&boost_changed);
+        let rtx = target_with_deps_by_generation("sm120").unwrap();
+        let mut boost_changed = rtx.spec.clone();
+        let mut boost_deps = rtx.provenance_deps.clone();
         boost_changed.clock_hz = Some(2.5e9);
-        boost_changed.retain_valid_provenance(&mut boost_deps, &rtx);
+        boost_changed.retain_valid_provenance(&mut boost_deps, &rtx.spec);
         assert!(!has(&boost_changed, "clock_hz"));
         assert!(has(&boost_changed, "clockMHz"));
 
-        let mut loaded_changed = rtx.clone();
-        let mut loaded_deps = ProvenanceDep::deps_for_spec(&loaded_changed);
+        let mut loaded_changed = rtx.spec.clone();
+        let mut loaded_deps = rtx.provenance_deps.clone();
         loaded_changed
             .measured
-            .get_mut(&rtx.device_kind)
+            .get_mut(&rtx.spec.device_kind)
             .unwrap()
             .loaded_clock = Some(2.1e9);
-        loaded_changed.retain_valid_provenance(&mut loaded_deps, &rtx);
+        loaded_changed.retain_valid_provenance(&mut loaded_deps, &rtx.spec);
         assert!(has(&loaded_changed, "clock_hz"));
         assert!(!has(&loaded_changed, "clockMHz"));
 
-        let b300 = target_by_generation("sm103").unwrap();
-        let mut store_only = b300.clone();
-        let mut store_deps = ProvenanceDep::deps_for_spec(&store_only);
+        let h100 = target_with_deps_by_generation("sm90").unwrap();
+        let mut h100_reclocked = h100.spec.clone();
+        let mut h100_deps = h100.provenance_deps.clone();
+        h100_reclocked.clock_hz = Some(1.7e9);
+        h100_reclocked.retain_valid_provenance(&mut h100_deps, &h100.spec);
+        assert!(!has(&h100_reclocked, "clock_hz"));
+        assert!(has(&h100_reclocked, "clockMHz"));
+
+        let b300 = target_with_deps_by_generation("sm103").unwrap();
+        let mut bw_changed = b300.spec.clone();
+        let mut bw_deps = b300.provenance_deps.clone();
+        bw_changed.memory_bandwidth = Some(7.0e12);
+        bw_changed.retain_valid_provenance(&mut bw_deps, &b300.spec);
+        assert!(!has(&bw_changed, "mem.dramBytesPerSec"));
+        assert!(has(&bw_changed, "mem.dramStreamBytesPerSec"));
+
+        let mut store_only = b300.spec.clone();
+        let mut store_deps = b300.provenance_deps.clone();
         store_only
             .clocked
-            .get_mut(&b300.device_kind)
+            .get_mut(&b300.spec.device_kind)
             .unwrap()
             .store = Some((1.2e-7, 3.0e-12));
-        store_only.retain_valid_provenance(&mut store_deps, &b300);
+        store_only.retain_valid_provenance(&mut store_deps, &b300.spec);
         assert!(has(&store_only, "clocked.gather"));
 
-        let mut gather_changed = b300.clone();
-        let mut gather_deps = ProvenanceDep::deps_for_spec(&gather_changed);
+        let mut gather_changed = b300.spec.clone();
+        let mut gather_deps = b300.provenance_deps.clone();
         gather_changed
             .clocked
-            .get_mut(&b300.device_kind)
+            .get_mut(&b300.spec.device_kind)
             .unwrap()
             .gather = Some((1.0e-7, 2.0e-9));
-        gather_changed.retain_valid_provenance(&mut gather_deps, &b300);
+        gather_changed.retain_valid_provenance(&mut gather_deps, &b300.spec);
         assert!(!has(&gather_changed, "clocked.gather"));
         assert!(has(&gather_changed, "clockMHz"));
+
+        // Custom unrecognized provenance fields are refused when deps are omitted.
+        assert!(ProvenanceDep::infer_for_custom_field("clocked.store").is_ok());
+        assert!(ProvenanceDep::infer_for_custom_field("unknown.custom_metric").is_err());
     }
 }

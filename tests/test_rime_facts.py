@@ -732,6 +732,52 @@ def _assert_target_handle_legacy_pickle_and_provenance(h100: targets.GpuTarget) 
     )
     loaded_fields = {row[0] for row in rtx_loaded_changed._rime_handle.provenance}
     assert "clockMHz" not in loaded_fields and "clock_hz" in loaded_fields
+    _assert_stream_and_custom_store_provenance(b300_built)
+
+
+def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) -> None:
+    import _rime
+
+    # Replacing driver-derived memory_bandwidth drops mem.dramBytesPerSec but retains the
+    # independent source-only mem.dramStreamBytesPerSec measurement attribution.
+    b300_bw = b300_built.replace(memory_bandwidth=7.0e12)
+    bw_fields = {row[0] for row in b300_bw._rime_handle.provenance}
+    assert "mem.dramBytesPerSec" not in bw_fields
+    assert "mem.dramStreamBytesPerSec" in bw_fields and "memory" in bw_fields
+
+    # Custom TargetHandle provenance without provenance_deps binds clocked.store to its leaf
+    # and rejects unrecognized fields instead of silently misclassifying them as catalog_source.
+    custom = _rime.TargetHandle(
+        "sm103",
+        "Custom B300",
+        clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=5.0e-8)},
+        memory=128 * 10**9,
+        provenance=[
+            ("clocked.store", "measured", "Custom B300", "seconds", "custom store probe"),
+            ("memory", "documented", "Custom B300", "bytes", "custom spec"),
+        ],
+    )
+    barrier_only = custom.replace(
+        clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=9.0e-8)},
+    )
+    assert {row[0] for row in barrier_only.provenance} == {"clocked.store", "memory"}
+    store_changed = custom.replace(
+        clocked={"Custom B300": targets.Clocked(store=(2.5e-7, 4.0e-12), barrier=5.0e-8)},
+    )
+    assert {row[0] for row in store_changed.provenance} == {"memory"}
+    with pytest.raises(ValueError):
+        _rime.TargetHandle(
+            "sm103",
+            "Custom B300",
+            provenance=[("unknown.metric", "measured", "Custom B300", "count", "probe")],
+        )
+    explicit = _rime.TargetHandle(
+        "sm103",
+        "Custom B300",
+        provenance=[("unknown.metric", "measured", "Custom B300", "count", "probe")],
+        provenance_deps=["catalog_source"],
+    )
+    assert {row[0] for row in explicit.replace(memory=64 * 10**9).provenance} == {"unknown.metric"}
 
 
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:
