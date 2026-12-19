@@ -237,8 +237,9 @@ def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | 
     walked a share's rows at a time, a grouped walk's one share more where a group past the first starts
     inside one (row 14227). Where the call states its groups' sizes (known on the host, `row_tiles.static`),
     its routing their `stated` census (`row_tiles.census`): the row tiles its table lays for them, not the
-    call's rows split evenly (a skewed MoE's few full experts, row 17884), and apart from them the tiles it
-    stores, its unrouted rows' too (row 17902)."""
+    call's rows split evenly (a skewed MoE's few full experts, row 17884), its shares that issue those
+    holding a routed row (`Census.shares`, the rest idle: none of a group's bound past its last tile), and
+    apart from them the tiles it stores, its unrouted rows' too (row 17902)."""
     columns = -(-width // tile_columns(tiles, family))
     grid = (row_grid(tiles, family, rows, 0 if groups is None else groups), columns)
     walked = walked_tiles(rows, tile_rows(tiles, family), groups, called) * columns
@@ -251,7 +252,8 @@ def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | 
     whole = width // tile_columns(tiles, family)
     routed = census * whole
     issued = (None if tiles.sharing == 1
-              else walked_tiles(routed_rows, tiles.share, groups, routed_rows) * columns)
+              else (walked_tiles(routed_rows, tiles.share, groups, routed_rows) if stated is None
+                    else stated.shares) * columns)
     steps = -(-depth // tiles.block_k)
     return Walk(tiles, grid, walked, steps, routed, steps, grid[0] * grid[1] * tiles.splits, issued=issued,
                 bounded=groups is not None, turns=walk_turns(tiles, family),
