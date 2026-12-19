@@ -133,7 +133,7 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1])
 
 
-def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue_arrays: tuple, gather,
+def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
                    epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike
                    ) -> jax.Array | None:
     """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
@@ -144,15 +144,16 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue_arrays: t
     (`gather`'s), the group sizes and every side spanning no columns whole. Each device's columns are its own
     launch over the rows whole, its gradient's columns split as theirs are (the columns independent: no sum
     across them), its epilogue bound first on the call's whole logical domain as Mosaic GPU's launch binds
-    it (`locality.epilogue_restriction`), so a hook reading its domain (an update scaled by the gradient's
-    width) reads the call's, not a device's. None where no such split holds (the call whole, its rows or
+    it (`_bound_whole`), so a hook reading its domain (an update scaled by the gradient's width, or by its
+    depth: a prologue's ranges' one) reads the call's, not a device's; `prologue`, the call's prologue, its
+    sides and their axes. None where no such split holds (the call whole, its rows or
     tables split, another split, no mesh in context) or no cell computes the bound epilogue
     (`locality.cell_computed`: a hook needing its whole output keeps its whole-output path): the call placed
     as its operands lie (`launched_whole`)."""
-    from dew.nn.kernels.gemm import _summed_dtype
-    from dew.nn.kernels.templates.gemm.locality import cell_computed, epilogue_restriction
+    from dew.nn.kernels.templates.gemm.locality import cell_computed
     from dew.nn.sharding import explicit_spec, on_shards
 
+    prologue, prologue_arrays, prologue_axes = prologue
     epilogue_arrays, epilogue_axes = epilogue_sides
     mesh = jax.sharding.get_abstract_mesh()
     # Each operand placed as its type states (an Explicit mesh's): an Auto axis splits as the partitioner
@@ -182,17 +183,8 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue_arrays: t
         return None
     bound = None
     if epilogue is not None:
-        dense = group_sizes is None
-        sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
-        summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
-        compute = product_dtype(lhs.dtype, rhs.dtype)
-        call = grouped_matmul.tgmm_call(
-            lhs.astype(compute), rhs.astype(compute), sizes, (), None, out_dtype=out_dtype,
-            hooks=Hooks(None, (), epilogue, epilogue_axes), interpret=False, dense=dense, summed_as=summed,
-            epilogue_operands=epilogue_arrays)
-        case = grouped_matmul.grouped_case(*call, product=declared(
-            compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype)), whole=False)
-        bound = epilogue_restriction(case.call.bound[grouped_matmul.MosaicTgmm.name][1])
+        bound = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes), gather,
+                             epilogue, epilogue_sides, out_dtype=out_dtype, precision=precision)
         if bound is None or not cell_computed(bound):
             return None
     prologues = len(prologue_arrays)
@@ -205,6 +197,54 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue_arrays: t
 
     return on_shards(local, jax.sharding.PartitionSpec(), operands, heads=columns, split=split,
                      out_specs=jax.sharding.PartitionSpec(None, None, split))
+
+
+def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple, epilogue,
+                     epilogue_axes: tuple, compute) -> tuple:
+    """A kernel gradient's (`gemm._gemm_t`'s) launch's hooks of its `prologue` on `lhs`'s rows and its
+    `epilogue`: the prologue's launchable parts (`hooks.launch_parts`: its rows in column ranges, `ranges`)
+    and its sides laid as a launch takes them, the rows widened to the product's dtype after the prologue,
+    which reads and rounds them in their own (as the portable program's: `prologue(lhs).astype(lhs.dtype)`,
+    then the product). `(hooks, prologue sides, (function, axes, broadcast, ranges))`."""
+    from dew.nn.kernels.gemm import _in_dtype
+    from dew.nn.kernels.templates.gemm.hooks import launch_parts
+
+    fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
+    sides, axes, broadcast = hook_sides.launchable(ops, along)
+    rewrite = (fn if fn is None or compute == jnp.dtype(lhs.dtype)
+               else functools.partial(_in_dtype, fn, jnp.dtype(lhs.dtype)))
+    hooks = Hooks(rewrite, axes, epilogue, epilogue_axes, prologue_broadcast=broadcast, ranges=parts)
+    return hooks, sides, (fn, axes, broadcast, parts)
+
+
+def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable, epilogue_sides: tuple, *,
+                 out_dtype, precision: PrecisionLike):
+    """A kernel gradient's `epilogue` as Mosaic GPU's launch of the whole call binds it
+    (`locality.epilogue_restriction` of its `grouped_matmul.tgmm_call`, the launch's own hooks:
+    `transposed_hooks`, its prologue's ranges the gradient's depth), every operand abstract (its shape and
+    dtype alone: nothing formed to bind it), None where no fragment computes it."""
+    from dew.nn.kernels.gemm import _summed_dtype
+    from dew.nn.kernels.templates.gemm.locality import epilogue_restriction
+
+    def abstract(value, dtype=None):
+        return None if value is None else jax.ShapeDtypeStruct(value.shape, dtype or value.dtype)
+
+    prologue, prologue_arrays, prologue_axes = prologue
+    epilogue_arrays, epilogue_axes = epilogue_sides
+    dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
+    sizes = (jax.ShapeDtypeStruct((1,), jnp.int32) if dense
+             else jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32))
+    hooks, sides, _ = transposed_hooks(prologue, abstract(lhs), tuple(map(abstract, prologue_arrays)),
+                                       prologue_axes, epilogue, epilogue_axes, compute)
+    summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
+    tables = None if gather is None else jax.tree.map(abstract, tuple(gather))
+    call = grouped_matmul.tgmm_call(
+        abstract(lhs, compute), abstract(rhs, compute), sizes, sides, tables, out_dtype=out_dtype,
+        hooks=hooks, interpret=False, dense=dense, summed_as=summed,
+        epilogue_operands=tuple(map(abstract, epilogue_arrays)))
+    case = grouped_matmul.grouped_case(*call, product=declared(
+        compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype)), whole=False)
+    return epilogue_restriction(case.call.bound[grouped_matmul.MosaicTgmm.name][1])
 
 
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:

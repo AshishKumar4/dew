@@ -816,14 +816,21 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     `epilogue` where given, beside its side operands and their axes (`epilogue_sides`,
     `sides.gradient_sides`')."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_launched, columns_mapped, part_counts, product_dtype
+    from dew.nn.kernels.gemm_route import (
+        _parts_launched,
+        columns_mapped,
+        part_counts,
+        product_dtype,
+        transposed_hooks,
+    )
 
     # A mesh splitting its matrices' columns alone (an Explicit tensor axis's: the cotangent and an epilogue's
     # side of them), each device's columns its own launch over the rows whole (`columns_mapped`).
     if (mapped := columns_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
-            interpret_on_cpu=interpret_on_cpu), lhs, rhs, group_sizes, prologue_arrays, gather, epilogue,
-            epilogue_sides, out_dtype=out_dtype, precision=precision)) is not None:
+            interpret_on_cpu=interpret_on_cpu), lhs, rhs, group_sizes,
+            (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides, out_dtype=out_dtype,
+            precision=precision)) is not None:
         return mapped
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
@@ -837,13 +844,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         tabled = any(table is not None for table in tables)
         # Every operand the launch reads, the epilogue's sides too, as the forward's (`_gemm`).
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
-        fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
-        sides, axes, broadcast = hook_sides.launchable(ops, along)
-        # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
-        # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
-        rewrite = (fn if fn is None or compute == jnp.dtype(lhs.dtype)
-                   else functools.partial(_in_dtype, fn, jnp.dtype(lhs.dtype)))
-        hooks = Hooks(rewrite, axes, epilogue, epilogue_axes, prologue_broadcast=broadcast, ranges=parts)
+        hooks, sides, (fn, axes, broadcast, parts) = transposed_hooks(
+            prologue, lhs, prologue_arrays, prologue_axes, epilogue, epilogue_axes, compute)
         # Promoted and summed as a rounding epilogue stores.
         summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
