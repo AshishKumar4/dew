@@ -377,7 +377,13 @@ def dense_needs(hooks):
 
 
 def dense_hook_shape(hook, shape):
+    """The tile `hook` is traced at in place of a `shape` one: its program's whole inputs where it needs them
+    (`DenseProgram`), else `shape` widened to whole units of its columns: a codec's block, its output form's
+    (`RowProgram.unit`) and a unit it is declared local at (`hooks.local_unit`: a block-wise update's, row
+    17897), so no probe calls it at a part of one."""
+    from .hooks import local_unit
     from .quantized import QuantizedRows
+
     codec = _codec(hook)
     if codec is not None:
         return shape[0], math.lcm(shape[1], codec.block)
@@ -391,7 +397,7 @@ def dense_hook_shape(hook, shape):
     # A restriction runs on whole output-form units of columns (`RowProgram.unit`).
     rule = rule.row if isinstance(rule, DenseProgram) else rule
     unit = rule.unit if isinstance(rule, RowProgram) else 1
-    return shape[0], math.lcm(shape[1], unit)
+    return shape[0], math.lcm(shape[1], unit, local_unit(hook) or 1)
 
 
 def dense_fits(hooks, before, after):
@@ -861,21 +867,25 @@ def _same(constant, other) -> bool:
             and np.ascontiguousarray(constant).tobytes() == np.ascontiguousarray(other).tobytes())
 
 
-def cell_computed(epilogue) -> bool:
-    """Whether an epilogue as bound (`bound`) computes each cell of its output from that cell's values alone,
-    so it runs alike on any columns of the domain it was bound on (a map over each device's columns,
-    `gemm_route.columns_mapped`): a hook its maker declares local, or a restriction with a cell
-    (`RowProgram.cell`, a dense program's row program's), a quantizer's by its activation's; never a dense
-    program that needs its rows whole, nor a user's hook unbound."""
+def cell_columns(epilogue) -> int | None:
+    """The columns of each cell an epilogue as bound (`bound`) computes from that cell's values alone, so it
+    runs alike on any whole cells of the domain it was bound on (a map over each device's columns,
+    `gemm_route.columns_mapped`): a hook its maker declares local, at its declared unit (`hooks.local_unit`:
+    a block-wise hook's 32), or a restriction with a cell (`RowProgram.cell`, a dense program's row
+    program's), at its unit, a quantizer's by its activation's; None for a dense program that needs its rows
+    whole, or a user's hook unbound."""
+    from .hooks import local_unit
     from .quantized import QuantizedRows
 
     rule = _program(epilogue)
     if rule is None:
-        return _declared_local(epilogue)
+        return (local_unit(epilogue) or 1) if _declared_local(epilogue) else None
     if isinstance(rule, QuantizedRows):
         rule = rule.activation
     rule = rule.row if isinstance(rule, DenseProgram) else rule
-    return not isinstance(rule, RowProgram) or rule.cell is not None
+    if not isinstance(rule, RowProgram):
+        return 1
+    return None if rule.cell is None else rule.unit
 
 
 def _restricts_whole(epilogue) -> bool:

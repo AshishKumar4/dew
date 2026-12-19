@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
 
@@ -192,9 +193,10 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, g
     sides and their axes. The split read from the operands' types, the Explicit axes': a mesh's Auto axes
     the map holds manual too, every operand replicated over them (`sharding.manual_map`: a data axis beside
     an Explicit tensor one, row 17871). None where no such split holds (the call whole, its rows or tables
-    split, another split) or no cell computes the bound epilogue
-    (`locality.cell_computed`: a hook needing its whole output keeps its whole-output path): the call placed
-    as its operands lie (`launched_whole`)."""
+    split, another split) or no cell computes the bound epilogue, or a device's columns hold no whole cells
+    of it (`locality.cell_columns`: a hook needing its whole output, or one reading 32-column blocks split
+    at 48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
+    (`launched_whole`)."""
     from dew.nn.sharding import explicit_spec, typed_mesh
 
     prologue, prologue_arrays, prologue_axes = prologue
@@ -229,7 +231,7 @@ def _columns_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather
                     precision: PrecisionLike) -> jax.Array | None:
     """`columns_mapped`'s map over `split`'s devices' columns on the mesh in context: None where its axes are
     not the mesh's or held manual already, or no cell computes the bound epilogue."""
-    from dew.nn.kernels.templates.gemm.locality import cell_computed
+    from dew.nn.kernels.templates.gemm.locality import cell_columns
     from dew.nn.sharding import on_shards
 
     lhs, rhs, group_sizes = operands[:3]
@@ -245,7 +247,9 @@ def _columns_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather
         bound = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
                              jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
                              out_dtype=out_dtype, precision=precision)
-        if bound is None or not cell_computed(bound):
+        unit = None if bound is None else cell_columns(bound)
+        shards = math.prod(mesh.shape[axis] for axis in ((split,) if isinstance(split, str) else split))
+        if unit is None or rhs.shape[-1] % (shards * unit):
             return None
     prologues = len(prologue_arrays)
 
