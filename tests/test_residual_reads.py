@@ -1548,7 +1548,8 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture):
     """An anchored site's departure (`attention_residuals.anchored_departure`) of drawn sources, queries,
     identity queries, keys and biases on par with a NumPy reading of its formula (check 1): each source's
     score its content query's dot with its normalized rows, over the root of the width where `scaled`, plus
-    its identity query's dot with the source's key (`source_scores`); of no bias, the softmax mixture of
+    its identity query's dot with the source's key (`mixed_sources.portable_departure`); of no bias, the
+    softmax mixture of
     the sources less the stream they sum to (`ResidualReads.anchored` False); and a rank-one adapter's maps
     mixed by their outputs, not their factors."""
     # Orthogonal rank-one maps distinguish mixing their outputs from mixing their factors.

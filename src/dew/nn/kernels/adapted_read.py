@@ -86,3 +86,203 @@ def _shift(acc: jax.Array, *sides: jax.Array, count: int, stated: bool, rowed: i
         departed = departed + weight * source.astype(wide)
     departed = departed + acc.astype(wide)
     return departed if state is None else state.astype(wide) + departed
+
+
+def packed_shifted(values, at, shares, starts, bias, low, adapter_b, *, state=None,
+                   interpret=None) -> jax.Array:
+    """Single-pass warpgroup row walk for adapted packed-document reads (row 17767): given `shares` `[..., n]`
+    (from `mixed_sources.adapter_inputs`) and `low` `[..., r, k]` (weighed by `at` so `at == 0 => low == 0`),
+    mixes compact `bias` `[r, n, D]` and `adapter_b` `[r, k, D]` in-tile in one active-knot loop skipping
+    zero weights uniformly, writing `state + Σ_s (share_s·(ω_s + β_s) - ω_s)·v_s + low @ B` rounded once to
+    `state.dtype` (or fp32 when `state` is None) with zero `[tokens, n, D]` bias or `[tokens, D]` departure
+    materialization. Its compact `pulled` VJP (`_packed_shifted_reverse`) keeps reverse memory bounded by
+    writing source cotangents directly in their dtype in one `row_walk` and accumulating bias gradients via
+    `mixed_sources.table_gradients`. Runs inside `mixed_sources.rows_per_shard`."""
+    from dew.nn.derivatives import Realization, Statement, bind
+    from dew.nn.precision import computed_einsum
+
+    from . import mixed_sources
+    from .templates import rows
+
+    values = tuple(values)
+    leaf = mixed_sources._leaves(values[0])[0]
+    lead, width, n = leaf.shape[:-1], leaf.shape[-1], len(values)
+    r, rank = adapter_b.shape[0], adapter_b.shape[1]
+    wide = jnp.promote_types(leaf.dtype, jnp.float32)
+    compute = leaf.dtype
+    out_dtype = jnp.dtype(wide if state is None else state.dtype)
+    anchored = bias is not None
+    kind = "anchored" if anchored else "mixture"
+    state_is_partial = (state is not None and isinstance(values[-1], mixed_sources.Partial)
+                        and state is values[-1].state)
+    extra_state = state is not None and not state_is_partial
+
+    def flat(each: jax.Array) -> jax.Array:
+        return each.reshape(-1, width)
+
+    sources = tuple(mixed_sources.Partial(*map(flat, value)) if isinstance(value, mixed_sources.Partial)
+                    else flat(value) for value in values)
+    weights, per = mixed_sources.row_weights(jnp.asarray(at, wide), lead, r)
+    shares_flat = jnp.asarray(shares, wide).reshape(-1, n)
+    starts_row = jnp.asarray(starts, wide).reshape(1, n)
+    bias_wide = None if bias is None else jnp.asarray(bias, wide)
+    low_flat = jnp.asarray(low, compute).reshape(-1, r * rank)
+    adapter_b_flat = jnp.asarray(adapter_b, compute).reshape(r * rank, width)
+    state_flat = flat(state) if state is not None and not state_is_partial else None
+    leaves = mixed_sources._rowed(sources)
+
+    def meaning(sources, weights, shares_flat, starts_row, bias_wide, low_flat, adapter_b_flat, state_flat):
+        vals = [mixed_sources._whole(src) for src in sources]
+        departed = mixed_sources._portable_departure_from_shares(
+            vals, starts_row[0], shares_flat, mixed_sources._flat_mixer(weights, per, wide), bias=bias_wide)
+        departed = departed + computed_einsum(
+            "tk,kd->td", low_flat, adapter_b_flat, dtype=compute).astype(wide)
+        if state_flat is not None:
+            departed = mixed_sources._wide(state_flat) + departed
+        elif state_is_partial:
+            departed = mixed_sources._wide(sources[-1].state) + departed
+        return departed.astype(out_dtype)
+
+    walk = rows.ColumnWalk(rowed=(1,) * (len(leaves) + extra_state), scalars=(n, n), tables=(),
+                           outputs=((1, out_dtype),), sums=0, accumulated=(), held=3)
+
+    def walked_fn(sources, weights, shares_flat, starts_row, bias_wide, low_flat, adapter_b_flat, state_flat):
+        rowed_args = (*mixed_sources._rowed(sources), *((state_flat,) if state_flat is not None else ()))
+        w_tables = (*((bias_wide.reshape(r, n * width),) if bias_wide is not None else ()), adapter_b_flat)
+        b_idx = 1 if anchored else 0
+
+        def finished(_totals, parts_read, scalars, tables):
+            vals, rest, partial_state = mixed_sources._taken(sources, parts_read)
+            shares_row, omega = scalars
+            out = (partial_state if state_is_partial else rest[0][0]) if state is not None else None
+            for s, v in enumerate(vals):
+                term = ((shares_row[s] - 1.0) * omega[s] if anchored else shares_row[s] - omega[s]) * v
+                out = term if out is None else out + term
+            assert out is not None  # every read holds at least one source
+
+            def active_knot(k, w, acc):
+                if anchored:
+                    for s, v in enumerate(vals):
+                        acc = acc + (w * shares_row[s]) * v * tables.read(0, k, s)
+                base = k * rank
+                return jax.lax.fori_loop(
+                    0, rank, lambda q, a: a + tables.scalar(0, base + q) * tables.read(b_idx, base + q), acc)
+
+            return ((tables.fold(out, active_knot),),), ()
+
+        return rows.row_walk(rowed_args, (shares_flat, starts_row), None, finished, walk, width=width,
+                             name=f"mixed_{kind}_adapted_shift", interpret=interpret,
+                             weighted=(weights, w_tables, (low_flat,))).outputs[0]
+
+    def forward(*ops):
+        return walked_fn(*ops), ops
+
+    def pulled(saved, _ops, cotangent, live):
+        weighed = any(index in live for index in mixed_sources._leaf_places(saved)[1])
+        found = _packed_shifted_reverse(
+            saved, cotangent, width=width, n=n, r=r, per=per, anchored=anchored, kind=kind,
+            state_is_partial=state_is_partial, compute=compute, weighed=weighed, interpret=interpret)
+        if found is None:
+            found = jax.vjp(meaning, *saved)[1](cotangent)
+        leaves_grad = jax.tree.leaves(found)
+        assert len(leaves_grad) == len(jax.tree.leaves(saved))
+        return tuple(leaves_grad[index] for index in live)
+
+    operands = (sources, weights, shares_flat, starts_row, bias_wide, low_flat, adapter_b_flat, state_flat)
+    if mixed_sources.walks(values, interpret) and rows.row_walked(width, walk) is not None:
+        out = bind(Statement("test_a_bound_launch_holds_every_order", meaning=meaning),
+                   Realization(walked_fn, launch=True, forward=forward, pulled=pulled))(*operands)
+    else:
+        out = meaning(*operands)
+    return out.reshape(*lead, width)
+
+
+def _packed_shifted_reverse(operands, cotangent, *, width: int, n: int, r: int, per: int, anchored: bool,
+                            kind: str, state_is_partial: bool, compute, weighed: bool, interpret
+                            ) -> tuple | None:
+    """Compact row-walk + column-walk VJP of `packed_shifted` (row 17767): avoids materializing `[R, n, D]`
+    FP32 bias or FP32 source cotangents during training backward, including exact cotangents w.r.t. live
+    per-token `weights` (zero knots included) via `mixed_sources.table_weight_gradients`."""
+    from dew.nn.precision import computed_einsum
+
+    from . import mixed_sources
+    from .templates import rows
+
+    sources, weights, shares_flat, starts_row, bias_wide, low_flat, adapter_b_flat, state_flat = operands
+    leaves = mixed_sources._rowed(sources)
+    rows_count = leaves[0].shape[0]
+    out_bar = mixed_sources._zeroed(cotangent, (rows_count, width))
+    walk = rows.ColumnWalk(
+        rowed=(*(1,) * len(leaves), 1), scalars=(n, n), tables=(),
+        outputs=tuple((1, leaf.dtype) for leaf in leaves), sums=(2 if anchored else 1) * n,
+        accumulated=(), held=3 if anchored else 2)
+    if rows.row_walked(width, walk, kept=n) is None:
+        return None
+    weighted = (weights, (bias_wide.reshape(r, n * width),), ()) if bias_wide is not None else None
+
+    def mix_betas(tables):
+        return tables.fold((tables.zero,) * n, lambda k, w, accs: tuple(
+            a + w * tables.read(0, k, s) for s, a in enumerate(accs)))
+
+    def summed(parts_read, _scalars, tables):
+        vals, rest, _ = mixed_sources._taken(sources, parts_read)
+        out_cotangent = rest[0][0]
+        yield from (v * out_cotangent for v in vals)
+        if anchored:
+            betas = mix_betas(tables)
+            yield from (betas[s] * v * out_cotangent for s, v in enumerate(vals))
+
+    def per_row(totals, scalars):
+        shares_row, omega = scalars
+        against = list(totals[:n])
+        if anchored:
+            biased = list(totals[n:2 * n])
+            d_shares = [omega[s] * against[s] + biased[s] for s in range(n)]
+            d_starts = [(shares_row[s] - 1.0) * against[s] for s in range(n)]
+        else:
+            d_shares = against
+            d_starts = [-a for a in against]
+        return d_shares, d_starts
+
+    def finished(_row, parts_read, scalars, tables):
+        vals, rest, _ = mixed_sources._taken(sources, parts_read)
+        out_cotangent = rest[0][0]
+        shares_row, omega = scalars
+        betas = mix_betas(tables) if anchored else None
+        made = []
+        for s, (source, _v) in enumerate(zip(sources, vals, strict=True)):
+            coeff = (shares_row[s] * (omega[s] + betas[s]) - omega[s] if betas is not None
+                     else shares_row[s] - omega[s])
+            term = coeff * out_cotangent
+            if isinstance(source, mixed_sources.Partial):
+                made += [term + out_cotangent if state_is_partial else term, -term]
+            else:
+                made.append(term)
+        return tuple((g,) for g in made), ()
+
+    walked = rows.row_walk(
+        (*leaves, out_bar), (shares_flat, starts_row), summed, finished, walk, width=width,
+        name=f"mixed_{kind}_adapted_shift_reverse", interpret=interpret,
+        keeping=(n, lambda row, _s: tuple(row[1])), noting=(n, lambda row, _s: tuple(row[0])),
+        per_row=per_row, weighted=weighted)
+    assert walked.kept is not None and walked.noted is not None
+    places = iter(walked.outputs)
+    source_bars = tuple(mixed_sources.Partial(next(places), next(places))
+                        if isinstance(source, mixed_sources.Partial) else next(places)
+                        for source in sources)
+    shares_bar = walked.noted.astype(shares_flat.dtype)
+    starts_bar = jnp.sum(walked.kept, axis=0).reshape(1, n).astype(starts_row.dtype)
+    bias_bar = (mixed_sources.table_gradients(
+        sources, weights, shares_flat, width=width, per_source=True,
+        name=f"mixed_{kind}_adapted_bgrad", out_bar=out_bar, interpret=interpret).astype(bias_wide.dtype)
+        if bias_wide is not None else None)
+    if weighed and bias_wide is not None:
+        weights_bar = mixed_sources.table_weight_gradients(
+            sources, bias_wide, shares_flat, per=per, width=width, per_source=True,
+            name=f"mixed_{kind}_adapted_swgrad", out_bar=out_bar, interpret=interpret).astype(weights.dtype)
+    else:
+        weights_bar = jnp.zeros_like(weights)
+    low_bar = computed_einsum("td,kd->tk", out_bar, adapter_b_flat, dtype=compute).astype(low_flat.dtype)
+    b_bar = computed_einsum("tk,td->kd", low_flat, out_bar, dtype=compute).astype(adapter_b_flat.dtype)
+    state_bar = None if state_flat is None else out_bar.astype(state_flat.dtype)
+    return (source_bars, weights_bar, shares_bar, starts_bar, bias_bar, low_bar, b_bar, state_bar)
