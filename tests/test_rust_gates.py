@@ -306,12 +306,19 @@ def _assert_shards_plan_handoff(
     )
 
     plan_script = next(s for s in plan_job["steps"] if s.get("id") == "rust")["run"]
-    assert any(
-        s.get("uses", "").startswith("actions/checkout@")
+    # Trusted capability resolution runs BEFORE candidate `install.sh` executes (row 17995).
+    run_steps = run_job["steps"]
+    cap_co_idx = next(
+        i for i, s in enumerate(run_steps)
+        if s.get("uses", "").startswith("actions/checkout@")
         and (s.get("with") or {}).get("path") == ".gha-workflow-tools"
         and (s.get("with") or {}).get("sparse-checkout") == "tools/armada/capabilities.py"
-        for s in run_job["steps"]
     )
+    cap_step_idx = next(i for i, s in enumerate(run_steps) if s.get("id") == "rust-cap")
+    install_idx = next(
+        i for i, s in enumerate(run_steps) if s.get("name") == "Install locked CPU environments for shard"
+    )
+    assert cap_co_idx < cap_step_idx < install_idx
     orig_toolchain = (
         'echo "cargo ran" >> "$CARGO_LOG"\n'
         'mkdir -p "$CARGO_TARGET_DIR/release"\n'
@@ -370,8 +377,8 @@ def _assert_shards_plan_handoff(
     # Row 17994: only the proven-bad keyed entry was invalidated; unrelated cache entries stay intact.
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
-    # A fresh build that fails to load (or loader failure) exits immediately with 1 build (no retry)
-    # and does not touch unrelated cache entries (row 17994).
+    # Same-key 0-byte warm entry overwritten by a fresh bad build must NOT trigger a second compile
+    # (exact pre-build SHA-256 differs from post-build output; row 17994), and unrelated cache stays intact.
     bad_out, bad_tmp = tmp_path / "plan-gh-out-bad", tmp_path / "runner-tmp-bad"
     bad_out.write_text("")
     bad_tmp.mkdir()
@@ -379,7 +386,7 @@ def _assert_shards_plan_handoff(
         'echo "bad build" >> "$CARGO_LOG"\n'
         'mkdir -p "$CARGO_TARGET_DIR/release" && echo bad-elf > "$CARGO_TARGET_DIR/release/lib_rime.so"\n',
     )
-    (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").unlink()
+    (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").write_bytes(b"")
     cargo_log.write_text("")
     bad_plan = subprocess.run(
         ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
@@ -402,9 +409,25 @@ def _assert_shards_plan_handoff(
     return repo, runner_tmp, cargo_log, plan_env, plan_script, orig_toolchain, real_key
 
 
+def _resolve_rust_cap(cap_script: str, target_repo: Path, sha: str, base_env: dict[str, str],
+                      out_file: Path) -> str:
+    tools_dir = target_repo / ".gha-workflow-tools/tools/armada"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(TOOL.parent / "armada/capabilities.py", tools_dir / "capabilities.py")
+    out_file.write_text("")
+    subprocess.run(
+        ["bash", "-c", cap_script], cwd=target_repo, check=True,
+        env={**base_env, "INPUT_SHA": sha, "GITHUB_OUTPUT": str(out_file)},
+    )
+    assert not (target_repo / ".gha-workflow-tools").exists()
+    line = out_file.read_text().strip()
+    assert line.startswith("direct_ready="), line
+    return line.split("=", 1)[1]
+
+
 def _assert_historical_home_cache_handoff(
     tmp_path: Path, legacy_repo: Path, cargo_log: Path, plan_env: dict[str, str],
-    plan_script_miss: str, run_script: str, orig_toolchain: str, shards_payload: str,
+    plan_script_miss: str, cap_script: str, run_script: str, orig_toolchain: str, shards_payload: str,
 ) -> None:
     """Historical home-cache-only pin (ignores DEW_RUST_PREBUILT/DEW_RUST_KEPT, reads only
     `$HOME/.cache/dew/rust-artifacts/<key>/_rime.abi3.so`): valid handoff passes with zero Cargo."""
@@ -447,13 +470,14 @@ def _assert_historical_home_cache_handoff(
     cargo_log.write_text("")
     shard_home = tmp_path / "hist-shard-home"
     shard_home.mkdir()
+    hist_ready = _resolve_rust_cap(cap_script, hist_repo, hist_sha, plan_env, tmp_path / "hist-cap-out")
+    assert hist_ready == "false"
     res_hist_ok = subprocess.run(
         ["bash", "-c", run_script], cwd=hist_repo, capture_output=True, text=True,
         env={
             **plan_env, "HOME": str(shard_home), "RUNNER_TEMP": str(hist_tmp), "INPUT_SHA": hist_sha,
             "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0", "RUST_ARTIFACT": "true",
-            "DEW_SHARD_WORKERS": "1",
-            "WORKFLOW_CAPABILITIES": str(TOOL.parent / "armada/capabilities.py"),
+            "RUST_DIRECT_READY": hist_ready, "DEW_SHARD_WORKERS": "1",
         },
     )
     assert res_hist_ok.returncode == 0, res_hist_ok.stdout + res_hist_ok.stderr
@@ -471,6 +495,7 @@ def _assert_shards_run_handoff(
     import base64
     import gzip
 
+    cap_script = next(s for s in workflow["jobs"]["shards-run"]["steps"] if s.get("id") == "rust-cap")["run"]
     run_script = next(
         s for s in workflow["jobs"]["shards-run"]["steps"] if s.get("name") == "Run shard CPU tasks"
     )["run"]
@@ -484,11 +509,11 @@ def _assert_shards_run_handoff(
     }).encode())).decode("ascii")
 
     def run_shard(target_repo: Path, sha: str, rtmp: Path) -> subprocess.CompletedProcess[str]:
+        direct = _resolve_rust_cap(cap_script, target_repo, sha, plan_env, rtmp / "rust-cap.out")
         shard_env = {
             **plan_env, "RUNNER_TEMP": str(rtmp), "INPUT_SHA": sha,
             "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0",
-            "RUST_ARTIFACT": "true", "DEW_SHARD_WORKERS": "1",
-            "WORKFLOW_CAPABILITIES": str(TOOL.parent / "armada/capabilities.py"),
+            "RUST_ARTIFACT": "true", "RUST_DIRECT_READY": direct, "DEW_SHARD_WORKERS": "1",
         }
         return subprocess.run(
             ["bash", "-c", run_script], cwd=target_repo, capture_output=True, text=True, env=shard_env,
@@ -555,7 +580,7 @@ def _assert_shards_run_handoff(
     assert cargo_log.read_text() == ""
 
     _assert_historical_home_cache_handoff(
-        tmp_path, legacy_repo, cargo_log, plan_env, plan_script_miss, run_script,
+        tmp_path, legacy_repo, cargo_log, plan_env, plan_script_miss, cap_script, run_script,
         orig_toolchain, shards_payload,
     )
 
