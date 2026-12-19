@@ -1351,6 +1351,47 @@ def _check_explicit_vocab_taken_apart(rng) -> None:
         assert_fp32_reduction_bound(got_y, np.asarray(ref_y), np.maximum(np.abs(ref_y), 1.0), terms=8)
         assert_fp32_reduction_bound(got_g, np.asarray(ref_g), np.maximum(np.abs(ref_g), 1.0), terms=64)
 
+    # Meshless `table_rows` (outside `jax.set_mesh`) with replicated IDs and an Explicit vocab-sharded
+    # table resolves the operand mesh for both small (gather) and large (bounded `_taken_apart`) lookups
+    # so forward, pullback, and collective pricing agree (row 17931).
+    fsdp4 = MeshSpec(fsdp=4, explicit=("fsdp",)).build(jax.devices()[:4])
+    sh_tbl = jax.device_put(rng.normal(size=(64, 8)).astype(np.float32),
+                            NamedSharding(fsdp4, PartitionSpec("fsdp", None)))
+    for ids_shape, expect_shard_map in (((2, 2), False), ((4, 12), True)):
+        raw_ids = rng.integers(0, 64, size=ids_shape, dtype=np.int32)
+        raw_w = rng.normal(size=(*ids_shape, 8)).astype(np.float32)
+        (_, ref_y), ref_g = jax.jit(jax.value_and_grad(big_loss, has_aux=True))(
+            np.asarray(sh_tbl), raw_ids, raw_w)
+        rep_ids = jax.device_put(raw_ids, NamedSharding(fsdp4, PartitionSpec()))
+        rep_w = jax.device_put(raw_w, NamedSharding(fsdp4, PartitionSpec()))
+        traced = jax.make_jaxpr(lambda t, i: blocks.table_rows(t, i, jnp.float32))(sh_tbl, rep_ids)
+        has_map = any(eq.primitive.name == "shard_map" for eq in programs.equations(traced.jaxpr))
+        assert has_map is expect_shard_map, (ids_shape, has_map, traced.jaxpr)
+        (_, got_y), got_g = jax.jit(jax.value_and_grad(big_loss, has_aux=True))(sh_tbl, rep_ids, rep_w)
+        assert got_y.sharding.spec == PartitionSpec(None, None, None), got_y.sharding
+        assert got_g.sharding.spec == PartitionSpec("fsdp", None), got_g.sharding
+        assert_fp32_reduction_bound(got_y, np.asarray(ref_y), np.maximum(np.abs(ref_y), 1.0), terms=8)
+        assert_fp32_reduction_bound(got_g, np.asarray(ref_g), np.maximum(np.abs(ref_g), 1.0), terms=64)
+        # Closed-over concrete Explicit table captured inside meshless jit/eval_shape (must use abstract
+        # mesh context while staging, never `jax.set_mesh`, row 17931).
+        from jax.core import ShapedArray
+
+        closed_traced = jax.make_jaxpr(lambda i: blocks.table_rows(sh_tbl, i, jnp.float32))(rep_ids)
+        out_aval = closed_traced.out_avals[0]
+        assert isinstance(out_aval, ShapedArray)
+        assert out_aval.sharding.spec == PartitionSpec(None, None, None), out_aval
+        assert (any(eq.primitive.name == "shard_map" for eq in programs.equations(closed_traced.jaxpr))
+                is expect_shard_map)
+        closed_shape = jax.eval_shape(lambda i: blocks.table_rows(sh_tbl, i, jnp.float32), rep_ids)
+        assert closed_shape.shape == (*ids_shape, 8) and closed_shape.dtype == jnp.float32
+        closed_y = jax.jit(lambda i: blocks.table_rows(sh_tbl, i, jnp.float32))(rep_ids)
+        assert closed_y.sharding.spec == PartitionSpec(None, None, None), closed_y.sharding
+        assert_fp32_reduction_bound(closed_y, np.asarray(ref_y), np.maximum(np.abs(ref_y), 1.0), terms=8)
+        # Eager transform (`jax.vmap`) over a closed-over concrete Explicit table: `trace_state_clean()` is
+        # False even though `staged()` is False, so `typed_mesh` must use abstract context, never `set_mesh`.
+        vmapped_y = jax.vmap(lambda i: blocks.table_rows(sh_tbl, i, jnp.float32))(rep_ids)
+        assert_fp32_reduction_bound(vmapped_y, np.asarray(ref_y), np.maximum(np.abs(ref_y), 1.0), terms=8)
+
 
 def _check_hybrid_and_sm103_table_lookups(rng) -> None:
     """Verify hybrid Explicit+Auto remaining-capacity placement (where each axis divides global size alone
