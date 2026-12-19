@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Iterator
 from typing import NamedTuple
 
@@ -39,6 +40,7 @@ from .grouped_cells import (
     BEHIND,
     CUTLASS_FORWARD,
     MEASURED,
+    NARROW_TGMM_CELLS,
     REFERENCE,
     SCOREBOARDS,
     TEMPLATE,
@@ -199,6 +201,141 @@ FP32_MEASURED = _Need('fp32', lambda case: not (
 """Keeps the launches off the fp32 product of one group of the generations that measured it behind XLA's
 (`FP32_ALONE`), which XLA's takes."""
 
+def _side_free_tgmm(case: GroupedCase):
+    """`(op, ba, target, memory_rate)` when `case` is an eligible side-free, prologue-free dense
+    `MosaicTgmm` kernel gradient on a GPU with memory/SM rates; None otherwise."""
+    if (case.kind.made is not Made.KERNEL_GRADIENT or not case.kind.dense or case.kind.fp8
+            or case.kind.promoted or case.kind.gathered or case.paired):
+        return None
+    target = case.call.target
+    if (targets.tpu(target) or target.memory_rate is None or not target.memory_rate
+            or not target.multiprocessors):
+        return None
+    bound = case.call.bound.get(MosaicGmm.name)
+    if bound is None:
+        return None
+    op, ba = bound
+    if not isinstance(op, MosaicTgmm):
+        return None
+    hooks = ba.arguments['hooks']
+    if (hooks.prologue is not None or ba.arguments.get('beside')
+            or ba.arguments.get('epilogue_operands')):
+        return None
+    return op, ba, target, target.memory_rate
+
+
+def _narrow_tgmm_measured(case: GroupedCase, target: targets.GpuTarget, ba) -> bool:
+    """Whether an already-eligible side-free `case` (`_side_free_tgmm`) matches a measured cell by
+    generation, extents, rows, input dtype, output dtype, and consumer form
+    (`grouped_cells.NARROW_TGMM_CELLS`, row 17916)."""
+    out_dtype = jnp.dtype(ba.arguments['out_dtype'])
+    epilogue = ba.arguments['hooks'].epilogue
+    rows, depth, width = case.extents
+    dtype, stored = jnp.dtype(case.product.compute).name, out_dtype.name
+    candidates = [timed for gen, timed in NARROW_TGMM_CELLS
+                  if gen == target.generation and (timed.epilogue is None) == (epilogue is None)
+                  and (depth, width) in timed.matrices and timed.fewest <= rows <= timed.most
+                  and dtype == timed.dtype and timed.stored == stored]
+    if not candidates:
+        return False
+    if epilogue is None:
+        return True
+    from . import fused_gemm
+    from .grouped_cells import SUMS
+
+    form = fused_gemm.stated_epilogue(
+        lambda _, acc: epilogue(acc).astype(out_dtype), (), jax.ShapeDtypeStruct(*SUMS))
+    return any(timed.holds((depth, width), rows, dtype, stored=stored, epilogue=form)
+               for timed in candidates)
+
+
+def _tgmm_region(case: GroupedCase, verified=None):
+    """`(region, target)` for a padded memory-bound dense kernel gradient (`fused_gemm.Region`), pricing
+    Mosaic's padded walk + alignment pad/slice passes against XLA's unpadded portable dot
+    (`gemm_xla.direct_dtype`) + `gemm_xla.stored_through` epilogue/cast fusion; None when ineligible."""
+    checked = _side_free_tgmm(case) if verified is None else verified
+    if checked is None:
+        return None
+    op, ba, target, memory_rate = checked
+    assert isinstance(op, MosaicTgmm)
+    hooks = ba.arguments['hooks']
+    families = op._families(ba, target)
+    tile = op.eligible_tile(ba, target) if families else None
+    if tile is None:
+        return None
+    extents, whole = op._whole_extents(ba, families[0])
+    if not whole or whole == extents:
+        return None
+    walk = op._priced(ba, tile, target)
+    derived = op._walk_seconds(ba, tile, target)
+    if walk is None or math.isinf(derived):
+        return None
+    from dew.nn.precision import at_least_fp32
+
+    from . import fused_gemm, gemm_xla
+    from .templates.gemm import pricing
+    from .templates.gemm.hooks import hook_forms
+
+    tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']
+    rows, depth, width = case.extents
+    tok_sz = jnp.dtype(tokens.dtype).itemsize
+    cot_sz = jnp.dtype(cotangent.dtype).itemsize
+    out_dtype = jnp.dtype(ba.arguments['out_dtype'])
+    out_sz = out_dtype.itemsize
+    epilogue = hooks.epilogue
+    wide = at_least_fp32(case.product.compute)
+    direct = not ba.arguments['interpret'] and not targets.tpu(target)
+    dot_dtype = jnp.dtype(
+        gemm_xla.direct_dtype(tokens, 0, cotangent, 0, out_dtype, case.product.precision, wide)
+        if direct and epilogue is None else wide)
+    operand_bytes = float(rows * (depth * tok_sz + width * cot_sz))
+    dot_hbm_s = (operand_bytes + depth * width * dot_dtype.itemsize) / memory_rate
+    family = op.launch_family(ba, tile, target)
+    step_flops = 2 * tile.block_m * pricing.tile_columns(tile, family) * tile.block_k
+    achievable_rate = walk.multiprocessors * step_flops / walk.step_seconds
+    # Only memory-bound unpadded calls qualify; compute-bound shapes stay on Mosaic.
+    if dot_hbm_s < 2 * rows * depth * width / achievable_rate:
+        return None
+    if epilogue is not None or dot_dtype != out_dtype:
+        consumers = jax.make_jaxpr(
+            lambda sums: gemm_xla.stored_through(epilogue, sums[None], out_dtype)[0]
+        )(jax.ShapeDtypeStruct((depth, width), dot_dtype)).jaxpr
+    else:
+        consumers = None
+    whole_depth, whole_width = whole['depth'], whole['width']
+    extra_passes = tuple(float(moved) for moved in (
+        rows * (depth + whole_depth) * tok_sz if whole_depth != depth else 0,
+        rows * (width + whole_width) * cot_sz if whole_width != width else 0,
+        (whole_depth * whole_width + depth * width) * out_sz,
+    ) if moved)
+    return fused_gemm.Region(
+        rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
+        precision=case.product.precision, operand_bytes=operand_bytes, consumers=consumers,
+        captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
+        launches=(derived, None), extra_passes=extra_passes), target
+
+
+def _preferred_grouped(case: GroupedCase) -> str | None:
+    """Prefer XLA for measured padded memory-bound dense kernel gradients
+    (`grouped_cells.NARROW_TGMM_CELLS`, matched by output dtype and consumer form) when `fused_gemm.priced`
+    prices Mosaic's full region past `generation.PARITY` of XLA's unpadded portable region (row 17916).
+    Unmeasured cells/consumers, aligned shapes, compute-bound shapes, other generations, and explicit kernel
+    selections stay on Mosaic."""
+    verified = _side_free_tgmm(case)
+    if verified is None or not _narrow_tgmm_measured(case, verified[2], verified[1]):
+        return None
+    built = _tgmm_region(case, verified)
+    if built is None:
+        return None
+    from . import fused_gemm
+
+    region, target = built
+    mosaic_region_s, xla_region_s, _ = fused_gemm.priced(region, target)
+    if mosaic_region_s is None or xla_region_s is None:
+        return None
+    return XLA.name if mosaic_region_s > xla_region_s * generation.PARITY else None
+
+
 IMPLEMENTATIONS = ((MosaicGmm(), MosaicTgmm()), (CutlassGmm(), CutlassTgmm()))
 """Grouped implementations in `GROUPED` order: `(gmm, tgmm)` pairs."""
 
@@ -285,7 +422,7 @@ call the template cannot run (its legality) takes the next route in `GROUPED`'s 
 this list."""
 
 GROUPED: selection.Op[GroupedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
-    MOSAIC, CUTLASS, PRODUCTS_APART, XLA), declared=DECLARED)
+    MOSAIC, CUTLASS, PRODUCTS_APART, XLA), preferred=_preferred_grouped, declared=DECLARED)
 """The grouped selector, in a fixed order, the template first: Mosaic GPU's launch
 where it takes the call, the TPU's launch on a TPU, else XLA's program, but a
 declared cell runs its old route (`DECLARED`); CUTLASS's launches on their declared cells and by name
