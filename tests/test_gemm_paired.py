@@ -554,8 +554,8 @@ def _hooked_apart_as_portable(launches) -> bool:
     """Whether the hooked kernel gradient launches `launches` saw are launches side by side, each with its
     portable branch's (`xla_products.dispatched`'s, traced beside it: one launch apart a cotangent) and no
     other launch apart: the hook never run on each gradient apart in a side-by-side launch's place."""
-    beside = [bool(seen.arguments.arguments.get("beside")) for seen in launches
-              if isinstance(seen.op, grouped_matmul.MosaicTgmm) and seen.arguments.arguments["hooks"].epilogue]
+    hooked = [seen.arguments.arguments for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)]
+    beside = [bool(each.get("beside")) for each in hooked if each["hooks"].epilogue]
     return sum(beside) >= 1 and beside.count(False) == 2 * sum(beside)
 
 
