@@ -562,11 +562,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         copied 32 columns a chunk, it ran at 0.60x XLA's (row 17914). A second staging at three programs of
         a gated read's pair 128 x 64 leaves no third program's shared memory (row 17889): its plan holds
         none, at two programs it does."""
-        if tile.side_slots > 1 or self._side_plan(ba, tile, self.launch_family(ba, tile, target)).whole:
+        if tile.side_slots > 1 or not _epilogue_sides(ba):
             return tile
+        # Each candidate's own plan: a tile staging its sides whole holds no second staging, another of the
+        # call's may (a 64-column tile's whole beside a 128-column tile's chunks).
         derived = self._refined(ba, self._derived(ba, target, side_slots=2), target)
         slotted = [each for each in (dataclasses.replace(tile, side_slots=2), derived)
-                   if each is not None and self.legal(ba, each, target)]
+                   if each is not None and self.legal(ba, each, target)
+                   and not self._slots_refuse(ba, each, self.launch_family(ba, each, target))]
         return min((tile, *slotted), key=lambda each: self._walk_seconds(ba, each, target))
 
     def _slots_refuse(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
