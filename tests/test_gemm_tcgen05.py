@@ -681,6 +681,40 @@ def test_a_tailed_products_epilogue_takes_its_side_tiles_on_every_tile_its_progr
         np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
 
 
+@INTERPRETS
+@pytest.mark.parametrize("partitions", [2, 3], ids=["tail tiles one program each", "tail tiles shared"])
+def test_a_tailed_kernel_gradients_epilogue_takes_its_side_tiles_on_every_tile_its_programs_walk(partitions):
+    """A dense kernel gradient (`mosaic_tgmm.tgmm`, 256 rows into 256 x 192) through a momentum's update, a
+    side tile of its gradient's shape, at a one-CTA 128 x 64 tile over four programs, its last wave's two
+    tiles balanced (`tail.Tail`: 4 steps each in `partitions` ranges), interpreted as a B200's: the launch
+    takes the tail, its partials an output, where an epilogue's side tiles kept its tiles whole (row 17896);
+    its whole wave's tiles and a tail tile one program walks copy their side tiles under their products, a
+    tail tile several programs walk is loaded by the program combining it, as a product's are
+    (`mosaic_gpu._SideAwaits`): the update exact."""
+    from kernel_outputs import launched_outputs
+
+    from dew.nn.kernels.templates import tail
+
+    rows, depth, width = 256, 256, 192
+    rng = np.random.default_rng(17896)
+    x = jnp.asarray(rng.integers(-2, 3, (rows, depth)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (rows, width)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (depth, width)), jnp.float32)
+
+    def gradient(x, dy, momentum):
+        with generation.assumed("sm100"):
+            return mosaic_tgmm.tgmm(x, dy, np.asarray([rows], np.int32), tiles=tiling.Tiles(
+                128, 64, 64, 3, 1, family="tcgen05"), out_dtype=jnp.float32, multiprocessors=4, dense=True,
+                interpret=grouped_launch.INTERPRETED, epilogue=lambda sums, momentum: momentum * 0.5 + sums,
+                epilogue_operands=(momentum,), epilogue_axes=SIDE_TILES[:1],
+                balanced=tail.Tail(waves=1, iterations=8, partitions=partitions, steps=4))
+
+    ((_, (partials, got)),) = launched_outputs(gradient, x, dy, momentum)
+    assert partials.dtype == np.float32 and partials.ndim == 5, partials.shape
+    want = np.asarray(momentum) * 0.5 + np.asarray(x, np.float32).T @ np.asarray(dy, np.float32)
+    np.testing.assert_array_equal(np.asarray(got).reshape(depth, width), want)
+
+
 def _side_tiled_launch(kernel: str):
     """A B200's launch of four one-CTA tiles at one accumulator turn over two programs, each program's
     second tile's side tiles restaged after its first's: `gmm`'s dense product (256 rows of 64 by 128
