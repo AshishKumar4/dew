@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Sequence
+from typing import overload
 
 import jax
 import numpy as np
@@ -253,6 +254,16 @@ def banks_shared(matrices: tuple) -> bool:
     """Whether each of a call's matrices side by side (`gemm.gemm`'s `beside`) is one matrix its groups share,
     so the call's groups are one of its routed rows with theirs (`product_sizes`, row 17888)."""
     return all(grouped_shape(each.shape)[0] == 1 for each in matrices)
+
+
+@overload
+def product_sizes(group_sizes: np.ndarray, matrices: int, *, stacked: bool = ...,
+                  read: bool = ...) -> np.ndarray: ...
+
+
+@overload
+def product_sizes(group_sizes: jax.Array, matrices: int, *, stacked: bool = ...,
+                  read: bool = ...) -> jax.Array: ...
 
 
 def product_sizes(group_sizes: jax.Array | np.ndarray, matrices: int, *, stacked: bool = False,

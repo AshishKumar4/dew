@@ -1024,7 +1024,7 @@ where a receipt measured it faster (a decode-sized call on an A100 or an H100: `
 named (`generation.chosen(nvfp4='packed')`), and it plans a tile."""
 
 
-def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | np.ndarray | None = None,
+def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None = None,
                   gather: jax.Array | Gather | None = None, *, layer: jax.Array | None = None, out_dtype,
                   interpret_on_cpu: bool = False) -> jax.Array:
     """`lhs · W` of an NVFP4 matrix `W` (`NvFp4`), its weights frozen (a quantized checkpoint's): `lhs`
@@ -1091,7 +1091,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | np.nda
     # The frozen tensor scale (a matrix's, its columns', a group's: each row its group's, in `factored`) and
     # the owed 2^8.
     scale = jax.lax.stop_gradient(jnp.asarray(bank.scale, jnp.float32))
-    return factored(product, operands, scale, held, groups=None if group_sizes is None else jnp.asarray(sizes),
+    return factored(product, operands, scale, held, groups=None if group_sizes is None else sizes,
                     owed=bits.NVFP4_OWED, finished=finished).astype(out_dtype)
 
 
