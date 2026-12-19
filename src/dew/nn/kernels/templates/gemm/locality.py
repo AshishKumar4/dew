@@ -761,12 +761,15 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         unit = math.lcm(*(form.unit for form in forms if form is not None))
         after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
         # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
-        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding is the
-        # first's (a hook declared local, bound as it is at every width), sideless; another width's own
-        # domain binds another program, which no launch shares, so none runs it.
-        if set(beside) - {first} and (ba.get('epilogue_operands') or any(
-                bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit) is not after
-                for width in set(beside) - {first})):
+        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding
+        # computes what the first's does (`_computes_alike`: a hook declared local, bound as it is at every
+        # width, or one whose restriction at each width is the same program at a common tile), sideless;
+        # another width's own domain binds another program (a hook reading its width), which no launch
+        # shares, so none runs it.
+        others = [bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit)
+                  for width in set(beside) - {first}]
+        if others and (ba.get('epilogue_operands')
+                       or not all(_computes_alike(other, after, hooks) for other in others)):
             after, handed = None, hooks.epilogue
         elif not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
@@ -775,6 +778,24 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
         if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
+
+
+def _computes_alike(other, first, hooks) -> bool:
+    """Whether `other`, a launch's epilogue bound at another width of its matrices side by side (`bound`),
+    computes what `first`, bound at the first's, does at every tile: the same binding, or both restricted to
+    a fragment (`tile_callable`) and one program at a common tile as the launch keys its hook
+    (`tuning.program` at `grouped_launch.hook_operands`' tile: their operations and the constants they
+    capture), so a grouped-query projection's 128 query and 64 key columns through one round trip in bf16
+    share it (row 17883) and a hook reading its width binds another at each."""
+    from dew.nn.kernels import grouped_launch, tuning
+
+    if other is first:
+        return True
+    if not (tile_callable(other) and tile_callable(first)):
+        return False
+    tiles = grouped_launch.hook_operands(dataclasses.replace(hooks, epilogue=first), 'epilogue',
+                                         hooks.accumulators, grouped_launch.epilogue_extent(hooks))
+    return tuning.program(other, *tiles) == tuning.program(first, *tiles)
 
 
 def _restricts_whole(epilogue) -> bool:
