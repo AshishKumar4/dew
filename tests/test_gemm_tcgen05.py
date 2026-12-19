@@ -977,6 +977,41 @@ def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait
     assert updated.seconds(1) > bare.seconds(1), (updated, bare)
 
 
+def test_a_b300s_kernel_gradient_charges_its_side_reads_once():
+    """A B300's kernel gradient through a column-local momentum update at 37 x 4 tiles, one wave
+    (`_column_local_gradient`, row 17765), its accumulators in two turns, its whole side tiles copied as each
+    tile finishes (`pricing.Awaits.read`): its quote past the bare gradient's at its tile by its side tiles'
+    bytes at the memory's rate once, at most a third more for each tile's copy latency, where its stored
+    stream and its finish's copies charged them both (row 17914's review)."""
+    from dew._rime import facts as cost
+
+    gradient, shapes = _column_local_gradient(depth=37 * 128, width=4 * 128)
+    with generation.assumed("sm103"):
+        target = generation.gpu_target()
+        walks = []
+        for each in (shapes, shapes[:2]):
+            bare = len(each) == 2
+
+            def called(*operands, bare=bare):
+                if not bare:
+                    return gradient(*operands)
+                with generation.chosen(grouped_matmul="mosaic"):
+                    return gemm.gemm_t(*operands, None, out_dtype=jnp.float32,
+                                       precision=jax.lax.Precision.DEFAULT)
+
+            with tuning.seen() as seen:
+                jax.eval_shape(called, *each)
+            [(op, ba, config)] = [(call.op, call.arguments, call.config) for call in seen
+                                  if isinstance(call.op, grouped_matmul.MosaicTgmm)]
+            # Each at the update's pinned tile (`_column_local_gradient`'s, its family's two turns).
+            tile = walks[0][1] if walks else config
+            walks.append((op._priced(ba, tile, target), tile))
+    (updated, _), (plain, _) = walks
+    sides = cost.stored(*shapes[2:]) / target.memory_rate
+    assert updated.awaited > 0 and not updated.awaited_early, updated
+    assert sides <= updated.seconds(1) - plain.seconds(1) <= 4 / 3 * sides, (updated, plain, sides)
+
+
 def _adapted_shift(sources: int, *, named: bool = True):
     """An adapted anchored read's shift (row 17674) at a looped decoder's shapes: two batch rows of 4096
     tokens of 2048, the adapters' three rows of rank 32 (`[8192, 96] @ [96, 2048]`, grouped by batch row),

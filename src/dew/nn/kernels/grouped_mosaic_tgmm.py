@@ -372,19 +372,20 @@ class MosaicTgmm(_Mosaic):
                                  bounded=not (bool(ba.arguments.get('dense')) or whole_steps))
         family = self.launch_family(ba, tile, target)
         part = (tile.share, pricing.tile_columns(tile, family))
+        awaits = pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
+                                     turns=pricing.walk_turns(tile, family), programs=tile.programs,
+                                     consumers=tile.warpgroups, tail=None if tail is None else tail.tail)
+        # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.read`).
+        read = 0 if awaits.read else cost.stored(*ba.arguments.get('epilogue_operands', ()))
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
-                           stored=jnp.dtype(ba.arguments['out_dtype']).itemsize + cost.stored(
-                               *ba.arguments.get('epilogue_operands', ())) / max(groups * depth * width, 1),
+                           stored=jnp.dtype(ba.arguments['out_dtype']).itemsize
+                           + read / max(groups * depth * width, 1),
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target),
                            serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=tail,
-                           awaited=pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
-                                                       turns=pricing.walk_turns(tile, family),
-                                                       programs=tile.programs, consumers=tile.warpgroups,
-                                                       tail=None if tail is None else tail.tail))
+                           else 0.0, tail=tail, awaited=awaits)
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a

@@ -296,14 +296,17 @@ def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, d
 class Awaits(NamedTuple):
     """A tile's wait on its epilogue side tiles' copies (`side_awaits`): its `seconds`, the `tiles` of a
     program that wait so in series (every tile of the busiest multiprocessor's over its programs where None),
-    whether its copies were issued `early`, before its products, which its own walk then hides, and the
+    whether its copies were issued `early`, before its products, which its own walk then hides, the
     `pieces` they are staged in, each next piece's copied as the last one's is read out, which its epilogue
-    hides (`SplitWalk.finished`)."""
+    hides (`SplitWalk.finished`), and whether `seconds` reads the side tiles' bytes on its finish's chain
+    (`read`: copied as it finishes), which its launch's stored stream then holds none of (`SplitWalk.stored`:
+    each byte charged once)."""
 
     seconds: float = 0.0
     tiles: int | None = None
     early: bool = False
     pieces: int = 1
+    read: bool = False
 
 
 def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
@@ -312,8 +315,9 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
     of a program that wait so (`SplitWalk.awaited`, `awaited_tiles`), `sides` each side operand's axes and
     dtype, staged at its `part` of a tile at its read-out's `read` columns (`allocations.side_shapes`): each
     staged piece of every side copied in turn, at the target's measured seconds of a copy and of its bytes
-    (`copy_latency`), its bytes no faster than its share of its multiprocessor's share of the memory's rate,
-    its `programs`' `consumers` each copying at once, as every one of a full wave's
+    (`copy_latency`); where copied as it finishes (`Awaits.read`), its bytes no faster than its share of its
+    multiprocessor's share of the memory's rate, its `programs`' `consumers` each copying at once, as every
+    one of a full wave's
     does: a B300's copy alone moves 251 GB/s, nearly five times its multiprocessor's share, at which a one-CTA
     128 x 256 tile's seven sides of an adapted shift priced under its memory's floor's quote and ran at 0.60x
     XLA's (row 17914). Staged a read-out chunk at a time, its pieces copied as it finishes, each next one's
@@ -334,17 +338,17 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
         return Awaits()
     staged, shapes = allocations.side_shapes(family, part, read, tuple(side_axes for side_axes, _ in sides))
     fixed, per_byte = target.copy_latency
-    if target.memory_rate and target.multiprocessors:
-        per_byte = max(per_byte, programs * consumers * target.multiprocessors / target.memory_rate)
     moved = sum(math.prod(shape) * jnp.dtype(dtype).itemsize
                 for shape, (_, dtype) in zip(shapes, sides, strict=True))
     pieces = -(-part[1] // staged)
-    seconds = pieces * (fixed + per_byte * moved)
-    if pieces > 1:
-        return Awaits(seconds, pieces=pieces if allocations.side_slots(staged, part[1], programs) > 1 else 1)
-    if turns > 1 or not allocations.copied_early(family, whole=True):
-        return Awaits(seconds)
-    return Awaits(seconds, early=True) if tail is None else Awaits(seconds, _shared_reached(tail))
+    if pieces == 1 and turns == 1 and allocations.copied_early(family, whole=True):
+        # Copied under its products, its bytes the stored stream's beside them.
+        seconds = fixed + per_byte * moved
+        return Awaits(seconds, early=True) if tail is None else Awaits(seconds, _shared_reached(tail))
+    if target.memory_rate and target.multiprocessors:
+        per_byte = max(per_byte, programs * consumers * target.multiprocessors / target.memory_rate)
+    slots = allocations.side_slots(staged, part[1], programs)
+    return Awaits(pieces * (fixed + per_byte * moved), pieces=pieces if slots > 1 else 1, read=True)
 
 
 def _shared_reached(tail: tail_of.Tail) -> int:
