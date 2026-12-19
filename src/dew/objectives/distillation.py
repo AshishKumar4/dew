@@ -265,18 +265,25 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
                 "pairs in features, and none were named")
         self.feature_loss: FeatureLoss = feature_loss
         self.divergence = divergence
+        # A new teacher computes in no recipe; a resume takes the one its step's did (`resumed`).
+        self._teacher_in_recipe = False
+        self._bind_student(student)
+
+    def _bind_student(self, student: Objective[Loss, Effects]) -> None:
+        """Bind `student` and every wrapper capability derived from it (`inputs`, `counts_tokens`,
+        `passes_progress`, and the teacher-excluding `ema` rule) in one place."""
+        self.student = student
         self.inputs = student.inputs
         # The student's batches and their tokens, which the teacher scores too.
         self.counts_tokens = student.counts_tokens
         # The student's loss runs as its own (`predict`), passing the run's progress as it does; the
         # frozen teacher reads the run's end.
         self.passes_progress = student.passes_progress
-        # A new teacher computes in no recipe; a resume takes the one its step's did (`resumed`).
-        self._teacher_in_recipe = False
         averaged = student.ema
         # The EMA follows what moves, on the student's own clock; the teacher never does.
         self.ema = None if averaged is None else replace(
-            averaged, select=lambda path: path[0] != TEACHER and averaged.follows(path))
+            averaged, select=lambda path, _avg=averaged: path[0] != TEACHER and _avg.follows(path))
+        self.__dict__.pop("_projection_shapes", None)
 
     def data(self, tokenizer: Tokenizer | None = None) -> ObjectiveData:
         """The student's record and batch steps: the teacher scores the batch the student reads."""
@@ -464,26 +471,47 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         recipe = _run_recipe() if self._teacher_in_recipe else None
         return {**super().training_record(), TEACHER_RECIPE: recipe}
 
+    def _student_training(self, training: JSON) -> tuple[bool, JSON]:
+        """Whether a saved student training record or checkpoint envelope is present in `training`, and the
+        record handed to `self.student.resumed` / `resumed_training`: its nested `"student"` entry merged
+        over checkpoint-level fields outside this wrapper's own attributes, or a non-dict canonical binding
+        verbatim."""
+        if not isinstance(training, dict):
+            return False, None
+        own = {name for name in vars(self) if not name.startswith("_")} | {TEACHER_RECIPE}
+        envelope = {key: value for key, value in training.items() if key not in own}
+        if "student" not in training:
+            return (True, envelope) if envelope else (False, None)
+        student = training["student"]
+        return True, ({**envelope, **student} if isinstance(student, dict) else student)
+
     def resumed(self, training: JSON) -> Self:
-        """`Objective.resumed`: a copy whose teacher computes in a recipe where the step's did
-        (`saved_teacher_recipe`), one a Dew saved before the record named the teacher's recipe computed under
-        one among them, so a run resumed as it was configured continues its computation, its record stating
-        that recipe again (row 17612); this one where the step's teacher computed as its does, a new run's
-        in none."""
+        """`Objective.resumed`: compose the student's resumed objective (`self.student.resumed`) with a
+        teacher matching the saved recipe (`saved_teacher_recipe`), returning `self` when neither changes."""
         in_recipe = isinstance(training, dict) and saved_teacher_recipe(training) is not None
-        if in_recipe == self._teacher_in_recipe:
+        has_student, student_record = self._student_training(training)
+        resumed_student = self.student.resumed(student_record) if has_student else self.student
+        if in_recipe == self._teacher_in_recipe and resumed_student is self.student:
             return self
         variant = copy.copy(self)
         variant._teacher_in_recipe = in_recipe
+        if resumed_student is not self.student:
+            variant._bind_student(resumed_student)
         return variant
 
     def resumed_training(self, training: JSON) -> JSON:
-        """Canonical resume binding: only the resolved teacher recipe for `DistillationObjective`'s own
-        `resumed`, so legacy omitted-key and resumed explicit-key checkpoints share one AOT binding while
-        subclasses overriding `resumed` keep the full saved training record."""
+        """Canonical resume binding: the resolved teacher recipe composed with the student's own canonical
+        binding when `self.student.resumed` changes it; subclasses overriding `resumed` keep the full
+        saved training record."""
         if type(self).resumed is not DistillationObjective.resumed:
             return super().resumed_training(training)
-        return {TEACHER_RECIPE: saved_teacher_recipe(training) if isinstance(training, dict) else None}
+        binding: dict[str, JSON] = {
+            TEACHER_RECIPE: saved_teacher_recipe(training) if isinstance(training, dict) else None,
+        }
+        has_student, student_record = self._student_training(training)
+        if has_student and self.student.resumed(student_record) is not self.student:
+            binding["student"] = self.student.resumed_training(student_record)
+        return binding
 
     def model_variables(self, variables: Variables) -> Variables:
         """Return the student's model tree, without the teacher or the feature projections."""
