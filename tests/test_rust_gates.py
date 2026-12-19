@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import types
 from pathlib import Path
 from typing import ClassVar
@@ -276,15 +277,56 @@ def _assert_prunes_and_aborts_on_helper_failure(
     assert res.returncode != 0 and not bad_seen.exists() and not bad_kept.exists()
 
 
+def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Path) -> None:
+    import yaml
+
+    workflow_text = (TOOL.parents[1] / ".github/workflows/train-gha.yml").read_text()
+    assert gates.rust_inputs.render_workflow_paths(workflow_text) == workflow_text
+    stale_workflow = tmp_path / "stale-train-gha.yml"
+    stale_workflow.write_text(workflow_text.replace("      - licenses/highs-LICENSE\n", ""))
+    subprocess.run(
+        [sys.executable, str(root / "tools/rust_inputs.py"), "sync-workflow", str(stale_workflow)],
+        check=True,
+    )
+    assert stale_workflow.read_text() == workflow_text
+    workflow = yaml.safe_load(workflow_text)
+    expected_globs = list(gates.rust_inputs.gha_extension_globs())
+    on_block = workflow.get("on") or workflow.get(True)
+    push_paths = on_block["push"]["paths"]
+    for pattern in expected_globs:
+        assert pattern in push_paths, (pattern, push_paths)
+    for job_name in ("warm-cache", "lint-shard", "shards-plan", "shards-run"):
+        steps = workflow["jobs"][job_name]["steps"]
+        key_step = next(step for step in steps if step.get("id") == "rust-key")
+        assert "tools/rust_inputs.py extension-digest" in key_step["run"], (job_name, key_step)
+        rust_cache_steps = [
+            step for step in steps
+            if (step.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
+        ]
+        assert rust_cache_steps, job_name
+        for step in rust_cache_steps:
+            assert step["with"]["key"] == "${{ steps.rust-key.outputs.key }}", (job_name, step)
+    plan_job = workflow["jobs"]["shards-plan"]
+    run_job = workflow["jobs"]["shards-run"]
+    assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
+    assert any(
+        s.get("uses", "").startswith("actions/upload-artifact@")
+        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
+        for s in plan_job["steps"]
+    )
+    assert any(
+        s.get("uses", "").startswith("actions/download-artifact@")
+        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
+        and "needs.shards-plan.outputs.rust_artifact == 'true'" in str(s.get("if", ""))
+        for s in run_job["steps"]
+    )
+
+
 def test_cargo_keys_include_highs_license_and_exclude_lean_across_gates_build_and_workflow(gates, tmp_path):
     """Canonical Cargo build inputs (`tools/rust_inputs.py`) include `licenses/highs-LICENSE` and exclude
     `rust/lean/` across `tools/rust_gates.py`, `tools/build_rust.sh`, and `.github/workflows/train-gha.yml`:
     a Lean-only edit re-keys only `lean` (leaving Cargo gates and `build_rust.sh` warm), while a
     `licenses/highs-LICENSE` edit re-keys every Rust gate and triggers a fresh extension build."""
-    import re
-
-    import yaml
-
     root = tmp_path / "repo"
     laid(root, {
         "rust/Cargo.toml": "[workspace]\n",
@@ -346,34 +388,4 @@ def test_cargo_keys_include_highs_license_and_exclude_lean_across_gates_build_an
     assert seen.read_text().splitlines() == ["cargo ran", "cargo ran", "cargo ran"]
 
     _assert_prunes_and_aborts_on_helper_failure(gates, root, env, tmp_path)
-
-    # Workflow push trigger paths and `rust-artifacts` cache key match `rust_inputs.gha_extension_globs()`.
-    workflow = yaml.safe_load((TOOL.parents[1] / ".github/workflows/train-gha.yml").read_text())
-    expected_globs = list(gates.rust_inputs.gha_extension_globs())
-    on_block = workflow.get("on") or workflow.get(True)
-    push_paths = on_block["push"]["paths"]
-    for pattern in expected_globs:
-        assert pattern in push_paths, (pattern, push_paths)
-    restore_rust = next(
-        step for step in workflow["jobs"]["warm-cache"]["steps"] if step.get("id") == "restore-rust"
-    )
-    key_expr = restore_rust["with"]["key"]
-    match = re.search(r"hashFiles\(([^)]+)\)", key_expr)
-    assert match is not None, key_expr
-    listed = [tok.strip().strip("'\"") for tok in match.group(1).split(",")]
-    assert listed == expected_globs, (listed, expected_globs)
-    # Cold rust/ builds run once in shards-plan and hand off via a workflow artifact to every shards-run job.
-    plan_job = workflow["jobs"]["shards-plan"]
-    run_job = workflow["jobs"]["shards-run"]
-    assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
-    assert any(
-        s.get("uses", "").startswith("actions/upload-artifact@")
-        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
-        for s in plan_job["steps"]
-    )
-    assert any(
-        s.get("uses", "").startswith("actions/download-artifact@")
-        and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
-        and "needs.shards-plan.outputs.rust_artifact == 'true'" in str(s.get("if", ""))
-        for s in run_job["steps"]
-    )
+    _assert_workflow_uses_canonical_rust_inputs(gates, root, tmp_path)

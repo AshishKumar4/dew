@@ -1416,6 +1416,21 @@ worker.wait()
     )
     assert (kill_rc, kill_timed_out) == (-9, False) and kill_rc in (137, -9) and kill_cpu is not None
 
+    # Row 17980: when the deadline arrives after the child has already died (e.g. SIGKILL/OOM), observing
+    # the pinned unreaped child prevents latching 124 and preserves `-9`. Run inside an isolated child
+    # process so `_enable_subreaper()` does not alter the pytest worker itself.
+    race_probe = (
+        f"import json, os, sys; sys.path.insert(0, {str(ROOT / 'tools' / 'armada')!r}); "
+        "import shard_task; orig = shard_task._wait_exited_unreaped; "
+        "shard_task._wait_exited_unreaped = lambda pid, timeout=None: (orig(pid, None), False)[1]; "
+        "r, w = os.pipe(); "
+        f"shard_task._subreaper_main(0.0, w, [sys.executable, {str(killed_script)!r}]); "
+        "print(json.dumps(shard_task._read_pipe_json(r)))"
+    )
+    raced_out = subprocess.run([sys.executable, "-c", race_probe], check=True, capture_output=True, text=True)
+    raced_meta = json.loads(raced_out.stdout)
+    assert raced_meta.get("expired") is False and raced_meta.get("returncode") == -9, raced_meta
+
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         began = time.monotonic()
         done = pool.submit(shard_task.ran, [sys.executable, str(finished)], cwd=str(tmp_path),

@@ -90,8 +90,13 @@ def extension_digest(root: Path = Path(".")) -> bytes:
     return digest.digest()
 
 
+WORKFLOW_PATH = Path(".github/workflows/train-gha.yml")
+_WORKFLOW_BEGIN = "# BEGIN rust_inputs.gha_extension_globs (sync via: python3 tools/rust_inputs.py sync-workflow)"
+_WORKFLOW_END = "# END rust_inputs.gha_extension_globs"
+
+
 def gha_extension_globs() -> tuple[str, ...]:
-    """GitHub Actions `hashFiles` / `push.paths` patterns matching `EXTENSION_BUILD` exactly."""
+    """GitHub Actions `push.paths` trigger patterns matching `EXTENSION_BUILD` exactly."""
     return (
         f"{RUST_ROOT}/**",
         *(f"!{RUST_ROOT}/{sub}/**" for sub in CARGO_EXCLUDED_SUBDIRS if sub != "target"),
@@ -100,11 +105,33 @@ def gha_extension_globs() -> tuple[str, ...]:
     )
 
 
+def render_workflow_paths(text: str) -> str:
+    """Rewrite the generated extension trigger-path block in `.github/workflows/train-gha.yml` from
+    `gha_extension_globs()`, preserving surrounding lines and indentation."""
+    lines = text.splitlines(keepends=True)
+    begin = next((i for i, line in enumerate(lines) if line.strip() == _WORKFLOW_BEGIN), None)
+    end = next((i for i, line in enumerate(lines) if line.strip() == _WORKFLOW_END), None)
+    if begin is None or end is None or end <= begin:
+        raise ValueError(f"missing {_WORKFLOW_BEGIN!r} .. {_WORKFLOW_END!r} markers")
+    indent = lines[begin][: len(lines[begin]) - len(lines[begin].lstrip(" "))]
+    rendered = [
+        f"{indent}- '{glob}'\n" if glob.startswith("!") else f"{indent}- {glob}\n"
+        for glob in gha_extension_globs()
+    ]
+    return "".join((*lines[: begin + 1], *rendered, *lines[end:]))
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "extension-digest":
         print(extension_digest(Path(".")).hex())
     elif cmd == "sync-except":
         print("\n".join(CARGO_EXCLUDED_SUBDIRS))
+    elif cmd == "sync-workflow":
+        target = Path(sys.argv[2]) if len(sys.argv) > 2 else WORKFLOW_PATH
+        current = target.read_text()
+        updated = render_workflow_paths(current)
+        if updated != current:
+            target.write_text(updated)
     else:
-        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except>")
+        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|sync-workflow [path]>")

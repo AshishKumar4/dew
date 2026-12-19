@@ -9,6 +9,7 @@ on:
       - .python-version
       - pyproject.toml
       - tools/armada/fixtures.epoch
+      # BEGIN rust_inputs.gha_extension_globs (sync via: python3 tools/rust_inputs.py sync-workflow)
       - rust/**
       - '!rust/lean/**'
       - rust-toolchain.toml
@@ -17,6 +18,7 @@ on:
       - tools/sync_tree.py
       - tools/rust_toolchain.sh
       - tools/rust_inputs.py
+      # END rust_inputs.gha_extension_globs
       - .github/workflows/train-gha.yml
   workflow_dispatch:
     inputs:
@@ -135,15 +137,25 @@ jobs:
         with:
           path: tests/fixtures/fetched
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
-      # rust/'s extension built once for every shard, kept by what it is made of (tools/build_rust.sh); a commit
-      # that leaves rust/ alone restores it and builds nothing.
+      # rust/'s extension built once for every shard, kept by what it is made of (tools/rust_inputs.py
+      # extension-digest); a commit that leaves those inputs alone restores it and builds nothing.
+      - &rust-key
+        id: rust-key
+        name: Compute canonical Rust extension cache key
+        if: hashFiles('rust/**') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(python3 tools/rust_inputs.py extension-digest)
+          [ -n "$digest" ]
+          echo "key=rust-v2-${{ runner.os }}-$digest" >> "$GITHUB_OUTPUT"
       - id: restore-rust
         if: hashFiles('rust/**') != ''
         uses: actions/cache/restore@v4
         # The one statement of the kept extension's path and key, which every reader and the save alias.
         with: &rust-artifacts
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', '!rust/lean/**', 'rust-toolchain.toml', 'licenses/highs-LICENSE', 'tools/build_rust.sh', 'tools/sync_tree.py', 'tools/rust_toolchain.sh', 'tools/rust_inputs.py') }}
+          key: ${{ steps.rust-key.outputs.key }}
       - name: Build rust/'s extension
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         shell: bash
@@ -277,6 +289,7 @@ jobs:
             fixtures-
       # rust/'s extension the collected tests import, as main's warm job keeps it for every shard: the collect
       # gates' tools/build_rust.sh copies a key restored here and builds only one missing.
+      - *rust-key
       - uses: actions/cache/restore@v4
         if: matrix.shard.collects && hashFiles('rust/**') != ''
         with: *rust-artifacts
@@ -584,6 +597,7 @@ jobs:
           PY
       # On a cold rust/ key, build _rime.abi3.so ONCE here and hand the ~4 MB extension to every shard via
       # a workflow artifact so 32 parallel shard runners never slam external sources or recompile 32x.
+      - *rust-key
       - id: restore-rust
         if: hashFiles('rust/**') != ''
         uses: actions/cache/restore@v4
@@ -663,6 +677,7 @@ jobs:
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
           restore-keys: |
             fixtures-
+      - *rust-key
       - uses: actions/cache/restore@v4
         if: hashFiles('rust/**') != '' && needs.shards-plan.outputs.rust_artifact != 'true'
         with: *rust-artifacts
