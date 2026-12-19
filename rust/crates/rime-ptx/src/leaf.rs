@@ -817,7 +817,7 @@ mod tests {
         nctaid: (u32, u32),
         meta: &GemmLeafMeta,
         mem: &mut GlobalMem<'_>,
-    ) {
+    ) -> Result<(), String> {
         let meta_bytes = meta_to_bytes(meta);
         let mut smem = vec![0u8; GEMM_LEAF_SMEM_BYTES as usize];
         let mut threads: Vec<ThreadState> = Vec::with_capacity(256);
@@ -856,14 +856,17 @@ mod tests {
                         continue;
                     }
                     let expected = waiters[0].1;
-                    assert!(
-                        expected > 0 && expected.is_multiple_of(32) && (expected as usize) <= n_threads,
-                        "illegal PTX bar.sync {bid}, {expected} participant count"
-                    );
-                    assert!(
-                        waiters.iter().all(|&(_, c)| c == expected),
-                        "mismatched bar.sync {bid} participant counts across threads"
-                    );
+                    if expected == 0 || !expected.is_multiple_of(32) || (expected as usize) > n_threads
+                    {
+                        return Err(format!(
+                            "illegal PTX bar.sync {bid}, {expected} participant count"
+                        ));
+                    }
+                    if !waiters.iter().all(|&(_, c)| c == expected) {
+                        return Err(format!(
+                            "mismatched bar.sync {bid} participant counts across threads"
+                        ));
+                    }
                     if waiters.len() >= expected as usize {
                         for &(idx, _) in waiters.iter().take(expected as usize) {
                             threads[idx].barrier_wait = None;
@@ -877,12 +880,11 @@ mod tests {
                 }
             }
             if threads.iter().all(|t| t.done) {
-                break;
+                return Ok(());
             }
-            assert!(
-                made_progress,
-                "CTA barrier deadlock or divergence detected in emitted PTX!"
-            );
+            if !made_progress {
+                return Err("CTA barrier deadlock or divergence detected in emitted PTX".into());
+            }
         }
     }
 
@@ -965,7 +967,7 @@ mod tests {
                 virtual_stores: None,
             };
             // Single CTA `(1, 1)` forces grid-stride iteration over both M and N tiles.
-            run_cta(&prog, (0, 0), (1, 1), &meta, &mut gmem);
+            run_cta(&prog, (0, 0), (1, 1), &meta, &mut gmem).unwrap();
             for r in 0..m {
                 for c in 0..n {
                     let mut sum = 0.0f32;
@@ -983,12 +985,33 @@ mod tests {
                     );
                 }
             }
-            // Negative barrier-participation mutation: mutating `bar.sync 0;` to `bar.sync 0, 32;`
-            // must break partial-tile numerics (proving the interpreter catches under-counted barriers).
+            // Negative barrier-participation mutations:
+            // (a) mutating one `bar.sync 0;` to `bar.sync 0, 32;` triggers a conflicting
+            //     barrier-0 participant count race when warp 0 advances to the second barrier;
+            // (b) mutating both `bar.sync 0;` sites to `bar.sync 0, 32;` releases warp 0 before
+            //     warps 1..7 populate SMEM, corrupting the partial-tile GEMM output.
             if !acc && !trans_a && !trans_b {
-                let mutated_ptx = p90.replacen("bar.sync 0;", "bar.sync 0, 32;", 1);
-                assert_ne!(mutated_ptx, p90);
-                let mutated_prog = parse_ptx_body(&mutated_ptx);
+                let single_mut = p90.replacen("bar.sync 0;", "bar.sync 0, 32;", 1);
+                assert_ne!(single_mut, p90);
+                let mut single_c = c_init.clone();
+                let mut single_gmem = GlobalMem {
+                    a: &a_buf,
+                    b: &b_buf,
+                    c: &mut single_c,
+                    base_a: 0x1000_0000,
+                    base_b: 0x2000_0000,
+                    base_c: 0x3000_0000,
+                    virtual_loads: None,
+                    virtual_stores: None,
+                };
+                assert!(
+                    run_cta(&parse_ptx_body(&single_mut), (0, 0), (1, 1), &meta, &mut single_gmem)
+                        .is_err(),
+                    "single-site bar.sync 0, 32 mutation must fail barrier participation check"
+                );
+
+                let all_mut = p90.replace("bar.sync 0;", "bar.sync 0, 32;");
+                assert_ne!(all_mut, single_mut);
                 let mut mutated_c = c_init.clone();
                 let mut mutated_gmem = GlobalMem {
                     a: &a_buf,
@@ -1000,7 +1023,8 @@ mod tests {
                     virtual_loads: None,
                     virtual_stores: None,
                 };
-                run_cta(&mutated_prog, (0, 0), (1, 1), &meta, &mut mutated_gmem);
+                run_cta(&parse_ptx_body(&all_mut), (0, 0), (1, 1), &meta, &mut mutated_gmem)
+                    .unwrap();
                 assert_ne!(
                     mutated_c, c_out,
                     "under-counted bar.sync 0, 32 mutation must not match exact partial-tile output"
@@ -1040,7 +1064,8 @@ mod tests {
             (skinny_grid[0], skinny_grid[1]),
             &skinny_meta,
             &mut gmem_skinny,
-        );
+        )
+        .unwrap();
         let stores = gmem_skinny.virtual_stores.as_ref().unwrap();
         let expected_rows: Vec<u64> = (0..16).chain(std::iter::once(1_048_560)).collect();
         assert_eq!(
