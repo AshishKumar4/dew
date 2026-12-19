@@ -443,6 +443,28 @@ def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(
     assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
 
 
+@pytest.mark.parametrize(("widths", "beside"), [((320, 4), False), ((256, 128), True)],
+                         ids=["a site's rank and its inject", "whole tiles"])
+def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widths, beside):
+    """A gated residual site's projections of its 32768 normed rows of 8192 on a B300
+    (`joined.concatenated_dense`: a Qwen4-Exp site's rank of 320 beside its 4-wide inject, and two whole-tile
+    widths), traced as a step
+    lowers them: side by side where the launch, each matrix padded to its own tiles, prices no slower than
+    the matrices concatenated and their output split (`gemm_route.beside_pays`), else one product of them
+    concatenated: the site's priced 198 us side by side against 169 us concatenated, whole tiles alike
+    (row 17769)."""
+    from dew.nn.kernels import tuning
+
+    pair = _ConcatenatedPair(widths=widths)
+    x = jax.ShapeDtypeStruct((1, 32768, 8192), jnp.bfloat16)
+    params = jax.eval_shape(pair.init, jax.random.key(0), x)
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        jax.eval_shape(with_gradients(pair.apply), params, x,
+                       tuple(jax.ShapeDtypeStruct((1, 32768, width), jnp.bfloat16) for width in widths))
+    taken = any(observed.arguments.arguments.get("beside") for observed in launches)
+    assert taken is beside, [type(observed.op).__name__ for observed in launches]
+
+
 def test_a_gated_mlps_gate_and_up_side_by_side_are_as_exact_as_apart_from_float64():
     """A bf16 gated MLP whose gate and up run side by side (`gate_up` joined, the GEMM template named and
     interpreted on an assumed H100: one launch over both kernels' columns, `joined.beside_dense`, its input
