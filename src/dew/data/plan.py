@@ -554,8 +554,8 @@ def _dependencies(step) -> Mapping[str, object]:
 BALANCE_SHARES = "balance_shares"
 """The derived fact a read balancing among microbatches (`WorkBalance.split`) states the count of shares it
 was read over by, as its order deals a step's rows by share (`dew.data.compile._training_plan`; row 17560):
-a plan states it since; a position a Dew saved before states none, which is no evidence of another count,
-so it is compared only where both a saved plan and this read state one (`Plan.check`)."""
+a plan states it since; a position a Dew saved before states it where the checkpoint holding it does
+(`dew.data.balance.shares_held`) or a share's topology, and is refused where nothing does (`Plan.check`)."""
 
 IDENTITY = "structured"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
@@ -596,6 +596,29 @@ def described_under(version: int):
 def rule_in_force() -> int:
     """The plan version whose field rule describes steps now (`_RULE`, `described_under`)."""
     return _RULE.get(PLAN_VERSIONS[-1])
+
+
+_SHARES_UNSTATED: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "dew.data.plan._SHARES_UNSTATED", default=None)
+"""The count of shares a plan describes itself without (`shares_unstated`), None for none."""
+
+
+@contextlib.contextmanager
+def shares_unstated(count: int | None):
+    """Within, a plan states its identity (`Plan.identity`) as a Dew before plans stated a balance's count of
+    shares stated it: its derived facts without `BALANCE_SHARES` where that count is `count`, the count a
+    checkpoint proves its position was read over (`dew.data.balance.shares_held`), and with it where it is
+    another, so only that count reads alike (row 17627); None, as this Dew states it."""
+    token = _SHARES_UNSTATED.set(None if count is None else str(count))
+    try:
+        yield
+    finally:
+        _SHARES_UNSTATED.reset(token)
+
+
+def shares_unstated_in_force() -> str | None:
+    """The count of shares plans describe themselves without now (`shares_unstated`), None for none."""
+    return _SHARES_UNSTATED.get()
 
 
 def _stated_fields(value) -> list[str]:
@@ -1031,6 +1054,13 @@ def referenced(order: JSON, steps: Sequence[Mapping[str, JSON]]) -> JSON:
     return placed(order)
 
 
+def described_order(plan: Mapping[str, object]) -> JSON:
+    """A saved plan's record's (`Plan.record`) order, each stage described by its step's configuration as its
+    manifest holds it (`_resolved`): what a reader of a position's stages reads (`dew.data.balance`)."""
+    manifest = record(plan.get("manifest", {}), "saved data manifest")
+    return _resolved(json_value(plan.get("order"), "saved order"), _identities(manifest.get("steps", [])))
+
+
 def _resolved(order: JSON, steps: Sequence[Mapping[str, JSON]]) -> JSON:
     """`order` as a plan's record holds it (`referenced`), each stage held by its step's place described
     again by that step's configuration: the order `described` gives, which a plan compares. An order of
@@ -1320,7 +1350,10 @@ class Plan:
         }
 
     def _facts(self, topology: Mapping[str, object]) -> dict[str, JSON]:
-        return {"derived": json_value(self.derived, "derived"), "topology": json_value(topology, "topology"),
+        unstated = shares_unstated_in_force()
+        derived = {name: value for name, value in self.derived.items()
+                   if not (name == BALANCE_SHARES and value == unstated)}
+        return {"derived": json_value(derived, "derived"), "topology": json_value(topology, "topology"),
                 "rejections": self.rejections, "cache": list(self.cache), "volatile": self.volatile,
                 "members": json_value(self.members, "members"), "exact": self.manifest.exact}
 
@@ -1449,10 +1482,15 @@ class Plan:
         previous = record(saved.get("derived", {}), "saved derived order")
         for name in sorted(set(previous) | set(self.derived)) if edited is None else ():
             if name == BALANCE_SHARES and name not in previous:
-                # Saved before it was stated: no count to hold this read's to, which it resumes over.
-                _log.warning("the saved data position states no count of shares its balance dealt over (one "
-                             "saved before it was stated); it resumes as read over %s",
-                             self.derived.get(name))
+                # Saved before plans stated it: a share's own topology states the count, which its
+                # comparison holds; else the checkpoint holding it does (`dew.data.balance.shares_held`), or
+                # nothing does, and the rows it dealt are unknown (row 17627).
+                if "shares" not in record(saved.get("topology", {}), "saved data plan topology"):
+                    raise PlanChanged((f"derived.{name}",), (
+                        "the saved data position states no count of shares its balance dealt a step's rows "
+                        "among microbatches over (WorkBalance.split), and nothing it was read from states "
+                        "one: resume it from the checkpoint holding it, or relaxed, which starts the data "
+                        "again"))
             elif previous.get(name) != self.derived.get(name):
                 raise PlanChanged((f"derived.{name}",), f"saved data plan derived order {name} changed")
         if self.lowering == "per-share":

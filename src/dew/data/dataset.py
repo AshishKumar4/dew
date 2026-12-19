@@ -198,6 +198,13 @@ class DataPartition:
             raise ValueError(f"batch {batch} must divide across {self.count * self.row_multiple} row shards")
         return rows
 
+    @property
+    def dealt(self) -> DataPartition:
+        """What of the partition deals a global order's rows (its shares, row shards and ramp,
+        `dew.data.balance.dealt_rows`), the rest at its defaults: what a read of phases replays the rows each
+        trained by, and keys them (`dew.data.compile._phased`, row 17633)."""
+        return DataPartition(count=self.count, row_multiple=self.row_multiple, ramp=self.ramp)
+
 
 @functools.cache
 def _partition(mesh: Mesh, rows: tuple[str, ...]) -> DataPartition:
@@ -2077,17 +2084,17 @@ class StepPhases(Forwarding):
                  batches: Sequence[int], stated: Sequence[Callable[[], tuple[str, Ends]]],
                  opened: Callable[[int], None] = lambda phase: None,
                  shared: Sequence[Mapping[str, str]] = (), tokens: Sequence[int | None] | None = None,
-                 staging: PhaseStaging | None):
+                 staging: PhaseStaging | None, shares: int):
         if len(readers) != len(ends) or len(batches) != len(ends) or len(stated) != len(ends):
             raise ValueError(f"phases need one end, one batch and one statement each: {len(readers)} phases, "
                              f"{len(ends)} ends, {len(batches)} batches, {len(stated)} statements")
         if tokens is not None and (len(tokens) != len(ends) or any(end is not None for end in ends)):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, so "
                              "it has no end in steps until the run reaches it")
-        self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
+        self._make, self._ends, self._opened, self._shares = list(readers), list(ends[:-1]), opened, shares
         # Each phase's statement, read once a field rule (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int, bool], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, int, bool, str | None], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):
@@ -2251,8 +2258,10 @@ class StepPhases(Forwarding):
         # Its phases named by the rule its phase's reader writes its plan by (`Plan.record`), this Dew's.
         with described_under(PLAN_VERSIONS[-1]):
             identities = [self._identity(index) for index in range(phase + (not unread))]
+        # The count of shares it is read over (`_position.Phased.shares`), which its checkpoint states too.
         return json.dumps({_position.STEP_PHASES: {
             "steps": self._steps, "phase": phase, "ends": self._ends[:phase], **shared, **tokens,
+            "shares": self._shares,
             "identities": identities,
             "position": None if own is None else base64.b64encode(
                 own if isinstance(own, bytes) else json.dumps(own).encode()).decode(),
@@ -2286,7 +2295,7 @@ class StepPhases(Forwarding):
         version = None if own is None else saved_version(_position.saved_plan(own))
         held = self._held_ends(ends, steps, tokens)
         if (phase >= len(self._make) or ends != held[:phase]
-                or not self._read_alike(identities, phase, version)):
+                or not self._read_alike(identities, phase, version, place.shares)):
             raise _position.PlanChanged(
                 ("phases",), f"the saved run finished phases ending at steps {ends}, and this run's phases "
                 f"end at {held[:phase]}, or read them otherwise; a phase the run has read cannot "
@@ -2363,15 +2372,21 @@ class StepPhases(Forwarding):
                              "position was written by dew and is damaged")
         return [*ends, *[None] * (len(self._ends) - len(ends))]
 
-    def _read_alike(self, saved: Sequence[str], phase: int, version: int | None) -> bool:
+    def _read_alike(self, saved: Sequence[str], phase: int, version: int | None, shares: int | None) -> bool:
         """Whether the phases before `phase` read what the `saved` identities say, their steps described as
         the plan `version` its phase's reader recorded described them (`dew.data.plan.described_under`),
         this Dew's where it recorded none, their digests in any form a position was published in
-        (`dew.data.plan.published`, row 17465), one save's identities all in one."""
-        from dew.data.plan import PLAN_VERSIONS, described_under, published
+        (`dew.data.plan.published`, row 17465), one save's identities all in one; or as a Dew before plans
+        stated a balance's count of shares identified them, read over the count the checkpoint holding them
+        proves (`shares`, `dew.data.plan.shares_unstated`; row 17627), their every other fact compared."""
+        from dew.data.plan import PLAN_VERSIONS, described_under, published, shares_unstated
+
+        def alike(unstated: int | None) -> bool:
+            with shares_unstated(unstated):
+                return list(saved[:phase]) in published(lambda: list(map(self._identity, range(phase))))
 
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
-            return list(saved[:phase]) in published(lambda: [self._identity(index) for index in range(phase)])
+            return alike(None) or (shares is not None and alike(shares))
 
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
@@ -2381,9 +2396,9 @@ class StepPhases(Forwarding):
     def _statement(self, phase: int) -> tuple[str, Ends]:
         """Phase `phase`'s statement (`Loader.stated`), read once a field rule (`plan.rule_in_force`): a
         restore compares by the rule it was saved under (`_read_alike`), a position names by this Dew's."""
-        from dew.data.plan import rule_in_force, tokenizers_in_force
+        from dew.data.plan import rule_in_force, shares_unstated_in_force, tokenizers_in_force
 
-        key = (phase, rule_in_force(), tokenizers_in_force())
+        key = (phase, rule_in_force(), tokenizers_in_force(), shares_unstated_in_force())
         if key not in self._stated:
             self._stated[key] = self._statements[phase]()
         return self._stated[key]
