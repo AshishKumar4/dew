@@ -594,6 +594,38 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
     _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
 
 
+@pytest.mark.parametrize("uneven", [False, True], ids=["even groups", "uneven groups"])
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_it_below_the_pairs(
+        generation_name, uneven):
+    """A grouped down projection whose rows land at a permutation's slots (`scatter`), 128 experts of 320
+    rows on average (2048 to 2048), on a B200 and a B300: its derivation ranks the pair's tile against one
+    CTA's by their walks (`_walk_seconds`), as a gathered call's does, and takes one CTA's, which its walk
+    prices below the pair's (an expert's 320 rows two of the pair's 256-row tiles, three of one CTA's 128),
+    its groups even or not (row 17349: it took the pair's, unpriced)."""
+    bf16, experts, depth, width = jnp.bfloat16, 128, 2048, 2048
+    rows = experts * 320
+    counts = (np.random.default_rng(17349).multinomial(rows, np.full(experts, 1 / experts)) if uneven
+              else np.full(experts, rows // experts))
+    sizes = jnp.asarray(counts, jnp.int32)
+
+    def down(x, w, slots):
+        return gemm.gemm(x, w, sizes, out_dtype=bf16, scatter=slots)
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16),
+              jax.ShapeDtypeStruct((rows,), jnp.int32))
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launches):
+        target = generation.gpu_target()
+        jax.eval_shape(down, *shapes)
+        [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        pair = tiling.Tiles(128, 128, 64, 6, launch.config.grid_block_n, cluster=2, family="tcgen05.pair")
+        walks = {tile: launch.op._walk_seconds(launch.arguments, tile, target)
+                 for tile in (launch.config, pair)}
+    assert (launch.config.family, launch.config.cluster) == ("tcgen05", 1), launch.config
+    assert walks[launch.config] < walks[pair], walks
+
+
 def _moe_decode(tokens: int) -> tuple:
     """A 256-expert top-8 MoE layer's decode step of `tokens` tokens (7168 features, 2048 an expert's
     hidden width): its gathered gate and up (SwiGLU in their epilogue) and its scattered down projection,
