@@ -496,23 +496,68 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_the_fused_route_its_whole
     variables = jax.eval_shape(lambda: looped.init(jax.random.key(0), ids, coordinates=packed))
     mesh = generation.gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), target)
 
+    from jax._src.cudnn import fused_attention_stablehlo as cudnn_attention
+
+    cudnn_fwd = (cudnn_attention._dot_product_attention_fwd_p,
+                 cudnn_attention._dot_product_attention_fwd_p_wrapper)
     chosen = {} if named is None else {"attention": named}
 
-    def fused(found) -> bool:
-        # An accelerator's launch, the attention's route chosen above: a library's custom call, or a kernel.
-        return found.primitive.name == "ffi_call" or programs.opaque(found)
+    def attention_launch(found) -> str | None:
+        if found.primitive.name == "ffi_call" and "flash" in str(found.params.get("target_name")):
+            return "flash"
+        if found.primitive in cudnn_fwd:
+            return "cudnn"
+        if programs.opaque(found):
+            op_name = str(found.params.get("name") or found.params.get("name_and_src_info"))
+            if op_name.startswith("attention_"):
+                return "template"
+        return None
 
-    def launched(opened) -> tuple[set, int]:
+    def attention_launches(jaxpr) -> list[str]:
+        return [kind for found in programs.equations(jaxpr)
+                if (kind := attention_launch(found)) is not None]
+
+    def compacted_switches(jaxpr) -> list:
+        def runs_layer(branch_jaxpr) -> bool:
+            return any(eq.primitive.name == "dot_general" for eq in programs.equations(branch_jaxpr))
+
+        switches = []
+        for found in programs.equations(jaxpr):
+            if (found.primitive.name != "cond" or found.params.get("branches_platforms") is not None
+                    or len(found.params["branches"]) < 2):
+                continue
+            branches = found.params["branches"]
+            if (all(runs_layer(branch.jaxpr) for branch in branches)
+                    and not any(eq.primitive.name == "cond" and eq.params.get("branches_platforms") is None
+                                and len(eq.params["branches"]) >= 2
+                                and all(runs_layer(sub.jaxpr) for sub in eq.params["branches"])
+                                for branch in branches for eq in programs.equations(branch.jaxpr))):
+                switches.append(found)
+        return switches
+
+    def launched(opened):
         with (generation.assumed(target), generation.chosen(**chosen), generation.routes() as routes,
               jax.sharding.use_abstract_mesh(mesh)):
             traced = jax.make_jaxpr(lambda values: looped.apply(values, ids, coordinates=packed,
                                                                 mutable=opened))(variables)
-        launches = [found for found in programs.equations(traced.jaxpr) if fused(found)]
-        attended = {(route.kernel, route.refusal) for route in routes if route.choice == "attention"}
-        return attended, len(launches)
+        attended = [(route.kernel, route.refusal) for route in routes if route.choice == "attention"]
+        return attended, attention_launches(traced.jaxpr), compacted_switches(traced.jaxpr)
 
-    whole, compacted = launched([EXIT_PASSES, "intermediates"]), launched([EXIT_PASSES])
-    assert whole[0] == compacted[0] and len(whole[0]) == 1, (whole, compacted)
-    ((kernel, refusal),) = whole[0]
-    assert refusal is None and kernel != "xla" and kernel == (named or kernel), (whole, compacted)
-    assert whole[1] and compacted[1], (whole, compacted)
+    whole_routes, whole_launches, whole_switches = launched([EXIT_PASSES, "intermediates"])
+    compacted_routes, compacted_launches, switches = launched([EXIT_PASSES])
+    assert set(whole_routes) == set(compacted_routes) and len(set(whole_routes)) == 1, (
+        whole_routes, compacted_routes)
+    ((kernel, refusal),) = set(whole_routes)
+    assert refusal is None and kernel != "xla" and kernel == (named or kernel), (
+        whole_routes, compacted_routes)
+    expected = kernel if kernel in ("flash", "cudnn") else "template"
+    assert not whole_switches, whole_switches
+    assert switches, (case, compacted_routes)
+    for switch in switches:
+        for branch in switch.params["branches"]:
+            branch_launches = attention_launches(branch.jaxpr)
+            assert branch_launches and set(branch_launches) == {expected}, (
+                case, expected, branch_launches)
+    assert whole_launches and set(whole_launches) == {expected}, (expected, whole_launches)
+    assert compacted_launches and set(compacted_launches) == {expected}, (expected, compacted_launches)
+    assert len(compacted_launches) > len(whole_launches), (whole_launches, compacted_launches)

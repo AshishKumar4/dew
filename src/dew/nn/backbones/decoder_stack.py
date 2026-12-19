@@ -734,8 +734,8 @@ class Loop:
 class SharedPassView:
     """The passes of a `Loop` with `shared_cache` over its block's own cache entries, which every
     pass reads and writes. Each later pass starts from the cache as the first pass found it
-    (`first`), every entry but a paged store's pool, which it takes as the pass before left it
-    (`kv_cache.pooled_as`, its writes the step's slots alone): its cursors where the first pass's
+    (`first`), every entry but each KV store's positional leaves (`kv_cache.pooled_as`, dense and paged
+    alike), which it takes as the pass before left them: its cursors where the first pass's
     started, so it writes the step's keys and values over the last pass's, and each recurrent mixer's
     state, convolution tail and memory as the step entered them, so it takes the step's tokens once
     rather than again after the pass before took them; a step over no cache enters none, so each pass
@@ -770,7 +770,7 @@ class SharedPassView:
         rest = {collection: tree for collection, tree in self._observing(variables).items()
                 if collection != 'cache'}
         held = variables.get('cache', {})
-        # A paged store's pool as the pass before left it (`pooled_as`), every other entry as entered.
+        # Positional KV leaves as the pass before left them (`pooled_as`), row state and cursors as entered.
         cache = {**{name: value for name, value in held.items() if self._apart(name)},
                  **{name: pooled_as(value, held.get(name)) if isinstance(value, Mapping) else value
                     for name, value in (self.entering or {}).items() if not self._apart(name)}}
