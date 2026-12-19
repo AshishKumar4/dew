@@ -579,15 +579,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         divide its block's parts (`_parts_staged`)."""
         from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import column_local
+        from .templates.gemm.hooks import local_unit
 
         hooks = ba.arguments['hooks']
-        if hooks.epilogue is not None and column_local(hooks.epilogue):
+        unit = None if hooks.epilogue is None else local_unit(hooks.epilogue)
+        if unit is not None:
             held = hooks.accumulators + sum(len(held_axes(axes)) > 1 and run_index(axes) == 0
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
-            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms), target)
+            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms, unit), target)
         return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
 
     def _read_out(self, ba, tile: tiling.Tiles, stagings: tuple, target) -> tiling.Tiles:

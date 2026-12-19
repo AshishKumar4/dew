@@ -257,10 +257,10 @@ def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_i
                      tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))])
 
 
-def _nvfp4_chain_up():
+def _nvfp4_chain_up(*, declared: bool = True):
     from test_gemm_nvfp4_chain import _finished_up_projection
 
-    return _finished_up_projection()
+    return _finished_up_projection(declared=declared)
 
 
 def _mx_gradient():
@@ -1049,6 +1049,7 @@ COMPILED = {
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
     "dense, claimed, B200": ("sm100", lambda: _claimed_product(4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
+    "delayed nvfp4 up projection, plain activation": ("sm100", lambda: _nvfp4_chain_up(declared=False)),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
     "column-local kernel gradient read out narrow, B300": ("sm103", _column_local_gradient),
@@ -1193,6 +1194,47 @@ PULLBACK_TILES = (dataclasses.replace(PAIRED, stages=3), tiling.Tiles(128, 64, 6
                   tiling.Tiles(128, 128, 64, 3, 4, warpgroups=2, family='mma.sync.fed'))
 """The tiles a mixture's gated pullback launch is weighed at on a B300: the pair's and one CTA's tcgen05 tiles
 the stated tiles' register model took, and mma.sync's two consumers its derivation took beside them."""
+
+
+def test_a_b300s_plain_two_sided_epilogue_reads_its_tile_out_a_chunk_at_a_time():
+    """A mixture's down projection's input gradient through a plain hook of two side tiles and two outputs
+    (`_pulled_sides`: no `ColumnLocal` declared) on a B300: its launch binds the epilogue column-local, as its
+    whole program's cell of a row and a column computes it (`locality.bound`), and derives a tile that reads
+    its accumulator and each side's same columns out a chunk at a time, where its sides staged whole spilled
+    a one-CTA 128 x 64 tile's registers and stepped the launch down to mma.sync (row 17762)."""
+    from dew.nn.kernels.templates.gemm.hooks import column_local
+
+    step, shapes = _pulled_sides()
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.eval_shape(step, *shapes)
+    launches = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    hooks = [each.arguments.arguments["hooks"] for each in launches]
+    assert launches and all(column_local(each.epilogue) for each in hooks), hooks
+    tiles = {each.config for each in launches}
+    assert all(isinstance(tile, tiling.Tiles) and tile.family.startswith("tcgen05") and tile.staging
+               for tile in tiles), tiles
+
+
+def test_a_b200s_nvfp4_up_projections_codec_reads_its_plain_activation_column_local_as_proven():
+    """A gated MLP's NVFP4 up projection on a B200 (`_nvfp4_chain_up`: SwiGLU of its gate's rounded product
+    then quantization, `quantized.QuantizedRows`) of a plain activation, its SwiGLU undeclared: its launch
+    binds the codec column-local, its activation's whole program restricted to a cell of a row and a column
+    (`locality.proven`), as the declared SwiGLU's is, and reads its tile out by whole blocks a chunk at a
+    time at the declared one's tile, where read out at its issuer's own width it spilled
+    (`pricing.hook_stagings`; its compile beside the declared one's, `COMPILED`; row 17762's review)."""
+    from dew.nn.kernels.templates.gemm.hooks import column_local
+
+    def hooked(*, declared: bool) -> list:
+        product, shapes = _nvfp4_chain_up(declared=declared)
+        with generation.assumed("sm100"), tuning.seen() as seen:
+            jax.eval_shape(product, *shapes)
+        return [each for each in seen if getattr(each.arguments.arguments.get("hooks"), "epilogue", None)]
+
+    plain, declared = hooked(declared=False), hooked(declared=True)
+    assert plain and all(column_local(each.arguments.arguments["hooks"].epilogue) for each in plain)
+    tiles = {each.config for each in plain}
+    assert all(isinstance(tile, tiling.Tiles) and tile.staging for tile in tiles), tiles
+    assert tiles == {each.config for each in declared}, (tiles, {each.config for each in declared})
 
 
 @COMPILES_ON_CPU

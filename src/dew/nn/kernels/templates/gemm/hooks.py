@@ -399,6 +399,9 @@ class ColumnLocal:
     hook: Callable
     rows_local: bool = False
     """Each row's value and cotangent read only that row, also in a tile across two groups."""
+    unit: int = 1
+    """The columns a slice computes its own in whole multiples of: one where any slice does (a declared
+    hook's), an output form's blocks where its restriction proves no narrower (`locality.proven`)."""
 
     def __call__(self, *tiles):
         return self.hook(*tiles)
@@ -539,10 +542,13 @@ def pulled_sides(sides: tuple, shape: tuple[int, int]) -> tuple[tuple, tuple] | 
     return tuple(arrays), tuple(axes)
 
 
-def column_local(hook) -> bool:
-    """Whether `hook` is declared column-local (`ColumnLocal`) as a launch holds it: through the form every
-    launch takes it in (`tuning.Prepared`'s source; the algebra's rewrite computes its function) and its side
-    tiles' dimensions of one given back (`_unsqueezed`, across whatever columns its tile has)."""
+def local_unit(hook) -> int | None:
+    """The columns `hook` computes its own slices of in whole multiples of (`ColumnLocal.unit`: declared, or
+    bound so where its whole program's restriction proves it, `locality.proven`), None where it is not
+    local, as a launch holds it: through the form every launch takes it in (`tuning.Prepared`'s source; the
+    algebra's rewrite computes its function) and its side tiles' dimensions of one given back
+    (`_unsqueezed`, across whatever columns its tile has). A launch's read-out reads it a chunk of whole units
+    at a time (`read_out`, `pricing.hook_stagings`)."""
     from dew.nn.kernels import tuning
 
     from .quantized import QuantizedRows
@@ -554,11 +560,20 @@ def column_local(hook) -> bool:
             hook = hook.args[0]
         elif isinstance(hook, QuantizedRows):
             # A recipe's quantizing epilogue reads its format's blocks whole, column-local where its
-            # activation is none or declared so (`quantized.QuantizedRows`).
-            return hook.activation is None or column_local(hook.activation)
+            # activation is none, declared so, or its restriction proves it of any slice (`locality.proven`).
+            from .locality import proven
+
+            local = hook.activation is None or column_local(hook.activation) or proven(hook.activation) == 1
+            return 1 if local else None
         else:
-            return False
-    return True
+            return None
+    return hook.unit
+
+
+def column_local(hook) -> bool:
+    """Whether `hook` computes any slice of its tile's columns on its own (`local_unit` of one: declared, or
+    proven at one column), as every site but a launch's read-out reads its locality."""
+    return local_unit(hook) == 1
 
 
 class ReadOut(NamedTuple):
@@ -586,7 +601,7 @@ def read_out(family, part: tuple[int, int], dtypes: tuple, forms: tuple, staging
     if epilogue is None:
         return ReadOut(narrowed)
     return ReadOut(narrowed, pricing.hook_chunk(family, part[0], part[1], dtypes, forms, staging,
-                                                local=column_local(epilogue)))
+                                                local=local_unit(epilogue)))
 
 
 class TracedEpilogue(NamedTuple):
