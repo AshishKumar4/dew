@@ -1515,9 +1515,9 @@ def _cleared(family: mosaic.Family, partials: tuple | None, wg, pair: int, gathe
     def zeroed(ref) -> None:
         # A tensor-memory family's zeros a chunk of columns at a time, as its partials are left
         # (`moved_partials`), never a whole tile in a thread's registers.
-        span = (family.chunk_columns(ref.shape[-1]) if family.tensor_columns(ref.shape[-1], 1)
-                else ref.shape[-1])
-        for column, span in stores.column_spans(ref.shape[-1], span):
+        chunk = (family.chunk_columns(ref.shape[-1]) if family.tensor_columns(ref.shape[-1], 1)
+                 else ref.shape[-1])
+        for column, span in stores.column_spans(ref.shape[-1], chunk):
             plgpu.store(ref.at[:, pl.ds(column, span)], family.as_tile(family.zeros((ref.shape[0], span))),
                         optimized=False)
 
