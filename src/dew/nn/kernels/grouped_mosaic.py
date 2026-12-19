@@ -1974,20 +1974,26 @@ class MosaicGmm(_Mosaic):
             # Every bank its products stream (`mosaic_gpu.streamed_products`: a paired one's too, row 17904),
             # its rows read once for them, the joined rows besides.
             streams = mosaic_gpu.streamed_products(call.get('paired'))
-            row_bytes = itemsizes[0] * (1 + (call.get('joined') is not None))
-            if active > 0 and routed > active * tile.block_m:
-                operand_bytes = depth * (active * -(-routed // active) * row_bytes
+            joined = call.get('joined') is not None
+            # A live schedule's tiles read their rows as its census states them, however many each holds.
+            if active > 0 and routed > active * tile.block_m and not (live and census is not None):
+                operand_bytes = depth * (active * -(-routed // active) * itemsizes[0] * (1 + joined)
                                          + streams * matrices * width * itemsizes[1])
                 held = rows
             else:
                 active = min(active, routed)
-                # Each tile's rows at its own rung where the call states its groups (`Census.rows_read`); a
-                # traced call's at its mean group's.
-                read = (census.rows_read if census is not None
-                        else active * (rings.live_rung(-(-routed // max(active, 1)), tile.block_m) if live
-                                       else tile.block_m))
-                operand_bytes = depth * (read * row_bytes + streams * min(active, matrices) * width
-                                         * itemsizes[1])
+                # Each stream's rows as its launch's views read them (`mosaic_gpu._live_views`): the rows' at
+                # each tile's own rung where it reads its live rows alone (a stated call's each tile's,
+                # `Census.rows_read`; a traced call's at its mean group's), a joined call's joined rows each
+                # tile's whole window.
+                if census is not None:
+                    read, windows = census.rows_read, census.tiles * pricing.tile_rows(unswapped, family)
+                else:
+                    windows = active * tile.block_m
+                    mean = -(-routed // max(active, 1))
+                    read = active * rings.live_rung(mean, tile.block_m) if live else windows
+                operand_bytes = depth * ((read + joined * windows) * itemsizes[0]
+                                         + streams * min(active, matrices) * width * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width
