@@ -1300,19 +1300,26 @@ def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
 
 
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
-    """The injected seam at a hyper-connected 4-stream model's width on an H100, forward and reverse: each one
-    launch, Triton's masked one at the norm's own warps as every ungated norm's wide rows take
-    (`norm_swiglu._row_warps`), the forward reading the branch at its token's row and the injection at its
-    stream's, no `[tokens, streams, width]` product formed before it."""
+    """The injected and layer-0 grouped `hc_norm` seams at a 4-stream model's widths: H100 (`sm90`) keeps its
+    Triton launches (`norm_swiglu._row_warps`), while Blackwell (`sm103`) derives 4-warp Mosaic GPU direct
+    walks from `rows.whole_programs` across `D=2048, 2560, 3072, 4096` (both `branch=None` and `Injected`)
+    with zero spills (row 17769)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled, refusals
 
     fused = fused_injected(1e-6, jnp.bfloat16)
 
     def step(x, branch, inject, scale, cotangent):
         _, pull = jax.vjp(fused, x, branch, inject, scale)
         return pull((cotangent, cotangent))
+
+    def plain_grouped(x, scale, cotangent):
+        _, pull = jax.vjp(
+            lambda a, s: norms.rms_normalized(a, s, 1e-6, jnp.bfloat16, scale_offset=True,
+                                              scale_after_cast=False, fp32_statistics=True), x, scale)
+        return pull(cotangent)
 
     streams = jax.ShapeDtypeStruct((256, 4, 2048), jnp.bfloat16)
     specs = (streams, jax.ShapeDtypeStruct((256, 2048), jnp.bfloat16),
@@ -1321,6 +1328,20 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
     with generation.assumed("sm90"):
         lowered = lowered_for(step, specs, "sm90")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["triton"] * 2
+
+    for width in (2048, 2560, 3072, 4096):
+        s_w = jax.ShapeDtypeStruct((256, 4, width), jnp.bfloat16)
+        inj_specs = (s_w, jax.ShapeDtypeStruct((256, width), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((256, 4), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((4, width), jnp.float32), s_w)
+        l0_specs = (s_w, jax.ShapeDtypeStruct((4, width), jnp.float32), s_w)
+        for fn, fn_specs in ((step, inj_specs), (plain_grouped, l0_specs)):
+            with generation.assumed("sm103"), refusals.scope():
+                low = lowered_for(fn, fn_specs, "sm103")
+                kinds = [call.kind for call in kernel_calls(low, unrun=True) if "rms_norm" in call.name]
+                bins = [b for b in assembled.binaries(low.compile()) if "rms_norm" in b.kernel]
+            assert kinds == ["mosaic_gpu", "mosaic_gpu"], (width, kinds)
+            assert bins and all(b.spills == 0 and b.frame == 0 for b in bins), (width, bins)
 
 
 def _hc_write_hook(old, comb, post, out, parts: int):
