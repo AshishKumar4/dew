@@ -35,6 +35,7 @@ chunks.
 """
 
 import contextvars
+import dataclasses
 import functools
 import math
 from collections.abc import Callable
@@ -47,6 +48,7 @@ from jax.custom_derivatives import zero_from_primal
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache
+from dew._records import JSON
 from dew.mesh import logical_spec, mesh_axes, spec_axes
 from dew.nn.categorical import (
     kl_divergence,
@@ -1095,9 +1097,36 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
                          predict=predict)
 
 
+@dataclasses.dataclass(frozen=True)
+class ProbabilityWeights:
+    """Dynamic fine-tuning's weighting of each target's cross entropy (Wu et al., "On the Generalization of
+    SFT", arXiv 2508.05629, eq. 7): `-sg(p) log p`, the target's probability held still, at least `floor`
+    (`held`). Its target's true probability, whatever else a loss adds to its cross entropy (a z-loss, which
+    it leaves unweighted). `normalized` divides a step's loss by its targets' weights summed in place of
+    their count, `w / mean(w)` over the step's targets (`dew.objectives.base.Ratio`'s mass, pooled over its
+    microbatches and devices), so its rate is the unweighted loss's; else by their count, as the paper's
+    loss. A fused head weighs each token in the chunk that scores it (`fused_head_loss`), its gradient
+    taken there; every other head's per-token losses carry it as their cotangent."""
+    floor: float = 0.0
+    normalized: bool = False
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.floor <= 1.0:
+            raise ValueError(f"a probability weight's floor is a probability, in [0, 1], not {self.floor}")
+
+    def held(self, losses: jax.Array) -> jax.Array:
+        """Each target's weight from its cross entropy `losses` (`-log p`): `max(sg(p), floor)`."""
+        return jnp.maximum(jax.lax.stop_gradient(jnp.exp(-losses)), jnp.asarray(self.floor, losses.dtype))
+
+    def setting_record(self) -> dict[str, JSON]:
+        """The weighting as an objective's training record states it (`Objective.training_record`), so a
+        resume under another is refused as another computation."""
+        return {"floor": self.floor, "normalized": self.normalized}
+
+
 def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _Columns, chunk: int,
                  precision: jax.lax.PrecisionLike, predict: bool, temperature: float, excluded,
-                 gradients: bool):
+                 gradients: bool, probability: ProbabilityWeights | None = None):
     """`fused_head_loss`'s per-token terms, a `chunk` of tokens at a time
     against the whole vocabulary, and with `gradients` the loss's gradients
     taken in the same chunk: the states', the head's (fp32 until every chunk
@@ -1153,8 +1182,11 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
         if gradients:
             weight, *apart = (jax.lax.dynamic_slice_in_dim(each, start, size).astype(work)
                               for each in weights)
-            # The z-loss's own weights where its loss gives them apart (`fused_head_loss`'s `z_weights`).
+            # The z-loss's own weights where its loss gives them apart (`fused_head_loss`'s `z_weights`), the
+            # cross entropy's but by no probability.
             z_weight = apart[0] if apart else weight
+            if probability is not None:
+                weight = weight * probability.held(loss.astype(work))
             z_cotangent = (jnp.where(z_weight != 0, 2 * z_loss * log_z * z_weight, 0) if z_loss
                            else jnp.zeros_like(weight))
             d_states, d_matrix, terms = backward(peaks, masses, rests, weight, z_cotangent)
@@ -1189,10 +1221,14 @@ def _chunk_gradients(logits, pullback, excluded, targets, matrix, states, operan
     return d_states, d_matrix, terms
 
 
-def _fused_total(losses, log_z, weights: tuple[jax.Array, ...], z_loss: float):
+def _fused_total(losses, log_z, weights: tuple[jax.Array, ...], z_loss: float,
+                 probability: ProbabilityWeights | None = None):
     """The weighted sum of the losses and the z-loss, summed as `Objective.row_mean` sums: the losses'
-    weights and, where given apart, the z-loss's (`fused_head_loss`'s `z_weights`)."""
+    weights, each by its probability where it weighs them (`ProbabilityWeights`), and, where given apart,
+    the z-loss's (`fused_head_loss`'s `z_weights`), the losses' own by no probability."""
     weight, *apart = weights
+    if probability is not None:
+        apart, weight = apart or [weight], weight * probability.held(losses.astype(weight.dtype))
     active = weight != 0
     kept_losses = jnp.where(active, losses, 0)
     if not apart:
@@ -1204,12 +1240,13 @@ def _fused_total(losses, log_z, weights: tuple[jax.Array, ...], z_loss: float):
 
 
 def _fused(hidden, table, labels, weights, columns, z_loss: float, cap, chunk: int,
-           precision: jax.lax.PrecisionLike, predict: bool, temperature: float, excluded: int | None):
+           precision: jax.lax.PrecisionLike, predict: bool, temperature: float, excluded: int | None,
+           probability: ProbabilityWeights | None):
     """The weighted sum and each token's terms (`_fused_terms`), the sum's gradients taken in the forward
     and scaled by its cotangent in reverse (`_fused_bwd`), a launch (`bind`) whose forward mode and higher
     orders are JAX's of the sum with the weights and the per-token terms carrying no derivative, as in
     reverse (`_fused_moved`)."""
-    statics = (z_loss, cap, chunk, precision, predict, temperature, excluded)
+    statics = (z_loss, cap, chunk, precision, predict, temperature, excluded, probability)
     fused = functools.partial(_fused_impl, *statics)
     return bind(Statement("test_the_lm_heads_hold_every_order_of_their_gradient",
                           meaning=functools.partial(_fused_moved, *statics)),
@@ -1218,35 +1255,36 @@ def _fused(hidden, table, labels, weights, columns, z_loss: float, cap, chunk: i
         hidden, table, labels, weights, columns)
 
 
-def _fused_impl(z_loss, cap, chunk, precision, predict, temperature, excluded, hidden, table, labels, weights,
-                columns):
+def _fused_impl(z_loss, cap, chunk, precision, predict, temperature, excluded, probability, hidden, table,
+                labels, weights, columns):
     (losses, log_z, *predicted), _, _ = _fused_terms(
         hidden, table, labels, weights, z_loss, cap, columns, chunk, precision, predict, temperature,
         excluded, gradients=False)
-    return _fused_total(losses, log_z, weights, z_loss), (losses, predicted[0] if predict else None, log_z)
+    return (_fused_total(losses, log_z, weights, z_loss, probability),
+            (losses, predicted[0] if predict else None, log_z))
 
 
-def _fused_moved(z_loss, cap, chunk, precision, predict, temperature, excluded, hidden, table, labels,
-                 weights, columns):
+def _fused_moved(z_loss, cap, chunk, precision, predict, temperature, excluded, probability, hidden, table,
+                 labels, weights, columns):
     """`_fused_impl` with what its backward gives no gradient held still: the weights, and each token's
     terms beside the sum."""
-    total, terms = _fused_impl(z_loss, cap, chunk, precision, predict, temperature, excluded, hidden, table,
-                               labels, jax.lax.stop_gradient(weights), columns)
+    total, terms = _fused_impl(z_loss, cap, chunk, precision, predict, temperature, excluded, probability,
+                               hidden, table, labels, jax.lax.stop_gradient(weights), columns)
     return total, jax.lax.stop_gradient(terms)
 
 
-def _fused_fwd(z_loss, cap, chunk, precision, predict, temperature, excluded, hidden, table, labels, weights,
-               columns):
+def _fused_fwd(z_loss, cap, chunk, precision, predict, temperature, excluded, probability, hidden, table,
+               labels, weights, columns):
     (losses, log_z, *rest), d_table, d_columns = _fused_terms(
         hidden, table, labels, weights, z_loss, cap, columns, chunk, precision, predict, temperature,
-        excluded, gradients=True)
+        excluded, gradients=True, probability=probability)
     predicted, d_states = (rest[0], rest[1]) if predict else (None, rest[0])
-    total = _fused_total(losses, log_z, weights, z_loss)
+    total = _fused_total(losses, log_z, weights, z_loss, probability)
     return (total, (losses, predicted, log_z)), (d_states, d_table, d_columns)
 
 
-def _fused_bwd(z_loss, cap, chunk, precision, predict, temperature, excluded, saved, operands, cotangents,
-               live):
+def _fused_bwd(z_loss, cap, chunk, precision, predict, temperature, excluded, probability, saved, operands,
+               cotangents, live):
     """The gradients the forward took, times the total's cotangent; the
     per-token outputs carry none."""
     d_states, d_table, d_columns = saved
@@ -1277,8 +1315,8 @@ def fused_tokens(tokens: int, vocab: int, tile: tuple[int, int] | None = None) -
 
 def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: float = 0.0,
                     z_weights: jax.Array | None = None, tile: tuple[int, int] | None = None,
-                    predict: bool = True, temperature: float = 1.0,
-                    excluded: int | None = None) -> tuple[jax.Array, Terms]:
+                    predict: bool = True, temperature: float = 1.0, excluded: int | None = None,
+                    probability: ProbabilityWeights | None = None) -> tuple[jax.Array, Terms]:
     """The weighted sum of `head.logits(hidden)`'s cross entropies at
     `targets` and PaLM's z-loss, sum of w (ce + z_loss log Z^2), with each
     token's loss, top-1 column (None unless `predict`) and log Z beside it.
@@ -1305,6 +1343,9 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
     tokens against the head gathered whole, the sums added after, and the
     head's gradient leaves reduce-scattered (`_sharded_head`). `excluded` is
     a column the softmax gives no mass, as in `chunked_cross_entropy`.
+    `probability` weighs each token's cross entropy by its own probability
+    held still (`ProbabilityWeights`) in the chunk that scores it, its
+    z-loss by `weights` alone.
     """
     weighing = (weights,) if z_weights is None else (weights, z_weights)
     if hidden.shape[:-1] != targets.shape or any(each.shape != targets.shape for each in weighing):
@@ -1323,7 +1364,8 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
         total, (losses, predicted, log_z) = _fused(
             hidden.reshape(-1, hidden.shape[-1]), table, labels.reshape(-1),
             tuple(jax.lax.stop_gradient(each.reshape(-1)) for each in weighed), columns, *statics, chunk,
-            precision, predict, float(temperature), None if excluded_column is None else int(excluded_column))
+            precision, predict, float(temperature), None if excluded_column is None else int(excluded_column),
+            probability)
         shaped = None if predicted is None else predicted.reshape(labels.shape)
         return total, (losses.reshape(labels.shape), shaped, log_z.reshape(labels.shape))
 

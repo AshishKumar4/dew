@@ -32,6 +32,7 @@ import dataclasses
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple
 
 import jax
@@ -41,6 +42,7 @@ from flax import linen as nn
 from jax.typing import ArrayLike
 
 from dew._coordination import agreed
+from dew._records import JSON
 from dew.artifacts import Artifact, TextSamples, TokenScores
 from dew.batch import (
     BLOCKS_FIELD,
@@ -145,6 +147,7 @@ from dew.objectives.lm.adaptation import (
 from dew.objectives.lm.chunked import (
     Distilled,
     HeadRead,
+    ProbabilityWeights,
     final_read,
     fused_head_loss,
     logits_cross_entropy,
@@ -246,6 +249,17 @@ def _check_reads(model: nn.Module) -> None:
 def _streamed_depths(model: nn.Module) -> bool:
     """Say whether the prediction depths carry their own residual streams (`DecoderTraining`)."""
     return isinstance(model, DecoderTraining) and model.mtp_hyper_connections is not None
+
+
+RECORDED_SINCE: Mapping[str, JSON] = MappingProxyType({"token_weights": None})
+"""The settings a token scorer's training record states (`Objective.training_record`) that a record written
+before it states none of, each the value such a run had: its targets' weighting, none
+(`dew.training.startup.predated`)."""
+
+
+type Weighs = Callable[[Callable[[jax.Array], jax.Array]], jax.Array]
+"""How a loss combines its cross entropies into its per-token term, given what each is weighed by (a language
+model's `_targets_weighed`)."""
 
 
 def _check_terms(model: nn.Module, *, mtp_weight: float | None, z_loss: float) -> None:
@@ -646,6 +660,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
     loss_role: Role | None = None
     """The role whose targets alone count (`LMObjective`); None counts every target."""
+
+    token_weights: ProbabilityWeights | None = None
+    """Its weighting of each target's cross entropy by that target's probability (`ProbabilityWeights`);
+    None weighs none."""
 
     prefix: int | Literal["prompt"] | None = None
     """The prefix run's blocks (`LMObjective`): a document's first tokens, or its prompt; None is causal."""
@@ -1216,7 +1234,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                        for state in states]
         else:
             summed = [fused_head_loss(state, table, targets, weights * share, tile=self.head_tile,
-                                      predict=predict)
+                                      predict=predict, probability=self.token_weights)
                       for state, share in zip(states, shares[:-1], strict=True)]
             earlier = [terms for _, terms in summed]
             total = sum((each for each, _ in summed), total)
@@ -1305,7 +1323,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             total, scores = fused_head_loss(
                 hidden, table, targets, weights if share is None else weights * share,
                 z_loss=float(z_loss or 0.0), z_weights=None if share is None else weights,
-                tile=self.head_tile, predict=predict)
+                tile=self.head_tile, predict=predict, probability=self.token_weights)
             return total, scores, None, None, None
         return None, self.head_terms(self.model, params, hidden, targets, predict=predict), None, None, None
 
@@ -1568,8 +1586,8 @@ class LMObjective(TokenScorer):
     starting tree for that phase may omit the indexer's weights, as
     a dense checkpoint does, and the fresh init fills them. The sparse
     phase reads a whole tree, either layout. The warm-up trains nothing
-    but the indexer, so the terms of the main loss (`balance`, `mtp_weight`, `loss_role`, `z_loss`) are
-    refused there.
+    but the indexer, so the terms of the main loss (`balance`, `mtp_weight`, `loss_role`, `z_loss`,
+    `token_weights`) are refused there.
 
     `z_loss` adds PaLM's auxiliary to the cross entropy: this
     coefficient times the squared log partition of every counted
@@ -1625,6 +1643,15 @@ class LMObjective(TokenScorer):
     `token_accuracy` reports the argmax accuracy; False skips the pass
     over every logit it costs (0.77 ms of the head's 8.0 on a TPU v6e).
 
+    `token_weights` weighs each target's cross entropy by the target's probability held still, dynamic
+    fine-tuning's `-sg(p) log p` (`ProbabilityWeights`, Wu et al. arXiv 2508.05629), at least its `floor`:
+    each pass's of a looped decoder's that weighs its passes by that pass's own, the z-loss and the
+    prediction depths by none. Its loss is over the targets' count, or with `normalized` their weights
+    summed, every term it adds over that one mass. The weight is read from the losses the head already
+    scores, a fused head's in the chunk that scores it: no pass of its own. `ce` and `perplexity` stay
+    the unweighted cross entropy. A distillation of a student that states it weighs the student's own
+    loss so (Anchored SFT with a frozen base as its teacher, `dew.objectives.distillation`).
+
     `adaptation` steps the model's continuum level (`CausalTransformer.continuum`) in context by
     this loss's own next-token targets, Nested Learning's test-time training over the task loss
     (`dew.objectives.lm.adaptation.ChunkAdaptation`): every `window` tokens of a document, the level
@@ -1666,6 +1693,7 @@ class LMObjective(TokenScorer):
         processor: Processor | None | Omitted = OMITTED,
         adaptation: ChunkAdaptation | None = None,
         refinement: RefinementLoss | None = None,
+        token_weights: ProbabilityWeights | None = None,
     ):
         """Build the objective; the class docstring describes each argument."""
         super().__init__(model, seq_len, head_chunks=head_chunks, head_tile=head_tile, samples=samples,
@@ -1716,10 +1744,12 @@ class LMObjective(TokenScorer):
             raise ValueError(f"{self._undrawn()}; train it without samples")
         self.mtp_weight = mtp_weight
         self.z_loss = z_loss
+        self.token_weights = token_weights
         self.indexer = indexer
         self.phase = _phase_filter(self.model, indexer, {
             "balance": balance, "mtp_weight": mtp_weight, "loss_role": loss_role,
-            "z_loss": z_loss or None, "exit_entropy": exit_entropy, "pass_weights": pass_weights})
+            "z_loss": z_loss or None, "exit_entropy": exit_entropy, "pass_weights": pass_weights,
+            "token_weights": token_weights})
         self.ema = EMASpec.constant(ema_decay)
 
     @property
@@ -1972,33 +2002,38 @@ class LMObjective(TokenScorer):
             counted = jnp.where(counts > 0, values.astype(width), 0) * counts.astype(width)
             return jnp.pad(counted, ((0, 0), (0, length - counted.shape[1])))
 
-        units = shares(losses, weights)
-        mass = jax.lax.stop_gradient(self.row_mean(weights, batch).total)
-        prediction = Ratio(self.row_mean(losses, batch, weights=weights).total, mass)
-        reported: dict[str, jax.Array | Pooled] = {
-            "ce": prediction, "perplexity": Exponentiated(prediction.total, prediction.mass)}
+        held, counted, mass_of, normalized = self._targets_weighed(weights, batch, width)
+        ce = Ratio(self.row_mean(losses, batch, weights=weights).total, counted)
+        units = shares(held(losses), weights)
+        mass = mass_of(lambda weigh: weigh(losses))
+        prediction = Ratio(self.row_mean(held(losses), batch, weights=weights).total, mass)
+        reported: dict[str, jax.Array | Pooled] = {"ce": ce, "perplexity": Exponentiated(ce.total, ce.mass)}
         if correct is not None:
             reported["token_accuracy"] = self.accuracy(correct, batch, weights)
         if passes is not None and self.exit_entropy is None:
             # Each pass's cross entropy at its weight in the last pass's place, over the same counted targets:
             # where a count given per call ran some of the passes, over those alone (`PassWeights.ran`).
-            term = weighed(self._weights_over(self.model, len(passes[0]), passes[3], width), passes[0])
+            over = self._weights_over(self.model, len(passes[0]), passes[3], width)
+            term, mass = (weighed(over, tuple(map(held, passes[0]))),
+                          mass_of(lambda weigh: weighed(over, tuple(map(weigh, passes[0])))))
             units = shares(term, weights)
             prediction = Ratio(self.row_mean(term, batch, weights=weights).total, mass)
         elif passes is not None and self.exit_entropy is not None:
             # Ouro's exit objective in the cross entropy's place, over the same counted targets.
             pass_losses, gates, _, _ = passes
-            term, expected, entropy = exit_objective(pass_losses, gates, self.exit_entropy, width)
+            term, expected, entropy = exit_objective(tuple(map(held, pass_losses)), gates, self.exit_entropy,
+                                                     width)
+            mass = mass_of(lambda weigh: exit_objective(tuple(map(weigh, pass_losses)), gates, 0.0, width)[1])
             units = shares(term, weights)
             prediction = Ratio(self.row_mean(term, batch, weights=weights).total, mass)
-            reported["exit_ce"] = Ratio(self.row_mean(expected, batch, weights=weights).total, mass)
-            reported["exit_entropy"] = Ratio(self.row_mean(entropy, batch, weights=weights).total, mass)
+            reported["exit_ce"] = Ratio(self.row_mean(expected, batch, weights=weights).total, counted)
+            reported["exit_entropy"] = Ratio(self.row_mean(entropy, batch, weights=weights).total, counted)
         if self.z_loss:
             # PaLM's auxiliary over the same counted targets as the cross
             # entropy, so one Ratio carries both.
             z_total = self.z_loss * self.row_mean(jnp.square(log_z), batch, weights=weights).total
             units = units + self.z_loss * shares(jnp.square(log_z), weights)
-            reported["z_loss"] = Ratio(z_total, mass)
+            reported["z_loss"] = Ratio(z_total, counted)
             prediction = Ratio(prediction.total + z_total, mass)
         if sums is not None:
             # The head's sum carries the gradient; the per-token terms above report.
@@ -2011,7 +2046,7 @@ class LMObjective(TokenScorer):
                 for depth_losses, depth_weights, depth_sum in depths]))
             units = units + self.mtp_weight / len(depths) * sum(
                 shares(depth_losses, depth_weights) for depth_losses, depth_weights, _ in depths)
-            reported["mtp_ce"] = Ratio(mtp_total, mass)
+            reported["mtp_ce"] = Ratio(mtp_total, counted)
             prediction = Ratio(prediction.total + self.mtp_weight * mtp_total, mass)
         if scores.refinement is not None:
             prediction, units, refined = self._refined(params, prepared, scores.refinement, drawn, weights,
@@ -2035,9 +2070,10 @@ class LMObjective(TokenScorer):
             statistics, effects, metrics = balance.compose(
                 params, prediction, routing or {}, batch, queries, prepared.token_fields)
             reported.update(metrics)
-        if indexed is not None:
-            statistics = (RoutedStatistics(statistics, auxiliary=(indexed,)) if isinstance(statistics, Ratio)
-                          else dataclasses.replace(statistics, auxiliary=(*statistics.auxiliary, indexed)))
+        if indexed is not None or normalized:  # each its own mass: an indexer's KL, a normalized prediction
+            apart = () if indexed is None else (indexed,)
+            statistics = (RoutedStatistics(statistics, auxiliary=apart) if isinstance(statistics, Ratio)
+                          else dataclasses.replace(statistics, auxiliary=(*statistics.auxiliary, *apart)))
         if scores.moved is not None:
             # What a carried level moved (a run that carries it, `Adapted.moved`), beside the router counts,
             # which an update sums and carries on.
@@ -2048,6 +2084,32 @@ class LMObjective(TokenScorer):
                 reported["qk/max_logit"] = peak
         return _Scored(statistics, Aux(reported, qk_stats=qk, effects=effects, inspected=scores.inspected,
                                        amax=scores.amax), scores, units)
+
+    def _targets_weighed(self, weights: jax.Array, batch: Batch, width) -> tuple[
+            Callable[[jax.Array], jax.Array], jax.Array, Callable[[Weighs], jax.Array], bool]:
+        """How its loss weighs its targets' cross entropies (`token_weights`): a cross entropy's weighing, at
+        its probability's weight where it weighs them so (`ProbabilityWeights`), read from that cross entropy
+        alone; the targets' count; the loss's one mass, from how its term combines its cross entropies (each
+        pass's at its share or its exit's chance, a weighing given each): that count, or where it normalizes
+        them their probability weights combined so, summed, held still; and whether it normalizes them, its
+        prediction then a term of that mass apart from any its holder adds over their count (a distillation's
+        teacher's terms, `RoutedStatistics`)."""
+        probability = self.token_weights
+
+        def held(values: jax.Array) -> jax.Array:
+            wide = values.astype(width)
+            return values if probability is None else wide * probability.held(wide)
+
+        counted = jax.lax.stop_gradient(self.row_mean(weights, batch).total)
+
+        def mass_of(combined: Weighs) -> jax.Array:
+            if probability is None or not probability.normalized:
+                return counted
+            weighing = probability
+            chances = combined(lambda values: weighing.held(values.astype(width)))
+            return jax.lax.stop_gradient(self.row_mean(weights * chances, batch).total)
+
+        return held, counted, mass_of, probability is not None and probability.normalized
 
     def _query(self, params, prepared: ModelInputs, batch: Batch, step: Step):
         """Draw one time per document. Defer the query only if it depends on the
