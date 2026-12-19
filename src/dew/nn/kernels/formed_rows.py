@@ -131,7 +131,7 @@ def parts_placed(streams: jax.Array, held: Side) -> jax.Array:
     (`_per_shard`'s kept parts): over each of its mesh axes, in their order, that no other axis of the
     streams took as their forming placed them (a branch's features split, say)."""
     from dew.mesh import mesh_axes
-    from dew.nn.sharding import explicit_spec
+    from dew.nn.sharding import explicit_spec, reduced_by
 
     if (placed := explicit_spec(held.value)) is None:
         return streams
@@ -145,8 +145,8 @@ def parts_placed(streams: jax.Array, held: Side) -> jax.Array:
     if not free:
         return streams
     entries[-2] = free[0] if len(free) == 1 else free
-    return jax.sharding.reshard(streams, jax.sharding.NamedSharding(placed.mesh,
-                                                                   jax.sharding.PartitionSpec(*entries)))
+    return jax.sharding.reshard(streams, jax.sharding.NamedSharding(
+        placed.mesh, jax.sharding.PartitionSpec(*entries, reduced=reduced_by(streams))))
 
 
 def _parts_whole(side: Side) -> jax.Array:

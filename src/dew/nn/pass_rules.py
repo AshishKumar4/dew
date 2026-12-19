@@ -38,7 +38,7 @@ from .activations import logistic
 from .derivative_kinds import Protected
 from .derivatives import contracted, declared_derivative, declared_tangent
 from .precision import at_least_fp32, rms_statistics
-from .sharding import LogicalAxes, constrained, residual_axes
+from .sharding import LogicalAxes, constrained, residual_axes, sums_first
 
 
 @dataclasses.dataclass(frozen=True)
@@ -480,10 +480,12 @@ def mixed_lanes(lanes, mixing, rate, total):
     return ((1 - beta) * mixed + beta * total[None]).astype(lanes.dtype)
 
 
+@sums_first
 def _blended_lanes(lanes, mixing, rate, total, axes: LogicalAxes):
     """`mixed_lanes`, one launch where the selector runs the fused blend (`norm_swiglu.memory_blend`), XLA's
-    mix and blend apart otherwise; `axes`, the total's logical axes (`residual_axes`), place the launch on a
-    mesh of automatic axes, each token's lanes and features whole."""
+    mix and blend apart otherwise, of its operands' sums where they hold partial ones (`sharding.sums_first`:
+    the mixing multiplies the lanes); `axes`, the total's logical axes (`residual_axes`), place the launch on
+    a mesh of automatic axes, each token's lanes and features whole."""
     from .kernels import norm_swiglu
 
     if norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total, axes=axes) == 'pallas':

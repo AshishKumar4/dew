@@ -339,10 +339,14 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
             whole.mesh, whole.spec.update(partitions=(split, None, None, columns))))
         return jnp.transpose(held, order).reshape(depth, width, out_sharding=whole)
 
-    placed = explicit_spec(words)
-    if placed is None or spec_partitions(placed.spec)[0] is None:
+    given = explicit_spec(words)
+    if given is None or spec_partitions(given.spec)[0] is None:
         return unstage(codes_of(words))
-    splitting, columns = mesh_axes(spec_partitions(placed.spec)[0]), spec_partitions(placed.spec)[1]
+    # The words' own placement, its reduction kept (`explicit_spec` states the entries alone), as every
+    # reshape and reshard places it.
+    placed = jax.sharding.NamedSharding(given.mesh, jax.typeof(words).sharding.spec.update(
+        partitions=spec_partitions(given.spec)))
+    splitting, columns = mesh_axes(spec_partitions(given.spec)[0]), spec_partitions(given.spec)[1]
     # The leading mesh axes whose devices together divide the groups split them whole; any after them cut.
     kept: list[str] = []
     for name in splitting:
@@ -352,7 +356,7 @@ def _unstaged(words: jax.Array, codes_of, group: int, code_width: int, depth_fn,
     if len(kept) == len(splitting):
         return unstage(codes_of(words), placed)
     entry = None if not kept else kept[0] if len(kept) == 1 else tuple(kept)
-    whole = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(entry, columns))
+    whole = jax.sharding.NamedSharding(placed.mesh, placed.spec.update(partitions=(entry, columns)))
     codes = codes_of(jax.sharding.reshard(words, whole))
     return jax.sharding.reshard(unstage(codes, whole if kept else None), placed)
 

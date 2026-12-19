@@ -516,15 +516,18 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
         weighed = place() if at.ndim == 1 else place(*(
             entry if extent == placed.shape[axis] else None
             for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
-        rows_of = place(*lead, None, reduced=reduced_by(*_rowed(sources)))
+        reduced = reduced_by(*_rowed(sources))
+        rows_of = place(*lead, None, reduced=reduced)
         tables = len(operands) - 2 - rowed
         mapped = manual_map(read, (rows_of, weighed, *(rows_of,) * rowed, *(place(),) * tables),
                             (rows_of,) * len(featured))((first, *sources[1:]), *operands[1:])
         if given is None:
             return mapped
-        valued = jax.sharding.NamedSharding(given.mesh, place(*spec_partitions(given.spec)[:-1], None,
-                                                              reduced=given.spec.reduced))
-        return tuple(jax.sharding.reshard(each, given if features else valued)
+        # Placed back with the map's reduction, which the sources' Explicit placement does not state.
+        entries = spec_partitions(given.spec)
+        featured_as, valued = (jax.sharding.NamedSharding(given.mesh, place(*kept, reduced=reduced))
+                               for kept in (entries, (*entries[:-1], None)))
+        return tuple(jax.sharding.reshard(each, featured_as if features else valued)
                      for each, features in zip(mapped, featured, strict=True))
 
 

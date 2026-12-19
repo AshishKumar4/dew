@@ -22,7 +22,7 @@ from tuned import each_config
 from dew.mesh import mesh_axes
 from dew.nn import attention, norms
 from dew.nn.activations import gated_product, packed_gated_product
-from dew.nn.kernels import generation, norm_swiglu, tuning, tuning_run
+from dew.nn.kernels import generation, mixed_sources, norm_swiglu, tuning, tuning_run
 from dew.nn.norms import gated_rms_normalized, rms_normalized, stream_rms_normalized
 
 pytestmark = pytest.mark.kernel
@@ -704,23 +704,26 @@ def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_ro
     assert rows == {16}, rows
 
 
-def _gated_operands(x, w, form: str) -> tuple:
-    """A SwiGLU's packed pair `[tokens, 2, hidden]` and its gate and up, products of `x` by `w` contracting
-    the features an Explicit data axis splits, their tokens split as `x`'s are: their sums (`form`
-    "summed"), each device's partial sums (`out_sharding`'s `unreduced`), or their sums typed `reduced` over
-    the axis (each device its whole value, its cotangent summed over the axis)."""
+def _contracted(spec: str, form: str, *operands) -> jax.Array:
+    """`jnp.einsum(spec, *operands)`, a product contracting the features an Explicit data axis splits, its
+    tokens split as the first operand's are (its output's first dimension): its sums (`form` "summed"), each
+    device's partial sums (`out_sharding`'s `unreduced`), or its sums typed `reduced` over the axis (each
+    device its whole value, its cotangent summed over the axis)."""
     from jax.sharding import PartitionSpec
 
-    tokens = jax.typeof(x).sharding.spec.partitions[0]
+    tokens = jax.typeof(operands[0]).sharding.spec.partitions[0]
+    if form == "unreduced":
+        return jnp.einsum(spec, *operands, out_sharding=PartitionSpec(tokens, unreduced={"data"}))
+    product = jnp.einsum(spec, *operands, out_sharding=PartitionSpec(tokens))
+    return (product if form == "summed"
+            else jax.sharding.reshard(product, PartitionSpec(tokens, reduced={"data"})))
 
-    def placed(spec: str, *operands):
-        if form == "unreduced":
-            return jnp.einsum(spec, *operands, out_sharding=PartitionSpec(tokens, unreduced={"data"}))
-        product = jnp.einsum(spec, *operands, out_sharding=PartitionSpec(tokens))
-        return (product if form == "summed"
-                else jax.sharding.reshard(product, PartitionSpec(tokens, reduced={"data"})))
 
-    return placed("tk,kph->tph", x, w), *(placed("tk,kh->th", x, w[:, at]) for at in (0, 1))
+def _gated_operands(x, w, form: str) -> tuple:
+    """A SwiGLU's packed pair `[tokens, 2, hidden]` and its gate and up, `_contracted` products of `x` by `w`
+    in `form`."""
+    return (_contracted("tk,kph->tph", form, x, w),
+            *(_contracted("tk,kh->th", form, x, w[:, at]) for at in (0, 1)))
 
 
 def _split_products(dtype, values: bool, batch: bool = False) -> tuple:
@@ -844,6 +847,62 @@ def test_a_norm_of_partial_sums_is_its_sums_norm():
         got, want = (jax.jit(normed, static_argnums=2)(*factors, form) for form in ("unreduced", "summed"))
     for found, expected in zip(got, want, strict=True):
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_sinkhorn_and_a_lanes_blend_of_partial_sums_are_their_sums():
+    """A softmax Sinkhorn of each device's partial sums of its logits (`hyper_connections.softmax_sinkhorn`)
+    and a memory pass's lanes blend of partial lanes and total (`pass_rules._blended_lanes`), each a product
+    over the data axis (`_contracted`'s "unreduced", fp32 small integers), on XLA's program, are those of
+    their sums, bitwise: each dispatch takes its operands' sums before it chooses its kernel or XLA's program
+    (`sharding.sums_first`), where XLA's softmax of partial sums raised (row 17929's review)."""
+    from dew.nn import hyper_connections, pass_rules
+
+    mesh, (x, w) = _split_products(jnp.float32, values=True)
+
+    def read(x, w, form):
+        logits = _contracted("tk,kij->tij", form, x, w[:, 0, :16].reshape(-1, 4, 4) / 64)
+        lanes = jnp.moveaxis(_contracted("tk,kld->tld", form, x, w), 1, 0)
+        total = _contracted("tk,kd->td", form, x, w[:, 1])
+        mixing, rate = jnp.full((x.shape[0], 2, 2), 0.5), jnp.full((x.shape[0], 2), 0.25)
+        return (hyper_connections.softmax_sinkhorn(logits, 3, 1e-6),
+                pass_rules._blended_lanes(lanes, mixing, rate, total, None))
+
+    with jax.set_mesh(mesh):
+        got, want = (jax.jit(read, static_argnums=2)(x, w, form) for form in ("unreduced", "summed"))
+    for found, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_mixed_reads_walks_place_reduced_sources_tokens_split_as_its_xla_program_does():
+    """A mixture read (`mixed_sources.mixed_sources`) of sources typed `reduced` over the data axis
+    (`_contracted`'s "reduced", bf16), their tokens split on an Explicit batch axis beside it, interpreted on
+    its walks' map (`rows_per_shard`): its departure and its sources' cotangents placed as XLA's program
+    places them, the departure `reduced` over the axis, where the map's outputs placed back by the sources'
+    Explicit placement lost the reduction (row 17929's review)."""
+    mesh, (x, w) = _split_products(jnp.bfloat16, values=False, batch=True)
+    rng = np.random.default_rng(17929)
+    at, queries = (jnp.asarray(rng.uniform(size=shape), jnp.float32) for shape in ((2,), (2, 128)))
+
+    def placed(interpret):
+        def run(x, w):
+            sources = tuple(_contracted("tk,kd->td", "reduced", x, w[:, at_]) for at_ in (0, 1))
+
+            def read(*sources):
+                (out,) = mixed_sources.mixed_sources(sources, at, queries, kind="mixture", starts=(1.0, 1.0),
+                                                     norm_eps=1e-6, scaled=True, interpret=interpret)
+                return out
+
+            out = read(*sources)
+            pulled = jax.grad(lambda *each: jnp.sum(read(*each)), argnums=(0, 1))(*sources)
+            return out, pulled
+
+        with jax.set_mesh(mesh):
+            return [each.sharding.spec for each in jax.tree.leaves(jax.eval_shape(run, x, w))]
+
+    walked, portable = placed(True), placed(None)
+    assert walked == portable and walked[0].reduced == {"data"}, (walked, portable)
 
 
 @pytest.mark.mesh(devices=4)

@@ -631,12 +631,10 @@ writes them and reads them back for their squares and the next site's map, whate
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
                branch=None, axes=None, epilogue=None, inject=None) -> str:
-    """Resolve RMSNorm without changing its arithmetic, a mesh's split of its
-    features or groups moved onto its rows (`_per_shard`). Float64 and
-    input-dtype statistics belong to XLA, and so
-    do a residual `branch` the stream's own add would broadcast or cast and
-    an activation after the norm that is not `elementwise`. `axes`, `x`'s
-    logical axes, places the kernel on a mesh (`_placed`)."""
+    """Resolve RMSNorm without changing its arithmetic, a mesh's split of its features or groups moved onto
+    its rows (`_per_shard`). Float64 and input-dtype statistics belong to XLA, and so do a residual `branch`
+    the stream's own add would broadcast or cast and an activation after the norm that is not `elementwise`.
+    `axes`, `x`'s logical axes, places the kernel on a mesh (`_placed`)."""
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
                      fp32_statistics=fp32_statistics, inject=inject)
     return _selected(NORM, case, implementation)
@@ -697,9 +695,9 @@ the kernel). A kernel named per call or by `chosen` runs as named."""
 
 
 def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
-    """Resolve the SiLU product only. GeGLU and SiTU keep their own XLA
-    arithmetic; broadcasting or mixed operand dtypes also stay there.
-    `axes`, the operands' logical axes, places the kernel on a mesh (`_placed`)."""
+    """Resolve the SiLU product only. GeGLU and SiTU keep their own XLA arithmetic; broadcasting or mixed
+    operand dtypes also stay there. `axes`, the operands' logical axes, places the kernel on a mesh
+    (`_placed`)."""
     case = SwigluCase(dtypes=(jnp.dtype(gate.dtype), jnp.dtype(up.dtype)),
                       promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
@@ -2492,9 +2490,11 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
             return local(lanes, mixing, rate, total)
         # Each operand placed by the total's rows (`whole_rows`: a split of its features moved onto them),
         # the lanes' own axis and the features whole; the blend placed back as its lanes were given.
+        # Every operand a token's own, the map and the blend placed back `reduced` as they all are.
+        P = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(lanes, mixing, rate, total))
         total, leading, _ = whole_rows(total, axes, 1)
-        P = jax.sharding.PartitionSpec
         specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
         blended = manual_map(local, specs, specs[0])(lanes, mixing, rate, total)
     placed = explicit_spec(lanes)
-    return blended if placed is None else jax.sharding.reshard(blended, placed)
+    return blended if placed is None else jax.sharding.reshard(blended, jax.sharding.NamedSharding(
+        placed.mesh, placed.spec.update(reduced=specs[0].reduced)))
