@@ -534,13 +534,14 @@ def _wide_doubled(gradient):
 
 
 _WIDTH_SCALES = {width: jnp.asarray(1 / width, jnp.float32) for width in (128, 64)}
-"""A scale a gradient's width, each an array its hook captures (`_width_scaled`)."""
+"""A scale a gradient's width, each an array its hook captures (`_width_scaled`); one at any other width
+(a block a launch's price traces its hook at)."""
 
 
 def _width_scaled(gradient):
     """A gradient scaled by its width's captured scale: a hook whose program's constant reads its domain, its
     equations alike at every width."""
-    return gradient * _WIDTH_SCALES[gradient.shape[-1]]
+    return gradient * _WIDTH_SCALES.get(gradient.shape[-1], jnp.ones((), jnp.float32))
 
 
 def _hooked_beside(tokens, cotangents: tuple, hook: Callable):
