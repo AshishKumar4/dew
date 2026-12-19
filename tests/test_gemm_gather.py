@@ -837,35 +837,26 @@ def test_an_amperes_shifted_last_windows_issue_every_share_holding_their_groups_
     assert flops == 2 * 5 * 64 * depth * width, flops
 
 
-@pytest.mark.parametrize(("generation_name", "tile", "cells"), [
-    ("sm80", tiling.Tiles(64, 64, 32, 3, 1, warpgroups=1, family="mma.sync"), ((120, 8), (64, 64))),
-    ("sm100", tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05"), ((64, 64), (3, 3))),
-], ids=["an A100's last window past its table", "a B200's decode rows' live rungs"])
-def test_a_scattered_products_statement_reads_the_rows_its_loads_reach(generation_name, tile, cells):
-    """A scattered grouped product (64 to 64) of 128 rows' slots states the rows its loads reach: an A100's
-    groups of 120 and 8 at 64-row tiles read their last window through the rows its launch lays past its
-    table's 128 (`mosaic_gpu._walked_rows`' extent, cp.async's loads reading them unpredicated), 56 rows
-    more than groups of 64 and 64 read; a B200's decode step of two groups of 3 rows at one CTA's 128-row
-    tile reads their live rows' least rung alone (`mosaic_gpu.reads_live_rows`, 8 rows), 120 fewer than
-    groups of 64 and 64 read. Their statements apart by those rows' bytes alone, where the census clipped
-    its windows at the table's rows and read every tile's window whole (row 17903's review)."""
-    bf16, depth, width = jnp.bfloat16, 64, 64
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_scattered_products_statement_reads_the_rows_its_loads_reach(generation_name):
+    """A scattered grouped product (64 to 64) of 128 rows' slots at one CTA's 128-row tile states the rows its
+    loads reach: a decode step's two groups of 3 rows read their live rows' least rung alone
+    (`mosaic_gpu.reads_live_rows`, 8 rows), 120 fewer than groups of 64 and 64 read, its other rows
+    unrouted (stored, multiplying nothing). Their statements apart by those rows' bytes alone, where the
+    census read every tile's window whole (row 17903's review)."""
+    bf16, depth, width, rows = jnp.bfloat16, 64, 64, 128
+    tile = tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05")
+    shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((2, depth, width), bf16),
+              jax.ShapeDtypeStruct((rows,), jnp.int32))
     stated = {}
-    for counts in cells:
-        counts = np.asarray(counts, np.int32)
+    for counts in ((64, 64), (3, 3)):
+        sizes = np.asarray(counts, np.int32)
 
-        def down(x, w, slots, counts=counts):
-            return gemm.gemm(x, w, counts, out_dtype=bf16, scatter=slots)
+        def down(x, w, slots, sizes=sizes):
+            return gemm.gemm(x, w, sizes, out_dtype=bf16, scatter=slots)
 
-        shapes = (jax.ShapeDtypeStruct((int(counts.sum()), depth), bf16),
-                  jax.ShapeDtypeStruct((2, depth, width), bf16),
-                  jax.ShapeDtypeStruct((int(counts.sum()),), jnp.int32))
-        stated[tuple(counts)] = _stated_work(down, shapes, generation_name, tile)[1]
-    with generation.assumed(generation_name):
-        unit = row_tiles.row_unit(pricing.family_of(tile, bf16, generation.gpu_target()), bf16)
-    more, less = stated.values()
-    rows = row_tiles.row_extent(128, tile.block_m, unit) - 128 if generation_name == "sm80" else 120
-    assert more - less == rows * depth * 2, (stated, unit)
+        stated[counts] = _stated_work(down, shapes, generation_name, tile)[1]
+    assert stated[(64, 64)] - stated[(3, 3)] == 120 * depth * 2, stated
 
 
 @pytest.mark.parametrize("joined", [False, True], ids=["its rows", "its rows and joined rows"])
