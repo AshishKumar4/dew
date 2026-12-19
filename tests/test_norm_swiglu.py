@@ -659,6 +659,51 @@ def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_eac
 
 
 @pytest.mark.mesh(devices=4)
+def test_a_swiglu_split_by_an_explicit_data_axis_beside_an_auto_axis_takes_its_kernel_by_its_placement():
+    """A bf16 SwiGLU's operands split by an Explicit data axis of two beside an Auto tensor axis of two, no
+    logical axes named, on an H100: the fused kernel takes them, placed as their type places them, the Auto
+    axis whole in its map (`norm_swiglu.shard_spec`), where its admission refused them before any shard was
+    mapped (row 17873)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                axis_types=(AxisType.Explicit, AxisType.Auto))
+    gate, up = (jax.device_put(jnp.ones((32, 256), jnp.bfloat16), NamedSharding(mesh, PartitionSpec("data")))
+                for _ in range(2))
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        assert norm_swiglu.swiglu_kernel("pallas", gate, up) == "pallas"
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
+def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_rows(packed):
+    """A bf16 SwiGLU's `[batch, sequence, features]` operands split along their sequence by an Explicit axis
+    of two (`P(None, 'data', None)`, the packed pair's whole) and placed outside any mesh's context, its
+    kernel named (`gated_product`, `packed_gated_product`), traced for an H100: its admission and its launch
+    read the mesh their type places them on (`sharding.typed_mesh`), each device's 2 x 8 rows its own
+    launch, where its launch flattened the batch and the split sequence of the operands whole, which their
+    sharding refuses (row 17924)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    gate, up = (jnp.ones((2, 16, 256), jnp.bfloat16) for _ in range(2))
+    split = NamedSharding(mesh, PartitionSpec(None, "data", None))
+    with generation.assumed("sm90"), tuning.seen() as seen:
+        if packed:
+            pair = jax.device_put(jnp.stack([gate, up], axis=-2), NamedSharding(
+                mesh, PartitionSpec(None, "data", None, None)))
+            assert norm_swiglu.packed_swiglu_kernel("pallas", pair) == "pallas"
+            jax.make_jaxpr(packed_gated_product("swiglu", implementation="pallas"))(pair)
+        else:
+            gate, up = (jax.device_put(each, split) for each in (gate, up))
+            assert norm_swiglu.swiglu_kernel("pallas", gate, up) == "pallas"
+            jax.make_jaxpr(gated_product("swiglu", implementation="pallas"))(gate, up)
+    rows = {each.arguments.args[0].shape[0] for each in seen
+            if isinstance(each.op, norm_swiglu.SwigluForward)}
+    assert rows == {16}, rows
+
+
+@pytest.mark.mesh(devices=4)
 def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_mixed_streams():
     """Row 15739: a collapsed norm's forward and reverse forming its streams in their launches from a
     hyper-connection's mix (`_collapsed_with_mean_square`'s and `_collapsed_backward_call`'s `formed`,

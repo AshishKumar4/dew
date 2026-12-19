@@ -961,6 +961,10 @@ class RunConfig:
         path = epath.Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         target = path / RUN_FILE
+        if target.exists():
+            from dew.checkpoints._step_records import preserve_legacy_ramp
+
+            preserve_legacy_ramp(None, str(path))
         # Whole or not at all: `load` reads it while a run is resumed.
         write_atomically(target, json.dumps(_launched_apart(self.record()), indent=2, sort_keys=True))
         return str(target)
@@ -1743,6 +1747,11 @@ class RunConfig:
                     display = TrainingDisplay()
                     display.note(f"Experiment_Name: {name}")
                     display.note(f"Local tracking: {local.directory}")
+                    if admitted.step is not None:
+                        from dew.checkpoints._step_records import preserve_legacy_ramp, step_provenance
+
+                        preserve_legacy_ramp(step_provenance(checkpoints, admitted.step),
+                                             checkpoints.directory)
                     self.save(checkpoints.directory)
                     tracker.artifact(RunRecord(name, tracker_json(self.to_dict()),
                         tracker_json(summary or {}), steps, packages_installed(),

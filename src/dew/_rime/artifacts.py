@@ -64,6 +64,7 @@ install_schedule_ref = _rime.install_schedule_ref
 lookup_schedule_ref_verified = _rime.lookup_schedule_ref_verified
 export_kernel_bundle = _rime.export_kernel_bundle
 install_kernel_bundle = _rime.install_kernel_bundle
+install_kernel_bundle_entries = _rime.install_kernel_bundle_entries
 inspect_kernel_bundle_entries = _rime.inspect_kernel_bundle_entries
 has_verified_image = _rime.has_verified_image
 
@@ -486,10 +487,9 @@ def registered() -> None:
 
 
 def install_bundle_refs(bundle_bytes: bytes) -> tuple[KernelImageRef, ...]:
-    """Verifies and atomically installs `bundle_bytes` into `ImageRegistry`, returning typed
-    `KernelImageRef`s usable by compiler-free consumers without invoking `ptxas`."""
-    install_kernel_bundle(bundle_bytes)
-    _, entries = inspect_kernel_bundle_entries(bundle_bytes)
+    """Verifies and atomically installs `bundle_bytes` into `ImageRegistry` in one pass, returning
+    typed `KernelImageRef`s usable by compiler-free consumers without invoking `ptxas`."""
+    _, entries = install_kernel_bundle_entries(bundle_bytes)
     return tuple(
         KernelImageRef(
             target_sm=entry["target_sm"],

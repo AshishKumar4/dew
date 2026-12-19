@@ -49,7 +49,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
 from jax.extend import core
 
-from dew.mesh import logical_spec, mesh_axes
+from dew.mesh import explicit_placement, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
@@ -72,6 +72,7 @@ from ..sharding import (
     manual_map,
     on_shards,
     summed_to,
+    typed_mesh,
     whole_along,
 )
 from . import formed_rows, generation, selection, tuning
@@ -335,24 +336,34 @@ def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     varying type (`sharding.varied_alike`) where a GPU compiles it; Pallas's
     interpreter evaluates the kernel's body on the shards' varying values, whose
     gathers by unvarying indices JAX refuses, so an interpreted call runs XLA's
-    arithmetic there."""
+    arithmetic there. Its mesh the context's, else the one its first operand's
+    type places it on (`sharding.typed_mesh`), as its launch maps it (row 17924)."""
     if not generation.triton_runs() and any(
             jax.typeof(operand).mat.varying for operand in operands if operand is not None):
         return False
-    return not automatic_axes() or spec is not None
+    with typed_mesh(operands[0]):
+        return not automatic_axes() or spec is not None
 
 
 def shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
     """How a split mesh places the `first` operand: as its own type states where every axis splitting it is
-    explicit (`jax.typeof(first).sharding`), else as the logical `axes` the caller names, None where no
-    mesh splits it or an automatic axis XLA's partitioner places leaves it unplaced."""
-    split = automatic_axes()
-    if not split:
-        return None
-    mesh = jax.sharding.get_abstract_mesh()
-    if all(mesh.axis_types[mesh.axis_names.index(name)] == jax.sharding.AxisType.Explicit for name in split):
-        return jax.typeof(first).sharding.spec
-    return None if axes is None else logical_spec(axes, first.shape)
+    explicit (`jax.typeof(first).sharding`), else as the logical `axes` the caller names, else, no axes
+    named beside an automatic axis, as its type places it by its Explicit axes, each automatic one whole in
+    a map (row 17873: an Explicit data split beside an Auto tensor axis); None where no mesh splits it or
+    neither places it (an automatic mesh's, no axes named). Its mesh the context's, else the one `first`'s
+    type places it on (`sharding.typed_mesh`, row 17924)."""
+    with typed_mesh(first):
+        split = automatic_axes()
+        if not split:
+            return None
+        mesh = jax.sharding.get_abstract_mesh()
+        if all(mesh.axis_types[mesh.axis_names.index(name)] == jax.sharding.AxisType.Explicit
+               for name in split):
+            return jax.typeof(first).sharding.spec
+        if axes is not None:
+            return logical_spec(axes, first.shape)
+        typed = explicit_placement(jax.typeof(first))
+        return None if typed is None else typed.spec
 
 
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
@@ -383,10 +394,10 @@ def whole_rows(first, axes, whole: int) -> tuple:
     leading dimension it divides together with the axes already splitting it (the Auto ones `axes` name
     among them), else gathers (`whole_along`); each leading dimension is then split by its Explicit axes
     and, where together they divide it, its Auto ones too (row 17036: one device's rows apart from
-    another's). Refused (ValueError) where an automatic axis splits `first` that no logical `axes` or
-    Explicit placement states."""
-    lead, placed = first.ndim - whole, explicit_spec(first)
-    spec = shard_spec(axes, first)
+    another's). With no `axes` beside an Auto axis, its rows as its type places them, each Auto axis whole
+    in a map (`shard_spec`, row 17873); refused (ValueError) where neither places it (an Auto mesh's, no axes
+    named)."""
+    lead, placed, spec = first.ndim - whole, explicit_spec(first), shard_spec(axes, first)
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")
@@ -435,31 +446,35 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
     place, an Explicit one's as it was given; with `kept`, each keeps only the
     last `kept` of the first's whole dimensions (a collapsed read's features of
     its streams'), or each output its own of a tuple (written streams beside a
-    value a row: `formed_statistics`)."""
-    if not automatic_axes():
-        return local(*operands)
-    first, entries, placed = whole_rows(operands[0], axes, whole)
-    kept = whole if kept is None else kept
-    weights = {index for index, replicated in enumerate(replicated) if replicated}
+    value a row: `formed_statistics`). Its map on the context's mesh, else on the
+    one its first operand's type places it on (`sharding.typed_mesh`, row 17924)."""
+    with typed_mesh(operands[0]):
+        if not automatic_axes():
+            return local(*operands)
+        first, entries, placed = whole_rows(operands[0], axes, whole)
+        kept = whole if kept is None else kept
+        weights = {index for index, replicated in enumerate(replicated) if replicated}
 
-    def kept_spec(dims: int) -> jax.sharding.PartitionSpec:
-        return jax.sharding.PartitionSpec(*entries, *(None,) * dims)
+        def kept_spec(dims: int) -> jax.sharding.PartitionSpec:
+            return jax.sharding.PartitionSpec(*entries, *(None,) * dims)
 
-    outputs = on_shards(local, kept_spec(whole),
-                        tuple(_widened(operand) if index in weights else operand
-                              for index, operand in enumerate((first, *operands[1:]))), weights,
-                        out_specs=tuple(map(kept_spec, kept)) if isinstance(kept, tuple) else kept_spec(kept))
-    if placed is None:
-        return outputs
-    given = (*placed.spec, *(None,) * first.ndim)[:first.ndim]
+        specs = tuple(map(kept_spec, kept)) if isinstance(kept, tuple) else kept_spec(kept)
+        outputs = on_shards(local, kept_spec(whole),
+                            tuple(_widened(operand) if index in weights else operand
+                                  for index, operand in enumerate((first, *operands[1:]))), weights,
+                            out_specs=specs)
+        if placed is None:
+            return outputs
+        given = (*placed.spec, *(None,) * first.ndim)[:first.ndim]
 
-    def back(dims: int) -> jax.sharding.NamedSharding:
-        return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
-            *given[:first.ndim - whole], *given[first.ndim - dims:first.ndim]))
+        def back(dims: int) -> jax.sharding.NamedSharding:
+            return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
+                *given[:first.ndim - whole], *given[first.ndim - dims:first.ndim]))
 
-    if isinstance(kept, tuple):
-        return tuple(jax.sharding.reshard(each, back(dims)) for each, dims in zip(outputs, kept, strict=True))
-    return jax.tree.map(lambda each: jax.sharding.reshard(each, back(kept)), outputs)
+        if isinstance(kept, tuple):
+            return tuple(jax.sharding.reshard(each, back(dims))
+                         for each, dims in zip(outputs, kept, strict=True))
+        return jax.tree.map(lambda each: jax.sharding.reshard(each, back(kept)), outputs)
 
 
 def _norm_whole(x, scale, inject) -> int:
@@ -1974,14 +1989,15 @@ def packed_swiglu(gate_up, portable, *, axes=None):
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
 
-    if not automatic_axes():
-        return local(gate_up)
-    specs = _packed_specs(axes, gate_up)
-    if specs is None:
-        raise ValueError("a mesh splits the packed SwiGLU's operands without named logical axes or an "
-                         "explicit placement leaving the pair axis whole")
-    in_spec, out_spec = specs
-    return manual_map(local, (in_spec,), out_spec)(gate_up)
+    with typed_mesh(gate_up):
+        if not automatic_axes():
+            return local(gate_up)
+        specs = _packed_specs(axes, gate_up)
+        if specs is None:
+            raise ValueError("a mesh splits the packed SwiGLU's operands without named logical axes or an "
+                             "explicit placement leaving the pair axis whole")
+        in_spec, out_spec = specs
+        return manual_map(local, (in_spec,), out_spec)(gate_up)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2467,13 +2483,14 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
-    if not automatic_axes():
-        return local(lanes, mixing, rate, total)
-    # Each operand placed by the total's rows (`whole_rows`: a split of its features moved onto them), the
-    # lanes' own axis and the features whole; the blend placed back as its lanes were given.
-    total, leading, _ = whole_rows(total, axes, 1)
-    P = jax.sharding.PartitionSpec
-    specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
-    blended = manual_map(local, specs, specs[0])(lanes, mixing, rate, total)
+    with typed_mesh(total):
+        if not automatic_axes():
+            return local(lanes, mixing, rate, total)
+        # Each operand placed by the total's rows (`whole_rows`: a split of its features moved onto them),
+        # the lanes' own axis and the features whole; the blend placed back as its lanes were given.
+        total, leading, _ = whole_rows(total, axes, 1)
+        P = jax.sharding.PartitionSpec
+        specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
+        blended = manual_map(local, specs, specs[0])(lanes, mixing, rate, total)
     placed = explicit_spec(lanes)
     return blended if placed is None else jax.sharding.reshard(blended, placed)

@@ -679,16 +679,16 @@ def _check_gated_read_dtypes(b300, hc: int, width: int, rank: int, bf16) -> None
 
     wide_dim = hc * width
 
-    def gated_prod(g, w, n):
+    def gated_prod(g, w, n, ways: int = hc):
         up = jax.lax.dot_general(g, w, (((2,), (0,)), ((), ())),
                                  preferred_element_type=jnp.float32).astype(bf16)
-        streams = (*up.shape[:-1], hc, width)
+        streams = (*up.shape[:-1], ways, width)
         return activations.logistic(up).reshape(streams) * n.reshape(streams)
 
-    def narrow_mean_f32(gates, w_up, normed, d_read):
+    def narrow_mean_f32(gates, w_up, normed, d_read, ways: int = hc):
         out, pull = jax.vjp(
-            lambda g, w, n: (jax.lax.reduce_sum(gated_prod(g, w, n), (2,)) / bf16(hc)).astype(jnp.float32),
-            gates, w_up, normed)
+            lambda g, w, n: (jax.lax.reduce_sum(gated_prod(g, w, n, ways), (2,)) / bf16(ways)
+                             ).astype(jnp.float32), gates, w_up, normed)
         return out, pull(d_read)
 
     nm_streams = (jnp.zeros((1, 8, hc, width), bf16).at[:, :, 0, :].set(bf16(2.0))
@@ -709,6 +709,48 @@ def _check_gated_read_dtypes(b300, hc: int, width: int, rank: int, bf16) -> None
         nm_calls = [call.name.split("__")[0]
                     for call in kernel_calls(dew.jit(narrow_mean_f32).trace(*nm_specs).lower(), unrun=True)]
     assert "gated_read_reverse" in nm_calls, nm_calls
+
+    # Row 17898: forward-only generic narrowed fusion (with no VJP, so `gated_read.rewritten` is absent)
+    # runs `fusion.narrowed_epilogue` through `MosaicGmm(wide.Narrowed)`, accumulating eight bf16 streams
+    # wide and rounding once to bf16 before dividing (0.12890625 on [2, 1/128 x 7], never left-folded 0.125).
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import wide
+
+    hc8, g_rows, g_width, g_rank = 8, 256, 256, 128
+
+    def generic_narrow8(g, w, streams):
+        up = jax.lax.dot_general(g, w, (((2,), (0,)), ((), ())),
+                                 preferred_element_type=jnp.float32).astype(bf16)
+        gated = activations.logistic(up).reshape(*up.shape[:-1], hc8, g_width) * streams
+        return jax.lax.reduce_sum(gated, (2,)) / bf16(hc8)
+
+    rng8 = np.random.default_rng(17898)
+    g8 = jnp.asarray(rng8.uniform(-0.5, 0.5, (1, g_rows, g_rank)), bf16).at[:, 0, :].set(bf16(0.0))
+    w8 = jnp.asarray(rng8.uniform(-0.1, 0.1, (g_rank, hc8 * g_width)), bf16)
+    s8_streams = (jnp.asarray(rng8.uniform(-1.0, 1.0, (1, g_rows, hc8, g_width)), bf16)
+                  .at[:, 0, :, :].set(bf16(1.0 / 128.0)).at[:, 0, 0, :].set(bf16(2.0)))
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as generic_launches):
+        got8 = dew.jit(generic_narrow8)(g8, w8, s8_streams)
+    narrowed_launches = [
+        launch for launch in generic_launches
+        if isinstance(launch.op, grouped_matmul.MosaicGmm)
+        and any(getattr(form, "narrowed", 0) == wide.run_columns(hc8)
+                for form in getattr(launch.arguments.arguments.get("hooks"), "out_forms", None) or ())
+    ]
+    assert narrowed_launches, [
+        (type(launch.op).__name__, getattr(launch.arguments.arguments.get("hooks"), "out_forms", None))
+        for launch in generic_launches
+    ]
+    up8_ref = (np.asarray(g8, np.float32) @ np.asarray(w8, np.float32)).astype(bf16)
+    gate8_ref = np.asarray(activations.logistic(jnp.asarray(up8_ref))).reshape(1, g_rows, hc8, g_width)
+    terms8_ref = (jnp.asarray(gate8_ref, bf16) * s8_streams).astype(jnp.float32)
+    ref8 = jnp.sum(terms8_ref, axis=2).astype(bf16) / bf16(hc8)
+    np.testing.assert_array_equal(np.asarray(got8[:, 0, :], np.float32),
+                                  np.full((1, g_width), 0.12890625, np.float32))
+    assert_rows_near(np.asarray(got8, np.float64).reshape(-1, g_width),
+                     np.asarray(ref8, np.float64).reshape(-1, g_width),
+                     "generic 8-stream narrowed fusion", scaled=2e-2)
 
     def wide_mean_f32(gates, w_up, normed, d_read_bf16):
         out, pull = jax.vjp(lambda g, w, n: jnp.mean(gated_prod(g, w, n), axis=-2, dtype=jnp.float32),

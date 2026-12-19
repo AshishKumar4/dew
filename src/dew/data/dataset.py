@@ -1638,6 +1638,7 @@ class PhasedStream(Cursored):
                                                        GlobalReader], int | None]],
                  stop_seconds: float, *, batches: Sequence[int], staging: PhaseStaging | None = None,
                  tokens: Sequence[int | None] | None = None, steps: Sequence[int | None] | None = None,
+                 ramp: Sequence[Stage] | None = None,
                  order_records: Callable[[tuple[int, ...], tuple[int, ...]], int | None] | None = None):
         ends = [end for _, end in phases]
         if len(batches) != len(phases):
@@ -1649,34 +1650,21 @@ class PhasedStream(Cursored):
             raise ValueError("a phase on the token clock ends where the run's commits reach its tokens, "
                              "so it has no end in records until the run reaches it")
         self._tokens = None if tokens is None else tuple(tokens)
-        # Each ending phase's end in records, None for one on the token clock the run has yet to reach.
         self._ends: list[int | None] = ends[:-1]
         self._open = [open_phase for open_phase, _ in phases]
         self._streams: dict[int, GlobalReader] = {}
-        # The ramp's stages in the run's records, each phase's order opened stepping by them (`_opened`); the
-        # phases whose order a restart opened partway through it, at its own start, and the records of each
-        # the run had read then (`_position.Global.origin`, `shifts`).
         self._ramp: tuple[Stage, ...] = ()
         self._shifts: dict[int, int] = {}
+        self._records, self._current, self._ramped = 0, None, False
+        self.stop_seconds = stop_seconds
+        self._steps = None if steps is None else tuple(steps)
+        self._order_records = order_records
+        if ramp is not None:
+            self._configure_ramp(ramp)
         for index in range(len(phases) if tokens is None else 1):
             self._stream(index)
-        self._records = 0
-        self._current: int | None = None
-        self.stop_seconds = stop_seconds
-        # On the step clock, the step each phase ends at (`dew.data.pipeline.Steps`), which a ramp cuts into
-        # its own records (`ramp`); whether one has, its phases' last reads cut where they end.
-        self._steps = None if steps is None else tuple(steps)
-        self._ramped = False
-        # The records the last phase's order holds, opened past the ends of the phases before it and the
-        # shifts their restarts opened them past, where it ends (`order_end`); None where it runs on.
-        self._order_records = order_records
 
-    def ramp(self, stages: Sequence[Stage]) -> None:
-        """End each phase after its steps as a batch ramp's `stages` cut them (`Ramp.stages`): at the records
-        those steps read (`records_through`), every phase opened again past the ends of those before it.
-        Refused on the committed-token clock, whose phases end at the step whose commit reaches their tokens
-        (as a token budget refuses a ramp), and for phases of a batch other than the ramp's last: a ramp grows
-        the run's one batch, and phases of other batches stage the run themselves."""
+    def _configure_ramp(self, stages: Sequence[Stage]) -> bool:
         if self._steps is None:
             raise TypeError("phases on the committed-token clock end at the step whose commit reaches their "
                             "tokens, which a batch ramp's steps cut no other way; a token budget refuses a "
@@ -1686,15 +1674,22 @@ class PhasedStream(Cursored):
             raise TypeError(f"a batch ramp grows the run's batch to {final} rows, and these phases read "
                             f"{list(self.batches)}; phases of other batches stage the run themselves, so "
                             "ramp phases of the ramp's one batch")
-        # Every phase opened again stepping by the ramp's stages from its start (`_opened`), the others past
-        # the ends the ramp's steps place, the last order's length read once there (`order_end`).
+        applied = tuple(stages)
+        if self._ramped and self._ramp == applied:
+            return False
         for index in range(len(self._open)):
             if (stream := self._streams.pop(index, None)) is not None:
                 stream.close()
-        self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
-        self._ramped, self._ramp = True, tuple(stages)
-        for index in range(len(self._open)):
-            self._stream(index)
+        self._ends = [None if until is None else records_through(applied, until)
+                      for until in self._steps[:-1]]
+        self._ramped, self._ramp = True, applied
+        return True
+
+    def ramp(self, stages: Sequence[Stage]) -> None:
+        """End each phase after its steps as a batch ramp's `stages` cut them (`Ramp.stages`)."""
+        if self._configure_ramp(stages):
+            for index in range(len(self._open)):
+                self._stream(index)
 
     @property
     def stages(self) -> tuple[Stage, ...]:

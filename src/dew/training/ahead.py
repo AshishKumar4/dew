@@ -1348,7 +1348,7 @@ def _first_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Load
     from dew.mesh import bound_rules
     from dew.training._fit import Resumed, committed_place, first_batch, resumed_first
     from dew.training.interval import committed_tokens
-    from dew.training.restoring import admit_checkpoint
+    from dew.training.restoring import admit_checkpoint, reset_objective
     from dew.training.startup import resumed_step
 
     checkpoints = trainer.checkpoints
@@ -1356,6 +1356,7 @@ def _first_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], loader: Load
     if resumed is not None and steps is not None and resumed >= steps:
         raise ValueError(f"the run is complete at step {resumed}, its last checkpoint written, so it has no "
                          "step to take")
+    reset_objective(trainer)
     if resumed is not None:
         admit_checkpoint(trainer, resumed)
     trainer._reading(loader, examples=examples, steps=steps)
@@ -1790,17 +1791,22 @@ def _targeted[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     # nothing, so the run certified them on its GPU (rows 7322, 8299: five init-shape launches).
     # A host step's start runs on its CPU companion (`Trainer._started`), traced as that run traces it.
     # The trainer's numerics hold over all of it, its start's draw among it, as over a run's (`numbered`).
+    from dew.training._fit import Resumed
     from dew.training.distributed import under_numerics
+    from dew.training.restoring import admit_checkpoint, reset_objective, resume_shape
+    from dew.training.startup import resumed_step
 
+    if known is None:
+        reset_objective(trainer)
+        step = resumed_step(trainer, "auto")
+        if step is not None and trainer.checkpoints is not None:
+            admit_checkpoint(trainer, step)
+        known = Resumed(step)
     with under_numerics(trainer.numerics):
         start = trainer._started(known=known) if trainer.host_master else None
     with under_numerics(trainer.numerics), assumed(on, portable=portable), certifying:
         start = trainer._started(known=known) if start is None else start
         if start.resume is not None and trainer.checkpoints is not None:
-            from dew.training.restoring import resume_shape
-
-            if known is None:
-                trainer._compiler.resume_rung(trainer.checkpoints._rung(start.resume))
             resume_shape(trainer, start)
         # The first step's pass count, the phase its batch was read in (`Trainer`'s `phase_passes`).
         trainer.phase_passes.at(batch)

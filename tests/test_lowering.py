@@ -869,6 +869,13 @@ def test_a_batchs_token_layout_split_over_its_tokens_compiles_no_loop_a_token():
     assert not loops, loops
 
 
+def _assert_shards(actual, expected, name: str):
+    """Verify `actual` matches `expected` whole and on every addressable physical shard."""
+    np.testing.assert_array_equal(np.asarray(actual), expected, err_msg=name)
+    for shard in actual.addressable_shards:
+        np.testing.assert_array_equal(np.asarray(shard.data), expected[shard.index], err_msg=name)
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_packed_batchs_coordinates_in_a_step_over_an_explicit_sequence_split_are_its_hosts():
     """A packed, padded batch's token coordinates (`coordinates`), built in a step whose rows an Explicit data
@@ -883,11 +890,15 @@ def test_a_packed_batchs_coordinates_in_a_step_over_an_explicit_sequence_split_a
     from dew.layout import coordinates, prefix_groups
 
     places = np.arange(32)
-    packed = (~np.isin(places, [5, 6, 14, 15, 30, 31]), np.repeat([1, 1, 2, 3], [5, 11, 8, 8]))
-    across = (~((places >= 8) & (places < 16)), np.repeat([1, 2], [20, 12]))
-    valid = np.stack([packed[0], across[0]] * 2)
-    segments = np.stack([packed[1], across[1]] * 2).astype(np.int32)
-    roles = np.where(places % 7 == 3, 2, 1)[None].repeat(4, 0).astype(np.int32)
+    rows_spec = [
+        (~np.isin(places, [5, 6, 14, 15, 30, 31]), np.repeat([1, 2, 3], [16, 8, 8]), [3, 18, 26]),
+        (~((places >= 8) & (places < 16)), np.repeat([1, 2], [20, 12]), [17, 25]),
+        (~np.isin(places, [2, 13, 16, 17, 29]), np.repeat([1, 2, 3], [10, 14, 8]), [6, 14, 28]),
+        (~np.isin(places, [0, 1, 15, 16, 22, 23]), np.repeat([1, 2, 3, 0], [12, 8, 6, 6]), [9, 19, 24]),
+    ]
+    valid = np.stack([mask for mask, _, _ in rows_spec])
+    segments = np.stack([segs for _, segs, _ in rows_spec]).astype(np.int32)
+    roles = np.stack([np.where(np.isin(places, marks), 2, 1) for _, _, marks in rows_spec]).astype(np.int32)
     host = coordinates(segments=segments, valid=valid, max_segments=4, xp=np)
     mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
                          devices=jax.devices()[:4])
@@ -902,16 +913,16 @@ def test_a_packed_batchs_coordinates_in_a_step_over_an_explicit_sequence_split_a
         built = traced(lambda segments, valid: coordinates(segments=segments, valid=valid, max_segments=4),
                        *zip((segments, valid), laid, strict=True))
         for name in ("positions", "segments", "valid", "starts", "firsts"):
-            np.testing.assert_array_equal(np.asarray(getattr(built, name)), getattr(host, name), err_msg=name)
+            _assert_shards(getattr(built, name), getattr(host, name), name)
         assert built.starts.sharding.spec == split.spec, (laid, built.starts.sharding)
         again = traced(lambda segments, valid: coordinates(segments=segments, valid=valid, max_segments=4)
                        .along_tokens(lambda field: field).firsts, *zip((segments, valid), laid, strict=True))
-        np.testing.assert_array_equal(np.asarray(again), host.firsts)
+        _assert_shards(again, host.firsts, "again")
     shared = (places.astype(np.int32), NamedSharding(mesh, PartitionSpec()))
     given = traced(lambda segments, valid, shared: coordinates(segments=segments, valid=valid,
                                                                positions=shared).positions,
                    (segments, split), (valid, split), shared)
-    np.testing.assert_array_equal(np.asarray(given), places)
+    _assert_shards(given, places, "given")
 
     def blocks(prefix):
         return traced(lambda documents, real, roles: prefix_groups(documents, real, prefix, roles=roles,
@@ -919,11 +930,105 @@ def test_a_packed_batchs_coordinates_in_a_step_over_an_explicit_sequence_split_a
                       (segments, split), (valid, split), (roles, split))
 
     for prefix in (2, "prompt"):
-        np.testing.assert_array_equal(np.asarray(blocks(prefix)), prefix_groups(
-            segments, valid, prefix, roles=roles, assistant=2, xp=np), err_msg=str(prefix))
+        _assert_shards(blocks(prefix), prefix_groups(
+            segments, valid, prefix, roles=roles, assistant=2, xp=np), str(prefix))
 
 
 @pytest.mark.mesh(devices=4)
+def test_a_packed_three_way_explicit_sequence_model_without_positions_matches_whole_rows():
+    """A packed batch with `segment_ids` and no precomputed `positions` on a 3-way Explicit sequence mesh
+    (length 3072, where `SCAN_BLOCKS = 64` is not divisible by 3): blocked prefix scans (`coordinates`,
+    `prefix_groups`, `prefix_min`) and a packed `CausalTransformer` forward match whole rows with zero
+    per-token `while` loops in compiled GPU HLO."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.layout import coordinates, prefix_groups, prefix_min
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    length = 3072
+    places = np.arange(length)
+    segments = np.stack([
+        np.repeat([1, 2, 3, 4, 0], [900, 500, 900, 700, 72]),
+        np.repeat([1, 2, 3, 0], [1100, 1000, 800, 172]),
+    ]).astype(np.int32)
+    valid = np.stack([
+        ~np.isin(places, [100, 1023, 1024, 2047, 2048, 2999]),
+        ~np.isin(places, [0, 512, 1024, 1500, 2048, 2899]),
+    ])
+    roles = np.stack([
+        np.where(np.isin(places, [120, 1050, 1600, 2500]), 2, 1),
+        np.where(np.isin(places, [300, 1300, 2200]), 2, 1),
+    ]).astype(np.int32)
+    rng = np.random.default_rng(7)
+    tokens = rng.integers(1, 32, size=(2, length), dtype=np.int32)
+
+    host = coordinates(segments=segments, valid=valid, max_segments=5, xp=np)
+    host_prompt = prefix_groups(segments, valid, "prompt", roles=roles, assistant=2, xp=np)
+    host_fixed = prefix_groups(segments, valid, 17, xp=np)
+    host_rmin = prefix_min(segments, axis=1, reverse=True, xp=np)
+
+    mesh = MeshSpec(sequence=3, explicit=("sequence",)).build(jax.devices()[:3])
+    split = NamedSharding(mesh, PartitionSpec(None, "sequence"))
+    with jax.set_mesh(mesh):
+        s_seg, s_val, s_rol = (jax.device_put(a, split) for a in (segments, valid, roles))
+        built = jax.jit(lambda s, v: coordinates(segments=s, valid=v, max_segments=5))(s_seg, s_val)
+        got_prompt = jax.jit(lambda s, v, r: prefix_groups(s, v, "prompt", roles=r, assistant=2))(
+            s_seg, s_val, s_rol)
+        got_fixed = jax.jit(lambda s, v: prefix_groups(s, v, 17))(s_seg, s_val)
+        got_rmin = jax.jit(lambda s: prefix_min(s, axis=1, reverse=True))(s_seg)
+    for name in ("positions", "starts", "firsts"):
+        _assert_shards(getattr(built, name), getattr(host, name), name)
+    assert built.positions.sharding.spec == split.spec, built.positions.sharding
+    _assert_shards(got_prompt, host_prompt, "prompt")
+    _assert_shards(got_fixed, host_fixed, "fixed")
+    _assert_shards(got_rmin, host_rmin, "rmin")
+
+    # Zero per-token while loops in compiled 3-way Explicit GPU HLO.
+    gpu_mesh = Mesh(np.array(compile_only_gpus("sm90", 3)), ("sequence",), axis_types=(AxisType.Explicit,))
+    gpu_split = NamedSharding(gpu_mesh, PartitionSpec(None, "sequence"))
+    gpu_args = (jax.ShapeDtypeStruct((2, length), jnp.int32, sharding=gpu_split),
+                jax.ShapeDtypeStruct((2, length), jnp.bool_, sharding=gpu_split),
+                jax.ShapeDtypeStruct((2, length), jnp.int32, sharding=gpu_split))
+    with jax.set_mesh(gpu_mesh):
+        compiled = jax.jit(
+            lambda s, v, r: (coordinates(segments=s, valid=v, max_segments=5).positions,
+                             prefix_groups(s, v, "prompt", roles=r, assistant=2))
+        ).lower(*gpu_args).compile()
+    loops = [name for name, inst in hlo_instructions(compiled).items() if inst.op == "while"]
+    assert not loops, loops
+
+    # Packed CausalTransformer with segment_ids, distinct prefix boundaries, and no precomputed positions.
+    model = CausalTransformer(vocab_size=32, num_layers=1, num_heads=2, emb_features=16, mlp_features=32,
+                              max_seq_len=length, dtype=jnp.float32)
+    variables = model.init(jax.random.key(0), tokens[:, :12], train=False)
+
+    def forward(params, toks, segs, mask, blocks, pos=None):
+        return model.apply(params, toks, train=False, positions=pos, segment_ids=segs,
+                           attention_mask=mask, block_groups=blocks)
+
+    whole = np.asarray(jax.jit(forward)(variables, tokens, segments, valid, host_prompt))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        replicated = NamedSharding(mesh, PartitionSpec())
+        s_vars = jax.device_put(variables, replicated)
+        s_tok = jax.device_put(tokens, split)
+        s_blk = jax.device_put(host_prompt, split)
+        s_pos = jax.device_put(host.positions, split)
+        sharded = jax.jit(forward)(s_vars, s_tok, s_seg, s_val, s_blk)
+        sharded_given = jax.jit(forward)(s_vars, s_tok, s_seg, s_val, s_blk, s_pos)
+    assert sharded.sharding.spec == PartitionSpec(None, "sequence", None), sharded.sharding
+    _assert_shards(sharded, np.asarray(sharded_given), "logits vs given positions")
+    for shard in sharded.addressable_shards:
+        ref = whole[shard.index]
+        assert_fp32_reduction_bound(shard.data, ref, np.maximum(np.abs(ref), 1.0), terms=length)
+
+
+@pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("mask", ["gapped, split alike", "gapped, whole along its row", "right padded"])
 def test_a_held_convolution_over_an_explicit_sequence_split_is_its_whole_rows_laid_as_they_lie(mask):
     """A causal convolution of rows behind a held history (`held_conv1d`): rows whose real tokens hold gaps
@@ -966,7 +1071,7 @@ def test_a_held_convolution_over_an_explicit_sequence_split_is_its_whole_rows_la
     assert taken[0].sharding.spec == PartitionSpec("data", "sequence", None), taken[0].sharding
 
 
-@pytest.mark.mesh(devices=4)
+@pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("split", ["every operand", "its layout beside whole activations",
                                    "its fork table alone"])
 @pytest.mark.parametrize("mask", ["gapped", "right padded"])
@@ -1059,8 +1164,331 @@ def test_an_engram_lookback_of_gapped_rows_over_an_explicit_sequence_split_is_th
         shared = jax.device_put(places.astype(np.int32), NamedSharding(mesh, PartitionSpec("sequence")))
         taken = jax.jit(looked)(jax.device_put(compressed, split), jax.device_put(valid, split), shared)
     for name, one, other in zip(("ids", "blocked", "history"), taken, whole, strict=True):
-        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
+        _assert_shards(one, np.asarray(other), name)
     assert taken[0].sharding.spec == PartitionSpec("data", "sequence", None), taken[0].sharding
+
+
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("split", ["every operand", "its layout beside whole tokens",
+                                   "its fork table alone"])
+def test_forked_engram_hashes_over_an_explicit_sequence_split_match_whole_rows(split):
+    """Public `EngramHashes` over forked `Coordinates` (`Forks`) with distinct documents, holes, and parent
+    trees across both data shards of a 2x2 Explicit `(data, sequence)` mesh: its hashes match whole rows on
+    every physical shard and keep the tokens' Explicit placement."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.layout import Coordinates, Forks
+    from dew.nn.engram import Engram, EngramHashes
+
+    rng = np.random.default_rng(11)
+    tokens = rng.integers(1, 64, size=(4, 32), dtype=np.int32)
+    places = np.arange(32)
+    segments = np.stack([
+        np.repeat([1, 2, 3], [12, 10, 10]),
+        np.repeat([1, 2, 3, 0], [10, 8, 10, 4]),
+        np.repeat([1, 2, 3], [14, 9, 9]),
+        np.repeat([1, 2, 3, 0], [8, 12, 8, 4]),
+    ]).astype(np.int32)
+    valid = np.stack([
+        ~np.isin(places, [3, 15, 16, 29]),
+        ~np.isin(places, [1, 14, 17, 25]),
+        ~np.isin(places, [6, 15, 20, 31]),
+        ~np.isin(places, [0, 12, 16, 26]),
+    ])
+    parents = np.asarray([[0, 1, 1, 2], [0, 1, 2, 0], [0, 0, 1, 3], [0, 1, 0, 2]], np.int32)
+    depth, held = Forks.depth_of(parents), Forks.held_of(parents)
+    spec = Engram(layer_ids=(0,), num_embeddings=(), max_ngram_size=3, vocab_size=64, n_heads=2,
+                  head_dim=8, compressed_vocab_size=32, stop_token_id=7)
+    module = EngramHashes(spec, vocab_size=64)
+    variables = module.init(jax.random.key(0), tokens, None, decode=False)
+
+    def hashed(params, toks, segs, mask, pars):
+        laid = Coordinates(segments=segs, valid=mask, forks=Forks(pars, depth=depth, held=held),
+                           max_segments=4)
+        return module.apply(params, toks, laid, decode=False)
+
+    whole = jax.jit(hashed)(variables, tokens, segments, valid, parents)
+    mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    rows = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    apart = NamedSharding(mesh, PartitionSpec())
+    table = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    placed = {
+        "every operand": (rows, rows, apart),
+        "its layout beside whole tokens": (apart, rows, apart),
+        "its fork table alone": (apart, apart, table),
+    }[split]
+    with jax.set_mesh(mesh):
+        given = jax.device_put(tokens, placed[0])
+        taken = jax.jit(hashed)(jax.device_put(variables, apart), given,
+                                jax.device_put(segments, placed[1]),
+                                jax.device_put(valid, placed[1]), jax.device_put(parents, placed[2]))
+    _assert_shards(taken, np.asarray(whole), split)
+    assert taken.sharding.is_equivalent_to(given.sharding, 4), (taken.sharding, given.sharding)
+
+
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize(
+    ("parts", "rows", "split_ids", "feature_split"),
+    [(1, 32, False, False), (2, 32, False, False), (2, 32, True, False), (1, 31, True, True)],
+    ids=["replicated ids, parts=1", "replicated ids, parts=2", "split ids, parts=2",
+         "disjoint sequence ids and fsdp feature bank"],
+)
+def test_ple_layer_with_explicit_vocab_sharded_table_matches_whole_rows(parts, rows, split_ids,
+                                                                        feature_split):
+    """Public `PLELayer` (`ShardedTable` -> `Embedded` through `blocks.table_rows`) forward and gradients
+    under Explicit `fsdp` vocab/feature splits with replicated or Explicit `sequence`-split IDs: matches
+    whole-row output and gradients, preserves disjoint ID and payload Explicit placements in `rows_taken`,
+    and keeps `_taken_apart` bounded row `psum` for large Explicit FSDP-vocab tables with replicated IDs."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.algebra import forms
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
+    from dew.nn.engram import PLELayer
+    from dew.nn.sharding import rows_taken
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(17835 + parts + rows)
+    streams = rng.normal(size=(2, 16, 2, 16)).astype(np.float32)
+    hash_ids = rng.integers(0, rows, size=(2, 16, 2), dtype=np.int32)
+    layer = PLELayer(rows=rows, head_dim=8, hc_mult=2, emb_features=16, norm_eps=1e-6,
+                     kernel_size=3, dilation=1, parts=parts, dtype=jnp.float32)
+    variables = nn.unbox(layer.init(jax.random.key(0), streams, hash_ids))
+
+    def run(params, x, ids):
+        out = layer.apply(params, x, ids)
+        return jnp.sum(out * out), out
+
+    (_, whole_out), whole_grads = jax.jit(jax.value_and_grad(run, has_aux=True))(variables, streams, hash_ids)
+    mesh = (MeshSpec(fsdp=2, sequence=2, explicit=("fsdp", "sequence")).build(jax.devices()[:4])
+            if split_ids else MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:2]))
+    embed_spec = (PartitionSpec(None, None, "fsdp") if feature_split
+                  else PartitionSpec("fsdp", None, None) if parts > 1
+                  else PartitionSpec(None, "fsdp", None))
+    replicated = NamedSharding(mesh, PartitionSpec())
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        placed_vars = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: jax.device_put(
+                leaf, NamedSharding(mesh, embed_spec) if path[-1].key == "embedding" else replicated),
+            variables,
+        )
+        embed_param = placed_vars["params"]["shards"]["embed"]["embedding"]
+        assert "fsdp" in embed_param.sharding.spec, embed_param.sharding
+        id_spec = PartitionSpec(None, "sequence", None) if split_ids else PartitionSpec()
+        stream_spec = PartitionSpec(None, "sequence", None, None) if split_ids else PartitionSpec()
+        s_x = jax.device_put(streams, NamedSharding(mesh, stream_spec))
+        s_ids = jax.device_put(hash_ids, NamedSharding(mesh, id_spec))
+        if feature_split:
+            flat_bank = embed_param.reshape(rows, 8)
+            gathered = jax.jit(rows_taken)(flat_bank, s_ids)
+            assert gathered.sharding.spec == PartitionSpec(None, "sequence", None, "fsdp"), gathered.sharding
+            # Full PLELayer path moves the feature split onto heads (`whole_along(..., -1, onto=-2)`) so
+            # the flattened lookup keeps `(None, 'sequence', 'fsdp')` instead of all-gathering before dense.
+            ple_jaxpr = jax.make_jaxpr(lambda p, x, i: layer.apply(p, x, i))(placed_vars, s_x, s_ids)
+            flat_specs = [aval.sharding.spec for eq in programs.equations(ple_jaxpr.jaxpr)
+                          if eq.primitive.name == "reshape"
+                          and (aval := forms.aval(eq.outvars[0])).shape == (2, 16, 16)]
+            assert PartitionSpec(None, "sequence", "fsdp") in flat_specs, flat_specs
+        (_, got_out), got_grads = jax.jit(jax.value_and_grad(run, has_aux=True))(placed_vars, s_x, s_ids)
+
+    got_embed_grad = got_grads["params"]["shards"]["embed"]["embedding"]
+    assert got_embed_grad.sharding.spec == embed_param.sharding.spec, (
+        got_embed_grad.sharding, embed_param.sharding)
+    ref_out = np.asarray(whole_out)
+    for shard in got_out.addressable_shards:
+        ref = ref_out[shard.index]
+        assert_fp32_reduction_bound(shard.data, ref, np.maximum(np.abs(ref), 1.0), terms=64)
+    for (_, got), (_, ref) in zip(
+        jax.tree_util.tree_flatten_with_path(got_grads["params"])[0],
+        jax.tree_util.tree_flatten_with_path(whole_grads["params"])[0], strict=True,
+    ):
+        ref_arr = np.asarray(ref)
+        assert_fp32_reduction_bound(got, ref_arr, np.maximum(np.abs(ref_arr), 1.0), terms=128)
+
+    if parts == 1 and not split_ids:
+        _check_explicit_vocab_taken_apart(rng)
+        _check_hybrid_and_sm103_table_lookups(rng)
+
+
+def _check_explicit_vocab_taken_apart(rng) -> None:
+    """Large Explicit FSDP-vocab `blocks.table_rows` keeps bounded `_taken_apart` `shard_map` traffic for
+    both replicated IDs and disjoint Explicit `sequence`-sharded IDs (forward and backward)."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import blocks, programs
+    from dew.training import MeshSpec
+
+    def big_loss(tbl, ids, w):
+        y = blocks.table_rows(tbl, ids, jnp.float32)
+        return jnp.sum(y * w), y
+
+    for mesh_spec, dev_count, id_spec, out_spec in (
+        (MeshSpec(fsdp=4, explicit=("fsdp",)), 4, PartitionSpec(), PartitionSpec(None, None, None)),
+        (MeshSpec(fsdp=4, sequence=2, explicit=("fsdp", "sequence")), 8,
+         PartitionSpec(None, "sequence"), PartitionSpec(None, "sequence", None)),
+    ):
+        mesh = mesh_spec.build(jax.devices()[:dev_count])
+        big_table = rng.normal(size=(64, 8)).astype(np.float32)
+        big_ids = rng.integers(0, 64, size=(4, 12), dtype=np.int32)
+        big_w = rng.normal(size=(4, 12, 8)).astype(np.float32)
+        (_, ref_y), ref_g = jax.jit(jax.value_and_grad(big_loss, has_aux=True))(big_table, big_ids, big_w)
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            sh_table = jax.device_put(big_table, NamedSharding(mesh, PartitionSpec("fsdp", None)))
+            sh_ids = jax.device_put(big_ids, NamedSharding(mesh, id_spec))
+            sh_w = jax.device_put(big_w, NamedSharding(mesh, out_spec))
+            traced = jax.make_jaxpr(lambda t, i: blocks.table_rows(t, i, jnp.float32))(sh_table, sh_ids)
+            assert any(eq.primitive.name == "shard_map" for eq in programs.equations(traced.jaxpr)), (
+                id_spec, traced.jaxpr)
+            (_, got_y), got_g = jax.jit(jax.value_and_grad(big_loss, has_aux=True))(sh_table, sh_ids, sh_w)
+        assert got_y.sharding.spec == out_spec, (id_spec, got_y.sharding)
+        assert got_g.sharding.spec == PartitionSpec("fsdp", None), (id_spec, got_g.sharding)
+        assert_fp32_reduction_bound(got_y, np.asarray(ref_y), np.maximum(np.abs(ref_y), 1.0), terms=8)
+        assert_fp32_reduction_bound(got_g, np.asarray(ref_g), np.maximum(np.abs(ref_g), 1.0), terms=64)
+
+
+def _check_hybrid_and_sm103_table_lookups(rng) -> None:
+    """Verify hybrid Explicit+Auto remaining-capacity placement (where each axis divides global size alone
+    but their product does not) and compiled Blackwell `sm103` HLO for bounded forward/backward `table_rows`
+    and full `PLELayer` feature-to-head remap without full-table or full-feature all-gathers."""
+    import math
+
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import blocks
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    def lookup_loss(tbl, ids, w, dtype=jnp.bfloat16):
+        y = blocks.table_rows(tbl, ids, dtype)
+        return jnp.sum(y.astype(jnp.float32) * w.astype(jnp.float32)), y
+
+    # Hybrid 8-device mesh (Auto fsdp=4, Explicit tensor=2): 44 divides 4 and 2 individually, not 8.
+    hyb_mesh = MeshSpec(fsdp=4, tensor=2, explicit=("tensor",)).build(jax.devices()[:8])
+    h_tbl = rng.normal(size=(64, 8)).astype(np.float32)
+    h_ids = rng.integers(0, 64, size=(44,), dtype=np.int32)
+    h_w = rng.normal(size=(44, 8)).astype(np.float32)
+    (_, hyb_ref_y), hyb_ref_g = jax.jit(
+        jax.value_and_grad(lambda t, i, w: lookup_loss(t, i, w, jnp.float32), has_aux=True)
+    )(h_tbl, h_ids, h_w)
+    with jax.set_mesh(hyb_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        sh_t = jax.device_put(h_tbl, NamedSharding(hyb_mesh, PartitionSpec("fsdp", None)))
+        sh_i = jax.device_put(h_ids, NamedSharding(hyb_mesh, PartitionSpec("tensor")))
+        sh_w = jax.device_put(h_w, NamedSharding(hyb_mesh, PartitionSpec("tensor", None)))
+        assert blocks._rows_placed(sh_i, ()) == PartitionSpec("tensor")
+        # Table rows 44 typed P("tensor", None) must not append Auto fsdp=4 (44 % 8 != 0).
+        odd_tbl = jax.device_put(h_tbl[:44], NamedSharding(hyb_mesh, PartitionSpec("tensor", None)))
+        assert blocks._table_axes(odd_tbl)[0] == ("tensor",)
+        (_, hyb_y), hyb_g = jax.jit(
+            jax.value_and_grad(lambda t, i, w: lookup_loss(t, i, w, jnp.float32), has_aux=True)
+        )(sh_t, sh_i, sh_w)
+    assert hyb_y.sharding.spec == PartitionSpec("tensor", None), hyb_y.sharding
+    assert_fp32_reduction_bound(hyb_y, np.asarray(hyb_ref_y), np.maximum(np.abs(hyb_ref_y), 1.0), terms=8)
+    assert_fp32_reduction_bound(hyb_g, np.asarray(hyb_ref_g), np.maximum(np.abs(hyb_ref_g), 1.0), terms=64)
+
+    # 16x sm103 hybrid mesh (Auto data=2, Auto fsdp=4, Explicit tensor=2): 24578 divides data=2 and tensor=2
+    # individually but not 4, with 32K table on fsdp=4 meeting the bounded lookup rule.
+    from jax.sharding import AxisType
+
+    hyb16 = jax.sharding.Mesh(
+        np.asarray(compile_only_gpus("sm103", 16)).reshape(2, 4, 2), ("data", "fsdp", "tensor"),
+        axis_types=(AxisType.Auto, AxisType.Auto, AxisType.Explicit),
+    )
+    with compiling_for("sm103", hyb16), jax.set_mesh(hyb16), nn.logical_axis_rules(DEFAULT_RULES):
+        h16_t = jax.ShapeDtypeStruct((32768, 256), jnp.bfloat16,
+                                     sharding=NamedSharding(hyb16, PartitionSpec("fsdp", None)))
+        h16_i = jax.ShapeDtypeStruct((24578,), jnp.int32,
+                                     sharding=NamedSharding(hyb16, PartitionSpec("tensor")))
+        h16_w = jax.ShapeDtypeStruct((24578, 256), jnp.bfloat16,
+                                     sharding=NamedSharding(hyb16, PartitionSpec("tensor", None)))
+        h16_exec = jax.jit(jax.value_and_grad(lookup_loss, has_aux=True)).trace(
+            h16_t, h16_i, h16_w).lower().compile()
+    h16_ags = [shape for inst in hlo_instructions(h16_exec).values()
+               if inst.op in ("all-gather", "all-gather-start") for shape in inst.shapes]
+    assert all(math.prod(shape) < 32768 * 256 for shape in h16_ags), h16_ags
+
+    # Production 8x sm103 Explicit (fsdp=4, sequence=2) bounded lookup forward + backward HLO:
+    # zero full-table all-gather; backward gradient reduction stays on the bounded (8192, 256) shard.
+    b8 = MeshSpec(fsdp=4, sequence=2, explicit=("fsdp", "sequence")).build(compile_only_gpus("sm103", 8))
+    with compiling_for("sm103", b8), jax.set_mesh(b8), nn.logical_axis_rules(DEFAULT_RULES):
+        b8_t = jax.ShapeDtypeStruct((32768, 256), jnp.bfloat16,
+                                    sharding=NamedSharding(b8, PartitionSpec("fsdp", None)))
+        b8_i = jax.ShapeDtypeStruct((2, 8192), jnp.int32,
+                                    sharding=NamedSharding(b8, PartitionSpec(None, "sequence")))
+        b8_w = jax.ShapeDtypeStruct((2, 8192, 256), jnp.bfloat16,
+                                    sharding=NamedSharding(b8, PartitionSpec(None, "sequence", None)))
+        b8_exec = jax.jit(jax.value_and_grad(lookup_loss, has_aux=True)).trace(
+            b8_t, b8_i, b8_w).lower().compile()
+    b8_insts = list(hlo_instructions(b8_exec).values())
+    b8_ags = [shape for inst in b8_insts if inst.op in ("all-gather", "all-gather-start")
+              for shape in inst.shapes]
+    b8_reds = [shape for inst in b8_insts
+               if inst.op in ("all-reduce", "all-reduce-start", "reduce-scatter", "reduce-scatter-start")
+               for shape in inst.shapes]
+    assert all(math.prod(shape) < 32768 * 256 for shape in b8_ags), b8_ags
+    assert (8192, 256) in b8_reds and (32768, 256) not in b8_reds, b8_reds
+    _check_sm103_ple_remap()
+
+
+def _check_sm103_ple_remap() -> None:
+    """Production 4x sm103 Explicit (fsdp=2, sequence=2) full `PLELayer` forward + backward HLO:
+    feature-to-head remap keeps flattened lookup sharded `(2, 128, 128)` with zero full-feature all-gather."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.engram import PLELayer
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    b4 = MeshSpec(fsdp=2, sequence=2, explicit=("fsdp", "sequence")).build(compile_only_gpus("sm103", 4))
+    ple_prod = PLELayer(rows=1024, head_dim=128, hc_mult=2, emb_features=256, norm_eps=1e-6,
+                        kernel_size=3, dilation=1, parts=1, dtype=jnp.bfloat16)
+    s_spec = jax.ShapeDtypeStruct((2, 256, 2, 256), jnp.bfloat16)
+    i_spec = jax.ShapeDtypeStruct((2, 256, 2), jnp.int32)
+    prod_vars = nn.unbox(jax.eval_shape(ple_prod.init, jax.random.key(0), s_spec, i_spec))
+
+    def ple_spec(path, leaf):
+        name = path[-1].key
+        parent = path[-2].key if len(path) >= 2 else ""
+        if name == "embedding":
+            spec = PartitionSpec(None, None, "fsdp")
+        elif name == "kernel" and parent in ("key_proj", "value_proj"):
+            spec = PartitionSpec("fsdp", None)
+        else:
+            spec = PartitionSpec()
+        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=NamedSharding(b4, spec))
+
+    with compiling_for("sm103", b4), jax.set_mesh(b4), nn.logical_axis_rules(DEFAULT_RULES):
+        p4_vars = jax.tree_util.tree_map_with_path(ple_spec, prod_vars)
+        p4_x = jax.ShapeDtypeStruct(s_spec.shape, s_spec.dtype,
+                                    sharding=NamedSharding(b4, PartitionSpec(None, "sequence", None, None)))
+        p4_i = jax.ShapeDtypeStruct(i_spec.shape, i_spec.dtype,
+                                    sharding=NamedSharding(b4, PartitionSpec(None, "sequence", None)))
+        def ple_loss(p, x, ids):
+            out = ple_prod.apply(p, x, ids)
+            assert isinstance(out, jax.Array)
+            return jnp.sum(out.astype(jnp.float32))
+
+        p4_exec = jax.jit(jax.value_and_grad(ple_loss)).trace(p4_vars, p4_x, p4_i).lower().compile()
+    p4_insts = list(hlo_instructions(p4_exec).values())
+    assert any(inst.op in ("all-to-all", "all-to-all-start") for inst in p4_insts), [
+        inst.op for inst in p4_insts if "all-" in inst.op or "reduce-" in inst.op]
+    p4_ags = [shape for inst in p4_insts if inst.op in ("all-gather", "all-gather-start")
+              for shape in inst.shapes]
+    assert all(shape not in ((2, 128, 256), (2, 128, 2, 128)) for shape in p4_ags), p4_ags
 
 
 def _topology_trainer(topology: str, checkpoints=None):

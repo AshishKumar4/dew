@@ -1372,9 +1372,10 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             if (taken := recipe(rhs, **whole)) is not None:
                 return added(taken)
         if plain and rhs.size != 0:  # no launch takes no columns
-            rows = lhs.reshape(-1, lhs.shape[-1])
-            if launched(rows, rhs, out_dtype, precision):
-                out = gemm(rows, rhs, out_dtype=out_dtype, precision=precision)
+            rows_shape = jax.ShapeDtypeStruct((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs.dtype)
+            matrix_shape = jax.ShapeDtypeStruct(rhs.shape, rhs.dtype)
+            if launches(rows_shape, matrix_shape, out_dtype, precision, whole=launched_whole(lhs, rhs)):
+                out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, out_dtype=out_dtype, precision=precision)
                 return added(out.reshape(*lhs.shape[:-1], rhs.shape[1]))
         elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes()
               and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):

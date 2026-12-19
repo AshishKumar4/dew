@@ -314,6 +314,7 @@ impl Bound {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkloadDemands {
     pub dram_bytes: u128,
+    pub l2_bytes: u128,
     pub l1_bytes: u128,
     pub sm_in_bytes: u128,
     pub tma_bytes: u128,
@@ -557,6 +558,7 @@ impl SkuBounds {
         };
 
         push_rated(self.dram.as_ref(), workload.dram_bytes, "DRAM")?;
+        push_rated(self.l2.as_ref(), workload.l2_bytes, "L2")?;
         push_rated(self.l1.as_ref(), workload.l1_bytes, "L1/shared")?;
         push_rated(self.sm_in.as_ref(), workload.sm_in_bytes, "SM inbound")?;
         push_rated(self.tma_issue.as_ref(), workload.tma_bytes, "TMA issue")?;
@@ -1451,6 +1453,19 @@ mod tests {
         // 16 MiB / 7.672 TB/s ~= 2.187 us
         let expected_secs = (16.0 * 1024.0 * 1024.0) / 7.672e12;
         assert!((secs - expected_secs).abs() / expected_secs < 1e-3);
+
+        let l2_bound = b300
+            .roofline_bound(
+                "l2-tile",
+                &WorkloadDemands {
+                    l2_bytes: 64 * 1024 * 1024,
+                    ..WorkloadDemands::default()
+                },
+            )
+            .unwrap();
+        let (l2_binding, l2_cycles) = l2_bound.binding().unwrap().unwrap();
+        assert_eq!(l2_binding.resource, b300.l2.as_ref().unwrap().name);
+        assert!(l2_cycles > 0);
     }
 
     #[test]

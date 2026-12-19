@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from types import MappingProxyType
@@ -21,7 +22,7 @@ import numpy as np
 from flax import struct
 
 from dew.batch import COORDINATES_FIELD, FLAT, POSITIONS_FIELD, SEGMENTS_FIELD, VALIDITY_FIELD, Batch
-from dew.mesh import inferred_like
+from dew.mesh import explicit_placement, inferred_like, mesh_axes
 
 
 def document_spans(segments, count: int, *, xp=jnp):
@@ -433,22 +434,63 @@ def _extreme(dtype, *, low: bool):
     return bounds.min if low else bounds.max
 
 
+def _local_blocked_scan(moved, blocks: int, scan, reduce, combine, identity):
+    """`scan` along the last axis of `moved` cut into `blocks` blocks, each block's scan combined with
+    the `reduce` of the blocks' totals before it, padded with `identity` to whole blocks."""
+    *lead, length = moved.shape
+    if blocks == 1:
+        return scan(moved, len(lead)).astype(moved.dtype)
+    size = -(-length // blocks)
+    widths = [(0, 0)] * len(lead) + [(0, size * blocks - length)]
+    padded = jnp.pad(moved, widths, constant_values=jnp.asarray(identity, moved.dtype))
+    inner = scan(padded.reshape(*lead, blocks, size), len(lead) + 1)
+    earlier = jnp.tril(jnp.ones((blocks, blocks), bool), -1)
+    carried = reduce(jnp.where(earlier, inner[..., None, :, -1], jnp.asarray(identity, moved.dtype)),
+                     axis=-1)
+    joined = combine(inner, carried[..., None]).astype(moved.dtype)
+    return joined.reshape(*lead, size * blocks)[..., :length]
+
+
 def _blocked_scan(x, axis: int, scan, reduce, combine, identity):
     """`scan` along `axis` of `x` cut into `SCAN_BLOCKS` blocks, each block's scan combined with the
-    `reduce` of the blocks' totals before it, the axis padded with `identity` to whole blocks. An empty
-    axis scans to itself."""
+    `reduce` of the blocks' totals before it, the axis padded with `identity` to whole blocks. Where an
+    Explicit mesh axis splits the scanned axis, each shard scans its own slice in local blocks and
+    carries the preceding shards' totals across the split axes (`shard_map`), so any shard count and
+    length scan without cross-shard padding or reshapes. An empty axis scans to itself."""
     moved = jnp.moveaxis(x, axis, -1)
     *lead, length = moved.shape
     if length == 0:
         return x
-    size = -(-length // SCAN_BLOCKS)
-    widths = [(0, 0)] * len(lead) + [(0, size * SCAN_BLOCKS - length)]
-    padded = jnp.pad(moved, widths, constant_values=jnp.asarray(identity, x.dtype))
-    inner = scan(padded.reshape(*lead, SCAN_BLOCKS, size), len(lead) + 1)
-    earlier = jnp.tril(jnp.ones((SCAN_BLOCKS, SCAN_BLOCKS), bool), -1)
-    carried = reduce(jnp.where(earlier, inner[..., None, :, -1], jnp.asarray(identity, x.dtype)), axis=-1)
-    joined = combine(inner, carried[..., None]).astype(x.dtype)
-    joined = joined.reshape(*lead, size * SCAN_BLOCKS)[..., :length]
+    placed = explicit_placement(jax.typeof(moved))
+    seq_axes: tuple[str, ...] = ()
+    if placed is not None and len(placed.spec.partitions) >= moved.ndim:
+        explicit = set(placed.mesh.explicit_axes)
+        entry = placed.spec.partitions[-1]
+        if entry is not jax.sharding.PartitionSpec.UNCONSTRAINED:
+            seq_axes = tuple(name for name in mesh_axes(entry) if name in explicit)
+    if not seq_axes:
+        joined = _local_blocked_scan(moved, SCAN_BLOCKS, scan, reduce, combine, identity)
+        return jnp.moveaxis(joined, -1, axis)
+    assert placed is not None
+    shards = math.prod(placed.mesh.shape[name] for name in seq_axes)
+    local_blocks = max(1, min(length // shards, -(-SCAN_BLOCKS // shards)))
+    seq_spec = seq_axes[0] if len(seq_axes) == 1 else seq_axes
+    spec = jax.sharding.PartitionSpec(*(None,) * len(lead), seq_spec)
+
+    def per_shard(part):
+        scanned = _local_blocked_scan(part, local_blocks, scan, reduce, combine, identity)
+        totals = scanned[..., -1:]
+        for seq_axis in reversed(seq_axes):
+            totals = jax.lax.all_gather(totals, seq_axis, axis=-1, tiled=True)
+        index = jnp.asarray(0, jnp.int32)
+        for seq_axis in seq_axes:
+            index = index * placed.mesh.shape[seq_axis] + jax.lax.axis_index(seq_axis)
+        earlier = jnp.arange(shards, dtype=jnp.int32) < index
+        carry = reduce(jnp.where(earlier, totals, jnp.asarray(identity, part.dtype)), axis=-1)
+        return combine(scanned, carry[..., None]).astype(part.dtype)
+
+    joined = jax.shard_map(per_shard, mesh=placed.mesh, in_specs=spec, out_specs=spec,
+                           axis_names=frozenset(seq_axes), check_vma=False)(moved)
     return jnp.moveaxis(joined, -1, axis)
 
 

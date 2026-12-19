@@ -299,15 +299,16 @@ def test_gpu_abi_donate_transpose_repeated_and_check1(tmp_path) -> None:
         target_sm, ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
 
-    assert_gemm_leaf_check1(
-        _M,
-        _K,
-        _N,
-        target_sm=target_sm,
-        platform="cuda",
-        compiled_image=compiled_img,
-        label_prefix=f"rime_gpu_slice1_{target_sm}",
-    )
+    for m, k, n, tag in ((_M, _K, _N, "full"), (17, 33, 19, "partial")):
+        assert_gemm_leaf_check1(
+            m,
+            k,
+            n,
+            target_sm=target_sm,
+            platform="cuda",
+            compiled_image=compiled_img,
+            label_prefix=f"rime_gpu_slice1_{target_sm}_{tag}",
+        )
 
 
 def test_gpu_abi_command_buffer_capture_and_relocated_replay(tmp_path) -> None:

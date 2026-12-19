@@ -1544,6 +1544,12 @@ def _phase_sources(source: Phases, validation: Pipeline | None) -> Phases:
     return phases
 
 
+def _shares_corpus(pipelines: Sequence[Pipeline], index: int, ordered: _OrderKeys) -> bool:
+    """Whether phase `index` reads any corpus read by an earlier phase."""
+    keys = {ordered(chain) for chain in _corpora(pipelines[index])}
+    return any(ordered(chain) in keys for prior in pipelines[:index] for chain in _corpora(prior))
+
+
 def _compile_phases(
     outer: tuple[Stage, ...],
     source: Phases,
@@ -1595,7 +1601,7 @@ def _compile_phases(
     per_share = not first.build.global_order
     source, shared = _shared_streams(source) if per_share else (source, ())
     staged = (_own_streams(source, first, shared, staged_at) if per_share
-              else _in_one_order(source, first, staged_at, ordered))
+              else _in_one_order(source, first, staged_at))
     # Every phase declares the most documents a window of any phase holds, so the run steps one program.
     packed = _coordinated(*(phase.train for phase, _ in staged))
 
@@ -1615,17 +1621,11 @@ def _compile_phases(
     @functools.cache
     def resolved(index: int, ends: tuple[int, ...], stepping: DataPartition, shifts: tuple[int, ...]
                  ) -> _Staged:
-        """Phase `index` staged where the phases before it ended at `ends`, in records, the run's readers
-        dealing it as `stepping` does, stepping by its ramp's stages (none where it steps its
-        batch): as staged where they end as staged and no ramp steps them or, on the token clock, staged from
-        its corpora's starts, where none was drawn; else past what those phases each trained."""
-        if not index or (not tokens and not stepping.ramp and not any(shifts)
-                         and ends == tuple(end for _, end in staged[:index] if end is not None)):
+        if not index or not _shares_corpus(source.pipelines, index, ordered):
             return staged[index][0]
         consumed = trained_before(index, ends, stepping, shifts)
         empty = _Trained()
-        if tokens and all(consumed.get(ordered(chain), empty) == empty
-                          for chain in _corpora(source.pipelines[index])):
+        if all(consumed.get(ordered(chain), empty) == empty for chain in _corpora(source.pipelines[index])):
             return staged[index][0]
         return staged_at(index, consumed)
 
@@ -1682,6 +1682,7 @@ def _phased(partition: DataPartition,
     phases = [(functools.partial(global_reader, index), end) for index, end in enumerate(built)]
     return PhasedStream(phases, stop_seconds, batches=batches, staging=staging,
                         tokens=ends if tokens else None, steps=None if tokens else ends,
+                        ramp=partition.ramp or None,
                         order_records=lambda before, shifts: opened(len(phases) - 1, before,
                                                                     partition.dealt, shifts).order_records)
 
@@ -1743,23 +1744,17 @@ def _phases_read(loaders: Sequence[Loader]) -> TrainingRead | None:
     return dataclasses.replace(first, faster=first.faster if agreed else None)
 
 
-def _in_one_order(source: Phases, first: _Staged, staged_at: Callable[[int, Mapping[str, _Trained]], _Staged],
-                  key: _OrderKeys) -> list[tuple[_Staged, int | None]]:
-    """Each phase of `source` read in one global order, staged beside its end in records: `first` for phase
-    0, the rest by `staged_at` past what the phases before them trained of each corpus, by its key among the
-    phases (`key`, `_consumed_by`). A phase on the token clock ends where the run reaches it, so it is staged
-    as it reads first, and again with the ends of the phases before it once the run reaches them
-    (`_compile_phases`' `opened`)."""
+def _in_one_order(source: Phases, first: _Staged, staged_at: Callable[[int, Mapping[str, _Trained]], _Staged]
+                  ) -> list[tuple[_Staged, int | None]]:
+    """Each phase of `source` read in one global order, staged for static metadata beside its nominal end in
+    records: `first` for phase 0, the rest by `staged_at` from their corpora's starts. Draw replay for
+    continued corpora waits until a reader opens with the run's actual share and ramp geometry
+    (`_compile_phases`' `resolved`), so compile-time staging never replays work windows."""
     tokens = source.clock == "tokens"
     staged: list[tuple[_Staged, int | None]] = []
-    trained: Mapping[str, _Trained] = {}  # each phase staged folded once, as the next is (`_consumed_by`)
     for index, until in enumerate(source.ends):
         ends = [end for _, end in staged if end is not None]
-        if index and not tokens:
-            begun = ends[-2] if len(ends) > 1 else 0
-            trained = _consumed_by(staged[-1][0], source.pipelines[index - 1], ends[-1] - begun, key, trained,
-                                   stepping=DataPartition())
-        phase = _ordered(index, first if not index else staged_at(index, {} if tokens else trained))
+        phase = _ordered(index, first if not index else staged_at(index, {}))
         # A phase on the step clock ends at its step's record: the records of the phases before it, and its
         # own steps in its own rows (row 4812).
         before, started = (ends[-1] if ends else 0), (source.ends[index - 1] or 0) if index else 0
@@ -1905,7 +1900,9 @@ def _training_plan(
         plan = dataclasses.replace(plan, derived={**plan.derived, BALANCE_SHARES: str(partition.count)})
     # The steps a ramp takes (`DataPartition.ramp`): a balance's dealt by its rule (`balance_steps`), any
     # other read's its own (`RAMP_STEPS`); none unramped, its plan and phases' identities an earlier Dew's.
-    dealt = ",".join(f"{stage.batch}@{stage.records}" for stage in partition.ramp)
+    from dew.data.ramp import ramp_steps_label
+
+    dealt = ramp_steps_label(partition.ramp)
     if partition.ramp and "balance" not in plan.rules:
         plan = dataclasses.replace(plan, derived={**plan.derived, RAMP_STEPS: dealt})
     elif partition.ramp:
