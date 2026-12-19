@@ -1,5 +1,6 @@
 """Residual reads across decoder, diffusion and spatial transformer loops."""
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -1368,10 +1369,17 @@ STARTS = (1.0, 0.5, 0.5, 1.0)
 """An adapted read's starts (`ω`): its anchor and its stream's whole, two halves between."""
 
 
-@pytest.mark.parametrize("traced", [False, True], ids=["its site's starts", "an array of starts"])
-@pytest.mark.parametrize("offset", [True, False], ids=["its stream's partial offset", "whole sources"])
-@pytest.mark.parametrize("mixture", [False, True], ids=["anchored", "mixture"])
-def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset, traced):
+READ_CASES = [pytest.param(mixture, offset, traced, 4, id="-".join((
+    "mixture" if mixture else "anchored", "its stream's partial offset" if offset else "whole sources",
+    "an array of starts" if traced else "its site's starts"))) for mixture in (False, True)
+    for offset in (True, False) for traced in (False, True)]
+"""The adapted reads' shifts of four sources: anchored or a mixture, its last source its stream's partial
+offset or whole, its starts its site's or an array."""
+
+
+@pytest.mark.parametrize(("mixture", "offset", "traced", "count"), [*READ_CASES, pytest.param(
+    False, True, True, 17, id="a long loop's seventeen sources, its launch its selector's")])
+def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture, offset, traced, count):
     """An adapted anchored read's shift (`attention_residuals._adapted_shift`, row 17674) of the stream
     `state` it departs from, its last source that stream's partial offset (a later layer's read) or its
     sources whole beside it (a first layer's), its starts operands as a scan's layer row is (traced), on an
@@ -1381,20 +1389,20 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     (`kernels.adapted_read`), no wide departure written; its shifted stream, its departure alone (no
     `state`) and their gradients of the sources and tables as exact as XLA's arithmetic of the same read
     gives them (`_formed_departure` plus the state; check 1, against it in float64), over 37 tokens a batch
-    row (no whole 128-row tile)."""
+    row (no whole 128-row tile); of four sources each way, and of a long loop's seventeen."""
     from dew.nn import attention_residuals
     from dew.nn.kernels import generation, grouped_matmul, tuning
     from dew.nn.kernels.mixed_sources import Partial
 
     batch, tokens, width, rows, rank = 2, 37, 64, 3, 8
-    count = 4
+    stated = tuple(STARTS[at % len(STARTS)] for at in range(count))  # the site's starts, a source each
 
     def draw(seed):
         rng = np.random.default_rng(seed)
         # The sources but the last, then the stream and the last source (its anchor, where an offset).
         streams = tuple(rng.standard_normal((batch, tokens, width)).astype(jnp.bfloat16)
                         for _ in range(count + 1))
-        starts = np.asarray(STARTS, np.float32)
+        starts = np.asarray(stated, np.float32)
         at = np.asarray(knot_weights(rng.uniform(size=(batch, 1)), rows), np.float32)
         queries, bias = ((0.5 * rng.standard_normal(shape)).astype(np.float32)
                          for shape in ((rows, width), (rows, count, width)))
@@ -1410,7 +1418,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
 
     def read(sources, state, starts, at, tables):
         # A site's starts the floats it states, a constant of the shift's program; an array its data.
-        return attention_residuals._adapted_shift(sources, at, state, starts if traced else STARTS, tables,
+        return attention_residuals._adapted_shift(sources, at, state, starts if traced else stated, tables,
                                                   None, norm_eps=1e-6, scaled=True, interpret=True)
 
     def apart(sources, state, starts, at, tables):
@@ -1430,9 +1438,14 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
             return departed(streams, tables, shifted=True), departure, pull(cotangent.astype(departure.dtype))
         return step
 
+    # Four sources' launch named, its sides its own; a long loop's seventeen its selector's, whichever takes
+    # them (past an sm90's shared memory the template's refusal, XLA's arithmetic): its values alone checked.
+    named = count == len(STARTS)
+
     def interpreted(*drawn):
         """The read with its seams an sm90's, interpreted: its forward's and its reverse's."""
-        with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        with generation.assumed("sm90", interpreted=True), (
+                generation.chosen(grouped_matmul="mosaic") if named else contextlib.nullcontext()):
             return stepped(read)(*drawn)
 
     with tuning.seen() as launched:
@@ -1444,7 +1457,7 @@ def test_an_adapted_anchored_reads_shift_is_its_second_products_epilogue(mixture
     # weight), an anchored read's batch row's columns, an array of starts its anchored rows' second values,
     # beside the shifted read's state.
     sides = count * (2 + (not mixture) * (1 + traced))
-    assert sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched
+    assert not named or sorted(map(len, hooked)) == [sides + shifted for shifted in (False, True)], launched
     assert_as_exact(interpreted, dew_path(stepped(apart)), draw, "an adapted anchored read's shift",
                     seeds=8)
 
