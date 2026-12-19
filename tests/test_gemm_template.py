@@ -540,6 +540,36 @@ def test_a_launch_storing_its_rows_block_sums_compiles_within_the_resources_it_p
     assert not (failed := kc.mosaic_failures(found, traced_models=True)), failed
 
 
+@pytest.mark.parametrize(("call", "block", "unit", "read"), [
+    (_dense_row_sums, 32, 32, 32), (_dense_row_sums, 24, 24, 64), (_indexer_scores, 3, 3, 64)],
+    ids=["32-column sums", "24-column sums", "three heads"])
+def test_a_block_summed_epilogue_reads_a_32_column_staging_out_at_whole_blocks_alone(call, block, unit, read):
+    """A launch storing its rows' sums over blocks of columns (`quantized.Form(block, summed)`) on a B200:
+    its whole program restricted at a unit of its blocks binds it local at that unit (`locality.proven`,
+    `hooks.local_unit`), not at any slice (`hooks.column_local`), so a tcgen05 tile staging 32 columns reads
+    it out 32 at a time where its blocks are 32 columns (row 17199's review: its issuer's 64 doubled the
+    live accumulator and side columns where it was taken as not local), and at its issuer's own 64 where
+    no 32-column chunk holds whole blocks (24, three), as the call's read-out decision states it for its
+    kernel and its register model (`hooks.read_out`)."""
+    from dew.nn.kernels.grouped_mosaic import _stored_dtypes
+    from dew.nn.kernels.templates import stores
+
+    function, shapes = call(block)
+    with generation.assumed("sm100"), tuning.seen() as seen:
+        jax.eval_shape(function, *shapes)
+        target = generation.gpu_target()
+    [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    bound = launch.arguments.arguments["hooks"]
+    tile = tiling.Tiles(128, 64, 64, 4, 1, family="tcgen05", staging=(32, stores.OUTPUT_BUFFERS))
+    family = pricing.family_of(tile, jnp.bfloat16, target)
+    dtypes = _stored_dtypes(launch.arguments)
+    forms = quantized.forms_of(bound.out_forms, dtypes)
+    assert hooks.local_unit(bound.epilogue) == unit and not hooks.column_local(bound.epilogue), bound
+    reading = hooks.read_out(family, (tile.share, pricing.tile_columns(tile, family)), dtypes, forms,
+                             tile.staging, bound.epilogue)
+    assert reading.columns == read, reading
+
+
 def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_sizes():
     """Row 17199 review: the indexer-shaped call's launch as the tuner records, keys, stores and times it
     (`tuning.seen`, `tuning_run`) states its groups' sizes by their values, as the call does (`tuning.shapes`:

@@ -436,16 +436,16 @@ def _program(hook):
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
 
 
-def proven(rule) -> bool:
-    """Whether `rule`, a hook's whole program restricted to a fragment (`RowProgram`, a dense one's
-    `DenseProgram`), computes each cell of a row and its one column on its own (`RowProgram.cell` at a unit
-    of one): so any slice of a tile's columns computes its own, column-local by proof as a declared hook is
-    (`hooks.ColumnLocal`), and a launch reads its tile out a chunk at a time, each side tile's same columns
-    beside it: a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`). A
-    unit of several columns (an output form's blocks, `quantized.Form`'s sums of three) holds no slice of
-    them alone, so no chunk of a read-out it does not divide computes them (row 17199's block sums)."""
+def proven(rule) -> int | None:
+    """The columns `rule`, a hook's whole program restricted to a fragment (`RowProgram`, a dense one's
+    `DenseProgram`), computes on its own in whole multiples of where it computes each cell of a row and its
+    unit of columns alone (`RowProgram.cell`): its unit, None where no cell restricts. At one column any slice
+    of a tile's columns computes its own, column-local by proof as a declared hook is (`hooks.ColumnLocal`);
+    at an output form's blocks (`quantized.Form`'s sums of three, 24 or 32 columns) a slice of whole blocks
+    does, a launch's read-out chunked only at multiples of them (`hooks.local_unit`, `pricing.hook_stagings`):
+    a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`)."""
     row = rule.row if isinstance(rule, DenseProgram) else rule
-    return isinstance(row, RowProgram) and row.unit == 1 and row.cell is not None
+    return row.unit if isinstance(row, RowProgram) and row.cell is not None else None
 
 
 def tile_callable(hook) -> bool:
@@ -754,12 +754,12 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 if recipe is not None:
                     return tuning.prepared_as(recipe)
             rule = RowProgram(hook, tuple(inputs), tuple(axes), unit)
-            # Column-local as declared, or an epilogue's as proven (`proven`); a prologue's pullback reads its
-            # declaration alone (`gemm_route._pulled_launch`).
-            local = column_local(hook) or (name == 'epilogue' and proven(rule))
+            # Column-local as declared, or an epilogue's at the unit its restriction proves (`proven`); a
+            # prologue's pullback reads its declaration alone (`gemm_route._pulled_launch`).
+            unit = 1 if column_local(hook) else proven(rule) if name == 'epilogue' else None
             if ba.get('dense'):
                 rule = DenseProgram(rule)
-            return tuning.prepared_as(ColumnLocal(rule, rows_local=True) if local else rule)
+            return tuning.prepared_as(rule if unit is None else ColumnLocal(rule, rows_local=True, unit=unit))
         return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
 
     before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)
