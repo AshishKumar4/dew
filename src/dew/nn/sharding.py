@@ -772,7 +772,9 @@ def on_shards(local: Callable, spec: jax.sharding.PartitionSpec, operands: Seque
         if index in heads:
             entries += [None] * (heads[index] + 1 - len(entries))
             entries[heads[index]] = split
-        return jax.sharding.PartitionSpec(*entries) if index in whole else spec.update(partitions=tuple(entries))
+        if index in whole:
+            return jax.sharding.PartitionSpec(*entries)
+        return spec.update(partitions=tuple(entries))
 
     specs = tuple(None if operand is None else placed(index, operand)
                   for index, operand in enumerate(operands))

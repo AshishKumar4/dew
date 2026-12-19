@@ -502,28 +502,29 @@ def _check_sharding_reduction_metadata_preserved(f32) -> None:
 
     P = jax.sharding.PartitionSpec
     ax = jax.sharding.AxisType.Explicit
+    uk_max = jax.sharding.UnreducedKind.MAX
     mesh2x2 = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 4)).reshape(2, 2), ("seq", "data"),
                                 axis_types=(ax, ax))
     mesh3 = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 8)).reshape(2, 2, 2),
                               ("fsdp", "seq", "data"), axis_types=(ax, ax, ax))
     with jax.set_mesh(mesh2x2):
-        max_spec = P("seq", None, unreduced={"data"}, unreduced_kind="max")
-        stacked_spec = P("seq", None, None, unreduced={"data"}, unreduced_kind="max")
+        max_spec = P("seq", None, unreduced={"data"}, unreduced_kind=uk_max)
+        stacked_spec = P("seq", None, None, unreduced={"data"}, unreduced_kind=uk_max)
         a_max = jax.ShapeDtypeStruct((4, 8), f32, sharding=jax.sharding.NamedSharding(mesh2x2, max_spec))
         a_stacked = jax.ShapeDtypeStruct((2, 4, 8), f32,
                                          sharding=jax.sharding.NamedSharding(mesh2x2, stacked_spec))
         lead_out = jax.eval_shape(lambda v: sharding.leading_row(v, (0,)), a_stacked)
-        assert lead_out.sharding.spec == P(None, None, unreduced={"data"}, unreduced_kind="max"), lead_out
+        assert lead_out.sharding.spec == P(None, None, unreduced={"data"}, unreduced_kind=uk_max), lead_out
         whole_out = jax.eval_shape(lambda v: sharding.whole_along(v, 0), a_max)
-        assert whole_out.sharding.spec == P(None, None, unreduced={"data"}, unreduced_kind="max"), whole_out
+        assert whole_out.sharding.spec == P(None, None, unreduced={"data"}, unreduced_kind=uk_max), whole_out
         shards_out = jax.eval_shape(lambda v: sharding.on_shards(lambda s: s, max_spec, (v,)), a_max)
         assert shards_out.sharding.spec == max_spec, shards_out
     with jax.set_mesh(mesh3):
-        w_spec = P(("fsdp", "seq"), None, unreduced={"data"}, unreduced_kind="max")
+        w_spec = P(("fsdp", "seq"), None, unreduced={"data"}, unreduced_kind=uk_max)
         w_arr = jax.ShapeDtypeStruct((8, 8), f32, sharding=jax.sharding.NamedSharding(mesh3, w_spec))
         gath_out = jax.eval_shape(lambda v: sharding.gathered_over(v, w_spec, "fsdp"), w_arr)
         assert gath_out.sharding.spec == P("seq", None, reduced={"fsdp"}, unreduced={"data"},
-                                           unreduced_kind="max"), gath_out
+                                           unreduced_kind=uk_max), gath_out
 
 
 def test_a_square_products_consumer_of_both_its_gradients_stays_outside_its_input_gradients_hook():
