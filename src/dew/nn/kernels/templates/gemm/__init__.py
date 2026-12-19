@@ -254,12 +254,13 @@ def layer_matrices(rhs, paired, group_sizes, layer) -> tuple:
     stack's layer (`gemm.gemm`'s `[layers, matrices, depth, width]` at `layer`) of one matrix its groups all
     share (`shares_matrix`) that matrix's call (a slice of one matrix, its gradient the stack's at the layer,
     zero at every other), no layer left, so every launch, price and pullback reads its geometry from its
-    operand, none a next layer's matrix for its next group; every other call as it is. Refused where the
-    layer's (or the bank's) matrices are neither one a group nor one its groups share, as XLA's product is."""
+    operand, none a next layer's matrix for its next group; every other call as it is. Refused where a
+    stack's layer holds fewer matrices than its groups (they read its first, one each, the rest unread) or a
+    bank's are not one a group, and are not one matrix its groups share, as XLA's product is."""
     if group_sizes is None:
         return rhs, paired, layer
     held, groups = rhs.shape[1] if layer is not None else grouped_shape(rhs.shape)[0], group_sizes.shape[0]
-    if held != groups and not shares_matrix(held, groups):
+    if (held < groups if layer is not None else held != groups) and not shares_matrix(held, groups):
         raise ValueError(f"a grouped call of {groups} groups reads a matrix a group or one they share, not "
                          f"{held}")
     if layer is None or not shares_matrix(held, groups):

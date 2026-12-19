@@ -278,6 +278,33 @@ def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_
     assert any(len(call.get("beside") or ()) == 1 for call in gradients), launched  # both cotangents at once
 
 
+def test_groups_sharing_a_matrix_no_hook_reads_them_by_take_cutlass_named_as_one_group(monkeypatch):
+    """A grouped call whose two groups share its one matrix (`[256, 128]` bf16 rows, a `[1, 128, 128]`
+    matrix, groups `[128, 128]`), no hook reading its groups, differentiated on an H100 whose run names
+    CUTLASS (a stand-in wheel's trace, `test_dense._stand_in_cutlass`): its groups one group of their routed
+    rows before any route is asked (`gemm._grouped`), so CUTLASS's launches take its product and both its
+    gradients, each reading one group's size, where CUTLASS, a matrix a group, refused the named route over
+    its two groups (row 17875)."""
+    from reference_error import equations
+    from test_dense import _stand_in_cutlass
+
+    _stand_in_cutlass(monkeypatch)
+    bf16 = jnp.bfloat16
+    sizes = jnp.asarray([128, 128], jnp.int32)
+
+    def stepped(rows, matrix, cotangent):
+        out, pull = jax.vjp(lambda rows, matrix: gemm.gemm(rows, matrix, sizes, out_dtype=bf16), rows, matrix)
+        return out, *pull(cotangent)
+
+    shapes = tuple(jax.ShapeDtypeStruct(shape, bf16) for shape in ((256, 128), (1, 128, 128), (256, 128)))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="cutlass"):
+        graph = jax.make_jaxpr(stepped)(*shapes)
+    calls = [eqn for eqn in equations(graph, platform="cuda") if eqn.primitive.name == "ffi_call"]
+    assert {eqn.params["target_name"] for eqn in calls} == {"dew_cutlass_gmm", "dew_cutlass_tgmm"}, calls
+    read = {tuple(var.aval.shape) for eqn in calls for var in eqn.invars if var.aval.dtype == jnp.int32}
+    assert read == {(1,)}, read
+
+
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_grouped_call_of_a_bank_neither_a_matrix_a_group_nor_shared_is_refused(kernel):
     """A grouped call of three groups over a bank of two matrices or of four, or a stack's layer of two, is

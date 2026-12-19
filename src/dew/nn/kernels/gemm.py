@@ -83,10 +83,12 @@ from dew.nn.kernels.templates.gemm import (
     launched_whole,
     layer_matrices,
     quantized,
+    routed_group,
     routed_rows,
     rows_gathered_wide,
     rows_permuted,
     scattered,
+    shares_matrix,
     sides as hook_sides,
 )
 from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_row
@@ -203,22 +205,22 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                   prologue=before, lhs=lhs, beside=beside and (before, after, paired, gather, scatter,
                                                                 applied, compute, layer, out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
-    dense = group_sizes is None and layer is None
     before = _prologued(before, prologue_meaning, prologue_tiling)
-    rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer)
+    plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
+             'dense': group_sizes is None and layer is None}
+    groups_read = bool(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
+    rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
-    plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
-             'dense': dense}
     residuals = after.residuals if isinstance(after, Residualized) else 0  # what a derivative alone reads
 
     def value(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
               applied, beside, gathered, epilogue=after, dtypes=dtypes):
         del gathered  # the rows' cotangent's statement alone (`_pulled`)
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
-        shared = {'several': several, 'paired': paired, 'first': first, 'scatter': scatter,
-                  'summed_as': summed_as, 'visible_epilogue': not dense and epilogue is not None, **plain}
+        shared = {'several': several, 'paired': paired, 'first': first, 'scatter': scatter, **plain,
+                  'summed_as': summed_as, 'visible_epilogue': not plain['dense'] and epilogue is not None}
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, **shared)
@@ -231,7 +233,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         # `applied` (the prologue's operand formed) and `gathered` (a sum's statement) the derivative's alone.
         del applied, gathered
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
-        config = XlaConfig(transpose_rhs, precision, compute if straight else None, dense)
+        config = XlaConfig(transpose_rhs, precision, compute if straight else None, plain['dense'])
         lhs = lhs if gather is None else rows_gathered_wide(lhs, gather)
         out = scattered(xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes,
                                       before, prologue_arrays, prologue_axes, after, epilogue_arrays,
@@ -2447,15 +2449,20 @@ def _tupled(hook, *args) -> tuple:
     return as_tuple(hook(*args))
 
 
-def _grouped(lhs, rhs, paired, group_sizes, layer=None) -> tuple:
+def _grouped(lhs, rhs, paired, group_sizes, layer=None, *, groups_read: bool = True) -> tuple:
     """A call's matrix and its pair's as its launches read them, its group sizes (a dense product's one group
     of every row) and the matrix of its matrices (`as_groups`, `rhs` held as given across its derivative) the
     first group reads, None for the first: a stack's at `layer` (`gemm`) the layer's first, its stored groups
     a layer apart; a layer of one matrix its groups share the layer's matrix itself (`layer_matrices`). Spread
     over every layer's groups, a launch tiled the stack's, most empty: Qwen3-30B-A3B's 128 experts over 8
-    layers on an H100 took a decode step longer over 1024 groups than summing offsets."""
+    layers on an H100 took a decode step longer over 1024 groups than summing offsets. Groups sharing one
+    matrix (`shares_matrix`) that no hook reads (`groups_read`) are one group of their routed rows, the plain
+    product every kernel takes (`routed_group`: CUTLASS's a matrix a group, row 17875)."""
     rhs, paired, layer = layer_matrices(rhs, paired, group_sizes, layer)
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
+    if (group_sizes is not None and layer is None and not groups_read
+            and shares_matrix(grouped_shape(rhs.shape)[0], sizes.shape[0])):
+        sizes = routed_group(sizes)
     stored = 1 if group_sizes is None else rhs.shape[1]
     return rhs, paired, sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
 
