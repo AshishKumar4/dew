@@ -337,6 +337,23 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
                             env={**os.environ, "GITHUB_OUTPUT": str(gh_out_broken)})
     assert broken.returncode != 0 and gh_out_broken.read_text() == ""
 
+    # `MANIFEST.in` must ship every non-`rust/` file in `EXTENSION_BUILD` (otherwise `python -m build` via
+    # sdist fails inside `setup.py -> sh tools/build_rust.sh`) and prune every `CARGO_EXCLUDED_SUBDIRS` dir.
+    manifest_lines = [
+        line.strip() for line in (TOOL.parents[1] / "MANIFEST.in").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    manifest_includes = {
+        tok for line in manifest_lines if line.startswith("include ") for tok in line.split()[1:]
+    }
+    manifest_prunes = {
+        tok for line in manifest_lines if line.startswith("prune ") for tok in line.split()[1:]
+    }
+    for req in (*gates.rust_inputs.CARGO_EXTRA_FILES, *gates.rust_inputs.EXTENSION_TOOL_FILES):
+        assert req in manifest_includes, (req, manifest_includes)
+    for excluded in gates.rust_inputs.CARGO_EXCLUDED_SUBDIRS:
+        assert f"{gates.rust_inputs.RUST_ROOT}/{excluded}" in manifest_prunes, (excluded, manifest_prunes)
+
     plan_job = workflow["jobs"]["shards-plan"]
     run_job = workflow["jobs"]["shards-run"]
     assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
