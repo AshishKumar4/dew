@@ -242,31 +242,30 @@ class GpuTarget:
     def __reduce__(self) -> tuple:
         return (GpuTarget._from_handle, (self._native_target,))
 
-    def __setstate__(self, state) -> None:
-        raw = state[1] if isinstance(state, tuple) and len(state) == 2 else state
-        if "_native_target" in raw:
-            handle = raw["_native_target"]
+    def __setstate__(self, state: dict) -> None:
+        if "_native_target" in state:
+            handle = state["_native_target"]
         else:
             handle = _facts.TargetHandle(
-                raw["generation"],
-                raw["device_kind"],
-                raw.get("shared_limit"),
-                raw.get("dense_peaks") or None,
-                list(raw.get("aliases", ())),
-                raw.get("multiprocessors"),
-                raw.get("clock_hz"),
-                raw.get("memory_bandwidth"),
-                raw.get("memory"),
-                raw.get("l2_bytes"),
-                raw.get("l2_partitions"),
-                raw.get("measured") or None,
-                raw.get("clocked") or None,
-                raw.get("int8_triton_gemm", False),
-                raw.get("triton_gemm_fusions", True),
-                raw.get("dot_merger", False),
-                raw.get("vmem_rate"),
-                raw.get("compile_topology"),
-                raw.get("host_links") or None,
+                state["generation"],
+                state["device_kind"],
+                state.get("shared_limit"),
+                state.get("dense_peaks") or None,
+                list(state.get("aliases", ())),
+                state.get("multiprocessors"),
+                state.get("clock_hz"),
+                state.get("memory_bandwidth"),
+                state.get("memory"),
+                state.get("l2_bytes"),
+                state.get("l2_partitions"),
+                state.get("measured") or None,
+                state.get("clocked") or None,
+                state.get("int8_triton_gemm", False),
+                state.get("triton_gemm_fusions", True),
+                state.get("dot_merger", False),
+                state.get("vmem_rate"),
+                state.get("compile_topology"),
+                state.get("host_links") or None,
             )
         object.__setattr__(self, "_native_target", handle)
         object.__setattr__(self, "_views", {})

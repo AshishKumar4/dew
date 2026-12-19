@@ -19,6 +19,8 @@ use rime_facts::catalog::{
     Multiprocessor, RegisterRaises, SETMAXNREG, TargetSpec,
 };
 use rime_facts::{Provenance, ProvenanceKind, UnitKind};
+
+type PyProvenanceRow = (String, String, String, String, String);
 use rime_facts::gbdt::{
     self, GbdtConfig, GbdtEnsemble, GbdtMember, LaunchFeatureInput, RegressionTree, TreeNode,
 };
@@ -2467,7 +2469,7 @@ impl PyTargetHandle {
         vmem_rate: Option<f64>,
         compile_topology: Option<String>,
         host_links: Option<&Bound<'_, PyAny>>,
-        provenance: Option<Vec<(String, String, String, String, String)>>,
+        provenance: Option<Vec<PyProvenanceRow>>,
     ) -> PyResult<Self> {
         let dense_peaks_map = extract_named_map(dense_peaks, |inner| {
             extract_named_map(Some(inner), |v| v.extract::<f64>())
