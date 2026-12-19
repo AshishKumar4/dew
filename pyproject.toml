@@ -44,12 +44,11 @@ dependencies = [
     # reads a refusal's facts off JaxRuntimeError.payloads instead of its message, names a program's private
     # functions in a native pass, and states what ptxas makes of a Mosaic GPU kernel
     # (jax.extend.mosaic_gpu.assembly_report) and the scratch a Pallas lowering estimated (its kernel record).
-    # Its jaxlib is 0.12.2.post31 on Linux x86_64, whose synchronous CPU executions run host-blocking thunks
-    # on the calling thread with on-demand overflow workers instead of starving the intra-op Eigen pool
-    # (rows 17840, 17844), and 0.12.2.post29 on every other machine until its post31 build is verified
-    # (docs/installation.md). jax 0.12.2.post31 requires jaxlib >=post29,<=post31.
-    "jaxlib==0.12.2.post31; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "jaxlib==0.12.2.post29; sys_platform != 'linux' or platform_machine != 'x86_64'",
+    # Its jaxlib is 0.12.2.post31 on every machine (Linux x86_64 and aarch64, macOS arm64 and Windows
+    # x86_64), whose synchronous CPU executions run host-blocking thunks on the calling thread with
+    # on-demand overflow workers instead of starving the intra-op Eigen pool (rows 17840, 17844;
+    # docs/installation.md).
+    "jaxlib==0.12.2.post31",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -145,18 +144,14 @@ dew = "dew._cli.main:main"
 # release jax posts, with Mosaic GPU's fixes (docs/installation.md), which only Dew's package index serves,
 # beside its jaxlib (the dependencies above), which reads a program's buffer assignment from them. Named
 # here, not through jax's own `cuda12` extra, which pins the release's plugins (jaxlib's version). They are
-# each machine's jaxlib's build: 0.12.2.post31 on x86_64, 0.12.2.post29 on aarch64. Each GPU lock resolves
-# for every machine at once, carrying each machine's pins under its markers (tools/lock_environment.sh).
-cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post31; platform_machine == 'x86_64'",
-          "jax-cuda12-pjrt==0.12.2.post31; platform_machine == 'x86_64'",
-          "jax-cuda12-plugin[with-cuda]==0.12.2.post29; platform_machine != 'x86_64'",
-          "jax-cuda12-pjrt==0.12.2.post29; platform_machine != 'x86_64'",
+# 0.12.2.post31 on Linux x86_64 and aarch64 alike. Each GPU lock resolves for every machine at once, carrying
+# each machine's pins under its markers (tools/lock_environment.sh).
+cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post31",
+          "jax-cuda12-pjrt==0.12.2.post31",
           "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu12~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
-cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post31; platform_machine == 'x86_64'",
-          "jax-cuda13-pjrt==0.12.2.post31; platform_machine == 'x86_64'",
-          "jax-cuda13-plugin[with-cuda]==0.12.2.post29; platform_machine != 'x86_64'",
-          "jax-cuda13-pjrt==0.12.2.post29; platform_machine != 'x86_64'",
+cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post31",
+          "jax-cuda13-pjrt==0.12.2.post31",
           "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu13~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           # The SASS rules' disassembler (`templates.sass.disassembler`) on a GPU host installed from the extra
