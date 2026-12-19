@@ -686,6 +686,43 @@ def test_a_pairs_matrices_hooked_together_fuse_into_their_one_launch_and_never_o
                 hooked(alone)
 
 
+def test_a_query_and_keys_matrices_hooked_together_fuse_where_their_update_is_declared_local():
+    """`gemm.gemm`'s pullback of a query's and a key's matrices side by side (`beside`, 128 and 64 columns,
+    a grouped-query projection's) hooked at both (row 17770) on an assumed H100: an update its maker
+    declares local (`ColumnLocal`, kept through the kernel gradients' `MatrixCotangent`) one kernel gradient
+    launch over their cotangents side by side, one result each in the operands' order; a plain update, or
+    one reading its gradient's width, binds each width's own program, which no launch shares, so it refuses
+    (`KernelRefused`), its consumers left as written."""
+    from dew.nn.kernels import selection
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    bf16 = jnp.bfloat16
+    sizes = jnp.asarray([96, 160], jnp.int32)
+
+    def projections(tokens, query, keys):
+        return gemm.gemm(tokens, query, sizes, beside=(keys,), out_dtype=bf16, out_dtypes=(bf16,) * 2)
+
+    shapes = (jax.ShapeDtypeStruct((256, 128), bf16), jax.ShapeDtypeStruct((2, 128, 128), bf16),
+              jax.ShapeDtypeStruct((2, 128, 64), bf16))
+    cotangents = (jax.ShapeDtypeStruct((256, 128), bf16), jax.ShapeDtypeStruct((256, 64), bf16))
+    glue, typed = _hooked_pullback(projections, shapes, cotangents)
+
+    def hooked(update):
+        call = functools.partial(glue.hooked, hook=Hook(update), stored_as=("float32",), operand=(1, 3))
+        return jax.eval_shape(functools.partial(glue.layout, call), *typed)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        fused, _ = hooked(ColumnLocal(_round_trip, rows_local=True))
+    assert [each.shape for each in fused] == [(2, 128, 128), (2, 128, 64)], fused
+    together = [seen for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)
+                and seen.arguments.arguments.get("beside") and seen.arguments.arguments["hooks"].epilogue]
+    assert together, [type(seen.op).__name__ for seen in launches]
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        for update in (_round_trip, _wide_doubled, _width_scaled):
+            with pytest.raises(selection.KernelRefused):
+                hooked(update)
+
+
 def test_a_vmapped_grouped_pairs_kernel_gradients_take_each_batches_own_groups():
     """`gemm_route.kernel_gradients_beside`: the group sizes an operand beside the cotangents, never a
     constant a batching rule lifts (sizes per batch, as a pipeline stage's)."""
