@@ -1097,13 +1097,17 @@ class SplitWalk:
         one wave or split, after the walk (a one-wave call bound by its stream finishes each tile's reads
         before its epilogue); at two turns over several waves, each tile's beside the next tile's products in
         the other turn, the first tile's products before any (its fill) and the last wave's after every
-        product and every read (its drain). Unsplit, a balanced tail's saving (`saved`) comes off it."""
+        product and every read (its drain). A multiprocessor of several programs at one turn each overlaps
+        alike, one program's finish beside another's products (a B300's one-CTA 128 x 64 read at two programs
+        ran 343.8 us at one turn against 332 at two, wave 28, where its one turn priced 600). Unsplit, a
+        balanced tail's saving (`saved`) comes off it."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waited = self.busiest(splits) * self.serial
         waves = unit_cost.spread(self.output * splits, self.wave)
         saved = self.saved if splits == 1 else 0.0
         finished = self.finished()
-        if self.turns < 2 or waves < 2 or splits > 1:
+        overlapped = self.turns >= 2 or self.wave >= 2 * self.multiprocessors
+        if not overlapped or waves < 2 or splits > 1:
             return (self.walk(splits) + finished + waited + self.stored + added) * self.step_seconds - saved
         products, stream = self._walked(splits)
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output

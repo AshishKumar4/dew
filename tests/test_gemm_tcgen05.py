@@ -822,6 +822,28 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
     assert round((shared.finished() - unshared.finished()) / shared.awaited) == 2, (shared, unshared)
 
 
+def test_a_b300s_one_turn_tile_of_two_programs_prices_each_ones_finish_beside_the_others_products():
+    """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048) at a one-CTA 128 x 64
+    tile, two programs a multiprocessor at one accumulator turn each: one program's finish runs beside the
+    other's products, as a tile's at two turns does beside its next tile's (`SplitWalk.seconds`), so its
+    price is within a tenth of the two-turn tile's and under one program's at one turn, as wave 28 measured
+    them (343.8, 332 and 558.9 us), where its one turn priced 600 us, past the one program's (row 17868)."""
+    step, shapes = _streams_read(rows=32768)
+    with generation.assumed("sm103"), tuning.seen() as seen:
+        target = generation.gpu_target()
+        jax.eval_shape(step, *shapes)
+        (op, ba), = [(each.op, each.arguments) for each in seen
+                     if isinstance(each.op, grouped_matmul.MosaicGmm)
+                     and each.arguments.arguments["hooks"].epilogue is not None]
+        one_cta = dataclasses.replace(op.derived(ba, target), block_n=64, stages=3, cluster=1,
+                                      family="tcgen05", programs=2)
+        seconds = {name: op._priced(ba, dataclasses.replace(one_cta, **fields), target).seconds(1)
+                   for name, fields in (("two turns", {}), ("one turn", {"turns": 1}),
+                                        ("one program one turn", {"turns": 1, "programs": 1}))}
+    assert seconds["one turn"] <= 1.1 * seconds["two turns"], seconds
+    assert seconds["one turn"] < seconds["one program one turn"], seconds
+
+
 def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait_hides():
     """A B300's kernel gradient over 1024 tokens of 2048 into 8192 storing a momentum's update
     (`test_gemm_template._momentum`: its fp32 tile, two column vectors and a row vector beside each tile) at
