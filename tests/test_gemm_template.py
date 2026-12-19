@@ -1374,6 +1374,46 @@ def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_o
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+def _blocks_centered(dw, momentum):
+    """A momentum updated by its gradient less each 32-column block's mean: a hook reading whole blocks."""
+    blocks = dw.reshape(*dw.shape[:-1], -1, 32)
+    return momentum + (blocks - blocks.mean(-1, keepdims=True)).reshape(dw.shape)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_kernel_gradients_columns_split_off_its_epilogues_blocks_keep_the_whole_epilogue():
+    """A grouped kernel gradient (`gemm.gemm_t`) of 96 columns traced for an sm90's native launch in its
+    Explicit mesh's context, the momentum its epilogue updates split by its columns over two devices (48
+    each), its update declared local at blocks of 32 columns (`hooks.ColumnLocal(unit=32)`: each block less
+    its mean): a device's 48 columns hold no whole blocks, so its columns are not mapped one launch a device
+    (`gemm_route.columns_mapped`, `locality.cell_columns`), where the map cut the middle block (row 17897);
+    the update takes the call's whole domain, bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    x, dy, momentum, *_ = _momentum_drawn(17897)
+    dy, momentum = dy[:, :96], momentum[..., :96]
+    want = _blocks_centered(_kernel_gradient(x, dy, SIZES), momentum)
+
+    def updated(x, dy, momentum, *, interpret: bool):
+        hook = Hook(hooks.ColumnLocal(_blocks_centered, rows_local=True, unit=32),
+                    (Side(momentum, ("groups", "rows", "columns")),))
+        return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32, epilogue=hook,
+                           interpret_on_cpu=interpret)
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+        whole = NamedSharding(mesh, PartitionSpec())
+        x, dy = (jax.device_put(each, whole) for each in (x, dy))
+        with tuning.seen() as launched:
+            jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
+        got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert 48 not in widths, widths
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_kernel_gradients_columns_split_beside_an_auto_data_axis_run_each_devices_own_launch():
     """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch on four devices, an Auto

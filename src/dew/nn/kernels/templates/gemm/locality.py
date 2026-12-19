@@ -793,21 +793,25 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
 
 
-def cell_computed(epilogue) -> bool:
-    """Whether an epilogue as bound (`bound`) computes each cell of its output from that cell's values alone,
-    so it runs alike on any columns of the domain it was bound on (a map over each device's columns,
-    `gemm_route.columns_mapped`): a hook its maker declares local, or a restriction with a cell
-    (`RowProgram.cell`, a dense program's row program's), a quantizer's by its activation's; never a dense
-    program that needs its rows whole, nor a user's hook unbound."""
+def cell_columns(epilogue) -> int | None:
+    """The columns of each cell an epilogue as bound (`bound`) computes from that cell's values alone, so it
+    runs alike on any whole cells of the domain it was bound on (a map over each device's columns,
+    `gemm_route.columns_mapped`): a hook its maker declares local, at its declared unit (`hooks.local_unit`:
+    a block-wise hook's 32), or a restriction with a cell (`RowProgram.cell`, a dense program's row
+    program's), at its unit, a quantizer's by its activation's; None for a dense program that needs its rows
+    whole, or a user's hook unbound."""
+    from .hooks import local_unit
     from .quantized import QuantizedRows
 
     rule = _program(epilogue)
     if rule is None:
-        return _declared_local(epilogue)
+        return (local_unit(epilogue) or 1) if _declared_local(epilogue) else None
     if isinstance(rule, QuantizedRows):
         rule = rule.activation
     rule = rule.row if isinstance(rule, DenseProgram) else rule
-    return not isinstance(rule, RowProgram) or rule.cell is not None
+    if not isinstance(rule, RowProgram):
+        return 1
+    return None if rule.cell is None else rule.unit
 
 
 def _restricts_whole(epilogue) -> bool:
