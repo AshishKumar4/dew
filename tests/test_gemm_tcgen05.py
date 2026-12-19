@@ -764,17 +764,18 @@ def test_a_tcgen05_epilogue_copies_its_whole_side_tiles_before_it_awaits_the_pro
 
 
 def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wait():
-    """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048) at its derived
-    pair tile, a one-program pair 128 x 128 and a one-CTA 128 x 64 tile pinned, each walking its tiles'
-    accumulators in two turns: each walk prices every tile's wait on its side tiles' copies on its
+    """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048) at a pair 128 x 64
+    tile of two programs, a one-program pair 128 x 128 and a one-CTA 128 x 64 tile pinned, each walking its
+    tiles' accumulators in two turns: each walk prices every tile's wait on its side tiles' copies on its
     consumers' chain (`pricing.side_awaits`, `SplitWalk.awaited`), at least a copy's measured seconds, the
     one-program tile's quote, finishing-bound, more than without them; its finish behind the last tile's
     finds the products done, whether its copies were issued before them (the one-CTA tile's, staged whole:
     wave 26 measured it 327 us against 329 us copied as it finished) or after. At one turn, where its next
-    products wait on its finish, the one-CTA tile's copies run under them, priced none, but on a balanced
-    tail's tiles several programs walk, as many as the busiest program's range reaches, each of which it may
-    combine, arriving last (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the middle one both),
-    in series at two programs a multiprocessor (row 17645)."""
+    products wait on its finish, the one-CTA tile's copies are issued before its products (`early`, which its
+    own walk hides: `test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products`), but on a
+    balanced tail's tiles several programs walk, as many as the busiest program's range reaches, each of
+    which it may combine, arriving last (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the
+    middle one both), in series at two programs a multiprocessor (row 17645)."""
     from dew.nn.kernels.templates import tail
     from dew.nn.kernels.templates.gemm import pricing
 
@@ -787,8 +788,8 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
                      and each.arguments.arguments["hooks"].epilogue is not None]
         derived = op.derived(ba, target)
         pair, one = "tcgen05.pair", "tcgen05"
-        one_cta = {"block_n": 64, "stages": 3, "cluster": 1, "family": one, "programs": 2}
-        pins = {"derived": {},
+        one_cta = {"block_n": 64, "stages": 3, "cluster": 1, "family": one, "programs": 2, "turns": None}
+        pins = {"pair 64": {**one_cta, "cluster": 2, "family": pair},
                 "pair 128 one program": {**one_cta, "block_n": 128, "stages": 4, "cluster": 2, "family": pair,
                                          "programs": 1},
                 "one-CTA 64": one_cta, "one-CTA 64 one turn": {**one_cta, "turns": 1}}
@@ -796,11 +797,12 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
                 for name, tile in pins.items()}
         family = pricing.family_of(tiling.Tiles(128, 64, 64, 3, 1, family=one), jnp.bfloat16, target)
     fixed, _ = target.copy_latency
-    for name in ("derived", "pair 128 one program", "one-CTA 64"):
+    for name in ("pair 64", "pair 128 one program", "one-CTA 64"):
         assert read[name].awaited * read[name].step_seconds >= fixed, (name, read[name])
     pinned = read["pair 128 one program"]
     assert pinned.seconds(1) > dataclasses.replace(pinned, awaited=0.0).seconds(1), pinned
-    assert read["one-CTA 64 one turn"].awaited == 0, read["one-CTA 64 one turn"]
+    early = read["one-CTA 64 one turn"]
+    assert early.awaited_early and early.awaited * early.step_seconds >= fixed, early
 
     sides = (("rows", "columns"), jnp.bfloat16), (("rows", "columns"), jnp.bfloat16)
     with generation.assumed("sm103"):
@@ -811,17 +813,73 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
     assert waits[2][1] == 0 and waits[3][1] == 2 and waits[3][0] >= fixed, waits
     # The middle range's combiner loads both tiles in series, though its multiprocessor holds two programs.
     walk = read["one-CTA 64 one turn"]
-    shared = dataclasses.replace(walk, awaited=waits[3][0] / walk.step_seconds, awaited_tiles=waits[3][1])
+    shared = dataclasses.replace(walk, awaited=waits[3].seconds / walk.step_seconds,
+                                 awaited_tiles=waits[3].tiles, awaited_early=waits[3].early)
     unshared = dataclasses.replace(shared, awaited=0.0)
     assert round((shared.finished() - unshared.finished()) / shared.awaited) == 2, (shared, unshared)
+
+
+def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
+    """A B200 gated site's read at a one-CTA 128 x 64 tile of two programs at one turn, its side tiles copied
+    before its products (`pricing.Awaits.early`): of a rank of 64, one 64-deep step a tile, its own step
+    hides little of a copy's wait (the other program's step runs while it waits), the rest priced past its
+    products in its finish (row 17895: it was priced none, then hidden by both programs' steps);
+    of a rank of 2048, 32 steps a tile, its walk outlasts the copies, none priced past them. Its 37888 rows
+    fill whole waves of its tiles (296 row tiles by 128 column tiles over 296 programs): no balanced tail."""
+    finished = {}
+    for rank in (64, 2048):
+        step, shapes = _streams_read(rows=37888, rank=rank)
+        with generation.assumed("sm100"), tuning.seen() as seen:
+            target = generation.gpu_target()
+            jax.eval_shape(step, *shapes)
+            (op, ba), = [(each.op, each.arguments) for each in seen
+                         if isinstance(each.op, grouped_matmul.MosaicGmm)
+                         and each.arguments.arguments["hooks"].epilogue is not None]
+            tile = dataclasses.replace(op.derived(ba, target), block_n=64, stages=3, cluster=1,
+                                       family="tcgen05", programs=2, turns=1)
+            assert op._admits(ba, tile, target) and op.legal(ba, tile, target), tile
+            walk = op._priced(ba, tile, target)
+        assert walk.awaited > 0 and walk.awaited_early, walk
+        finished[rank] = walk.finished(), dataclasses.replace(walk, awaited=0.0).finished()
+    assert finished[64][0] > finished[64][1], finished
+    assert finished[2048][0] == finished[2048][1], finished
+
+
+def test_a_b300s_one_turn_tile_of_two_programs_prices_each_ones_finish_beside_the_others_products():
+    """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048) at a one-CTA 128 x 64
+    tile, two programs a multiprocessor at one accumulator turn each: one program's finish runs beside the
+    other's products, as a tile's at two turns does beside its next tile's (`SplitWalk.seconds`), so its
+    price is within a tenth of the two-turn tile's and under one program's at one turn, as wave 28 measured
+    them (343.8, 332 and 558.9 us), where its one turn priced 600 us, past the one program's (row 17868)."""
+    step, shapes = _streams_read(rows=32768)
+    with generation.assumed("sm103"), tuning.seen() as seen:
+        target = generation.gpu_target()
+        jax.eval_shape(step, *shapes)
+        (op, ba), = [(each.op, each.arguments) for each in seen
+                     if isinstance(each.op, grouped_matmul.MosaicGmm)
+                     and each.arguments.arguments["hooks"].epilogue is not None]
+        one_cta = dataclasses.replace(op.derived(ba, target), block_n=64, stages=3, cluster=1,
+                                      family="tcgen05", programs=2)
+        # Each arm's turns stated: its family's two (a tile states only fewer), or one.
+        tiles = {name: dataclasses.replace(one_cta, **fields)
+                 for name, fields in (("two turns", {"turns": None}), ("one turn", {"turns": 1}),
+                                      ("one program one turn", {"turns": 1, "programs": 1}))}
+        assert all(op._admits(ba, tile, target) and op.legal(ba, tile, target)
+                   for tile in tiles.values()), tiles
+        walks = {name: op._priced(ba, tile, target) for name, tile in tiles.items()}
+    assert [walk.turns for walk in walks.values()] == [2, 1, 1], walks
+    seconds = {name: walk.seconds(1) for name, walk in walks.items()}
+    assert seconds["one turn"] <= 1.1 * seconds["two turns"], seconds
+    assert seconds["one turn"] < seconds["one program one turn"], seconds
 
 
 def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait_hides():
     """A B300's kernel gradient over 1024 tokens of 2048 into 8192 storing a momentum's update
     (`test_gemm_template._momentum`: its fp32 tile, two column vectors and a row vector beside each tile) at
-    its derived tile at one accumulator turn, where its side tiles' copies run under its products, priced no
-    wait (`pricing.side_awaits`): its quote still more than the bare gradient's at that tile, the sides'
-    bytes read whatever hides their latency (`MosaicTgmm._priced`'s `stored`; row 17645)."""
+    its derived tile at one accumulator turn, where its side tiles' copies are issued before its products
+    (`pricing.Awaits.early`), whose walk over its 1024 tokens hides their wait, none priced past them (row
+    17895): its quote still more than the bare gradient's at that tile, the sides' bytes read whatever
+    hides their latency (`MosaicTgmm._priced`'s `stored`; row 17645)."""
     from test_gemm_template import _momentum
 
     from dew.nn.kernels.templates.gemm import hooks
@@ -850,7 +908,9 @@ def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait
             tile = walks[0][1] if walks else dataclasses.replace(op.derived(ba, target), turns=1)
             walks.append((op._priced(ba, tile, target), tile))
     (updated, _), (bare, _) = walks
-    assert updated.awaited == 0 and updated.seconds(1) > bare.seconds(1), (updated, bare)
+    assert updated.awaited_early and updated.awaited > 0, updated
+    assert updated.finished() == dataclasses.replace(updated, awaited=0.0).finished(), updated
+    assert updated.seconds(1) > bare.seconds(1), (updated, bare)
 
 
 def _adapted_shift(sources: int, *, named: bool = True):
@@ -934,10 +994,10 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
                           for config in summed), (summed, launches)
 
 
-def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
+def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, rank: int = 256, interpret: bool = False,
                   kernel: str = "mosaic", single: bool = True, saved: bool = False):
-    """A four-stream hyper-connection's read (row 16710) as one product: `rows` of 256 by its gates' wide
-    matrix (four `[256, width]` matrices interleaved, `wide.interleaved`), each output column the mean of
+    """A four-stream hyper-connection's read (row 16710) as one product: `rows` of `rank` by its gates' wide
+    matrix (four `[rank, width]` matrices interleaved, `wide.interleaved`), each output column the mean of
     the four streams (`[rows, 4, width]`, a `runs` side, read in its own layout) each gated by its product's
     sigmoid, bf16, narrowed to `width` (`wide.Narrowed`); pinned at `tile` where given, on `kernel`'s
     route; its one output asked for as one (`single`, its form the epilogue's) or as a tuple of one; `saved`,
@@ -961,8 +1021,8 @@ def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: 
             return gemm.gemm(x, wide, None, epilogue=hook, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,),
                              interpret_on_cpu=interpret)[0]
 
-    shapes = (jax.ShapeDtypeStruct((rows, 256), jnp.bfloat16),
-              jax.ShapeDtypeStruct((256, 4 * width), jnp.bfloat16),
+    shapes = (jax.ShapeDtypeStruct((rows, rank), jnp.bfloat16),
+              jax.ShapeDtypeStruct((rank, 4 * width), jnp.bfloat16),
               jax.ShapeDtypeStruct((rows, 4, width), jnp.bfloat16))
     return product, shapes
 
@@ -1119,12 +1179,13 @@ def test_a_b200s_gated_mlp_pullback_named_apart_interprets_as_its_products_do_on
 def test_a_b300s_gated_read_derives_two_programs_to_issue_its_read_out():
     """A B300 gated site's read as a step lowers it (`dew.jit`: its up projection of 32768 rows of a rank of
     256 into four streams of 2048, the streams' gated mean narrowed into the product's epilogue,
-    `joined.mapped_with`) derives a CTA pair's 128 x 64 tile at three stages, two programs a multiprocessor:
-    its epilogue's work priced as the consumers a wave holds issue it (`pricing.SplitWalk.finished`, tensor
-    memory's reads a chunk at a time), which one consumer warp a scheduler issued at a third of its device
-    rate and two programs at twice that, where its price at the device's rates beside its store derived the
-    pair's 128 x 128 tile at one program (row 17760; that tile ran its launch half again as long as this
-    one, within a twentieth of the fastest two-program tile measured beside it)."""
+    `joined.mapped_with`) derives a CTA pair's 128 x 64 tile at two stages, three programs a multiprocessor
+    at one accumulator turn each: its epilogue's work priced as the consumers a wave holds issue it
+    (`pricing.SplitWalk.finished`, tensor memory's reads a chunk at a time), which one consumer warp a
+    scheduler issued at a third of its device rate and more programs at more, each program's finish beside
+    another's products (`SplitWalk.seconds`: residency overlaps them as two turns do, row 17889), where its
+    price at the device's rates beside its store derived the pair's 128 x 128 tile at one program (row
+    17760; that tile ran its launch half again as long as the pair's 128 x 64 at two programs)."""
     from flax import linen
 
     import dew
@@ -1152,7 +1213,8 @@ def test_a_b300s_gated_read_derives_two_programs_to_issue_its_read_out():
         dew.jit(Read().apply).trace(params, *shapes)
     tiles = {each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
              and each.arguments.arguments["hooks"].epilogue is not None}
-    assert tiles == {tiling.Tiles(128, 64, 64, 3, 16, cluster=2, family="tcgen05.pair", programs=2)}, tiles
+    derived = tiling.Tiles(128, 64, 64, 2, 16, cluster=2, family="tcgen05.pair", programs=3, turns=1)
+    assert tiles == {derived}, tiles
 
 
 def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out():
