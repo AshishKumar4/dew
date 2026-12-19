@@ -115,7 +115,7 @@ def beside_pays(candidate: Beside) -> bool:
     tile it derives (`derived_seconds`); side by side where either prices nothing (a target stating no rate).
     A B300 site's rank of 320 beside its 4-wide inject over 32768 rows of 8192 prices 198 us so, 169 us
     concatenated."""
-    rows, matrices, out_dtype, precision, whole, _, case = candidate
+    rows, matrices, out_dtype, precision, whole, case = candidate
     target = generation.gpu_target()
     beside = _mosaic_seconds(case, target)
     width = sum(matrix.shape[-1] for matrix in matrices)
@@ -568,8 +568,9 @@ def _parts_launched(call: tuple, product, *, whole: bool) -> bool:
 
 class Beside(NamedTuple):
     """`rows` (`[rows, depth]`) by `matrices` side by side (`gemm`'s `beside`, each `[depth, width]`, one
-    output each in `out_dtype`) as `gemm` binds them, a dense call's (`beside`): its call and its grouped case
-    (`grouped_matmul.grouped_case`), the one candidate `side_by_side`'s route and `beside_pays`' price read.
+    output each in `out_dtype`) as `gemm` binds them, a dense call's (`beside`): its grouped case
+    (`grouped_matmul.grouped_case`), the one candidate `side_by_side`'s route, its pin's check and
+    `beside_pays`' price read.
     The operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
     automatic mesh axis splits them; a device's own rows where the caller maps them per shard)."""
 
@@ -578,7 +579,6 @@ class Beside(NamedTuple):
     out_dtype: Any
     precision: PrecisionLike
     whole: bool
-    call: tuple
     case: Any
 
 
@@ -590,7 +590,7 @@ def beside(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *, whole:
                                several=True, transpose_rhs=False, interpret=False, precision=precision,
                                dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=(),
                                beside=grouped[1:])
-    return Beside(rows, matrices, out_dtype, precision, whole, call,
+    return Beside(rows, matrices, out_dtype, precision, whole,
                   grouped_matmul.grouped_case(*call, product=product, whole=whole))
 
 
@@ -602,12 +602,13 @@ def side_by_side(candidate: Beside) -> generation.Route | None:
     `gemm` would raise it). The route, decided unreported (`selection.decided`), is the one the call runs and
     reports where its caller hands it on (`gemm`'s `selected`), the call selected once: a layer's choice of
     the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
-    rows, matrices, out_dtype, precision, whole, call, case = candidate
+    rows, matrices, out_dtype, precision, whole, case = candidate
     forward = selection.decided(grouped_matmul.GROUPED, case)
     if forward.kernel == grouped_matmul.MosaicGmm.name:
         # Its forward a launch's, which runs where its pin does (a forward the pin refused raised where its
-        # input gradient alone was asked).
-        return None if _pin_refuses(call) else forward
+        # input gradient alone was asked): the candidate's own binding of it (`tuning.KernelOp.pin_refuses`).
+        implementation, bound = case.call.bound[forward.kernel]
+        return None if implementation.pin_refuses(bound) else forward
     reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype),
                 jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)) for matrix in matrices]
     options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
