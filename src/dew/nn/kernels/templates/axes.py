@@ -34,6 +34,66 @@ each run's slice (`templates.gemm.sides.rows`): a hyper-connection's streams rea
 columns gate them, none copied out of the streams' layout."""
 
 
+WHOLE_AXIS = 'whole'
+"""An epilogue side operand's axis its launch holds whole beside its launch axes: a leading or trailing index
+of a few entries (a knot's, a source's: an interpolation's packed tables `[knots * sources, columns]`, each
+row's weights `[rows, knots]`), staged entire with the side's tile, which its hook takes entry by entry
+(`entries`: a tuple of the side's tiles along its other axes), XLA's program and its derivatives alike, so a
+side of many small tables is one copy and one operand. A launch names it with its extent (`whole_axis`)."""
+
+
+def whole_axis(extent: int) -> str:
+    """A `WHOLE_AXIS` of `extent` entries as its launch names it (`gemm.sides.launchable`): every reader of
+    its tile's shape reads its extent there (`whole_of`)."""
+    return f'{WHOLE_AXIS} {extent}'
+
+
+def whole_of(axis) -> int | None:
+    """The extent of a launch's `whole_axis`, None for any other axis (a call's own `WHOLE_AXIS` too)."""
+    if not isinstance(axis, str) or not axis.startswith(f'{WHOLE_AXIS} '):
+        return None
+    return int(axis[len(WHOLE_AXIS) + 1:])
+
+
+def whole_extents(axes: Sequence[str]) -> dict:
+    """Each `whole_axis` of a launch's side on `axes` and its extent, to join the extents a launch states by
+    its own axes (`named`): an allocation's, a traced tile's."""
+    return {axis: extent for axis in axes if (extent := whole_of(axis)) is not None}
+
+
+def whole_origins(axes: Sequence[str]) -> dict:
+    """Where a launch's copy of a side on `axes` reads along each `whole_axis`: all of it."""
+    return dict.fromkeys(whole_extents(axes), WHOLE)
+
+
+def is_whole(axis) -> bool:
+    """Whether `axis` is a side's `WHOLE_AXIS`, as a call or a launch names it."""
+    return axis == WHOLE_AXIS or whole_of(axis) is not None
+
+
+def entries(value, axes: Sequence[str]):
+    """A side value (an array, a staged tile, or a stand-in's `jax.ShapeDtypeStruct`) on `axes` as its hook
+    takes it: along a `WHOLE_AXIS`, the tuple of its entries in order, each the side along its other axes;
+    any other side as it is."""
+    at = next((at for at, axis in enumerate(axes) if is_whole(axis)), None)
+    if at is None:
+        return value
+    if isinstance(value, jax.ShapeDtypeStruct):
+        entry = jax.ShapeDtypeStruct(value.shape[:at] + value.shape[at + 1:], value.dtype)
+        return (entry,) * value.shape[at]
+    from dew.nn.sharding import whole_along
+
+    # The axis whole on every device first (an Explicit split of it gathered once, its other dimensions
+    # placed as they were), each entry then its own slice.
+    whole = whole_along(value, at)
+    return tuple(jax.lax.index_in_dim(whole, index, at, keepdims=False) for index in range(value.shape[at]))
+
+
+def entry_axes(axes: Sequence[str]) -> tuple[str, ...]:
+    """The axes of each of a side's `entries`: its own but its `WHOLE_AXIS`."""
+    return tuple(axis for axis in axes if not is_whole(axis))
+
+
 def run_axis(run: int, runs: int) -> str:
     """The column axis one run of a `RUNS` side operand follows as its launch reads it (`run_of`): `run` of
     `runs`, its columns the run's span of the operand's flattened runs, its other runs' the same array."""

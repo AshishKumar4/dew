@@ -976,7 +976,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The units a tile's rows, columns and step take from the call's side vectors (`candidate`'s, each
         block along a vector's axis whole `mosaic.Transport.vector_unit`s), which the derivation shapes its
         tiles in (`derivation.derived`'s `units`)."""
-        from .templates.axes import held as held_axes
+        from .templates.axes import entry_axes, held as held_axes
 
         units = {'block_m': 1, 'block_n': 1, 'block_k': 1}
         hooks = ba.arguments['hooks']
@@ -984,8 +984,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         for name, axes_of in sides:
             by_axis = self.side_blocks(name)
             for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True):
-                if len(held_axes(side_axes)) == 1 and held_axes(side_axes)[0] in by_axis:
-                    block = by_axis[held_axes(side_axes)[0]]
+                # A side held whole along a leading axis (`axes.WHOLE_AXIS`), each of its entries'.
+                held = held_axes(entry_axes(side_axes))
+                if len(held) == 1 and held[0] in by_axis:
+                    block = by_axis[held[0]]
                     units[block] = math.lcm(units[block], family.vector_unit(side.dtype))
         return units['block_m'], units['block_n'], units['block_k']
 
@@ -1181,7 +1183,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         (`mosaic.Family.cluster`), and a one-dimensional side operand's block, copied untiled, at most one
         copy's extent along its axis (`mosaic.Family.copy_extent`); none a compile of this process found
         spilling (`refusals.refused`), so the derivation takes the next tile by its own rule."""
-        from .templates.axes import held as held_axes
+        from .templates.axes import entry_axes, held as held_axes
         from .templates.gemm import mosaic_gpu, pricing, quantized, row_tiles, sides as hook_sides
         named = next((bundle for group in self._groups(ba, target) for bundle in group
                       if bundle.name == config.family), None)
@@ -1217,12 +1219,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if hook_sides.runs_refusal(hooks.epilogue_axes, (*config.issued(family), *(config.staging or ())[:1]),
                                    family):
             return False
+        # Sides held whole along a leading axis (`axes.WHOLE_AXIS`, a product's epilogue's): one copy's each.
+        if hook_sides.whole_refusal(hooks.epilogue_axes, family):
+            return False
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
         vectors = {(self.extents(config, name)[axis], jnp.dtype(side.dtype)) for name, axes_of in sides
                    for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)
-                   if len(held_axes(side_axes)) == 1 for axis in held_axes(side_axes)}
-        # A vector's block along its axis is at most one copy's and whole units of its family's
-        # (`mosaic.Transport.vector_unit`).
+                   if len(held_axes(entry_axes(side_axes))) == 1 for axis in held_axes(entry_axes(side_axes))}
+        # A vector's block along its axis (a side's held whole, each entry's) is at most one copy's and whole
+        # units of its family's (`mosaic.Transport.vector_unit`).
         extent = family.copy_extent
         return all((extent is None or block <= extent) and block % family.vector_unit(dtype) == 0
                    for block, dtype in vectors)

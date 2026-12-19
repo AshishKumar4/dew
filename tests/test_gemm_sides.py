@@ -1009,3 +1009,160 @@ def test_partially_frozen_side_by_side_live_cohorts_and_xla_metadata_consumers()
         lambda op: op.name if frontend_attributes(op).get("no_contract") == "1" else None,
     )
     assert "stablehlo.convert" in marked_ops, marked_ops
+
+
+def _interpolated(acc, tables, weights, shares, *values):
+    """An epilogue reading packed tables held whole (`axes.WHOLE_AXIS`): each source's table each row's
+    interpolation of its knots' (`tables[knot * sources + source]`, a value a column, weighed by
+    `weights[knot]`, a value a row), times its share (`shares[source]`) of its value tile, added to the
+    product: an adapted read's bias term (row 17943), each held side the tuple of its entries."""
+    sources = len(values)
+    out = acc
+    for source, value in enumerate(values):
+        mixed = sum(weight[:, None] * tables[knot * sources + source][None, :]
+                    for knot, weight in enumerate(weights))
+        out = out + shares[source][:, None] * (1.0 + mixed) * value
+    return out
+
+
+def _entries_joined(acc, tables, more):
+    """A hook reading two whole sides' entries as one tuple (`tables + more`), each entry weighted by its
+    place in it: their entries handed as arrays, their sum raises."""
+    return acc + sum((place + 1) * entry for place, entry in enumerate(tables + more))
+
+
+def _interpolation_drawn(seed: int, *, depth: int = 64, scaled: bool = False) -> tuple:
+    """An interpolation's operands (`_interpolated`'s), small integers: 256 rows of `depth` into 256
+    columns, its packed tables of three knots of two sources, each row's knot weights and sources' shares (a
+    row's scale `[rows, 1]` beside them where `scaled`, `_scaled_interpolated`'s), its sources' values, and a
+    cotangent of its output."""
+    rows, width, knots, sources = 256, 256, 3, 2
+    draw = np.random.default_rng(seed)
+
+    def drawn(low, high, shape):
+        return jnp.asarray(draw.integers(low, high, shape), jnp.float32)
+
+    x = drawn(-2, 3, (rows, depth)).astype(jnp.bfloat16)
+    w = drawn(-2, 3, (depth, width)).astype(jnp.bfloat16)
+    sides = (drawn(-2, 3, (knots * sources, width)), drawn(0, 3, (knots, rows)),
+             drawn(-2, 3, (sources, rows)), *((drawn(1, 3, (rows, 1)),) if scaled else ()),
+             *(drawn(-3, 4, (rows, width)) for _ in range(sources)))
+    return x, w, sides, drawn(-2, 3, (rows, width))
+
+
+def _interpolation_plain(x, w, fn):
+    """The plain program of `fn` (`_interpolated`'s or `_scaled_interpolated`'s) on `x @ w`, its packed
+    sides' entries as tuples."""
+    def plain(tables, weights, shares, *rest):
+        acc = jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32))
+        return fn(acc, tuple(tables), tuple(weights), tuple(shares), *rest)
+
+    return plain
+
+
+def _interpolation_pulled(fn, sides: tuple, cotangent) -> tuple:
+    """`fn`'s output at `sides` and its pullback of `cotangent`."""
+    out, pull = jax.vjp(fn, *sides)
+    return out, pull(cotangent)
+
+
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
+def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate_as_their_slices(
+        generation_name):
+    """A product's epilogue reading an interpolation's packed tables (`[knots * sources, columns]` on
+    `('whole', 'columns')`) and each row's knot weights and sources' shares (`[knots, rows]`,
+    `[sources, rows]` on `('whole', 'rows')`), each staged whole beside its tile (`axes.WHOLE_AXIS`) and
+    taken entry by entry (`axes.entries`) by a hook declaring each row and column its own: its launch,
+    interpreted on the GPU named (a B200's tile read out in two chunks, its tables in two stagings,
+    `Tiles.side_slots`), stores exactly the plain program's output of these small integers, and its
+    gradients of the tables, weights, shares and values are the plain program's, each entry's cotangent its
+    slice's."""
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    x, w, sides, cotangent = _interpolation_drawn(17972)
+    pinned = {} if generation_name != "sm100" else {
+        grouped_matmul.MosaicGmm: tiling.Tiles(128, 128, 64, 2, 1, family="tcgen05", side_slots=2)}
+
+    def dew(tables, weights, shares, *values):
+        hook = Hook(ColumnLocal(_interpolated, rows_local=True), (
+            Side(tables, ("whole", "columns")), Side(weights, ("whole", "rows")),
+            Side(shares, ("whole", "rows")), *(Side(value, ("rows", "columns")) for value in values)))
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
+            return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed(generation_name), tuning.seen() as launches:
+        got = _interpolation_pulled(dew, sides, cotangent)
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launches), launches
+    want = _interpolation_pulled(_interpolation_plain(x, w, _interpolated), sides, cotangent)
+    for found, expected in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+    with pytest.raises(ValueError):
+        gemm.gemm(x, w, None, epilogue=Hook(_interpolated, (Side(sides[1].T, ("rows", "whole")),)),
+                  out_dtype=jnp.float32)
+
+
+def _scaled_interpolated(acc, tables, weights, shares, scale, *values):
+    """`_interpolated` scaled by a row's value of an ordinary side of a dimension of one (`[rows, 1]`)."""
+    return _interpolated(acc, tables, weights, shares, *values) * scale
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("case", ["its tables split on a mesh axis", "no depth",
+                                  "beside a side of a dimension of one"])
+def test_whole_sides_reach_every_route_as_their_entries(case):
+    """The interpolation of `_interpolated` (row 17972's review): its packed tables placed split on an
+    Explicit axis along their whole axis, its entries taken off one gather of it on XLA's program and its
+    derivatives (`sharding.whole_along`, where indexing the split axis raised); a call of no depth, its hook
+    on zero accumulators joining two whole sides' entries into one tuple (`_entries_joined`), handed them as
+    every route hands them (`axes.entries`), where a launch's outputs of no depth handed the arrays; or a
+    declared hook beside an ordinary side of a dimension of one (`[rows, 1]` on `('rows', None)`), bound as
+    declared on a B200's launch, interpreted, that dimension given back as one (`locality._ones_restored`),
+    where its broadcast refused the whole side. Each exactly the plain program's, its gradients too."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    scaled = case == "beside a side of a dimension of one"
+    x, w, sides, cotangent = _interpolation_drawn(17973, depth=0 if case == "no depth" else 64, scaled=scaled)
+    fn = _scaled_interpolated if scaled else _interpolated
+    axes_of = (("whole", "columns"), ("whole", "rows"), ("whole", "rows"),
+               *((("rows", None),) if scaled else ()), ("rows", "columns"), ("rows", "columns"))
+
+    def dew(*operands, fn=fn, axes_of=axes_of):
+        hook = Hook(ColumnLocal(fn, rows_local=True), tuple(map(Side, operands, axes_of)))
+        return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    want = _interpolation_pulled(_interpolation_plain(x, w, fn), sides, cotangent)
+    if case == "its tables split on a mesh axis":
+        mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
+        with jax.set_mesh(mesh), generation.assumed("sm100"), generation.chosen(grouped_matmul="xla"):
+            split = jax.device_put(sides[0], NamedSharding(mesh, PartitionSpec("fsdp", None)))
+            got = _interpolation_pulled(jax.jit(dew), (split, *sides[1:]), cotangent)
+    elif case == "no depth":
+        # XLA's program (a call of no depth launches no tile, `grouped_matmul`'s `extents`), and a launch's
+        # own outputs of no depth (`mosaic_gpu._no_depth_outputs`): its hook's on zero accumulators, the
+        # tables' six entries and the shares' two (their rows as many as the columns) joined.
+        joined, joined_axes = (sides[0], sides[2]), (("whole", "columns"), ("whole", "columns"))
+        joined_dew = functools.partial(dew, fn=_entries_joined, axes_of=joined_axes)
+
+        def joined_plain(tables, more):
+            zeros = jnp.zeros((x.shape[0], w.shape[1]), jnp.float32)
+            return _entries_joined(zeros, tuple(tables), tuple(more))
+
+        want = _interpolation_pulled(joined_plain, joined, cotangent)
+        with generation.assumed("sm100"):
+            got = _interpolation_pulled(joined_dew, joined, cotangent)
+            launched = mosaic_gpu.gmm(
+                x, w[None], jnp.asarray([x.shape[0]], jnp.int32), tiles=tiling.Tiles(128, 128, 64, 2, 1,
+                                                                                    family="tcgen05"),
+                transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=148, dense=True, interpret=True,
+                epilogue=_entries_joined, epilogue_operands=joined, epilogue_axes=joined_axes)
+        np.testing.assert_array_equal(np.asarray(launched), np.asarray(want[0]))
+    else:
+        with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+            got = _interpolation_pulled(dew, sides, cotangent)
+    for found, expected in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))

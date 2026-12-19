@@ -711,9 +711,9 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
     chosen, `epilogue_restriction`, keeping that route's exact pins), each its whole program's restriction
     to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
-    from dew.nn.kernels.templates.axes import run_of
+    from dew.nn.kernels.templates.axes import is_whole, run_of
 
-    from .hooks import ColumnLocal, column_local
+    from .hooks import ColumnLocal, column_local, local_unit
     from .quantized import forms_of
 
     gather = ba.get('gather')
@@ -732,6 +732,15 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if any(run_of(axis) is not None for side_axes in named for axis in side_axes):
             raise ValueError("an epilogue reading each run of a side (`axes.RUNS`) declares each row and "
                              "run of columns of its output its own (`wide.Narrowed`)")
+        if any(is_whole(axis) for side_axes in named for axis in side_axes):
+            if _declared_local(hook):
+                # Beside a side held whole, which no restriction takes, a declared hook's other sides'
+                # dimensions of one restored as dimensions of one, never across the tile's rows (row
+                # 15229), its whole sides' entries as they are.
+                return ColumnLocal(functools.partial(_ones_restored, hook, restored, accumulators),
+                                   rows_local=True, unit=local_unit(hook) or 1)
+            raise ValueError("an epilogue reading a side held whole (`axes.WHOLE_AXIS`) declares each row "
+                             "and column of its output its own (`hooks.ColumnLocal(rows_local=True)`)")
         axes: list[tuple] = [(0, 1)] * accumulators
         inputs = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
         # Rows in column ranges (`Hooks.ranges`): the prologue's first sides its rows' further ranges, each
@@ -799,6 +808,15 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
         if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
+
+
+def _ones_restored(hook, positions: tuple, tiles: int, *arguments):
+    """`hook` on its first `tiles` arguments and its side tiles after them, each ordinary side's dimensions
+    of one back at its `positions` as dimensions of one (`bound`'s declared hook beside a side held whole),
+    a side held whole the tuple of its entries as it is."""
+    sides = tuple(side if not where or isinstance(side, tuple) else jnp.expand_dims(side, where)
+                  for side, where in zip(arguments[tiles:], positions, strict=True))
+    return hook(*arguments[:tiles], *sides)
 
 
 def _alike(first, other) -> bool:

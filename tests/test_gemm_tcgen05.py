@@ -1141,6 +1141,39 @@ def _adapted_shift(sources: int, *, named: bool = True):
                      *(bf16((tokens, width)),) * sources)
 
 
+def _packed_shift(sources: int, knots: int = 3):
+    """An adapted anchored read's shift at `_adapted_shift`'s shapes, its bias term each row's interpolation
+    of its knots' packed tables (`[knots * sources, width]` fp32 on `('whole', 'columns')`, its knot weights
+    and its sources' shares `[knots, tokens]` and `[sources, tokens]` on `('whole', 'rows')`, each held whole
+    beside its tile, `axes.WHOLE_AXIS`) computed in fp32 in the epilogue of the low-rank product the tensor
+    cores sum (row 17943), its `sources` sources and its state read beside it."""
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    tokens, width, depth = 8192, 2048, 96
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+
+    def mixed(acc, state, tables, weights, shares, *values):
+        out = state.astype(jnp.float32) + acc
+        for source, value in enumerate(values):
+            bias = sum(weight[:, None] * tables[knot * sources + source][None, :]
+                       for knot, weight in enumerate(weights))
+            out = out + shares[source][:, None] * (1.0 + bias) * value.astype(jnp.float32)
+        return out.astype(jnp.bfloat16)
+
+    def shifted(low, matrix, state, tables, weights, shares, *values):
+        hook = Hook(ColumnLocal(mixed, rows_local=True), (
+            Side(state, ("rows", "columns")), Side(tables, ("whole", "columns")),
+            Side(weights, ("whole", "rows")), Side(shares, ("whole", "rows")),
+            *(Side(value, ("rows", "columns")) for value in values)))
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(low, matrix, None, epilogue=hook, out_dtype=jnp.bfloat16)
+
+    return shifted, (bf16((tokens, depth)), bf16((depth, width)), bf16((tokens, width)),
+                     f32((knots * sources, width)), f32((knots, tokens)), f32((sources, tokens)),
+                     *(bf16((tokens, width)),) * sources)
+
+
 def _combined_pulled():
     """A mixture's down projection of a SwiGLU its prologue (`activations.gated_hook`, the up its side) at a
     B300 step's shapes (4096 tokens of 8 routes over 32 experts, 512 to 2048), its rows weighed and summed
@@ -1412,6 +1445,8 @@ COMPILED = {
     "a kernel gradient's ragged read-out, B300": ("sm103", _ragged_gradient),
     "a product's ragged read-out of its chunked sides, B300": ("sm103", _ragged_product),
     "adapted read's shift of six sources, B300": ("sm103", lambda: _adapted_shift(6)),
+    "adapted read's shift of six sources, its knots' tables held whole, B300": ("sm103",
+                                                                               lambda: _packed_shift(6)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_stagings` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail`; delayed NVFP4 up
@@ -1428,7 +1463,8 @@ through its gated pullback's two sides, staged a chunk at a time (row 16796); De
 product, each window's partial scaled by its fp32 scales as its epilogue promotes it, which loads them itself
 as its plan does (row 17541; at seventeen windows too, its last load the rest), and its kernel gradient's, a
 window a group's step (row 17619), and an FP8 product summed exactly a window at a time on tcgen05's rings (a
-pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
+pair's product sums none exactly, `mosaic_gpu.pair_refuses`); an adapted read's bias term from its knots'
+packed tables held whole beside its tile (`axes.WHOLE_AXIS`, row 17943)."""
 
 
 def test_a_b200s_gated_mlp_pullback_named_apart_interprets_as_its_products_do_on_a_cpu():
