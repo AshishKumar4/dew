@@ -96,8 +96,9 @@ def _placement(operand) -> jax.sharding.PartitionSpec | None:
     cotangent placed back so, `_per_shard`); None where no Explicit axis types it (an Auto mesh's, which the
     partitioner places)."""
     sharding = jax.typeof(operand).sharding
-    mesh = getattr(sharding, "mesh", None)
-    return None if mesh is None or not mesh.explicit_axes else sharding.spec
+    if not isinstance(sharding, jax.sharding.NamedSharding) or not sharding.mesh.explicit_axes:
+        return None
+    return sharding.spec
 
 
 def _arithmetic(up, streams, d_read, other) -> tuple[jax.Array, jax.Array]:
