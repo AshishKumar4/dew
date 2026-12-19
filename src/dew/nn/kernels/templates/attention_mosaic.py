@@ -1412,12 +1412,12 @@ class MosaicForward(_Mainloop[Tiles]):
                                 if self.form == "spans" and start is not None else 0, bits=bits is not None,
                                 merged=initial is not None and residuals is not Kept.SPLIT,
                                 started=initial is not None and residuals is Kept.SPLIT,
-                                dropped=drop is not None,
+                                dropped=drop is not None, reduced=spec.reduces_exponent,
                                 weight_parts=2 if drop is not None and value.dtype == jnp.float16 else 1,
                                 scaled_products=scaled_drop(computed, drop, initial),
                                 prologue=(None if self.query_mod is None else (
                                     self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths,
-                                    self.query_trig)),
+                                    self.query_trig)), accurate=spec.accurate,
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
                                 out_dtype=self.out_dtype, output=self._output, ids=ids)
 
