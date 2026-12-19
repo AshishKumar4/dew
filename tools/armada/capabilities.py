@@ -7,6 +7,7 @@ Standard library only so both Dew workflows and `dew-ops` supervisors can load t
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 CAPABILITIES_PATH = "tools/armada/capabilities.json"
@@ -45,3 +46,9 @@ def gang_rust_ready(repo: Path, sha: str) -> bool:
     if type(val) is not int or val < 0:
         raise ValueError(f"gang_rust_ready must be a non-negative integer, got {val!r}")
     return val == 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4 or sys.argv[1] != "gang-rust-ready":
+        raise SystemExit("usage: capabilities.py gang-rust-ready <repo> <sha>")
+    print("true" if gang_rust_ready(Path(sys.argv[2]), sys.argv[3]) else "false")

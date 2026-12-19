@@ -708,18 +708,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ready=$(python3 - <<'PY'
-          import importlib.util, os
-          from pathlib import Path
-          spec = importlib.util.spec_from_file_location(
-              "armada_capabilities", Path(".gha-workflow-tools/tools/armada/capabilities.py")
-          )
-          assert spec is not None and spec.loader is not None
-          mod = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(mod)
-          print("true" if mod.gang_rust_ready(Path.cwd().resolve(), os.environ["INPUT_SHA"]) else "false")
-          PY
-          )
+          ready=$(python3 -I -S .gha-workflow-tools/tools/armada/capabilities.py gang-rust-ready "$PWD" "$INPUT_SHA")
           rm -rf .gha-workflow-tools
           echo "direct_ready=$ready" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@v6

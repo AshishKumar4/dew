@@ -320,9 +320,17 @@ def _assert_shards_plan_handoff(
     )
     assert cap_co_idx < cap_step_idx < install_idx
     orig_toolchain = (
-        'echo "cargo ran" >> "$CARGO_LOG"\n'
+        'echo "${CARGO_TAG:-cargo ran}" >> "$CARGO_LOG"\n'
         'mkdir -p "$CARGO_TARGET_DIR/release"\n'
-        f'cp {str(real_so)!r} "$CARGO_TARGET_DIR/release/lib_rime.so"\n'
+        'if [ "${BAD_ELF:-0}" = "1" ]; then\n'
+        '  echo bad-elf > "$CARGO_TARGET_DIR/release/lib_rime.so"\n'
+        'else\n'
+        f'  cp {str(real_so)!r} "$CARGO_TARGET_DIR/release/lib_rime.so"\n'
+        'fi\n'
+        'if [ -n "${FAIL_AFTER_DEST:-}" ]; then\n'
+        '  cp "$CARGO_TARGET_DIR/release/lib_rime.so" "$FAIL_AFTER_DEST"\n'
+        '  exit 1\n'
+        'fi\n'
     )
     repo = tmp_path / "handoff-repo"
     laid(repo, {
@@ -377,35 +385,30 @@ def _assert_shards_plan_handoff(
     # Row 17994: only the proven-bad keyed entry was invalidated; unrelated cache entries stay intact.
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
-    # Same-key 0-byte warm entry overwritten by a fresh bad build must NOT trigger a second compile
+    # Same-key 0-byte warm entry overwritten by a fresh bad build (keeping `tools/rust_toolchain.sh`
+    # untouched so the extension key stays strictly `real_key`) must NOT trigger a second compile
     # (exact pre-build SHA-256 differs from post-build output; row 17994), and unrelated cache stays intact.
     bad_out, bad_tmp = tmp_path / "plan-gh-out-bad", tmp_path / "runner-tmp-bad"
     bad_out.write_text("")
     bad_tmp.mkdir()
-    (repo / "tools/rust_toolchain.sh").write_text(
-        'echo "bad build" >> "$CARGO_LOG"\n'
-        'mkdir -p "$CARGO_TARGET_DIR/release" && echo bad-elf > "$CARGO_TARGET_DIR/release/lib_rime.so"\n',
-    )
     (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").write_bytes(b"")
     cargo_log.write_text("")
     bad_plan = subprocess.run(
         ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
-        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out)},
+        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
+             "BAD_ELF": "1", "CARGO_TAG": "bad build"},
     )
     assert bad_plan.returncode != 0 and bad_out.read_text() == ""
     assert cargo_log.read_text().splitlines() == ["bad build"]
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
     # A producer exit failure (even after writing a valid `src/_rime.abi3.so`) must abort immediately.
-    (repo / "tools/rust_toolchain.sh").write_text(
-        orig_toolchain
-        + f'cp "$CARGO_TARGET_DIR/release/lib_rime.so" {str(repo / "src/_rime.abi3.so")!r}\nexit 1\n',
-    )
+    (plan_home / ".cache/dew/rust-artifacts" / real_key / "_rime.abi3.so").unlink()
     bad_prod = subprocess.run(
         ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
-        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out)},
+        env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
+             "FAIL_AFTER_DEST": str(repo / "src/_rime.abi3.so")},
     )
     assert bad_prod.returncode != 0 and bad_out.read_text() == ""
-    (repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
     return repo, runner_tmp, cargo_log, plan_env, plan_script, orig_toolchain, real_key
 
 
@@ -414,11 +417,17 @@ def _resolve_rust_cap(cap_script: str, target_repo: Path, sha: str, base_env: di
     tools_dir = target_repo / ".gha-workflow-tools/tools/armada"
     tools_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy(TOOL.parent / "armada/capabilities.py", tools_dir / "capabilities.py")
+    # Candidate CWD shadow (`json.py`) must be ignored by `python3 -I -S` (row 17995).
+    shadow = target_repo / "json.py"
+    shadow.write_text("raise RuntimeError('candidate CWD json.py imported')\n")
     out_file.write_text("")
-    subprocess.run(
-        ["bash", "-c", cap_script], cwd=target_repo, check=True,
-        env={**base_env, "INPUT_SHA": sha, "GITHUB_OUTPUT": str(out_file)},
-    )
+    try:
+        subprocess.run(
+            ["bash", "-c", cap_script], cwd=target_repo, check=True,
+            env={**base_env, "INPUT_SHA": sha, "GITHUB_OUTPUT": str(out_file)},
+        )
+    finally:
+        shadow.unlink(missing_ok=True)
     assert not (target_repo / ".gha-workflow-tools").exists()
     line = out_file.read_text().strip()
     assert line.startswith("direct_ready="), line
