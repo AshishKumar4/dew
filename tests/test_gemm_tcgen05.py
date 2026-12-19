@@ -778,7 +778,9 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
     finds the products done, whether its copies were issued before them (the one-CTA tile's, staged whole:
     wave 26 measured it 327 us against 329 us copied as it finished) or after. At one turn, where its next
     products wait on its finish, the one-CTA tile's copies run under them, priced none, but on a balanced
-    tail's tiles several programs walk, each program combining one (row 17645)."""
+    tail's tiles several programs walk, as many as the busiest program's range reaches, each of which it may
+    combine, arriving last (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the middle one both;
+    row 17645)."""
     from dew.nn.kernels.templates import tail
     from dew.nn.kernels.templates.gemm import pricing
 
@@ -812,7 +814,44 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
                                                  tail=tail.Tail(waves=1, iterations=8, partitions=partitions,
                                                                 steps=4))
                  for partitions in (2, 3)}
-    assert waits[2][1] == 0 and waits[3][1] == 1 and waits[3][0] >= fixed, waits
+    assert waits[2][1] == 0 and waits[3][1] == 2 and waits[3][0] >= fixed, waits
+
+
+def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait_hides():
+    """A B300's kernel gradient over 1024 tokens of 2048 into 8192 storing a momentum's update
+    (`test_gemm_template._momentum`: its fp32 tile, two column vectors and a row vector beside each tile) at
+    its derived tile at one accumulator turn, where its side tiles' copies run under its products, priced no
+    wait (`pricing.side_awaits`): its quote still more than the bare gradient's at that tile, the sides'
+    bytes read whatever hides their latency (`MosaicTgmm._priced`'s `stored`; row 17645)."""
+    from test_gemm_template import _momentum
+
+    from dew.nn.kernels.templates.gemm import hooks
+
+    tokens, depth, width = 1024, 2048, 8192
+    f32, bf16 = jnp.float32, jnp.bfloat16
+
+    def gradient(x, dy, *sides):
+        epilogue = None if not sides else Hook(hooks.ColumnLocal(_momentum), tuple(
+            Side(side, side_axes) for side, side_axes in zip(sides, (
+                ("groups", "rows", "columns"), ("columns",), ("columns",), ("rows",)), strict=True)))
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm_t(x, dy, None, out_dtype=f32, epilogue=epilogue)
+
+    operands = (jax.ShapeDtypeStruct((tokens, depth), bf16), jax.ShapeDtypeStruct((tokens, width), bf16))
+    sides = (jax.ShapeDtypeStruct((1, depth, width), f32), *(jax.ShapeDtypeStruct((width,), f32),) * 2,
+             jax.ShapeDtypeStruct((depth,), f32))
+    with generation.assumed("sm103"):
+        target = generation.gpu_target()
+        walks = []
+        for each in (sides, ()):
+            with tuning.seen() as seen:
+                jax.eval_shape(gradient, *operands, *each)
+            (op, ba), = [(call.op, call.arguments) for call in seen
+                         if isinstance(call.op, grouped_matmul.MosaicTgmm)]
+            tile = walks[0][1] if walks else dataclasses.replace(op.derived(ba, target), turns=1)
+            walks.append((op._priced(ba, tile, target), tile))
+    (updated, _), (bare, _) = walks
+    assert updated.awaited == 0 and updated.seconds(1) > bare.seconds(1), (updated, bare)
 
 
 def _adapted_shift(sources: int, *, named: bool = True):

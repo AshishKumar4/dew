@@ -350,9 +350,12 @@ class MosaicTgmm(_Mosaic):
         """The walk `tile` runs the call in (`pricing.tgmm_walk`), split or not, priced (`Walk.priced`): the
         call as a launch at `tile` runs it (`_aligned`), its depth and width padded to whole tiles (a 100-wide
         gradient's 128 columns), its output stored at the call's own dtype, a split's fp32 partials priced by
-        their passes (`SplitWalk.passes`), its balanced tail's saving the call's own (`_tail`), and each
-        tile's wait on its epilogue's side tiles, staged whole a share a tile (`mosaic_tgmm._side_tiles`),
-        where its family copies them as it finishes (`pricing.side_awaits`)."""
+        their passes (`SplitWalk.passes`), its balanced tail's saving the call's own (`_tail`); its epilogue's
+        side operands' bytes an output element beside it (a momentum's fp32 tile, a column's vectors: read
+        whatever hides their latency), and each tile's wait on them, staged whole a share a tile
+        (`mosaic_tgmm._side_tiles`), where its family copies them as it finishes (`pricing.side_awaits`)."""
+        from dew._rime import facts as cost
+
         from .templates.gemm import mosaic_gpu, pricing
 
         tail = self._planned_tail(ba, tile, target)
@@ -375,7 +378,8 @@ class MosaicTgmm(_Mosaic):
         part = (tile.share, pricing.tile_columns(tile, family))
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
-                           stored=jnp.dtype(ba.arguments['out_dtype']).itemsize,
+                           stored=jnp.dtype(ba.arguments['out_dtype']).itemsize + cost.stored(
+                               *ba.arguments.get('epilogue_operands', ())) / max(groups * depth * width, 1),
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target),

@@ -8,6 +8,7 @@ import contextlib
 import dataclasses
 import fractions
 import functools
+import itertools
 import math
 import operator
 from collections.abc import Callable
@@ -275,8 +276,8 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
     done, its copies' wait its own still (a B300's gated read at a one-CTA 128 x 64 tile, its sides copied
     so: 327 us against 329 us copied as it finished, wave 26). At one turn its next products wait on its
     finish, its copies under them: none, but on the tiles of its balanced `tail` that several programs walk,
-    which the one combining them loads as it finishes, one each a program at most as its partitions spread
-    them. None where the target measures no copy (row 17645)."""
+    which whichever arrives last loads as it combines them: as many as the busiest program's range reaches
+    (`_shared_reached`). None where the target measures no copy (row 17645)."""
     from dew.nn.kernels.templates.gemm import allocations
 
     if not sides or target.copy_latency is None:
@@ -288,11 +289,18 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
     seconds = -(-part[1] // staged) * (fixed + per_byte * moved)
     if turns > 1 or not allocations.copied_early(family, whole=staged >= part[1]):
         return seconds, None
-    if tail is None:
-        return 0.0, None
-    # A tail tile several programs walk: one an interior bound of their ranges falls within, off its edges.
-    shared = {int(bound) // tail.steps for bound in tail.bounds()[1:-1] if bound % tail.steps}
-    return seconds, -(-len(shared) // tail.partitions)
+    return (0.0, None) if tail is None else (seconds, _shared_reached(tail))
+
+
+def _shared_reached(tail: tail_of.Tail) -> int:
+    """The most tail tiles several programs walk that one program's range reaches (`tail.Tail.bounds`), each
+    of which it may combine, arriving last: a tile several walk is one an interior bound of the ranges falls
+    within, off its edges (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the middle one
+    reaches both)."""
+    bounds = [int(bound) for bound in tail.bounds()]
+    shared = {bound // tail.steps for bound in bounds[1:-1] if bound % tail.steps}
+    return max((len(shared & set(range(lo // tail.steps, -(-hi // tail.steps))))
+                for lo, hi in itertools.pairwise(bounds) if hi > lo), default=0)
 
 
 class Decoded(NamedTuple):

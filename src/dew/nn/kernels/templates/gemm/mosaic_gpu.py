@@ -508,20 +508,21 @@ class _SideAwaits:
     family's walk traces a consumer's tile's finish right after its issue (`persistent.consumed`), so the
     await a finish takes is its own tile's."""
 
-    def __init__(self, family: mosaic.Family, sides: tuple, columns: int, read: int | None, *, tailed: bool,
-                 at: Callable[[tuple, jax.Array | int], tuple[dict, jax.Array | int]]):
+    def __init__(self, family: mosaic.Family, sides: tuple, columns: int, read: int | None, *,
+                 at: Callable[[tuple, jax.Array | int], tuple[dict, jax.Array | int]],
+                 walkers: Callable[[tuple], tuple[jax.Array, jax.Array]] | None = None):
         staged = side_columns(family, columns, read, tuple(side_axes for _, side_axes, _, _ in sides))
         early = bool(sides) and copied_early(family, whole=staged >= columns)
-        self.family, self.sides, self.early, self.tailed, self.at = family, sides, early, tailed, at
+        self.family, self.sides, self.early, self.at, self.walkers = family, sides, early, at, walkers
         self.waits: list = []
 
     def owned(self, tile: tuple) -> tuple[jax.Array | bool, jax.Array | bool]:
         """Whether `tile` one program walks, and whether several do (no `not`: a warp's lowering takes
-        none): a tailed walk's tile from its walkers (`tail.Tail.segment`'s first and exclusive end, a `gmm`
-        tile's fifth entry), any other tile its program's alone."""
-        if not self.tailed:
+        none), from its walkers where its walk states them (`walkers`: a balanced tail's,
+        `tail.Tail.segment`'s first and exclusive end); a tile of a walk stating none its program's alone."""
+        if self.walkers is None:
             return True, False
-        first, gathered = tile[4][:2]
+        first, gathered = self.walkers(tile)
         return gathered - first == 1, gathered - first > 1
 
     def issue(self, walk, wg, tile: tuple, *, active: bool) -> None:
@@ -554,9 +555,10 @@ class _SideAwaits:
 def _gmm_side_awaits(family: mosaic.Family, sides: tuple, tiles: Tiles, part: tuple, read: int | None, g: int,
                      *, tailed: bool) -> _SideAwaits:
     """A `gmm` walk's epilogue side tiles' copies (`_SideAwaits`), each at a consumer's share of its tile
-    (`_side_origins`)."""
-    return _SideAwaits(family, sides, part[1], read, tailed=tailed, at=lambda tile, wg: _side_origins(
-        tile, part=part, share_row=tiles.share_row(wg), g=g))
+    (`_side_origins`), a balanced tail's tile's walkers its fifth entry's first two (`tail.Tail.segment`)."""
+    return _SideAwaits(family, sides, part[1], read, at=lambda tile, wg: _side_origins(
+        tile, part=part, share_row=tiles.share_row(wg), g=g),
+        walkers=(lambda tile: tile[4][:2]) if tailed else None)
 
 
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',

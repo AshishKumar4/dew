@@ -668,7 +668,7 @@ def _tgmm_finishing(family: mosaic.Family, tiles: Tiles, sides: tuple, *, partia
     gmems, smems, barriers = sides
     read = partials is None and beside is None
     awaits = _SideAwaits(family, tuple(zip(gmems, epilogue[1], smems, barriers, strict=True)) if read else (),
-                         tile_columns(tiles, family), None, tailed=False,
+                         tile_columns(tiles, family), None,
                          at=lambda tile, wg: _tgmm_side_origins(tile, wg, tiles, family))
 
     def finish(wg, tile: tuple, summed, store, *, active) -> None:
