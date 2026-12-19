@@ -932,6 +932,12 @@ class CausalSelfAttention(nn.Module):
     @nn.compact
     def __call__(self, x, call: MixerCall = PLAIN_CALL, train: bool = False):
         decode, kv_store, attention_metadata = call.decode, call.kv_store, call.metadata
+        if self.qsa is not None and (unread := call.given(QSA_UNREAD)):
+            # A QSA layer reads no pairwise mask or key runs (`QSA_UNREAD`), refused however it is built or
+            # called (alone, or by its block, which refuses what `QSASelfAttention.reads` leaves out), where
+            # called alone it ran a pairwise mask as its keys' validity within its documents.
+            raise ValueError(f"{self.name}: {type(self).__name__} does not read the call's "
+                             f"{', '.join(unread)}, and would run it as if unset")
         # Wide logits are the reference attention's (`MixerContext.wide_logits`), which a cached call's and a
         # local layer's kernels are not.
         self.ctx.refuse("attention", {"wide_logits": self.ctx.wide_logits and (
@@ -2172,13 +2178,18 @@ class AttentionMixer(MixerBase):
 
 
 
+QSA_UNREAD = frozenset({"pairwise_mask", "key_runs"})
+"""The call's fields a QSA layer reads not (`QSASelfAttention.reads`): either may hide a key from one query
+that sees the keys after it from another, where every query that sees a key counts it at one rank."""
+
+
 class QSASelfAttention(CausalSelfAttention):
     """`CausalSelfAttention` under QSA (`qsa`), which reads no pairwise mask or key runs: either may hide a
     key from one query that sees the keys after it from another, where every query that sees a key counts it
     at one rank (`qsa_selection`). Its keys' validity (`attention_key_valid`) hides a key from every query
     alike, which its windows pool past (`qsa_bits`; a cached call's `_seen`)."""
 
-    reads: ClassVar[frozenset[str]] = CausalSelfAttention.reads - {"pairwise_mask", "key_runs"}
+    reads: ClassVar[frozenset[str]] = CausalSelfAttention.reads - QSA_UNREAD
 
 
 @dataclasses.dataclass(frozen=True)
