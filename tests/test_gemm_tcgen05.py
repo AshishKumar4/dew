@@ -845,9 +845,9 @@ pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
 def test_a_b300s_gated_read_derives_two_programs_to_issue_its_read_out():
     """A B300 gated site's read as a step lowers it (`dew.jit`: its up projection of 32768 rows of a rank of
     256 into four streams of 2048, the streams' gated mean narrowed into the product's epilogue,
-    `joined.mapped_with`) derives two programs a multiprocessor: its epilogue's work priced as its consumers
-    issue it beside their products (`pricing.finished`, tensor memory's reads a chunk at a time), which one
-    consumer warp a scheduler issued at under half its device rate and two programs at twice that, where its
+    `joined.mapped_with`) derives two programs a multiprocessor: its epilogue's work priced as the consumers
+    a wave holds issue it (`pricing.SplitWalk.finished`, tensor memory's reads a chunk at a time), which one
+    consumer warp a scheduler issued at a third of its device rate and two programs at twice that, where its
     price at the device's rates beside its store ranked one program alike (row 17760)."""
     from flax import linen
 

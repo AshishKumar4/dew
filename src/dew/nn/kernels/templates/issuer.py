@@ -349,8 +349,9 @@ class Issuer[Accumulator](abc.ABC):
 
     read_out_issue: float = 1.0
     """The cycles a consumer warp waits between its epilogue's issues as it reads its tile out (`pricing.
-    finished`): one where each scheduler issues the epilogue's work every cycle, as its device's rates price
-    it, its values in registers as the products leave them; more where each chunk waits on its own read."""
+    SplitWalk.finished`): one where each scheduler issues the epilogue's work every cycle, as its device's
+    rates price it, its values in registers as the products leave them; more where each chunk waits on its
+    own read."""
 
     products_overlap: bool
     """Whether a warpgroup's products run asynchronously, an issued product's accumulator held while the

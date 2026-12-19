@@ -35,7 +35,6 @@ from dew.nn.kernels.templates.gemm.pricing import (
     entry_floor,
     epilogue_registers,
     family_of,
-    finished,
     step_seconds,
     tile_columns,
     tile_rows,
@@ -497,7 +496,7 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
     rates = unit_cost.rates(target, device=True)
     operations = FINISH_OPERATIONS + BEST_OPERATIONS * best
     finishing = (0.0 if rates.cuda is None or rates.special is None
-                 else finished(m * v * max(operations / rates.cuda, 1 / rates.special), tiles, family))
+                 else m * v * max(operations / rates.cuda, 1 / rates.special))
     walk = tiled_walk(tiles, family, walked, -(-k // tiles.block_k)).priced(
         operand_bytes=k * (m + v) * itemsize, held=m, width=v, stored=itemsize if logits else 0.0,
         uniform_depth=True, itemsizes=(itemsize, itemsize), multiprocessors=target.multiprocessors or 1,
