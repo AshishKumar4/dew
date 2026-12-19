@@ -17,7 +17,7 @@ from reference_error import assert_as_exact
 
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates import product, refusals, rings
-from dew.nn.kernels.templates.gemm import Gather, mosaic_gpu, mosaic_tgmm, pricing, tiling
+from dew.nn.kernels.templates.gemm import Gather, mosaic_gpu, mosaic_tgmm, pricing, row_tiles, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 SEEDS = 8
@@ -625,6 +625,58 @@ def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_i
         walks = {each: op._walk_seconds(launch.arguments, each, target) for each in (tile, pair)}
     assert (tile.family, tile.cluster) == ("tcgen05", 1), tile
     assert walks[tile] < walks[pair], walks
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles(generation_name):
+    """A scattered down projection (2048 to 2048) whose group sizes the call states (known on the host) is
+    priced by the tiles its table routes them (`row_tiles.stated_tiles`) and the matrices of its routed
+    groups alone, where both priced the call's rows split evenly over every group (row 17884): 128 experts'
+    40960 rows even (320 each) and skewed onto 32 full experts of 1280, the rest empty, price apart, the
+    derivation taking one CTA's tile for the even call and the pair's for the skewed one's full groups; one
+    row moved from the first full expert to the last starts each group after the first a row before a
+    multiple of 1280, so its table's tiles start 8 rows before it, and its routed tiles are its table's (191
+    of the pair's 256 rows to the aligned call's 160); and 8192 rows in 32 groups of 256 read the same
+    operand bytes in a 128-expert bank as in a 32-expert one."""
+    bf16, depth, width, row_tile = jnp.bfloat16, 2048, 2048, 256
+    full, empty = np.full(32, 1280, np.int32), np.zeros(96, np.int32)
+    moved = full.copy()
+    moved[[0, -1]] += np.asarray([-1, 1], np.int32)
+    cells = {"even": np.full(128, 320, np.int32), "skewed": np.concatenate([full, empty]),
+             "moved": np.concatenate([moved, empty]),
+             "few of many": np.concatenate([np.full(32, 256, np.int32), empty]),
+             "few of few": np.full(32, 256, np.int32)}
+    pair = tiling.Tiles(128, 128, 64, 6, 4, cluster=2, family="tcgen05.pair")
+    taken, seconds, priced = {}, {}, {}
+    for name, counts in cells.items():
+        def down(x, w, slots, counts=counts):
+            return gemm.gemm(x, w, counts, out_dtype=bf16, scatter=slots)
+
+        rows = int(counts.sum())
+        shapes = (jax.ShapeDtypeStruct((rows, depth), bf16),
+                  jax.ShapeDtypeStruct((counts.shape[0], depth, width), bf16),
+                  jax.ShapeDtypeStruct((rows,), jnp.int32))
+        with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+              tuning.seen() as launches):
+            target = generation.gpu_target()
+            jax.eval_shape(down, *shapes)
+            [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+            tile, op = launch.config, launch.op
+            assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
+            taken[name], seconds[name] = tile, op._walk_seconds(launch.arguments, pair, target)
+            priced[name] = op._priced(launch.arguments, pair, target)
+    assert seconds["skewed"] != seconds["even"], seconds
+    assert (taken["even"].family, taken["skewed"].family) == ("tcgen05", "tcgen05.pair"), taken
+
+    def table_tiles(counts) -> int:
+        group, _, start, end, _ = row_tiles.grouped_table(counts, int(counts.sum()), row_tile, None).T
+        return int(np.count_nonzero((group < counts.shape[0]) & (end > start)))
+
+    walks = {name: walk for name, walk in priced.items() if walk is not None}
+    assert set(walks) == set(cells), priced
+    tiles = {name: table_tiles(cells[name]) for name in ("moved", "skewed")}
+    assert walks["moved"].output * tiles["skewed"] == walks["skewed"].output * tiles["moved"], (walks, tiles)
+    assert walks["few of many"].operand_bytes == walks["few of few"].operand_bytes, walks
 
 
 def _moe_decode(tokens: int) -> tuple:
