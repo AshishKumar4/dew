@@ -1089,6 +1089,21 @@ def _blockwise_scaled(depth: int = 7168):
                      jax.ShapeDtypeStruct((groups, depth // 128, width // 128), jnp.float32))
 
 
+def _ragged_gradient():
+    """A dense kernel gradient (1024 rows of 256 into 320, a narrow projection's: five 64-column swizzle rows)
+    at one CTA's 128 x 160 tile, its sums promoted a window at a time at the suite's highest precision
+    (`Tcgen05Rings._promoted`) and read out 64, 64 and 32 columns at a time (`stores.column_spans`): a tile
+    no whole number of read-out chunks wide (row 17930: every chunk read 64 columns, past its 160)."""
+    tile = tiling.Tiles(128, 160, 64, 3, 4, family="tcgen05")
+
+    def gradient(x, dy):
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicTgmm: tile}):
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
+
+    return gradient, (jax.ShapeDtypeStruct((1024, 256), jnp.bfloat16),
+                      jax.ShapeDtypeStruct((1024, 320), jnp.bfloat16))
+
+
 def _blockwise_gradient():
     """DeepSeek-V3's blockwise FP8 routed kernel gradient (`gemm.blockwise_fp8_kernel_gradient`: fp32 scales
     of 128-row steps of each operand's rows) of 8192 routed rows over eight experts of whole 128-row steps,
@@ -1167,6 +1182,7 @@ COMPILED = {
     "blockwise fp8 kernel gradient windows, B200": ("sm100", _blockwise_gradient),
     "blockwise fp8 kernel gradient windows, B300": ("sm103", _blockwise_gradient),
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
+    "a kernel gradient's ragged read-out, B300": ("sm103", _ragged_gradient),
     "adapted read's shift of six sources, B300": ("sm103", lambda: _adapted_shift(6)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);

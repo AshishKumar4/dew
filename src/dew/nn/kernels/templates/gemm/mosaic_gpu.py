@@ -1517,7 +1517,7 @@ def _cleared(family: mosaic.Family, partials: tuple | None, wg, pair: int, gathe
         # (`moved_partials`), never a whole tile in a thread's registers.
         span = (family.chunk_columns(ref.shape[-1]) if family.tensor_columns(ref.shape[-1], 1)
                 else ref.shape[-1])
-        for column in range(0, ref.shape[-1], span):
+        for column, span in stores.column_spans(ref.shape[-1], span):
             plgpu.store(ref.at[:, pl.ds(column, span)], family.as_tile(family.zeros((ref.shape[0], span))),
                         optimized=False)
 
