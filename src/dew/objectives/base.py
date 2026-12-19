@@ -1274,12 +1274,9 @@ class Objective(ABC, Generic[Loss, Effects]):
                                                                    *vars(klass).get("executed", ())))
 
     def training_record(self) -> dict[str, JSON]:
-        """What its loss computes beside its model, as a step records it (`Checkpoints.save`'s `training`),
-        which a direct resume holds a run to (`startup.computation_differs`; row 9020): each public setting
-        its trace key states by value that is a number, a string, a truth value, None or a sequence of them,
-        but those a resume may change (`resumed_freely`), and an objective it holds by its own record (row
-        17556: a distillation's student's). A setting of another kind, its modules and held trees among
-        them, which its model's record and its draw state, is left out: a record refuses by what it states."""
+        """What its loss computes beside its model (`Checkpoints.save`'s `training`, checked by
+        `startup.computation_differs`): each traced public JSON setting except `resumed_freely`, plus held
+        objectives' records; other values (modules, held trees) are omitted."""
         left = {*type(self)._untraced(), *type(self).resumed_freely(), *HELD}
         settings: dict[str, JSON] = {}
         for name, value in sorted(vars(self).items()):
@@ -1290,10 +1287,13 @@ class Objective(ABC, Generic[Loss, Effects]):
         return settings
 
     def resumed(self, training: JSON) -> Self:
-        """The objective a fit continuing a step of training record `training` runs, a copy where the record
-        states a computation left to its step (row 17612: a distillation teacher's recipe); else this."""
+        """The objective continuing a checkpoint of record `training`, or `self` when unchanged."""
         del training
         return self
+
+    def resumed_training(self, training: JSON) -> JSON:
+        """Canonical JSON binding replaying `resumed` across trainers and AOT (default: full record)."""
+        return training
 
     @classmethod
     def _untraced(cls) -> dict[str, str]:

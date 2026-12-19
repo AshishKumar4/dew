@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import json
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import jax
@@ -19,12 +21,75 @@ from dew.data.plan import PlanChanged, environment_changes
 from dew.distributed.placement import placed_shapes
 from dew.held_updates import input_held
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING
+from dew.objectives.base import Objective
 from dew.state import TrainState, started_fields
 from dew.training.startup import refuse_other_computation
 
 if TYPE_CHECKING:
     from dew.training._fit import FitRun, Start
     from dew.training.trainer import Trainer
+
+
+def reset_objective[L, E](trainer: Trainer[L, E]) -> None:
+    """Reset trainer, compiler, and phase passes to `stated_objective` with no checkpoint provenance."""
+    trainer._admitted_training = None
+    trainer.phase_passes.bound(trainer.stated_objective, trainer, trainer._compiler)
+
+
+def stamped[L, E](trainer: Trainer[L, E], state: TrainState) -> TrainState:
+    """Return `state` stamped with `trainer`'s admitted checkpoint provenance when present."""
+    if trainer._admitted_training is None:
+        return state
+    return dataclasses.replace(state, checkpoint_training=trainer._admitted_training)
+
+
+def bind_checkpoint_training[L, E](trainer: Trainer[L, E], training: JSON) -> None:
+    """Bind the resumed objective for `training` through the shared cache and record the objective's
+    canonical replayable resume binding (`Objective.resumed_training`), or None when unchanged."""
+    admitted = trainer.stated_objective.resumed(training)
+    if admitted is trainer.stated_objective:
+        reset_objective(trainer)
+        return
+    binding = trainer.stated_objective.resumed_training(training)
+    key = json.dumps(binding, sort_keys=True, separators=(",", ":"))
+    cached = trainer._resumed_objectives.get(key)
+    if cached is None:
+        cached = admitted if binding == training else trainer.stated_objective.resumed(json.loads(key))
+        trainer._resumed_objectives[key] = cached
+    trainer._admitted_training = key
+    trainer.phase_passes.bound(cached, trainer, trainer._compiler)
+
+
+def objective_for[L, E](trainer: Trainer[L, E], state: TrainState | None) -> Objective[L, E]:
+    """The objective for `state`: `stated_objective.resumed(...)` when `state` carries checkpoint
+    training provenance (across placements, trainers, or fresh processes), else `stated_objective`."""
+    if state is None or state.checkpoint_training is None:
+        return trainer.stated_objective
+    cached = trainer._resumed_objectives.get(state.checkpoint_training)
+    if cached is None:
+        cached = trainer.stated_objective.resumed(json.loads(state.checkpoint_training))
+        trainer._resumed_objectives[state.checkpoint_training] = cached
+    return cached
+
+
+@contextlib.contextmanager
+def with_state_objective[L, E](trainer: Trainer[L, E], state: TrainState) -> Iterator[None]:
+    """Scope `trainer`, `_compiler`, and `phase_passes` to `state`'s objective while preserving any active
+    fixed phase pass count."""
+    target = objective_for(trainer, state)
+    previous_base = trainer.phase_passes.base
+    if target is previous_base:
+        yield
+        return
+    previous_obj = trainer.objective
+    trainer.phase_passes.bound(target, trainer, trainer._compiler)
+    try:
+        with trainer.phase_passes.scoped(trainer, trainer._compiler):
+            yield
+    finally:
+        trainer.phase_passes.bound(previous_base, trainer, trainer._compiler)
+        if previous_obj is not previous_base:
+            trainer.objective = trainer._compiler.objective = previous_obj
 
 
 def admit_checkpoint[L, E](trainer: Trainer[L, E], resume: int, training: JSON = None) -> JSON:
@@ -36,7 +101,7 @@ def admit_checkpoint[L, E](trainer: Trainer[L, E], resume: int, training: JSON =
     if training is None:
         training = checkpoints.training(resume)
     refuse_other_computation(trainer, checkpoints, resume, training)
-    trainer.phase_passes.bound(trainer.stated_objective.resumed(training), trainer, trainer._compiler)
+    bind_checkpoint_training(trainer, training)
     if (wrote := checkpoints.environment(resume)) is not None:
         environment_changes(wrote)
     return training
