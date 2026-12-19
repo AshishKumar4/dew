@@ -1301,13 +1301,13 @@ def _streams_summed(first, second):
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize(("update", "gathered", "parted"), [
-    (_momentum, False, False), (_momentum_per_column, False, False), (_momentum, True, False),
-    (_momentum_per_row, False, True)],
+@pytest.mark.parametrize(("update", "gathered", "parted", "outside"), [
+    (_momentum, False, False, False), (_momentum_per_column, False, False, False),
+    (_momentum, True, False, False), (_momentum_per_row, False, True, False), (_momentum, False, False, True)],
     ids=["its momentum", "its momentum over its width", "its rows at a table",
-         "its momentum over its depth, two streams' rows"])
+         "its momentum over its depth, two streams' rows", "its operands placed outside the mesh's context"])
 def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_own_launch(update, gathered,
-                                                                                          parted):
+                                                                                          parted, outside):
     """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch in its Explicit mesh's
     context, its rows and cotangent whole on each of the mesh's two devices and the momentum its epilogue
     updates split by its columns (a column-parallel projection's: the columns independent, no sum across
@@ -1316,7 +1316,8 @@ def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_o
     update bound on the call's whole width first (`locality.epilogue_restriction`), so one reading its width
     reads 128 columns, not a device's 64, and one reading its depth the depth its prologue's ranges form
     (two streams of 128 side by side, `Parted`), not their 256; the rows' table, replicated, whole on each
-    device; bitwise the update of the gradient XLA sums."""
+    device; bitwise the update of the gradient XLA sums. Its operands placed by their shardings outside any
+    mesh's context, the map runs on the mesh the momentum's names (`sharding.typed_mesh`, row 17871)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     x, dy, momentum, decay, scale, rows, _ = _momentum_drawn(17833)
@@ -1328,7 +1329,7 @@ def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_o
     # Two streams side by side whose sum is the rows: the second the first's rows reversed less them.
     x = jnp.concatenate([x[::-1], (x - x[::-1])], axis=-1) if parted else x
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
-    with jax.set_mesh(mesh), generation.assumed("sm90"):
+    with contextlib.nullcontext() if outside else jax.set_mesh(mesh), generation.assumed("sm90"):
         momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
         whole = NamedSharding(mesh, PartitionSpec())
         x, dy = (jax.device_put(each, whole) for each in (x, dy))
