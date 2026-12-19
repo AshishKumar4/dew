@@ -889,6 +889,20 @@ def cell_columns(epilogue) -> int | None:
     return None if rule.cell is None else rule.unit
 
 
+def prologue_unit(prologue) -> int | None:
+    """The columns a launch's prologue as bound (`bound`) computes its own slices of in whole multiples of:
+    its maker's declared unit (`hooks.local_unit`), else the unit its whole program's restriction proves of a
+    cell (`proven`: a cast, a scale a column); None where neither holds (a prologue reading across its rows'
+    columns)."""
+    from .hooks import local_unit
+
+    declared = local_unit(prologue)
+    if declared is not None:
+        return declared
+    rule = _program(prologue)
+    return None if rule is None else proven(rule)
+
+
 def _restricts_whole(epilogue) -> bool:
     """Whether a grouped epilogue as bound (`bound`) computes each fragment of its output: a declared hook
     or a restriction with a cell (`RowProgram.cell`), a quantizer's by its activation's."""

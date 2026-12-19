@@ -41,7 +41,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
     PulledPrologue,
     column_local,
     launch_parts,
-    local_unit,
 )
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
@@ -272,17 +271,20 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
     held = [axis for split in splits.values() for axis in mesh_axes(split)]
     if not all(axis in mesh.axis_names and axis not in mesh.manual_axes for axis in held):
         return None
-    if splits['rows'] is not None and prologue is not None and not _prologue_follows(
-            prologue, lhs.shape[-1], math.prod(mesh.shape[axis] for axis in mesh_axes(splits['rows']))):
-        return None
+    prologued = splits['rows'] is not None and prologue is not None
     bound = None
-    if epilogue is not None:
-        bound = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
-                             jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
-                             out_dtype=out_dtype, precision=precision)
+    if epilogue is not None or prologued:
+        # Both hooks as the whole call's launch binds them, its epilogue run as bound on each device's cells.
+        held = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
+                            jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
+                            out_dtype=out_dtype, precision=precision)
+        shards = {name: math.prod(mesh.shape[axis] for axis in mesh_axes(split))
+                  for name, split in splits.items()}
+        if prologued and not _prologue_follows(held, lhs.shape[-1], shards['rows']):
+            return None
+        bound = None if held.handed is not None else held.epilogue
         unit = None if bound is None else cell_columns(bound)
-        shards = math.prod(mesh.shape[axis] for axis in mesh_axes(splits['columns']))
-        if unit is None or rhs.shape[-1] % (shards * unit):
+        if epilogue is not None and (unit is None or rhs.shape[-1] % (shards['columns'] * unit)):
             return None
     prologues = len(prologue_arrays)
 
@@ -293,10 +295,13 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
                         epilogue_sides=(rest[prologues + len(tables):], epilogue_axes))
 
     def placed(place: int, operand) -> jax.sharding.PartitionSpec:
+        # A dimension of one (a row factor `[1]` the hook broadcasts, `sides._whole`) replicated, broadcast
+        # on each device's cells as on the whole call's.
         entries = [None] * operand.ndim
         for name, split in splits.items():
-            if place in kept[name] and split is not None:
-                entries[kept[name][place]] = split
+            dim = kept[name].get(place)
+            if dim is not None and split is not None and operand.shape[dim] > 1:
+                entries[dim] = split
         return jax.sharding.PartitionSpec(*entries)
 
     specs = tuple(None if operand is None else placed(place, operand)
@@ -305,13 +310,16 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
         *operands)
 
 
-def _prologue_follows(prologue, depth: int, shards: int) -> bool:
-    """Whether a kernel gradient's `prologue` computes each of `shards` devices' share of its rows' `depth`
-    columns from that share alone, as its whole program does: its maker declares it so (`hooks.ColumnLocal`,
-    `local_unit`: a cast, a scale a column), at a unit dividing each share. A parted prologue, whose
-    ranges lie across the shares (`hooks.Parted`), or any undeclared one keeps the call whole."""
-    unit = local_unit(prologue)
-    return unit is not None and depth % (shards * unit) == 0
+def _prologue_follows(held: Hooks, depth: int, shards: int) -> bool:
+    """Whether a kernel gradient's prologue as its whole call's launch binds it (`held`, `locality.bound`'s
+    hooks) computes each of `shards` devices' share of its rows' `depth` columns from that share alone: its
+    maker declares it so or its whole program's restriction proves it (`locality.prologue_unit`: a cast, a
+    scale a column), at a unit dividing each share, its rows in one range (a parted prologue's ranges lie
+    across the shares, `Hooks.ranges`)."""
+    from dew.nn.kernels.templates.gemm.locality import prologue_unit
+
+    unit = prologue_unit(held.prologue)
+    return held.ranges == 1 and unit is not None and depth % (shards * unit) == 0
 
 
 def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple, epilogue,
@@ -332,14 +340,15 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
     return hooks, sides, (fn, axes, broadcast, parts)
 
 
-def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable, epilogue_sides: tuple, *,
-                 out_dtype, precision: PrecisionLike):
-    """A kernel gradient's `epilogue` as Mosaic GPU's launch of the whole call binds it
-    (`locality.epilogue_restriction` of its `grouped_matmul.tgmm_call`, the launch's own hooks:
-    `transposed_hooks`, its prologue's ranges the gradient's depth), every operand abstract (its shape and
-    dtype alone: nothing formed to bind it), None where no fragment computes it."""
+def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable | None,
+                 epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike) -> Hooks:
+    """A kernel gradient's hooks as Mosaic GPU's launch of the whole call binds them (`locality.bound` of its
+    `grouped_matmul.tgmm_call`'s hooks: `transposed_hooks`, its prologue's ranges the gradient's depth), every
+    operand abstract (its shape and dtype alone: nothing formed to bind them): each its whole program's
+    restriction to a fragment unless declared local, the epilogue handed off whole (`Hooks.handed`) where no
+    fragment computes it."""
     from dew.nn.kernels.gemm import _summed_dtype
-    from dew.nn.kernels.templates.gemm.locality import epilogue_restriction
+    from dew.nn.kernels.templates.gemm.locality import bound
 
     def abstract(value, dtype=None):
         return None if value is None else jax.ShapeDtypeStruct(value.shape, dtype or value.dtype)
@@ -359,7 +368,8 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
         epilogue_operands=tuple(map(abstract, epilogue_arrays)))
     case = grouped_matmul.grouped_case(*call, product=declared(
         compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype)), whole=False)
-    return epilogue_restriction(case.call.bound[grouped_matmul.MosaicTgmm.name][1])
+    launch = case.call.bound[grouped_matmul.MosaicTgmm.name][1]
+    return bound(launch.arguments['hooks'], launch.arguments, epilogue=True)
 
 
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
