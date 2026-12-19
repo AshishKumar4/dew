@@ -185,49 +185,58 @@ def test_a_grouped_calls_groups_sharing_one_matrix_read_it_once_and_sum_its_grad
     group's vector (a row past the groups unrouted, its epilogue reading the last group's vector as any
     grouped call's, `axes.at_rows`); the matrix's gradient one sum over the routed rows, no gradient a group
     (none of the rows past them), the rows' theirs (zero past the groups), the vectors' each its rows'
-    cotangents' sum; exact (row 17847)."""
+    cotangents' sum; exact (row 17847). A stack of two such layers (`[2, 1, 64, 128]`) read at each `layer`
+    alike: every group the layer's one matrix (none the next layer's), its gradient the stack's there, zero
+    at the other layer."""
     rng = np.random.default_rng(17847)
     sizes = np.asarray([40, 0, 70], np.int32)
     rows = jnp.asarray(rng.integers(-2, 3, (160, 64)), jnp.bfloat16)
-    matrix = jnp.asarray(rng.integers(-2, 3, (1, 64, 128)) / 4, jnp.bfloat16)
+    stack = jnp.asarray(rng.integers(-2, 3, (2, 1, 64, 128)) / 4, jnp.bfloat16)
     vectors = jnp.asarray(rng.integers(-4, 5, (3, 128)) / 4, jnp.float32)
     cotangent = jnp.asarray(rng.integers(-2, 3, (160, 128)), jnp.float32)
 
     def added(acc, vector):
         return acc + vector
 
-    def call(rows, matrix, vectors):
+    def call(rows, matrix, vectors, layer):
         hook = Hook(added, (Side(vectors, ("groups", "columns")),))
         with generation.chosen(grouped_matmul=kernel):
-            return gemm.gemm(rows, matrix, sizes, epilogue=hook, out_dtype=jnp.float32,
+            return gemm.gemm(rows, matrix, sizes, epilogue=hook, out_dtype=jnp.float32, layer=layer,
                              interpret_on_cpu=kernel == "mosaic")
 
-    def stepped(rows, matrix, vectors):
-        out, pull = jax.vjp(call, rows, matrix, vectors)
+    def stepped(rows, matrix, vectors, layer):
+        out, pull = jax.vjp(lambda *operands: call(*operands, layer), rows, matrix, vectors)
         return out, *pull(cotangent)
 
-    with generation.assumed(generation_name, interpreted=True):
-        got = jax.jit(stepped)(rows, matrix, vectors)
     routed_rows = int(sizes.sum())
     owner = np.repeat(np.arange(3), sizes)
     every_owner = np.concatenate([owner, np.full(160 - routed_rows, 2)])  # past the groups, the last's
     routed = np.asarray(rows, np.float32)[:routed_rows]
-    want_out = routed @ np.asarray(matrix[0], np.float32) + np.asarray(vectors)[owner]
     dy = np.asarray(cotangent)[:routed_rows]
-    want_rows = np.concatenate([dy @ np.asarray(matrix[0], np.float32).T, np.zeros((50, 64), np.float32)])
-    want_matrix = (routed.T @ dy)[None]
     want_vectors = np.stack([np.asarray(cotangent)[every_owner == group].sum(0) for group in range(3)])
-    out, *grads = (np.asarray(each, np.float32) for each in got)
-    for found, expected in zip((out[:routed_rows], *grads), (want_out, want_rows, want_matrix, want_vectors),
-                               strict=True):
-        np.testing.assert_array_equal(found, expected.astype(np.float32))
+    for layer in (None, 0, 1):
+        matrix = stack[0] if layer is None else stack
+        with generation.assumed(generation_name, interpreted=True):
+            got = jax.jit(stepped)(rows, matrix, vectors, None if layer is None else jnp.int32(layer))
+        read = np.asarray(stack[layer or 0, 0], np.float32)
+        want_out = routed @ read + np.asarray(vectors)[owner]
+        want_rows = np.concatenate([dy @ read.T, np.zeros((50, 64), np.float32)])
+        summed = (routed.T @ dy)[None]
+        want_matrix = summed if layer is None else np.stack(
+            [summed if at == layer else np.zeros_like(summed) for at in range(2)])
+        out, *grads = (np.asarray(each, np.float32) for each in got)
+        for found, expected in zip((out[:routed_rows], *grads),
+                                   (want_out, want_rows, want_matrix, want_vectors), strict=True):
+            np.testing.assert_array_equal(found, expected.astype(np.float32), err_msg=f"layer {layer}")
 
 
 def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_one_groups():
     """A B300's grouped call whose three groups share one matrix (`shares_matrix`), its epilogue a column
     vector a group, traced with its gradients: its product's launch reads the one matrix (`[1, depth,
     width]`) by its three groups' tables, its kernel gradient's one group of the routed rows (a `[1, depth,
-    width]` sum, none a group), and CUTLASS's launch, a group's own matrix each, takes neither (row 17847)."""
+    width]` sum, none a group), and CUTLASS's launch, a group's own matrix each, takes neither (row 17847).
+    A pair of shared matrices (a gate's and an up projection's, `paired`) the same, both kernel gradients one
+    launch over the routed group (`gemm_route.kernel_gradients_beside`), as a pair a group each takes."""
     from dew.nn.kernels.grouped_cutlass import CutlassGmm
 
     sizes = np.asarray([256, 256, 512], np.int32)
@@ -253,6 +262,19 @@ def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_
     assert gradients and all(call["sizes"].shape == (1,) for call in gradients), launched
     assert not any(CutlassGmm.in_contract(each.arguments) for each in launched
                    if isinstance(each.op, grouped_matmul.MosaicGmm)), launched
+
+    def paired(rows, gate, up, cotangent):
+        def call(rows, gate, up):
+            return gemm.gemm(rows, gate, sizes, paired=up, out_dtype=jnp.bfloat16,
+                             out_dtypes=(jnp.bfloat16,) * 2)
+        out, pull = jax.vjp(call, rows, gate, up)
+        return out, *pull((cotangent, cotangent))
+
+    with generation.assumed("sm103"), tuning.seen() as launched:
+        jax.eval_shape(paired, shapes[0], shapes[1], shapes[1], shapes[3])
+    gradients = [each.arguments.arguments for each in launched
+                 if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert len(gradients) == 1 and gradients[0]["sizes"].shape == (1,), launched
 
 
 def test_a_grouped_derivation_weighs_each_tile_once_a_call():

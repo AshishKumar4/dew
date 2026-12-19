@@ -1827,7 +1827,7 @@ class MosaicGmm(_Mosaic):
         rows whole to a TMA descriptor's; its operands' bytes and decoded forms the launch's
         (`_operand_bytes`), a matrix its groups share read once (`shares_matrix`)."""
         from .templates import rings
-        from .templates.gemm import mosaic_gpu, pricing, row_tiles
+        from .templates.gemm import mosaic_gpu, pricing, row_tiles, shares_matrix
 
         _, depth, width = self._generated_extents(ba)
         assert depth is not None, "a product's steps run over its depth"
@@ -1858,7 +1858,9 @@ class MosaicGmm(_Mosaic):
             dense = bool(ba.arguments.get('dense'))
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
                                     groups=None if dense else groups)
-            matrices = min(groups, ba.arguments['kernel'].shape[0])
+            # The matrices its groups read: one where they share it (`shares_matrix`), else one a group.
+            matrices = 1 if shares_matrix(ba.arguments['kernel'].shape[0], groups,
+                                          stacked=ba.arguments.get('first') is not None) else groups
             if groups > 0 and rows > groups * tile.block_m:
                 operand_bytes = depth * (groups * -(-rows // groups) * itemsizes[0]
                                          + matrices * width * itemsizes[1])

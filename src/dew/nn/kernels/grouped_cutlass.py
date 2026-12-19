@@ -106,8 +106,9 @@ class _Cutlass(_GroupedLaunch[tiling.Tiles]):
                 and hooks.epilogue is None and hooks.out_dtypes is None and not hooks.out_forms
                 and not any(GROUPS in axes for axes in hooks.prologue_axes)
                 and not ba.arguments.get('exact_sums')
-                and not ('kernel' in ba.arguments and shares_matrix(ba.arguments['kernel'].shape[0],
-                                                                    ba.arguments['sizes'].shape[0]))
+                and not ('kernel' in ba.arguments and shares_matrix(
+                    ba.arguments['kernel'].shape[0], ba.arguments['sizes'].shape[0],
+                    stacked=ba.arguments.get('first') is not None))
                 and not ba.arguments['interpret'])
 
     def derived(self, ba, target) -> tiling.Tiles | None:

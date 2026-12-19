@@ -231,12 +231,14 @@ def as_groups(matrix: jax.Array) -> jax.Array:
     return matrix if matrix.ndim == 3 else matrix.reshape(grouped_shape(matrix.shape))
 
 
-def shares_matrix(matrices: int, groups: int) -> bool:
+def shares_matrix(matrices: int, groups: int, *, stacked: bool = False) -> bool:
     """Whether a grouped call's groups all read its one matrix (`matrices` as `as_groups` holds them, one;
     several `groups`): its groups an epilogue's coordinates alone (a batch row's columns beside a product of
     every row by one weight, `adapted_read.shifted`), its matrix read once a tile as any group's, its kernel
-    gradient one sum over the routed rows (`routed_group`), never a matrix a group."""
-    return matrices == 1 and groups > 1
+    gradient one sum over the routed rows (`routed_group`), never a matrix a group. A stack's layer read from
+    its first matrix (`stacked`) never: a layer of one matrix every group shares is that matrix's call
+    (`gemm.gemm` takes it so), each launch, price and pullback reading the one geometry its shape states."""
+    return not stacked and matrices == 1 and groups > 1
 
 
 def routed_group(group_sizes: jax.Array | np.ndarray) -> jax.Array | np.ndarray:

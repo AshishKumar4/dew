@@ -107,6 +107,7 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
 
     transpose_rhs, precision, compute, dense = (config.transpose_rhs, config.precision, config.compute,
                                                 config.dense)
+    one_matrix = not dense and shares_matrix(rhs.shape[0], group_sizes.shape[0], stacked=first is not None)
     if first is not None:
         def layer_of(stack: jax.Array) -> jax.Array:
             return jax.lax.dynamic_slice_in_dim(stack, first, group_sizes.shape[0])
@@ -120,7 +121,7 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
     epilogue = mosaic_gpu.joined_sum if joined is not None else epilogue
     prologue_arrays = sides.rows(prologue_arrays, prologue_axes, group_sizes, lhs.shape[0])
     epilogue_arrays = sides.rows(epilogue_arrays, epilogue_axes, group_sizes, lhs.shape[0])
-    if not dense and shares_matrix(rhs.shape[0], group_sizes.shape[0]):
+    if one_matrix:
         group_sizes = jnp.asarray(routed_group(group_sizes))
     if compute is not None:
         # Summed and kept at least fp32 (an fp64 product's in fp64), the accumulator the epilogue reads.

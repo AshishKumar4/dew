@@ -196,6 +196,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
                             layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
+    rhs, paired, layer = _shared_layer(rhs, paired, group_sizes, layer)
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
@@ -957,21 +958,21 @@ def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, g
     rows as its own launch would, one launch's ramp and tail for them all), at their table where gathered (a
     mixture's gate and up over its tokens where they lie), each in its matrix's own shape; None
     where any is not the plain one `_made_kernel_gradient` forms apart (a prologue, the cotangents' table, a
-    stack's matrix or one its groups share, a transposed one, a wider cotangent, a dtype of its own, an output
-    no reverse pass reaches), each then its own. Through `epilogue` where given into `out_dtype`
+    stack's matrix, a transposed one, a wider cotangent, a dtype of its own, an output no reverse pass
+    reaches), each then its own; matrices their groups share (`shares_matrix`) over one group of the routed
+    rows, as each one's own launch takes them. Through `epilogue` where given into `out_dtype`
     (`_matrix_hooked`'s: its matrices' cotangents' consumers), refused (`KernelRefused`) where Mosaic GPU's
     launch takes them apart."""
     rows, prologue = multiplied[0], multiplied[1]
     table, read = plain['tables']
     if (len(matrices) < 2 or prologue is not None or read is not None
             or plain['first'] is not None or plain['transpose_rhs'] or any(work is not None for work in works)
-            or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1
-            or (not plain['dense'] and shares_matrix(matrices[0].shape[0], group_sizes.shape[0]))):
+            or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1):
         return None
     from dew.nn.kernels.gemm_route import kernel_gradients_beside
 
     outs = kernel_gradients_beside(
-        rows.astype(compute), tuple(d_products), None if plain['dense'] else group_sizes, table,
+        rows.astype(compute), tuple(d_products), _gradient_sizes(matrices[0], group_sizes, plain)[0], table,
         out_dtype=matrices[0].dtype if out_dtype is None else out_dtype, precision=plain['precision'],
         interpret_on_cpu=plain['interpret_on_cpu'], epilogue=epilogue)
     return [as_given(out, own) for out, own in zip(outs, given, strict=True)]
@@ -2183,8 +2184,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
                'gather': None if all(table is None for table in tables) else tables, 'epilogue': epilogue,
                'epilogue_sides': epilogue_sides,
                'out_dtype': matrix.dtype if out_dtype is None else out_dtype}
-    shared = not plain['dense'] and shares_matrix(matrix.shape[0], group_sizes.shape[0])
-    sizes = None if plain['dense'] else routed_group(group_sizes) if shared else group_sizes
+    sizes, shared = _gradient_sizes(matrix, group_sizes, plain)
     if work is None and (prologue is None or (not shared and _prologue_keeps_launch(
             lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
             options))):
@@ -2205,6 +2205,17 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
         return gradient
     return jax.lax.dynamic_update_slice_in_dim(jnp.zeros(matrix.shape, gradient.dtype), gradient,
                                                plain['first'], 0)
+
+
+def _gradient_sizes(matrix, group_sizes, plain: dict) -> tuple:
+    """The groups a kernel gradient of `matrix` sums over and whether its groups share it
+    (`shares_matrix`, a stack's layer never: `_shared_layer`): none a dense call's, one of the routed rows
+    where they share it, else the call's."""
+    if plain['dense']:
+        return None, False
+    if shares_matrix(matrix.shape[0], group_sizes.shape[0], stacked=plain['first'] is not None):
+        return routed_group(group_sizes), True
+    return group_sizes, False
 
 
 def _in_dtype(prologue, dtype, rows, *sides):
@@ -2466,6 +2477,18 @@ def _held(group_sizes) -> Callable:
     if isinstance(group_sizes, np.ndarray):
         return lambda traced: group_sizes
     return lambda traced: traced
+
+
+def _shared_layer(rhs, paired, group_sizes, layer) -> tuple:
+    """A stack's `layer` (`gemm`'s) of one matrix its groups all share (`shares_matrix`: `[layers, 1, depth,
+    width]` read by several groups) as that matrix's call, its pair's alike: the layer's one matrix (a slice
+    of one matrix, its gradient the stack's at the layer, zero at every other), no layer left, so every
+    launch, price and pullback reads the layer's geometry from its operand, none a next layer's matrix for
+    its next group. Every other call as it is."""
+    if layer is None or group_sizes is None or not shares_matrix(rhs.shape[1], group_sizes.shape[0]):
+        return rhs, paired, layer
+    return tuple(None if matrix is None else jax.lax.dynamic_index_in_dim(matrix, layer, 0, keepdims=False)
+                 for matrix in (rhs, paired)) + (None,)
 
 
 def _matrices_grouped(rhs, paired, beside: tuple) -> tuple:
