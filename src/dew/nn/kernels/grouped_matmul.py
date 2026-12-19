@@ -90,6 +90,10 @@ class GroupedCase:
     side by side (`beside`) or products chained (`chained`), which Mosaic GPU's launch alone takes."""
     groups: int = 1
     """Its group sizes' count (`gmm_call`'s and `tgmm_call`'s third argument), a dense call's one."""
+    stated: tuple = dataclasses.field(default=((), {}), compare=False, repr=False)
+    """The arguments and options its call was bound from (`gmm_call`'s, `tgmm_call`'s), which its launch
+    takes as stated where the route hands its epilogue off (`_output_launch`): the one statement of the call
+    its bindings and its launch read (`case_launch`)."""
 
     @property
     def gathered(self) -> bool:
@@ -375,7 +379,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None,
-                       groups=groups)
+                       groups=groups, stated=(arguments, options))
 
 
 def _compound(call) -> tuple[str, tuple] | None:
@@ -487,25 +491,26 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, visible_epilogue: bool = False):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it
     (`case_launch`, its case bound here)."""
-    return case_launch(grouped_case(launches, arguments, options, product=product, whole=whole), arguments,
-                       options, selected=selected, visible_epilogue=visible_epilogue)
+    return case_launch(grouped_case(launches, arguments, options, product=product, whole=whole),
+                       selected=selected, visible_epilogue=visible_epilogue)
 
 
-def case_launch(case: GroupedCase, arguments, options, *, selected: generation.Route | None = None,
+def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
                 visible_epilogue: bool = False):
-    """The launch that runs the call (`arguments`, `options`) bound as `case` (`grouped_case`, a caller's
-    one binding of it: `gemm_route.kernel_gradients_beside`'s, whose route and admission read it too) as
-    `GROUPED` selects it, ready to call, `APART` where a paired call runs apart or its epilogue after its
-    products, `XLA` where the hook needs the complete call with its original row tables, or None where the
-    usual transport retry or XLA program takes it: on the call's target, a CPU process's own (whose kernels
-    run nowhere, so XLA's program takes every call and a kernel `generation.chosen` names raises) or the GPU
-    it states (`generation.assumed`). Every branch insists on a named kernel. `selected`, the
-    route a caller's own selection of this call found unreported (a reverse pass's one launch for several
-    products, `gemm_route._one_launch`): taken and reported as it is, the call selected once (row 8735)."""
+    """The launch that runs the call bound as `case` (`grouped_case`, a caller's one binding of it:
+    `gemm_route.kernel_gradients_beside`'s, whose route and admission read it too; its arguments and
+    options as stated, `GroupedCase.stated`) as `GROUPED` selects it, ready to call, `APART` where a paired
+    call runs apart or its epilogue after its products, `XLA` where the hook needs the complete call with
+    its original row tables, or None where the usual transport retry or XLA program takes it: on the call's
+    target, a CPU process's own (whose kernels run nowhere, so XLA's program takes every call and a kernel
+    `generation.chosen` names raises) or the GPU it states (`generation.assumed`). Every branch insists on
+    a named kernel. `selected`, the route a caller's own selection of this call found unreported (a reverse
+    pass's one launch for several products, `gemm_route._one_launch`): taken and reported as it is, the
+    call selected once (row 8735)."""
     selected = _chosen(case, selected=selected)
     finish = None
     if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
-        selected, finish = _output_launch(case.call, selected, arguments, options)
+        selected, finish = _output_launch(case.call, selected, *case.stated)
     route = generation.published(selected)
     collected, bare = _cache.KERNEL_WEIGHED.value, _cache.KERNEL_BARE.value
     if collected is not None or bare is not None:

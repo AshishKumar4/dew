@@ -618,19 +618,23 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
 def test_a_hooked_pairs_side_by_side_launch_is_priced_where_its_program_emits_it():
     """`gemm_route.kernel_gradients_beside` through an epilogue (row 17770): its admission decides the launch
     unreported (`grouped_matmul.takes_launch`, on the call bound once for it, `grouped_case`), so the
-    side-by-side launches a weighing block prices (`grouped_matmul.weighed`) are those its program emits
-    (`tuning.seen`), each once, never a second its admission alone made."""
+    side-by-side launch a weighing block prices (`grouped_matmul.weighed`) is the one its program emits
+    (`tuning.seen`), alike in its cotangents beside, once, never a second its admission alone made."""
     draw = np.random.default_rng(1966)
     tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16) for _ in range(2))
     with generation.assumed("sm90"), grouped_matmul.weighed() as bound, tuning.seen() as launches:
         _hooked_beside(tokens, cotangents, _round_trip)
     tgmm = grouped_matmul.MosaicTgmm.name
-    priced = [call for call, kernel in bound
+
+    def beside(arguments) -> tuple:
+        return tuple((each.shape, each.dtype) for each in arguments.get("beside") or ())
+
+    priced = [beside(call.bound[tgmm][1].arguments) for call, kernel in bound
               if kernel == tgmm and call.bound[tgmm][1].arguments.get("beside")]
-    emitted = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicTgmm)
-               and each.arguments.arguments.get("beside")]
-    assert priced and len(priced) == len(emitted), (bound, launches)
+    emitted = [beside(each.arguments.arguments) for each in launches
+               if isinstance(each.op, grouped_matmul.MosaicTgmm) and each.arguments.arguments.get("beside")]
+    assert len(priced) == 1 and priced == emitted, (priced, emitted)
 
 
 @runs("sm90")

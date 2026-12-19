@@ -804,12 +804,12 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
             beside=tuple(each.astype(compute) for each in cotangents[1:]))
         case = grouped_matmul.grouped_case(*call, product=product,
                                            whole=launched_whole(lhs, sizes, table, *cotangents))
-        return call, case, _mosaic_route(case, grouped_matmul.MosaicTgmm)
+        return case, _mosaic_route(case, grouped_matmul.MosaicTgmm)
 
     # Hooked, admitted only where the launch each item runs takes it (`together`), as it decides, unreported
     # (`grouped_matmul.takes_launch`: the call counted where it runs alone).
     if epilogue is not None:
-        _, case, route = routed(lhs, sizes, table, *cotangents, interpret=False)
+        case, route = routed(lhs, sizes, table, *cotangents, interpret=False)
         if not (route and grouped_matmul.takes_launch(case, selected=route)):
             raise _matrix_refused()
 
@@ -817,8 +817,8 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
         # Mosaic GPU's launch refusing the cotangents side by side, or another route chosen, runs them apart
         # unhooked; a hooked one (admitted by the same decision) never runs its hook on each apart, the
         # portable pair a stand-in for its launch only where weighed unbuilt.
-        (_, arguments, options), case, route = routed(lhs, sizes, table, *cotangents, interpret=interpret)
-        launched = route and grouped_matmul.case_launch(case, arguments, options, selected=route)
+        case, route = routed(lhs, sizes, table, *cotangents, interpret=interpret)
+        launched = route and grouped_matmul.case_launch(case, selected=route)
         if callable(launched) and not _UNBUILT.get():
             return tuple(launched())
         if epilogue is not None and not callable(launched):
