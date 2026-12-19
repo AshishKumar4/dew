@@ -50,16 +50,20 @@ from dew.nn.programs import holes
 from dew.nn.residuals import recomputed_memory, recurrence_output
 from dew.nn.sharding import (
     HEADS,
+    explicit_placement,
     explicit_spec,
     grouped_heads,
     manual_map,
+    mapped_part,
     placed_like,
     rows_like,
     rows_spec,
     shard_shapes,
+    spec_partitions,
     varied_alike,
     varying,
     varying_like,
+    with_partitions,
 )
 
 from . import fla_gdn, fla_kda, generation, mamba_ssd, recurrence, recurrence_algebra as algebra, targets
@@ -1311,10 +1315,14 @@ def _mapped_alike(trees: tuple) -> tuple:
     if placed is None:
         return trees
 
+    lead = spec_partitions(placed.spec, 2)[:2]
+
     def alike(x):
         if jnp.ndim(x) < 2:
             return x
-        spec = P(*placed.spec[:2], *(None,) * (x.ndim - 2))
+        partitions = (*lead, *(None,) * (x.ndim - 2))
+        own = explicit_placement(jax.typeof(x))
+        spec = P(*partitions) if own is None else with_partitions(own.spec, partitions)
         return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, spec))
 
     return jax.tree.map(alike, trees)
@@ -1325,18 +1333,35 @@ def _rows_local(walk, like):
     an Explicit axis splits the call's (`like`'s, `dew.nn.sharding.rows_spec`), else `walk` itself: a forked
     walk's scans seed their table, outputs and memories within its rows' map, whole, where the token maps
     they gather by are split over the rows, a gather JAX refuses to place (row 9690). Every operand is placed
-    as the rows are first, the rest of it whole (a no-decay call's gates the prologue forms whole, a head
-    split over another axis gathered), and the map checks its varying axes, the walk's carries typed as its
-    operands vary (`varying_like`): a call run eagerly within an unchecked map over another axis JAX refuses,
-    the two maps' check modes apart."""
+    as the rows are first, the rest of it whole while preserving untouched-axis reduction metadata
+    (`with_partitions`), and the map checks its varying axes, the walk's carries typed as its operands vary
+    (`varying_like`): a call run eagerly within an unchecked map over another axis JAX refuses, the two
+    maps' check modes apart."""
     placed = rows_spec(like, 1)
-    if placed is None or placed.spec[0] is None:
+    row_axis = None if placed is None else spec_partitions(placed.spec, 1)[0]
+    if placed is None or row_axis is None:
         return walk
-    mapped = jax.shard_map(walk, mesh=placed.mesh, in_specs=P(placed.spec[0]), out_specs=P(placed.spec[0]),
-                           axis_names=frozenset(mesh_axes(placed.spec[0])))
+    row_axes = frozenset(mesh_axes(row_axis))
+    raw = explicit_placement(jax.typeof(like))
+    out_spec = P(row_axis) if raw is None else mapped_part(with_partitions(raw.spec, (row_axis,)), row_axes)
 
     def local(operands, walked):
-        return mapped(*jax.tree.map(lambda x: rows_like(x, like), (operands, walked)))
+        def target_spec(x):
+            if not isinstance(x, jax.Array):
+                return P()
+            own = explicit_placement(jax.typeof(x))
+            return P(row_axis) if own is None else with_partitions(own.spec, (row_axis,))
+
+        def placed_leaf(x, spec):
+            if not isinstance(x, jax.Array):
+                return x
+            return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, spec))
+
+        targets = jax.tree.map(target_spec, (operands, walked))
+        in_specs = jax.tree.map(lambda spec: mapped_part(spec, row_axes), targets)
+        mapped = jax.shard_map(walk, mesh=placed.mesh, in_specs=in_specs, out_specs=out_spec,
+                               axis_names=row_axes)
+        return mapped(*jax.tree.map(placed_leaf, (operands, walked), targets))
 
     return local
 

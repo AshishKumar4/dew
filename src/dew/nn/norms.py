@@ -37,7 +37,15 @@ from .precision import (
     spread,
     widened_reduction,
 )
-from .sharding import LogicalAxes, constrain, declared, explicit_spec, residual_axes, whole_along
+from .sharding import (
+    LogicalAxes,
+    constrain,
+    declared,
+    explicit_spec,
+    residual_axes,
+    spec_partitions,
+    whole_along,
+)
 
 
 class NormSite(enum.StrEnum):
@@ -904,8 +912,10 @@ def _cuts_groups(x, axis: int, groups: int) -> bool:
     """Whether an Explicit axis splits `x`'s heads (its dimension `axis`) at other than a boundary of its
     `groups`: a split the groups' reshape cannot place from its operand."""
     placed = explicit_spec(x)
-    return placed is not None and groups % math.prod(placed.mesh.shape[name]
-                                                     for name in mesh_axes(placed.spec[axis])) != 0
+    if placed is None:
+        return False
+    parts = spec_partitions(placed.spec, x.ndim)
+    return groups % math.prod(placed.mesh.shape[name] for name in mesh_axes(parts[axis])) != 0
 
 
 def _grouped(norm: OutputNorm, out, totals, z, weight, dtype):
