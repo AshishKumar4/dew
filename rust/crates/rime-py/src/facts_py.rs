@@ -212,6 +212,7 @@ define_named_py_codec!(
         store,
         store_reduce,
         gather,
+        tmem_load,
     ]
 );
 

@@ -172,14 +172,33 @@ def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, firs
     lengths = xp.concatenate([sizes, xp.maximum(m - total, 0)]).astype(np.int32)
     ends = xp.concatenate([routed, xp.maximum(m, total)]).astype(np.int32)
     starts = ends - lengths
-    first_rows = (starts & -unit) if xp is np else lax.bitwise_and(starts, jnp.int32(-unit))
-    counts = _ceil_divided(ends - first_rows, tile) * (lengths > 0)
+    first_rows, counts = _group_tiles(starts, ends, tile, unit, xp)
     group = xp.arange(lengths.shape[0], dtype=np.int32)
     # Each group's last slot's next and its first: the tiles through it, and before it.
     through = prefix_sums(counts)
     before = through - counts
     matrix = xp.minimum(group, last) + first
     return _owned(through, before, TileGroup(group, first_rows, starts, ends, matrix), tile, tiles, xp)
+
+
+def _group_tiles(starts: tables.Column, ends: tables.Column, tile: int, unit: int,
+                 xp=jnp) -> tuple[tables.Column, tables.Column]:
+    """Each group's first row as its tiles start it (its own rounded down to the `unit` rows its family's
+    copies start at, `row_unit`) and its `tile`-row tiles from there through its last row, none for an empty
+    one: the one statement of a group's tiles, which its table lays (`_packed`) and a launch's price counts
+    (`stated_tiles`)."""
+    first_rows = (starts & -unit) if xp is np else lax.bitwise_and(starts, jnp.int32(-unit))
+    return first_rows, _ceil_divided(ends - first_rows, tile) * (ends > starts)
+
+
+def stated_tiles(sizes: np.ndarray, tile: int, unit: int = TMA_ROWS) -> int:
+    """The `tile`-row tiles a call's groups of stated `sizes` (known as it traces, `static`) take in its table
+    (`grouped_table`): each routed group's own (`_group_tiles`), from its first row rounded down to `unit`,
+    none past the routed rows; a launch's census of the tiles it routes (`pricing.gmm_walk`), a skewed
+    routing's few full groups' as they lie (row 17884). A table of every row in one tile lays a routed group
+    one, as this counts it there."""
+    ends = np.cumsum(sizes, dtype=np.int32)
+    return int(_group_tiles(ends - sizes, ends, tile, unit, np)[1].sum())
 
 
 def _owned(through: tables.Column, before: tables.Column, groups: TileGroup, tile: int, tiles: int,

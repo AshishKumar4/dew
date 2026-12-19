@@ -8,6 +8,7 @@ import contextlib
 import dataclasses
 import fractions
 import functools
+import itertools
 import math
 import operator
 from collections.abc import Callable
@@ -141,7 +142,8 @@ class Walk:
     every set's together, a grouped walk's groups each its rows' own tiles), each `routed_steps` deep, which
     its planner prices (a grouped launch's typical walk, where its statement is its most); the tiles its
     programs finish (`slots`); the shares that issue (`issued`, where a predicate skips a shared tile's idle
-    consumer) and its family's accumulator turns (`turns`, `SplitWalk.turns`)."""
+    consumer), its family's accumulator turns (`turns`, `SplitWalk.turns`) and its issuer's read-out's issue
+    (`read_out_issue`, `SplitWalk.issue`)."""
 
     tiles: "Tiles"
     grid: tuple[int, int]
@@ -153,6 +155,7 @@ class Walk:
     issued: int | None = None
     bounded: bool = False
     turns: int = 1
+    read_out_issue: float = 1.0
 
     def stated(self, *arrays, alike: tuple[tuple[int, ...], ...] | None = None) -> unit_cost.Stated:
         """The launch's statement of its cost (`cost.Stated`): the steps its walk takes, every share of its
@@ -172,7 +175,8 @@ class Walk:
                bandwidth: float | None, launch_seconds: float | None,
                target: targets.GpuTarget | None = None,
                partial_bytes: float | None = None, serial: float = 0.0,
-               tail: tail_of.Quote | None = None, finishing: float = 0.0) -> "SplitWalk | None":
+               tail: tail_of.Quote | None = None, finishing: float = 0.0,
+               awaited: tuple[float, int | None] = (0.0, None)) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -182,8 +186,10 @@ class Walk:
         products on its program's chain (`summed_seconds`). `uniform_depth` means every store follows a full
         depth walk, not a typical group's estimated share of it; `tail`, its last wave's balanced tail where
         its launch takes one (`dense_tail`), whose saving its walk deducts (`SplitWalk.saved`); `finishing`,
-        the seconds its epilogue's own work takes over the whole output beside its store (a fused loss's
-        reduction of every logit), its epilogue's as the store's."""
+        the seconds its epilogue's own work takes over the whole output at its device's rates (a fused loss's
+        reduction of every logit), which its consumers issue tile by tile (`SplitWalk.finished`); `awaited`,
+        the seconds a tile's consumer waits on its epilogue side tiles' copies past its products and the
+        tiles of a program that wait so, every one where None (`side_awaits`)."""
         output = self.tiles.cluster * self.routed
         if step_seconds is None or bandwidth is None or output == 0:
             return None
@@ -191,14 +197,15 @@ class Walk:
                          multiprocessors, operand_bytes, bandwidth, step_seconds,
                          held * width * 4 / bandwidth / step_seconds,
                          0.0 if launch_seconds is None else launch_seconds / step_seconds,
-                         (held * width * stored / bandwidth + finishing) / step_seconds,
+                         held * width * stored / bandwidth / step_seconds,
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
                          itemsizes, self.routed_steps if uniform_depth else 0, serial / step_seconds,
-                         0.0 if tail is None else tail.saved)
+                         0.0 if tail is None else tail.saved, finishing / step_seconds, self.read_out_issue,
+                         self.tiles.warpgroups, awaited[0] / step_seconds, awaited[1])
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
-             depth: int, groups: int | None) -> Walk:
+             depth: int, groups: int | None, stated: int | None = None) -> Walk:
     """`gmm`'s walk (`Walk`) over `rows` (its walked rows, padded to whole units; `called`, the call's,
     where fewer): its grid's cluster tiles over its rows, one more for each of `groups` (a grouped walk's
     boundaries and unrouted rows; None, a dense walk's) by its column tiles over `width`, each slice of a
@@ -207,7 +214,9 @@ def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | 
     rows; routed, each nonempty group's rows (the call's split evenly among at most as many groups as rows)
     its own row tiles; its shares that issue where a tile is shared (`Tiles.sharing`): the call's rows
     walked a share's rows at a time, a grouped walk's one share more where a group past the first starts
-    inside one (row 14227)."""
+    inside one (row 14227). Where the call states its groups' sizes (known on the host, `row_tiles.static`),
+    its routing the `stated` row tiles its table lays for them (`row_tiles.stated_tiles`), not the call's
+    rows split evenly (a skewed MoE's few full experts, row 17884)."""
     columns = -(-width // tile_columns(tiles, family))
     grid = (row_grid(tiles, family, rows, 0 if groups is None else groups), columns)
     walked = walked_tiles(rows, tile_rows(tiles, family), groups, called) * columns
@@ -215,13 +224,15 @@ def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | 
     # Routed: its planner's price of the whole column tiles its width fills (a partial one's columns priced
     # as none, as its pricing always took them) and of no group where none is routed.
     active = 1 if groups is None else min(groups, routed_rows)
-    routed = (active * row_grid(tiles, family, -(-routed_rows // max(active, 1)))
-              * (width // tile_columns(tiles, family)))
+    census = (active * row_grid(tiles, family, -(-routed_rows // max(active, 1))) if stated is None
+              else stated)
+    routed = census * (width // tile_columns(tiles, family))
     issued = (None if tiles.sharing == 1
               else walked_tiles(routed_rows, tiles.share, groups, routed_rows) * columns)
     steps = -(-depth // tiles.block_k)
     return Walk(tiles, grid, walked, steps, routed, steps, grid[0] * grid[1] * tiles.splits, issued=issued,
-                bounded=groups is not None, turns=walk_turns(tiles, family))
+                bounded=groups is not None, turns=walk_turns(tiles, family),
+                read_out_issue=family.read_out_issue)
 
 
 def walk_turns(tiles: "Tiles", family: mosaic.Family) -> int:
@@ -236,7 +247,8 @@ def tiled_walk(tiles: "Tiles", family: mosaic.Family, walked: int, steps: int) -
     """A launch's walk (`Walk`) of `walked` tiles each `steps` deep, each its own slot, its tiles counted by
     the launch (a SYRK's triangle, a fused linear cross-entropy's vocabulary blocks), none of them priced by
     the GEMM planner."""
-    return Walk(tiles, (walked, 1), walked, steps, walked, steps, walked, turns=walk_turns(tiles, family))
+    return Walk(tiles, (walked, 1), walked, steps, walked, steps, walked, turns=walk_turns(tiles, family),
+                read_out_issue=family.read_out_issue)
 
 
 def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, depth: int,
@@ -252,7 +264,46 @@ def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, d
     sets = grid[0] * grid[1] * groups
     routed_steps = -(-called // max(groups, 1) // tiles.block_k)
     return Walk(tiles, grid, grid[0] * grid[1], steps, sets, routed_steps, sets, bounded=bounded,
-                turns=walk_turns(tiles, family))
+                turns=walk_turns(tiles, family), read_out_issue=family.read_out_issue)
+
+
+def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
+                turns: int, tail: tail_of.Tail | None = None) -> tuple[float, int | None]:
+    """The seconds a consumer's tile waits on its epilogue side tiles' copies past its products and the tiles
+    of a program that wait so (`SplitWalk.awaited`, `awaited_tiles`), `sides` each side operand's axes and
+    dtype, staged at its `part` of a tile at its read-out's `read` columns (`allocations.side_shapes`): each
+    staged piece of every side copied and awaited in turn, at the target's measured seconds of a copy and of
+    its bytes (`copy_latency`), on every tile where they are copied as it finishes (staged a read-out chunk
+    at a time), and where they are copied before its products are awaited (`allocations.copied_early`) but
+    its walk takes its accumulators in two `turns`: its finish, behind the last tile's, finds the products
+    done, its copies' wait its own still (a B300's gated read at a one-CTA 128 x 64 tile, its sides copied
+    so: 327 us against 329 us copied as it finished, wave 26). At one turn its next products wait on its
+    finish, its copies under them: none, but on the tiles of its balanced `tail` that several programs walk,
+    which whichever arrives last loads as it combines them: as many as the busiest program's range reaches
+    (`_shared_reached`). None where the target measures no copy (row 17645)."""
+    from dew.nn.kernels.templates.gemm import allocations
+
+    if not sides or target.copy_latency is None:
+        return 0.0, None
+    staged, shapes = allocations.side_shapes(family, part, read, tuple(side_axes for side_axes, _ in sides))
+    fixed, per_byte = target.copy_latency
+    moved = sum(math.prod(shape) * jnp.dtype(dtype).itemsize
+                for shape, (_, dtype) in zip(shapes, sides, strict=True))
+    seconds = -(-part[1] // staged) * (fixed + per_byte * moved)
+    if turns > 1 or not allocations.copied_early(family, whole=staged >= part[1]):
+        return seconds, None
+    return (0.0, None) if tail is None else (seconds, _shared_reached(tail))
+
+
+def _shared_reached(tail: tail_of.Tail) -> int:
+    """The most tail tiles several programs walk that one program's range reaches (`tail.Tail.bounds`), each
+    of which it may combine, arriving last: a tile several walk is one an interior bound of the ranges falls
+    within, off its edges (ranges [0, 2), [2, 5) and [5, 8) over two four-step tiles: the middle one
+    reaches both)."""
+    bounds = [int(bound) for bound in tail.bounds()]
+    shared = {bound // tail.steps for bound in bounds[1:-1] if bound % tail.steps}
+    return max((len(shared & set(range(lo // tail.steps, -(-hi // tail.steps))))
+                for lo, hi in itertools.pairwise(bounds) if hi > lo), default=0)
 
 
 class Decoded(NamedTuple):
@@ -965,6 +1016,19 @@ class SplitWalk:
     saved: float = 0.0
     """The seconds its last wave's balanced tail saves against walking it (`tail.Quote.saved`, the tail's own
     pricing), which its unsplit walk takes less: none where it takes no tail."""
+    finishing: float = 0.0
+    """Its epilogue's own work over the whole output at its device's rates, in steps (`finished`: as its
+    consumers issue it)."""
+    issue: float = 1.0
+    """The cycles a consumer warp waits between its read-out's issues (`Issuer.read_out_issue`)."""
+    consumers: int = 1
+    """The consumer warpgroups of each of its programs (`Tiles.warpgroups`)."""
+    awaited: float = 0.0
+    """The steps a tile's consumer waits on its epilogue side tiles' copies past its products, which they
+    run after (`side_awaits`), in turn with its other tiles' on its program."""
+    awaited_tiles: int | None = None
+    """The tiles of one program's walk that wait so, in series (`side_awaits`: a balanced tail's tiles its
+    busiest combiner loads), every tile of the busiest multiprocessor's over its programs where None."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1001,6 +1065,27 @@ class SplitWalk:
                                     self.multiprocessors) / self.step_seconds
         return self.busiest(splits), stream
 
+    def finished(self) -> float:
+        """Its epilogue's work as the busiest multiprocessor's consumers issue it, in steps: its tiles' shares
+        of the work over the whole output (`finishing`, at the device's rates) each at one multiprocessor's
+        rates, issued by the consumer warps of the programs a wave holds on it at once (`facts.sharing`: an
+        underfilled wave's one a multiprocessor, however many its tile admits), each `issue` cycles apart, a
+        scheduler's whole rate where as many warps hide that wait. Its tiles are the output's, once each
+        whatever its slices (a split's epilogue runs once on their sum). Each of its programs' tiles waits on
+        its side tiles' copies in turn past its products (`awaited`), the programs a wave holds waiting
+        apart, but a balanced tail's that one program combines (`awaited_tiles`), in series."""
+        if not self.finishing and not self.awaited:
+            return 0.0
+        tiles = unit_cost.busiest_programs(self.output, self.wave, self.multiprocessors)
+        held = self.wave // self.multiprocessors
+        resident = held if self.target is None else unit_cost.sharing(self.output, held, self.target)
+        share = self.finishing * self.multiprocessors * tiles / self.output
+        # Every tile's waits, the busiest multiprocessor's spread over its resident programs; a tail's, the
+        # one program's that combines them, in series whatever shares its multiprocessor.
+        waiting = tiles / resident
+        waiting = waiting if self.awaited_tiles is None else min(waiting, self.awaited_tiles)
+        return share * max(1.0, self.issue / (resident * self.consumers)) + waiting * self.awaited
+
     def seconds(self, splits: int) -> float:
         """The call's time at `splits` slices a tile: its busiest program's walk, its epilogue's store of the
         output after its products (`stored`: a consumer stores its tile once its products are done), and,
@@ -1015,17 +1100,23 @@ class SplitWalk:
         overlap: reads may run before the first store (row 14189). One wave stores after its products
         as one turn does, and a split's partials and their sum pass after its walk, then its replay's
         launch, idle but for a tile a run flagged (`mosaic_gpu._split_merged`). Each step's wait past its
-        products (`serial`) follows on its program's chain, whatever the stream. Unsplit, a balanced tail's
-        saving (`saved`) comes off it."""
+        products (`serial`) follows on its program's chain, whatever the stream. Its epilogue's work as its
+        consumers issue it (`finished`) runs on their chain after each tile's products and reads: at one turn,
+        one wave or split, after the walk (a one-wave call bound by its stream finishes each tile's reads
+        before its epilogue); at two turns over several waves, each tile's beside the next tile's products in
+        the other turn, the first tile's products before any (its fill) and the last wave's after every
+        product and every read (its drain). Unsplit, a balanced tail's saving (`saved`) comes off it."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waited = self.busiest(splits) * self.serial
         waves = unit_cost.spread(self.output * splits, self.wave)
         saved = self.saved if splits == 1 else 0.0
+        finished = self.finished()
         if self.turns < 2 or waves < 2 or splits > 1:
-            return (self.walk(splits) + waited + self.stored + added) * self.step_seconds - saved
+            return (self.walk(splits) + finished + waited + self.stored + added) * self.step_seconds - saved
         products, stream = self._walked(splits)
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
-        walked = max(products + drained, max(stream, self.first_steps) + self.stored)
+        consumed = max(products + finished / waves, finished + products / waves)
+        walked = max(consumed + drained, max(stream, self.first_steps) + finished / waves + self.stored)
         return (walked + waited) * self.step_seconds - saved
 
     def idles(self, splits: int) -> bool:

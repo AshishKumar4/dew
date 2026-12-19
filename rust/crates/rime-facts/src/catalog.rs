@@ -224,6 +224,10 @@ pub struct Clocked {
     /// A TMA `gather4`'s fixed seconds and seconds an instruction on one multiprocessor; None where
     /// unmeasured.
     pub gather: Option<(f64, f64)>,
+    /// A waited `tcgen05.ld`'s fixed seconds and seconds per byte moved from tensor memory into
+    /// one warpgroup's registers (32x32b loads of a chunk's columns) on one multiprocessor at the
+    /// die's clock; None where unmeasured.
+    pub tmem_load: Option<(f64, f64)>,
 }
 
 /// Named provenance entry recording origin and subject SKU for a target fact.
@@ -338,6 +342,10 @@ impl TargetSpec {
 
     pub fn gather_latency(&self) -> Option<(f64, f64)> {
         self.clocks().gather
+    }
+
+    pub fn tmem_load_latency(&self) -> Option<(f64, f64)> {
+        self.clocks().tmem_load
     }
 
     pub fn fence_latency(&self) -> Option<(f64, f64)> {
@@ -818,6 +826,7 @@ fn b200_clocked() -> Clocked {
         // ring's stages overlap, then issue-bound seconds a gather4 from an L2-resident
         // table (an HBM-resident one takes 7.21 ns).
         gather: Some((130e-9, 4.82e-9)),
+        tmem_load: None,
     }
 }
 
@@ -834,6 +843,7 @@ fn scale_clocked_for_b300(base: &Clocked, clock_scale: f64) -> Clocked {
         store: scale_pair(base.store),
         store_reduce: scale_pair(base.store_reduce),
         gather: scale_pair(base.gather),
+        tmem_load: scale_pair(base.tmem_load),
     }
 }
 
@@ -1001,6 +1011,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     store: None,
                     store_reduce: None,
                     gather: None,
+                    tmem_load: None,
                 },
             )]);
         }
@@ -1026,6 +1037,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     store: None,
                     store_reduce: None,
                     gather: None,
+                    tmem_load: None,
                 },
             )]);
         }
@@ -1119,6 +1131,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                         store: Some((32.5e-9, 15.8e-12)),
                         store_reduce: Some((36.7e-9, 19.74e-12)),
                         gather: None,
+                        tmem_load: None,
                     },
                 ),
                 (
@@ -1134,6 +1147,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                         store: None,
                         store_reduce: None,
                         gather: None,
+                        tmem_load: None,
                     },
                 ),
             ]);
@@ -1223,6 +1237,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     store: None,
                     store_reduce: None,
                     gather: None,
+                    tmem_load: None,
                 },
             )]);
         }
@@ -1307,6 +1322,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     store: None,
                     store_reduce: None,
                     gather: None,
+                    tmem_load: None,
                 },
             )]);
         }
@@ -1798,5 +1814,14 @@ mod tests {
         let b300 = target_by_generation("sm103").unwrap();
         assert_eq!(b300.step_seconds(), Some(5.41e-6));
         assert_eq!(b300.barrier_seconds(), Some(63e-9 * b200_to_b300_clock_scale()));
+        assert_eq!(b200.tmem_load_latency(), None);
+        assert_eq!(b300.tmem_load_latency(), None);
+        let mut seeded = b200_clocked();
+        seeded.tmem_load = Some((80e-9, 2.5e-12));
+        let scale = b200_to_b300_clock_scale();
+        assert_eq!(
+            scale_clocked_for_b300(&seeded, scale).tmem_load,
+            Some((80e-9 * scale, 2.5e-12 * scale))
+        );
     }
 }
