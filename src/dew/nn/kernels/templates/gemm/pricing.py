@@ -354,8 +354,8 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
         chunks = sum(size for size, chunked in zip(sized, plan.chunked, strict=True) if chunked)
         once = sum(sized) - chunks
         return Awaits(len(spans) * fixed, pieces=len(spans) if slots > 1 else 1,
-                      moved=once + chunks * sum(spans) / plan.staged,
-                      first=once + chunks * spans[0] / plan.staged)
+                      moved=once + chunks * sum(spans) // plan.staged,
+                      first=once + chunks * spans[0] // plan.staged)
     if turns > 1 or not allocations.copied_early(family, whole=True):
         return Awaits(fixed, moved=sum(sized))
     seconds = fixed + per_byte * sum(sized)
