@@ -82,13 +82,12 @@ from dew.nn.kernels.templates.gemm import (
     grouped_spec,
     launched_whole,
     layer_matrices,
+    product_sizes,
     quantized,
-    routed_group,
     routed_rows,
     rows_gathered_wide,
     rows_permuted,
     scattered,
-    shares_matrix,
     sides as hook_sides,
 )
 from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_row
@@ -208,7 +207,10 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     before = _prologued(before, prologue_meaning, prologue_tiling)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
-    groups_read = bool(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
+    # Matrices side by side read the call's groups as its own does: one group of them only where each is one
+    # matrix they share too (row 17888).
+    groups_read = (any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
+                   or any(grouped_shape(each.shape)[0] != 1 for each in beside))
     rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
@@ -649,17 +651,20 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
     if not _packed_takes(refused):
         raise ValueError("a packed matrix's product takes no prologue, pair, transposed matrix or several "
                          "outputs")
+    # Its products' groups as an unpacked call's (`_grouped`): one of the routed rows where they share its one
+    # matrix, every route's alike; its epilogue each group's (row 17892).
+    sizes = None if group_sizes is None else product_sizes(group_sizes, grouped_shape(matrix.shape)[0],
+                                                           stacked=layer is not None)
     if isinstance(matrix, NvFp4):
-        summed = nvfp4_product(lhs, matrix, group_sizes, gather=gather, layer=layer, out_dtype=jnp.float32,
+        summed = nvfp4_product(lhs, matrix, sizes, gather=gather, layer=layer, out_dtype=jnp.float32,
                                interpret_on_cpu=interpret_on_cpu)
     elif isinstance(matrix, Bf16Window):
         # A window reaches here only where it takes the call, gather and layer none (`_window_served`).
-        summed = window_product(lhs, matrix, group_sizes, out_dtype=jnp.float32,
-                                interpret_on_cpu=interpret_on_cpu)
+        summed = window_product(lhs, matrix, sizes, out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
     else:
         if gather is not None or layer is not None:
             raise ValueError(f"{type(matrix).__name__} product in gemm does not take gather or layer")
-        summed = ternary_weight_product(lhs, matrix, group_sizes, quantize_activations=False,
+        summed = ternary_weight_product(lhs, matrix, sizes, quantize_activations=False,
                                         out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
     if epilogue.fn is not None:
         arrays, axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
@@ -2460,9 +2465,8 @@ def _grouped(lhs, rhs, paired, group_sizes, layer=None, *, groups_read: bool = T
     product every kernel takes (`routed_group`: CUTLASS's a matrix a group, row 17875)."""
     rhs, paired, layer = layer_matrices(rhs, paired, group_sizes, layer)
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
-    if (group_sizes is not None and layer is None and not groups_read
-            and shares_matrix(grouped_shape(rhs.shape)[0], sizes.shape[0])):
-        sizes = routed_group(sizes)
+    if group_sizes is not None:
+        sizes = product_sizes(sizes, grouped_shape(rhs.shape)[0], stacked=layer is not None, read=groups_read)
     stored = 1 if group_sizes is None else rhs.shape[1]
     return rhs, paired, sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
 

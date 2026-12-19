@@ -249,6 +249,17 @@ def routed_group(group_sizes: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
     return jnp.sum(group_sizes, keepdims=True, dtype=jnp.int32)
 
 
+def product_sizes(group_sizes: jax.Array | np.ndarray, matrices: int, *, stacked: bool = False,
+                  read: bool = False) -> jax.Array | np.ndarray:
+    """`group_sizes` as a call's products take them: one group of every routed row where its groups share its
+    one matrix (`shares_matrix`; `stacked`, a stack's layer, never) and no hook reads them (`read`), the
+    plain product every route takes (`routed_group`: CUTLASS's and XLA's products a matrix a group, rows
+    17875 and 17892), packed or not; else as they are. Its hooks read the call's groups as given."""
+    if not read and shares_matrix(matrices, group_sizes.shape[0], stacked=stacked):
+        return routed_group(group_sizes)
+    return group_sizes
+
+
 def layer_matrices(rhs, paired, group_sizes, layer) -> tuple:
     """A grouped call's matrix and its pair's as its launches read them, and its stack's `layer` left: a
     stack's layer (`gemm.gemm`'s `[layers, matrices, depth, width]` at `layer`) of one matrix its groups all
