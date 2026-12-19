@@ -852,7 +852,7 @@ def test_a_b300s_four_streams_read_derives_two_programs_to_issue_its_read_out():
     with generation.assumed("sm103"), tuning.seen() as seen:
         jax.eval_shape(product, *shapes)
     tiles = {each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)}
-    assert tiles and all(tile is not None and tile.programs == 2 for tile in tiles), tiles
+    assert tiles and all(isinstance(tile, tiling.Tiles) and tile.programs == 2 for tile in tiles), tiles
 
 
 def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out():
