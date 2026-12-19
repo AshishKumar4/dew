@@ -4,7 +4,7 @@ holds strings; the live measuring rank alone owns the graphs for the duration of
 import contextlib
 import contextvars
 import hashlib
-from collections.abc import Callable, Hashable
+from collections.abc import Hashable
 from typing import NamedTuple
 
 import jax
@@ -20,10 +20,8 @@ from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
 
 
-def fingerprint(closed, *, held: Callable[[jax.Array | np.ndarray], tuple] | None = None) -> str:
-    """The structural fingerprint of a program that is already traced, with its captured constants, every
-    nested program's too: each constant by its values on the host, or as `held` gives its parts (two
-    programs compared live, their constants apart from their structure: `locality._alike`)."""
+def fingerprint(closed) -> str:
+    """The structural fingerprint of a program that is already traced, with its captured constants."""
     digest = hashlib.sha256()
 
     def update(*parts) -> None:
@@ -36,9 +34,7 @@ def fingerprint(closed, *, held: Callable[[jax.Array | np.ndarray], tuple] | Non
 
     def constants(values) -> None:
         for constant in values:
-            if held is not None:
-                update("held", *held(constant))
-            elif isinstance(constant, jax.core.Tracer):
+            if isinstance(constant, jax.core.Tracer):
                 update("traced", constant.shape, str(constant.dtype))
             else:
                 value = _host(constant)
@@ -165,7 +161,7 @@ def candidate(op, bucket, config):
         args, kwargs = fill(list(arrays))
         return configured(*args, **kwargs)
 
-    with generation.probing(), refusals.unblocked():
+    with _cache.KERNEL_SEEN(None), refusals.unblocked():
         # Trace the complete configured launch, including rewalks, deferred hooks and pulled products,
         # not merely the hook's nominal tile or the name carried by its kernel.
         return jax.make_jaxpr(report.reversed_run(run) if op.pulled else run)(*specs)

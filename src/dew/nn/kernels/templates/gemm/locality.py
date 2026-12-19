@@ -783,25 +783,26 @@ def _alike(first, other) -> bool:
     """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
     every tile: the same binding (a hook declared local), or restrictions each computed by a cell
     (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one:
-    their structure alike (`tuning_evidence.fingerprint`'s walk: every equation, its parameters and context,
-    every nested program) and each constant they capture, in the walk's order, one value (`_same`), so any
-    tile of either is that cell's map (row 17883: a grouped-query projection's round trip through bf16 at
-    128 query and 64 key columns)."""
+    their structure the same in this process (`terms.jaxpr_digest`'s in-process key: every equation, its
+    primitive, parameters and context, every nested program, by their identities) and each constant they
+    and their nested programs capture, in turn, one value (`_same`), so any tile of either is that cell's
+    map (row 17883: a grouped-query projection's round trip through bf16 at 128 query and 64 key
+    columns)."""
     if other is first:
         return True
     mine, theirs = _cell(first), _cell(other)
     if mine is None or theirs is None:
         return False
     (context, captured), (other_context, other_captured) = mine, theirs
-    return context == other_context and all(
-        _same(constant, theirs) for constant, theirs in zip(captured, other_captured, strict=True))
+    return context == other_context and len(captured) == len(other_captured) and all(
+        _same(constant, held) for constant, held in zip(captured, other_captured, strict=True))
 
 
 def _cell(binding) -> tuple[tuple, list] | None:
     """A binding's cell (`RowProgram.cell`, at traced block indices and its unit's operands) as `_alike`
-    compares it: its context beside its closed program's structure, its constants apart in its walk's order
-    (each held live, never read back); None where no cell computes it."""
-    from dew.nn.kernels.tuning_evidence import fingerprint
+    compares it: its context beside its closed program's in-process structure, and the constants it and
+    its nested programs capture (`_captured`), held live, never read back; None where no cell computes it."""
+    from dew.algebra.terms import jaxpr_digest
 
     rule = _program(binding)
     rule = rule.row if isinstance(rule, DenseProgram) else rule
@@ -816,14 +817,18 @@ def _cell(binding) -> tuple[tuple, list] | None:
     def cell_of(row, column, *tiles):
         return cell((row, column), (), *tiles)
 
-    captured: list = []
+    closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
+    structure = jaxpr_digest(closed, in_process=True)
+    return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes), structure), _captured(closed)
 
-    def held(constant: jax.Array | np.ndarray) -> tuple:
-        captured.append(constant)
-        return ()
 
-    structure = fingerprint(jax.make_jaxpr(cell_of)(index, index, *shapes), held=held)
-    return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes), structure), captured
+def _captured(program) -> list:
+    """The constants a closed program captures, then each nested program's, in its equations' order."""
+    found = list(program.consts)
+    for equation in getattr(program, 'jaxpr', program).eqns:
+        for inner in core.jaxprs_in_params(equation.params):
+            found.extend(_captured(inner))
+    return found
 
 
 def _same(constant, other) -> bool:
