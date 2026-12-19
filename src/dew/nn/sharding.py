@@ -1138,21 +1138,26 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
     the rows first, one its type places on no Explicit mesh among them (which `manual_map` would leave as it
     lies) and one of a single row the call's rows share broadcast to them; `whole` on every shard."""
     leaves = [leaf for leaf in jax.tree.leaves(operands) if isinstance(leaf, jax.Array)]
-    rows = next((placed.spec[0] for leaf in leaves
-                 if (placed := explicit_spec(leaf)) is not None and placed.spec[0] is not None), None)
-    if rows is None:
+    anchor, placed = next(((leaf, p) for leaf in leaves
+                           if (p := explicit_spec(leaf)) is not None and p.spec.partitions
+                           and p.spec.partitions[0] is not None), (None, None))
+    if placed is None or anchor is None:
         return local(*operands, *whole)
+    rows = placed.spec.partitions[0]
     spec, every = jax.sharding.PartitionSpec(rows), jax.sharding.PartitionSpec()
+    row_sharding = jax.sharding.NamedSharding(placed.mesh, spec)
+    whole_sharding = jax.sharding.NamedSharding(placed.mesh, every)
     batch = max(leaf.shape[0] for leaf in leaves)
 
     def on_rows(leaf):
         if not isinstance(leaf, jax.Array):
             return leaf
-        return jax.sharding.reshard(jnp.broadcast_to(leaf, (batch, *leaf.shape[1:])), spec)
+        return jax.sharding.reshard(jnp.broadcast_to(leaf, (batch, *leaf.shape[1:])), row_sharding)
 
     operands = jax.tree.map(on_rows, operands)
-    whole = tuple(jax.sharding.reshard(array, every) for array in whole)
-    return manual_map(local, (spec,) * len(operands) + (every,) * len(whole), spec)(*operands, *whole)
+    whole = tuple(jax.sharding.reshard(array, whole_sharding) for array in whole)
+    with typed_mesh(anchor):
+        return manual_map(local, (spec,) * len(operands) + (every,) * len(whole), spec)(*operands, *whole)
 
 
 def leading_row(stacked, index: tuple[int, ...]):

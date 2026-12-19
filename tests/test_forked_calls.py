@@ -6,6 +6,7 @@ verify) reads each token as its path decoded alone; a model that would compute f
 rows whole.
 """
 
+import contextlib
 import dataclasses
 import math
 
@@ -16,7 +17,7 @@ import pytest
 from flax import linen as nn
 from forks_support import LAYOUTS, assert_forks_as_own_rows
 from model_support import TINY_DECODER, float64_twin
-from reference_error import assert_as_exact, dew_path
+from reference_error import assert_as_exact, assert_rows_near, dew_path
 
 from dew.data.forked_rows import ForkedRows
 from dew.layout import Forks, coordinates
@@ -425,5 +426,203 @@ def test_a_cached_windowed_block_over_forks_attends_as_its_dense_rule():
     dense = scaled_dot_product_attention(query, key, value, mask=jnp.asarray(seen)[None, None],
                                          implementation="reference")
     np.testing.assert_array_equal(np.asarray(spans), np.asarray(dense))
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("mixer", ["lightning_attention", "gated_delta_net", "memory"])
+def test_forked_rows_over_an_explicit_sequence_split_match_separate_rows(mixer):
+    """Shared-prefix rows (`ForkedRows.pack`, each block's prefix continued by multiple branches) scored and
+    differentiated through recurrent mixers (`forked_scan`, `held_scan`, `_forked_shares`) on an Explicit
+    data-and-sequence mesh (`MeshSpec(data=2, sequence=2, explicit=('data', 'sequence'))`) match separate
+    unsplit rows in forward logits and every parameter gradient while preserving Explicit output placement."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.training import MeshSpec
+
+    rows = [
+        *ROWS[:4],
+        [17, 18, 19, 20, 21, 22, 23, 24],
+        [17, 18, 19, 20, 21, 22, 25, 26],
+        [17, 18, 19, 20, 21, 22, 27, 28, 29],
+        [17, 18, 19, 20, 21, 22, 23, 30],
+    ]
+    shared = ForkedRows.pack(rows, WIDTH, blocks=2)
+    whole = ForkedRows.pack(rows, WIDTH, share=False, documents=1)
+    assert shared.tokens.shape == (2, WIDTH) and shared.coordinates.forks is not None
+    model = hybrid_model(mixer)
+    assert model.fork_refusal(train=True) is None
+    variables = nn.unbox(model.init(jax.random.key(0), jnp.asarray(whole.tokens),
+                                    coordinates=whole.coordinates))
+    mask = np.asarray(shared.index >= 0)
+    row_weights = np.where(
+        mask[..., None],
+        np.random.default_rng(0x17966).normal(size=(*mask.shape, VOCAB)).astype(np.float32),
+        0.0,
+    )
+    shared_weights = np.zeros((shared.tokens.shape[0], WIDTH, VOCAB), np.float32)
+    per_block = len(rows) // 2
+    for row_idx in range(len(rows)):
+        block_idx = row_idx // per_block
+        for pos, slot in enumerate(np.asarray(shared.index[row_idx])):
+            if slot >= 0:
+                shared_weights[block_idx, int(slot)] += row_weights[row_idx, pos]
+
+    def ref_step(params):
+        def loss(p):
+            logits = model.apply({**variables, "params": p}, jnp.asarray(whole.tokens),
+                                 coordinates=whole.coordinates)
+            return jnp.sum(whole.gathered(logits) * jnp.asarray(row_weights)), logits
+
+        grads, logits = jax.grad(loss, has_aux=True)(params)
+        return logits, grads
+
+    whole_logits, whole_grads = jax.jit(ref_step)(variables["params"])
+
+    mesh = MeshSpec(sequence=2, explicit=("data", "sequence")).build(jax.devices()[:4])
+    split_2d = NamedSharding(mesh, PartitionSpec("data", "sequence"))
+    split_rows = NamedSharding(mesh, PartitionSpec("data", None))
+    split_3d = NamedSharding(mesh, PartitionSpec("data", "sequence", None))
+
+    def place_leaf(leaf):
+        if jnp.shape(leaf) == shared.tokens.shape:
+            return jax.device_put(jnp.asarray(leaf), split_2d)
+        if jnp.ndim(leaf) == 2 and leaf.shape[0] == shared.tokens.shape[0]:
+            return jax.device_put(jnp.asarray(leaf), split_rows)
+        return leaf
+
+    def explicit_step(params, tokens, coords, weights, base):
+        def loss(p):
+            logits = model.apply({**variables, "params": p}, tokens, coordinates=coords)
+            return jnp.sum(logits * weights), logits
+
+        grads, logits = jax.grad(loss, has_aux=True)(params)
+        assert coords.forks is not None and coords.segments is not None
+        kw_positions = coords.forks.positions(coords.segments, valid=coords.valid, base=base)
+        return logits, grads, coords.predecessors(), kw_positions
+
+    base_host = np.asarray([3, 5], np.int32)
+    replicated_params = NamedSharding(mesh, PartitionSpec())
+    placed_params = jax.tree.map(lambda leaf: jax.device_put(leaf, replicated_params), variables["params"])
+    placed_tokens = jax.device_put(jnp.asarray(shared.tokens), split_2d)
+    placed_coords = jax.tree.map(place_leaf, shared.coordinates)
+    placed_weights = jax.device_put(jnp.asarray(shared_weights), split_3d)
+    placed_base = jax.device_put(jnp.asarray(base_host), NamedSharding(mesh, PartitionSpec("data")))
+    expected_preds = shared.coordinates.predecessors(xp=np)
+    assert shared.coordinates.forks is not None and shared.coordinates.segments is not None
+    expected_kw_pos = shared.coordinates.forks.positions(
+        shared.coordinates.segments, valid=shared.coordinates.valid, base=base_host, xp=np)
+    # Exercise both with ambient `jax.set_mesh(mesh)` and meshless (Explicit types only, no `set_mesh`).
+    for with_mesh in (True, False):
+        scope = jax.set_mesh(mesh) if with_mesh else contextlib.nullcontext()
+        with scope, nn.logical_axis_rules(DEFAULT_RULES):
+            logits, grads, preds, kw_positions = jax.jit(explicit_step)(
+                placed_params, placed_tokens, placed_coords, placed_weights, placed_base)
+        assert logits.sharding.is_equivalent_to(split_3d, 3), (with_mesh, logits.sharding, split_3d)
+        assert kw_positions.sharding.is_equivalent_to(split_2d, 2), (with_mesh, kw_positions.sharding)
+        np.testing.assert_array_equal(np.asarray(preds), expected_preds)
+        np.testing.assert_array_equal(np.asarray(kw_positions), expected_kw_pos)
+        assert_rows_near(np.asarray(shared.gathered(jnp.asarray(logits)))[mask],
+                         np.asarray(whole.gathered(jnp.asarray(whole_logits)))[mask],
+                         f"{mixer} explicit forked logits (mesh={with_mesh})", scaled=1e-4)
+        grad_leaves = jax.tree.leaves(grads)
+        assert any(float(np.max(np.abs(np.asarray(leaf)))) > 0.0 for leaf in grad_leaves)
+        for index, (got, want) in enumerate(zip(grad_leaves, jax.tree.leaves(whole_grads), strict=True)):
+            got_arr, want_arr = np.asarray(got), np.asarray(want)
+            assert np.isfinite(got_arr).all()
+            assert_rows_near(got_arr.reshape(1, -1), want_arr.reshape(1, -1),
+                             f"{mixer} explicit forked grad[{index}] (mesh={with_mesh})", scaled=1e-4)
+    if mixer in ("lightning_attention", "gated_delta_net"):
+        _check_forked_recurrence_sm103_hlo(mixer, rows)
+
+
+def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> None:
+    """Compile the Explicit sequence-split forked recurrent mixer on `sm103` (`MeshSpec(sequence=2,
+    explicit=('data', 'sequence'))`) with gradients and verify the recurrent route matches the unsplit
+    baseline (`GATED_DELTA_RULE`), emits matching recurrence kernels with zero spills, and bounds sequence
+    `all-gather` communication."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.distributed.placement import unboxed
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled, refusals
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    b300_mesh = MeshSpec(sequence=2, explicit=("data", "sequence")).build(
+        compile_only_gpus("sm103", 4))
+    split_2d = NamedSharding(b300_mesh, PartitionSpec("data", "sequence"))
+    split_rows = NamedSharding(b300_mesh, PartitionSpec("data", None))
+    split_3d = NamedSharding(b300_mesh, PartitionSpec("data", "sequence", None))
+    unsplit_3d = NamedSharding(b300_mesh, PartitionSpec("data", None, None))
+    replicated = NamedSharding(b300_mesh, PartitionSpec())
+
+    b300_width = 256
+    b300_shared = ForkedRows.pack(rows, b300_width, blocks=2)
+    b300_fields = (
+        {"linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 64,
+         "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4}
+        if mixer == "gated_delta_net" else {"block_size": 64}
+    )
+    b300_model = CausalTransformer(
+        vocab_size=VOCAB, emb_features=128, num_layers=2, num_heads=2, head_dim=64, mlp_features=256,
+        max_seq_len=b300_width, dtype="bfloat16", layer_types=("linear_attention", "full_attention"),
+        kinds={"linear_attention": {"mixer": {"class": mixer, "fields": b300_fields}}},
+    )
+
+    def compile_placed(*, seq_split: bool):
+        tok_sharding = split_2d if seq_split else split_rows
+        out_sharding = split_3d if seq_split else unsplit_3d
+        tok_spec = jax.ShapeDtypeStruct(b300_shared.tokens.shape, jnp.int32, sharding=tok_sharding)
+
+        def spec_leaf(leaf):
+            arr = np.asarray(leaf)
+            if arr.shape == b300_shared.tokens.shape:
+                return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=tok_sharding)
+            if arr.ndim == 2 and arr.shape[0] == b300_shared.tokens.shape[0]:
+                return jax.ShapeDtypeStruct(arr.shape, arr.dtype, sharding=split_rows)
+            return leaf
+
+        coords_spec = jax.tree.map(spec_leaf, b300_shared.coordinates)
+        weights_spec = jax.ShapeDtypeStruct((*b300_shared.tokens.shape, VOCAB), jnp.bfloat16,
+                                            sharding=out_sharding)
+        with compiling_for("sm103", b300_mesh), jax.set_mesh(b300_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            raw_vars = unboxed(jax.eval_shape(b300_model.init, jax.eval_shape(jax.random.key, 0), tok_spec,
+                                              coordinates=coords_spec))
+            param_specs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=replicated),
+                                       raw_vars["params"])
+
+            def step(params, tokens, coords, weights):
+                def loss(p):
+                    logits = jnp.asarray(b300_model.apply({"params": p}, tokens, coordinates=coords))
+                    return jnp.sum(logits.astype(jnp.float32) * weights.astype(jnp.float32)), logits
+
+                grads, logits = jax.grad(loss, has_aux=True)(params)
+                return logits, grads
+
+            with refusals.scope(), generation.routes() as routes:
+                lowered = jax.jit(step).lower(param_specs, tok_spec, coords_spec, weights_spec)
+                exe = lowered.compile()
+                assert not refusals.misses()
+        recur_routes = [(r.kernel, r.refusal) for r in routes
+                        if r.choice == generation.Choice.GATED_DELTA_RULE.value]
+        calls = sorted(call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True))
+        all_gathers = [name for name, inst in hlo_instructions(exe).items() if inst.op == "all-gather"]
+        return exe.output_shardings[0], recur_routes, calls, all_gathers, assembled.binaries(exe)
+
+    unsplit_sharding, unsplit_routes, unsplit_calls, _, _ = compile_placed(seq_split=False)
+    split_sharding, split_routes, split_calls, split_ag, binaries = compile_placed(seq_split=True)
+    assert unsplit_sharding.is_equivalent_to(unsplit_3d, 3), unsplit_sharding
+    assert split_sharding.is_equivalent_to(split_3d, 3), split_sharding
+    assert split_routes and split_routes == unsplit_routes, (split_routes, unsplit_routes)
+    assert all(refusal is None and kernel != "xla" for kernel, refusal in split_routes), split_routes
+    assert split_calls and split_calls == unsplit_calls, (split_calls, unsplit_calls)
+    assert binaries and not any(binary.spills or binary.frame for binary in binaries), binaries
+    assert split_ag, "Explicit sequence split must gather sequence operands at the forked recurrence boundary"
+
 
 

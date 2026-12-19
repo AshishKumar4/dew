@@ -99,7 +99,7 @@ from .precision import (
     sums_in_float64,
 )
 from .precision_values import asks_default_precision
-from .sharding import SCORES, concatenated, sequence_shards, varying_like
+from .sharding import SCORES, concatenated, sequence_shards, typed_mesh, varying_like
 from .visibility import window_sides
 
 if TYPE_CHECKING:
@@ -1156,6 +1156,28 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     `output_hook` (`template.Hooks.output`'s, a gate) on its output, in the template's launch where a call no
     derivative is taken of allows it (`attention_kernel`), else past the call (`_output_applied`).
     """
+    with typed_mesh(query):
+        return _scaled_dot_product_attention_body(
+            query, key, value, dtype=dtype, precision=precision,
+            force_fp32_for_softmax=force_fp32_for_softmax, implementation=implementation, causal=causal,
+            sliding_window=sliding_window, mask=mask, bias=bias, wide_logits=wide_logits, sinks=sinks,
+            softcap=softcap, segment_ids=segment_ids, max_segments=max_segments,
+            key_value_seq_lengths=key_value_seq_lengths, dropout_rate=dropout_rate,
+            dropout_rng=dropout_rng, deterministic=deterministic, key_segment_ids=key_segment_ids,
+            key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
+            image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
+            query_slots=query_slots, scale_logits=scale_logits, mask_fill=mask_fill, route=route,
+            deciding=deciding, query_prologue=query_prologue, key_prologue=key_prologue,
+            output_hook=output_hook)
+
+
+def _scaled_dot_product_attention_body(
+        query, key, value, *, dtype, precision, force_fp32_for_softmax, implementation: AttentionImpl,
+        causal, sliding_window, mask, bias, wide_logits, sinks, softcap, segment_ids, max_segments,
+        key_value_seq_lengths, dropout_rate, dropout_rng, deterministic, key_segment_ids,
+        key_value_seq_starts, block_groups, image_groups, key_valid, key_runs, places, query_slots,
+        scale_logits, mask_fill: float | None, route: Route | None, deciding: list[Route] | None,
+        query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None):
     value, in_key = _value_of(key, value)
     shards = sequence_shards()
     query, key, prologues, in_key = _prologues_kept(
@@ -1164,7 +1186,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     words = _dropping(dropout_rate, deterministic, dropout_rng)
     segment_ids = _documents_of(segment_ids, key_segment_ids)
     if not causal and key_runs is None:
-        # A call that sees every key sees its groups'; one over runs reads its blocks whole past its window.
+        # A call that sees every key sees its groups'; one over runs reads its blocks whole past its
+        # window.
         block_groups = image_groups = None
     if sliding_window is None:
         places = None
@@ -1197,7 +1220,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
                      key_value_seq_lengths=key_value_seq_lengths,
                      key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
                      image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
-                     query_slots=query_slots, dropout_rate=rate, dropout_seed=words, output_hook=output_hook)
+                     query_slots=query_slots, dropout_rate=rate, dropout_seed=words,
+                     output_hook=output_hook)
     return checkpoint_name(out, Residual.ATTENTION_OUTPUT)
 
 

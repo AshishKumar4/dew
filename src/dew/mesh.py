@@ -199,25 +199,65 @@ def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
     return sharding if explicit else None
 
 
-def inferred_like[**Given, Out](function: Callable[Given, Out], like: jax.Array,
-                                *among: jax.Array | None) -> Callable[Given, Out]:
+def inferred_like[**Given, Out](function: Callable[Given, Out],
+                                like: jax.Array | jax.sharding.PartitionSpec) -> Callable[Given, Out]:
     """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
     results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
-    `like` or any operand of it named `among` (a gathered loop's passes, `dew.nn.backbones.looping`; a
-    call's layout beside its activations, `dew.nn.linear.forked_conv`); `function` itself otherwise. A
-    derivation of per-token tables from a call's token ids (`dew.layout.Forks`) reads tables of the row's
-    documents beside the split ids, which no scatter, gather or selection of it could place."""
-    placements = [explicit_placement(jax.typeof(operand))
-                  for operand in (like, *among) if operand is not None]
-    split = [placed for placed in placements
-             if placed is not None and spec_axes(placed.spec) & set(placed.mesh.explicit_axes)]
-    if not split:
-        return function
-    # One spec for every result, its dimensions past `like`'s whole (`like` whole: every one of them).
-    placed = placements[0]
-    lead = (*(() if placed is None else placed.spec.partitions), *(None,) * like.ndim)[:like.ndim]
-    return jax.sharding.auto_axes(axes=split[0].mesh.explicit_axes,
-                                  out_sharding=jax.sharding.PartitionSpec(*lead))(function)
+    `like` or any array leaf in the call's arguments (positional or keyword, marshalled positionally so
+    `auto_axes` converts every array argument while keeping non-array values static); `function` itself
+    otherwise. When no ambient mesh is active, binds the resolved operand's abstract mesh (or its concrete
+    mesh when called eagerly outside a trace) so `auto_axes` converts Explicit operands on meshless calls."""
+    from jax._src import core as jax_core
+
+    target: Callable[..., Out] = function
+
+    def call(*args: Given.args, **kwargs: Given.kwargs) -> Out:
+        leaves, treedef = jax.tree_util.tree_flatten((args, kwargs))
+        array_positions = [position for position, leaf in enumerate(leaves) if isinstance(leaf, jax.Array)]
+        dynamic = tuple(leaves[position] for position in array_positions)
+        anchors = dynamic if isinstance(like, jax.sharding.PartitionSpec) else (like, *dynamic)
+        placements = [explicit_placement(jax.typeof(operand)) for operand in anchors]
+        split = [placed for placed in placements
+                 if placed is not None and spec_axes(placed.spec) & set(placed.mesh.explicit_axes)]
+        if not split:
+            return function(*args, **kwargs)
+        # Preserve an active ambient mesh (including Manual axes); bind the operand's mesh on meshless calls.
+        ambient = jax.sharding.get_abstract_mesh()
+        mesh = split[0].mesh.abstract_mesh if ambient.empty else ambient
+        if not mesh.explicit_axes:
+            return function(*args, **kwargs)
+        # One spec for every result, its dimensions past `like`'s whole (`like` whole: every one of them).
+        if isinstance(like, jax.sharding.PartitionSpec):
+            lead = like.partitions
+        else:
+            placed = explicit_placement(jax.typeof(like))
+            lead = (*(() if placed is None else placed.spec.partitions), *(None,) * like.ndim)[:like.ndim]
+
+        def rebuilt(*arrays: jax.Array) -> Out:
+            filled = list(leaves)
+            for position, array in zip(array_positions, arrays, strict=True):
+                filled[position] = array
+            re_args, re_kwargs = jax.tree_util.tree_unflatten(treedef, filled)
+            return target(*re_args, **re_kwargs)
+
+        if ambient.empty:
+            concrete = None if not jax_core.trace_state_clean() else next(
+                (sh.mesh for op in anchors
+                 if isinstance(sh := getattr(op, "sharding", None), jax.sharding.NamedSharding)
+                 and isinstance(sh.mesh, jax.sharding.Mesh)), None)
+            scope = (jax.set_mesh(concrete) if concrete is not None
+                     else jax.sharding.use_abstract_mesh(mesh))
+            out_sharding: jax.sharding.NamedSharding | jax.sharding.PartitionSpec = (
+                jax.sharding.NamedSharding(
+                    concrete if concrete is not None else mesh, jax.sharding.PartitionSpec(*lead)))
+        else:
+            scope = contextlib.nullcontext()
+            out_sharding = jax.sharding.PartitionSpec(*lead)
+        with scope:
+            return jax.sharding.auto_axes(axes=mesh.explicit_axes,
+                                          out_sharding=out_sharding)(rebuilt)(*dynamic)
+
+    return call
 
 
 @contextlib.contextmanager

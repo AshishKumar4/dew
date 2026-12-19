@@ -17,6 +17,7 @@ itself alone (`dew.nn.protocols.ForkedCalls`) and draws nothing at random; a cal
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Mapping, Sequence
 
 import jax
@@ -27,6 +28,7 @@ from flax import struct
 from dew.batch import BLOCKS_FIELD
 from dew.data.tokens import common_prefix
 from dew.layout import Coordinates, Forks, coordinates
+from dew.mesh import explicit_placement, inferred_like, mesh_axes
 
 
 @struct.dataclass
@@ -59,15 +61,28 @@ class ForkedRows:
         blocks = self.blocks
         windows, width = values.shape[:2]
         rest = values.shape[2:]
-        flat = values.reshape(blocks, (windows // blocks) * width, *rest)
-        index = self.index.reshape(blocks, -1, self.index.shape[-1])
+        index = jnp.asarray(self.index)
 
-        def taken(block, at):
-            picked = jnp.take(block, jnp.maximum(at, 0), axis=0)
-            return jnp.where((at >= 0).reshape(*at.shape, *(1,) * len(rest)), picked, 0)
+        def gather_blocks(vals: jax.Array, slots: jax.Array) -> jax.Array:
+            flat = vals.reshape(blocks, (windows // blocks) * width, *rest)
+            grouped = slots.reshape(blocks, -1, slots.shape[-1])
 
-        out = jax.vmap(taken)(flat, index)
-        return out.reshape(self.rows, self.index.shape[-1], *rest)
+            def taken(block, at):
+                picked = jnp.take(block, jnp.maximum(at, 0), axis=0)
+                return jnp.where((at >= 0).reshape(*at.shape, *(1,) * len(rest)), picked, 0)
+
+            out = jax.vmap(taken)(flat, grouped)
+            return out.reshape(self.rows, slots.shape[-1], *rest)
+
+        placed = explicit_placement(jax.typeof(values))
+        if placed is not None:
+            parts = (*placed.spec.partitions, *(None,) * values.ndim)[:values.ndim]
+            lead = parts[0]
+            if lead is not None and self.rows % math.prod(placed.mesh.shape[a] for a in mesh_axes(lead)):
+                lead = None
+            out_spec = jax.sharding.PartitionSpec(lead, None, *parts[2:])
+            return inferred_like(gather_blocks, out_spec)(values, index)
+        return inferred_like(gather_blocks, index)(values, index)
 
     def targets(self, values: jax.Array) -> jax.Array:
         """A next-token loss's `values` over the windows `[P, W - 1, ...]` (the token at `t + 1`'s at `t`, as

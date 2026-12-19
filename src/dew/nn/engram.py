@@ -40,7 +40,6 @@ import dataclasses
 import functools
 from typing import ClassVar
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -313,9 +312,7 @@ def _forked_lookback(compressed, laid: Coordinates, forks: Forks, size: int, his
     its arrays leaves the call to the partitioner, its results placed as `compressed` lies (`inferred_like`,
     as `forked_conv`)."""
     compressed = jnp.asarray(compressed)
-    lookback = functools.partial(_forked_lookback_body, size=size)
-    return inferred_like(lookback, compressed, *jax.tree.leaves((laid, forks, history, stop)))(
-        compressed, laid, forks, history, stop)
+    return inferred_like(_forked_lookback_body, compressed)(compressed, laid, forks, history, stop, size=size)
 
 
 def _forked_lookback_body(compressed, laid: Coordinates, forks: Forks, history, stop, *, size: int):
