@@ -651,20 +651,19 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
     if not _packed_takes(refused):
         raise ValueError("a packed matrix's product takes no prologue, pair, transposed matrix or several "
                          "outputs")
-    # Its products' groups as an unpacked call's (`_grouped`): one of the routed rows where they share its one
-    # matrix, every route's alike; its epilogue each group's (row 17892).
-    sizes = None if group_sizes is None else product_sizes(group_sizes, grouped_shape(matrix.shape)[0],
-                                                           stacked=layer is not None)
+    # Each product takes a bank its groups share as one group of the routed rows (`product_sizes`, row
+    # 17892); its epilogue reads each logical group's sides.
     if isinstance(matrix, NvFp4):
-        summed = nvfp4_product(lhs, matrix, sizes, gather=gather, layer=layer, out_dtype=jnp.float32,
+        summed = nvfp4_product(lhs, matrix, group_sizes, gather=gather, layer=layer, out_dtype=jnp.float32,
                                interpret_on_cpu=interpret_on_cpu)
     elif isinstance(matrix, Bf16Window):
         # A window reaches here only where it takes the call, gather and layer none (`_window_served`).
-        summed = window_product(lhs, matrix, sizes, out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
+        summed = window_product(lhs, matrix, group_sizes, out_dtype=jnp.float32,
+                                interpret_on_cpu=interpret_on_cpu)
     else:
         if gather is not None or layer is not None:
             raise ValueError(f"{type(matrix).__name__} product in gemm does not take gather or layer")
-        summed = ternary_weight_product(lhs, matrix, sizes, quantize_activations=False,
+        summed = ternary_weight_product(lhs, matrix, group_sizes, quantize_activations=False,
                                         out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
     if epilogue.fn is not None:
         arrays, axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
@@ -1051,6 +1050,9 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
 
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
+    if group_sizes is not None:
+        # A bank its groups share, one group of the routed rows on every route (row 17892).
+        group_sizes = product_sizes(group_sizes, grouped_shape(matrix.shape)[0], stacked=layer is not None)
     # The packed launch reads a plain table: a `Gather`'s rows formed in XLA.
     gather = None if gather is None else gather_rows(gather)
     matrix.admitted()

@@ -316,12 +316,12 @@ def test_groups_sharing_a_matrix_no_hook_reads_them_by_take_cutlass_named_as_one
 
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_each_groups(kernel):
-    """A grouped call of a lossless bf16 window (`Bf16Window`, `[1, 128, 128]`) its two groups share (40 and
-    70 rows of 128, the last 18 past them), its epilogue a column vector a group: the window's product named
-    Mosaic GPU's (an H100's, interpreted) and named XLA's alike take its groups as one of the routed rows
-    (`templates.gemm.product_sizes`), where XLA's ragged dot was handed two groups of one decoded matrix and
-    refused them (row 17892); its epilogue each logical group's vector, a row past the groups the last's on
-    no product; exact."""
+    """A lossless bf16 window (`Bf16Window`, `[1, 128, 128]`) its two groups share (40 and 70 rows of 128,
+    the last 18 past them): its product (`gemm.window_product`) named Mosaic GPU's (an H100's, interpreted)
+    and named XLA's alike take its groups as one of the routed rows (`templates.gemm.product_sizes`), where
+    XLA's ragged dot was handed two groups of one decoded matrix and refused them (row 17892), a row past
+    the groups none of it; and `gemm.gemm` of it through an epilogue of a column vector a group reads each
+    logical group's vector, a row past the groups the last's; exact."""
     from dew.nn.kernels.formats import Bf16Window
 
     rng = np.random.default_rng(17892)
@@ -338,15 +338,20 @@ def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_e
         return gemm.gemm(rows, window, jnp.asarray(sizes), epilogue=Hook(added, (Side(vectors, ("groups",
                          "columns")),)), out_dtype=jnp.float32, interpret_on_cpu=True)
 
+    def product(rows):
+        return gemm.window_product(rows, window, jnp.asarray(sizes), out_dtype=jnp.float32,
+                                   interpret_on_cpu=True)
+
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
           generation.routes() as seen):
-        got = np.asarray(jax.jit(call)(rows, vectors))
-    assert any(route.kernel == kernel and "window" in route.site for route in seen), seen
+        got = np.asarray(jax.jit(product)(rows)), np.asarray(jax.jit(call)(rows, vectors))
+    assert any(route.kernel == kernel for route in seen), seen
     routed = int(sizes.sum())
     owner = np.concatenate([np.repeat(np.arange(2), sizes), np.full(128 - routed, 1)])
-    products = np.asarray(rows, np.float32)[:routed] @ np.asarray(weights[0], np.float32)
-    want = np.concatenate([products, np.zeros((128 - routed, 128), np.float32)]) + np.asarray(vectors)[owner]
-    np.testing.assert_array_equal(got, want)
+    products = np.concatenate([np.asarray(rows, np.float32)[:routed] @ np.asarray(weights[0], np.float32),
+                               np.zeros((128 - routed, 128), np.float32)])
+    for found, want in zip(got, (products, products + np.asarray(vectors)[owner]), strict=True):
+        np.testing.assert_array_equal(found, want)
 
 
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])

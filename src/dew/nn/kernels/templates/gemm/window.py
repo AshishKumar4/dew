@@ -73,6 +73,6 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
         operands = (words, sizes, meta)
     else:
         product = _decoded_dot
-        operands = (window, group_sizes)
+        operands = (window, None if dense else sizes)
     summed = gemm._interpreted(product, interpret_on_cpu, rows, *operands)
     return summed.astype(lhs.dtype if out_dtype is None else out_dtype)
