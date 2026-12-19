@@ -4,7 +4,7 @@ holds strings; the live measuring rank alone owns the graphs for the duration of
 import contextlib
 import contextvars
 import hashlib
-from collections.abc import Callable, Hashable
+from collections.abc import Hashable
 from typing import NamedTuple
 
 import jax
@@ -20,10 +20,8 @@ from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import refusals
 
 
-def fingerprint(closed, *, held: Callable[[jax.Array | np.ndarray], tuple] | None = None) -> str:
-    """The structural fingerprint of a program that is already traced, with its captured constants, every
-    nested program's too: each constant by its values on the host, or as `held` gives its parts (a program
-    compared without reading a device array back, `locality._alike`)."""
+def fingerprint(closed) -> str:
+    """The structural fingerprint of a program that is already traced, with its captured constants."""
     digest = hashlib.sha256()
 
     def update(*parts) -> None:
@@ -36,9 +34,7 @@ def fingerprint(closed, *, held: Callable[[jax.Array | np.ndarray], tuple] | Non
 
     def constants(values) -> None:
         for constant in values:
-            if held is not None:
-                update("held", *held(constant))
-            elif isinstance(constant, jax.core.Tracer):
+            if isinstance(constant, jax.core.Tracer):
                 update("traced", constant.shape, str(constant.dtype))
             else:
                 value = _host(constant)

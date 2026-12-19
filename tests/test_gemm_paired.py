@@ -549,14 +549,16 @@ def _nested_width_scaled(gradient):
     return jax.jit(_width_scaled)(gradient)
 
 
-def _hooked_beside(tokens, cotangents: tuple, hook: Callable):
+def _hooked_beside(tokens, cotangents: tuple, hook: Callable, *, declared: bool = False):
     """`gemm_route.kernel_gradients_beside` of `tokens` with `cotangents` over two groups (96 and 160 rows),
-    each gradient stored through `hook` (`MatrixCotangent`), interpreted."""
-    from dew.nn.kernels.templates.gemm.hooks import MatrixCotangent
+    each gradient stored through `hook` (`MatrixCotangent`; `declared` column-local, `ColumnLocal`),
+    interpreted."""
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, MatrixCotangent
 
+    epilogue = MatrixCotangent(hook, "float32")
     return gemm_route.kernel_gradients_beside(
         tokens, cotangents, jnp.asarray((96, 160), jnp.int32), None, out_dtype=jnp.float32, precision=None,
-        interpret_on_cpu=True, epilogue=MatrixCotangent(hook, "float32"))
+        interpret_on_cpu=True, epilogue=ColumnLocal(epilogue, rows_local=True) if declared else epilogue)
 
 
 def _grouped_sums(tokens, cotangent) -> jax.Array:
@@ -579,22 +581,23 @@ def _hooked_apart_as_portable(launches) -> bool:
 def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_binding_each_width():
     """`gemm_route.kernel_gradients_beside` of a query's and a key's cotangents (128 and 64 columns, a
     grouped-query projection's) through one epilogue (row 17770): bound at each gradient's own width
-    (`locality.bound`), one launch runs it where every width's binding is one cell's program, each gradient
-    exactly the hook of its sums; a hook reading its width, by its branch or by the constant it captures
-    (in a nested program too), binds two programs, which no launch shares, so it refuses (`KernelRefused`),
-    never the first width's program run on the other's gradient."""
+    (`locality.bound`), one launch runs a hook declared local (`ColumnLocal`, bound as it is at every
+    width), each gradient exactly the hook of its sums; a plain hook binds each width's own program, which
+    no launch shares, so it refuses (`KernelRefused`), never the first width's program run on the other's
+    gradient: the round trip itself, and hooks reading their width by a branch or by a constant they
+    capture (in a nested program too)."""
     from dew.nn.kernels import selection
 
     draw = np.random.default_rng(1964)
     tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (128, 64))
     with generation.assumed("sm90"), tuning.seen() as launches:
-        got = _hooked_beside(tokens, cotangents, _round_trip)
+        got = _hooked_beside(tokens, cotangents, _round_trip, declared=True)
     assert _hooked_apart_as_portable(launches), launches
     for found, cotangent in zip(got, cotangents, strict=True):
         want = _round_trip(_grouped_sums(tokens, cotangent))
         np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
-    for reading in (_wide_doubled, _width_scaled, _nested_width_scaled):
+    for reading in (_round_trip, _wide_doubled, _width_scaled, _nested_width_scaled):
         with generation.assumed("sm90"), pytest.raises(selection.KernelRefused):
             _hooked_beside(tokens, cotangents, reading)
 

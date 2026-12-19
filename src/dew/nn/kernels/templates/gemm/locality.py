@@ -17,7 +17,7 @@ from typing import Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import ShapedArray, Tracer
+from jax.core import ShapedArray
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import core
@@ -762,9 +762,10 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
         # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
         # epilogue is bound on: one epilogue every output's tiles run only where each width's binding is the
-        # first's program (`_alike`), sideless (a side's extents the first's), else no launch runs it.
-        if set(beside) - {first} and (ba.get('epilogue_operands') or not all(
-                _alike(after, bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit))
+        # first's (a hook declared local, bound as it is at every width), sideless; another width's own
+        # domain binds another program, which no launch shares, so none runs it.
+        if set(beside) - {first} and (ba.get('epilogue_operands') or any(
+                bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit) is not after
                 for width in set(beside) - {first})):
             after, handed = None, hooks.epilogue
         elif not ba.get('dense') and not _restricts_whole(after):
@@ -774,48 +775,6 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
         if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
-
-
-def _alike(first, other) -> bool:
-    """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
-    every tile: the same binding (a hook declared local, or one domain's), or restrictions each computed by a
-    cell (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are
-    one (`tuning_evidence.fingerprint`'s structural walk: every equation, its parameters and context, every
-    nested program, each captured constant by `_unread`), so any tile of either is that cell's map."""
-    if other is first:
-        return True
-    cells = []
-    for binding in (first, other):
-        rule = _program(binding)
-        rule = rule.row if isinstance(rule, DenseProgram) else rule
-        if not isinstance(rule, RowProgram) or rule.cell is None:
-            return False
-        shapes = tuple(jax.ShapeDtypeStruct(tuple(1 if axis is None else (1, rule.unit)[axis]
-                                                  for axis in dims), full.dtype)
-                       for dims, full in zip(rule.axes, rule.inputs, strict=True))
-        index = jax.ShapeDtypeStruct((), jnp.int32)
-        def cell_of(row, column, *tiles, cell=rule.cell):
-            return cell((row, column), (), *tiles)
-
-        closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
-        cells.append(((rule.axes, rule.unit, tuple(shape.dtype for shape in shapes)), closed))
-    from dew.nn.kernels.tuning_evidence import fingerprint
-
-    (context, closed), (other_context, other_closed) = cells
-    return context == other_context and (fingerprint(closed, held=_unread)
-                                         == fingerprint(other_closed, held=_unread))
-
-
-def _unread(constant: jax.Array | np.ndarray) -> tuple:
-    """A captured constant's part of a program's fingerprint (`_alike`'s), none read back from a device: a
-    device array by its identity (another array differs, whatever it holds), a traced value by its type, a
-    host value by its bits (a signed zero apart from its other)."""
-    if isinstance(constant, Tracer):
-        return "traced", constant.shape, str(constant.dtype)
-    if isinstance(constant, jax.Array):
-        return "device", id(constant), constant.shape, str(constant.dtype)
-    value = np.asarray(constant)
-    return "host", value.shape, str(value.dtype), np.ascontiguousarray(value).tobytes()
 
 
 def _restricts_whole(epilogue) -> bool:
