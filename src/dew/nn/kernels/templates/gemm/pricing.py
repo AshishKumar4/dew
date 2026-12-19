@@ -192,7 +192,7 @@ class Walk:
                target: targets.GpuTarget | None = None,
                partial_bytes: float | None = None, serial: float = 0.0,
                tail: tail_of.Quote | None = None, finishing: float = 0.0,
-               awaited: "Awaits | None" = None) -> "SplitWalk | None":
+               awaited: "Awaits | None" = None, copied: float = 0.0) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -205,7 +205,9 @@ class Walk:
         the seconds its epilogue's own work takes over the whole output at its device's rates (a fused loss's
         reduction of every logit), which its consumers issue tile by tile (`SplitWalk.finished`); `awaited`,
         the seconds a tile's consumer waits on its epilogue side tiles' copies past its products and the
-        tiles of a program that wait so, every one where None (`side_awaits`). Its stored tiles its census's
+        tiles of a program that wait so, every one where None (`side_awaits`); `copied`, the bytes an element
+        of its output its finish's copies read of its side tiles (`Awaits.moved`'s, which `stored` leaves
+        out), as its stored stream reads its sides (`SplitWalk.copied`). Its stored tiles its census's
         (`stores`: a call routing none of its rows stores and finishes them, row 17902), else its routed
         ones."""
         output = self.tiles.cluster * self.routed
@@ -223,7 +225,9 @@ class Walk:
                          0.0 if tail is None else tail.saved, finishing / step_seconds, self.read_out_issue,
                          self.tiles.warpgroups, awaited=awaits.seconds / step_seconds,
                          awaited_tiles=awaits.tiles, awaited_early=awaits.early,
-                         awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=stores)
+                         awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved,
+                         awaited_first=awaits.first, stores=stores,
+                         copied=held * width * copied / bandwidth / step_seconds)
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -302,13 +306,17 @@ class Awaits(NamedTuple):
     in, each next piece's copied as the last one's is read out, which its epilogue hides
     (`SplitWalk.finished`), and the bytes it copies as it finishes (`moved`), read on its finish's chain at
     its share of the memory's rate (`SplitWalk.awaited_bytes`), which its launch's stored stream then holds
-    none of (each byte charged once)."""
+    none of (each byte charged once), an overlapped walk's stream carrying them apart
+    (`SplitWalk.copied`); of them, the bytes its first piece's copies move (`first`: its sides held whole
+    across its pieces, copied once beside its first piece's, `allocations.SidePlan`), each next piece's
+    the rest's share."""
 
     seconds: float = 0.0
     tiles: int | None = None
     early: bool = False
     pieces: int = 1
     moved: float = 0.0
+    first: float = 0.0
 
 
 def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
@@ -343,7 +351,7 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
         pieces = plan.pieces(part[1])
         chunks = sum(size for size, chunked in zip(sized, plan.chunked, strict=True) if chunked)
         return Awaits(pieces * fixed, pieces=pieces if slots > 1 else 1,
-                      moved=pieces * chunks + sum(sized) - chunks)
+                      moved=pieces * chunks + sum(sized) - chunks, first=sum(sized))
     if turns > 1 or not allocations.copied_early(family, whole=True):
         return Awaits(fixed, moved=sum(sized))
     seconds = fixed + per_byte * sum(sized)
@@ -1093,9 +1101,16 @@ class SplitWalk:
     awaited_bytes: float = 0.0
     """The bytes a tile's consumer copies of its side tiles as it finishes (`Awaits.moved`), past their
     latency (`awaited`), at its share of the memory's rate (`finished`)."""
+    awaited_first: float = 0.0
+    """Of them, the bytes its first piece's copies move (`Awaits.first`: its sides held whole beside its first
+    chunk's), each next piece's the rest's share."""
     stores: int = 0
     """The tiles its programs store and finish (`Walk.priced`): its `output` tiles', and a stated census's
     unrouted rows' past them, which multiply nothing (row 17902)."""
+    copied: float = 0.0
+    """Its finish's copies of its side tiles (`awaited_bytes`) as its stored stream reads its sides
+    (`stored`'s rate an element of its output), in steps: an overlapped walk's memory stream carries them
+    beside its reads and stores, where a serial walk's chain waits on them (`finished`)."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1136,7 +1151,7 @@ class SplitWalk:
                                     self.multiprocessors) / self.step_seconds
         return self.busiest(splits), stream
 
-    def finished(self) -> float:
+    def finished(self, *, copies: bool = True) -> float:
         """Its epilogue's work as the busiest multiprocessor's consumers issue it, in steps: its tiles' shares
         of the work over the whole output (`finishing`, at the device's rates) each at one multiprocessor's
         rates, issued by the consumer warps of the programs a wave holds on it at once (`facts.sharing`: an
@@ -1148,7 +1163,8 @@ class SplitWalk:
         in pieces, its first piece's and each next one's past the last one's epilogue, `awaited_pieces`), the
         programs a wave holds waiting apart, but a balanced tail's that one program combines
         (`awaited_tiles`), in series; the bytes they copy as it finishes (`awaited_bytes`) at the copies'
-        share of the memory's rate (`_copied`)."""
+        share of the memory's rate (`_copied`), their latency alone without `copies` (an overlapped walk's
+        stream carrying their bytes, `seconds`)."""
         if (not self.finishing and not self.awaited) or not self.stores:
             return 0.0
         tiles = unit_cost.busiest_programs(self.stores, self.wave, self.multiprocessors)
@@ -1159,7 +1175,8 @@ class SplitWalk:
         # one program's that combines them, in series whatever shares its multiprocessor.
         waiting = tiles / resident
         waiting = waiting if self.awaited_tiles is None else min(waiting, self.awaited_tiles)
-        awaited = self.awaited + self._copied(resident)
+        copied = self._copied(resident) if copies else 0.0
+        awaited = self.awaited + copied
         if self.awaited_early:
             # Copies issued before a tile's products wait past them only as long as they outlast its walk:
             # its program's share of the busiest multiprocessor's products or stream, a tile at a time (its
@@ -1168,11 +1185,15 @@ class SplitWalk:
         finish = share * max(1.0, self.issue / (resident * self.consumers))
         if self.awaited_pieces > 1:
             # A piece's copies run under the last piece's epilogue, its program's share of its
-            # multiprocessor's finish (`mosaic_gpu._finished`): a tile waits on its first piece's, then on
-            # each next one's only as long as it outlasts a piece's epilogue (row 17914).
-            piece = awaited / self.awaited_pieces
-            work = finish * resident / tiles / self.awaited_pieces
-            awaited = piece + (self.awaited_pieces - 1) * max(0.0, piece - work)
+            # multiprocessor's finish (`mosaic_gpu._finished`): a tile waits on its first piece's (its sides
+            # held whole besides, `awaited_first`), then on each next one's only as long as it outlasts a
+            # piece's epilogue (row 17914).
+            pieces = self.awaited_pieces
+            share = self.awaited_first / self.awaited_bytes if self.awaited_bytes else 1 / pieces
+            first = self.awaited / pieces + copied * share
+            steady = self.awaited / pieces + copied * (1 - share) / (pieces - 1)
+            work = finish * resident / tiles / pieces
+            awaited = first + (pieces - 1) * max(0.0, steady - work)
         return finish + waiting * awaited
 
     def _copied(self, resident: int) -> float:
@@ -1215,9 +1236,11 @@ class SplitWalk:
         multiprocessor holds start together, their products sharing its tensor cores, so no measured
         overlap of one's finish beside another's products stands for it. Unsplit, a balanced tail's saving
         (`saved`) comes off it. The side tiles a finish copies (`awaited_bytes`) wait on its chain at their
-        copies' share of the memory (`finished`); overlapped, every tile's share the memory's too beside its
-        reads and stores (a B300's one-CTA 128 x 64 read at two turns priced 229 us, its sides' 537 MB on
-        no stream, against 332 measured, wave 26), serially their chain's alone (row 17914's review)."""
+        copies' share of the memory (`finished`); overlapped, the memory's stream carries them too beside
+        its reads and stores, at the rate its stored stream reads sides (`copied`: a B300's one-CTA 128 x 64
+        read at two turns priced 229 us with its sides' 537 MB at the memory's whole rate and 302 at the
+        stored stream's, against 332 measured, wave 26, and 343.8 beside 332 at one turn, wave 28), serially
+        their chain's alone (row 17914's review)."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waited = self.busiest(splits) * self.serial
         waves = unit_cost.spread(self.output * splits, self.wave)
@@ -1229,9 +1252,10 @@ class SplitWalk:
         products, stream = self._walked(splits)
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
         consumed = max(products + finished / waves, finished + products / waves)
-        copied = self.awaited_bytes * self.consumers * self.stores / self.bandwidth / self.step_seconds
+        # The memory's stream carries the copies' bytes (`copied`); their latency alone on its finish.
+        latency = self.finished(copies=False)
         walked = max(consumed + drained,
-                     max(stream, self.first_steps) + finished / waves + self.stored + copied)
+                     max(stream, self.first_steps) + latency / waves + self.stored + self.copied)
         return (walked + waited) * self.step_seconds - saved
 
     def idles(self, splits: int) -> bool:
