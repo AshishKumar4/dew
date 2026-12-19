@@ -1305,7 +1305,7 @@ def _streams_summed(first, second):
     (_momentum, False, False, False), (_momentum_per_column, False, False, False),
     (_momentum, True, False, False), (_momentum_per_row, False, True, False), (_momentum, False, False, True)],
     ids=["its momentum", "its momentum over its width", "its rows at a table",
-         "its momentum over its depth, two streams' rows", "its operands placed outside the mesh's context"])
+         "its momentum over its depth, two streams' rows", "placed outside the mesh's context"])
 def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_own_launch(update, gathered,
                                                                                           parted, outside):
     """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch in its Explicit mesh's
