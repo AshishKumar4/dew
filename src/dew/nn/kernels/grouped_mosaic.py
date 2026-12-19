@@ -1838,7 +1838,8 @@ class MosaicGmm(_Mosaic):
         call's rows its padded columns; a call of more rows than its groups' row tiles, every row over its
         depth, each group an even share; else each nonempty group's one row tile, its partials the call's
         rows whole to a TMA descriptor's; its operands' bytes and decoded forms the launch's
-        (`_operand_bytes`), a matrix its groups share read once (`shares_matrix`)."""
+        (`_operand_bytes`), a matrix its groups share read once (`shares_matrix`); its stated groups' work
+        their census's (`row_tiles.census`), as the launch states it."""
         from .templates import rings
         from .templates.gemm import mosaic_gpu, pricing, row_tiles, shares_matrix
 
@@ -1872,32 +1873,36 @@ class MosaicGmm(_Mosaic):
             operand_bytes = depth * (width * itemsizes[0] + columns * itemsizes[1])
             held, out_width = width, columns
         else:
-            dense, sizes = bool(ba.arguments.get('dense')), ba.arguments['sizes']
-            # Its groups' lengths where the call states them (`row_tiles.static`): the tiles its table
-            # routes them (`row_tiles.stated_tiles`) and the matrices of its routed groups alone it reads.
-            stated = not dense and row_tiles.static(sizes)
-            routed = (row_tiles.stated_tiles(sizes, pricing.tile_rows(unswapped, family),
-                                             row_tiles.row_unit(family, self._operand_dtype(ba)))
-                      if stated else None)
+            call = ba.arguments
+            sizes, bank, dense = call['sizes'], call['kernel'], bool(call.get('dense'))
+            # Where its table is the host's (the call states its groups' lengths, `row_tiles.static`), its
+            # census, as its launch states it (rows 17884, 17902, 17903): the rows its groups route and the
+            # tiles its table lays for them, its unrouted rows' stored apart, and the matrices its routed
+            # groups read; else its rows split over every group.
+            census = None if dense else row_tiles.census(
+                sizes, rows, pricing.tile_rows(unswapped, family), row_tiles.row_unit(
+                    family, self._operand_dtype(ba)), matrices=bank.shape[0], first=call.get('first'))
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
-                                    groups=None if dense else groups, stated=routed)
-            # Its routed groups (its stated ones holding rows, else every group) and the matrices they read:
-            # one where they share it (`shares_matrix`), else one a routed group.
-            active = int((sizes > 0).sum()) if stated else groups
-            matrices = 1 if shares_matrix(ba.arguments['kernel'].shape[0], groups,
-                                          stacked=ba.arguments.get('first') is not None) else active
-            if active > 0 and rows > active * tile.block_m:
-                operand_bytes = depth * (active * -(-rows // active) * itemsizes[0]
-                                         + matrices * width * itemsizes[1])
+                                    groups=None if dense else groups, stated=census)
+            routed, active = (rows, groups) if census is None else (census.rows, census.groups)
+            matrices = (1 if shares_matrix(bank.shape[0], groups, stacked=call.get('first') is not None)
+                        else active) if census is None else census.matrices
+            # Every bank its products stream (`mosaic_gpu.streamed_products`: a paired one's too, row 17904),
+            # its rows read once for them, the joined rows besides.
+            streams = mosaic_gpu.streamed_products(call.get('paired'))
+            row_bytes = itemsizes[0] * (1 + (call.get('joined') is not None))
+            if active > 0 and routed > active * tile.block_m:
+                operand_bytes = depth * (active * -(-routed // active) * row_bytes
+                                         + streams * matrices * width * itemsizes[1])
                 held = rows
             else:
-                active = min(active, rows)
+                active = min(active, routed)
                 # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
                 flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
                 live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
                                                   rows=rows, groups=groups, **flags)
-                read = rings.live_rung(-(-rows // max(active, 1)), tile.block_m) if live else tile.block_m
-                operand_bytes = depth * (active * read * itemsizes[0] + min(active, matrices) * width
+                read = rings.live_rung(-(-routed // max(active, 1)), tile.block_m) if live else tile.block_m
+                operand_bytes = depth * (active * read * row_bytes + streams * min(active, matrices) * width
                                          * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
