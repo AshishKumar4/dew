@@ -718,11 +718,14 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
         },
     )
     assert no_l2.copy_latency == (1000e-9, 0.0) and no_l2.l2_rate is None
+    assert b200.tmem_load_latency is None
+    assert targets.TARGETS["sm103"].tmem_load_latency is None
     retimed_clocks = dataclasses.replace(
         b200.clocks,
         store=(1.2e-7, 3.0e-12),
         store_reduce=(1.5e-7, 4.0e-12),
         gather=(2.0e-7, 5.0e-12),
+        tmem_load=(9.0e-8, 2.5e-12),
     )
     retimed_b200 = dataclasses.replace(
         b200, clocked={**b200.clocked, b200.device_kind: retimed_clocks}
@@ -730,6 +733,7 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert retimed_b200.store_latency == (1.2e-7, 3.0e-12)
     assert retimed_b200.store_reduce_latency == (1.5e-7, 4.0e-12)
     assert retimed_b200.gather_latency == (2.0e-7, 5.0e-12)
+    assert retimed_b200.tmem_load_latency == (9.0e-8, 2.5e-12)
     copy_chain = facts.Work(chains=(facts.Chain(copies=1, copy_bytes=4096, stages=2),))
     assert facts.chained(copy_chain, no_l2) == 1000e-9 / 2
     store_chain = facts.Work(chains=(facts.Chain(stores=1, store_bytes=1000, stages=2),))

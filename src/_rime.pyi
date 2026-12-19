@@ -459,6 +459,7 @@ class ClockedDict(TypedDict):
     store: tuple[float, float] | None
     store_reduce: tuple[float, float] | None
     gather: tuple[float, float] | None
+    tmem_load: tuple[float, float] | None
 
 class ClockedLike(Protocol):
     @property
@@ -481,6 +482,8 @@ class ClockedLike(Protocol):
     def store_reduce(self) -> tuple[float, float] | None: ...
     @property
     def gather(self) -> tuple[float, float] | None: ...
+    @property
+    def tmem_load(self) -> tuple[float, float] | None: ...
 
 class Architecture:
     issuers: tuple[str, ...]

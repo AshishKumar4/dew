@@ -100,6 +100,16 @@ def _rows_bytes(ba) -> int:
         jnp.dtype(side.dtype).itemsize for side, side_axes in sides if len(held_axes(side_axes)) > 1)
 
 
+def _epilogue_sides(ba) -> tuple:
+    """Each of a launch's epilogue side operands' axes and dtype (`pricing.side_awaits`'), none where it runs
+    no epilogue."""
+    hooks = ba.arguments['hooks']
+    if hooks.epilogue is None:
+        return ()
+    return tuple((side_axes, side.dtype) for side, side_axes in zip(
+        ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes, strict=True))
+
+
 def _stored_bytes(ba, rows: int, width: int) -> float:
     """The bytes a product's epilogue moves an element of its `rows` x `width` output
     (`pricing.Walk.priced`'s `stored`): its outputs' as stored (`quantized.output_bytes`), and its epilogue
@@ -569,15 +579,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         divide its block's parts (`_parts_staged`)."""
         from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import column_local
+        from .templates.gemm.hooks import local_unit
 
         hooks = ba.arguments['hooks']
-        if hooks.epilogue is not None and column_local(hooks.epilogue):
+        unit = None if hooks.epilogue is None else local_unit(hooks.epilogue)
+        if unit is not None:
             held = hooks.accumulators + sum(len(held_axes(axes)) > 1 and run_index(axes) == 0
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
-            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms), target)
+            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms, unit), target)
         return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
 
     def _read_out(self, ba, tile: tiling.Tiles, stagings: tuple, target) -> tiling.Tiles:
@@ -1827,9 +1838,9 @@ class MosaicGmm(_Mosaic):
         call's rows its padded columns; a call of more rows than its groups' row tiles, every row over its
         depth, each group an even share; else each nonempty group's one row tile, its partials the call's
         rows whole to a TMA descriptor's; its operands' bytes and decoded forms the launch's
-        (`_operand_bytes`)."""
+        (`_operand_bytes`), a matrix its groups share read once (`shares_matrix`)."""
         from .templates import rings
-        from .templates.gemm import mosaic_gpu, pricing, row_tiles
+        from .templates.gemm import mosaic_gpu, pricing, row_tiles, shares_matrix
 
         _, depth, width = self._generated_extents(ba)
         assert depth is not None, "a product's steps run over its depth"
@@ -1861,20 +1872,33 @@ class MosaicGmm(_Mosaic):
             operand_bytes = depth * (width * itemsizes[0] + columns * itemsizes[1])
             held, out_width = width, columns
         else:
-            dense = bool(ba.arguments.get('dense'))
+            dense, sizes = bool(ba.arguments.get('dense')), ba.arguments['sizes']
+            # Its groups' lengths where the call states them (`row_tiles.static`): the tiles its table
+            # routes them (`row_tiles.stated_tiles`) and the matrices of its routed groups alone it reads.
+            stated = not dense and row_tiles.static(sizes)
+            routed = (row_tiles.stated_tiles(sizes, pricing.tile_rows(unswapped, family),
+                                             row_tiles.row_unit(family, self._operand_dtype(ba)))
+                      if stated else None)
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
-                                    groups=None if dense else groups)
-            if groups > 0 and rows > groups * tile.block_m:
-                operand_bytes = depth * groups * (-(-rows // groups) * itemsizes[0] + width * itemsizes[1])
+                                    groups=None if dense else groups, stated=routed)
+            # Its routed groups (its stated ones holding rows, else every group) and the matrices they read:
+            # one where they share it (`shares_matrix`), else one a routed group.
+            active = int((sizes > 0).sum()) if stated else groups
+            matrices = 1 if shares_matrix(ba.arguments['kernel'].shape[0], groups,
+                                          stacked=ba.arguments.get('first') is not None) else active
+            if active > 0 and rows > active * tile.block_m:
+                operand_bytes = depth * (active * -(-rows // active) * itemsizes[0]
+                                         + matrices * width * itemsizes[1])
                 held = rows
             else:
-                active = min(groups, rows)
+                active = min(active, rows)
                 # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
                 flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
                 live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
                                                   rows=rows, groups=groups, **flags)
                 read = rings.live_rung(-(-rows // max(active, 1)), tile.block_m) if live else tile.block_m
-                operand_bytes = depth * active * (read * itemsizes[0] + width * itemsizes[1])
+                operand_bytes = depth * (active * read * itemsizes[0] + min(active, matrices) * width
+                                         * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width
@@ -1884,13 +1908,19 @@ class MosaicGmm(_Mosaic):
         formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
                                                outputs=held * out_width)
         summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
+        tail = self._planned_tail(ba, tile, target)
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
                            uniform_depth=bool(ba.arguments.get('dense')),
                            stored=_stored_bytes(ba, rows, width), itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
-                           tail=self._planned_tail(ba, tile, target), finishing=finishing)
+                           tail=tail, finishing=finishing,
+                           awaited=pricing.side_awaits(
+                               family, (unswapped.share, pricing.tile_columns(unswapped, family)),
+                               self._read(ba, unswapped, family), _epilogue_sides(ba), target,
+                               turns=pricing.walk_turns(unswapped, family),
+                               tail=None if tail is None else tail.tail))
 
     def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
                       outputs: int) -> tuple[float, float]:
@@ -1899,7 +1929,7 @@ class MosaicGmm(_Mosaic):
         multiprocessor's rates), which every program forms again for each column tile it walks of them, as
         each step's wait past its products (`SplitWalk.serial`; where a rewriting warpgroup forms it beside
         the products, `rewritten`, its excess over a step's alone), and its epilogue's over the `outputs`
-        values of its product it reads out, at the device's rates (`SplitWalk.stored`'s `finishing`). A
+        values of its product it reads out, at the device's rates (`SplitWalk.finishing`). A
         gated residual's up product (a low-rank gate's 256 columns), its silu formed in a prologue, formed it
         again for each of its 128 column tiles at 64 columns a tile: bound by its special functions, 920 us a
         launch on an H100, where the walk priced none of them."""

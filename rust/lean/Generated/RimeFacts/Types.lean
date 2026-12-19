@@ -137,7 +137,7 @@ structure catalog.Measured where
   summed_walks : Bool
 
 /-- [rime_facts::catalog::Clocked]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 214:0-227:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 214:0-231:1
     Visibility: public -/
 structure catalog.Clocked where
   step : Option F64
@@ -150,6 +150,7 @@ structure catalog.Clocked where
   store : Option (F64 × F64)
   store_reduce : Option (F64 × F64)
   gather : Option (F64 × F64)
+  tmem_load : Option (F64 × F64)
 
 /-- [rime_facts::UnitKind]
     Source: 'crates/rime-facts/src/lib.rs', lines 320:0-333:1
@@ -191,14 +192,14 @@ structure Provenance where
   source : String
 
 /-- [rime_facts::catalog::FactProvenance]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 231:0-234:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 235:0-238:1
     Visibility: public -/
 structure catalog.FactProvenance where
   field : String
   provenance : Provenance
 
 /-- [rime_facts::catalog::TargetSpec]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 238:0-259:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 242:0-263:1
     Visibility: public -/
 structure catalog.TargetSpec where
   generation : String

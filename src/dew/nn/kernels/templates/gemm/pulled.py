@@ -61,13 +61,16 @@ MoE down projection's input gradient); XLA's fusion of the same VJP where a call
 launch cannot run it, which a call naming the launch is refused (`selection.KernelRefused`, row 17309)."""
 
 
-def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple, group_sizes) -> tuple | None:
+def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple, group_sizes, *,
+             interpret_on_cpu: bool = False) -> tuple | None:
     """`lhs`'s and the side operands' cotangents from the multiplied operand's `d_operand` through the
     prologue's `meaning` rounded to `dtype` (every operand `[rows, depth]`), from the rows' launch where its
     selector takes it (`PULLED`): each in its operand's dtype, a grouped call's unrouted rows (past
-    `group_sizes`' sum) zeros; None where XLA's pullback runs."""
+    `group_sizes`' sum) zeros; None where XLA's pullback runs. Interpreted where the rows' launches are
+    (`routed.interpreted`) or where its call asks `interpret_on_cpu` and the context places it on a CPU
+    (`xla_products.interpreted`), as the call's own launches are."""
     from dew.algebra import forms
-    from dew.nn.kernels import routed
+    from dew.nn.kernels import routed, xla_products
     from dew.nn.kernels.templates import rows
 
     cuda = generation.capability(generation.device_generation())
@@ -98,7 +101,8 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
         return _pulled(*operands, transform=program,
                        parts=(1,) * len(floating) + (rows.Scalars(1),) * len(active),
                        output_parts=(1,) * (1 + len(sides)),
-                       dtypes=tuple(each.dtype for each in floating[1:]), interpret=routed.interpreted())
+                       dtypes=tuple(each.dtype for each in floating[1:]),
+                       interpret=routed.interpreted() or xla_products.interpreted(interpret_on_cpu))
 
     if spec is None:
         return launch(*floating, *active)
