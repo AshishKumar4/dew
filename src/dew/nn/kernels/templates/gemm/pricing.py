@@ -220,7 +220,7 @@ class Walk:
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
                          itemsizes, self.routed_steps if uniform_depth else 0, serial / step_seconds,
                          0.0 if tail is None else tail.saved, finishing / step_seconds, self.read_out_issue,
-                         self.tiles.warpgroups, *((0.0, None, False) if awaited is None
+                         self.tiles.warpgroups, *((0.0, None, False, 1) if awaited is None
                                                   else (awaited.seconds / step_seconds, *awaited[1:])),
                          stores)
 
@@ -294,22 +294,30 @@ def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, d
 class Awaits(NamedTuple):
     """A tile's wait on its epilogue side tiles' copies (`side_awaits`): its `seconds`, the `tiles` of a
     program that wait so in series (every tile of the busiest multiprocessor's over its programs where None),
-    and whether its copies were issued `early`, before its products, which its own walk then hides
-    (`SplitWalk.finished`)."""
+    whether its copies were issued `early`, before its products, which its own walk then hides, and the
+    `pieces` they are staged in, each next piece's copied as the last one's is read out, which its epilogue
+    hides (`SplitWalk.finished`)."""
 
     seconds: float = 0.0
     tiles: int | None = None
     early: bool = False
+    pieces: int = 1
 
 
 def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
-                turns: int, tail: tail_of.Tail | None = None) -> Awaits:
+                turns: int, copying: int, tail: tail_of.Tail | None = None) -> Awaits:
     """The seconds a consumer's tile waits on its epilogue side tiles' copies past its products and the tiles
     of a program that wait so (`SplitWalk.awaited`, `awaited_tiles`), `sides` each side operand's axes and
     dtype, staged at its `part` of a tile at its read-out's `read` columns (`allocations.side_shapes`): each
-    staged piece of every side copied and awaited in turn, at the target's measured seconds of a copy and of
-    its bytes (`copy_latency`), on every tile where they are copied as it finishes (staged a read-out chunk
-    at a time), and where they are copied before its products are awaited (`allocations.copied_early`) but
+    staged piece of every side copied in turn, at the target's measured seconds of a copy and of its bytes
+    (`copy_latency`), its bytes no faster than its share of its multiprocessor's share of the memory's rate,
+    `copying` consumers a multiprocessor copying at once (its programs' each), as every one of a full wave's
+    does: a B300's copy alone moves 251 GB/s, nearly five times its multiprocessor's share, at which a one-CTA
+    128 x 256 tile's seven sides of an adapted shift priced under its memory's floor's quote and ran at 0.60x
+    XLA's (row 17914). Staged a read-out chunk at a time, its `pieces` copied as it finishes, each next one's
+    as the last one's is read out (`allocations.side_slots`); staged whole, on every tile where they are
+    copied as it finishes, and where they are copied before its products are awaited
+    (`allocations.copied_early`) but
     its walk takes its accumulators in two `turns`: its finish, behind the last tile's, finds the products
     done, its copies' wait its own still (a B300's gated read at a one-CTA 128 x 64 tile, its sides copied
     so: 327 us against 329 us copied as it finished, wave 26). At one turn its next products wait on its
@@ -323,10 +331,15 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
         return Awaits()
     staged, shapes = allocations.side_shapes(family, part, read, tuple(side_axes for side_axes, _ in sides))
     fixed, per_byte = target.copy_latency
+    if target.memory_rate and target.multiprocessors:
+        per_byte = max(per_byte, copying * target.multiprocessors / target.memory_rate)
     moved = sum(math.prod(shape) * jnp.dtype(dtype).itemsize
                 for shape, (_, dtype) in zip(shapes, sides, strict=True))
-    seconds = -(-part[1] // staged) * (fixed + per_byte * moved)
-    if turns > 1 or not allocations.copied_early(family, whole=staged >= part[1]):
+    pieces = -(-part[1] // staged)
+    seconds = pieces * (fixed + per_byte * moved)
+    if pieces > 1:
+        return Awaits(seconds, pieces=pieces)
+    if turns > 1 or not allocations.copied_early(family, whole=True):
         return Awaits(seconds)
     return Awaits(seconds, early=True) if tail is None else Awaits(seconds, _shared_reached(tail))
 
@@ -1068,6 +1081,9 @@ class SplitWalk:
     awaited_early: bool = False
     """Whether its side tiles' copies are issued before each tile's products, so each tile's own walk hides
     what of their wait it lasts (`Awaits.early`)."""
+    awaited_pieces: int = 1
+    """The pieces a tile's side tiles are staged in, each next one's copied as the last one's is read out, so
+    each piece's epilogue hides what of the next one's wait it lasts (`Awaits.pieces`)."""
     stores: int = 0
     """The tiles its programs store and finish (`Walk.priced`): its `output` tiles', and a stated census's
     unrouted rows' past them, which multiply nothing (row 17902)."""
@@ -1119,7 +1135,8 @@ class SplitWalk:
         scheduler's whole rate where as many warps hide that wait. Its tiles are the output's, once each
         whatever its slices (a split's epilogue runs once on their sum), each tile it stores (`stores`: an
         unrouted row's too, row 17902). Each of its programs' tiles waits on its side tiles' copies in turn
-        past its products (`awaited`; copies issued before them, past its own walk, `awaited_early`), the
+        past its products (`awaited`; copies issued before them, past its own walk, `awaited_early`; staged
+        in pieces, its first piece's and each next one's past the last one's epilogue, `awaited_pieces`), the
         programs a wave holds waiting apart, but a balanced tail's that one program combines
         (`awaited_tiles`), in series."""
         if (not self.finishing and not self.awaited) or not self.stores:
@@ -1138,7 +1155,15 @@ class SplitWalk:
             # its program's share of the busiest multiprocessor's products or stream, a tile at a time (its
             # own steps: the other programs' products run while it waits, row 17895).
             awaited = max(0.0, awaited - max(self._walked(1)) / max(tiles, 1))
-        return share * max(1.0, self.issue / (resident * self.consumers)) + waiting * awaited
+        finish = share * max(1.0, self.issue / (resident * self.consumers))
+        if self.awaited_pieces > 1:
+            # A piece's copies run under the last piece's epilogue, its program's share of its
+            # multiprocessor's finish (`mosaic_gpu._finished`): a tile waits on its first piece's, then on
+            # each next one's only as long as it outlasts a piece's epilogue (row 17914).
+            piece = awaited / self.awaited_pieces
+            work = finish * resident / tiles / self.awaited_pieces
+            awaited = piece + (self.awaited_pieces - 1) * max(0.0, piece - work)
+        return finish + waiting * awaited
 
     def seconds(self, splits: int) -> float:
         """The call's time at `splits` slices a tile: its busiest program's walk, its epilogue's store of the

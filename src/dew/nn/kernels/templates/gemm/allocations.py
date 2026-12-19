@@ -233,10 +233,10 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **(_scale_tiles(block_m, part[1], block_k, dtype) if block_scaled else {}),
               **{f'side_{i}': (axes.named(axes.held(prologue_axes[i]), extent), prologue_dtypes[i])
                  for i in stepped}}
-    _, side_tiles = side_shapes(family, part, read, epilogue_axes)
+    staged, side_tiles = side_shapes(family, part, read, epilogue_axes)
     sides = family.staging('side', [(shape, typed(side))
                                     for shape, side in zip(side_tiles, epilogue_dtypes, strict=True)],
-                            tiles.warpgroups)
+                            tiles.warpgroups, side_slots(staged, part[1]))
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     shared = packing.shared_decode(tiles, interpret=interpret)
@@ -327,6 +327,17 @@ def side_columns(family: mosaic.Family, columns: int, read: int | None, axes_of:
     if family.issues_in_consumers or read is None or any(axes.RUNS in side_axes for side_axes in axes_of):
         return columns
     return min(read, family.chunk_columns(columns))
+
+
+def side_slots(staged: int, columns: int) -> int:
+    """The stagings a consumer holds of each epilogue side operand staged `staged` columns at a time of its
+    `columns`-wide tile (`side_columns`): one where staged whole; two where staged a read-out chunk at a time,
+    each chunk's copies issued into one as the last chunk's are read out of the other
+    (`mosaic_gpu._finished`), their latency under its read-out. Copied into one as each chunk was read out
+    and awaited there, a B300's adapted shift of six sources at 32768 rows (its one-CTA 128 x 256 tile's
+    seven sides 32 columns a chunk) left its multiprocessor's copies idle through each chunk's epilogue and
+    ran at 0.60x XLA's (row 17914)."""
+    return 1 if staged >= columns else 2
 
 
 def side_shapes(family: mosaic.Family, part: tuple[int, int], read: int | None, axes_of: tuple

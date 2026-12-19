@@ -383,6 +383,7 @@ class MosaicTgmm(_Mosaic):
                            else 0.0, tail=tail,
                            awaited=pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
                                                        turns=pricing.walk_turns(tile, family),
+                                                       copying=tile.programs * tile.warpgroups,
                                                        tail=None if tail is None else tail.tail))
 
     def _partials(self, ba):
