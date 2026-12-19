@@ -909,7 +909,7 @@ def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
                          if isinstance(each.op, grouped_matmul.MosaicGmm)
                          and each.arguments.arguments["hooks"].epilogue is not None]
             tile = dataclasses.replace(op.derived(ba, target), block_n=64, stages=3, cluster=1,
-                                       family="tcgen05", programs=2, turns=1)
+                                       family="tcgen05", programs=2, turns=1, side_slots=1)
             assert op._admits(ba, tile, target) and op.legal(ba, tile, target), tile
             walk = op._priced(ba, tile, target)
         assert walk.awaited > 0 and walk.awaited_early, walk
@@ -1002,7 +1002,7 @@ def test_a_b300s_one_turn_tile_of_two_programs_prices_each_ones_finish_beside_th
                      if isinstance(each.op, grouped_matmul.MosaicGmm)
                      and each.arguments.arguments["hooks"].epilogue is not None]
         one_cta = dataclasses.replace(op.derived(ba, target), block_n=64, stages=3, cluster=1,
-                                      family="tcgen05", programs=2)
+                                      family="tcgen05", programs=2, side_slots=1)
         # Each arm's turns stated: its family's two (a tile states only fewer), or one.
         tiles = {name: dataclasses.replace(one_cta, **fields)
                  for name, fields in (("two turns", {"turns": None}), ("one turn", {"turns": 1}),

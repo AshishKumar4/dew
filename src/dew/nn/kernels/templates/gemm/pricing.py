@@ -1214,7 +1214,10 @@ class SplitWalk:
         quoted serially, a conservative quote: each program walks one tile, and the programs a
         multiprocessor holds start together, their products sharing its tensor cores, so no measured
         overlap of one's finish beside another's products stands for it. Unsplit, a balanced tail's saving
-        (`saved`) comes off it."""
+        (`saved`) comes off it. The side tiles a finish copies (`awaited_bytes`) wait on its chain at their
+        copies' share of the memory (`finished`); overlapped, every tile's share the memory's too beside its
+        reads and stores (a B300's one-CTA 128 x 64 read at two turns priced 229 us, its sides' 537 MB on
+        no stream, against 332 measured, wave 26), serially their chain's alone (row 17914's review)."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waited = self.busiest(splits) * self.serial
         waves = unit_cost.spread(self.output * splits, self.wave)
@@ -1226,7 +1229,9 @@ class SplitWalk:
         products, stream = self._walked(splits)
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
         consumed = max(products + finished / waves, finished + products / waves)
-        walked = max(consumed + drained, max(stream, self.first_steps) + finished / waves + self.stored)
+        copied = self.awaited_bytes * self.consumers * self.stores / self.bandwidth / self.step_seconds
+        walked = max(consumed + drained,
+                     max(stream, self.first_steps) + finished / waves + self.stored + copied)
         return (walked + waited) * self.step_seconds - saved
 
     def idles(self, splits: int) -> bool:
