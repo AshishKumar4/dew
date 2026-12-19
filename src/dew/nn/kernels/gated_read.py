@@ -1,0 +1,117 @@
+"""The reverse of a hyper-connection's gated read (`hyper_connections._gated_read`: each of its `ways`
+streams' normed rows gated by the logistic of its columns of the up projection, their mean over them), whose
+forward the up projection's launch forms in its epilogue (`wide.Narrowed`), the up product its reverse's
+residual laid as its wide matrix's columns are, each stream's runs taking turns (`wide.interleaved`).
+
+XLA's reverse of the read saves the gate's slope in fp32 in the streams' layout, transposed out of the
+interleaved runs, and reads it twice: once for the up product's cotangent, once for the streams' (summed with
+the cotangent they take otherwise). A B300 site of 32768 tokens and four 2048-wide streams moved 6.17 GB so
+(row 17769: the slope's 1.07 GB written and read twice). One launch here reads the up product, the streams,
+the read's cotangent and the streams' other cotangent once each and writes the two cotangents once (2.82 GB):
+each program a block of rows by a block of every stream's runs, each stream's gate and slope formed in fp32 in
+registers (`precision.logistic_and_slope`), each cotangent rounded once."""
+
+import math
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import triton
+
+from dew.nn.kernels import generation, launches
+from dew.nn.kernels.templates import outputs
+from dew.nn.kernels.templates.gemm import wide
+from dew.nn.precision import logistic_and_slope
+
+ROWS = 8
+"""The rows a program reads."""
+RUNS = 16
+"""The runs of each stream a program reads: with `ROWS`, 2048 values a stream (`wide.run_columns` of four
+streams 16 columns a run), sixteen a thread of its four warps."""
+
+
+def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: jax.Array | None = None, *,
+                 interpret: bool | None = None) -> tuple[jax.Array, jax.Array]:
+    """`(d_up, d_streams)`, the cotangents of `_gated_read(ways, up, streams)`'s operands given its read's
+    cotangent `d_read`: `up` `[..., ways * width]` its wide matrix's runs (`wide.interleaved`: each stream's
+    `wide.run_columns(ways)` columns a turn), `streams` `[..., ways, width]`, `d_read` `[..., width]`; the up
+    product's cotangent in `up`'s dtype and runs, the streams' in theirs, `other` (`[..., ways, width]`, the
+    cotangent the streams take otherwise) added where given:
+
+        d_up_s = d_read streams_s s'(up_s) / ways,   d_streams_s = d_read s(up_s) / ways + other_s,
+
+    `s` the one logistic and `s'` its slope as the run's numerics form it (`precision.logistic_and_slope`),
+    each formed in fp32 and rounded once. A launch's on a GPU or interpreted (`interpret`), XLA's arithmetic
+    of the same elsewhere (`_arithmetic`)."""
+    *lead, ways, width = streams.shape
+    if up.shape != (*lead, ways * width) or d_read.shape != (*lead, width) or (
+            other is not None and other.shape != streams.shape):
+        raise ValueError(f"a gated read's reverse takes the up product [..., ways * width], its streams "
+                         f"[..., ways, width] and the read's cotangent [..., width] of one rows, not "
+                         f"{up.shape}, {streams.shape}, {d_read.shape}")
+    rows = math.prod(lead)
+    flat = (up.reshape(rows, ways * width), streams.reshape(rows, ways, width), d_read.reshape(rows, width),
+            None if other is None else other.reshape(rows, ways, width))
+    walked = interpret is not None or generation.backend() == "gpu"
+    d_up, d_streams = (_launched(*flat, interpret=bool(interpret)) if walked else _arithmetic(*flat))
+    return d_up.reshape(up.shape), d_streams.reshape(streams.shape)
+
+
+def _arithmetic(up, streams, d_read, other) -> tuple[jax.Array, jax.Array]:
+    """`read_reverse` in XLA's arithmetic: the up product's runs apart (`wide.deinterleaved`), each stream's
+    cotangents formed in fp32 and rounded once, the up product's interleaved back."""
+    ways = streams.shape[-2]
+    gates = jnp.stack(wide.deinterleaved(up, ways), axis=-2).astype(jnp.float32)
+    gate, slope = logistic_and_slope(gates)
+    scaled = d_read.astype(jnp.float32)[..., None, :] / ways
+    d_gates = (scaled * streams.astype(jnp.float32) * slope).astype(up.dtype)
+    d_streams = scaled * gate + (0.0 if other is None else other.astype(jnp.float32))
+    return wide.interleaved(*(d_gates[..., way, :] for way in range(ways))), d_streams.astype(streams.dtype)
+
+
+def _launched(up, streams, d_read, other, *, interpret: bool) -> tuple[jax.Array, jax.Array]:
+    """`read_reverse` as one launch over `[rows, ...]` operands: a program `ROWS` rows by `RUNS` of every
+    stream's runs, the up product read and its cotangent written as runs of its wide matrix (`[rows, units,
+    ways, run]`, a free view), the streams', the read's and the other cotangent's at the same runs of their
+    own layout (`[rows, ways, units, run]`, `[rows, units, run]`), masked past the rows and runs."""
+    rows, ways, width = streams.shape
+    run = wide.run_columns(ways)
+    units = width // run
+    viewed = (up.reshape(rows, units, ways, run), streams.reshape(rows, ways, units, run),
+              d_read.reshape(rows, units, run),
+              *(() if other is None else (other.reshape(rows, ways, units, run),)))
+
+    def kernel(*refs):
+        up_ref, streams_ref, read_ref, *rest = refs
+        other_ref = rest[0] if other is not None else None
+        d_up_ref, d_streams_ref = rest[-2:]
+        row = pl.program_id(0) * ROWS + jnp.arange(ROWS)
+        unit = pl.program_id(1) * RUNS + jnp.arange(RUNS)
+        lane = jnp.arange(run)
+        at, among, within = row[:, None, None], unit[None, :, None], lane[None, None, :]
+        held = (row < rows)[:, None, None] & (unit < units)[None, :, None]
+        scaled = triton.load(read_ref.at[at, among, within], mask=held, other=0).astype(jnp.float32) / ways
+        for way in range(ways):
+            # Its stream a traced index, as its rows are: an interpreted load reads no Python int's shape.
+            stream = jnp.int32(way)
+            gate, slope = logistic_and_slope(
+                triton.load(up_ref.at[at, among, stream, within], mask=held, other=0).astype(jnp.float32))
+            normed = triton.load(streams_ref.at[at, stream, among, within], mask=held, other=0)
+            summed = scaled * gate
+            if other_ref is not None:
+                summed += triton.load(other_ref.at[at, stream, among, within], mask=held,
+                                      other=0).astype(jnp.float32)
+            triton.store(d_up_ref.at[at, among, stream, within],
+                         (scaled * normed.astype(jnp.float32) * slope).astype(d_up_ref.dtype), mask=held)
+            triton.store(d_streams_ref.at[at, stream, among, within], summed.astype(d_streams_ref.dtype),
+                         mask=held)
+
+    out_shape = (outputs.output(up.dtype, *(outputs.axis(viewed[0], axis) for axis in range(4))),
+                 outputs.output(streams.dtype, *(outputs.axis(viewed[1], axis) for axis in range(4))))
+    moved = sum(each.size * each.dtype.itemsize for each in (*viewed, up, streams))
+    d_up, d_streams = launches.pallas_call(
+        kernel, name="gated_read_reverse", grid=(pl.cdiv(rows, ROWS), pl.cdiv(units, RUNS)),
+        out_shape=out_shape, interpret=interpret,
+        compiler_params=triton.CompilerParams(num_warps=4, num_stages=1),
+        cost_estimate=pl.CostEstimate(flops=0, transcendentals=2 * up.size, bytes_accessed=moved))(*viewed)
+    return d_up.reshape(rows, ways * width), d_streams.reshape(rows, ways, width)
