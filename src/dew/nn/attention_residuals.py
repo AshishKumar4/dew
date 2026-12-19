@@ -930,9 +930,8 @@ def _adapted_packed_shift(values, at, state: jax.Array | None, starts, tables: R
                           shifted_partial: bool = False, interpret=None) -> jax.Array:
     """An adapted read under per-token packed weights (`at` `[B, S, r]`): `adapter_inputs` mixes compact
     queries in-tile to produce `(shares, normed)`, `_adapted_low` forms `low` `[..., r, k]`, and
-    `adapted_read.packed_shifted` mixes compact `bias` and `adapter_b` in-tile inside a single-pass
-    `row_walk` rounding once to `state.dtype` with zero `[tokens, n, D]` bias or `[tokens, D]` departure
-    materialization (row 17767)."""
+    `adapted_read.packed_shifted` contracts `low @ adapter_b` on tensor cores under the matmul precision
+    policy while interpolating compact `bias` and shift inputs in exact FP32 inside its store epilogue."""
     from .kernels import adapted_read, mixed_sources
 
     assert tables.adapter_b is not None  # an adapted read's (its caller's)

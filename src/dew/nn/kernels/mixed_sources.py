@@ -60,6 +60,14 @@ def _rowed(sources) -> tuple:
     return tuple(leaf for source in sources for leaf in _leaves(source))
 
 
+def partial_offset(state: jax.Array, anchor: jax.Array, stream_dtype: jnp.dtype,
+                   wide: jnp.dtype | None = None) -> jax.Array:
+    """A `Partial` source's offset `(state - anchor)` rounded to its stream's dtype then widened to `wide`:
+    one precision wherever a walk or epilogue reads it (`_taken`, `_whole`, `adapted_read._packed_shift`)."""
+    target = jnp.dtype(jnp.float32) if wide is None else wide
+    return (state.astype(target) - anchor.astype(target)).astype(stream_dtype).astype(target)
+
+
 def _taken(sources, parts_read) -> tuple[list, tuple, jax.Array | None]:
     """A row's tiles of `sources` from a walk's reads (`_rowed`'s order), the reads past them, and a
     `Partial`'s state tile where it is among them (None where not)."""
@@ -69,7 +77,7 @@ def _taken(sources, parts_read) -> tuple[list, tuple, jax.Array | None]:
             state = parts_read[at][0]
             # The difference rounded to the stream's dtype, as a stream's offset is wherever it is formed
             # (a watched read's `stream - opened`): one precision whichever path reads it.
-            values.append((state - parts_read[at + 1][0]).astype(source.state.dtype).astype(jnp.float32))
+            values.append(partial_offset(state, parts_read[at + 1][0], source.state.dtype))
             at += 2
         else:
             values.append(parts_read[at][0])
@@ -81,7 +89,8 @@ def _whole(source) -> jax.Array:
     """A source whole, in at least float32: a `Partial`'s difference in its stream's dtype, as its walks form
     it."""
     if isinstance(source, Partial):
-        return _wide(source.state - source.anchor)
+        return partial_offset(source.state, source.anchor, source.state.dtype,
+                              jnp.promote_types(source.state.dtype, jnp.float32))
     return _wide(source)
 
 
@@ -242,7 +251,7 @@ def _adapted_walk(read: "_Read", walk: rows.ColumnWalk, sources, weights, querie
     held = (starts, *((weights @ known,) if known is not None else ()),
             *((valid.reshape(1, n),) if valid is not None else ()))
     extra = (weights @ queries,) if premix else ()
-    weighted = None if premix else (weights, (queries,), ())
+    weighted = None if premix else (weights, (queries,))
 
     def summed(parts_read, scalars, tables):
         values, rest, _ = _taken(sources, parts_read)
@@ -289,7 +298,7 @@ def _adapted_reverse(read: "_Read", operands, cotangents, *, premix: bool, weigh
     if rows.row_walked(width, walk, kept=n) is None:
         return None
     extra = (weights @ queries,) if premix else ()
-    weighted = None if premix else (weights, (queries,), ())
+    weighted = None if premix else (weights, (queries,))
 
     def summed(parts_read, scalars, tables):
         values, rest, _ = _taken(sources, parts_read)
@@ -973,7 +982,7 @@ def _row_forward(read: _Read, sources, weights, queries, starts, bias, known, va
     else:
         extra = ()
         compact = (queries, *((bias.reshape(read.r, n * read.width),) if read.anchored else ()))
-        weighted = (weights, compact, ())
+        weighted = (weights, compact)
 
     def summed(parts_read, scalars, tables):
         values, rest, _ = _taken(sources, parts_read)
@@ -1003,12 +1012,7 @@ def _row_forward(read: _Read, sources, weights, queries, starts, bias, known, va
                 out = term if out is None else out + term
             assert out is not None  # every read holds at least one source
             if read.anchored:
-                def bias_step(k, w, acc):
-                    for s, v in enumerate(values):
-                        acc = acc + (w * shares[s]) * v * tables.read(1, k, s)
-                    return acc
-
-                out = tables.fold(out, bias_step)
+                out = anchored_bias_fold(tables, 1, values, shares, out)
         assert out is not None  # every read holds at least one source
         if read.shifted:
             assert state is not None  # a shifted read's last source is a partial, its state read
@@ -1018,6 +1022,17 @@ def _row_forward(read: _Read, sources, weights, queries, starts, bias, known, va
     return rows.row_walk((*leaves, *extra), held, summed, finished, walk, width=read.width,
                          name=f"mixed_{read.kind}", interpret=read.interpret, per_row=shared,
                          weighted=weighted).outputs
+
+
+def anchored_bias_fold(tables, table_index: int, values, shares, out):
+    """Accumulate sparse anchored knot bias `Σ_k (w_k * shares_s) * v_s * tables[table_index][k, s]` into
+    `out` via `TableMix.fold`, skipping zero knots uniformly across the warpgroup."""
+    def bias_step(knot, weight, acc):
+        for source, value in enumerate(values):
+            acc = acc + (weight * shares[source]) * value * tables.read(table_index, knot, source)
+        return acc
+
+    return tables.fold(out, bias_step)
 
 
 def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
