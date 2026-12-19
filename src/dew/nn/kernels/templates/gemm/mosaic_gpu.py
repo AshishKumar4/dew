@@ -493,10 +493,10 @@ def _persisted(tiles: Tiles) -> dict:
 
 class _SideAwaits:
     """A gmm walk's epilogue side tiles copied before each tile's walk and awaited in its epilogue
-    (`Family.loading`), their latency under its products, where `early`: staged whole (`whole`, a tile's
-    side columns at once, `allocations.side_columns`), in the role that finishes the tile, whose last tile's
-    finish has read its staging before the next tile's copies refill it. A family whose tiles finish one
-    after another (one accumulator turn) in the consumer that issues their products
+    (`Family.loading`), their latency under its products, where `early`: staged whole (a tile's `columns`
+    at once at its read-out `read`, `allocations.side_columns`), in the role that finishes the tile, whose
+    last tile's finish has read its staging before the next tile's copies refill it. A family whose tiles
+    finish one after another (one accumulator turn) in the consumer that issues their products
     (`Family.issues_in_consumers`) issues them ahead of its products; tcgen05's epilogue, whose product warp
     issues its tiles apart from it, issues them before it awaits the tile's products
     (`persistent.PersistentWalk.finishing`: its walk awaits them), at one turn as at two; a balanced tail's
@@ -504,11 +504,12 @@ class _SideAwaits:
     `finish`: every family's walk traces a consumer's tile's finish right after its issue
     (`persistent.consumed`), so the await a finish takes is its own tile's."""
 
-    def __init__(self, family: mosaic.Family, sides: tuple, *, tailed: bool, whole: bool):
-        early = bool(sides) and copied_early(family, whole=whole, tailed=tailed)
+    def __init__(self, family: mosaic.Family, sides: tuple, columns: int, read: int | None, *, tailed: bool):
+        staged = side_columns(family, columns, read, tuple(side_axes for _, side_axes, _, _ in sides))
+        early = bool(sides) and copied_early(family, whole=staged >= columns, tailed=tailed)
         self.family, self.sides, self.early, self.waits = family, sides, early, []
 
-    def issue(self, tile, wg, *, walk, active: bool, part, share_row, g) -> None:
+    def issue(self, tile, wg, walk, *, active: bool, part, share_row, g) -> None:
         """An active tile's side copies for consumer `wg`, issued now where `early` and the role walking it
         (`walk`, a `persistent.PersistentWalk`) finishes it."""
         if active and self.early and walk.finishing:
@@ -586,8 +587,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             held=prefetch_held(tiles, k, dtype, generation.gpu_target()), formed=tables[4])
         def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, windows, *, streams):
             sides = tuple(zip(side_gmems, epilogue_axes, side_smems, side_barriers, strict=True))
-            staged = side_columns(family, part[1], reading.columns, epilogue_axes)
-            awaits = _SideAwaits(family, sides, tailed=tail is not None, whole=staged >= part[1])
+            awaits = _SideAwaits(family, sides, part[1], reading.columns, tailed=tail is not None)
             def issue(wg, tile, walk, *, active):
                 group, row_start, *_ = tile
                 if tail is not None and not active:
@@ -596,8 +596,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                 if active and not rewritten:
                     _fixed_loaded(family, prologue_gmems, prologue_axes, fixed, fixed_refs, fixed_barriers,
                                   wg=wg, rows=pl.ds(row_start, block_m))
-                awaits.issue(tile, wg, walk=walk, active=active, part=part, share_row=tiles.share_row(wg),
-                             g=g)
+                awaits.issue(tile, wg, walk, active=active, part=part, share_row=tiles.share_row(wg), g=g)
                 step, prefetch = stepped_at(wg, tile, fixed_tiles=dict(zip(fixed, fixed_refs, strict=True)),
                     read_tiles=_reads(prologue_gmems, prologue_axes, read, group, g),
                     decoded=packing.decoding(decoded, tiles, wg, bool(interpret), weight_fmt=decode))
