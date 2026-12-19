@@ -1091,7 +1091,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | np.nda
     # The frozen tensor scale (a matrix's, its columns', a group's: each row its group's, in `factored`) and
     # the owed 2^8.
     scale = jax.lax.stop_gradient(jnp.asarray(bank.scale, jnp.float32))
-    return factored(product, operands, scale, held, groups=None if group_sizes is None else sizes,
+    return factored(product, operands, scale, held, groups=None if group_sizes is None else jnp.asarray(sizes),
                     owed=bits.NVFP4_OWED, finished=finished).astype(out_dtype)
 
 
