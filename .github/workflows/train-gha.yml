@@ -599,24 +599,26 @@ jobs:
             fh.write(f"shard_ids={json.dumps(shard_ids, separators=(',', ':'))}\n")
             fh.write(f"expected={json.dumps(expected, separators=(',', ':'))}\n")
           PY
-      # On a cold rust/ key, build _rime.abi3.so ONCE here and hand the ~4 MB extension to every shard via
-      # a workflow artifact so 32 parallel shard runners never slam external sources or recompile 32x.
+      # Ensure _rime.abi3.so is built/verified ONCE here (warming from Actions cache when available) and
+      # always hand the ~4 MB extension to every shard via a workflow-owned artifact so cache eviction
+      # between shards-plan and shards-run can never trigger 32 parallel Cargo builds (row 17986).
       - *rust-key
       - id: restore-rust
         if: steps.rust-key.outputs.key != ''
         uses: actions/cache/restore@v4
         with: *rust-artifacts
       - id: rust
-        name: Build rust/'s extension once on cache miss
+        name: Build or verify rust/'s extension once for all shards
         if: hashFiles('rust/**') != ''
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ steps.restore-rust.outputs.cache-hit }}" = "true" ]; then
-            echo "artifact=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           sh tools/build_rust.sh
+          [ -s src/_rime.abi3.so ] || { echo "shards-plan: expected non-empty src/_rime.abi3.so" >&2; exit 1; }
+          find ~/.cache/dew/rust-artifacts -type f -name '_rime.abi3.so' -size +0c | grep -q . || {
+            echo "shards-plan: expected non-empty cached _rime.abi3.so under ~/.cache/dew/rust-artifacts" >&2
+            exit 1
+          }
           rm -rf ~/.cache/dew/rust-artifacts/.tmp
           echo "artifact=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -681,10 +683,6 @@ jobs:
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
           restore-keys: |
             fixtures-
-      - *rust-key
-      - uses: actions/cache/restore@v4
-        if: steps.rust-key.outputs.key != '' && needs.shards-plan.outputs.rust_artifact != 'true'
-        with: *rust-artifacts
       - uses: actions/download-artifact@v4
         if: needs.shards-plan.outputs.rust_artifact == 'true'
         with:
