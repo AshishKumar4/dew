@@ -133,6 +133,51 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1])
 
 
+def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue_arrays: tuple, gather,
+                   epilogue_sides: tuple) -> jax.Array | None:
+    """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
+    times `rhs`'s, mapped over each device's columns (`sharding.on_shards`) where the context's mesh splits
+    them alone: `rhs`'s columns and those of every epilogue side spanning them, each split by the one set of
+    mesh axes or whole (an Explicit tensor axis's: a column-parallel projection's cotangent and the momentum
+    its update reads), and the rows, their prologue's sides, the group sizes and every side spanning no
+    columns whole. Each device's columns are its own launch over the rows whole, its gradient's columns split
+    as theirs are (the columns independent: no sum across them). None where no such split holds (the call
+    whole, its rows split, a gather's tables, another split, or no mesh in context): the call placed as its
+    operands lie (`launched_whole`)."""
+    from dew.nn.sharding import explicit_spec, on_shards
+
+    epilogue_arrays, epilogue_axes = epilogue_sides
+    mesh = jax.sharding.get_abstract_mesh()
+    # Each operand placed as its type states (an Explicit mesh's): an Auto axis splits as the partitioner
+    # places, which no type reads.
+    if gather is not None or any(mesh.shape[axis] > 1 and axis not in mesh.manual_axes
+                                 and axis not in mesh.explicit_axes for axis in mesh.axis_names):
+        return None
+    columns = {1: 1, **{3 + len(prologue_arrays) + place: axes.index('columns')
+                        for place, axes in enumerate(epilogue_axes) if 'columns' in axes}}
+    operands = (lhs, rhs, group_sizes, *prologue_arrays, *epilogue_arrays)
+    splits = set()
+    for place, operand in enumerate(operands):
+        placed = None if operand is None else explicit_spec(operand)
+        entries = () if placed is None else tuple(placed.spec)
+        along = columns.get(place)
+        if any(entry is not None for at, entry in enumerate(entries) if at != along):
+            return None
+        if along is not None:
+            splits.add(entries[along] if along < len(entries) else None)
+    split = (splits - {None}).pop() if len(splits - {None}) == 1 else None
+    if split is None:
+        return None
+    prologues = len(prologue_arrays)
+
+    def local(lhs, rhs, group_sizes, *rest):
+        return gradient(lhs, rhs, group_sizes, prologue_arrays=rest[:prologues], gather=None,
+                        epilogue_sides=(rest[prologues:], epilogue_axes))
+
+    return on_shards(local, jax.sharding.PartitionSpec(), operands, heads=columns, split=split,
+                     out_specs=jax.sharding.PartitionSpec(None, None, split))
+
+
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
     """`d @ matrix` (an input gradient: stored in `stored`, summed as `summed`, as its plain product is)
     with a rows' cotangent's consumers its epilogue (`consumers`, `gemm._pulled`'s: the hook, its sides, their

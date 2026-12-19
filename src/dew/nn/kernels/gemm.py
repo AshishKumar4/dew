@@ -816,8 +816,15 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     `epilogue` where given, beside its side operands and their axes (`epilogue_sides`,
     `sides.gradient_sides`')."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_launched, part_counts, product_dtype
+    from dew.nn.kernels.gemm_route import _parts_launched, columns_mapped, part_counts, product_dtype
 
+    # A mesh splitting its matrices' columns alone (an Explicit tensor axis's: the cotangent and an epilogue's
+    # side of them), each device's columns its own launch over the rows whole (`columns_mapped`).
+    if (mapped := columns_mapped(functools.partial(
+            _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
+            interpret_on_cpu=interpret_on_cpu, epilogue=epilogue), lhs, rhs, group_sizes, prologue_arrays,
+            gather, epilogue_sides)) is not None:
+        return mapped
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
@@ -852,11 +859,13 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         if counts is not None and not _parts_launched(own, product, whole=whole):
             product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype))
             parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
-            # A part's launch takes no epilogue nor its sides: the epilogue runs once on the parts' sum.
+            # A part's launch takes no epilogue nor its sides: the epilogue runs once on the parts' sum, its
+            # launch placed as the operands it reads lie.
             if (prologue is None or counts[0] == 1) and _parts_launched(called(
                     lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
                     hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
-                    promoted=parted.promoted, epilogue_operands=()), parted, whole=whole):
+                    promoted=parted.promoted, epilogue_operands=()), parted,
+                    whole=launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)):
                 def part(left, right, epilogue, prior, axes, dtypes):
                     # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
                     del epilogue, axes, dtypes
