@@ -875,26 +875,36 @@ def test_a_sinkhorn_and_a_lanes_blend_of_partial_sums_are_their_sums():
 
 
 @pytest.mark.mesh(devices=4)
-def test_a_mixed_reads_walks_keep_its_reduced_sources_reduction_with_their_tokens_split():
+def test_a_mixed_reads_reduced_sources_beside_replicated_queries_read_alike_on_both_routes():
     """A mixture read (`mixed_sources.mixed_sources`) of sources typed `reduced` over the data axis
-    (`_contracted`'s "reduced", bf16), their tokens split on an Explicit batch axis beside it, interpreted on
-    its walks' map (`rows_per_shard`): its departure placed back on the batch axis `reduced` over the data
-    axis as its map's outputs are, where the sources' Explicit placement it was placed back by states no
-    reduction and dropped it (row 17929's review). XLA's program refuses the read's replicated queries beside
-    reduced sources, so the walks' placement stands alone."""
-    mesh, (x, w) = _split_products(jnp.bfloat16, values=False, batch=True)
+    (`_contracted`'s "reduced", fp32 small integers), their tokens split on an Explicit batch axis beside it,
+    its row weights and queries replicated: its operands' reductions aligned once before it dispatches
+    (`sharding.reductions_aligned`), its walks' map (`rows_per_shard`, interpreted) and XLA's program place
+    its departure and its sources' cotangents alike, the departure on the batch axis `reduced` over the data
+    axis, and read the same departure, where XLA's program refused the replicated queries beside reduced
+    sources and the map placed its departure back plain (row 17929's review)."""
+    mesh, (x, w) = _split_products(jnp.float32, values=True, batch=True)
     rng = np.random.default_rng(17929)
     at, queries = (jnp.asarray(rng.uniform(size=shape), jnp.float32) for shape in ((2,), (2, 128)))
 
-    def read(x, w):
-        sources = tuple(_contracted("tk,kd->td", "reduced", x, w[:, part]) for part in (0, 1))
-        return mixed_sources.mixed_sources(sources, at, queries, kind="mixture", starts=(1.0, 1.0),
-                                           norm_eps=1e-6, scaled=True, interpret=True)
+    def run(x, w, *, interpret):
+        def read(*sources):
+            (out,) = mixed_sources.mixed_sources(sources, at, queries, kind="mixture", starts=(1.0, 1.0),
+                                                 norm_eps=1e-6, scaled=True, interpret=interpret)
+            return out
 
+        sources = tuple(_contracted("tk,kd->td", "reduced", x, w[:, part]) for part in (0, 1))
+        return read(*sources), jax.grad(lambda *each: jnp.sum(read(*each)), argnums=(0, 1))(*sources)
+
+    routes = {"walked": True, "portable": None}
     with jax.set_mesh(mesh):
-        (out,) = jax.eval_shape(read, x, w)
-    spec = out.sharding.spec
-    assert spec.partitions[:1] == ("batch",) and spec.reduced == {"data"}, spec
+        specs = {name: [each.sharding.spec for each in jax.tree.leaves(
+            jax.eval_shape(functools.partial(run, interpret=route), x, w))] for name, route in routes.items()}
+        read = {name: jax.jit(lambda x, w, route=route: run(x, w, interpret=route)[0])(x, w)
+                for name, route in routes.items()}
+    assert specs["walked"] == specs["portable"], specs
+    assert specs["walked"][0].partitions[:1] == ("batch",) and specs["walked"][0].reduced == {"data"}, specs
+    np.testing.assert_allclose(np.asarray(read["walked"]), np.asarray(read["portable"]), rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.mesh(devices=4)

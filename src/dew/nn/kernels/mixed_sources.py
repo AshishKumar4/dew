@@ -39,6 +39,7 @@ from dew.nn.sharding import (
     explicit_spec,
     manual_map,
     reduced_by,
+    reductions_aligned,
     spec_partitions,
     sums_first,
     typed_mesh,
@@ -158,8 +159,11 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     if shifted and not isinstance(values[-1], Partial):
         raise ValueError("a read hands on a shifted stream of its partial source alone: its last source is "
                          "a Partial")
-    operands = (values, jnp.asarray(at), queries, jnp.asarray(starts),
-                *(None if each is None else jnp.asarray(each) for each in (bias, known, valid)))
+    # Its sources' reduction its weights', queries' and tables' too, which both routes take alike.
+    operands = reductions_aligned((values, jnp.asarray(at), queries, jnp.asarray(starts),
+                                   *(None if each is None else jnp.asarray(each)
+                                     for each in (bias, known, valid))))
+    values = operands[0]
     walked = walks(values, interpret)
     read = functools.partial(_mixed, kind=kind, eps=norm_eps, scaled=scaled, stream=stream, shifted=shifted,
                              interpret=interpret, walked=walked)
@@ -177,8 +181,9 @@ def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=
     `Partial` last source, formed in-tile). One pass over the sources on a GPU (`rows.row_walk`) where a
     warpgroup walks their rows whole, else XLA's arithmetic, which its reverse is (`_adapted`)."""
     kind = "mixture" if bias is None else "anchored"
-    operands = (tuple(values), jnp.asarray(at), queries, jnp.asarray(starts),
-                *(None if each is None else jnp.asarray(each) for each in (bias, known, valid)))
+    operands = reductions_aligned((tuple(values), jnp.asarray(at), queries, jnp.asarray(starts),
+                                   *(None if each is None else jnp.asarray(each)
+                                     for each in (bias, known, valid))))
     walked = walks(values, interpret)
     read = functools.partial(_adapted, kind=kind, eps=norm_eps, scaled=scaled, dtype=jnp.dtype(dtype),
                              interpret=interpret, walked=walked)
