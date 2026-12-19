@@ -196,9 +196,9 @@ def test_an_exit_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
     from dew.nn.kv_cache import KVCache
     from dew.sampling import Sampling, generate
 
-    looped = _decoder("qwen35-tiny").with_passes(3, (2, 4), exit_gate=True, exit_threshold=0.5)
+    decoder = _decoder("qwen35-tiny")
+    looped = decoder.with_passes(3, _mixed_block(decoder), exit_gate=True, exit_threshold=0.5)
     model = looped.clone(loop=dataclasses.replace(looped.loop, exit_at="block", shared_cache=True))
-    assert model.per_layer_types[2:4] == ("linear_attention", "full_attention")
     variables, ids = model_draw(model, (2, 4), model.vocab_size)(0)
     variables = _perturbed(variables, jax.random.key(17480))
     paged = model.with_kv_cache(KVCache(page_size=4))
@@ -207,6 +207,15 @@ def test_an_exit_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
         drawn = [np.asarray(generate(held, variables, ids, 6, key=jax.random.key(0),
                                      sampling=Sampling(temperature=0.0)).tokens) for held in (model, paged)]
     np.testing.assert_array_equal(drawn[1], drawn[0])
+
+
+def _mixed_block(decoder) -> tuple[int, int]:
+    """The block of `decoder`'s first two adjacent layers that pair a gated delta net's recurrent state with a
+    full attention's keys: the mixed loop a paged pool's retention is read over (row 17480)."""
+    kinds = decoder.per_layer_types
+    first = next(layer for layer in range(len(kinds) - 1)
+                 if set(kinds[layer:layer + 2]) == {"linear_attention", "full_attention"})
+    return first, first + 2
 
 
 def test_a_cached_token_exiting_early_keeps_its_exiting_passs_keys_at_its_slot_in_a_paged_pool():
@@ -221,7 +230,8 @@ def test_a_cached_token_exiting_early_keeps_its_exiting_passs_keys_at_its_slot_i
     from dew.nn.kv_cache import TABLE, KVCache
     from dew.nn.protocols import EXIT_PASSES, EXITS
 
-    looped = _decoder("qwen35-tiny").with_passes(3, (2, 4), exit_gate=True, exit_threshold=0.5)
+    decoder = _decoder("qwen35-tiny")
+    looped = decoder.with_passes(3, _mixed_block(decoder), exit_gate=True, exit_threshold=0.5)
     loop = dataclasses.replace(looped.loop, exit_at="block", shared_cache=True)
     paged = looped.clone(loop=loop).with_kv_cache(KVCache(page_size=4))
     variables, ids = model_draw(paged, (2, 5), paged.vocab_size)(0)
