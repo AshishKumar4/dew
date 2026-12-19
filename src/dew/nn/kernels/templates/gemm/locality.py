@@ -869,8 +869,9 @@ def _same(constant, other) -> bool:
 
 def cell_columns(epilogue) -> int | None:
     """The columns of each cell an epilogue as bound (`bound`) computes from that cell's values alone, so it
-    runs alike on any whole cells of the domain it was bound on (a map over each device's columns,
-    `gemm_route.columns_mapped`): a hook its maker declares local, at its declared unit (`hooks.local_unit`:
+    runs alike on any whole cells of the domain it was bound on (a map over each device's rows and columns,
+    `gemm_route.cells_mapped`: a cell its own rows' too): a hook its maker declares local, at its declared
+    unit (`hooks.local_unit`:
     a block-wise hook's 32), or a restriction with a cell (`RowProgram.cell`, a dense program's row
     program's), at its unit, a quantizer's by its activation's; None for a dense program that needs its rows
     whole, or a user's hook unbound."""

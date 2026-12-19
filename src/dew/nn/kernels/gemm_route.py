@@ -176,71 +176,88 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1])
 
 
-def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
-                   epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike
-                   ) -> jax.Array | None:
+def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
+                 epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike
+                 ) -> jax.Array | None:
     """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
-    times `rhs`'s through `epilogue`, mapped over each device's columns (`sharding.on_shards`) where a mesh
-    splits them alone, the context's or, outside any, the one the operand splitting them is placed on
-    (`sharding.typed_mesh`): `rhs`'s columns and those of every epilogue side spanning them, each
-    split by the one set of mesh axes or whole (an Explicit tensor axis's: a column-parallel projection's
-    cotangent and the momentum its update reads), and the rows, their prologue's sides, their tables
-    (`gather`'s), the group sizes and every side spanning no columns whole. Each device's columns are its own
-    launch over the rows whole, its gradient's columns split as theirs are (the columns independent: no sum
-    across them), its epilogue bound first on the call's whole logical domain as Mosaic GPU's launch binds
+    times `rhs`'s through `epilogue`, mapped over each device's cells of the gradient (`sharding.manual_map`)
+    where a mesh splits its rows (`lhs`'s columns: a feature split of the rows, an FSDP axis's), its columns
+    (`rhs`'s: a column-parallel projection's cotangent, a tensor axis's), or both, each by one set of mesh
+    axes (`_kept_splits`), on the context's mesh or, outside any, the one the operand splitting them is placed
+    on (`sharding.typed_mesh`): every epilogue side spanning them split alike (the momentum its update reads,
+    on both, a depth row's scale on the rows), and the rows' every other dimension, their prologue's sides,
+    their tables (`gather`'s), the group sizes and every other side whole. Each device's cells are its own
+    launch over the rows whole, its gradient's cells split as theirs are (each cell its own: no sum across
+    them, row 17944), its epilogue bound first on the call's whole logical domain as Mosaic GPU's launch binds
     it (`_bound_whole`), so a hook reading its domain (an update scaled by the gradient's width, or by its
     depth: a prologue's ranges' one) reads the call's, not a device's; `prologue`, the call's prologue, its
-    sides and their axes. The split read from the operands' types, the Explicit axes': a mesh's Auto axes
-    the map holds manual too, every operand replicated over them (`sharding.manual_map`: a data axis beside
-    an Explicit tensor one, row 17871). None where no such split holds (the call whole, its rows or tables
-    split, another split) or no cell computes the bound epilogue, or a device's columns hold no whole cells
-    of it (`locality.cell_columns`: a hook needing its whole output, or one reading 32-column blocks split
-    at 48 columns, keeps its whole-output path, row 17897): the call placed as its operands lie
-    (`launched_whole`)."""
-    from dew.nn.sharding import explicit_spec, typed_mesh
+    sides and their axes. The split read from the operands' types, the Explicit axes': a mesh's Auto axes the
+    map holds manual too, every operand replicated over them (a data axis beside an Explicit tensor one, row
+    17871). None where no such split holds (the call whole, its contracted rows or tables split, another
+    split; the rows' columns split under a prologue, which reads them whole) or no cell computes the bound
+    epilogue, or a device's columns hold no whole cells of it (`locality.cell_columns`: a hook needing its
+    whole output, or one reading 32-column blocks split at 48 columns, keeps its whole-output path, row
+    17897): the call placed as its operands lie (`launched_whole`)."""
+    from dew.nn.sharding import typed_mesh
 
     prologue, prologue_arrays, prologue_axes = prologue
-    epilogue_arrays, epilogue_axes = epilogue_sides
     tables, structure = jax.tree.flatten(gather)
-    head = 3 + len(prologue_arrays) + len(tables)
-    columns = {1: 1, **{head + place: axes.index('columns')
-                        for place, axes in enumerate(epilogue_axes) if 'columns' in axes}}
-    operands = (lhs, rhs, group_sizes, *prologue_arrays, *tables, *epilogue_arrays)
-    splits: dict = {}
+    operands = (lhs, rhs, group_sizes, *prologue_arrays, *tables, *epilogue_sides[0])
+    found = _kept_splits(operands, 3 + len(prologue_arrays) + len(tables), epilogue_sides[1])
+    if found is None or (found[1]['rows'] is not None and (prologue is not None or prologue_arrays)):
+        return None
+    kept, splits, splitting = found
+    with typed_mesh(splitting):
+        return _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
+                             (tables, structure), epilogue, epilogue_sides, kept, splits,
+                             out_dtype=out_dtype, precision=precision)
+
+
+def _kept_splits(operands: tuple, head: int, epilogue_axes: tuple) -> tuple | None:
+    """`cells_mapped`'s split of a kernel gradient's `operands` (its rows, cotangent and group sizes, then its
+    prologue's sides and tables, then its epilogue's sides from `head`, on `epilogue_axes`): each operand's
+    dimension following the gradient's rows and its columns (`kept`), the one set of mesh axes splitting each
+    (None where none does), and an operand splitting one; None where another dimension is split, a kept one
+    by two sets of axes, or none."""
+    from dew.nn.sharding import explicit_spec, spec_partitions
+
+    # The rows' columns are the gradient's rows; the cotangent's its columns.
+    kept = {name: {own: 1, **{head + place: axes.index(name) for place, axes in enumerate(epilogue_axes)
+                              if name in axes}}
+            for name, own in (('rows', 0), ('columns', 1))}
+    found: dict[str, dict] = {'rows': {}, 'columns': {}}
     for place, operand in enumerate(operands):
         placed = None if operand is None else explicit_spec(operand)
-        entries = () if placed is None else tuple(placed.spec)
-        along = columns.get(place)
-        if any(entry is not None for at, entry in enumerate(entries) if at != along):
+        entries = () if placed is None else spec_partitions(placed.spec)
+        dims = {at[place]: name for name, at in kept.items() if place in at}
+        if any(entry is not None for at, entry in enumerate(entries) if at not in dims):
             return None
-        if along is not None and along < len(entries) and entries[along] is not None:
-            splits.setdefault(entries[along], operand)
-    if len(splits) != 1:
+        for at, name in dims.items():
+            if at < len(entries) and entries[at] is not None:
+                found[name].setdefault(entries[at], operand)
+    if any(len(each) > 1 for each in found.values()) or not any(found.values()):
         return None
-    ((split, splitting),) = splits.items()
-    # The mesh its split names: the context's, else the one the operand splitting its columns is placed on
-    # (`sharding.typed_mesh`: a momentum placed by its sharding outside any mesh's context, row 17871).
-    with typed_mesh(splitting):
-        return _columns_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
-                               (tables, structure), epilogue, epilogue_sides, columns, split,
-                               out_dtype=out_dtype, precision=precision)
+    splits = {name: next(iter(each), None) for name, each in found.items()}
+    return kept, splits, next(iter({**found['rows'], **found['columns']}.values()))
 
 
-def _columns_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,
-                    epilogue_sides, columns: dict, split, *, out_dtype,
-                    precision: PrecisionLike) -> jax.Array | None:
-    """`columns_mapped`'s map over `split`'s devices' columns on the mesh in context: None where its axes are
-    not the mesh's or held manual already, or no cell computes the bound epilogue."""
+def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,
+                  epilogue_sides, kept: dict, splits: dict, *, out_dtype,
+                  precision: PrecisionLike) -> jax.Array | None:
+    """`cells_mapped`'s map over its `splits`' devices' cells on the mesh in context, each operand split along
+    its `kept` dimensions: None where their axes are not the mesh's or held manual already, or no cell
+    computes the bound epilogue, or a device's columns hold no whole cells of it."""
+    from dew.mesh import mesh_axes
     from dew.nn.kernels.templates.gemm.locality import cell_columns
-    from dew.nn.sharding import on_shards
+    from dew.nn.sharding import manual_map
 
     lhs, rhs, group_sizes = operands[:3]
     prologue, prologue_arrays, prologue_axes = prologue
     tables, structure = gather
     epilogue_axes = epilogue_sides[1]
     mesh = jax.sharding.get_abstract_mesh()
-    if not all(axis in mesh.axis_names and axis not in mesh.manual_axes
-               for axis in ((split,) if isinstance(split, str) else split)):
+    held = [axis for split in splits.values() for axis in mesh_axes(split)]
+    if not all(axis in mesh.axis_names and axis not in mesh.manual_axes for axis in held):
         return None
     bound = None
     if epilogue is not None:
@@ -248,7 +265,7 @@ def _columns_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather
                              jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
                              out_dtype=out_dtype, precision=precision)
         unit = None if bound is None else cell_columns(bound)
-        shards = math.prod(mesh.shape[axis] for axis in ((split,) if isinstance(split, str) else split))
+        shards = math.prod(mesh.shape[axis] for axis in mesh_axes(splits['columns']))
         if unit is None or rhs.shape[-1] % (shards * unit):
             return None
     prologues = len(prologue_arrays)
@@ -259,8 +276,17 @@ def _columns_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather
                         gather=jax.tree.unflatten(structure, held), epilogue=bound,
                         epilogue_sides=(rest[prologues + len(tables):], epilogue_axes))
 
-    return on_shards(local, jax.sharding.PartitionSpec(), operands, heads=columns, split=split,
-                     out_specs=jax.sharding.PartitionSpec(None, None, split))
+    def placed(place: int, operand) -> jax.sharding.PartitionSpec:
+        entries = [None] * operand.ndim
+        for name, split in splits.items():
+            if place in kept[name] and split is not None:
+                entries[kept[name][place]] = split
+        return jax.sharding.PartitionSpec(*entries)
+
+    specs = tuple(None if operand is None else placed(place, operand)
+                  for place, operand in enumerate(operands))
+    return manual_map(local, specs, jax.sharding.PartitionSpec(None, splits['rows'], splits['columns']))(
+        *operands)
 
 
 def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple, epilogue,

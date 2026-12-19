@@ -1278,7 +1278,7 @@ def test_a_kernel_gradients_epilogue_side_split_by_its_type_takes_no_launch_read
     launch is placed as every operand it reads lies, the epilogue's sides among them (`launched_whole`, as
     the forward's), so the replicated side's call takes Mosaic's launch over its whole width and the split
     side's none reading it as if whole (row 17801): each device's columns their own launch, on the mesh the
-    momentum's type names (`gemm_route.columns_mapped`, `sharding.typed_mesh`: row 17871, where it took
+    momentum's type names (`gemm_route.cells_mapped`, `sharding.typed_mesh`: row 17871, where it took
     none, XLA's program running the update); bitwise the update of the gradient XLA sums."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
@@ -1343,7 +1343,7 @@ def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_o
     """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch in its Explicit mesh's
     context, its rows and cotangent whole on each of the mesh's two devices and the momentum its epilogue
     updates split by its columns (a column-parallel projection's: the columns independent, no sum across
-    them): each device's columns its own Mosaic launch over the rows whole (`gemm_route.columns_mapped`), its
+    them): each device's columns its own Mosaic launch over the rows whole (`gemm_route.cells_mapped`), its
     gradient's columns split as the momentum's, where the split side took no launch at all (row 17833); the
     update bound on the call's whole width first (`locality.epilogue_restriction`), so one reading its width
     reads 128 columns, not a device's 64, and one reading its depth the depth its prologue's ranges form
@@ -1389,7 +1389,7 @@ def test_a_kernel_gradients_columns_split_off_its_epilogues_blocks_keep_the_whol
     Explicit mesh's context, the momentum its epilogue updates split by its columns over two devices (48
     each), its update declared local at blocks of 32 columns (`hooks.ColumnLocal(unit=32)`: each block less
     its mean): a device's 48 columns hold no whole blocks, so its columns are not mapped one launch a device
-    (`gemm_route.columns_mapped`, `locality.cell_columns`), where the map cut the middle block (row 17897);
+    (`gemm_route.cells_mapped`, `locality.cell_columns`), where the map cut the middle block (row 17897);
     the update takes the call's whole domain, bitwise the update of the gradient XLA sums, its dtype and its
     launch's key traced at whole blocks (`sides.gradient_probe`, `grouped_launch.epilogue_extent`)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
@@ -1431,7 +1431,7 @@ def _blocks_less_their_most(dw, momentum, *, unit: int):
 def test_a_kernel_gradients_update_local_at_24_columns_is_never_read_out_at_64(gpu, split):
     """A grouped kernel gradient (`gemm.gemm_t`) of 384 columns traced for a B200's or a B300's launch, its
     momentum update declared local at blocks of 24 columns (`hooks.ColumnLocal(unit=24)`), whole or its
-    momentum split by its columns over two devices (192 each, whole blocks, `gemm_route.columns_mapped`): a
+    momentum split by its columns over two devices (192 each, whole blocks, `gemm_route.cells_mapped`): a
     tcgen05 tile reads its accumulators out 64 columns at a time, no staging of it whole blocks of 24
     (`pricing.read_out_columns`), so no tile of it takes the call (`_Mosaic.dense_hook_geometry`), its
     register model never tracing the update at a part of a block (row 17897: a 128 x 64 tile traced it at
@@ -1465,7 +1465,7 @@ def test_a_kernel_gradients_columns_split_beside_an_auto_data_axis_run_each_devi
     """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch on four devices, an Auto
     data axis of two beside an Explicit tensor axis of two (`MeshSpec(tensor=2, explicit=('tensor',))`'s),
     its rows and cotangent whole and the momentum its epilogue updates split by its columns over the tensor
-    axis: each device's columns its own Mosaic launch (`gemm_route.columns_mapped`), the data axis held by
+    axis: each device's columns its own Mosaic launch (`gemm_route.cells_mapped`), the data axis held by
     the map too, every operand whole over it (`sharding.manual_map`), where the Auto axis alone kept the call
     off the template (row 17871); bitwise the update of the gradient XLA sums."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
@@ -1486,11 +1486,49 @@ def test_a_kernel_gradients_columns_split_beside_an_auto_data_axis_run_each_devi
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_kernel_gradients_rows_and_columns_split_on_two_axes_run_each_devices_own_cells():
+    """A grouped kernel gradient (`gemm.gemm_t`) on eight devices of two Explicit axes, an FSDP step's: its
+    rows' features split over an fsdp axis of two and its cotangent's over a tensor axis of four, the
+    momentum its epilogue updates split on both, its depth rows' scale on the first and its columns' sides on
+    the second: each device's cells of the gradient its own launch over the rows whole
+    (`gemm_route.cells_mapped`), traced for a B300's native launch at its own 128 depth rows by 128 columns,
+    no feature gathered; bitwise the update of the gradient XLA sums, where the rows' split kept the whole
+    call off its local launch (row 17944)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(17944)
+    depth, width = 256, 512
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, depth)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, width)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), depth, width)), jnp.float32)
+    decay, scale = (jnp.asarray(rng.integers(1, 5, width) / 8, jnp.float32) for _ in range(2))
+    rows = jnp.asarray(rng.integers(1, 3, depth) / 2, jnp.float32)
+    want = _momentum(_kernel_gradient(x, dy, SIZES), momentum, decay, scale, rows)
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("fsdp", "tensor"),
+                axis_types=(AxisType.Explicit,) * 2)
+    split = {"fsdp": PartitionSpec("fsdp"), "tensor": PartitionSpec("tensor")}
+    with jax.set_mesh(mesh), generation.assumed("sm103"):
+        x, dy, momentum = (jax.device_put(each, NamedSharding(mesh, spec)) for each, spec in (
+            (x, PartitionSpec(None, "fsdp")), (dy, PartitionSpec(None, "tensor")),
+            (momentum, PartitionSpec(None, "fsdp", "tensor"))))
+        decay, scale = (jax.device_put(each, NamedSharding(mesh, split["tensor"])) for each in (decay, scale))
+        rows = jax.device_put(rows, NamedSharding(mesh, split["fsdp"]))
+        updated = functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows)
+        with tuning.seen() as launched:
+            jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
+        got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
+    shapes = {(each.arguments.arguments["tokens"].shape, each.arguments.arguments["cotangent"].shape)
+              for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert shapes == {((ROWS, depth // 2), (ROWS, width // 4))}, shapes
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @pytest.mark.mesh(devices=2)
 def test_an_fp32_kernel_gradients_part_launches_read_no_split_side_of_its_epilogue():
     """An fp32 grouped kernel gradient above the default precision (`gemm.gemm_t`) traced for an sm90 outside
     its mesh's context, its momentum split by its type: each device's columns their own Mosaic launch, on
-    the mesh the momentum's type names (`gemm_route.columns_mapped`, `sharding.typed_mesh`, row 17871), none
+    the mesh the momentum's type names (`gemm_route.cells_mapped`, `sharding.typed_mesh`, row 17871), none
     reading the split side as if whole, where the split side refused every launch (row 17833)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
