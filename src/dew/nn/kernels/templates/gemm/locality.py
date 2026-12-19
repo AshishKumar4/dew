@@ -377,7 +377,13 @@ def dense_needs(hooks):
 
 
 def dense_hook_shape(hook, shape):
+    """The tile `hook` is traced at in place of a `shape` one: its program's whole inputs where it needs them
+    (`DenseProgram`), else `shape` widened to whole units of its columns: a codec's block, its output form's
+    (`RowProgram.unit`) and a unit it is declared local at (`hooks.local_unit`: a block-wise update's, row
+    17897), so no probe calls it at a part of one."""
+    from .hooks import local_unit
     from .quantized import QuantizedRows
+
     codec = _codec(hook)
     if codec is not None:
         return shape[0], math.lcm(shape[1], codec.block)
@@ -391,7 +397,7 @@ def dense_hook_shape(hook, shape):
     # A restriction runs on whole output-form units of columns (`RowProgram.unit`).
     rule = rule.row if isinstance(rule, DenseProgram) else rule
     unit = rule.unit if isinstance(rule, RowProgram) else 1
-    return shape[0], math.lcm(shape[1], unit)
+    return shape[0], math.lcm(shape[1], unit, local_unit(hook) or 1)
 
 
 def dense_fits(hooks, before, after):
