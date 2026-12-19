@@ -879,4 +879,5 @@ def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate
     for found, want in zip(jax.tree.leaves(got), jax.tree.leaves(pulled(plain)), strict=True):
         np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
     with pytest.raises(ValueError):
-        gemm.gemm(x, w, None, epilogue=Hook(_interpolated, (Side(sides[1].T, ("rows", "whole")),)))
+        gemm.gemm(x, w, None, epilogue=Hook(_interpolated, (Side(sides[1].T, ("rows", "whole")),)),
+                  out_dtype=jnp.float32)
