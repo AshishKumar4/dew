@@ -6913,6 +6913,7 @@
 "tests/test_mixed_sources.py::test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms[its departure-meaning]": [0.999, null, 1969569792],
 "tests/test_mixed_sources.py::test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms[its stream shifted-interpreted walks]": [1.96, null, 1969569792],
 "tests/test_mixed_sources.py::test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms[its stream shifted-meaning]": [0.233, null, 1969569792],
+"tests/test_mixed_sources.py::test_a_reads_meaning_forms_each_weight_rows_terms_once": [0.101, null, 4104896512],
 "tests/test_mixed_sources.py::test_a_reads_meaning_forms_each_weight_rows_terms_once[a mixed read's on a CPU]": [0.65, null, 1969569792],
 "tests/test_mixed_sources.py::test_a_reads_meaning_forms_each_weight_rows_terms_once[an adapted read's inputs' reverse on a B300]": [0.382, null, 1969569792],
 "tests/test_mixed_sources.py::test_a_reads_shares_each_hold_every_walk_they_emit_within_a_threads_registers": [0.016, null, 1969569792],
