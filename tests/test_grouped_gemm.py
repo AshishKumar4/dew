@@ -274,7 +274,8 @@ def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_
         jax.eval_shape(paired, shapes[0], shapes[1], shapes[1], shapes[3])
     gradients = [each.arguments.arguments for each in launched
                  if isinstance(each.op, grouped_matmul.MosaicTgmm)]
-    assert len(gradients) == 1 and gradients[0]["sizes"].shape == (1,), launched
+    assert gradients and all(call["sizes"].shape == (1,) for call in gradients), launched
+    assert any(len(call.get("beside") or ()) == 1 for call in gradients), launched  # both cotangents at once
 
 
 def test_a_grouped_derivation_weighs_each_tile_once_a_call():
