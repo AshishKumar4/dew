@@ -822,10 +822,10 @@ def _cell(binding) -> tuple[tuple, list] | None:
     return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes), structure), _captured(closed)
 
 
-def _captured(program) -> list:
-    """The constants a closed program captures, then each nested program's, in its equations' order."""
+def _captured(program: core.Jaxpr) -> list:
+    """The constants a program captures, then each nested program's, in its equations' order."""
     found = list(program.consts)
-    for equation in getattr(program, 'jaxpr', program).eqns:
+    for equation in program.eqns:
         for inner in core.jaxprs_in_params(equation.params):
             found.extend(_captured(inner))
     return found
