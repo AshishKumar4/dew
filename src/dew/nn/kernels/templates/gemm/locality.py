@@ -803,7 +803,7 @@ def _alike(first, other) -> bool:
     return context == other_context and _same_closed(closed, other_closed)
 
 
-def _same_closed(closed: core.ClosedJaxpr, other: core.ClosedJaxpr) -> bool:
+def _same_closed(closed, other) -> bool:
     """Whether two closed programs are one: their equations alike and each constant they capture the same
     value, the same array or host values equal (a device array not the same one counts as differing: none
     is read back to compare)."""
