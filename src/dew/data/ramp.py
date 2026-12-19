@@ -363,14 +363,15 @@ def ramp_steps_label(stages: Sequence[Stage]) -> str:
 
 
 def needs_ramp_steps(position: bytes) -> bool:
-    """Whether `position` holds a rampable non-`WorkBalance` data plan lacking `plan.RAMP_STEPS`."""
-    from dew.data.plan import RAMP_STEPS
+    """Whether `position` holds a rampable non-`WorkBalance` data plan with unknown ramp provenance
+    (lacking both `plan.RAMP_STEPS` and the `plan.RAMP_STATED` marker)."""
+    from dew.data.plan import RAMP_STATED, RAMP_STEPS
 
     missing = False
 
     def inspect(plan: Mapping[str, object], offset: int | None) -> Mapping[str, object]:
         nonlocal missing
-        if offset is None:
+        if offset is None or plan.get(RAMP_STATED) is True:
             return plan
         rules = plan.get("rules")
         derived = plan.get("derived")
@@ -444,7 +445,7 @@ def ramp_held(position: bytes, run_record: Mapping[str, object]) -> bytes:
     attested `(batch_ramp, accumulation)` in `run_record` and each saved plan's own recorded `BatchStage`
     size, walking cursors through `_position.replanned_at` and preserving exact bytes on no-ops."""
     from dew._records import record
-    from dew.data.plan import RAMP_STEPS
+    from dew.data.plan import RAMP_STATED, RAMP_STEPS
 
     parsed = _recorded_ramp(run_record)
     if parsed is None:
@@ -452,7 +453,7 @@ def ramp_held(position: bytes, run_record: Mapping[str, object]) -> bytes:
     ramp, window = parsed
 
     def with_steps(plan: Mapping[str, object], offset: int | None) -> Mapping[str, object]:
-        if offset is None:
+        if offset is None or plan.get(RAMP_STATED) is True:
             return plan
         rules = record(plan.get("rules", {}), "saved data plan rules")
         derived = record(plan.get("derived", {}), "saved derived order")

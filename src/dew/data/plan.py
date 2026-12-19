@@ -565,6 +565,12 @@ stated it, whose ramp nothing it holds states, alike: its steps unproven, a rela
 again and an exact one is refused (`Plan.check`; row 17581's review: an 8-to-32 ramp's position at record 8
 resumed under 8, 16, 24 and 32)."""
 
+RAMP_STATED = "ramp_stated"
+"""Marker written on a current training plan record (`Plan.record`, `dew.data.compile._training_plan`) to
+distinguish a known-unramped cursor (absent `RAMP_STEPS` because `batch_ramp=None`) from a legacy
+pre-`RAMP_STEPS` cursor with unknown ramp provenance, without affecting `Plan.parts()` or `Plan.identity()`
+(row 17941)."""
+
 IDENTITY = "structured"
 """The `identity` rule a plan records (`StepIdentity`, `structured`): each step's configuration described by
 its structure; a behaviour change of it is a new value (docs/design/data.md, the rules)."""
@@ -1327,6 +1333,9 @@ class Plan:
     rebuilt: Callable[[], Plan] | None = dataclasses.field(default=None, compare=False, repr=False)
     """This plan built again from its live steps, which describes them under the field rule in force
     (`described_under`): what a position saved under an earlier version is compared with (`under`)."""
+    ramp_stated: bool = dataclasses.field(default=False, compare=False, repr=False, kw_only=True)
+    """Whether this training plan already states its ramp provenance (`RAMP_STEPS` when ramped, known-unramped
+    when absent), recorded in `record()` without altering `parts()` or `identity()` (row 17941)."""
 
     def under(self, version: int) -> Plan:
         """This plan as a plan of `version` described its steps (`described_under`, `rebuilt`), to be read
@@ -1354,6 +1363,7 @@ class Plan:
             "code": json_value(self.manifest.code(), "code"),
             "reached": json_value(self.manifest.held(), "reached"),
             "order": referenced(self.spelled_order(), _identities(manifest["steps"])),
+            **({RAMP_STATED: True} if self.ramp_stated else {}),
             **self._facts(self.topology),
         }
 

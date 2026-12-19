@@ -958,13 +958,19 @@ class RunConfig:
         path goes through `epath`, the same filesystem layer Orbax writes the
         checkpoints with, so a `gs://` run directory gets the record too.
         """
+        return self._save_record(directory)
+
+    def _save_record(self, directory: str, *, extra: Sequence[object] = ()) -> str:
+        """Freeze outgoing legacy ramp provenance (plus any already-admitted `extra` provenances) once before
+        atomically writing `run.json` in `directory`."""
         path = epath.Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         target = path / RUN_FILE
         if target.exists():
-            from dew.checkpoints._step_records import preserve_legacy_ramp
+            from dew.checkpoints._step_records import StepProvenance, preserve_legacy_ramp
 
-            preserve_legacy_ramp(str(path))
+            provenances = tuple(entry for entry in extra if isinstance(entry, StepProvenance))
+            preserve_legacy_ramp(str(path), extra=provenances)
         # Whole or not at all: `load` reads it while a run is resumed.
         write_atomically(target, json.dumps(_launched_apart(self.record()), indent=2, sort_keys=True))
         return str(target)
@@ -1747,7 +1753,20 @@ class RunConfig:
                     display = TrainingDisplay()
                     display.note(f"Experiment_Name: {name}")
                     display.note(f"Local tracking: {local.directory}")
-                    self.save(checkpoints.directory)
+                    extra: tuple[object, ...] = ()
+                    if admitted.step is not None and admitted.step == read.selected.step:
+                        from dew.checkpoints._step_records import StepProvenance
+
+                        raw_save = read.selected.custom.get("save")
+                        extra = (StepProvenance(
+                            run_directory=checkpoints.directory,
+                            step=admitted.step,
+                            save=raw_save if isinstance(raw_save, str) else None,
+                            commit_ns=read.selected.commit_ns,
+                            is_latest=True,
+                            attestation_ns=read.selected.attestation_ns,
+                        ),)
+                    self._save_record(checkpoints.directory, extra=extra)
                     tracker.artifact(RunRecord(name, tracker_json(self.to_dict()),
                         tracker_json(summary or {}), steps, packages_installed(),
                         device_kind=jax.devices()[0].device_kind, devices=jax.device_count(),
