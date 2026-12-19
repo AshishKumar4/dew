@@ -201,6 +201,60 @@ def stated_tiles(sizes: np.ndarray, tile: int, unit: int = TMA_ROWS) -> int:
     return int(_group_tiles(ends - sizes, ends, tile, unit, np)[1].sum())
 
 
+class Census(NamedTuple):
+    """Dew: a grouped call's work as its table lays its stated groups (`table_census`, rows 17884, 17902
+    and 17903): the rows its groups route (`rows`) and the row tiles its table lays for them, its products'
+    (`tiles`); the tiles past them its unrouted rows take (`unrouted`: `_packed`'s last group, stored and
+    finished, multiplying nothing, `mosaic_gpu._gmm_scheduled`); its groups holding rows (`groups`) and the
+    matrices those read (`matrices`: one where they share it, `shares_matrix`). Its planner's price
+    (`census`) and its launch's statement (`mosaic_gpu._gmm_walk`) read it alike, its grid's slots, the
+    data's most, apart."""
+
+    rows: int
+    tiles: int
+    unrouted: int
+    groups: int
+    matrices: int
+
+    @property
+    def stores(self) -> int:
+        """The row tiles its launch stores and finishes: its products' and its unrouted rows'."""
+        return self.tiles + self.unrouted
+
+    def unread(self, rows: int, banks: tuple[int, ...]) -> tuple[float, tuple[float, ...]]:
+        """The shares of its operands its walk reads none of: of its `rows` rows, those past its routed ones,
+        and of each bank of `banks` matrices (its matrix, a paired one's, each a matrix a group), those of no
+        routed group."""
+        return (max(0.0, 1.0 - self.rows / rows) if rows else 0.0,
+                tuple(max(0.0, 1.0 - self.matrices / held) if held else 0.0 for held in banks))
+
+
+def table_census(table: tables.Column | None, groups: int) -> Census | None:
+    """The census (`Census`) of a call's `groups` as its `table` (`grouped_table`'s) lays them: its slots of
+    a routed group's rows, its unrouted rows' past them (the group past its `groups`), the routed groups'
+    last row and the groups and matrices they name; None where its table is the data's (traced) or it has
+    none (a dense call)."""
+    if table is None or not static(table):
+        return None
+    group, _, start, end, matrix = np.asarray(table).T
+    laid = end > start
+    routed = laid & (group < groups)
+    return Census(int(end[routed].max(initial=0)), int(np.count_nonzero(routed)),
+                  int(np.count_nonzero(laid & (group >= groups))), np.unique(group[routed]).size,
+                  np.unique(matrix[routed]).size)
+
+
+def census(sizes, rows: int, tile: int, unit: int = TMA_ROWS, *, matrices: int,
+           first=None) -> Census | None:
+    """The census of a call's groups of `sizes` over its `rows` rows at `tile`-row tiles (`table_census`)
+    of the table its launch lays for them (`grouped_table`), its bank of `matrices` (a stack's layer's read
+    from its `first`: never one its groups share), where its table is the host's (its sizes and first known
+    as it traces, `static`), else None: the data's."""
+    if not static(sizes) or first is not None and not static(first):
+        return None
+    return table_census(grouped_table(sizes, rows, tile, first, unit, matrices), sizes.shape[0])
+
+
 def _owned(through: tables.Column, before: tables.Column, groups: TileGroup, tile: int, tiles: int,
            xp=jnp) -> tables.Column:
     """`_packed`'s table: each slot's owning group by a search of the groups' last slots (`through`, its
