@@ -1418,6 +1418,48 @@ def test_a_kernel_gradients_columns_split_off_its_epilogues_blocks_keep_the_whol
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+def _blocks_less_their_most(dw, momentum, *, unit: int):
+    """A momentum updated by its gradient less each `unit`-column block's most: a hook reading whole blocks,
+    every tile it is called at whole blocks of `unit` columns, exact."""
+    blocks = dw.reshape(*dw.shape[:-1], -1, unit)
+    return momentum + (blocks - blocks.max(-1, keepdims=True)).reshape(dw.shape)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("split", [False, True], ids=["whole", "its columns split over two devices"])
+@pytest.mark.parametrize("gpu", ["sm100", "sm103"])
+def test_a_kernel_gradients_update_local_at_24_columns_is_never_read_out_at_64(gpu, split):
+    """A grouped kernel gradient (`gemm.gemm_t`) of 384 columns traced for a B200's or a B300's launch, its
+    momentum update declared local at blocks of 24 columns (`hooks.ColumnLocal(unit=24)`), whole or its
+    momentum split by its columns over two devices (192 each, whole blocks, `gemm_route.columns_mapped`): a
+    tcgen05 tile reads its accumulators out 64 columns at a time, no staging of it whole blocks of 24
+    (`pricing.read_out_columns`), so no tile of it takes the call (`_Mosaic.dense_hook_geometry`), its
+    register model never tracing the update at a part of a block (row 17897: a 128 x 64 tile traced it at
+    64 columns, which the update refused); interpreted, bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(17897)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, 384)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), DEPTH, 384)), jnp.float32)
+    update = functools.partial(_blocks_less_their_most, unit=24)
+    want = update(_kernel_gradient(x, dy, SIZES), momentum)
+
+    def updated(x, dy, momentum):
+        hook = Hook(hooks.ColumnLocal(update, rows_local=True, unit=24), (Side(momentum, ("groups", "rows",
+                                                                                         "columns")),))
+        return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32, epilogue=hook,
+                           interpret_on_cpu=True)
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh) if split else contextlib.nullcontext(), generation.assumed(gpu):
+        if split:
+            momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+            x, dy = (jax.device_put(each, NamedSharding(mesh, PartitionSpec())) for each in (x, dy))
+        got = jax.jit(updated)(x, dy, momentum)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_kernel_gradients_columns_split_beside_an_auto_data_axis_run_each_devices_own_launch():
     """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch on four devices, an Auto
