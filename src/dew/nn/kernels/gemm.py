@@ -1063,8 +1063,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     count = rows.shape[0] if gather is None else gather.shape[0]
     sizes = jnp.asarray([count], jnp.int32) if group_sizes is None else group_sizes.astype(jnp.int32)
     first = None if layer is None else jnp.asarray(layer, jnp.int32) * matrix.shape[1]
-    # The launch's matrix: the bank grouped as it lies, its words' whole depth (`NvFp4`, each factor deferred
-    # to the epilogue).
+    # The launch's matrix: the bank as it lies, its words' whole depth, each factor deferred (`NvFp4`).
     unit = jax.ShapeDtypeStruct(grouped_shape(words.shape)[:1], jnp.float32)
     banked = jax.tree.unflatten(jax.tree.structure(dataclasses.replace(matrix, depth=None)),
                                 [grouped_spec(words), grouped_spec(scales), unit])
