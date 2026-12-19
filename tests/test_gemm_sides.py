@@ -813,3 +813,69 @@ def test_partially_frozen_side_by_side_live_cohorts_and_xla_metadata_consumers()
         lambda op: op.name if frontend_attributes(op).get("no_contract") == "1" else None,
     )
     assert "stablehlo.convert" in marked_ops, marked_ops
+
+
+def _interpolated(acc, tables, weights, shares, *values):
+    """An epilogue reading packed tables held whole (`axes.WHOLE_AXIS`): each source's table each row's
+    interpolation of its knots' (`tables[knot * sources + source]`, a value a column, weighed by
+    `weights[knot]`, a value a row), times its share (`shares[source]`) of its value tile, added to the
+    product: an adapted read's bias term (row 17943), each held side the tuple of its entries."""
+    sources = len(values)
+    out = acc
+    for source, value in enumerate(values):
+        mixed = sum(weight[:, None] * tables[knot * sources + source][None, :]
+                    for knot, weight in enumerate(weights))
+        out = out + shares[source][:, None] * (1.0 + mixed) * value
+    return out
+
+
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
+def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate_as_their_slices(
+        generation_name):
+    """A product's epilogue reading an interpolation's packed tables (`[knots * sources, columns]` on
+    `('whole', 'columns')`) and each row's knot weights and sources' shares (`[knots, rows]`,
+    `[sources, rows]` on `('whole', 'rows')`), each staged whole beside its tile (`axes.WHOLE_AXIS`) and
+    taken entry by entry (`axes.entries`): its launch, interpreted on the GPU named (a B200's tile read out
+    in two chunks, its tables in two stagings, `Tiles.side_slots`), stores exactly the plain program's
+    output of these small integers, and its gradients of the tables, weights, shares and values are the
+    plain program's, each entry's cotangent its slice's."""
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    rows, depth, width, knots, sources = 256, 64, 256, 3, 2
+    draw = np.random.default_rng(17972)
+
+    def drawn(low, high, shape):
+        return jnp.asarray(draw.integers(low, high, shape), jnp.float32)
+
+    x = drawn(-2, 3, (rows, depth)).astype(jnp.bfloat16)
+    w = drawn(-2, 3, (depth, width)).astype(jnp.bfloat16)
+    sides = (drawn(-2, 3, (knots * sources, width)), drawn(0, 3, (knots, rows)),
+             drawn(-2, 3, (sources, rows)), *(drawn(-3, 4, (rows, width)) for _ in range(sources)))
+    cotangent = drawn(-2, 3, (rows, width))
+    pinned = {} if generation_name != "sm100" else {
+        grouped_matmul.MosaicGmm: tiling.Tiles(128, 128, 64, 2, 1, family="tcgen05", side_slots=2)}
+
+    def dew(tables, weights, shares, *values):
+        hook = Hook(ColumnLocal(_interpolated), (
+            Side(tables, ("whole", "columns")), Side(weights, ("whole", "rows")),
+            Side(shares, ("whole", "rows")), *(Side(value, ("rows", "columns")) for value in values)))
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
+            return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    def plain(tables, weights, shares, *values):
+        acc = jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32))
+        return _interpolated(acc, tuple(tables), tuple(weights), tuple(shares), *values)
+
+    def pulled(fn):
+        out, pull = jax.vjp(fn, *sides)
+        return out, pull(cotangent)
+
+    with generation.assumed(generation_name), tuning.seen() as launches:
+        got = pulled(dew)
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launches), launches
+    for found, want in zip(jax.tree.leaves(got), jax.tree.leaves(pulled(plain)), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
+    with pytest.raises(ValueError, match="leading"):
+        gemm.gemm(x, w, None, epilogue=Hook(_interpolated, (Side(sides[1].T, ("rows", "whole")),)))

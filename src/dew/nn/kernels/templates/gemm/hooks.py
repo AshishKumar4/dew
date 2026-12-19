@@ -84,16 +84,20 @@ class Hooks:
         selected = self.group_tiles and name == 'epilogue'
         return tuple(axes.hook_axes(each, selected=selected) for each in getattr(self, name + '_axes'))
 
-    def side_tiles(self, name: str, extents: dict, dtypes) -> tuple[jax.ShapeDtypeStruct, ...]:
+    def side_tiles(self, name: str, extents: dict, dtypes) -> tuple:
         """Its `name` hook's side tiles at a tile of `extents` (by launch axis, 'groups' at each row), in
         `dtypes`, each laid as the hook takes it (`side_axes`; a run's its rows by the narrowed output's
-        columns, `axes.run_columns`)."""
+        columns, `axes.run_columns`; one held whole the tuple of its entries, `axes.entries`), as
+        `jax.ShapeDtypeStruct`s."""
         from dew.nn.kernels.templates import axes
 
-        return tuple(jax.ShapeDtypeStruct(tuple(
-            axes.run_columns(extents, stored)['columns' if axes.run_of(axis) is not None else axis]
-            for axis in held), dtype) for stored, held, dtype in zip(
-                getattr(self, name + '_axes'), self.side_axes(name), dtypes, strict=True))
+        def tile(stored: tuple, held: tuple, dtype):
+            by_axis = {**axes.run_columns(extents, stored), **axes.whole_extents(stored)}
+            shape = tuple(by_axis['columns' if axes.run_of(axis) is not None else axis] for axis in held)
+            return axes.entries(jax.ShapeDtypeStruct(shape, dtype), held)
+
+        return tuple(tile(stored, held, dtype) for stored, held, dtype in zip(
+            getattr(self, name + '_axes'), self.side_axes(name), dtypes, strict=True))
 
     def before(self):
         """The prologue as a kernel traces it: on the squeezed side tiles."""

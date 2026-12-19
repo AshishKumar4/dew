@@ -2441,8 +2441,9 @@ def _reads_accumulators(vjp: tuple, count: int) -> bool:
 
 
 def _epilogue_vjp(epilogue, count: int, acc: jax.ShapeDtypeStruct, sides: tuple):
-    """The epilogue's VJP as a program of its `count` accumulators (each `acc`), its side operands and its
-    outputs' cotangents, and the cotangents' variables in it."""
+    """The epilogue's VJP as a program of its `count` accumulators (each `acc`), its side operands (a side
+    held whole the tuple of its entries, `axes.entries`: as many variables) and its outputs' cotangents, and
+    the cotangents' variables in it."""
     tupled = functools.partial(_tupled, epilogue)
 
     def pulled(accs, sides, cotangents):
@@ -2451,7 +2452,7 @@ def _epilogue_vjp(epilogue, count: int, acc: jax.ShapeDtypeStruct, sides: tuple)
     accs = (acc,) * count
     outs = jax.eval_shape(tupled, *accs, *sides)
     closed = jax.make_jaxpr(pulled)(accs, sides, outs)
-    return closed, list(closed.jaxpr.invars[count + len(sides):])
+    return closed, list(closed.jaxpr.invars[count + len(jax.tree.leaves(sides)):])
 
 
 def _tupled(hook, *args) -> tuple:

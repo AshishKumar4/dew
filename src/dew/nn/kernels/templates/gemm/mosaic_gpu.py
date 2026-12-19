@@ -1134,10 +1134,12 @@ def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int |
                  ) -> tuple[list, dict]:
     """Dew: a consumer's side tiles' copies (`Family.loaded`'s and `loading`'s): each side's global ref at
     `origins`, a side operand by group at the tile's `group`, a run's at its narrowed output's columns of its
-    run (`axes.run_origins`), into its staging and barrier at `wg`, at its `slot` of them where it holds
-    several (`Tiles.side_slots`: a consumer's barriers its slots' in a row), and the axes its tile holds."""
+    run (`axes.run_origins`), one held whole all of that axis (`axes.whole_origins`), into its staging and
+    barrier at `wg`, at its `slot` of them where it holds several (`Tiles.side_slots`: a consumer's barriers
+    its slots' in a row), and the axes its tile holds."""
     return ([(gmem.at[axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
-                                 | axes.at_group(side_axes, gmem.shape, group))],
+                                 | axes.at_group(side_axes, gmem.shape, group)
+                                 | axes.whole_origins(side_axes))],
               _side_staging(smem, wg, slot),
               barrier.at[wg] if slot is None else barrier.at[wg * smem.shape[1] + slot])
              for gmem, side_axes, smem, barrier in sides],
@@ -1229,14 +1231,21 @@ class _StagedSides:
 
     def tiles(self, start, columns: int, rows) -> tuple:
         """Each side's tile at the chunk of `columns` from `start`, by rows (`axes.by_rows`): a chunked one's
-        in its slot, another's at the chunk's own columns of its whole staging."""
+        in its slot, another's at the chunk's own columns of its whole staging; one held whole along its
+        leading axis the tuple of its entries' (`axes.entries`), each read as a side of its other axes."""
         own, at = {'columns': slice(start, start + columns)}, {'columns': slice(0, self.plan.staged)}
         views = []
         for (_, side_axes, smem, _), chunked in zip(self.sides, self.plan.chunked, strict=True):
-            held = axes.held(side_axes)
             staging = _side_staging(smem, self.wg, self._slot(start) if chunked else None)
-            views.append(axes.by_rows(self.family.side_tile(staging.at[axes.placed(held, axes.run_columns(
-                at if chunked else own, side_axes))], held), side_axes, rows))
+            entry_axes = axes.entry_axes(side_axes)
+            held = axes.held(entry_axes)
+
+            def tile(entry, entry_axes=entry_axes, held=held, chunked=chunked):
+                view = entry.at[axes.placed(held, axes.run_columns(at if chunked else own, entry_axes))]
+                return axes.by_rows(self.family.side_tile(view, held), entry_axes, rows)
+
+            whole = axes.whole_of(side_axes[0])
+            views.append(tile(staging) if whole is None else tuple(tile(staging.at[i]) for i in range(whole)))
         return tuple(views)
 
 

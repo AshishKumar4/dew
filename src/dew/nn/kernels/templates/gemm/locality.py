@@ -711,7 +711,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
     chosen, `epilogue_restriction`, keeping that route's exact pins), each its whole program's restriction
     to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
-    from dew.nn.kernels.templates.axes import run_of
+    from dew.nn.kernels.templates.axes import is_whole, run_of
 
     from .hooks import ColumnLocal, column_local
     from .quantized import forms_of
@@ -732,6 +732,9 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if any(run_of(axis) is not None for side_axes in named for axis in side_axes):
             raise ValueError("an epilogue reading each run of a side (`axes.RUNS`) declares each row and "
                              "run of columns of its output its own (`wide.Narrowed`)")
+        if any(is_whole(axis) for side_axes in named for axis in side_axes):
+            raise ValueError("an epilogue reading a side held whole (`axes.WHOLE_AXIS`) declares its columns "
+                             "its own (`hooks.ColumnLocal`)")
         axes: list[tuple] = [(0, 1)] * accumulators
         inputs = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
         # Rows in column ranges (`Hooks.ranges`): the prologue's first sides its rows' further ranges, each

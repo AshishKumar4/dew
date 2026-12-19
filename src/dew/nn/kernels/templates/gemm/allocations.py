@@ -370,11 +370,13 @@ def side_plan(family: mosaic.Family, columns: int, read: int | None, axes_of: tu
 def side_shapes(family: mosaic.Family, part: tuple[int, int], read: int | None, axes_of: tuple
                 ) -> tuple[SidePlan, tuple[tuple[int, ...], ...]]:
     """A consumer's staging of each epilogue side operand on `axes_of` at its `part` of a tile (rows,
-    columns): its plan (`side_plan`) and each side's staged shape, a chunked side's a chunk's columns, as its
-    launch allocates it (`gmm_allocations`) and its price reads it (`pricing.side_awaits`)."""
+    columns): its plan (`side_plan`) and each side's staged shape, a chunked side's a chunk's columns, an
+    axis held whole its whole extent (`axes.whole_axis`), as its launch allocates it (`gmm_allocations`) and
+    its price reads it (`pricing.side_awaits`)."""
     plan = side_plan(family, part[1], read, axes_of)
-    return plan, tuple(axes.named(axes.held(side_axes), axes.run_columns(
-        {'rows': part[0], 'columns': plan.staged}, side_axes)) for side_axes in axes_of)
+    return plan, tuple(axes.named(axes.held(side_axes), {**axes.run_columns(
+        {'rows': part[0], 'columns': plan.staged}, side_axes), **axes.whole_extents(side_axes)})
+        for side_axes in axes_of)
 
 
 def copied_early(family: mosaic.Family, *, whole: bool) -> bool:
