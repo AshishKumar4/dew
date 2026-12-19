@@ -25,7 +25,17 @@ import jax
 import numpy as np
 from flax import linen as nn
 
-from dew._records import JSON, integer, listed
+from dew._records import (
+    JSON,
+    NUMERICS_KEY,
+    OWN_PASSES_KEY,
+    PASSES_KEY_FIELD,
+    PHASE_PASSES_KEY,
+    PRODUCTS_KEY,
+    SAMPLED_PASSES_KEY,
+    integer,
+    listed,
+)
 from dew.batch import PHASE, Batch
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Objective
@@ -181,7 +191,7 @@ class PhasePasses[L, E]:
         """What a checkpoint records of the key `words` its state's pass counts draw under, which a resume
         adopts (`recorded_words`) and compares with nothing, the counts its run drew its own; none where the
         run draws none."""
-        return {} if self.sampled is None else {"passes_key": list(words)}
+        return {} if self.sampled is None else {PASSES_KEY_FIELD: list(words)}
 
     trained: frozenset[int] = frozenset()
     """The phases the fit's state was trained in, by index, where the run fixes their counts: as its fit
@@ -322,20 +332,20 @@ class PhasePasses[L, E]:
                            if not entry.counted and _looped(entry.module)]
         counting = self.sampled is not None or bool(self.counts)
         return {**objective.training_record(), **self.passes_record(trained=trained),
-                **({"own_passes": own} if own and counting else {})}
+                **({OWN_PASSES_KEY: own} if own and counting else {})}
 
     def passes_record(self, *, trained: Collection[int] | None = None) -> dict[str, JSON]:
         """The passes part of its `training_record`, the law a count is drawn by and each phase's count,
         which a run states as it is built, before its start is laid out (a configured run's admission,
         `dew.training.startup.passes_differ`)."""
-        sampled = {} if self.sampled is None else {"sampled_passes": self.sampled.record()}
+        sampled = {} if self.sampled is None else {SAMPLED_PASSES_KEY: self.sampled.record()}
         counts: list[JSON] = (list(self.counts) if trained is None else
                               [count if index in trained else None
                                for index, count in enumerate(self.counts[:max(trained, default=-1) + 1])])
         # A run that fixes its phases' counts always records them, an empty list where its checkpoint trained
         # no phase, which binds none (`training_differs`), told from a record a checkpoint wrote before it
         # recorded them (such a checkpoint is held to its run's counts).
-        fixed: dict[str, JSON] = {"phase_passes": counts} if self.counts and self.sampled is None else {}
+        fixed: dict[str, JSON] = {PHASE_PASSES_KEY: counts} if self.counts and self.sampled is None else {}
         return {**sampled, **fixed}
 
     def drawn_cap(self) -> int | None:
@@ -751,4 +761,4 @@ def numerics_record() -> dict[str, JSON]:
     if isinstance(numerics, dict):
         numerics.pop("matmul", None)
     products: list[JSON] = [*sorted(precision_names(effective_precision(None)))]
-    return {"numerics": numerics, "products": products}
+    return {NUMERICS_KEY: numerics, PRODUCTS_KEY: products}

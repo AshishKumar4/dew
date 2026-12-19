@@ -733,3 +733,26 @@ def annotations_of(owner: type, **options) -> Mapping[str, object]:
     # Every class states its type parameters from 3.12, none where it declares none.
     held = {parameter.__name__: parameter for parameter in owner.__type_params__}
     return typing.get_type_hints(owner, localns=held, **options)
+
+
+SAMPLED_PASSES_KEY = "sampled_passes"
+PHASE_PASSES_KEY = "phase_passes"
+OWN_PASSES_KEY = "own_passes"
+PASSES_KEY_FIELD = "passes_key"
+NUMERICS_KEY = "numerics"
+PRODUCTS_KEY = "products"
+CHECKPOINT_TRAINING_KEYS: frozenset[str] = frozenset({
+    SAMPLED_PASSES_KEY,
+    PHASE_PASSES_KEY,
+    OWN_PASSES_KEY,
+    PASSES_KEY_FIELD,
+    NUMERICS_KEY,
+    PRODUCTS_KEY,
+})
+"""Trainer-owned checkpoint metadata keys written beside `Objective.training_record()` in a saved
+checkpoint's `training` record (`dew.training.phase_passes`, `dew.training._written`)."""
+
+
+def checkpoint_training_envelope(training: Mapping[str, JSON]) -> dict[str, JSON]:
+    """Return the trainer-owned checkpoint metadata fields present in a saved `training` record."""
+    return {key: value for key, value in training.items() if key in CHECKPOINT_TRAINING_KEYS}

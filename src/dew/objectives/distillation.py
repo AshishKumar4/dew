@@ -46,7 +46,7 @@ import optax
 from flax import linen as nn
 from typing_extensions import TypeVar
 
-from dew._records import JSON, UNREAD
+from dew._records import JSON, UNREAD, checkpoint_training_envelope
 from dew.artifacts import Artifacts
 from dew.batch import LOOP_PASSES, Batch, Variables, without
 from dew.nn import categorical
@@ -251,7 +251,6 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             if not callable(value) and not ok(value):
                 raise ValueError(f"{name}={value} is outside its range: alpha in [0, 1], "
                                  "temperature above 0, beta at least 0")
-        self.student = student
         self.teacher = teacher
         if (tile := head_tile_of(student)) is not None:
             # The teacher's head at the student's tile, as the tile rung moves both (`tile_head`), so a
@@ -473,17 +472,16 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
 
     def _student_training(self, training: JSON) -> tuple[bool, JSON]:
         """Whether a saved student training record or checkpoint envelope is present in `training`, and the
-        record handed to `self.student.resumed` / `resumed_training`: its nested `"student"` entry merged
-        over checkpoint-level fields outside this wrapper's own attributes, or a non-dict canonical binding
-        verbatim."""
+        record handed to `self.student.resumed` / `resumed_training`: its nested `"student"` entry composed
+        with the authoritative trainer-owned checkpoint metadata (`checkpoint_training_envelope`), or a
+        non-dict canonical binding verbatim."""
         if not isinstance(training, dict):
             return False, None
-        own = {name for name in vars(self) if not name.startswith("_")} | {TEACHER_RECIPE}
-        envelope = {key: value for key, value in training.items() if key not in own}
+        envelope = checkpoint_training_envelope(training)
         if "student" not in training:
             return (True, envelope) if envelope else (False, None)
         student = training["student"]
-        return True, ({**envelope, **student} if isinstance(student, dict) else student)
+        return True, ({**student, **envelope} if isinstance(student, dict) else student)
 
     def resumed(self, training: JSON) -> Self:
         """`Objective.resumed`: compose the student's resumed objective (`self.student.resumed`) with a
