@@ -22,6 +22,60 @@ FLAG_ACCUMULATE_INPLACE: int
 FLAG_TRANSPOSE_A: int
 FLAG_TRANSPOSE_B: int
 CANON_NODE_KINDS: dict[str, int]
+
+class CanonNodeKinds:
+    NULL: int
+    BOOL: int
+    INT: int
+    FLOAT_BITS: int
+    COMPLEX_BITS: int
+    STR: int
+    BYTES: int
+    DTYPE: int
+    SCALAR_ARRAY: int
+    ND_ARRAY: int
+    JAX_ARRAY: int
+    SEQUENCE: int
+    SET: int
+    MAP: int
+    MAP_ENTRY: int
+    RECORD: int
+    NAMED_FIELD: int
+    NAMED: int
+    CLASS: int
+    OWN: int
+    CLASS_DEF: int
+    GENERATED_FIELD: int
+    FUNCTION: int
+    FUNCTION_READS: int
+    MODULE: int
+    LOGGER: int
+    PARTIAL: int
+    METHOD: int
+    JIT: int
+    OUTER_PROGRAM: int
+    NATIVE: int
+    STATELESS: int
+    MADE_CLASS: int
+    OBJECT: int
+    FORMAT: int
+    LAYOUT_AUTO: int
+    DEVICE: int
+    DEVICE_SHARDING: int
+    TRACEBACK: int
+    TREE_NODE: int
+    TREE_LEAF: int
+    TREE_NONE: int
+    CONVERTER: int
+    LIBRARY_SENTINEL: int
+    CUSTOM_RULE: int
+    KNOWN_OVERRIDE: int
+    MISSING: int
+    UNSPECIFIED: int
+    UNORDERED_SET: int
+    UNORDERED_MAP: int
+
+NODE_KINDS: CanonNodeKinds
 CUDA_EXPONENTIALS: float
 INTEGER_PER_CLOCK: float
 SHARED_BUDGET: int
@@ -694,7 +748,7 @@ class TargetHandle:
         generation: str,
         device_kind: str,
         shared_limit: int | None = None,
-        dense_peaks: Mapping[str, Mapping[str, float]] = ...,
+        dense_peaks: Mapping[str, Mapping[str, float]] | None = None,
         aliases: Sequence[str] = (),
         multiprocessors: int | None = None,
         clock_hz: float | None = None,
@@ -709,8 +763,14 @@ class TargetHandle:
         dot_merger: bool = False,
         vmem_rate: float | None = None,
         compile_topology: str | None = None,
-        host_links: Mapping[str, float] = ...,
+        host_links: Mapping[str, float] | None = None,
+        provenance: Sequence[tuple[str, str, str, str, str]] | None = None,
+        provenance_deps: Sequence[str] | None = None,
     ) -> None: ...
+    def replace(self, **kwargs: object) -> TargetHandle: ...
+    def semantic_key(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
     def architecture(self) -> Architecture: ...
     def clocks(self) -> ClockedDict: ...
     def part(self) -> MeasuredDict | None: ...

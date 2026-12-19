@@ -960,7 +960,7 @@ pub(crate) fn build_price_spec(
 ) -> PyResult<RegionPriceSpec> {
     let handle = extract_target(target)?;
     Ok(RegionPriceSpec {
-        target: handle.priced.clone(),
+        target: (*handle.priced).clone(),
         schedule: parse_schedule(schedule)?,
         stable,
         forbid_derivation_markers,

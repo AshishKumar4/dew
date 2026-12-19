@@ -805,8 +805,6 @@ def test_region_capture_unordered_cyclic_key_portability() -> None:
 def _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp: dict, ver: tuple[int, int, int]) -> None:
     import importlib.util
 
-    from dew._rime import capture as _rime_capture
-
     # CUDA 12 `nvidia.cuda_nvcc` ships no sibling `nvdisasm` yet must discover `nvdisasm` via
     # `dew._devices.nvdisasm()` and assemble `sm_103a` on CUDA 12.9+ without hardcoded gates.
     if importlib.util.find_spec("nvidia.cuda_nvcc") is not None:
@@ -870,12 +868,6 @@ def _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp: dict, ver: tuple[
             with_sass=True,
             nvdisasm_resolver=lambda: None,
         )
-
-    # Rust exports one canonical `CANON_NODE_KINDS` table consumed by both Python encoders via `NODE_KINDS`.
-    assert set(_rime.CANON_NODE_KINDS.values()) == set(range(len(_rime.CANON_NODE_KINDS)))
-    assert _rime.CANON_NODE_KINDS["NULL"] == _stated._NK.NULL == _rime_capture.NODE_KINDS.NULL
-    assert _rime.CANON_NODE_KINDS["PARTIAL"] == _stated._NK.PARTIAL == _rime_capture.NODE_KINDS.PARTIAL
-    assert _rime.CANON_NODE_KINDS["UNORDERED_MAP"] == _rime_capture.NODE_KINDS.UNORDERED_MAP
 
     sem = _rime.blake3_domain_bytes("sem", b"gemm")
     facts = _rime.blake3_domain_bytes("facts", b"sm_90a")

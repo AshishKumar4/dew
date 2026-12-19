@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -15,9 +16,12 @@ use rime_facts::bounds::{
     ResidualObservation, SkuBounds, WorkloadDemands,
 };
 use rime_facts::catalog::{
-    self, Architecture, ArchitectureRates, Clocked, Control, IsaLegality, Measured, Multiprocessor,
-    RegisterRaises, SETMAXNREG, TargetSpec,
+    self, Architecture, ArchitectureRates, CatalogTarget, Clocked, Control, FactProvenance,
+    IsaLegality, Measured, Multiprocessor, ProvenanceDep, RegisterRaises, SETMAXNREG, TargetSpec,
 };
+use rime_facts::{Provenance, ProvenanceKind, UnitKind};
+
+type PyProvenanceRow = (String, String, String, String, String);
 use rime_facts::gbdt::{
     self, GbdtConfig, GbdtEnsemble, GbdtMember, LaunchFeatureInput, RegressionTree, TreeNode,
 };
@@ -2414,11 +2418,33 @@ fn facts_extract_residual_features(
 }
 
 /// Native Rust handle holding a target prepared for pricing (`PricedTarget`): its facts, read in
-/// O(1), and its units' rates, derived once.
+/// O(1), its units' rates, derived once, its bound provenance leaf dependencies, and its cached
+/// cross-process semantic key and hash.
 #[pyclass(name = "TargetHandle", module = "_rime", frozen)]
 #[derive(Clone)]
 pub struct PyTargetHandle {
-    pub priced: PricedTarget,
+    pub priced: Arc<PricedTarget>,
+    provenance_deps: Arc<[ProvenanceDep]>,
+    semantic_hash: u64,
+    semantic_key: Arc<str>,
+}
+
+impl PyTargetHandle {
+    fn from_spec(spec: TargetSpec, provenance_deps: Vec<ProvenanceDep>) -> PyResult<Self> {
+        debug_assert_eq!(spec.provenance.len(), provenance_deps.len());
+        let digest = spec.semantic_key_digest();
+        let semantic_hash = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let semantic_key: Arc<str> = Arc::from(TargetSpec::format_semantic_key(&digest));
+        let priced = Arc::new(PricedTarget::new(spec).map_err(val_err)?);
+        Ok(Self {
+            priced,
+            provenance_deps: Arc::from(provenance_deps),
+            semantic_hash,
+            semantic_key,
+        })
+    }
 }
 
 #[pymethods]
@@ -2429,7 +2455,7 @@ impl PyTargetHandle {
         generation,
         device_kind,
         shared_limit=None,
-        dense_peaks=BTreeMap::new(),
+        dense_peaks=None,
         aliases=vec![],
         multiprocessors=None,
         clock_hz=None,
@@ -2444,13 +2470,15 @@ impl PyTargetHandle {
         dot_merger=false,
         vmem_rate=None,
         compile_topology=None,
-        host_links=BTreeMap::new()
+        host_links=None,
+        provenance=None,
+        provenance_deps=None
     ))]
     fn new(
         generation: String,
         device_kind: String,
         shared_limit: Option<i64>,
-        dense_peaks: BTreeMap<String, BTreeMap<String, f64>>,
+        dense_peaks: Option<&Bound<'_, PyAny>>,
         aliases: Vec<String>,
         multiprocessors: Option<NonZeroU32>,
         clock_hz: Option<f64>,
@@ -2465,15 +2493,38 @@ impl PyTargetHandle {
         dot_merger: bool,
         vmem_rate: Option<f64>,
         compile_topology: Option<String>,
-        host_links: BTreeMap<String, f64>,
+        host_links: Option<&Bound<'_, PyAny>>,
+        provenance: Option<Vec<PyProvenanceRow>>,
+        provenance_deps: Option<Vec<String>>,
     ) -> PyResult<Self> {
+        let dense_peaks_map = extract_named_map(dense_peaks, |inner| {
+            extract_named_map(Some(inner), |v| v.extract::<f64>())
+        })?;
         let measured_map = extract_named_map(measured, extract_measured)?;
         let clocked_map = extract_named_map(clocked, extract_clocked)?;
+        let host_links_map = extract_named_map(host_links, |v| v.extract::<f64>())?;
+        let mut parsed_prov = Vec::new();
+        if let Some(entries) = provenance {
+            parsed_prov.reserve(entries.len());
+            for (field, kind_s, subject_sku, units_s, source) in entries {
+                let kind = ProvenanceKind::parse_exact(&kind_s).map_err(val_err)?;
+                let units = UnitKind::parse_exact(&units_s).map_err(val_err)?;
+                parsed_prov.push(FactProvenance {
+                    field,
+                    provenance: Provenance {
+                        kind,
+                        subject_sku,
+                        units,
+                        source,
+                    },
+                });
+            }
+        }
         let spec = TargetSpec {
             generation,
             device_kind,
             shared_limit,
-            dense_peaks,
+            dense_peaks: dense_peaks_map,
             aliases,
             multiprocessors,
             clock_hz,
@@ -2488,12 +2539,174 @@ impl PyTargetHandle {
             dot_merger,
             vmem_rate,
             compile_topology,
-            host_links,
-            provenance: Vec::new(),
+            host_links: host_links_map,
+            provenance: parsed_prov,
         };
-        Ok(Self {
-            priced: PricedTarget::new(spec).map_err(val_err)?,
-        })
+        let parsed_deps = match provenance_deps {
+            Some(raw_deps) => {
+                if raw_deps.len() != spec.provenance.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "provenance_deps length ({}) does not match provenance length ({})",
+                        raw_deps.len(),
+                        spec.provenance.len()
+                    )));
+                }
+                raw_deps
+                    .iter()
+                    .map(|raw| ProvenanceDep::parse_exact(raw).map_err(val_err))
+                    .collect::<PyResult<Vec<_>>>()?
+            }
+            None => spec
+                .provenance
+                .iter()
+                .map(|p| ProvenanceDep::infer_for_custom_field(&spec, &p.field).map_err(val_err))
+                .collect::<PyResult<Vec<_>>>()?,
+        };
+        Self::from_spec(spec, parsed_deps)
+    }
+
+    #[pyo3(signature = (**kwargs))]
+    fn replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let Some(kw) = kwargs else {
+            return Ok(self.clone());
+        };
+        if kw.is_empty() {
+            return Ok(self.clone());
+        }
+        let old = self.priced.spec();
+        let mut updated: Option<TargetSpec> = None;
+        for (k, v) in kw.iter() {
+            let name: String = k.extract()?;
+            match name.as_str() {
+                "generation" => {
+                    let next: String = v.extract()?;
+                    if next != old.generation {
+                        updated.get_or_insert_with(|| old.clone()).generation = next;
+                    }
+                }
+                "device_kind" => {
+                    let next: String = v.extract()?;
+                    if next != old.device_kind {
+                        updated.get_or_insert_with(|| old.clone()).device_kind = next;
+                    }
+                }
+                "shared_limit" => {
+                    let next: Option<i64> = v.extract()?;
+                    if next != old.shared_limit {
+                        updated.get_or_insert_with(|| old.clone()).shared_limit = next;
+                    }
+                }
+                "dense_peaks" => {
+                    let next = extract_named_map(Some(&v), |inner| {
+                        extract_named_map(Some(inner), |x| x.extract::<f64>())
+                    })?;
+                    if next != old.dense_peaks {
+                        updated.get_or_insert_with(|| old.clone()).dense_peaks = next;
+                    }
+                }
+                "aliases" => {
+                    let next: Vec<String> = v.extract()?;
+                    if next != old.aliases {
+                        updated.get_or_insert_with(|| old.clone()).aliases = next;
+                    }
+                }
+                "multiprocessors" => {
+                    let next: Option<NonZeroU32> = v.extract()?;
+                    if next != old.multiprocessors {
+                        updated.get_or_insert_with(|| old.clone()).multiprocessors = next;
+                    }
+                }
+                "clock_hz" => {
+                    let next: Option<f64> = v.extract()?;
+                    if next != old.clock_hz {
+                        updated.get_or_insert_with(|| old.clone()).clock_hz = next;
+                    }
+                }
+                "memory_bandwidth" => {
+                    let next: Option<f64> = v.extract()?;
+                    if next != old.memory_bandwidth {
+                        updated.get_or_insert_with(|| old.clone()).memory_bandwidth = next;
+                    }
+                }
+                "memory" => {
+                    let next: Option<i64> = v.extract()?;
+                    if next != old.memory {
+                        updated.get_or_insert_with(|| old.clone()).memory = next;
+                    }
+                }
+                "l2_bytes" => {
+                    let next: Option<i64> = v.extract()?;
+                    if next != old.l2_bytes {
+                        updated.get_or_insert_with(|| old.clone()).l2_bytes = next;
+                    }
+                }
+                "l2_partitions" => {
+                    let next: Option<i64> = v.extract()?;
+                    if next != old.l2_partitions {
+                        updated.get_or_insert_with(|| old.clone()).l2_partitions = next;
+                    }
+                }
+                "measured" => {
+                    let next = extract_named_map(Some(&v), extract_measured)?;
+                    if next != old.measured {
+                        updated.get_or_insert_with(|| old.clone()).measured = next;
+                    }
+                }
+                "clocked" => {
+                    let next = extract_named_map(Some(&v), extract_clocked)?;
+                    if next != old.clocked {
+                        updated.get_or_insert_with(|| old.clone()).clocked = next;
+                    }
+                }
+                "int8_triton_gemm" => {
+                    let next: bool = v.extract()?;
+                    if next != old.int8_triton_gemm {
+                        updated.get_or_insert_with(|| old.clone()).int8_triton_gemm = next;
+                    }
+                }
+                "triton_gemm_fusions" => {
+                    let next: bool = v.extract()?;
+                    if next != old.triton_gemm_fusions {
+                        updated.get_or_insert_with(|| old.clone()).triton_gemm_fusions = next;
+                    }
+                }
+                "dot_merger" => {
+                    let next: bool = v.extract()?;
+                    if next != old.dot_merger {
+                        updated.get_or_insert_with(|| old.clone()).dot_merger = next;
+                    }
+                }
+                "vmem_rate" => {
+                    let next: Option<f64> = v.extract()?;
+                    if next != old.vmem_rate {
+                        updated.get_or_insert_with(|| old.clone()).vmem_rate = next;
+                    }
+                }
+                "compile_topology" => {
+                    let next: Option<String> = v.extract()?;
+                    if next != old.compile_topology {
+                        updated.get_or_insert_with(|| old.clone()).compile_topology = next;
+                    }
+                }
+                "host_links" => {
+                    let next = extract_named_map(Some(&v), |x| x.extract::<f64>())?;
+                    if next != old.host_links {
+                        updated.get_or_insert_with(|| old.clone()).host_links = next;
+                    }
+                }
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "TargetHandle.replace() got unexpected keyword argument {other:?}"
+                    )));
+                }
+            }
+        }
+        let Some(mut spec) = updated else {
+            return Ok(self.clone());
+        };
+        let mut deps = self.provenance_deps.to_vec();
+        spec.retain_valid_provenance(&mut deps, old);
+        Self::from_spec(spec, deps)
     }
 
     #[getter] fn generation(&self) -> &str { &self.priced.spec().generation }
@@ -2643,6 +2856,60 @@ impl PyTargetHandle {
         self.priced.spec().tensor_rate(mode)
     }
 
+    fn semantic_key(&self) -> &str {
+        &self.semantic_key
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.extract::<PyRef<'_, PyTargetHandle>>().is_ok_and(|o| {
+            Arc::ptr_eq(&self.priced, &o.priced)
+                || (self.semantic_hash == o.semantic_hash
+                    && self.priced.spec().semantic_eq(o.priced.spec()))
+        })
+    }
+
+    fn __hash__(&self) -> u64 {
+        self.semantic_hash
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let cls = py.get_type::<PyTargetHandle>();
+        let s = self.priced.spec();
+        let deps = PyList::empty(py);
+        for dep in self.provenance_deps.iter() {
+            deps.append(dep.as_str().as_ref())?;
+        }
+        let items: Vec<Py<PyAny>> = vec![
+            s.generation.as_str().into_pyobject(py)?.into_any().unbind(),
+            s.device_kind.as_str().into_pyobject(py)?.into_any().unbind(),
+            s.shared_limit.into_pyobject(py)?.into_any().unbind(),
+            self.dense_peaks(py)?.into_any().unbind(),
+            s.aliases.clone().into_pyobject(py)?.into_any().unbind(),
+            s.multiprocessors
+                .map(NonZeroU32::get)
+                .into_pyobject(py)?
+                .into_any()
+                .unbind(),
+            s.clock_hz.into_pyobject(py)?.into_any().unbind(),
+            s.memory_bandwidth.into_pyobject(py)?.into_any().unbind(),
+            s.memory.into_pyobject(py)?.into_any().unbind(),
+            s.l2_bytes.into_pyobject(py)?.into_any().unbind(),
+            s.l2_partitions.into_pyobject(py)?.into_any().unbind(),
+            self.measured(py)?.into_any().unbind(),
+            self.clocked(py)?.into_any().unbind(),
+            s.int8_triton_gemm.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.triton_gemm_fusions.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.dot_merger.into_pyobject(py)?.to_owned().into_any().unbind(),
+            s.vmem_rate.into_pyobject(py)?.into_any().unbind(),
+            s.compile_topology.as_deref().into_pyobject(py)?.into_any().unbind(),
+            self.host_links(py)?.into_any().unbind(),
+            self.provenance(py)?.into_any().unbind(),
+            deps.into_any().unbind(),
+        ];
+        let args = PyTuple::new(py, items)?;
+        (cls, args).into_pyobject(py)
+    }
+
     fn __repr__(&self) -> String {
         format!("{:?}", self.priced.spec())
     }
@@ -2670,17 +2937,15 @@ fn facts_family_for(generation: &str) -> Option<String> {
     catalog::family_for(generation)
 }
 
-fn target_handle_from_spec(spec: TargetSpec) -> PyResult<PyTargetHandle> {
-    Ok(PyTargetHandle {
-        priced: PricedTarget::new(spec).map_err(val_err)?,
-    })
+fn target_handle_from_catalog(target: CatalogTarget) -> PyResult<PyTargetHandle> {
+    PyTargetHandle::from_spec(target.spec, target.provenance_deps)
 }
 
 #[pyfunction]
 fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    for (gen_key, spec) in catalog::catalog_targets() {
-        out.set_item(gen_key, target_handle_from_spec(spec)?)?;
+    for (gen_key, target) in catalog::catalog_targets_with_deps() {
+        out.set_item(gen_key, target_handle_from_catalog(target)?)?;
     }
     Ok(out)
 }
@@ -2688,16 +2953,16 @@ fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 #[pyfunction]
 fn facts_catalog_skus<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    for ((sku_id, isa), spec) in catalog::catalog_skus() {
-        out.set_item((sku_id, isa), target_handle_from_spec(spec)?)?;
+    for ((sku_id, isa), target) in catalog::catalog_skus_with_deps() {
+        out.set_item((sku_id, isa), target_handle_from_catalog(target)?)?;
     }
     Ok(out)
 }
 
 #[pyfunction]
 fn facts_target_by_sku(sku_id: &str, isa: &str) -> PyResult<PyTargetHandle> {
-    let spec = catalog::target_by_sku(sku_id, isa).map_err(val_err)?;
-    target_handle_from_spec(spec)
+    let target = catalog::target_with_deps_by_sku(sku_id, isa).map_err(val_err)?;
+    target_handle_from_catalog(target)
 }
 
 #[pyfunction]

@@ -35,6 +35,7 @@ def stated(value) -> Hashable:
     import jax
 
     from dew._cache import Same
+    from dew.nn.kernels.targets import GpuTarget
 
     # Each part stated whole, by its id, with its place among them, held so no part made and freed within
     # the statement (a field's fresh value) lends its id to another; those being stated now (`entered`).
@@ -44,6 +45,8 @@ def stated(value) -> Hashable:
     def state(value) -> Hashable:
         if isinstance(value, jax.Array):
             return Same(value)
+        if isinstance(value, GpuTarget):
+            return value._rime_handle
         if not isinstance(value, Mapping | list | tuple | set | frozenset) and (
                 not dataclasses.is_dataclass(value) or isinstance(value, type)):
             return value if isinstance(value, Hashable) else Same(value)
