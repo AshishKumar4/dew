@@ -59,11 +59,12 @@ def saved_checkpoint[L, E](
     provisional: bool = False,
     persistent: bool = True,
     local: bool = False,
-    promoted: bool = False,
+    linked: str | None = None,
 ) -> float:
     """Hold prefetch once for a step's writes. Both tiers use the same gathered cursor,
-    rollout and checked state unless the persistent write keeps only weights. A step `promoted`, one the
-    local tier alone holds, lands persistently before its local copy is replaced (`save_local` deletes it)."""
+    rollout and checked state unless the persistent write keeps only weights. A persistent write of a step
+    whose local copy another save wrote is one save with that copy, under its save id (`linked`,
+    `Checkpoints.local_save`), the copy as it stands, the scores it carries published for both."""
     began = time.perf_counter()
     trainer._display.status("writing a checkpoint" if persistent else "writing a local checkpoint")
     metadata = dict(scores or {})
@@ -74,9 +75,10 @@ def saved_checkpoint[L, E](
     with run.outside_window(), run.held():
         envelope = checkpoint_envelope(trainer, state, position, interval, run,
                                         weights_only=weights_only and not local)
-        # Both tiers' writes of the step are one save, the scores published for it each's; a write alone is
-        # its own (row 16520).
-        paired = generation() if persistent and local else None
+        # Both tiers' writes of the step are one save, the scores published for it each's, a persistent one
+        # beside the step's local copy another save wrote under that copy's id; a write alone is its own (rows
+        # 16520, 17772).
+        paired = linked if linked is not None else generation() if persistent and local else None
 
         def write() -> None:
             if local and not weights_only:
@@ -90,10 +92,10 @@ def saved_checkpoint[L, E](
                              _save=paired, **durable)
 
         if persistent:
+            saved: list[bool] = []
             # A directory short of room for the save recovers as the checkpointer's faults say
             # (`Checkpoints.written`): a run's last save, its stream closed (`Trainer._wind_down`), waits for
             # room where a step mid-run is skipped, as a save in flight before it that landed short is.
-            saved: list[bool] = []
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
                 checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
             for skipped in checkpoints.unsaid():
@@ -101,9 +103,11 @@ def saved_checkpoint[L, E](
                 trainer._report(skip, step)
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
+            if saved == [True] and linked is not None and scores:
+                # The evaluation the save carries is published for its generation as a late one is, which a
+                # read of the local copy written before it merges (`Checkpoints.control`; row 17772's review).
+                checkpoints.scored(step, metadata, ranking, run.stop_control)
         if local:
-            if promoted:
-                checkpoints.wait()
             event = CheckpointRequested(str(checkpoints.local_directory), local=True)
             trainer._report(event, step,
                             functools.partial(checkpoints.save_local, step, _save=paired, **envelope))

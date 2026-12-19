@@ -2180,20 +2180,14 @@ class Trainer(Generic[Loss, Effects]):
         ranked = plan.saved_suites(paused=paused) if scored else ()
         names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
         rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
-        if checkpoints is not None and (saving or run.local_due):
-            # A save due here lands before anything that may fail, the wait for a warm beside training
-            # raising its failure among them (`evaluation_faults="raise"`, row 17617): a persistent
-            # cadence's or a pause's, and a local cadence's, kept local (`_saves`).
-            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused)
-            checkpoints.wait()
+        self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
         run.wait_for_evaluation(interval)
-        live = not run.scores_compiled(rung, suites)
-        if checkpoints is not None and live:
+        if checkpoints is not None and not run.scores_compiled(rung, suites):
             # Its save landed before the evaluation scoring it, which then loses no training if it fails: the
-            # due save above where it was one.
+            # due one above where it was one.
             self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
             checkpoints.wait()
-            if live and (interval.resumable != current or checkpoints.lost(current)):
+            if interval.resumable != current or checkpoints.lost(current):
                 # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
                 # waits for one, the run training on unscored here.
                 _log.warning("step %d's evaluation would compile on the live path with no checkpoint of the "
@@ -2208,6 +2202,16 @@ class Trainer(Generic[Loss, Effects]):
             # Its suites' programs compiled at this rung, which later evaluations read again.
             run.scored_compiled(rung, suites)
         return scored and evaluation_due, state
+
+    def _landed_first(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position, *,
+                      due: bool, full: bool) -> None:
+        """The saves due at a step before it scores its validation, landed before anything there that may
+        fail, the wait for a warm beside training raising its failure among them (`evaluation_faults="raise"`,
+        row 17617), midway and at the run's end alike (row 17773): a persistent one where `due`, whole where
+        `full`, and a local cadence's, kept local (`_saves`)."""
+        if self.checkpoints is not None and (due or run.local_due):
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=full)
+            self.checkpoints.wait()
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,
@@ -2232,14 +2236,24 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        persistent = (interval.last_saved != current or (final and checkpoints.lost(current))) and (
-            run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
-        # A step resumed from its local copy alone saved persistently writes that copy again as one save with
-        # it, the scores published for it either tier's.
-        promoted = (persistent and interval.resumable == current and interval.last_saved != current
-                    and checkpoints.local_directory is not None and run.last_local_saved != current)
-        local = promoted or (run.local_due and run.last_local_saved != current)
-        if not persistent and scores and run.saved is not None and run.saved[0] == current:
+        # A step's save a full disk skipped (`Checkpoints.written`) is not written again mid-run (row 17774: a
+        # live evaluation's save wrote it again at once). Once its stream has closed, a save of it that
+        # settled short of room, skipped or landing short in flight (`Checkpoints.lost`), is written again as
+        # the run's last, which waits for room, before anything there may fail (its review).
+        skipped = run.saved is not None and run.saved[0] == current != interval.last_saved
+        unsaved = ((interval.last_saved != current and not skipped)
+                   or (run.train is None and checkpoints.lost(current)))
+        persistent = unsaved and (run.checkpoint_due or candidate or full
+                                  or (final and plan.checkpoint_final))
+        # A step whose local copy another save wrote (a resume's from that copy alone, the step's local
+        # cadence's before its evaluation) saved persistently is one save with that copy, under its save id,
+        # the scores published for it either tier's, the copy as it stands and the persistent write as its
+        # own policy writes it (`Checkpoints.local_save`; rows 16520, 17772).
+        held = run.last_local_saved == current or (interval.resumable == current
+                                                   and interval.last_saved != current)
+        linked = checkpoints.local_save(current) if persistent and held else None
+        local = linked is None and run.local_due and run.last_local_saved != current
+        if not persistent and scores and not skipped and run.saved is not None and run.saved[0] == current:
             checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
                                run.stop_control)
         if persistent or local:
@@ -2247,7 +2261,7 @@ class Trainer(Generic[Loss, Effects]):
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
                 training_best=not plan.validation and not plan.best, run=run,
-                local=local, persistent=persistent, promoted=promoted,
+                local=local, persistent=persistent, linked=linked,
                 provisional=not final and plan.evaluates,
                 weights_only=persistent and not run.checkpoint_due and not run.stopped and not full
                 and not (final and plan.checkpoint_final) and bool(winners)
@@ -2302,10 +2316,9 @@ class Trainer(Generic[Loss, Effects]):
         scored = run.scored if joined is not None else frozenset()
         if plan.evaluates and run.preempted is None and run.paused is None:
             missing = [name for name in plan.suites if name not in scored]
-            if checkpoints is not None and (not plan.suites or missing) and (plan.checkpoint_final
-                                                                             or run.checkpoint_due):
-                self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
-                checkpoints.wait()
+            if not plan.suites or missing:
+                due = plan.checkpoint_final or run.checkpoint_due
+                self._landed_first(plan, run, interval, state, position, due=due, full=due)
             # The final evaluation's, joined to the last step's (`joined`); the last step's past its failure.
             scores = {} if joined is None else joined.scores
             if not plan.suites or missing:
