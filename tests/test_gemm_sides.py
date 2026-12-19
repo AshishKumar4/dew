@@ -410,6 +410,78 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
     assert epilogues == {sequence}, launches
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    if explicit_replicated:
+        _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32)
+
+
+def _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32) -> None:
+    """`algebra.hooked` and `sharding` handle Explicit `PartitionSpec`s carrying non-empty `unreduced` or
+    `reduced` axes without raising on `*spec` unpacking (row 17929): `unreduced` partial outputs refuse
+    epilogue hooking so reductions stay exact, while `reduced` outputs fuse cleanly through `_held_call`."""
+    import dew
+    from dew.nn import sharding
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    P = jax.sharding.PartitionSpec
+    keys = jax.random.split(jax.random.key(17929), 4)
+    rows, depth, width = 128, 128, 192
+    x = jax.device_put(jax.random.normal(keys[0], (rows, depth), bf16),
+                       jax.sharding.NamedSharding(mesh, P("data", None)))
+    w = jax.device_put((jax.random.normal(keys[1], (depth, width)) / depth ** 0.5).astype(bf16),
+                       jax.sharding.NamedSharding(mesh, P()))
+    dy = jax.device_put(jax.random.normal(keys[2], (rows, width), bf16),
+                        jax.sharding.NamedSharding(mesh, P("data", None)))
+    bias = jax.device_put(jax.random.normal(keys[3], (depth, width), f32),
+                          jax.sharding.NamedSharding(mesh, P()))
+
+    def dw_pull(x_s, w_s, dy_s):
+        _, pull = jax.vjp(lambda weight: gemm.gemm(x_s, weight, out_dtype=bf16, interpret_on_cpu=True), w_s)
+        return pull(dy_s)[0]
+
+    unreduced_dw = jax.shard_map(dw_pull, in_specs=(P("data", None), P(), P("data", None)),
+                                 out_specs=P(None, None, unreduced={"data"}), axis_names={"data"},
+                                 check_vma=False)
+    reduced_dw = jax.shard_map(dw_pull, in_specs=(P(), P(), P()),
+                               out_specs=P(None, None, reduced={"data"}), axis_names={"data"},
+                               check_vma=False)
+
+    reduce_dw = jax.shard_map(
+        lambda a: jax.lax.psum(a, "data"),
+        in_specs=P(None, None, unreduced={"data"}),
+        out_specs=P(),
+        axis_names={"data"},
+        check_vma=False,
+    )
+
+    def unreduced_step(x_a, w_a, dy_a):
+        dw = unreduced_dw(x_a, w_a, dy_a)
+        # Cast on an unreduced partial sum followed by psum must not crash or hook the unreduced output.
+        return reduce_dw(dw.astype(f32))
+
+    def reduced_step(x_a, w_a, dy_a, bias_a):
+        return (reduced_dw(x_a, w_a, dy_a).astype(f32) + bias_a).astype(bf16)
+
+    x_rep = jax.device_put(np.asarray(x), jax.sharding.NamedSharding(mesh, P()))
+    dy_rep = jax.device_put(np.asarray(dy), jax.sharding.NamedSharding(mesh, P()))
+    chosen = generation.chosen(grouped_matmul="mosaic")
+    with generation.assumed("sm90", interpreted=True), chosen, jax.set_mesh(mesh):
+        ref_unred = jax.jit(unreduced_step)(x, w, dy)
+        with tuning.seen() as unred_launches:
+            got_unred = dew.jit(unreduced_step)(x, w, dy)
+        assert not [each for each in unred_launches if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                    and each.arguments.arguments["hooks"].epilogue is not None], unred_launches
+        np.testing.assert_array_equal(np.asarray(got_unred), np.asarray(ref_unred))
+
+        ref_red = jax.jit(reduced_step)(x_rep, w, dy_rep, bias)
+        with tuning.seen() as red_launches:
+            got_red = dew.jit(reduced_step)(x_rep, w, dy_rep, bias)
+        assert any(isinstance(each.op, grouped_matmul.MosaicTgmm)
+                   and each.arguments.arguments["hooks"].epilogue is not None
+                   for each in red_launches), red_launches
+        np.testing.assert_array_equal(np.asarray(got_red), np.asarray(ref_red))
+
+    assert sharding.spec_partitions(P("data", unreduced={"data"}), 3) == ("data", None, None)
+    assert sharding.spec_partitions(P(None, "data", reduced={"data"}), 2) == (None, "data")
 
 
 def test_a_square_products_consumer_of_both_its_gradients_stays_outside_its_input_gradients_hook():
