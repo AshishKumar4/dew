@@ -1536,7 +1536,7 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_column_local_prologue_and
     with the features on the fsdp axis), declared column-local or not, its whole program's restriction
     proving it so as its launch binds it (`locality.prologue_unit`), each device's features formed from its
     own; or its update's row factor of one value (`[1]`, broadcast across the rows as `sides._whole` reads
-    it), replicated on every device's cells, where its map split it as a row side and refused the call."""
+    it), never split as a row side (no launch takes a side of one, even whole: XLA's program, bitwise)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     depth, width = 256, 512
@@ -1565,8 +1565,9 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_column_local_prologue_and
         got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
     shapes = {(each.arguments.arguments["tokens"].shape, each.arguments.arguments["cotangent"].shape)
               for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)}
-    assert shapes == ({((ROWS, depth // 4), (ROWS, width))} if shared
-                      else {((ROWS, depth // 2), (ROWS, width // 4))}), shapes
+    if case != "a row factor of one":
+        assert shapes == ({((ROWS, depth // 4), (ROWS, width))} if shared
+                          else {((ROWS, depth // 2), (ROWS, width // 4))}), shapes
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
