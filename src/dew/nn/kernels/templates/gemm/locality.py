@@ -782,7 +782,7 @@ def cell_computed(epilogue) -> bool:
     if isinstance(rule, QuantizedRows):
         rule = rule.activation
     rule = rule.row if isinstance(rule, DenseProgram) else rule
-    return rule is None or rule.cell is not None
+    return not isinstance(rule, RowProgram) or rule.cell is not None
 
 
 def _restricts_whole(epilogue) -> bool:
