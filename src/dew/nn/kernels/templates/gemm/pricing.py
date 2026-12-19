@@ -1203,8 +1203,8 @@ class SplitWalk:
             pieces = self.awaited_pieces
             moved, columns = sum(piece.moved for piece in pieces), sum(piece.columns for piece in pieces)
             work = finish * resident / tiles / columns
-            waits = [self.awaited / len(pieces) + copied * (piece.moved / moved if moved else 1 / len(pieces))
-                     for piece in pieces]
+            waits = [self.awaited / len(pieces)
+                     + (copied * piece.moved / moved if moved else copied / len(pieces)) for piece in pieces]
             awaited = waits[0] + sum(max(0.0, wait - work * before.columns)
                                      for wait, before in zip(waits[1:], pieces, strict=False))
         return finish + waiting * awaited
