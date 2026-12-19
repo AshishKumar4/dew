@@ -28,10 +28,26 @@ fn cache_root() -> PathBuf {
     PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set")).join("highs-cache")
 }
 
+fn shared_cache_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(2);
+    for var in ["DEW_RUST_KEPT", "DEW_RUST_ARTIFACTS"] {
+        if let Some(val) = env::var_os(var).filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(val).join("highs");
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+    }
+    roots
+}
+
 fn resolve_highs_source(out_dir: &Path) -> PathBuf {
     let root = cache_root();
+    let shared_owned = shared_cache_roots();
+    let shared_refs: Vec<&Path> = shared_owned.iter().map(PathBuf::as_path).collect();
     let (cached_archive, src_dir) = archive::resolve_verified_archive(
         &root,
+        &shared_refs,
         out_dir,
         HIGHS_COMMIT,
         HIGHS_TOP_DIR,
@@ -203,6 +219,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/archive.rs");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
     println!("cargo:rerun-if-env-changed=DEW_RUST_HOME");
+    println!("cargo:rerun-if-env-changed=DEW_RUST_KEPT");
+    println!("cargo:rerun-if-env-changed=DEW_RUST_ARTIFACTS");
 
     let target = env::var("TARGET").expect("TARGET set");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));
