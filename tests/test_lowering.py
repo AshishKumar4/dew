@@ -975,11 +975,11 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
     rows whose real tokens hold gaps (gathered to the front by their order and back by their rank) or come
     first (`right_padded`, convolved as they stand), in a step whose Explicit data and sequence axes split
     its activations and its layout by rows and tokens, its layout alone beside whole activations, or its
-    fork table alone along its documents: its outputs and its inputs' gradient are the unsplit call's, its
-    outputs laid as its inputs lie (row 17787's review: a right-padded fork padded its split row, and a
-    layout or fork table split beside whole activations was read as unsplit)."""
+    fork table alone along its documents: its outputs and its inputs' gradient are the unsplit call's, within
+    the bound two fp32 sums of their products differ by, its outputs laid as its inputs lie (row 17787's
+    review: a right-padded fork padded its split row, and a layout or fork table split beside whole
+    activations was read as unsplit)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
     from reference_error import assert_fp32_reduction_bound
 
     from dew.layout import Coordinates, Forks
@@ -996,16 +996,23 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
     parents = np.asarray([[0, 1]] * 4, np.int32)
     depth, held = Forks.depth_of(parents), Forks.held_of(parents)
 
-    def convolved(x, segments, valid, parents):
+    def convolved(x, weights, segments, valid, parents):
         laid = Coordinates(segments=segments, valid=valid, forks=Forks(parents, depth=depth, held=held),
                            max_segments=2, right_padded=padded)
-        # Linear taps, so each input's gradient is one sum of tap-by-cotangent products, its magnitudes the
-        # same sum's of their absolute values (`assert_fp32_reduction_bound`).
-        out, pulled = jax.vjp(lambda x: forked_conv(x, kernel, laid, activation=False), x)
-        _, sized = jax.vjp(lambda x: forked_conv(x, jnp.abs(kernel), laid, activation=False), x)
-        return out, pulled(2 * out)[0], sized(jnp.abs(2 * out))[0]
 
-    whole = jax.jit(convolved)(x, segments, valid, parents)
+        def conv(taps, x):
+            return forked_conv(x, taps, laid, activation=False)
+
+        def weighed(taps, weights):
+            return jax.grad(lambda x: jnp.sum(conv(taps, x) * weights))(x)
+
+        # Linear taps: each output and each input's gradient one sum of products, their magnitudes the same
+        # sums' of the products' absolute values (`assert_fp32_reduction_bound`).
+        return (conv(kernel, x), conv(jnp.abs(kernel), jnp.abs(x)), weighed(kernel, weights),
+                weighed(jnp.abs(kernel), jnp.abs(weights)))
+
+    weights = rng.normal(size=x.shape).astype(np.float32)
+    whole = jax.jit(convolved)(x, weights, segments, valid, parents)
     mesh = jax.make_mesh((2, 2), ("data", "sequence"), axis_types=(AxisType.Explicit,) * 2,
                          devices=jax.devices()[:4])
     rows, apart = NamedSharding(mesh, PartitionSpec("data", "sequence")), NamedSharding(mesh, PartitionSpec())
@@ -1015,11 +1022,13 @@ def test_a_forked_convolution_over_an_explicit_sequence_split_is_its_whole_rows_
     with jax.set_mesh(mesh):
         given = jax.device_put(x, laid[0])
         fields = (jax.device_put(field, laid[1]) for field in (segments, valid))
-        taken = jax.jit(convolved)(given, *fields, jax.device_put(parents, laid[2]))
-    np.testing.assert_array_equal(np.asarray(taken[0]), np.asarray(whole[0]))
-    # The partitioner sums a gradient's products in its own order: within two fp32 reductions' bound, each
-    # input read by its own document's taps and its child's history's.
-    assert_fp32_reduction_bound(taken[1], whole[1], whole[2], terms=2 * kernel.shape[1])
+        taken = jax.jit(convolved)(given, jax.device_put(weights, laid[0]), *fields,
+                                   jax.device_put(parents, laid[2]))
+    # The partitioner sums the products in its own order: within two fp32 reductions' bound, an output of its
+    # taps, an input's gradient of its own document's taps and its child's history's.
+    taps = kernel.shape[1]
+    assert_fp32_reduction_bound(taken[0], whole[0], whole[1], terms=taps)
+    assert_fp32_reduction_bound(taken[2], whole[2], whole[3], terms=2 * taps)
     assert taken[0].sharding.is_equivalent_to(given.sharding, 3), (taken[0].sharding, given.sharding)
 
 
