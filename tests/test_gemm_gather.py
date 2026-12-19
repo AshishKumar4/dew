@@ -619,11 +619,12 @@ def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_i
         target = generation.gpu_target()
         jax.eval_shape(down, *shapes)
         [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
-        pair = tiling.Tiles(128, 128, 64, 6, launch.config.grid_block_n, cluster=2, family="tcgen05.pair")
-        walks = {tile: launch.op._walk_seconds(launch.arguments, tile, target)
-                 for tile in (launch.config, pair)}
-    assert (launch.config.family, launch.config.cluster) == ("tcgen05", 1), launch.config
-    assert walks[launch.config] < walks[pair], walks
+        tile, op = launch.config, launch.op
+        assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
+        pair = tiling.Tiles(128, 128, 64, 6, tile.grid_block_n, cluster=2, family="tcgen05.pair")
+        walks = {each: op._walk_seconds(launch.arguments, each, target) for each in (tile, pair)}
+    assert (tile.family, tile.cluster) == ("tcgen05", 1), tile
+    assert walks[tile] < walks[pair], walks
 
 
 def _moe_decode(tokens: int) -> tuple:
