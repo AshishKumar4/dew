@@ -332,6 +332,90 @@ def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_each_of_i
     assert again and both == first + again, (first, again, both)
 
 
+def test_a_biased_projection_traced_within_a_block_reading_its_bindings_binds_its_one_launch():
+    """A Dense layer's biased projection (Dew's, its bias in the template's epilogue on an assumed H100,
+    `projections.bias_hook`) traced cold within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`) binds and records one call, its launch's: the capability query asking whether
+    the launch takes the bias (`gemm.epilogue_capable`) a probe, which binds and records nothing
+    (`generation.probing`)."""
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    bf16 = jnp.bfloat16
+    layer = Dense(320, dtype=bf16, param_dtype=bf16)
+
+    def biased(x, kernel, bias):
+        return layer.apply({"params": {"kernel": kernel, "bias": bias}}, x)
+
+    types = (jax.ShapeDtypeStruct((640, 384), bf16), jax.ShapeDtypeStruct((384, 320), bf16),
+             jax.ShapeDtypeStruct((320,), bf16))
+    chosen = generation.chosen(grouped_matmul="mosaic")
+    with (generation.assumed("sm90", interpreted=True), chosen, grouped_matmul.weighed() as calls,
+          tuning.seen() as launched):
+        jax.make_jaxpr(biased)(*types)
+        bound = [kernel for _, kernel in calls if kernel == grouped_matmul.MosaicGmm.name]
+    emitted = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert len(bound) == len(emitted) == 1, (bound, emitted)
+
+
+def test_a_region_written_within_one_weighing_is_the_one_written_within_another():
+    """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
+    H100), its program traced anew within each of two weighings (`grouped_matmul.weighed_facts`, two
+    collections), is traced once: the second weighing takes the trace the first held, keyed by whether a
+    weighing collects, never by which (`fusion.choice_context` under `_cache.collecting_as_stated`), and
+    collects its calls again, alike in both."""
+    from dew.algebra import fusion
+    from dew.nn.kernels import grouped_matmul
+
+    operands = _chained_types(1408)
+    before = set(fusion._traces)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        with grouped_matmul.weighed_facts() as first:
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+        held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+        with grouped_matmul.weighed_facts() as second:
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+    assert held and taken.keys() == held.keys(), (held, taken)
+    assert all(taken[key] is held[key] for key in held), (held, taken)
+    assert first and first == second, (first, second)
+
+
+@pytest.mark.parametrize("written", ["a normed projection", "a product's input gradient and its consumers"])
+def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_the_launches_it_emits_alone(written):
+    """A program rewritten at its compile point within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`) binds one call for each launch it emits, none of a trace taken for its types
+    alone, which emits nothing: a model's norm on its fused kernel's path projected (`module_normed`: Dew's
+    Pallas RMSNorm before the template's product on an assumed H100, its launch opened in place and probed
+    in a trial, `fusion._opened_where_fused`, each region weighed for its decision), and a product's input
+    gradient with its consumers in its hook (`hooked.written`: the region traced for its types, then again
+    where it is written), each trace's calls bound where it is written alone (`_cache.bound_apart`)."""
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def normed(x, w):
+        return module_normed(x, w, implementation="pallas")
+
+    def pulled(x, w, dy, other, scale):
+        _, pull = jax.vjp(lambda x: gemm.gemm(x, w, out_dtype=bf16, interpret_on_cpu=True), x)
+        (dx,) = pull(dy)
+        return ((dx.astype(f32) + other.astype(f32)) * scale[:, None]).astype(bf16)
+
+    typed = {"a normed projection": (normed, ((384, 512, bf16), (512, 256, bf16))),
+             "a product's input gradient and its consumers": (pulled, (
+                 (320, 128, bf16), (128, 192, bf16), (320, 192, bf16), (320, 128, bf16), (320, f32)))}
+    program, shapes = typed[written]
+    types = tuple(jax.ShapeDtypeStruct(shape[:-1], shape[-1]) for shape in shapes)
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        closed = jax.make_jaxpr(program)(*types)
+        with grouped_matmul.weighed() as calls, tuning.seen() as launched:
+            algebra.rewritten_program(closed)
+            bound = [kernel for _, kernel in calls if kernel == grouped_matmul.MosaicGmm.name]
+    emitted = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert emitted and len(bound) == len(emitted), (bound, emitted)
+
+
 def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
     H100) is traced once across a plain trace and one inside a block setting a context its trace keys on to

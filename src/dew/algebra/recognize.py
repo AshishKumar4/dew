@@ -205,7 +205,7 @@ def _first_equal(jaxpr: jcore.Jaxpr, index: fusion.Index, family: Family,
 
         def chose(places=places, members=members):
             # Its probes' routes are no program's: the routes a block collects are the kernels it runs.
-            with generation.routes(alone=True):
+            with generation.probing():
                 return _chosen(index, places, members, accurate)
         chosen = _cache.holding(_HELD_REGIONS, key, chose, fusion.DECISIONS_HELD)
         if chosen is not None:

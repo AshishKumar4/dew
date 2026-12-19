@@ -1325,7 +1325,7 @@ def _opened(run: DecoderBlock, spec: LayerSpec, probed: list[tuple[LayerSpec, li
         variables = {**read, **state} if cache is None else {**read, **state, 'cache': cache}
         # A provider writes its keys and values into the store it is given: the
         # abstract run writes into a copy, so nothing it traces leaves it.
-        with generation.routes(alone=True):
+        with generation.probing():
             _, changed = jax.eval_shape(lambda variables: _applied(
                 run, None if store is None else dict(store), variables, {}, None, hidden,
                 per_layer_slice, opened=True, train=train, decode=decode,
@@ -2300,7 +2300,7 @@ def _settled(module: nn.Module, prefixes: tuple[str, ...], x: jax.Array, layer: 
                 for name in names if name in tree or name in staged}
         if held:
             first[collection] = held
-    with generation.routes(alone=True):
+    with generation.probing():
         output = jax.eval_shape(lambda held: BlockStage(layer, 1, run, parent=None).apply(
             held, x, None, rows, mutable=True, rngs={'params': jax.random.key(0)})[0], first)
     return jnp.result_type(x.dtype, output.dtype)

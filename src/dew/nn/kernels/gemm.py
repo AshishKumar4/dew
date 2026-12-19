@@ -126,10 +126,13 @@ def unbuilt():
     """Within the block a call is weighed, not built: it selects and reports its launch as it would run, and
     its value is XLA's program of the same outputs, so a pass that reads only the routes and the shapes
     (`fused_gemm.analysis`) traces no launch's kernel, whose body is most of a call's trace (on a
-    compile-only H100, a 4B projection's and most of a fused region's)."""
+    compile-only H100, a 4B projection's and most of a fused region's). Built nowhere, it binds nothing a
+    block reading the calls a program's traces bind reads (`_cache.KERNEL_BOUND`): the call that builds its
+    launch binds it (`fused_gemm._fuse`'s fusible, called afresh with its fusions)."""
     token = _UNBUILT.set(True)
     try:
-        yield
+        with _cache.KERNEL_BOUND(None):
+            yield
     finally:
         _UNBUILT.reset(token)
 
@@ -279,12 +282,13 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
     traces, a grouped call whose groups are whole tiles storing its outputs' forms, `row_tiles.whole_tiles`;
     by default an epilogue of Dew's own, `_no_change`): False where XLA's program runs it or a kernel the call
     names (`generation.chosen`) refuses the product or its hooked call (`selection.KernelRefused`: CUTLASS
-    takes no epilogue), where a layer runs its product and its own epilogue apart. Read reporting nothing
-    (`generation.routes`' `alone`): the rows, the matrix and the epilogue's side values eval_shape's
-    arguments, so the hook is called at its own signature alone. Credited by the GROUPED_MATMUL route the call
-    records. Decided once a key of the operands' and sides' abstract values, the sizes, the sides' axes, the
-    output's dtype, the precision and the context a kernel is chosen in, where the hook's function is a
-    module's own, closure-free (no captured value or user's equality held); probed afresh otherwise."""
+    takes no epilogue), where a layer runs its product and its own epilogue apart. Read as a probe, reporting,
+    recording and binding nothing (`generation.probing`): the rows, the matrix and the epilogue's side values
+    eval_shape's arguments, so the hook is called at its own signature alone. Credited by the GROUPED_MATMUL
+    route the call records. Decided once a key of the operands' and sides' abstract values, the sizes, the
+    sides' axes, the output's dtype, the precision and the context a kernel is chosen in, where the hook's
+    function is a module's own, closure-free (no captured value or user's equality held); probed afresh
+    otherwise."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
     hook = Hook(_no_change, ()) if epilogue is None else epilogue
@@ -293,7 +297,7 @@ def epilogue_capable(rows: jax.Array | jax.ShapeDtypeStruct, matrix: jax.Array |
         def hooked(rows, matrix, hook):
             return gemm(rows, matrix, group_sizes, epilogue=hook, out_dtype=out_dtype, precision=precision)
 
-        with generation.routes(alone=True) as found:
+        with generation.probing() as found:
             try:
                 jax.eval_shape(hooked, rows, matrix, hook)
             except selection.KernelRefused:
