@@ -679,10 +679,10 @@ def test_a_swiglu_split_by_an_explicit_data_axis_beside_an_auto_axis_takes_its_k
 def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_rows(packed):
     """A bf16 SwiGLU's `[batch, sequence, features]` operands split along their sequence by an Explicit axis
     of two (`P(None, 'data', None)`, the packed pair's whole) and placed outside any mesh's context, its
-    kernel named (`gated_product`, `packed_gated_product`) on an H100: its admission and its launch read the
-    mesh their type places them on (`sharding.typed_mesh`), each device's rows its own launch, where its
-    launch flattened the batch and the split sequence of the operands whole (row 17924); bitwise XLA's
-    product."""
+    kernel named (`gated_product`, `packed_gated_product`) on an H100, interpreted: its admission and its
+    launch read the mesh their type places them on (`sharding.typed_mesh`), each device's rows its own
+    launch, where its launch flattened the batch and the split sequence of the operands whole (row 17924);
+    bitwise XLA's product."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
@@ -690,7 +690,7 @@ def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_ro
     gate, up = (jnp.asarray(rng.standard_normal((2, 16, 256)), jnp.bfloat16) for _ in range(2))
     want = gated_product("swiglu", implementation="xla")(gate, up)
     split = NamedSharding(mesh, PartitionSpec(None, "data", None))
-    with generation.assumed("sm90"), tuning.seen() as seen:
+    with generation.assumed("sm90", interpreted=True), tuning.seen() as seen:
         if packed:
             pair = jax.device_put(jnp.stack([gate, up], axis=-2), NamedSharding(
                 mesh, PartitionSpec(None, "data", None, None)))
