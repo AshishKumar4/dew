@@ -360,10 +360,13 @@ def test_a_biased_projection_traced_within_a_block_reading_its_bindings_binds_it
 
 def test_a_region_written_within_one_weighing_is_the_one_written_within_another():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
-    H100), traced within each of two separate weighings (`grouped_matmul.weighed_facts`), replays the same
-    pricing facts and emits the same rewritten program in both (row 17965)."""
+    H100), traced within each of two separate weighings (`grouped_matmul.weighed_facts`), traces once: the
+    second weighing reuses the first weighing's region bodies without re-tracing them (whereas a binding
+    weighing traces fresh bodies), replays the same pricing facts, and emits the same rewritten program in
+    both (rows 17965, 17977)."""
     from dew.algebra import terms
     from dew.nn.kernels import grouped_matmul
+    from dew.nn.programs import called
 
     operands = _chained_types(1408)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
@@ -371,6 +374,14 @@ def test_a_region_written_within_one_weighing_is_the_one_written_within_another(
             first_closed = jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
         with grouped_matmul.weighed_facts() as second:
             second_closed = jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+        with grouped_matmul.weighed():
+            fresh_closed = jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    first_bodies = [body for eqn in first_closed.jaxpr.eqns if (body := called(eqn)) is not None]
+    second_bodies = [body for eqn in second_closed.jaxpr.eqns if (body := called(eqn)) is not None]
+    fresh_bodies = [body for eqn in fresh_closed.jaxpr.eqns if (body := called(eqn)) is not None]
+    assert first_bodies and len(first_bodies) == len(second_bodies) == len(fresh_bodies)
+    assert all(a is b for a, b in zip(first_bodies, second_bodies, strict=True))
+    assert all(a is not b for a, b in zip(first_bodies, fresh_bodies, strict=True))
     assert first and first == second, (first, second)
     assert terms.jaxpr_digest(first_closed.jaxpr, in_process=True) == terms.jaxpr_digest(
         second_closed.jaxpr, in_process=True)

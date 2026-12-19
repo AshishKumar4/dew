@@ -443,16 +443,15 @@ def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(
     assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
 
 
-@pytest.mark.parametrize("widths", [(320, 4), (256, 128)],
+@pytest.mark.parametrize(("widths", "beside"), [((320, 4), False), ((256, 128), True)],
                          ids=["a site's rank and its inject", "whole tiles"])
-def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widths):
+def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widths, beside):
     """A gated residual site's projections of 32,768 rows of 8,192 on a compile-only B300
     (`joined.concatenated_dense`: a site's 320-wide rank beside its 4-wide inject, and two whole-tile
-    widths), lowered and compiled end to end with gradients: both projections share one forward product
-    launch covering `sum(widths)` (either one side-by-side `beside` launch or one concatenated launch —
-    never zero launches or two independent products), one shared input-gradient launch, one shared
-    kernel-gradient launch, split outputs of the declared shapes, and zero register spills (rows 17769,
-    17970)."""
+    widths), lowered and compiled end to end with gradients: side by side where `gemm_route.beside_pays`
+    prices no slower (whole tiles), else one concatenated launch (`(320, 4)`), with one shared forward
+    launch covering `sum(widths)`, one shared input-gradient launch, one shared kernel-gradient launch,
+    split outputs of the declared shapes, and zero register spills (rows 17769, 17970, 17978)."""
     from kernel_compile import compiling_for
 
     from dew.nn.kernels import grouped_matmul, tuning
@@ -480,6 +479,7 @@ def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widt
     assert len(input_grads) == 1, [type(obs.op).__name__ for obs in launches]
     fwd_args = forwards[0].arguments.arguments
     fwd_beside = fwd_args.get("beside") or ()
+    assert bool(fwd_beside) is beside, (widths, beside, fwd_beside)
     fwd_width = fwd_args["kernel"].shape[-1] + sum(each.shape[-1] for each in fwd_beside)
     assert fwd_width == sum(widths), (fwd_width, widths, fwd_beside)
     calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
