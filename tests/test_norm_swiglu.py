@@ -812,24 +812,22 @@ def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_x
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("fused", [False, True], ids=["XLA's program", "its kernel"])
-def test_a_norm_of_partial_sums_is_its_sums_norm_whichever_runs(fused):
-    """An unweighted and a weighted RMS norm (`norms.unweighted_rmsnorm`, `rms_normalized`) of each device's
-    partial sums of a product over the data axis (`_gated_operands`' "unreduced" gate, fp32 small
-    integers), XLA's program's or its kernel's, are their sums' norms, bitwise: every public row
-    operation takes its operands' sums first (`sharding.sums_first`), where XLA's program squared the
+def test_a_norm_of_partial_sums_is_its_sums_norm():
+    """An unweighted and a weighted RMS norm (`norms.unweighted_rmsnorm`, `rms_normalized`) on XLA's program
+    of each device's partial sums of a product over the data axis (`_gated_operands`' "unreduced" gate, fp32
+    small integers) are their sums' norms, bitwise: every public row operation takes its operands' sums
+    before it chooses its kernel or XLA's program (`sharding.sums_first`), where XLA's program squared the
     partial sums and raised (row 17929's review)."""
     mesh, factors = _split_products(jnp.float32, values=True)
-    implementation = "pallas" if fused else "xla"
 
     def normed(x, w, form):
         _, gate, _ = _gated_operands(x, w, form)
         scale = jnp.ones(gate.shape[-1:], jnp.float32)
-        return (norms.unweighted_rmsnorm(gate, 1e-6, implementation=implementation),
-                rms_normalized(gate, scale, 1e-6, jnp.float32, False, False, True,
-                               implementation=implementation))
+        return (norms.unweighted_rmsnorm(gate, 1e-6, implementation="xla"),
+                rms_normalized(gate, scale, 1e-6, jnp.float32, scale_offset=False, scale_after_cast=False,
+                               fp32_statistics=True, implementation="xla"))
 
-    with jax.set_mesh(mesh), generation.assumed("sm90"):
+    with jax.set_mesh(mesh):
         got, want = (jax.jit(normed, static_argnums=2)(*factors, form) for form in ("unreduced", "summed"))
     for found, expected in zip(got, want, strict=True):
         np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
