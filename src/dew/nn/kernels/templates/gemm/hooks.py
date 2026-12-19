@@ -702,6 +702,29 @@ def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -
         return tuning.once_a_call(hooks.epilogue, key, live)
 
 
+def held_entries(hooks: Hooks, family, tile, dtypes: tuple, target, registers: Callable) -> int:
+    """The most registers a consumer thread holds at once of its epilogue's sides held whole along a leading
+    axis (`axes.WHOLE_AXIS`): its traced chunk's (`traced_epilogue`) entries, each read where its program
+    first uses it (`mosaic_gpu._StagedSides.called`, `programs.on_first_read`) and held to its last use
+    (`programs.held_bytes`' delayed reads), `registers(entry, axes)` a thread each (on its entries' `axes`);
+    none without such a side. A packed shift's 64 row weights, each read for its first source and held
+    for the next three, spilled 2.3 KiB a thread past a model of one entry a side."""
+    from dew.nn.kernels.templates import axes
+
+    if not any(axes.is_whole(axis) for side_axes in hooks.epilogue_axes for axis in side_axes):
+        return 0
+    traced = traced_epilogue(hooks, family, tile, dtypes, target)
+    inputs = iter(traced.jaxpr.invars[hooks.accumulators:])
+    weights = {}
+    for side, side_axes in zip(traced.arguments[hooks.accumulators:], hooks.epilogue_axes, strict=True):
+        for entry in jax.tree.leaves(side):
+            var = next(inputs)
+            if isinstance(side, tuple):
+                weights[var] = registers(entry, axes.entry_axes(side_axes))
+    return held_bytes(traced.jaxpr, traced.jaxpr.eqns, delayed=tuple(weights),
+                      weight=lambda var: weights.get(var, 0))
+
+
 def _wide_bits(tiles: tuple[tuple[int, int, jnp.dtype], ...]) -> int:
     """The bits of `tiles` (`(rows, columns, dtype)` each) in floats of 32 bits or wider."""
     return sum(rows * columns * jax.dtypes.itemsize_bits(dtype) for rows, columns, dtype in tiles
