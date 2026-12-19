@@ -1262,3 +1262,67 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
         [sys.executable, "-m", "_rime_store", "limit", "extra"],
         capture_output=True, text=True, check=False, env=env,
     ).returncode != 0
+
+
+def test_python_constructors_and_typed_builder_bind_directly_to_native_schema_ids():
+    """Rows 17850 & 17865: Python `AlgebraNode` constructors bind directly to native Rust `CtorId`s
+    (carrying `node.ctor_id` with exact `ref_of` resolution and rejecting unknown ops without spelling
+    reconstruction), and `TypedJobBuilder` / `decode_checked_dag` derive every scalar, vector, ctor, seed,
+    and DAG discriminant from `_rime.algebra_schema_ids()` and round-trip through a live native session."""
+    from dew._rime import algebra as rime_algebra
+
+    schema = _rime.algebra_schema_ids()
+    assert {"ctors", "ctor_sorts", "funcs", "rels", "node_tags", "seed_tags", "dag_tags"} <= set(schema)
+    ctors = schema["ctors"]
+    node_tags = schema["node_tags"]
+    seed_tags = schema["seed_tags"]
+
+    # Every bound constructor on Term, Token, Affine, Chunk carries its exact native CtorId and sort.
+    samples = [
+        (Term.leaf, Term.leaf(0)),
+        (Term.bundle, Term.bundle((Term.leaf(0),))),
+        (Term.reduce, Term.leaf(0).reduce("add", (1,), 0)),
+        (Token.state, Token.state()),
+        (Affine.readout, Affine.readout(Token.state(), Token.zero())),
+        (Chunk.entering, Chunk.entering()),
+    ]
+    for ctor_fn, node in samples:
+        op = rime_algebra.ref_of(ctor_fn)
+        assert op == node.op and node.ctor_id == ctors[op], (op, node)
+        assert schema["ctor_sorts"][op] == type(node).__name__
+
+    with pytest.raises(KeyError):
+        Term("TermNonexistent", ())
+    with pytest.raises(TypeError):
+        Term("TokenState", ())
+    with pytest.raises(KeyError):
+        decode_checked_dag({"root": 0, "nodes": [(schema["dag_tags"]["Ctor"], "TermTypo", [])]})
+
+    # Live TypedJobBuilder -> RimeNativeSession round-trip using schema-derived node & seed tags,
+    # preserving NumPy integer vector elements and rejecting malformed vectors/bundles.
+    tb = TypedJobBuilder()
+    leaf = Term.leaf(0)
+    red = leaf.reduce("add", (0, 1), 0)
+    bundle = Term.bundle((red,))
+    tb.bind(bundle)
+    tb.emit_set("walked", (red,), 1)
+    tb.emit_set("shape", (leaf,), (np.int64(16), 32))
+    tb.emit_relation("local", red)
+    tb.emit_union(leaf, leaf)
+    with pytest.raises(TypeError):
+        tb.bind(Term("TermBundle", ((0, 1),)))
+    with pytest.raises(TypeError):
+        tb.emit_set("shape", (leaf,), (0, "bad"))
+    nodes, seeds, _ = tb.build()
+    assert (node_tags["IntVec"], [16, 32]) in nodes, nodes
+    emitted_node_tags = {entry[0] for entry in nodes}
+    assert {node_tags["Int"], node_tags["Str"], node_tags["IntVec"], node_tags["TermVec"],
+            node_tags["Ctor"]} <= emitted_node_tags, emitted_node_tags
+    emitted_seed_tags = {entry[0] for entry in seeds}
+    assert {seed_tags["Set"], seed_tags["Fact"], seed_tags["Union"]} == emitted_seed_tags
+    with _rime.RimeNativeSession() as sess:
+        sess.ingest_delta(nodes, seeds, [])
+        assert sess.node_count() > 0
+        assert sess.check_rel(rel_id("local"), [tb.handle_of(red)]) is True
+        assert sess.lookup_i64(func_id("walked"), [tb.handle_of(red)]) == 1
+        assert sess.lookup_i64_vec(func_id("shape"), [tb.handle_of(leaf)]) == [16, 32]
