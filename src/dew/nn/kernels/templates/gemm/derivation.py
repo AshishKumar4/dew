@@ -355,8 +355,9 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     Hopper forward's matrix or kernel gradient's cotangent in parts, `allocations.column_parts`), the widths
     its family stages at a narrower step besides (`Family.staged_column_unit`): a GH200's input gradient into
     2,560 columns at 160, two 64 x 160 accumulators a consumer and 256 rows a tile. A width an odd number of
-    the widest swizzle's rows, the half swizzle's widths besides: every width the widest swizzle divides it
-    by is an odd number of its rows, so its widest-swizzle tiles are one swizzle's width at most where a
+    the widest swizzle's rows, the widths its family stages narrower besides (`Family.staged_column_unit`:
+    a TMA ring's half swizzle, a register-operand family's own unit): every width the widest swizzle divides
+    it by is an odd number of its rows, so its widest-swizzle tiles are one swizzle's width at most where a
     half swizzle's are wider (gpt-oss's 2880, 45 of them: an A100's grouped forward at 64 x 160 ran faster
     than at 64 x 192 or 128 x 96; a B300's kernel gradient into 320 columns priced 221 us at 128 x 64 and
     146.5 at 128 x 160, its last read-out chunk ragged, `stores.column_spans`, row 17930). `halved`, the
@@ -369,7 +370,6 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     widest = min(width, family.widest_product or width)
     unit = family.column_unit(dtype)
     swizzled = math.lcm(unit, swizzling.SWIZZLE_BYTES // jnp.dtype(dtype).itemsize)
-    half = math.lcm(unit, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2))
     if halved:  # the half swizzle's own rows, below the family's column unit where that is the whole's
         step = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2)
         return [block_n for block_n in range(min(widest, swizzled - 1) // step * step, 0, -step)
@@ -382,7 +382,7 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     # 256 fill tensor memory before its scale rings (64 a CTA of an MXFP8 matrix's rows), which one turn
     # holds (`_turned`).
     scaled_pair = family.pairs_product and jnp.dtype(dtype) in family.block_formats
-    narrower = family.staged_column_unit(dtype) if staged or scaled_pair else half if odd else swizzled
+    narrower = family.staged_column_unit(dtype) if staged or scaled_pair or odd else swizzled
     if narrower < swizzled:
         columns = sorted({*columns, *(block_n for block_n in range(widest - widest % narrower, 0, -narrower)
                                       if width % block_n == 0)}, reverse=True)
