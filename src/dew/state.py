@@ -383,6 +383,10 @@ class TrainState:
     They are derived from `variables`, so no checkpoint holds them and a
     restored state starts without them.
     """
+    checkpoint_training: str | None = struct.field(pytree_node=False, default=None,
+                                                   metadata={'checkpointed': False})
+    """Canonical JSON of the admitted checkpoint's `training` record when `Objective.resumed` departed from
+    the trainer's `stated_objective`; `None` for fresh or unchanged states."""
 
     @property
     def averaged(self) -> Variables:

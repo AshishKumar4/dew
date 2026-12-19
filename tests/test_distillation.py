@@ -753,29 +753,237 @@ def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_ste
         return Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), advanced=advanced,
                        checkpoints=Checkpoints(str(tmp_path / directory)))
 
+    import shutil
+
     tokens = {TEXT_KEY: jax.random.randint(jax.random.key(1), (jax.device_count(), 9), 1, 256, jnp.int32)}
     with monkeypatch.context() as patched:
         if not named:
             patched.setattr(PhasePasses, "training_record", unnamed)
         trainer("run").fit(fixed(tokens), steps=1, checkpoint_every=1, log_every=100)
+    shutil.copytree(tmp_path / "run", tmp_path / "legacy_step1")
     resumed = trainer("run").fit(fixed(tokens), steps=2, resume="require", checkpoint_every=1, log_every=100)
     trainer("new").fit(fixed(tokens), steps=1, checkpoint_every=1, log_every=100)
     recorded = [Checkpoints(str(tmp_path / directory)).training(step)["teacher_recipe"]
                 for directory, step in (("run", 2), ("new", 1))]
     assert int(resumed.step) == 2 and [entry is None for entry in recorded] == [named, True], recorded
     # A trainer placing the step, then placed afresh with no checkpoint, binds the objective it was handed
-    # again, its teacher in no recipe (its review: a placement kept the step's).
+    # again, its teacher in no recipe, while carrying the resumed objective with each state's lineage so
+    # compiling either state after both placements (and after stepping) uses its own teacher recipe.
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import _element, hlo_module
     from dew.training.distributed import under_numerics
 
     placing = trainer("run")
-    placed = []
+    placed, states = [], []
     for checkpoints in (placing.checkpoints, None):
         placing.checkpoints = checkpoints
-        placing.place()
+        state, _, _ = placing.place()
+        states.append(state)
         # Its record as the run's own numerics state it, which a step records under.
         with under_numerics(placing.numerics):
             placed.append(placing.phase_passes.training_record(placing.objective)["teacher_recipe"] is None)
     assert placed == [named, True], placed
+
+    def fp8_ops(compiled_exe) -> int:
+        module = hlo_module(compiled_exe)
+        assert module is not None
+        return sum(1 for inst in hlo.instructions(module) if _element(inst.proto.shape) == "f8e4m3fn")
+
+    step_resumed = placing.compile(states[0], tokens)
+    resumed_fp8 = fp8_ops(placing.executable)
+    placing.compile(states[1], tokens)
+    fresh_fp8 = fp8_ops(placing.executable)
+    next_resumed = step_resumed(states[0], tokens)[0]
+    placing.compile(next_resumed, tokens)
+    stepped_fp8 = fp8_ops(placing.executable)
+    assert fresh_fp8 > 0 and stepped_fp8 == resumed_fp8, (resumed_fp8, fresh_fp8, stepped_fp8)
+    assert (resumed_fp8 == fresh_fp8) if named else (resumed_fp8 > fresh_fp8), (
+        named, resumed_fp8, fresh_fp8)
+    _check_handoff_and_ahead(tmp_path, objective, FP8, next_resumed, states[1], tokens, fp8_ops,
+                             resumed_fp8, fresh_fp8, unnamed, named=named)
+
+
+def _check_handoff_and_ahead(tmp_path, objective, numerics, resumed_state, fresh_state, tokens, fp8_ops,
+                             resumed_fp8: int, fresh_fp8: int, unnamed, *, named: bool) -> None:
+    """Verify cross-trainer state handoff (`compile` and `fit(state=...)`), direct step-1 compiled reuse on
+    explicit step 2 across the legacy->explicit record transition, and deterministic compile-ahead save/load
+    reuse (`program` and unpickled `(in_tree, out_tree)`) across that transition."""
+    from model_support import memory_limited_to
+
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.training import MeshSpec
+    from dew.training.ahead import AheadOfTime, compile_ahead
+
+    receiver = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0),
+                       advanced=TrainerAdvanced(numerics=numerics))
+    receiver.compile(resumed_state, tokens)
+    assert fp8_ops(receiver.executable) == resumed_fp8
+    receiver.compile(fresh_state, tokens)
+    assert fp8_ops(receiver.executable) == fresh_fp8
+    expected_provenance = resumed_state.checkpoint_training
+    handed = receiver.fit(fixed(tokens), steps=int(resumed_state.step) + 1, state=resumed_state,
+                          log_every=100)
+    assert fp8_ops(receiver.executable) == resumed_fp8
+    assert handed.checkpoint_training == expected_provenance
+
+    def cpu_trainer(directory: str) -> Trainer:
+        return Trainer(objective, optax.sgd(0.1), key=jax.random.key(0),
+                       advanced=TrainerAdvanced(numerics=numerics),
+                       checkpoints=Checkpoints(str(tmp_path / directory)))
+
+    step1_trainer = cpu_trainer("legacy_step1")
+    step1_state, _, _ = step1_trainer.place()
+    step2_a, _, _ = cpu_trainer("run").place()
+    step2_b, _, _ = cpu_trainer("run").place()
+    assert step1_state.checkpoint_training == step2_a.checkpoint_training == handed.checkpoint_training
+    assert jax.tree_util.tree_structure(step1_state) == jax.tree_util.tree_structure(step2_a)
+    step1_compiled = step1_trainer.compile(step1_state, tokens)
+    out_from_step1, loss_from_step1, *_ = step1_compiled(step2_a, tokens)
+    direct_step2 = cpu_trainer("run").compile(step2_b, tokens)
+    out_from_direct, direct_loss, *_ = direct_step2(step2_b, tokens)
+    assert int(out_from_step1.step) == int(out_from_direct.step)
+    np.testing.assert_array_equal(np.asarray(loss_from_step1), np.asarray(direct_loss))
+
+    one_row = {TEXT_KEY: tokens[TEXT_KEY][:1]}
+
+    def aot_trainer(directory: str | None) -> Trainer:
+        mesh = MeshSpec().build(compile_only_gpus("sm90", 1, memory_limited_to(2**36)))
+        checkpoints = Checkpoints(str(tmp_path / directory)) if directory is not None else None
+        return Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=mesh,
+                       advanced=TrainerAdvanced(numerics=numerics), checkpoints=checkpoints)
+
+    ahead_path = tmp_path / "resumed.dew-aot"
+    reused = aot_trainer("legacy_step1")
+    compile_ahead(reused, one_row).save(ahead_path)
+    reloaded = AheadOfTime.load(ahead_path)
+    rebuilt_step2 = compile_ahead(aot_trainer("run"), one_row)
+    assert reloaded.program == rebuilt_step2.program
+    assert reloaded.executable.trees == rebuilt_step2.executable.trees
+    # Reusing the same trainer after a legacy AOT build must clear provenance for a fresh AOT build.
+    reused.checkpoints = None
+    fresh_reused = compile_ahead(reused, one_row)
+    fresh_clean = compile_ahead(aot_trainer(None), one_row)
+    assert fresh_reused.program == fresh_clean.program
+    assert fresh_reused.executable.trees == fresh_clean.executable.trees
+    if not named:
+        assert reloaded.program != fresh_clean.program
+        _check_looped_resumed_ahead(tmp_path, numerics, tokens, one_row, unnamed)
+        _check_custom_resumed_handoff(tmp_path)
+
+
+def _check_custom_resumed_handoff(tmp_path) -> None:
+    """A `DistillationObjective` subclass overriding `Objective.resumed` keeps the full saved training
+    record on both the producing trainer and a cold receiving trainer (unchanged settings, checkpoint-level
+    `numerics`, and private checkpoint keys) and never coalesces distinct resumed bindings in one trainer."""
+    import copy
+    import dataclasses
+
+    from dew.objectives.base import Ratio
+    from dew.training.phase_passes import PhasePasses
+
+    class CustomResumedDistillation(DistillationObjective):
+        def __init__(self, student, teacher, *, marker: int = 7, mode: str = "default"):
+            super().__init__(student, teacher)
+            self.marker = marker
+            self.mode = mode
+            self._resumed_scale = 1.0
+
+        def resumed(self, training):
+            base = super().resumed(training)
+            if not isinstance(training, dict) or training.get("mode") != "legacy":
+                return base
+            if training.get("marker") != self.marker:
+                raise KeyError(f"missing unchanged marker={self.marker}: {training!r}")
+            if not isinstance(training.get("numerics"), dict):
+                raise KeyError(f"missing checkpoint numerics: {training!r}")
+            scale = training.get("custom_scale")
+            if not isinstance(scale, int | float):
+                raise KeyError(f"missing checkpoint custom_scale: {training!r}")
+            variant = copy.copy(base)
+            variant.mode = "legacy"
+            variant._resumed_scale = float(scale)
+            return variant
+
+        def loss(self, variables, batch, step):
+            stats, aux = super().loss(variables, batch, step)
+            assert isinstance(stats, Ratio)
+            return dataclasses.replace(stats, total=stats.total * self._resumed_scale), aux
+
+    tiny = CausalTransformer(vocab_size=32, emb_features=16, num_layers=1, num_heads=1, mlp_features=32,
+                             max_seq_len=16, dtype=jnp.float32)
+    obj = CustomResumedDistillation(LMObjective(tiny, 8, ema_decay=None),
+                                    LMObjective(tiny.clone(), 8, ema_decay=None))
+    batch = {TEXT_KEY: jax.random.randint(jax.random.key(3), (jax.device_count(), 9), 1, 32, jnp.int32)}
+    written = PhasePasses.training_record
+    states = {}
+    for label, scale in (("a", 2.0), ("b", 4.0)):
+        directory = tmp_path / f"custom_{label}"
+        with pytest.MonkeyPatch.context() as patched:
+            def legacy(self, objective, *, _scale=scale, **trained):
+                return {**written(self, objective, **trained), "mode": "legacy", "custom_scale": _scale}
+
+            patched.setattr(PhasePasses, "training_record", legacy)
+            Trainer(obj, optax.sgd(0.0), key=jax.random.key(0),
+                    checkpoints=Checkpoints(str(directory))).fit(fixed(batch), steps=1, checkpoint_every=1,
+                                                                 log_every=100)
+        states[label], _, _ = Trainer(obj, optax.sgd(0.0), key=jax.random.key(0),
+                                      checkpoints=Checkpoints(str(directory))).place()
+    receiver = Trainer(obj, optax.sgd(0.0), key=jax.random.key(0))
+    fresh_state, _, _ = receiver.place()
+    assert states["a"].checkpoint_training != states["b"].checkpoint_training
+    fresh_loss = float(receiver.compile(fresh_state, batch)(fresh_state, batch)[1])
+    loss_a = float(receiver.compile(states["a"], batch)(states["a"], batch)[1])
+    loss_b = float(receiver.compile(states["b"], batch)(states["b"], batch)[1])
+    assert loss_a == 2.0 * fresh_loss and loss_b == 4.0 * fresh_loss, (fresh_loss, loss_a, loss_b)
+
+
+def _check_looped_resumed_ahead(tmp_path, numerics, tokens, one_row, unnamed) -> None:
+    """A legacy resumed looped distillation AOT build preserves fixed `phase_passes` alongside its admitted
+    teacher recipe and reuses the same canonical program across legacy->explicit saves and phases."""
+    import shutil
+
+    from model_support import memory_limited_to
+
+    from dew.batch import PHASE, Phase
+    from dew.nn.backbones.looping import Loop
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.training import MeshSpec
+    from dew.training.ahead import compile_ahead
+    from dew.training.phase_passes import PhasePasses
+
+    looped = CausalTransformer(vocab_size=256, emb_features=128, num_layers=1, num_heads=2, mlp_features=256,
+                               max_seq_len=16, dtype=jnp.bfloat16, loop=Loop(2, step_norm=False))
+    loop_obj = DistillationObjective(LMObjective(looped, 8, ema_decay=None),
+                                     LMObjective(looped.clone(), 8, ema_decay=None))
+    loop_dir = tmp_path / "looped_run"
+    phase_one = {**tokens, PHASE: Phase(1)}
+    phased = Loader(replayed(lambda _partition: itertools.chain((tokens,), itertools.repeat(phase_one))),
+                    None, batch=tokens[TEXT_KEY].shape[0], records=None)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(PhasePasses, "training_record", unnamed)
+        Trainer(loop_obj, optax.sgd(0.1), key=jax.random.key(0),
+                advanced=TrainerAdvanced(numerics=numerics, phase_passes=(1, 2)),
+                checkpoints=Checkpoints(str(loop_dir))).fit(
+            phased, steps=1, checkpoint_every=1, log_every=100)
+    shutil.copytree(loop_dir, tmp_path / "looped_step1")
+    Trainer(loop_obj, optax.sgd(0.1), key=jax.random.key(0),
+            advanced=TrainerAdvanced(numerics=numerics, phase_passes=(1, 2)),
+            checkpoints=Checkpoints(str(loop_dir))).fit(phased, steps=2, resume="require", checkpoint_every=1,
+                                                        log_every=100)
+
+    def looped_aot(directory):
+        mesh = MeshSpec().build(compile_only_gpus("sm90", 1, memory_limited_to(2**36)))
+        return Trainer(loop_obj, optax.sgd(0.1), key=jax.random.key(0), mesh=mesh,
+                       advanced=TrainerAdvanced(numerics=numerics, phase_passes=(1, 2)),
+                       checkpoints=Checkpoints(str(directory)))
+
+    aot_step1 = compile_ahead(looped_aot(tmp_path / "looped_step1"), one_row)
+    aot_one = compile_ahead(looped_aot(loop_dir), one_row)
+    aot_two = compile_ahead(looped_aot(loop_dir), {**one_row, PHASE: Phase(1)})
+    assert aot_step1.program == aot_one.program and aot_step1.executable.trees == aot_one.executable.trees
+    assert aot_one.program != aot_two.program
+    assert aot_one.flops is not None and aot_two.flops is not None
+    assert aot_one.flops.model < aot_two.flops.model
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():
