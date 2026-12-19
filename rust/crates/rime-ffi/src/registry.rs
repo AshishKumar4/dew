@@ -350,29 +350,38 @@ fn persist_schedule_ref_in(
 
 /// Writes `schedule_key`'s ref to `image_digest` durably into `activation`'s location, holding
 /// `REF_COMMITS`: the active activation's count for the key is withdrawn first, and counted again
-/// once the write completes, in `activation` if it is still the active one. A write that fails,
-/// even after its rename made the ref visible, leaves the key uncounted.
+/// once the write completes, in `activation` if it is still the active one. Any failed write drops
+/// the in-memory mapping unconditionally under `REF_COMMITS` so the next lookup resolves and
+/// verifies read-only from disk (yielding D1 if unchanged, D2 if renamed, or a third publisher's
+/// D3 committed before or after the error returned) rather than writing a stale mapping over disk.
 fn commit_schedule_ref_in(
     activation: &Activation,
     schedule_key: &[u8; 32],
     image_digest: &[u8; 32],
 ) -> Result<(), FfiError> {
     withdraw_schedule_ref_backing(schedule_key);
-    #[cfg(test)]
-    if FAIL_BEFORE_REF_WRITE.with(|fail| fail.replace(false)) {
-        return Err(FfiError::CachePersist(
-            "injected failure before the ref's rename".into(),
-        ));
-    }
-    persist_schedule_ref_in(schedule_key, image_digest, &activation.loc)?;
-    #[cfg(test)]
-    if FAIL_AFTER_REF_WRITE.with(|fail| fail.replace(false)) {
-        if let Some(hook) = AFTER_FAILED_REF_WRITE.with(RefCell::take) {
-            hook();
+    let write_result = (|| -> Result<(), FfiError> {
+        #[cfg(test)]
+        if FAIL_BEFORE_REF_WRITE.with(|fail| fail.replace(false)) {
+            return Err(FfiError::CachePersist(
+                "injected failure before the ref's rename".into(),
+            ));
         }
-        return Err(FfiError::CachePersist(
-            "injected failure after the ref's rename".into(),
-        ));
+        persist_schedule_ref_in(schedule_key, image_digest, &activation.loc)?;
+        #[cfg(test)]
+        if FAIL_AFTER_REF_WRITE.with(|fail| fail.replace(false)) {
+            if let Some(hook) = AFTER_FAILED_REF_WRITE.with(RefCell::take) {
+                hook();
+            }
+            return Err(FfiError::CachePersist(
+                "injected failure after the ref's rename".into(),
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        unmap_schedule_ref(schedule_key);
+        return Err(err);
     }
     mark_schedule_ref_backed(activation, *schedule_key, *image_digest);
     Ok(())
@@ -383,25 +392,6 @@ fn unmap_schedule_ref(schedule_key: &[u8; 32]) {
         .write()
         .expect("schedule ref table lock poisoned")
         .remove(schedule_key);
-}
-
-/// Reconciles the process's in-memory schedule-ref mapping after a failed `commit_schedule_ref_in`
-/// under `REF_COMMITS`.
-///
-/// Never guesses whether disk holds our own attempted digest versus another publisher's newer
-/// digest: whenever disk holds any digest different from this process's current warm mapping (or
-/// is unreadable), drop the warm mapping so the next lookup resolves and verifies directly from
-/// disk rather than overwriting a newer visible ref back to a stale digest.
-fn reconcile_failed_schedule_ref_commit(
-    loc: &PersistentCacheLocation,
-    schedule_key: &[u8; 32],
-) {
-    let current = mapped_digest(schedule_key);
-    match read_schedule_ref_in(loc, schedule_key) {
-        Ok(Some(visible)) if current == Some(visible) => {}
-        Ok(Some(_)) | Err(_) => unmap_schedule_ref(schedule_key),
-        Ok(None) => {}
-    }
 }
 
 /// Whether `fname` beneath `loc` is a regular file holding exactly `expected`, read only.
@@ -472,11 +462,8 @@ pub fn install_schedule_ref(
         hook();
     }
     let _commit = ref_commit();
-    if let Some(ref activation) = activation
-        && let Err(err) = commit_schedule_ref_in(activation, schedule_key, image_digest)
-    {
-        reconcile_failed_schedule_ref_commit(&activation.loc, schedule_key);
-        return Err(err);
+    if let Some(ref activation) = activation {
+        commit_schedule_ref_in(activation, schedule_key, image_digest)?;
     }
     map_schedule_ref(*schedule_key, *image_digest);
     Ok(())
@@ -1739,7 +1726,7 @@ mod tests {
 
         let loc = persistent_location().expect("active persistent location");
 
-        // 1. Pre-rename failure: disk still holds D1, so cold and warm must both keep D1.
+        // 1a. Pre-rename failure with disk unchanged: next lookup resolves D1 read-only.
         FAIL_BEFORE_REF_WRITE.with(|fail| fail.set(true));
         assert!(install_schedule_ref(&sched, &d2).is_err());
         assert_eq!(
@@ -1751,9 +1738,36 @@ mod tests {
         assert_eq!(resolved(&sched), d1);
         assert_eq!(PERSIST_BLOB_CALLS.load(Ordering::Relaxed), writes_before);
 
+        // 1b. Pre-rename failure followed by external D3 publication *between* the failed
+        //     install's return and A's first lookup: A must resolve D3 read-only with zero
+        //     persistence calls and leave D3 intact on disk.
+        let d3_entry = image_of(&cubin, 0x33, "rime_failed_kern");
+        let d3 = d3_entry.record.image_digest;
+        FAIL_BEFORE_REF_WRITE.with(|fail| fail.set(true));
+        assert!(install_schedule_ref(&sched, &d2).is_err());
+        persist_entry_in(&d3_entry, &loc).unwrap();
+        persist_schedule_ref_in(&sched, &d3, &loc).unwrap();
+        let writes_before_1b = PERSIST_BLOB_CALLS.load(Ordering::Relaxed);
+        assert_eq!(
+            resolved(&sched),
+            d3,
+            "lookup after pre-rename failure must resolve external D3 published before lookup"
+        );
+        assert_eq!(
+            PERSIST_BLOB_CALLS.load(Ordering::Relaxed),
+            writes_before_1b,
+            "lookup after pre-rename failure must perform zero persistence calls"
+        );
+        assert_eq!(
+            read_schedule_ref_in(&loc, &sched).unwrap(),
+            Some(d3),
+            "disk ref must remain D3 after lookup"
+        );
+
         // 2. Post-rename failure (e.g. failed dir sync after renaming D2 over D1): check cold
         //    view FIRST (D2 is visible on disk), then verify warm lookup reconciles to D2 without
         //    overwriting D2 back to D1, and a fresh cold lookup still sees D2.
+        install_schedule_ref(&sched, &d1).unwrap();
         FAIL_AFTER_REF_WRITE.with(|fail| fail.set(true));
         assert!(install_schedule_ref(&sched, &d2).is_err());
         assert_eq!(
@@ -1772,16 +1786,15 @@ mod tests {
         clear();
         assert_eq!(resolved(&sched), d2);
 
-        // 3. Cross-process third-digest race: warm holds D1, attempts D2 which fails after rename,
-        //    and another publisher commits D3 into the shared cache before this process rereads
-        //    the slot. Warm lookup must load verified D3 without overwriting D3 back to D1.
-        let d3_entry = image_of(&cubin, 0x33, "rime_failed_kern");
-        let d3 = d3_entry.record.image_digest;
+        // 3. Cross-process third-digest race during post-rename failure: warm holds D1, attempts
+        //    D2 which fails after rename while another publisher commits D3. Warm lookup must load
+        //    verified D3 without overwriting D3 back to D1.
         install_schedule_ref(&sched, &d1).unwrap();
         let loc_for_ext = loc.clone();
+        let d3_for_ext = d3_entry.clone();
         AFTER_FAILED_REF_WRITE.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
-                persist_entry_in(&d3_entry, &loc_for_ext).unwrap();
+                persist_entry_in(&d3_for_ext, &loc_for_ext).unwrap();
                 persist_schedule_ref_in(&sched, &d3, &loc_for_ext).unwrap();
             }));
         });
@@ -1806,8 +1819,26 @@ mod tests {
         clear();
         assert_eq!(resolved(&sched), d3);
 
+        // 4. Write-through lookup failure gets identical centralized recovery: switch to a second
+        //    root where lookup write-through fails before rename, external publisher commits D3
+        //    there, and the next lookup resolves D3 read-only with zero persistence calls.
+        let dir_b = std::env::temp_dir().join(format!("rime_cache_failed_wt_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir_b);
+        install_schedule_ref(&sched, &d1).unwrap();
+        set_persistent_cache_location(Some(dir_b.clone()), Some(PathBuf::from("rime_images")));
+        let loc_b = persistent_location().expect("active persistent location B");
+        FAIL_BEFORE_REF_WRITE.with(|fail| fail.set(true));
+        assert!(lookup_schedule_ref_verified(&sched).is_err());
+        persist_entry_in(&d3_entry, &loc_b).unwrap();
+        persist_schedule_ref_in(&sched, &d3, &loc_b).unwrap();
+        let writes_before_wt = PERSIST_BLOB_CALLS.load(Ordering::Relaxed);
+        assert_eq!(resolved(&sched), d3);
+        assert_eq!(PERSIST_BLOB_CALLS.load(Ordering::Relaxed), writes_before_wt);
+        assert_eq!(read_schedule_ref_in(&loc_b, &sched).unwrap(), Some(d3));
+
         clear();
         activate(prev);
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
