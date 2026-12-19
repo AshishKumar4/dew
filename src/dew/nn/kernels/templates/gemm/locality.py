@@ -438,12 +438,14 @@ def _program(hook):
 
 def proven(rule) -> bool:
     """Whether `rule`, a hook's whole program restricted to a fragment (`RowProgram`, a dense one's
-    `DenseProgram`), computes each cell of a row and its unit of columns on its own (`RowProgram.cell`): so
-    any whole units of a tile's columns compute theirs, column-local by proof as a declared hook is
+    `DenseProgram`), computes each cell of a row and its one column on its own (`RowProgram.cell` at a unit
+    of one): so any slice of a tile's columns computes its own, column-local by proof as a declared hook is
     (`hooks.ColumnLocal`), and a launch reads its tile out a chunk at a time, each side tile's same columns
-    beside it: a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`)."""
+    beside it: a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`). A
+    unit of several columns (an output form's blocks, `quantized.Form`'s sums of three) holds no slice of
+    them alone, so no chunk of a read-out it does not divide computes them (row 17199's block sums)."""
     row = rule.row if isinstance(rule, DenseProgram) else rule
-    return isinstance(row, RowProgram) and row.cell is not None
+    return isinstance(row, RowProgram) and row.unit == 1 and row.cell is not None
 
 
 def tile_callable(hook) -> bool:
