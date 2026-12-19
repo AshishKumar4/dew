@@ -61,8 +61,10 @@ class Beside(Partition):
     def gradients(cls, cotangents: tuple, tiles: Tiles, family: mosaic.Family, *,
                   parts: tuple) -> "Beside | None":
         """Kernel gradients' cotangents side by side (`tgmm`'s `rhs` and its `beside`, each `[rows, width]`,
-        their rows and dtype one), refused as `refusal` says; None for one. Each one's gradient is an output
-        of its own, the rows read once for them all."""
+        their rows and dtype one), refused as `refusal` says (`parts`' table the cotangents', which no view
+        of them reads at); None for one. Each one's gradient is an output of its own, one launch walking
+        every cotangent's column tiles, each reading the rows as its own launch would, at their own table
+        where gathered."""
         if len(cotangents) == 1:
             return None
         first = cotangents[0]
