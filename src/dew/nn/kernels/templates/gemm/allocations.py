@@ -353,16 +353,16 @@ class SidePlan(NamedTuple):
         its price reads them (`pricing.side_awaits`): a 160-column tile staged 64 at a time 64, 64 and 32."""
         return tuple(piece_columns(start, self.staged, columns) for start in range(0, columns, self.staged))
 
+    def slots(self, slots: int) -> tuple[int, ...]:
+        """Each side's stagings: a chunked side's the tile's `slots` (`Tiles.side_slots`), another's one."""
+        return tuple(slots if chunked else 1 for chunked in self.chunked)
+
 
 def piece_columns(start, staged: int, width: int) -> int:
     """The columns of a `width`-wide tile's side tiles staged `staged` at a time a piece from column `start`
     reads: `staged`, a ragged width's last piece what is left (`stores.column_spans`, row 17930); a piece at a
     traced column a whole one (`Issuer.rolled_chunks` rolls no ragged width)."""
     return staged if not isinstance(start, int) else min(staged, width - start)
-
-    def slots(self, slots: int) -> tuple[int, ...]:
-        """Each side's stagings: a chunked side's the tile's `slots` (`Tiles.side_slots`), another's one."""
-        return tuple(slots if chunked else 1 for chunked in self.chunked)
 
 
 def side_plan(family: mosaic.Family, columns: int, read: int | None, axes_of: tuple) -> SidePlan:
