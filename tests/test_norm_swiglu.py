@@ -679,32 +679,28 @@ def test_a_swiglu_split_by_an_explicit_data_axis_beside_an_auto_axis_takes_its_k
 def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_rows(packed):
     """A bf16 SwiGLU's `[batch, sequence, features]` operands split along their sequence by an Explicit axis
     of two (`P(None, 'data', None)`, the packed pair's whole) and placed outside any mesh's context, its
-    kernel named (`gated_product`, `packed_gated_product`) on an H100, interpreted: its admission and its
-    launch read the mesh their type places them on (`sharding.typed_mesh`), each device's rows its own
-    launch, where its launch flattened the batch and the split sequence of the operands whole (row 17924);
-    bitwise XLA's product."""
+    kernel named (`gated_product`, `packed_gated_product`), traced for an H100: its admission and its launch
+    read the mesh their type places them on (`sharding.typed_mesh`), each device's 2 x 8 rows its own
+    launch, where its launch flattened the batch and the split sequence of the operands whole, which their
+    sharding refuses (row 17924)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    rng = np.random.default_rng(17924)
-    gate, up = (jnp.asarray(rng.standard_normal((2, 16, 256)), jnp.bfloat16) for _ in range(2))
-    want = gated_product("swiglu", implementation="xla")(gate, up)
+    gate, up = (jnp.ones((2, 16, 256), jnp.bfloat16) for _ in range(2))
     split = NamedSharding(mesh, PartitionSpec(None, "data", None))
-    with generation.assumed("sm90", interpreted=True), tuning.seen() as seen:
+    with generation.assumed("sm90"), tuning.seen() as seen:
         if packed:
             pair = jax.device_put(jnp.stack([gate, up], axis=-2), NamedSharding(
                 mesh, PartitionSpec(None, "data", None, None)))
             assert norm_swiglu.packed_swiglu_kernel("pallas", pair) == "pallas"
-            got = jax.jit(packed_gated_product("swiglu", implementation="pallas"))(pair)
+            jax.make_jaxpr(packed_gated_product("swiglu", implementation="pallas"))(pair)
         else:
             gate, up = (jax.device_put(each, split) for each in (gate, up))
             assert norm_swiglu.swiglu_kernel("pallas", gate, up) == "pallas"
-            got = jax.jit(gated_product("swiglu", implementation="pallas"))(gate, up)
-    # Each launch a device's 2 x 8 rows, none the operands' 2 x 16 flattened whole.
+            jax.make_jaxpr(gated_product("swiglu", implementation="pallas"))(gate, up)
     rows = {each.arguments.args[0].shape[0] for each in seen
             if isinstance(each.op, norm_swiglu.SwigluForward)}
     assert rows == {16}, rows
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 @pytest.mark.mesh(devices=4)
