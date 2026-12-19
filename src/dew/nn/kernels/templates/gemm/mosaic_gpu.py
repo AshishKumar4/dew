@@ -1204,7 +1204,7 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     slots = _staged_slots(sides) if sides else 1
 
     def chunk_copies(start, *, issued: jax.Array | bool) -> Callable[[], None]:
-        # The side tiles' copies of the chunk at column `start` into its slot, issued where `issued`; their await.
+        # The side tiles' copies of the chunk from column `start` into its slot, issued where `issued`.
         copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
                                                                          staged)},
                                     group, wg, start // staged % slots if slots > 1 else None)
