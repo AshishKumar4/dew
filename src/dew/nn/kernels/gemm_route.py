@@ -146,8 +146,10 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, g
     across them), its epilogue bound first on the call's whole logical domain as Mosaic GPU's launch binds
     it (`_bound_whole`), so a hook reading its domain (an update scaled by the gradient's width, or by its
     depth: a prologue's ranges' one) reads the call's, not a device's; `prologue`, the call's prologue, its
-    sides and their axes. None where no such split holds (the call whole, its rows or
-    tables split, another split, no mesh in context) or no cell computes the bound epilogue
+    sides and their axes. The split read from the operands' types, the Explicit axes': a mesh's Auto axes
+    the map holds manual too, every operand replicated over them (`sharding.manual_map`: a data axis beside
+    an Explicit tensor one, row 17871). None where no such split holds (the call whole, its rows or tables
+    split, another split, no mesh in context) or no cell computes the bound epilogue
     (`locality.cell_computed`: a hook needing its whole output keeps its whole-output path): the call placed
     as its operands lie (`launched_whole`)."""
     from dew.nn.kernels.templates.gemm.locality import cell_computed
@@ -156,11 +158,6 @@ def columns_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, g
     prologue, prologue_arrays, prologue_axes = prologue
     epilogue_arrays, epilogue_axes = epilogue_sides
     mesh = jax.sharding.get_abstract_mesh()
-    # Each operand placed as its type states (an Explicit mesh's): an Auto axis splits as the partitioner
-    # places, which no type reads.
-    if any(mesh.shape[axis] > 1 and axis not in mesh.manual_axes and axis not in mesh.explicit_axes
-           for axis in mesh.axis_names):
-        return None
     tables, structure = jax.tree.flatten(gather)
     head = 3 + len(prologue_arrays) + len(tables)
     columns = {1: 1, **{head + place: axes.index('columns')

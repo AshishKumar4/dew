@@ -119,6 +119,55 @@ def test_a_gated_reads_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float
                          "read_reverse", scaled=2e-6)
 
 
+def _launch_rows(reverse, operands) -> set:
+    """The rows each launch of `reverse` reads: its pallas call's first operand's leading extent, in any body
+    of its program."""
+    from jax.extend import core as jcore
+
+    def found(jaxpr):
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "pallas_call":
+                yield eqn.invars[0].aval.shape[0]
+            for inner in jcore.jaxprs_in_params(eqn.params):
+                yield from found(inner)
+
+    return set(found(jax.make_jaxpr(reverse)(*operands).jaxpr))
+
+
+@pytest.mark.parametrize("devices", [pytest.param(4, marks=pytest.mark.mesh(devices=4)),
+                                     pytest.param(2, marks=pytest.mark.mesh(devices=2))],
+                         ids=["beside an Auto axis in its mesh's context", "outside its mesh's context"])
+def test_a_gated_reads_reverse_on_a_mesh_reads_each_devices_own_rows_by_their_placement(devices):
+    """A gated read's reverse interpreted as a GPU's launch, its operands' 32 tokens split by an Explicit data
+    axis of two and no logical axes named: beside an Auto tensor axis of two in its mesh's context, or on the
+    data axis alone outside any mesh's context, each device's launch reads its own 16 rows, its map derived
+    from the operands' placement (`norm_swiglu.whole_rows`, the Auto axis holding them whole; the mesh their
+    type names, `sharding.typed_mesh`), where the Auto axis refused them and no context launched every
+    row on each device (row 17873); both cotangents within a float32 rounding of their float64 truth, each
+    placed as its operand is."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    auto = devices == 4
+    mesh = Mesh(np.asarray(jax.devices()[:devices]).reshape((2, 2) if auto else (2,)),
+                ("data", "tensor") if auto else ("data",),
+                axis_types=(AxisType.Explicit, AxisType.Auto) if auto else (AxisType.Explicit,))
+    operands = _operands((32,), 4, 256, jnp.float32, other=True)
+    placed = tuple(jax.device_put(each, NamedSharding(mesh, PartitionSpec("data"))) for each in operands)
+    reverse = functools.partial(gated_read.read_reverse, interpret=True)
+    context = jax.set_mesh(mesh) if auto else contextlib.nullcontext()
+    with generation.assumed("sm90", interpreted=True), context:
+        rows = _launch_rows(reverse, placed)
+        got = reverse(*placed)
+    assert rows == {16}, rows
+    for found in got:
+        assert isinstance(found.sharding, NamedSharding) and tuple(found.sharding.spec)[:1] == ("data",), (
+            found.sharding)
+    for found, truth in zip(got, _truth(*operands), strict=True):
+        found = np.asarray(found, np.float64)
+        assert_rows_near(found.reshape(-1, found.shape[-1]), truth.reshape(-1, truth.shape[-1]),
+                         "read_reverse", scaled=2e-6)
+
+
 def test_a_bf16_gated_reads_reverse_is_as_exact_as_xlas_reverse_of_the_read():
     """A bf16 gated read's reverse (four streams of 256 over 128 tokens, the other cotangent added),
     interpreted: each cotangent rounded once from fp32, as near its float64 truth as XLA's reverse of the

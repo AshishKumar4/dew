@@ -49,7 +49,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
 from jax.extend import core
 
-from dew.mesh import logical_spec, mesh_axes
+from dew.mesh import explicit_placement, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
@@ -380,10 +380,11 @@ def whole_rows(first, axes, whole: int) -> tuple:
     leading dimension it divides together with the axes already splitting it (the Auto ones `axes` name
     among them), else gathers (`whole_along`); each leading dimension is then split by its Explicit axes
     and, where together they divide it, its Auto ones too (row 17036: one device's rows apart from
-    another's). Refused (ValueError) where an automatic axis splits `first` that no logical `axes` or
-    Explicit placement states."""
+    another's). With no `axes` beside an Auto axis, its rows as its type places them, each Auto axis whole
+    in a map (row 17873); refused (ValueError) where neither places it (an Auto mesh's, no axes named)."""
     lead, placed = first.ndim - whole, explicit_spec(first)
-    spec = shard_spec(axes, first)
+    typed, spec = explicit_placement(jax.typeof(first)), shard_spec(axes, first)
+    spec = typed.spec if spec is None and typed is not None else spec
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")
