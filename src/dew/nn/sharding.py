@@ -1403,15 +1403,24 @@ def placed_on_mesh(array, names: LogicalAxes, *,
                 fits.append(axis)
                 used.add(axis)
                 room //= mesh.shape[axis]
-        if [axis for axis in logical if axis in explicit] == list(explicit):
-            axes = tuple(axis for axis in logical if axis in explicit or axis in fits)
-        else:
-            axes = explicit + tuple(fits)
+        axes = ordered_axes(explicit, logical, tuple(fits))
         return None if not axes else axes[0] if len(axes) == 1 else axes
 
     return jax.sharding.PartitionSpec(*(
         joined(each, logical, size)
         for each, logical, size in zip(stated, laid, array.shape[:lead], strict=True)))
+
+
+def ordered_axes(explicit: tuple[str, ...], logical: tuple[str, ...], fits: tuple[str, ...]
+                 ) -> tuple[str, ...]:
+    """A dimension's mesh axes from the Explicit ones its type places it on and the Auto ones its logical
+    layout names that fit beside them (`fits`): in the layout's order where it names the Explicit ones in
+    theirs, so a placement the layout made keeps its order, else the Explicit ones first. The one order a
+    row map's placement (`placed_on_mesh`, `norm_swiglu.whole_rows`) takes (row 17940: a batch rule's
+    `('data', 'fsdp')` reversed exchanged every shard of rows already placed so)."""
+    if [axis for axis in logical if axis in explicit] == list(explicit):
+        return tuple(axis for axis in logical if axis in explicit or axis in fits)
+    return (*explicit, *fits)
 
 
 def rows_on_mesh(array) -> jax.sharding.PartitionSpec:
