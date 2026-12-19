@@ -1528,10 +1528,17 @@ def _width_gained(rows, gain):
     return (rows.astype(jnp.float32) * gain * (rows.shape[-1] // 128)).astype(rows.dtype)
 
 
+def _row_gained(rows, gain):
+    """`_gained` by a gain of one row (`[1, depth]`), summed over it: a side whose dimension of one the hook
+    reduces."""
+    return (rows.astype(jnp.float32) * gain.sum(0)).astype(rows.dtype)
+
+
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("case", ["one axis on both", "a declared column-local prologue",
                                   "a proven column-local prologue", "a prologue reading its rows' width",
-                                  "a proven prologue, an fp32 cotangent"])
+                                  "a proven prologue, an fp32 cotangent",
+                                  "a prologue summing a gain of one row"])
 def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_prologue(case):
     """A grouped kernel gradient (`gemm.gemm_t`) through a momentum update on eight devices of an fsdp axis
     of two and a tensor axis of four, Explicit, traced for a B300's native launch, each device's cells its
@@ -1543,7 +1550,9 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_pr
     proving it so as its launch binds it (`locality.prologue_unit`), each device's features formed by that
     restriction of the whole call's program: a coefficient read off the rows' whole width (`_width_gained`)
     as the whole call reads it, where each device's program retraced at its share halved it; a cotangent
-    wider than the rows, the product's dtype theirs widened after the prologue."""
+    wider than the rows, the product's dtype theirs widened after the prologue; or a gain of one row its
+    prologue sums (`_row_gained`), handed to the bound prologue as its launch hands it, its dimension of one
+    squeezed, never expanded across the tile's rows (row 15229's repeated copies)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     depth, width = 256, 512
@@ -1551,7 +1560,9 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_pr
     gain = jnp.asarray(np.random.default_rng(17945).integers(1, 4, depth) / 2, jnp.float32)
     formed = {"a declared column-local prologue": hooks.ColumnLocal(_gained),
               "a proven column-local prologue": _gained, "a prologue reading its rows' width": _width_gained,
-              "a proven prologue, an fp32 cotangent": _gained}.get(case)
+              "a proven prologue, an fp32 cotangent": _gained,
+              "a prologue summing a gain of one row": _row_gained}.get(case)
+    gain = gain[None] if case == "a prologue summing a gain of one row" else gain
     dy = dy.astype(jnp.float32) if case == "a proven prologue, an fp32 cotangent" else dy
     want = _momentum(_kernel_gradient(x if formed is None else formed(x, gain), dy, SIZES), momentum, decay,
                      scale, rows)
@@ -1563,10 +1574,11 @@ def test_a_kernel_gradients_split_rows_keep_their_axis_and_their_column_local_pr
         place = functools.partial(NamedSharding, mesh)
         x, dy, gain, rows, momentum = (jax.device_put(each, place(spec)) for each, spec in (
             (x, PartitionSpec(None, features)), (dy, PartitionSpec(None, "tensor")),
-            (gain, PartitionSpec(features)), (rows, PartitionSpec(features)),
+            (gain, PartitionSpec(*(None,) * (gain.ndim - 1), features)), (rows, PartitionSpec(features)),
             (momentum, PartitionSpec(None, features, columns))))
         decay, scale = (jax.device_put(each, place(PartitionSpec(columns))) for each in (decay, scale))
-        prologue = None if formed is None else Hook(formed, (Side(gain, ("depth",)),))
+        along = (None,) * (gain.ndim - 1) + ("depth",)
+        prologue = None if formed is None else Hook(formed, (Side(gain, along),))
         updated = functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows, prologue=prologue)
         with tuning.seen() as launched:
             jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)

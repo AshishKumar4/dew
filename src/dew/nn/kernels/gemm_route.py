@@ -293,7 +293,11 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
 
     def local(lhs, rhs, group_sizes, *rest):
         held = rest[prologues:prologues + len(tables)]
-        return gradient(lhs, rhs, group_sizes, prologue=formed, prologue_arrays=rest[:prologues],
+        # A bound prologue's sides as its launch hands them, their dimensions of one squeezed out, which its
+        # restriction restores itself (`RowProgram`), never expanded across a tile's rows again.
+        sides, axes_of, _ = (hook_sides.launchable(rest[:prologues], prologue_axes) if formed is not prologue
+                             else (rest[:prologues], prologue_axes, ()))
+        return gradient(lhs, rhs, group_sizes, prologue=formed, prologue_arrays=sides, prologue_axes=axes_of,
                         gather=jax.tree.unflatten(structure, held), epilogue=bound,
                         epilogue_sides=(rest[prologues + len(tables):], epilogue_axes))
 
@@ -345,13 +349,12 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
 
 def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable | None,
                  epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike) -> Hooks:
-    """A kernel gradient's hooks as Mosaic GPU's launch of the whole call binds them (`locality.bound` of its
-    `grouped_matmul.tgmm_call`'s hooks: `transposed_hooks`, its prologue's ranges the gradient's depth), every
-    operand abstract (its shape and dtype alone: nothing formed to bind them): each its whole program's
-    restriction to a fragment unless declared local, the epilogue handed off whole (`Hooks.handed`) where no
-    fragment computes it."""
+    """A kernel gradient's hooks as Mosaic GPU's launch of the whole call binds them (its
+    `grouped_matmul.tgmm_call`'s bound hooks, `grouped_launch._hooks_stated`: `transposed_hooks`, its
+    prologue's ranges the gradient's depth), every operand abstract (its shape and dtype alone: nothing
+    formed to bind them): each its whole program's restriction to a fragment unless declared local
+    (`locality.bound`), the epilogue handed off whole (`Hooks.handed`) where no fragment computes it."""
     from dew.nn.kernels.gemm import _summed_dtype
-    from dew.nn.kernels.templates.gemm.locality import bound
 
     def abstract(value, dtype=None):
         return None if value is None else jax.ShapeDtypeStruct(value.shape, dtype or value.dtype)
@@ -371,8 +374,7 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
         epilogue_operands=tuple(map(abstract, epilogue_arrays)))
     case = grouped_matmul.grouped_case(*call, product=declared(
         compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype)), whole=False)
-    launch = case.call.bound[grouped_matmul.MosaicTgmm.name][1]
-    return bound(launch.arguments['hooks'], launch.arguments, epilogue=True)
+    return case.call.bound[grouped_matmul.MosaicTgmm.name][1].arguments['hooks']
 
 
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
