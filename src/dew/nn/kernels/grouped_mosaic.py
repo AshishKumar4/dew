@@ -512,21 +512,25 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def derived(self, ba, target) -> tiling.Tiles | None:
         from .templates.gemm import producers
-        tile = self._tile(ba, target)
+        tile = self._refined(ba, self._tile(ba, target), target)
         if tile is None:
             return None
-        if (staged := self._staged(ba, tile, target)) != tile:
-            # Its outputs staged as its epilogue reads them out (`_staged`), the tile taken so where it holds
-            # them (`candidate`'s `quantized.forms_refusal`: a transposed output a dense call's) and its
-            # hooks' geometry (`dense_hook_geometry`).
-            if not self._admits(ba, staged, target):
-                return None
-            tile = staged
-        if self.BLOCK_SCALED:
-            tile = self._spanned(ba, tile, target)
         tile = self._slotted(ba, tile, target)
         with generation.as_target(target):
             return producers.settled(self, ba, tile, target)
+
+    def _refined(self, ba, tile: tiling.Tiles | None, target) -> tiling.Tiles | None:
+        """A derivation's `tile` as the launch takes it: its outputs staged as its epilogue reads them out
+        (`_staged`), the tile taken so where it holds them (`candidate`'s `quantized.forms_refusal`: a
+        transposed output a dense call's) and its hooks' geometry (`dense_hook_geometry`), else None; a
+        block-scaled call's at its scale span (`_spanned`)."""
+        if tile is None:
+            return None
+        if (staged := self._staged(ba, tile, target)) != tile:
+            if not self._admits(ba, staged, target):
+                return None
+            tile = staged
+        return self._spanned(ba, tile, target) if self.BLOCK_SCALED else tile
 
     def _read(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
         """The columns the launch's epilogue reads out at a time at `config` for its side tiles, None where it
@@ -543,21 +547,23 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                      tuple(side_axes for side_axes, _ in _epilogue_sides(ba)))
 
     def _slotted(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
-        """`tile` holding two stagings of each side operand its epilogue stages a read-out chunk at a time
-        (`Tiles.side_slots`, `_side_plan`), each next chunk's copied into one as the last one's is read out of
-        the other, where the call takes it at its ring and programs (`legal`: the planner holding the second
-        staging's shared memory beside its ring, `resources.plan`) and its walk prices no more
-        (`_walk_seconds`: its copies' latency under its read-out); else one. A second staging at three
-        programs of a gated read's pair 128 x 64 left no third program's shared memory (row 17889), which
-        its plan holds none of; held in one and awaited there, a B300's adapted shift's one-CTA 128 x 256
-        tile's seven sides, copied 32 columns a chunk, ran at 0.60x XLA's (row 17914)."""
+        """The derivation's `tile` (one staging of each side operand its epilogue stages a read-out chunk at
+        a time, `_side_plan`) or a tile holding two (`Tiles.side_slots`: each next chunk's copied into one as
+        the last one's is read out of the other), whichever its walk prices least (`_walk_seconds`, its
+        derivation's of a tie): `tile` at two where the call takes it at its ring and programs (`legal`: the
+        planner holding the second staging's shared memory beside its ring), and the derivation's own tile
+        at two (`_derived`'s `side_slots`), the planner holding both stagings as it shapes the tile. A
+        B300's adapted shift of six sources derived a one-CTA 128 x 256 tile, too wide to stage its sides
+        twice, priced 224 us where 128 x 128 at two priced 169; held in one and awaited there, its sides
+        copied 32 columns a chunk, it ran at 0.60x XLA's (row 17914). A second staging at three programs of
+        a gated read's pair 128 x 64 leaves no third program's shared memory (row 17889): its plan holds
+        none, at two programs it does."""
         if tile.side_slots > 1 or self._side_plan(ba, tile, self.launch_family(ba, tile, target)).whole:
             return tile
-        slotted = dataclasses.replace(tile, side_slots=2)
-        if (not self.legal(ba, slotted, target)
-                or self._walk_seconds(ba, slotted, target) > self._walk_seconds(ba, tile, target)):
-            return tile
-        return slotted
+        derived = self._refined(ba, self._derived(ba, target, side_slots=2), target)
+        slotted = [each for each in (dataclasses.replace(tile, side_slots=2), derived)
+                   if each is not None and self.legal(ba, each, target)]
+        return min((tile, *slotted), key=lambda each: self._walk_seconds(ba, each, target))
 
     def _slots_refuse(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether `config` holds a second staging of side operands its epilogue stages none of a chunk at a
@@ -860,7 +866,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _derived(self, ba, target, admits=None, *, fits: Callable[[int, int], bool] | None = None,
                  programs: int | None = None, operands: Callable | None = None, walk: Callable | None = None,
-                 candidate=None) -> tiling.Tiles | None:
+                 candidate=None, side_slots: int = 1) -> tiling.Tiles | None:
         """The derivation's tile of `ba` on `target` (`derivation.derived`), each candidate also one `admits`
         takes where given (a swapped call's own rule, `MosaicGmm._left_fits`), of a shape `fits` takes (a
         tile filling a wave's, `_filling`), on the call padded to whole tiles (`_aligned` given no tile): the
@@ -868,7 +874,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         priced by `operands` where given (a swapped binding's by the call's own swapped walk:
         `MosaicGmm._tile`), else `ba`'s (`_priced_operands`), and ranked by `walk` where given, else, for one
         dense product walked alone (`_walks_alone`: the walk its launch prices, no second product a step), its
-        own (`_walk_seconds`: its waves and epilogue, `derivation.derived`'s `walk`)."""
+        own (`_walk_seconds`: its waves and epilogue, `derivation.derived`'s `walk`); each tile holding
+        `side_slots` stagings of the sides its epilogue stages a chunk at a time (`Tiles.side_slots`,
+        `_slotted`'s)."""
         from .templates.gemm import derivation, hooks
 
         candidate = self._admits if candidate is None else candidate
@@ -876,15 +884,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # beside the padded call's sizing and legality (row 12972: a gathered depth of 511, padded to 512).
         call, ba = ba, self._aligned(ba, target, config=None)
         rows, depth, width = self._generated_extents(ba)
-        # Each tile planned and taken staging its outputs as its epilogue reads them out (`_staged`).
-        # Formed once a tile, the one tile its legality, its planned resources, its walk's price and the
-        # launch read.
-        formed = functools.cache(functools.partial(self._staged, ba, target=target))
+        # Each tile planned and taken staging its outputs as its epilogue reads them out (`_staged`), at its
+        # side stagings. Formed once a tile, the one tile its legality, its planned resources, its walk's
+        # price and the launch read.
+        def form(tile: tiling.Tiles) -> tiling.Tiles:
+            slotted = tile if side_slots == 1 else dataclasses.replace(tile, side_slots=side_slots)
+            return self._staged(ba, slotted, target=target)
+
+        formed = functools.cache(form)
         # Each tile's verdict, launch and placed rows (`derivation.derived`'s) once a call (`once_a_call`) by
         # its identity, no tracer of its arguments held, where no compile refused the call.
         held = not refusals.refusals_at(self, call, target) and not refusals.refusals_at(self, ba, target)
         identity = refusals._identity(self, call, target)
-        placed = (tuning.once_a_call(self, ("placed", identity, candidate, target), dict)
+        placed = (tuning.once_a_call(self, ("placed", identity, candidate, target, side_slots), dict)
                   if held and admits is None and operands is None and walk is None else None)
 
         def admitted(tile: tiling.Tiles) -> bool:

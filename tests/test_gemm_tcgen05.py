@@ -920,13 +920,12 @@ def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
 
 def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them():
     """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048), its streams' tiles
-    staged a read-out chunk at a time, at a pair's and a one-CTA 128 x 64 tile of one, two and three
-    programs a multiprocessor: its derivation holds two stagings of each (`_Mosaic._slotted`,
-    `Tiles.side_slots`), each next chunk's copied into one as the last one's is read out of the other,
-    wherever the call takes them at its ring and programs (`legal`: the planner holding the second
-    staging's shared memory) and they price no more, else one, at several programs too (row 17914's review:
-    a second staging at three programs of the pair's tile held no third program's shared memory, which its
-    plan refuses, not its count of programs)."""
+    staged a read-out chunk at a time at a pair's 128 x 64 tile of one, two and three programs a
+    multiprocessor at one accumulator turn: two stagings of each (`Tiles.side_slots`), each next chunk's
+    copied into one as the last one's is read out of the other, taken wherever the call holds them at its
+    ring and programs (`legal`: the planner holding the second staging's shared memory), at several
+    programs too, and priced under one staging's (row 17914's review: a second staging at three programs
+    held no third program's shared memory, which its plan refuses, not its count of programs)."""
     step, shapes = _streams_read(rows=32768)
     with generation.assumed("sm103"), tuning.seen() as seen:
         target = generation.gpu_target()
@@ -936,15 +935,33 @@ def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them
                      and each.arguments.arguments["hooks"].epilogue is not None]
         derived = op.derived(ba, target)
         held = {}
-        for family, cluster in (("tcgen05.pair", 2), ("tcgen05", 1)):
-            for programs in (1, 2, 3):
-                tile = dataclasses.replace(derived, block_n=64, stages=3, cluster=cluster, family=family,
-                                           programs=programs, turns=None, side_slots=1)
-                if op.legal(ba, tile, target):
-                    held[family, programs] = (op._slotted(ba, tile, target).side_slots,
-                                              op.legal(ba, dataclasses.replace(tile, side_slots=2), target))
-    assert all(slots == (2 if two else 1) for slots, two in held.values()), held
-    assert any(slots == 2 for (_, programs), (slots, _) in held.items() if programs > 1), held
+        for programs in (1, 2, 3):
+            tile = dataclasses.replace(derived, block_n=64, cluster=2, family="tcgen05.pair",
+                                       programs=programs, turns=1, side_slots=1)
+            slotted = dataclasses.replace(tile, side_slots=2)
+            if op.legal(ba, tile, target) and op.legal(ba, slotted, target):
+                held[programs] = op._walk_seconds(ba, slotted, target), op._walk_seconds(ba, tile, target)
+    assert any(programs > 1 for programs in held), held
+    assert all(two < one for two, one in held.values()), held
+
+
+def test_a_b300s_adapted_shift_derives_its_side_stagings_with_its_tile():
+    """A B300's adapted shift of six sources (`_adapted_shift`), its sides staged a read-out chunk at a
+    time: its derivation weighs the tile holding two stagings of them, which the planner holds as it shapes
+    the tile (`_Mosaic._slotted`), against its tile at one, and takes the one pricing less: two, its walk
+    under the one-staging tile's. Its one-CTA 128 x 256 tile, too wide to stage its sides twice, was its
+    derivation's at one (224 us priced, against 169 at 128 x 128 with two); held in one and awaited there,
+    its sides ran at 0.60x XLA's (row 17914)."""
+    shifted, shapes = _adapted_shift(6)
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        target = generation.gpu_target()
+        jax.eval_shape(shifted, *shapes)
+        [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in launches
+                            if isinstance(each.op, grouped_matmul.MosaicGmm)
+                            and each.arguments.arguments["hooks"].epilogue is not None]
+        single = op._refined(ba, op._derived(ba, target), target)
+        seconds = op._walk_seconds(ba, tile, target), op._walk_seconds(ba, single, target)
+    assert tile.side_slots == 2 and seconds[0] < seconds[1], (tile, single, seconds)
 
 
 def test_an_underfilled_waves_side_copies_share_the_memory_among_the_tiles_it_holds():

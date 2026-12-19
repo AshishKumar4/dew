@@ -1199,9 +1199,11 @@ class _StagedSides:
             self.family.loaded(copies, **held)
 
         if not self.chunked:
-            if self.sides and awaited is None:
+            if not self.sides:
+                return
+            if awaited is None:
                 late()
-            elif self.sides:
+            else:
                 awaited(late)
             return
         assert awaited is None, "a side tile staged in chunks is copied as its finish reads it"
