@@ -770,9 +770,9 @@ def test_a_tcgen05_epilogue_copies_its_whole_side_tiles_before_it_awaits_the_pro
 
 
 def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wait():
-    """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048) at its derived
-    pair tile, a one-program pair 128 x 128 and a one-CTA 128 x 64 tile pinned, each walking its tiles'
-    accumulators in two turns: each walk prices every tile's wait on its side tiles' copies on its
+    """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048) at a pair 128 x 64
+    tile of two programs, a one-program pair 128 x 128 and a one-CTA 128 x 64 tile pinned, each walking its
+    tiles' accumulators in two turns: each walk prices every tile's wait on its side tiles' copies on its
     consumers' chain (`pricing.side_awaits`, `SplitWalk.awaited`), at least a copy's measured seconds, the
     one-program tile's quote, finishing-bound, more than without them; its finish behind the last tile's
     finds the products done, whether its copies were issued before them (the one-CTA tile's, staged whole:
@@ -793,8 +793,8 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
                      and each.arguments.arguments["hooks"].epilogue is not None]
         derived = op.derived(ba, target)
         pair, one = "tcgen05.pair", "tcgen05"
-        one_cta = {"block_n": 64, "stages": 3, "cluster": 1, "family": one, "programs": 2}
-        pins = {"derived": {},
+        one_cta = {"block_n": 64, "stages": 3, "cluster": 1, "family": one, "programs": 2, "turns": None}
+        pins = {"pair 64": {**one_cta, "cluster": 2, "family": pair},
                 "pair 128 one program": {**one_cta, "block_n": 128, "stages": 4, "cluster": 2, "family": pair,
                                          "programs": 1},
                 "one-CTA 64": one_cta, "one-CTA 64 one turn": {**one_cta, "turns": 1}}
@@ -802,7 +802,7 @@ def test_a_b300s_epilogue_copying_its_sides_as_it_finishes_prices_each_tiles_wai
                 for name, tile in pins.items()}
         family = pricing.family_of(tiling.Tiles(128, 64, 64, 3, 1, family=one), jnp.bfloat16, target)
     fixed, _ = target.copy_latency
-    for name in ("derived", "pair 128 one program", "one-CTA 64"):
+    for name in ("pair 64", "pair 128 one program", "one-CTA 64"):
         assert read[name].awaited * read[name].step_seconds >= fixed, (name, read[name])
     pinned = read["pair 128 one program"]
     assert pinned.seconds(1) > dataclasses.replace(pinned, awaited=0.0).seconds(1), pinned
