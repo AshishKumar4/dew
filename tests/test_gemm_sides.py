@@ -434,22 +434,29 @@ def _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32) -> None:
     bias = jax.device_put(jax.random.normal(keys[3], (depth, width), f32),
                           jax.sharding.NamedSharding(mesh, P()))
 
-    @functools.partial(jax.shard_map, in_specs=(P("data", None), P(), P("data", None)),
-                       out_specs=P(None, None, unreduced={"data"}), axis_names={"data"}, check_vma=False)
-    def unreduced_dw(x_s, w_s, dy_s):
+    def dw_pull(x_s, w_s, dy_s):
         _, pull = jax.vjp(lambda weight: gemm.gemm(x_s, weight, out_dtype=bf16, interpret_on_cpu=True), w_s)
         return pull(dy_s)[0]
+
+    unreduced_dw = jax.shard_map(dw_pull, in_specs=(P("data", None), P(), P("data", None)),
+                                 out_specs=P(None, None, unreduced={"data"}), axis_names={"data"},
+                                 check_vma=False)
+    reduced_dw = jax.shard_map(dw_pull, in_specs=(P(), P(), P()),
+                               out_specs=P(None, None, reduced={"data"}), axis_names={"data"},
+                               check_vma=False)
+
+    reduce_dw = jax.shard_map(
+        lambda a: jax.lax.psum(a, "data"),
+        in_specs=P(None, None, unreduced={"data"}),
+        out_specs=P(),
+        axis_names={"data"},
+        check_vma=False,
+    )
 
     def unreduced_step(x_a, w_a, dy_a):
         dw = unreduced_dw(x_a, w_a, dy_a)
         # Cast on an unreduced partial sum followed by psum must not crash or hook the unreduced output.
-        return jax.lax.psum(dw.astype(f32), "data")
-
-    @functools.partial(jax.shard_map, in_specs=(P(), P(), P()),
-                       out_specs=P(None, None, reduced={"data"}), axis_names={"data"}, check_vma=False)
-    def reduced_dw(x_s, w_s, dy_s):
-        _, pull = jax.vjp(lambda weight: gemm.gemm(x_s, weight, out_dtype=bf16, interpret_on_cpu=True), w_s)
-        return pull(dy_s)[0]
+        return reduce_dw(dw.astype(f32))
 
     def reduced_step(x_a, w_a, dy_a, bias_a):
         return (reduced_dw(x_a, w_a, dy_a).astype(f32) + bias_a).astype(bf16)
