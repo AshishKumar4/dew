@@ -801,31 +801,36 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
 
 
+def same_closed_program(first: core.Jaxpr, other: core.Jaxpr) -> bool:
+    """Whether two closed Jaxprs compute one program in this process: identical context-aware structure
+    (`terms.jaxpr_digest(..., in_process=True)`) and matching captured constants (`_captured`, `_same`)."""
+    from dew.algebra.terms import jaxpr_digest
+
+    if jaxpr_digest(first, in_process=True) != jaxpr_digest(other, in_process=True):
+        return False
+    mine, theirs = _captured(first), _captured(other)
+    return len(mine) == len(theirs) and all(
+        _same(constant, held) for constant, held in zip(mine, theirs, strict=True))
+
+
 def _alike(first, other) -> bool:
     """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
     every tile: the same binding (a hook declared local), or restrictions each computed by a cell
-    (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one:
-    their structure the same in this process (`terms.jaxpr_digest`'s in-process key: every equation, its
-    primitive, parameters and context, every nested program, by their identities) and each constant they
-    and their nested programs capture, in turn, one value (`_same`), so any tile of either is that cell's
-    map (row 17883: a grouped-query projection's round trip through bf16 at 128 query and 64 key
-    columns)."""
+    (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one
+    (`same_closed_program`), so any tile of either is that cell's map (row 17883: a grouped-query
+    projection's round trip through bf16 at 128 query and 64 key columns)."""
     if other is first:
         return True
     mine, theirs = _cell(first), _cell(other)
     if mine is None or theirs is None:
         return False
-    (context, captured), (other_context, other_captured) = mine, theirs
-    return context == other_context and len(captured) == len(other_captured) and all(
-        _same(constant, held) for constant, held in zip(captured, other_captured, strict=True))
+    (context, closed), (other_context, other_closed) = mine, theirs
+    return context == other_context and same_closed_program(closed, other_closed)
 
 
-def _cell(binding) -> tuple[tuple, list] | None:
+def _cell(binding) -> tuple[tuple, core.Jaxpr] | None:
     """A binding's cell (`RowProgram.cell`, at traced block indices and its unit's operands) as `_alike`
-    compares it: its context beside its closed program's in-process structure, and the constants it and
-    its nested programs capture (`_captured`), held live, never read back; None where no cell computes it."""
-    from dew.algebra.terms import jaxpr_digest
-
+    compares it: its context beside its closed cell program; None where no cell computes it."""
     rule = _program(binding)
     rule = rule.row if isinstance(rule, DenseProgram) else rule
     if not isinstance(rule, RowProgram) or rule.cell is None:
@@ -840,8 +845,7 @@ def _cell(binding) -> tuple[tuple, list] | None:
         return cell((row, column), (), *tiles)
 
     closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
-    structure = jaxpr_digest(closed, in_process=True)
-    return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes), structure), _captured(closed)
+    return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes)), closed
 
 
 def _captured(program: core.Jaxpr) -> list:
