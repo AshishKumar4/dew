@@ -239,12 +239,12 @@ class RampedStream(Forwarding, Cursored):
         reads = "an elastic read" if self._elastic else "a global order"
         place = elastic if self._elastic else counted
         if place is None:
-            # Another read's position: a Dew read's read whole by its own parser, a damaged one a hard error
-            # (`_position.reader_position`); it, or a reader's own cursor of another format (a handed batch's
-            # count of steps), the plan's change, which a relaxed resume starts the data again past (row
-            # 17437: a ramp's over an elastic read resumed over a global order was read as a global count and
-            # refused plainly; row 17579 and its review: a per-share read's, and a handed batch's count, were
-            # taken for damaged bytes).
+            # Another read's position: a Dew read's read whole by its own parser, a damaged one, or bytes of
+            # no JSON, which no Dew read writes, a hard error (`_position.reader_position`); it, or a reader's
+            # own JSON cursor of another format (a handed batch's count of steps), the plan's change, which a
+            # relaxed resume starts the data again past (row 17437: a ramp's over an elastic read resumed over
+            # a global order was read as a global count and refused plainly; row 17579 and its review: a
+            # per-share read's, and a handed batch's count, were taken for damaged bytes).
             if elastic is None and counted is None and _position.dew_owned(state):
                 _position.reader_position(state)
             saved = ("a ramp's over an elastic read" if elastic is not None else "a global record count"

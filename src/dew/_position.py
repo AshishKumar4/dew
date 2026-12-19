@@ -585,13 +585,19 @@ def _dew_read(position: bytes) -> bool:
 
 
 def dew_owned(position: bytes) -> bool:
-    """Whether `position` is any Dew read's, an object naming one of its envelopes (a global order's, a
-    ramp's, a phases' or a per-share or elastic read's, `_dew_read`), which its own parser reads strictly,
-    a damaged one refused (`reader_position`); not a reader's own cursor of another format (a handed batch's
-    count of steps, a custom reader's), which another read takes for another lowering's (row 17579's review:
-    a handed batch's count resumed under a ramp was read as a damaged share's)."""
-    stored = _json_object(position)
-    return stored is not None and (_dew_read(position) or not stored.keys().isdisjoint(
+    """Whether `position` is read by a Dew read's own parser, strictly, a damaged one refused
+    (`reader_position`): any Dew read's, an object naming one of its envelopes (a global order's, a ramp's, a
+    phases' or a per-share or elastic read's, `_dew_read`), or bytes of no JSON at all, which no read Dew
+    writes nor a handed batch's count is, read as one cut short or replaced (rows 17437, 17475); not JSON of
+    another format (a handed batch's count of steps, a custom reader's object holding no mark of Dew's),
+    which another read takes for another lowering's (row 17579's review: a handed batch's count resumed
+    under a ramp was read as a damaged share's; its train: bytes of no JSON were taken for another
+    lowering's)."""
+    try:
+        stored = json.loads(position)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return True
+    return isinstance(stored, dict) and (_dew_read(position) or not stored.keys().isdisjoint(
         (ENVELOPE, RAMPED, STEP_PHASES)))
 
 
