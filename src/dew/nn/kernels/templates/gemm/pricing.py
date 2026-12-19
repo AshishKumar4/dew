@@ -198,7 +198,7 @@ class Walk:
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
-             depth: int, groups: int | None, sizes: tuple[int, ...] | None = None) -> Walk:
+             depth: int, groups: int | None, stated: int | None = None) -> Walk:
     """`gmm`'s walk (`Walk`) over `rows` (its walked rows, padded to whole units; `called`, the call's,
     where fewer): its grid's cluster tiles over its rows, one more for each of `groups` (a grouped walk's
     boundaries and unrouted rows; None, a dense walk's) by its column tiles over `width`, each slice of a
@@ -207,9 +207,9 @@ def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | 
     rows; routed, each nonempty group's rows (the call's split evenly among at most as many groups as rows)
     its own row tiles; its shares that issue where a tile is shared (`Tiles.sharing`): the call's rows
     walked a share's rows at a time, a grouped walk's one share more where a group past the first starts
-    inside one (row 14227). Its groups' `sizes` where the call states them (known on the host,
-    `row_tiles.static`): each nonempty group's own row tiles its routing, as its tables walk them, not the
-    call's rows split evenly (a skewed MoE's few full experts, row 17884)."""
+    inside one (row 14227). Where the call states its groups' sizes (known on the host, `row_tiles.static`),
+    its routing the `stated` row tiles its table lays for them (`row_tiles.stated_tiles`), not the call's
+    rows split evenly (a skewed MoE's few full experts, row 17884)."""
     columns = -(-width // tile_columns(tiles, family))
     grid = (row_grid(tiles, family, rows, 0 if groups is None else groups), columns)
     walked = walked_tiles(rows, tile_rows(tiles, family), groups, called) * columns
@@ -217,8 +217,8 @@ def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | 
     # Routed: its planner's price of the whole column tiles its width fills (a partial one's columns priced
     # as none, as its pricing always took them) and of no group where none is routed.
     active = 1 if groups is None else min(groups, routed_rows)
-    census = (active * row_grid(tiles, family, -(-routed_rows // max(active, 1))) if sizes is None
-              else sum(row_grid(tiles, family, size) for size in sizes if size > 0))
+    census = (active * row_grid(tiles, family, -(-routed_rows // max(active, 1))) if stated is None
+              else stated)
     routed = census * (width // tile_columns(tiles, family))
     issued = (None if tiles.sharing == 1
               else walked_tiles(routed_rows, tiles.share, groups, routed_rows) * columns)

@@ -1857,19 +1857,22 @@ class MosaicGmm(_Mosaic):
             operand_bytes = depth * (width * itemsizes[0] + columns * itemsizes[1])
             held, out_width = width, columns
         else:
-            dense = bool(ba.arguments.get('dense'))
-            # Its groups' lengths where the call states them (`row_tiles.static`), its tile census theirs.
-            stated = (tuple(int(size) for size in ba.arguments['sizes'])
-                      if not dense and row_tiles.static(ba.arguments['sizes']) else None)
+            dense, sizes = bool(ba.arguments.get('dense')), ba.arguments['sizes']
+            # Its groups' lengths where the call states them (`row_tiles.static`): the tiles its table
+            # routes them (`row_tiles.stated_tiles`) and the matrices of its routed groups alone it reads.
+            stated = not dense and row_tiles.static(sizes)
+            routed = (row_tiles.stated_tiles(sizes, pricing.tile_rows(unswapped, family),
+                                             row_tiles.row_unit(family, self._operand_dtype(ba)))
+                      if stated else None)
             walk = pricing.gmm_walk(unswapped, family, rows=rows, called=rows, width=width, depth=depth,
-                                    groups=None if dense else groups, sizes=stated)
-            matrices = groups if stated is None else max(sum(size > 0 for size in stated), 1)
-            if groups > 0 and rows > groups * tile.block_m:
+                                    groups=None if dense else groups, stated=routed)
+            matrices = int((sizes > 0).sum()) if stated else groups
+            if matrices > 0 and rows > matrices * tile.block_m:
                 operand_bytes = depth * matrices * (-(-rows // matrices) * itemsizes[0]
                                                     + width * itemsizes[1])
                 held = rows
             else:
-                active = min(groups, rows)
+                active = min(matrices, rows)
                 # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
                 flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
                 live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
