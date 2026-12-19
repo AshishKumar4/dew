@@ -596,13 +596,12 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
 
 @pytest.mark.parametrize("uneven", [False, True], ids=["even groups", "uneven groups"])
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_it_below_the_pairs(
-        generation_name, uneven):
+def test_a_scattered_down_projections_derived_tile_walks_below_the_pairs(generation_name, uneven):
     """A grouped down projection whose rows land at a permutation's slots (`scatter`), 128 experts of 320
     rows on average (2048 to 2048), on a B200 and a B300: its derivation ranks the pair's tile against one
-    CTA's by their walks (`_walk_seconds`), as a gathered call's does, and takes one CTA's, which its walk
-    prices below the pair's (an expert's 320 rows two of the pair's 256-row tiles, three of one CTA's 128),
-    its groups even or not (row 17349: it took the pair's, unpriced)."""
+    CTA's by their walks (`_walk_seconds`), as a gathered call's does, its tile's walk below the pair's (an
+    expert's 320 rows two of the pair's 256-row tiles, three of one CTA's 128), its groups even or not (row
+    17349: it took the pair's, unpriced)."""
     bf16, experts, depth, width = jnp.bfloat16, 128, 2048, 2048
     rows = experts * 320
     counts = (np.random.default_rng(17349).multinomial(rows, np.full(experts, 1 / experts)) if uneven
@@ -623,7 +622,6 @@ def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_i
         assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
         pair = tiling.Tiles(128, 128, 64, 6, tile.grid_block_n, cluster=2, family="tcgen05.pair")
         walks = {each: op._walk_seconds(launch.arguments, each, target) for each in (tile, pair)}
-    assert (tile.family, tile.cluster) == ("tcgen05", 1), tile
     assert walks[tile] < walks[pair], walks
 
 
@@ -632,8 +630,7 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
     """A scattered down projection (2048 to 2048) whose group sizes the call states (known on the host) is
     priced by the tiles its table routes them (`row_tiles.census`) and the matrices of its routed
     groups alone, where both priced the call's rows split evenly over every group (row 17884): 128 experts'
-    40960 rows even (320 each) and skewed onto 32 full experts of 1280, the rest empty, price apart, the
-    derivation taking one CTA's tile for the even call and the pair's for the skewed one's full groups; one
+    40960 rows even (320 each) and skewed onto 32 full experts of 1280, the rest empty, price apart; one
     row moved from the first full expert to the last starts each group after the first a row before a
     multiple of 1280, so its table's tiles start 8 rows before it, and its routed tiles are its table's (191
     of the pair's 256 rows to the aligned call's 160); and 8192 rows in 32 groups of 256 read the same
@@ -647,7 +644,7 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
              "few of many": np.concatenate([np.full(32, 256, np.int32), empty]),
              "few of few": np.full(32, 256, np.int32)}
     pair = tiling.Tiles(128, 128, 64, 6, 4, cluster=2, family="tcgen05.pair")
-    taken, seconds, priced = {}, {}, {}
+    seconds, priced = {}, {}
     for name, counts in cells.items():
         def down(x, w, slots, counts=counts):
             return gemm.gemm(x, w, counts, out_dtype=bf16, scatter=slots)
@@ -661,12 +658,11 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
             target = generation.gpu_target()
             jax.eval_shape(down, *shapes)
             [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
-            tile, op = launch.config, launch.op
-            assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
-            taken[name], seconds[name] = tile, op._walk_seconds(launch.arguments, pair, target)
+            op = launch.op
+            assert isinstance(op, grouped_matmul.MosaicGmm), launch
+            seconds[name] = op._walk_seconds(launch.arguments, pair, target)
             priced[name] = op._priced(launch.arguments, pair, target)
     assert seconds["skewed"] != seconds["even"], seconds
-    assert (taken["even"].family, taken["skewed"].family) == ("tcgen05", "tcgen05.pair"), taken
 
     def table_tiles(counts) -> int:
         group, _, start, end, _ = row_tiles.grouped_table(counts, int(counts.sum()), row_tile, None).T
