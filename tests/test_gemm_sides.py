@@ -410,6 +410,120 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
     assert epilogues == {sequence}, launches
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    if explicit_replicated:
+        _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32)
+
+
+def _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32) -> None:
+    """`algebra.hooked` and `sharding` handle Explicit `PartitionSpec`s carrying non-empty `unreduced` or
+    `reduced` axes without raising on `*spec` unpacking (row 17929): semantically local pre-reduction casts
+    on `unreduced` outputs hook while keeping post-reduction ops outside the reduction, `reduced` outputs
+    and their `reduced` side operands fuse cleanly, and `sharding` helpers preserve `unreduced`, `reduced`,
+    and `unreduced_kind`."""
+    import dew
+    from dew.nn import sharding
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    P = jax.sharding.PartitionSpec
+    keys = jax.random.split(jax.random.key(17929), 4)
+    rows, depth, width = 128, 128, 192
+    x = jax.device_put(jax.random.normal(keys[0], (rows, depth), bf16),
+                       jax.sharding.NamedSharding(mesh, P("data", None)))
+    w = jax.device_put((jax.random.normal(keys[1], (depth, width)) / depth ** 0.5).astype(bf16),
+                       jax.sharding.NamedSharding(mesh, P()))
+    dy = jax.device_put(jax.random.normal(keys[2], (rows, width), bf16),
+                        jax.sharding.NamedSharding(mesh, P("data", None)))
+    bias_raw = jax.random.normal(keys[3], (depth, width), f32)
+    bias_rep = jax.device_put(bias_raw, jax.sharding.NamedSharding(mesh, P()))
+    bias_red = jax.device_put(bias_raw, jax.sharding.NamedSharding(mesh, P(None, None, reduced={"data"})))
+
+    def dw_pull(x_s, w_s, dy_s):
+        _, pull = jax.vjp(lambda weight: gemm.gemm(x_s, weight, out_dtype=bf16, interpret_on_cpu=True), w_s)
+        return pull(dy_s)[0]
+
+    unreduced_dw = jax.shard_map(dw_pull, in_specs=(P("data", None), P(), P("data", None)),
+                                 out_specs=P(None, None, unreduced={"data"}), axis_names={"data"},
+                                 check_vma=False)
+    reduced_dw = jax.shard_map(dw_pull, in_specs=(P(), P(), P()),
+                               out_specs=P(None, None, reduced={"data"}), axis_names={"data"},
+                               check_vma=False)
+    reduce_dw = jax.shard_map(
+        lambda a: jax.lax.psum(a, "data"),
+        in_specs=P(None, None, unreduced={"data"}),
+        out_specs=P(),
+        axis_names={"data"},
+        check_vma=False,
+    )
+
+    def unreduced_step(x_a, w_a, dy_a, bias_a):
+        dw = unreduced_dw(x_a, w_a, dy_a)
+        # Pre-psum bf16->f32 cast stays local to each shard and hooks onto the unreduced output;
+        # the post-psum bias add must stay strictly after the reduction (never added once per shard).
+        return reduce_dw(dw.astype(f32)) + bias_a
+
+    def reduced_step(x_a, w_a, dy_a, bias_a):
+        return (reduced_dw(x_a, w_a, dy_a).astype(f32) + bias_a).astype(bf16)
+
+    x_rep = jax.device_put(np.asarray(x), jax.sharding.NamedSharding(mesh, P()))
+    dy_rep = jax.device_put(np.asarray(dy), jax.sharding.NamedSharding(mesh, P()))
+    chosen = generation.chosen(grouped_matmul="mosaic")
+    with generation.assumed("sm90", interpreted=True), chosen, jax.set_mesh(mesh):
+        ref_unred = jax.jit(unreduced_step)(x, w, dy, bias_rep)
+        with tuning.seen() as unred_launches:
+            got_unred = dew.jit(unreduced_step)(x, w, dy, bias_rep)
+        unred_hooked = [each for each in unred_launches if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                        and each.arguments.arguments["hooks"].epilogue is not None]
+        assert unred_hooked and all(
+            jnp.dtype(each.arguments.arguments["out_dtype"]) == jnp.dtype(f32)
+            and not each.arguments.arguments.get("epilogue_operands")
+            for each in unred_hooked), unred_launches
+        np.testing.assert_array_equal(np.asarray(got_unred), np.asarray(ref_unred))
+
+        ref_red = jax.jit(reduced_step)(x_rep, w, dy_rep, bias_red)
+        with tuning.seen() as red_launches:
+            got_red = dew.jit(reduced_step)(x_rep, w, dy_rep, bias_red)
+        red_hooked = [each for each in red_launches if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                      and each.arguments.arguments["hooks"].epilogue is not None]
+        assert red_hooked and any(
+            len(each.arguments.arguments.get("epilogue_operands", ())) == 1
+            for each in red_hooked), red_launches
+        np.testing.assert_array_equal(np.asarray(got_red), np.asarray(ref_red))
+
+    assert sharding.spec_partitions(P("seq", unreduced={"data"}), 3) == ("seq", None, None)
+    assert sharding.spec_partitions(P(None, "seq", reduced={"data"}), 2) == (None, "seq")
+    _check_sharding_reduction_metadata_preserved(f32)
+
+
+def _check_sharding_reduction_metadata_preserved(f32) -> None:
+    """`leading_row`, `whole_along`, `on_shards`, and `gathered_over` preserve `reduced`, `unreduced`, and
+    `unreduced_kind` on unrelated axes when updating Explicit `PartitionSpec` partitions (row 17929)."""
+    from dew.nn import sharding
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    P = jax.sharding.PartitionSpec
+    ax = jax.sharding.AxisType.Explicit
+    mesh2x2 = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 4)).reshape(2, 2), ("seq", "data"),
+                                axis_types=(ax, ax))
+    mesh3 = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 8)).reshape(2, 2, 2),
+                              ("fsdp", "seq", "data"), axis_types=(ax, ax, ax))
+    with jax.set_mesh(mesh2x2):
+        max_spec = P("seq", None, unreduced={"data"}, unreduced_kind="max")
+        stacked_spec = P("seq", None, None, unreduced={"data"}, unreduced_kind="max")
+        a_max = jax.ShapeDtypeStruct((4, 8), f32, sharding=jax.sharding.NamedSharding(mesh2x2, max_spec))
+        a_stacked = jax.ShapeDtypeStruct((2, 4, 8), f32,
+                                         sharding=jax.sharding.NamedSharding(mesh2x2, stacked_spec))
+        lead_out = jax.eval_shape(lambda v: sharding.leading_row(v, (0,)), a_stacked)
+        assert lead_out.sharding.spec == P(None, None, unreduced={"data"}, unreduced_kind="max"), lead_out
+        whole_out = jax.eval_shape(lambda v: sharding.whole_along(v, 0), a_max)
+        assert whole_out.sharding.spec == P(None, None, unreduced={"data"}, unreduced_kind="max"), whole_out
+        shards_out = jax.eval_shape(lambda v: sharding.on_shards(lambda s: s, max_spec, (v,)), a_max)
+        assert shards_out.sharding.spec == max_spec, shards_out
+    with jax.set_mesh(mesh3):
+        w_spec = P(("fsdp", "seq"), None, unreduced={"data"}, unreduced_kind="max")
+        w_arr = jax.ShapeDtypeStruct((8, 8), f32, sharding=jax.sharding.NamedSharding(mesh3, w_spec))
+        gath_out = jax.eval_shape(lambda v: sharding.gathered_over(v, w_spec, "fsdp"), w_arr)
+        assert gath_out.sharding.spec == P("seq", None, reduced={"fsdp"}, unreduced={"data"},
+                                           unreduced_kind="max"), gath_out
 
 
 def test_a_square_products_consumer_of_both_its_gradients_stays_outside_its_input_gradients_hook():
