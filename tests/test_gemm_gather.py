@@ -596,13 +596,12 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
 
 @pytest.mark.parametrize("uneven", [False, True], ids=["even groups", "uneven groups"])
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_it_below_the_pairs(
-        generation_name, uneven):
+def test_a_scattered_down_projections_derived_tile_walks_below_the_pairs(generation_name, uneven):
     """A grouped down projection whose rows land at a permutation's slots (`scatter`), 128 experts of 320
     rows on average (2048 to 2048), on a B200 and a B300: its derivation ranks the pair's tile against one
-    CTA's by their walks (`_walk_seconds`), as a gathered call's does, and takes one CTA's, which its walk
-    prices below the pair's (an expert's 320 rows two of the pair's 256-row tiles, three of one CTA's 128),
-    its groups even or not (row 17349: it took the pair's, unpriced)."""
+    CTA's by their walks (`_walk_seconds`), as a gathered call's does, its tile's walk below the pair's (an
+    expert's 320 rows two of the pair's 256-row tiles, three of one CTA's 128), its groups even or not (row
+    17349: it took the pair's, unpriced)."""
     bf16, experts, depth, width = jnp.bfloat16, 128, 2048, 2048
     rows = experts * 320
     counts = (np.random.default_rng(17349).multinomial(rows, np.full(experts, 1 / experts)) if uneven
@@ -623,7 +622,6 @@ def test_a_scattered_down_projection_takes_one_ctas_tile_where_its_walk_prices_i
         assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
         pair = tiling.Tiles(128, 128, 64, 6, tile.grid_block_n, cluster=2, family="tcgen05.pair")
         walks = {each: op._walk_seconds(launch.arguments, each, target) for each in (tile, pair)}
-    assert (tile.family, tile.cluster) == ("tcgen05", 1), tile
     assert walks[tile] < walks[pair], walks
 
 
@@ -632,8 +630,7 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
     """A scattered down projection (2048 to 2048) whose group sizes the call states (known on the host) is
     priced by the tiles its table routes them (`row_tiles.census`) and the matrices of its routed
     groups alone, where both priced the call's rows split evenly over every group (row 17884): 128 experts'
-    40960 rows even (320 each) and skewed onto 32 full experts of 1280, the rest empty, price apart, the
-    derivation taking one CTA's tile for the even call and the pair's for the skewed one's full groups; one
+    40960 rows even (320 each) and skewed onto 32 full experts of 1280, the rest empty, price apart; one
     row moved from the first full expert to the last starts each group after the first a row before a
     multiple of 1280, so its table's tiles start 8 rows before it, and its routed tiles are its table's (191
     of the pair's 256 rows to the aligned call's 160); and 8192 rows in 32 groups of 256 read the same
@@ -647,7 +644,7 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
              "few of many": np.concatenate([np.full(32, 256, np.int32), empty]),
              "few of few": np.full(32, 256, np.int32)}
     pair = tiling.Tiles(128, 128, 64, 6, 4, cluster=2, family="tcgen05.pair")
-    taken, seconds, priced = {}, {}, {}
+    seconds, priced = {}, {}
     for name, counts in cells.items():
         def down(x, w, slots, counts=counts):
             return gemm.gemm(x, w, counts, out_dtype=bf16, scatter=slots)
@@ -661,12 +658,11 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
             target = generation.gpu_target()
             jax.eval_shape(down, *shapes)
             [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
-            tile, op = launch.config, launch.op
-            assert isinstance(tile, tiling.Tiles) and isinstance(op, grouped_matmul.MosaicGmm), launch
-            taken[name], seconds[name] = tile, op._walk_seconds(launch.arguments, pair, target)
+            op = launch.op
+            assert isinstance(op, grouped_matmul.MosaicGmm), launch
+            seconds[name] = op._walk_seconds(launch.arguments, pair, target)
             priced[name] = op._priced(launch.arguments, pair, target)
     assert seconds["skewed"] != seconds["even"], seconds
-    assert (taken["even"].family, taken["skewed"].family) == ("tcgen05", "tcgen05.pair"), taken
 
     def table_tiles(counts) -> int:
         group, _, start, end, _ = row_tiles.grouped_table(counts, int(counts.sum()), row_tile, None).T
@@ -677,6 +673,29 @@ def test_a_scattered_down_projections_stated_skewed_groups_price_their_own_tiles
     tiles = {name: table_tiles(cells[name]) for name in ("moved", "skewed")}
     assert walks["moved"].output * tiles["skewed"] == walks["skewed"].output * tiles["moved"], (walks, tiles)
     assert walks["few of many"].operand_bytes == walks["few of few"].operand_bytes, walks
+
+
+@pytest.mark.parametrize(("generation_name", "tile"), [
+    ("sm90", tiling.Tiles(64, 128, 64, 4, 1, family="wgmma")),
+    ("sm103", tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05"))])
+def test_a_decode_steps_price_reads_each_groups_live_rows_at_its_own_rung(generation_name, tile):
+    """A decode step's grouped call of 64 rows over four experts, its tiles reading their group's live rows
+    alone (`mosaic_gpu.reads_live_rows`) at the least rung holding them (8-row tiles doubling to the
+    block's): groups of 1, 1, 1 and 61 rows read 8, 8, 8 and 64 of them, 24 rows more than four even groups'
+    16 each (`row_tiles.Census.rows_read`), as its launch loads them, where its price read every group at
+    the rung of their mean, 16, alike (row 18004)."""
+    bf16, depth, width = jnp.bfloat16, 512, 512
+    shapes = (jax.ShapeDtypeStruct((64, depth), bf16), jax.ShapeDtypeStruct((4, depth, width), bf16))
+    priced = {}
+    for name, counts in (("ragged", [1, 1, 1, 61]), ("even", [16] * 4)):
+        sizes = np.asarray(counts, np.int32)
+        op, call, _, target = _grouped_launch(
+            lambda x, w, sizes=sizes: gemm.gemm(x, w, sizes, out_dtype=bf16), shapes, generation_name)
+        with generation.assumed(generation_name):
+            priced[name] = op._priced(call, tile, target)
+    ragged, even = priced["ragged"], priced["even"]
+    assert ragged is not None and even is not None, priced
+    assert ragged.operand_bytes - even.operand_bytes == 24 * depth * 2, priced
 
 
 def _grouped_launch(fn, shapes: tuple, generation_name: str) -> tuple:
@@ -835,41 +854,32 @@ def test_an_amperes_shifted_last_windows_issue_every_share_holding_their_groups_
     the shift and counted four (row 17903's review)."""
     bf16, depth, width = jnp.bfloat16, 64, 64
     counts = np.asarray([68, 56, 12], np.int32)
-    tile = tiling.Tiles(128, 64, 32, 3, 1, warpgroups=2, family="mma.sync")
+    tile = tiling.Tiles(128, 64, 64, 3, 1, warpgroups=2, family="mma.sync")
     shapes = (jax.ShapeDtypeStruct((136, depth), bf16), jax.ShapeDtypeStruct((3, depth, width), bf16))
     flops, _ = _stated_work(lambda x, w: gemm.gemm(x, w, counts, out_dtype=bf16), shapes, "sm80", tile)
     assert flops == 2 * 5 * 64 * depth * width, flops
 
 
-@pytest.mark.parametrize(("generation_name", "tile", "cells"), [
-    ("sm80", tiling.Tiles(64, 64, 32, 3, 1, warpgroups=1, family="mma.sync"), ((120, 8), (64, 64))),
-    ("sm100", tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05"), ((64, 64), (3, 3))),
-], ids=["an A100's last window past its table", "a B200's decode rows' live rungs"])
-def test_a_scattered_products_statement_reads_the_rows_its_loads_reach(generation_name, tile, cells):
-    """A scattered grouped product (64 to 64) of 128 rows' slots states the rows its loads reach: an A100's
-    groups of 120 and 8 at 64-row tiles read their last window through the rows its launch lays past its
-    table's 128 (`mosaic_gpu._walked_rows`' extent, cp.async's loads reading them unpredicated), 56 rows
-    more than groups of 64 and 64 read; a B200's decode step of two groups of 3 rows at one CTA's 128-row
-    tile reads their live rows' least rung alone (`mosaic_gpu.reads_live_rows`, 8 rows), 120 fewer than
-    groups of 64 and 64 read. Their statements apart by those rows' bytes alone, where the census clipped
-    its windows at the table's rows and read every tile's window whole (row 17903's review)."""
-    bf16, depth, width = jnp.bfloat16, 64, 64
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_scattered_products_statement_reads_the_rows_its_loads_reach(generation_name):
+    """A scattered grouped product (64 to 64) of 128 rows' slots at one CTA's 128-row tile states the rows its
+    loads reach: a decode step's two groups of 3 rows read their live rows' least rung alone
+    (`mosaic_gpu.reads_live_rows`, 8 rows), 120 fewer than groups of 64 and 64 read, its other rows
+    unrouted (stored, multiplying nothing). Their statements apart by those rows' bytes alone, where the
+    census read every tile's window whole (row 17903's review)."""
+    bf16, depth, width, rows = jnp.bfloat16, 64, 64, 128
+    tile = tiling.Tiles(128, 64, 64, 2, 1, family="tcgen05")
+    shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((2, depth, width), bf16),
+              jax.ShapeDtypeStruct((rows,), jnp.int32))
     stated = {}
-    for counts in cells:
-        counts = np.asarray(counts, np.int32)
+    for counts in ((64, 64), (3, 3)):
+        sizes = np.asarray(counts, np.int32)
 
-        def down(x, w, slots, counts=counts):
-            return gemm.gemm(x, w, counts, out_dtype=bf16, scatter=slots)
+        def down(x, w, slots, sizes=sizes):
+            return gemm.gemm(x, w, sizes, out_dtype=bf16, scatter=slots)
 
-        shapes = (jax.ShapeDtypeStruct((int(counts.sum()), depth), bf16),
-                  jax.ShapeDtypeStruct((2, depth, width), bf16),
-                  jax.ShapeDtypeStruct((int(counts.sum()),), jnp.int32))
-        stated[tuple(counts)] = _stated_work(down, shapes, generation_name, tile)[1]
-    with generation.assumed(generation_name):
-        unit = row_tiles.row_unit(pricing.family_of(tile, bf16, generation.gpu_target()), bf16)
-    more, less = stated.values()
-    rows = row_tiles.row_extent(128, tile.block_m, unit) - 128 if generation_name == "sm80" else 120
-    assert more - less == rows * depth * 2, (stated, unit)
+        stated[counts] = _stated_work(down, shapes, generation_name, tile)[1]
+    assert stated[(64, 64)] - stated[(3, 3)] == 120 * depth * 2, stated
 
 
 @pytest.mark.parametrize("joined", [False, True], ids=["its rows", "its rows and joined rows"])

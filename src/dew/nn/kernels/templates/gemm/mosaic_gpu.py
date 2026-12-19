@@ -91,6 +91,7 @@ from dew.nn.kernels.templates.gemm.allocations import (
     multicast,
     operand_streams,
     parts_staged,
+    piece_columns,
     side_plan,
     stepped_sides,
     stores_whole,
@@ -739,7 +740,7 @@ def _laid(group_sizes, first, matrices: int, tiles: Tiles, family: mosaic.Family
     return table, row_tiles.census(
         group_sizes, m, row_tile, unit, matrices, tiles.share, first, table=table,
         within=lhs.shape[0] if windowed(family, bool(interpret), gather is not None) else None,
-        rungs=tuple(rows for _, rows in rings.live_rungs(tiles.block_m)) if live else None)
+        rungs=live_rows_rungs(tiles) if live else None)
 
 
 def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tuple) -> unit_cost.Stated:
@@ -1141,7 +1142,7 @@ def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int |
     run (`axes.run_origins`), one held whole all of that axis (`axes.whole_origins`), into its staging and
     barrier at `wg`, at its `slot` of them where it holds several (`Tiles.side_slots`: a consumer's barriers
     its slots' in a row), its first `columns` where a chunk reads fewer than it stages (a ragged width's
-    last, `_spanned`), and the axes its tile holds."""
+    last, `allocations.piece_columns`), and the axes its tile holds."""
     return ([(gmem.at[axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
                                  | axes.at_group(side_axes, gmem.shape, group)
                                  | axes.whole_origins(side_axes))],
@@ -1149,13 +1150,6 @@ def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int |
               barrier.at[wg] if slot is None else barrier.at[wg * smem.shape[1] + slot])
              for gmem, side_axes, smem, barrier in sides],
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
-
-
-def _spanned(start, staged: int, width: int) -> int:
-    """Dew: the columns of a `width`-wide tile's side tiles staged `staged` at a time a chunk from column
-    `start` reads: `staged`, a ragged width's last chunk what is left (`stores.column_spans`, row 17930); a
-    chunk at a traced column a whole one (`Issuer.rolled_chunks` rolls no ragged width)."""
-    return staged if not isinstance(start, int) else min(staged, width - start)
 
 
 def _staged_slots(side: tuple) -> int:
@@ -1168,7 +1162,7 @@ def _staged_slots(side: tuple) -> int:
 def _side_staging(smem, wg, slot: jax.Array | int | None = None, side_axes: tuple = (),
                   columns: int | None = None):
     """Dew: consumer `wg`'s staging of a side operand on `side_axes`, at its `slot` where it holds several
-    (`Tiles.side_slots`), its first `columns` where given (`_spanned`)."""
+    (`Tiles.side_slots`), its first `columns` where given (`allocations.piece_columns`)."""
     staging = smem.at[wg] if slot is None else smem.at[wg].at[slot]
     if columns is None:
         return staging
@@ -1183,8 +1177,8 @@ class _StagedSides:
     the tile's columns a read-out chunk at a time (`chunked`), in two slots its first chunk's copies issued
     as it starts, each next chunk's as the last one's are read out, under the last chunk's epilogue and
     stores, in one each chunk's as it is read out, a ragged width's last chunk its own columns
-    (`_spanned`), and each other side (`whole`, a row's value, a group's) once, its copies issued beside
-    its first chunk's and awaited with them (row 17914's review)."""
+    (`allocations.piece_columns`), and each other side (`whole`, a row's value, a group's) once, its copies
+    issued beside its first chunk's and awaited with them (row 17914's review)."""
 
     def __init__(self, family: mosaic.Family, sides: tuple, width: int, read: int | None, *, origins: dict,
                  group, wg):
@@ -1222,7 +1216,7 @@ class _StagedSides:
     def _copies(self, start, *, issued: jax.Array | bool) -> Callable[[], None]:
         # The chunked sides' copies of the chunk from column `start` into its slot, its own columns, issued
         # where `issued`.
-        span = _spanned(start, self.plan.staged, self.width)
+        span = piece_columns(start, self.plan.staged, self.width)
         copies, held = _side_copies(self.chunked, {**self.origins, 'columns': pl.ds(
             self.origins['columns'].start + start, span)}, self.group, self.wg, self._slot(start), span)
         return self.family.loading(copies, **held, issued=issued)
@@ -1254,7 +1248,7 @@ class _StagedSides:
         along its leading axis the tuple of its entries' (`axes.entries`), each a side of its other axes as
         `(aval, load)`, read where the epilogue first uses it (`called`)."""
         own = {'columns': slice(start, start + columns)}
-        at = {'columns': slice(0, _spanned(start, self.plan.staged, self.width))}
+        at = {'columns': slice(0, piece_columns(start, self.plan.staged, self.width))}
         views = []
         for (_, side_axes, smem, _), chunked in zip(self.sides, self.plan.chunked, strict=True):
             staging = _side_staging(smem, self.wg, self._slot(start) if chunked else None)
@@ -1489,6 +1483,12 @@ def reads_live_rows(family: mosaic.Family, tiles: Tiles, *, dense: bool, transpo
     price read (`grouped_mosaic._Mosaic._priced`)."""
     return (not dense and not transpose_lhs and not packed_rows and not chained and family.bounded_loads
             and not family.pairs_product and rows <= groups * tiles.block_m)
+
+
+def live_rows_rungs(tiles: Tiles) -> tuple[int, ...]:
+    """Dew: the rows a tile reading its live rows alone (`reads_live_rows`) loads at each rung
+    (`rings.live_rungs`), as its launch's census states them and its planner's prices them."""
+    return tuple(rows for _, rows in rings.live_rungs(tiles.block_m))
 
 
 def _live_views(views: dict, live, *, gathered: dict[str, bool]) -> dict:

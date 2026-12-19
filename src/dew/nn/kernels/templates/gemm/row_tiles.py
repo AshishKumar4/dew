@@ -206,8 +206,10 @@ class Census(NamedTuple):
     them its unrouted rows take (`unrouted`:
     `_packed`'s last group, stored and finished, multiplying nothing, `mosaic_gpu._gmm_scheduled`); its
     groups holding rows (`groups`) and the matrices those read (`matrices`: one where they share it,
-    `shares_matrix`). Its planner's price and its launch's statement (`mosaic_gpu._walk`) read it alike,
-    its grid's slots, the data's most, apart."""
+    `shares_matrix`); the rows its routed tiles' loads read, summed (`rows_read`: each tile's least rung
+    holding its own live rows where it reads them alone, a decode step's groups of 1, 1, 1 and 61 rows
+    8, 8, 8 and 64 of them, else its tile). Its planner's price and its launch's statement
+    (`mosaic_gpu._walk`) read it alike, its grid's slots, the data's most, apart."""
 
     rows: int
     tiles: int
@@ -217,6 +219,7 @@ class Census(NamedTuple):
     unrouted: int
     groups: int
     matrices: int
+    rows_read: int
 
     @property
     def stores(self) -> int:
@@ -263,7 +266,7 @@ def census(sizes, rows: int, tile: int, unit: int, matrices: int, share: int, fi
     return Census(int(end[routed].max(initial=0)), int(np.count_nonzero(routed)), int(np.count_nonzero(held)),
                   int((window + tile).max(initial=0)), int((window + read).max(initial=0)),
                   int(np.count_nonzero(laid & ~routed)), np.unique(group[routed]).size,
-                  np.unique(matrix[routed]).size)
+                  np.unique(matrix[routed]).size, int(read.sum()))
 
 
 def _owned(through: tables.Column, before: tables.Column, groups: TileGroup, tile: int, tiles: int,

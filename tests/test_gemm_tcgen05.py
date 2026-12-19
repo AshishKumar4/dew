@@ -5,6 +5,7 @@ folded in by template push piece 7, and its two-CTA pair `mosaic_sm100.PAIR`."""
 import contextlib
 import dataclasses
 import functools
+import math
 
 import fla_gdn_support as support
 import jax
@@ -918,6 +919,34 @@ def test_a_b200s_one_step_read_waits_on_its_early_copies_past_its_products():
     assert finished[2048][0] == finished[2048][1], finished
 
 
+def test_a_b300s_ragged_tile_prices_the_side_columns_its_last_piece_copies():
+    """A B300 tcgen05 tile 160 columns wide, read out 64 at a time, its epilogue's side of a tile's rows by
+    its columns staged a read-out chunk at a time beside a row's value staged once (`allocations.side_plan`):
+    the bytes its finish's copies move are its own columns', 64, 64 and its ragged last piece's 32
+    (`SidePlan.spans`, as its launch copies them), its first piece's the row's and its first chunk's, where
+    three whole 64-column pieces were priced, a fifth more; and its finish waits on each piece's copy at
+    its own bytes (row 18002)."""
+    from dew.nn.kernels.templates.gemm import pricing
+
+    tile = tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05", side_slots=2)
+    bf16, f32 = jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)
+    with generation.assumed("sm103"):
+        target = generation.gpu_target()
+        family = pricing.family_of(tile, bf16, target)
+        awaits = pricing.side_awaits(family, (128, 160), 64, ((("rows", "columns"), bf16), (("rows",), f32)),
+                                     target, turns=2, slots=2)
+    assert awaits.pieces == ((128 * 64 * 2 + 128 * 4, 64), (128 * 64 * 2, 64), (128 * 32 * 2, 32)), awaits
+    assert awaits.moved == 128 * 160 * 2 + 128 * 4, awaits
+    # Its finish's quote (`SplitWalk.finished`, a byte a step): each next piece's copy waits at its own bytes
+    # past the epilogue of the 64-column piece before it, which hides the short last copy wholly and a full
+    # one's in part, where each piece's epilogue was priced a third of the tile's.
+    chunk = 128 * 48 * 2
+    walk = pricing.SplitWalk(1, 1, 1, 1, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, finishing=chunk * 160 / 64,
+                             awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=1)
+    (first, _), (full, _), _ = awaits.pieces
+    assert math.isclose(walk.finished(), chunk * 160 / 64 + first + full - chunk, rel_tol=1e-12), walk
+
+
 def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them():
     """A B300 gated site's read (`_streams_read`: 32768 rows into four streams of 2048), its streams' tiles
     staged a read-out chunk at a time at a pair's 128 x 64 tile of one, two and three programs a
@@ -1210,7 +1239,7 @@ def test_a_b300s_adapted_shift_copies_each_side_tile_once_at_its_multiprocessors
     # A consumer's share of the state's and sources' tiles (bf16), the six `c_s` columns' and shares (fp32).
     rows, f32, bf16 = tile.share, jnp.dtype(jnp.float32).itemsize, jnp.dtype(jnp.bfloat16).itemsize
     assert walk.awaited_bytes == 7 * rows * columns * bf16 + 6 * (columns + rows) * f32, (tile, walk)
-    bare = dataclasses.replace(walk, awaited_pieces=1)
+    bare = dataclasses.replace(walk, awaited_pieces=())
     # The busiest multiprocessor's tiles' every consumer's side bytes, at its share of the memory's rate.
     copied = walk.stores // walk.multiprocessors * walk.consumers * walk.awaited_bytes
     assert walk.output >= walk.wave, walk
