@@ -791,7 +791,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         # thread held the tile's whole row, ptxas's least spill-free cap 144 at 128 columns and 208 at 192
         # where a chunk's model holds 112 (the compile gate's caps scan, EM-least). Fewer where its hook
         # takes fewer (`columns`, `gemm.pricing.hook_chunk`: a narrower stated staging's), never more; a
-        # width no whole number of them its last chunk the rest (a 160-column tile's 64, 64 and 32, row 17930).
+        # width no whole number of them its last chunk the rest (a 160-wide tile's 64, 64 and 32, row 17930).
         width = accumulators[0].shape[1]
         columns = self._read_columns(width, columns)
         for first in range(0, width, columns):
