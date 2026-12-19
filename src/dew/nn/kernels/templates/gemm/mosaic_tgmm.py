@@ -195,8 +195,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         lhs = rows_padded(lhs, 1, block_m)
     walk_tables = _stacked_groups(row_tiles.walk_tables(sizes, block_k, origin))
     # A tile summed across programs adds their exact partials by IEEE adds (`Family.fixed_up`), as a split's.
-    # Cotangents side by side a tile one program stores: no partials fixed up. An epilogue's side tiles are
-    # taken by a tail tile's combiner (`_tgmm_finishing`).
+    # Cotangents side by side a tile one program stores: no partials fixed up (side tiles: `_tgmm_finishing`).
     tail = _dense_tail(tiles, lhs.dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
                        balanced=dense and side_by_side is None and balanced,
                        stored=out_dtype.itemsize, gradient=True, plain=unstaged and not exact_sums)
