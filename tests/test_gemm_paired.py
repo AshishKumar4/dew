@@ -3,6 +3,7 @@ against the two products combined; the hooked cases it shares are test_gemm_temp
 
 import contextlib
 import functools
+import itertools
 from collections.abc import Callable, Iterator
 
 import jax
@@ -522,7 +523,7 @@ def test_a_pairs_kernel_gradients_store_through_one_hook_in_their_one_launch(gat
     bounds = np.cumsum((0, *sizes))
     for found, cotangent in zip(got, cotangents, strict=True):
         wide = np.asarray(cotangent, np.float64)
-        sums = np.stack([rows[start:end].T @ wide[start:end] for start, end in zip(bounds, bounds[1:])])
+        sums = np.stack([rows[start:end].T @ wide[start:end] for start, end in itertools.pairwise(bounds)])
         want = _round_trip(jnp.asarray(sums, jnp.float32))
         np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
 

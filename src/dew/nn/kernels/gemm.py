@@ -252,18 +252,22 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
 
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
-    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`: its rows' cotangent
-    # hooked, or a matrix's, or every matrix's of a pair or side by side, each at its leaf's place).
+    # Bound by its meaning; its launch states its forward and its pullback (`_pulled`, its operands hooked).
     pulled = _grouped_bound(backward)
-    further = 3 + len(prologue_arrays) + len(epilogue_arrays)  # a pair's or beside matrices' first leaf
-    hookable = (0, 1, *range(further, further + (paired is not None) + len(beside)))
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
-        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, hooked_operands=hookable,
-        hooked_scalars=(1,), zero_cotangents=True, unread=(9,) if retained is None else (),
-        nested=not any(named), primal=primal))
+        selected_value, launch=True, forward=forward, pulled=pulled, hooked=pulled, zero_cotangents=True,
+        hooked_operands=_hooked_leaves(prologue_arrays, epilogue_arrays, paired, beside), hooked_scalars=(1,),
+        unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
     outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside, gathered)
     return outs[0] if formed_alone else outs
+
+
+def _hooked_leaves(prologue_arrays: tuple, epilogue_arrays: tuple, paired, beside: tuple) -> tuple[int, ...]:
+    """The leaves of `gemm`'s operands its pullback's hook takes (`_pulled`): its rows (0), its matrix (1) and
+    a pair's or matrices beside's, each at its leaf's place past the group sizes and the hooks' sides."""
+    further = 3 + len(prologue_arrays) + len(epilogue_arrays)
+    return (0, 1, *range(further, further + (paired is not None) + len(beside)))
 
 
 _EPILOGUE_CAPABLE: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
@@ -360,14 +364,12 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     """`gemm`'s reverse mode at `call` (its launch's `Realization.pulled`): the cotangents of the operands'
     leaves at `live`, from the outputs' `cotangent`, None for an output no reverse pass reaches. With `hook`
     (its `Realization.hooked`), `(fused, rest)`: the hook's results in `stored_as`' dtypes and the other
-    leaves'. At `operand` 0, the rows' cotangent's consumers formed as its input gradient's epilogue
+    leaves'; at `operand` 0, the rows' cotangent's consumers as its input gradient's epilogue
     (`RowsCotangent`), refused (`KernelRefused`) where that product is no plain call's one launch (its rows
-    gathered, scattered or formed by a prologue, a pair or matrices beside, its operand held) or a side
-    spans none of the cotangent's dimensions (`pulled_sides`); at a matrix's, or at every matrix of a pair or
-    side by side (`operand` a tuple of their places: the same consumers of each, their results in its
-    order), the kernel gradients' epilogue (`_matrix_hooked`). A combined product's
-    (`combined.Combined`) weighing and prologue pulled back in its input gradient's epilogue where it takes
-    them (`gemm_route.combined_pulled`)."""
+    gathered, scattered or formed by a prologue, a pair or matrices beside, its operand held) or a side spans
+    none of the cotangent's dimensions (`pulled_sides`); at a matrix's, or every matrix's of a pair or side by
+    side (a tuple of their places), their kernel gradients' (`_matrix_hooked`). A combined product's weighing
+    and prologue pulled back in its input gradient's epilogue where it takes them (`combined_pulled`)."""
     from dew.nn.kernels.gemm_route import combined_pulled
 
     prologue, prologue_axes, epilogue, epilogue_axes = (call.prologue, call.prologue_axes, call.epilogue,
@@ -450,10 +452,9 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     given = (own_rhs, *(() if own_paired is None else (own_paired,)), *own_beside)
     # A pair's or matrices side by side's kernel gradients, every one wanted, one launch where it takes them.
     unnarrowed = tuple(work if not each else None for work, each in zip(works, narrow, strict=True))
-    together = (_gradients_together(multiplied, d_products, matrices, given, group_sizes, compute, unnarrowed,
-                                    {**options, 'tables': (gather, read)})
-                if wanted.issuperset(places) else None)
     tabled = {**options, 'tables': (gather, read)}
+    together = (_gradients_together(multiplied, d_products, matrices, given, group_sizes, compute, unnarrowed,
+                                    tabled) if wanted.issuperset(places) else None)
     gradients = together or [None if place not in wanted
                              else jnp.zeros(own.shape, own.dtype) if d_product is None
                              else as_given(_kernel_gradient(multiplied[0], d_product, matrix, group_sizes,
@@ -461,9 +462,9 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
                              for place, d_product, matrix, own, work
                              in zip(places, d_products, matrices, given, unnarrowed, strict=True)]
     # A hooked matrix's update (`_matrix_hooked`) leaves with every parameter gradient and dX: one fence.
-    fused = None if not hooked else _matrix_hooked(
-        hook, stored_as, tuple(places.index(each) if each in places else -1 for each in hooked), multiplied,
-        (d_products, matrices, given), group_sizes, compute, (works, unnarrowed), tabled)
+    fused = None if hook is None or not hooked else _matrix_hooked(
+        hook, stored_as, (hooked, places), multiplied, (d_products, matrices, given), group_sizes, compute,
+        (works, unnarrowed), tabled)
     d_sides = tuple(_as_cotangent(d, a) for d, a in zip(d_epilogue, epilogue_arrays, strict=True))
     d_lhs, (gradients, d_prologue, d_sides, fused) = with_gradients_formed(
         d_lhs, (gradients, d_prologue, d_sides, fused))
@@ -480,18 +481,20 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     return tuple(leaves[index] for index in live)
 
 
-def _matrix_hooked(hook: Hook, stored_as: tuple, at: tuple[int, ...], multiplied: tuple, products: tuple,
+def _matrix_hooked(hook: Hook, stored_as: tuple, hooked: tuple, multiplied: tuple, products: tuple,
                    group_sizes, compute, works: tuple, plain: dict) -> tuple:
-    """`_pulled`'s hook on its matrices' cotangents (`at`, each one's place among them) as their kernel
-    gradients' epilogue (`MatrixCotangent`): its results, one each in `stored_as`' dtype, each matrix's own
-    shape (`as_given`), in `at`'s order. One matrix read as it lies (no pair or matrices beside, no stacked
-    layer, not transposed), its cotangent in `compute` (no wider `works`), its sides laid by its dimensions as
-    given (`sides.matrix_sides`); or every matrix of a pair or side by side, the hook of no side, their
-    kernel gradients one launch over their cotangents side by side (`_gradients_together`), the same
-    consumers stored through by each: never a pair split, one of its matrices hooked apart from the other's
-    launch. Refused (`KernelRefused`) otherwise, its consumers left to run as written."""
+    """`_pulled`'s hook on its matrices' cotangents (`hooked`: the leaves it hooks and every matrix's leaf) as
+    their kernel gradients' epilogue (`MatrixCotangent`): its results, one each in `stored_as`' dtype, each
+    matrix's own shape (`as_given`), in the hooked leaves' order. One matrix read as it lies (no pair or
+    matrices beside, no stacked layer, not transposed), its cotangent in `compute` (no wider `works`), its
+    sides laid by its dimensions as given (`sides.matrix_sides`); or every matrix of a pair or side by side,
+    the hook of no side, their kernel gradients one launch over their cotangents side by side
+    (`_gradients_together`), the same consumers stored through by each: never a pair split, one of its
+    matrices hooked apart from the other's launch. Refused (`KernelRefused`) otherwise, its consumers left
+    to run as written."""
     d_products, matrices, given = products
     works, unnarrowed = works
+    at = tuple(hooked[1].index(each) if each in hooked[1] else -1 for each in hooked[0])
     every = len(matrices) > 1 and sorted(at) == list(range(len(matrices))) and not hook.sides
     laid = hook_sides.matrix_sides(hook.sides, given[0].shape)
     if (laid is None or hook.fn is None or not (at == (0,) and len(matrices) == 1 or every)

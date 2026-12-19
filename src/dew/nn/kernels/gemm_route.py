@@ -18,8 +18,8 @@ import numpy as np
 from flax.typing import PrecisionLike
 
 from dew import _cache
-from dew.nn.kernels import combined, generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.kernels import combined, generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import (
     _UNBUILT,
     _entrywise,
