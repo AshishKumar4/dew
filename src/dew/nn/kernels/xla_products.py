@@ -243,10 +243,10 @@ def ragged_placement(sources: tuple) -> jax.sharding.NamedSharding | None:
     not (`out_sharding`: JAX infers no placement for a ragged dot, "Explicit sharding inference for
     ragged_dot_general is not currently implemented"): each output dimension placed as the operand
     dimension it comes from (`sources`, each `(operand, axis)`, or None for one no operand dimension gives: a
-    group axis), a contraction's sum whole, a mesh axis placing two dimensions placing the first alone; whole
-    on the context's mesh where no operand's type names one but the context's has an Explicit axis; None
-    otherwise."""
-    from dew.mesh import mesh_axes
+    group axis), a contraction's sum whole, a mesh axis placing two dimensions placing the first alone
+    (`mesh.placed_once`: a later dimension keeps its other axes); whole on the context's mesh where no
+    operand's type names one but the context's has an Explicit axis; None otherwise."""
+    from dew.mesh import placed_once
     from dew.nn.sharding import explicit_placement
 
     shardings = [None if source is None else explicit_placement(jax.typeof(source[0])) for source in sources]
@@ -258,14 +258,11 @@ def ragged_placement(sources: tuple) -> jax.sharding.NamedSharding | None:
         if context.empty or not context.explicit_axes:
             return None
         return jax.sharding.NamedSharding(context, jax.sharding.PartitionSpec())
-    spec, used = [], set()
+    entries = []
     for source, each in zip(sources, shardings, strict=True):
         axis = 0 if source is None else source[1] % source[0].ndim
-        entry = None if each is None or axis >= len(each.spec) else each.spec.partitions[axis]
-        axes = set(mesh_axes(entry)) if entry is not None else set()
-        spec.append(entry if axes and not axes & used else None)
-        used |= axes if spec[-1] is not None else set()
-    return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*spec))
+        entries.append(None if each is None or axis >= len(each.spec) else each.spec.partitions[axis])
+    return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*placed_once(entries)))
 
 
 def step_scaled(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array, row_scales: jax.Array,

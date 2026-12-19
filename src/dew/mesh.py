@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 
 import jax
 from flax import linen as nn
@@ -163,6 +163,20 @@ def mesh_axes(assignment: MeshAxes) -> tuple[str, ...]:
     if assignment is None:
         return ()
     return (assignment,) if isinstance(assignment, str) else tuple(assignment)
+
+
+def placed_once(entries: Sequence[MeshAxes]) -> tuple[MeshAxes, ...]:
+    """`entries`, a placement's dimensions' mesh axes in order, each keeping only the axes no earlier one
+    places (None where none remain): a mesh axis places the first dimension that names it, as a product's
+    output placed from its operands' dimensions takes them (`xla_products.ragged_placement`,
+    `gemm_route.cells_mapped`)."""
+    used: set[str] = set()
+    placed = []
+    for entry in entries:
+        kept = tuple(axis for axis in mesh_axes(entry) if axis not in used)
+        used.update(kept)
+        placed.append(None if not kept else kept[0] if len(kept) == 1 else kept)
+    return tuple(placed)
 
 
 def spec_axes(spec: jax.sharding.PartitionSpec) -> set[str]:
