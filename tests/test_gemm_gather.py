@@ -722,9 +722,10 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
         generation_name):
     """A scattered down projection of 32 experts' 8192 rows (2048 to 2048) states its work as its planner
     prices it (`row_tiles.table_census`, `mosaic_gpu._gmm_walk`): in a 128-expert bank its launch's work as
-    its emission counts it (`emission.launched_kernels`) reads the 32 routed experts' matrices alone and
+    its emission counts it (`emission.work_of`) reads the 32 routed experts' matrices alone and
     walks their tiles alone, as in a 32-expert bank but for its table's slots, where it stated all 128
     matrices and every group's most tiles (row 17903)."""
+    from dew.nn import programs
     from dew.nn.kernels.templates import emission
 
     bf16, depth, width = jnp.bfloat16, 2048, 2048
@@ -740,9 +741,10 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
                   jax.ShapeDtypeStruct((8192,), jnp.int32))
         with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
             traced = jax.make_jaxpr(down)(*shapes)
-        launches = emission.launched_kernels(traced.jaxpr)
-        assert launches is not None and len(launches) == 1, launches
-        estimates[experts] = launches[0][1].work
+        works = [emission.work_of(each) for each in programs.equations(traced.jaxpr)
+                 if each.primitive in programs.NATIVE_KERNELS]
+        assert len(works) == 1 and works[0] is not None, works
+        estimates[experts] = works[0]
     many, few = estimates[128], estimates[32]
     assert many.flops == few.flops, estimates
     assert 0 <= many.device_bytes - few.device_bytes < depth * width * 2, estimates
