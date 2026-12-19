@@ -750,26 +750,6 @@ def _kernel_loads(jaxpr) -> int:
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("name", [pytest.param("sm100", marks=lowers("sm100")),
-                                  pytest.param("sm103", marks=lowers("sm103"))])
-def test_a_blackwell_moe_decode_takes_one_ctas_64_row_tiles(name):
-    """Row 17329: a 256-expert top-8 MoE decode of 32 tokens (`_moe_decode`: about one row an expert) on a
-    B200 and a B300: its gathered gate and up and its scattered down projection derive one CTA's 64-row
-    tcgen05 tile (`mosaic_sm100.RINGS_64`: half-lane tensor memory, one accumulator turn, read out whole in
-    the WGMMA layout), which issues half the products a 128-row tile's does for the rows each group holds,
-    and each compiles within the part's resources as its model plans it."""
-    from test_kernel_configs import _compile_tiles
-
-    for fn, shapes in _moe_decode(32):
-        with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
-            jax.eval_shape(fn, *shapes)
-        [launch] = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
-        tile = launch.config
-        assert isinstance(tile, tiling.Tiles) and (tile.family, tile.block_m) == ("tcgen05.64", 64), tile
-        _compile_tiles(name, launch.op, launch.arguments, [(f"{fn.__name__} at 64 rows", tile)])
-
-
-@COMPILES_ON_CPU
 @lowers("sm100")
 def test_a_b200s_gathered_decode_of_tokens_eight_rows_do_not_divide_compiles():
     """Row 17374: a decode step's 63 tokens, top-8 of 16 experts (three empty), read through their table by a

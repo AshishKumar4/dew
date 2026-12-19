@@ -5,6 +5,7 @@ named in the run's records, its state resuming either way; exact refuses the dif
 import dataclasses
 
 import numpy as np
+import pytest
 from recording import RecordingTracker
 from test_run_budgets import BATCH, PEAK, Pulled, records
 
@@ -56,17 +57,25 @@ def test_a_step_compiled_ahead_over_a_resume_opens_its_shares_stream_once(tmp_pa
         np.testing.assert_array_equal(batch["x"], next(stream)["x"])
 
 
+RAMP_RESUMES = {"8 records a step then 32, under one no step of which ends there": ((8, 24, 8), (16, 16, 32)),
+                "8 records a step then 32, under one a step of which ends there, its next another":
+                    ((8, 24, 8), (8, 8, 24)),
+                "no ramp, under one a step of which ends there, its next another": (None, (8, 8, 48))}
+"""Ramps a run is saved under at its first step's position and resumed under (each its start, increment and
+samples; None, none): one ramping from 8 records a step to 32 at once, at 8 records, resumed from 16, and from
+8 by 8, its next step 16 records; one of no ramp, at 32 records, resumed from 8 by 8 over 48, a step of which
+ends at 32 and its next reads 24."""
 
 
-
-def test_a_ramped_run_resumed_under_a_ramp_no_step_of_which_ends_at_its_position_restarts_or_is_refused(
-        tmp_path):
-    """A run of batches of 32 whose ramp starts at 8 records a step, checkpointed at its first step's 8
-    records, resumed under a ramp from 16, no step of which ends there: a relaxed resume starts its data
-    again and trains on to its steps, an exact one refuses the position as another plan's (`PlanChanged`, row
-    17437: the ramp's refusal was no plan's, which ended the relaxed resume too)."""
-    import pytest
-
+@pytest.mark.parametrize("ramps", list(RAMP_RESUMES))
+def test_a_ramped_run_resumed_under_another_ramp_restarts_or_is_refused(tmp_path, ramps):
+    """A run of batches of 32 under a ramp or none, checkpointed at its first step, resumed under another ramp
+    (`RAMP_RESUMES`): one no step of which ends at its position, or one a step of which does, whose next step
+    reads other records than the run's would: a relaxed resume starts its data again and trains on to its
+    steps, an exact one refuses the position as another plan's (`PlanChanged`, row 17437: the ramp's refusal
+    was no plan's, which ended the relaxed resume too; row 17581: a ramp ending a step there resumed into its
+    own steps, its plan stating none of them, and its review: a run of no ramp stated none, read as a position
+    an earlier Dew saved); under its own, an exact resume trains on."""
     from dew.data.compile import compile
     from dew.data.dataset import Ramp
     from dew.data.plan import PlanChanged
@@ -74,17 +83,18 @@ def test_a_ramped_run_resumed_under_a_ramp_no_step_of_which_ends_at_its_position
 
     (x,) = records(0)
 
-    def fit(ramp: Ramp, steps: int, data_resume: str):
-        loader = ramped(compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32),
-                                resume=data_resume), ramp)
+    def fit(ramp: tuple[int, int, int] | None, steps: int, data_resume: str):
+        read = compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32), resume=data_resume)
+        loader = read if ramp is None else ramped(read, Ramp(*ramp))
         trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
                           advanced=TrainerAdvanced(data_resume=data_resume))
         return trainer.fit(loader, steps=steps, log_every=1, checkpoint_every=1)
 
-    fit(Ramp(start=8, increment=24, samples=8), 1, "relaxed")
-    other = Ramp(start=16, increment=16, samples=32)
+    saved, other = RAMP_RESUMES[ramps]
+    fit(saved, 1, "relaxed")
     with pytest.raises(PlanChanged):
         fit(other, 3, "exact")
+    assert int(fit(saved, 2, "exact").step) == 2
     assert int(fit(other, 3, "relaxed").step) == 3
 
 
@@ -93,13 +103,40 @@ def every(row) -> bool:
     return True
 
 
+def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_refused(tmp_path, monkeypatch):
+    """A run of batches of 32 ramping from 8 records a step to 32 at once, checkpointed at its first step's 8
+    records by a Dew before plans stated a ramp's steps (`RAMP_STEPS`), resumed under a ramp from 8 by 8, a
+    step of which ends there, its next another: nothing the position holds states the ramp that saved it, so
+    an exact resume is refused, under its own ramp too, and a relaxed one starts its data again and trains on
+    to its steps (row 17581's review: it resumed into the other ramp's steps, on a warning)."""
+    from resumed_support import stating_no_ramp_steps
+
+    from dew.data.compile import compile
+    from dew.data.dataset import Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+
+    def fit(ramp: tuple[int, int, int], steps: int, data_resume: str):
+        read = compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32), resume=data_resume)
+        trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
+                          advanced=TrainerAdvanced(data_resume=data_resume))
+        return trainer.fit(ramped(read, Ramp(*ramp)), steps=steps, log_every=1, checkpoint_every=1)
+
+    with stating_no_ramp_steps(monkeypatch):
+        fit((8, 24, 8), 1, "relaxed")
+    for ramp in ((8, 8, 24), (8, 24, 8)):
+        with pytest.raises(PlanChanged):
+            fit(ramp, 3, "exact")
+    assert int(fit((8, 8, 24), 3, "relaxed").step) == 3
+
+
 def test_a_run_over_a_global_order_resumed_over_an_elastic_read_restarts_or_is_refused(tmp_path):
     """A run over a corpus's global order, checkpointed at its first step, resumed over the same corpus read
     elastically (`Pipeline.elastic`), with no ramp: its position is another lowering's, which a relaxed
     resume starts the data again past, training on to its steps, and an exact one refuses (`PlanChanged`,
     row 17475's review: the elastic read took the global position for a damaged share's)."""
-    import pytest
-
     from dew.data.compile import compile
     from dew.data.plan import PlanChanged
 
@@ -117,13 +154,15 @@ def test_a_run_over_a_global_order_resumed_over_an_elastic_read_restarts_or_is_r
     assert int(fit(elastic, 3, "relaxed").step) == 3
 
 
-def test_a_ramped_run_over_an_elastic_read_resumed_over_a_global_order_restarts_or_is_refused(tmp_path):
-    """A run whose ramp reads an elastic read (`Pipeline.elastic`), checkpointed at its first step, resumed
-    with the same ramp over the corpus's global order: its position is another lowering's, which a relaxed
-    resume starts the data again past, training on to its steps, and an exact one refuses (`PlanChanged`,
-    row 17437: the global ramp read the elastic one's position as a global count and refused it plainly)."""
-    import pytest
-
+@pytest.mark.parametrize("saved", ["a ramp over an elastic read", "a per-share read", "arrays handed whole"])
+def test_a_ramped_run_over_another_read_resumed_over_a_global_order_restarts_or_is_refused(tmp_path, saved):
+    """A run whose position is another read's, checkpointed at its first step: its ramp's over an elastic read
+    (`Pipeline.elastic`), a per-share read's own, its bare cursor (`read="streamed"`), or a run's handed its
+    arrays whole, its count of steps (`dew.data.handed`), resumed with a ramp over the corpus's global order:
+    its position is another lowering's, which a relaxed resume starts the data again past, training on to
+    its steps, and an exact one refuses (`PlanChanged`, row 17437: the global ramp read the elastic one's
+    position as a global count and refused it plainly; row 17579 and its review: it took a per-share read's,
+    and a handed batch's count, for damaged bytes, a hard error a relaxed resume ended at too)."""
     from dew.data.compile import compile
     from dew.data.dataset import Ramp
     from dew.data.plan import PlanChanged
@@ -132,15 +171,76 @@ def test_a_ramped_run_over_an_elastic_read_resumed_over_a_global_order_restarts_
     (x,) = records(0)
     ramp = Ramp(start=8, increment=24, samples=8)
 
-    def fit(chain, steps: int, data_resume: str):
+    def fit(loader, steps: int, data_resume: str):
         trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
                           advanced=TrainerAdvanced(data_resume=data_resume))
-        return trainer.fit(ramped(compile(chain, resume=data_resume), ramp), steps=steps, log_every=1,
-                           checkpoint_every=1)
+        return trainer.fit(loader, steps=steps, log_every=1, checkpoint_every=1)
 
-    elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
-    fit(elastic, 1, "relaxed")
+    if saved == "a per-share read":
+        fit(compile(Pipeline(Memory({"x": x})).repeat().batch(32), read="streamed"), 1, "relaxed")
+    elif saved == "arrays handed whole":
+        fit({"x": records(0, 32)[0]}, 1, "relaxed")
+    else:
+        elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
+        fit(ramped(compile(elastic, resume="relaxed"), ramp), 1, "relaxed")
     globally = Pipeline(Memory({"x": x})).repeat().batch(32)
     with pytest.raises(PlanChanged):
-        fit(globally, 3, "exact")
-    assert int(fit(globally, 3, "relaxed").step) == 3
+        fit(ramped(compile(globally, resume="exact"), ramp), 3, "exact")
+    assert int(fit(ramped(compile(globally, resume="relaxed"), ramp), 3, "relaxed").step) == 3
+
+
+def test_a_ramps_places_tell_apart_reads_its_restarts_opened_at_other_records():
+    """Two positions of a batch ramp over an elastic read that differ only in the record a restart opened its
+    read at (`Ramped.origin`), which the ramp restores two ways (`RampedStream.set_state`), are two places,
+    as every field it restores by is (`_position.place`, as `replanned` keeps them; row 17823: the origin
+    was left out of the place, and positions so differing compared as one)."""
+    import contextlib
+
+    from dew import _position
+    from dew.data.compile import compile
+    from dew.data.dataset import DataPartition, Ramp
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+    elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
+    reading = ramped(compile(elastic, resume="relaxed"), Ramp(start=8, increment=24, samples=8))
+    with contextlib.closing(reading.train(DataPartition())) as stream:
+        next(stream)
+        saved = stream.get_state()
+    read = _position.ramped(saved)
+    assert read is not None
+    restarted = _position.encode_ramped(dataclasses.replace(read, origin=read.origin + 8))
+    assert _position.place(saved) == _position.place(_position.encode_ramped(read))
+    assert _position.place(restarted) != _position.place(saved)
+
+
+def test_a_ramp_handed_a_share_cursor_that_lost_its_plan_refuses_it_as_damaged():
+    """A batch ramp over the corpus's global order, resuming relaxed, handed a per-share read's cursor
+    (`read="streamed"`) that lost its plan (`dew_data_plan`), its counters' format and Grain iterator
+    standing: the cursor is a Dew read's, read by its own decoder and refused as damaged, never taken for
+    another lowering's position (`PlanChanged`), which a relaxed resume starts the data again past, as a
+    custom reader's own cursor counting its reads is (row 17824: the damaged cursor was taken for a reader's
+    own and silently discarded)."""
+    import contextlib
+    import json
+
+    from dew.data.compile import compile
+    from dew.data.dataset import DataPartition, Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    (x,) = records(0)
+    corpus = Pipeline(Memory({"x": x})).repeat().batch(32)
+    with contextlib.closing(compile(corpus, read="streamed").train(DataPartition())) as saving:
+        next(saving)
+        cursor = json.loads(saving.get_state())
+    del cursor["dew_data_plan"]
+    ramp = ramped(compile(corpus, resume="relaxed"), Ramp(start=8, increment=24, samples=8))
+    with contextlib.closing(ramp.train(DataPartition())) as resumed, pytest.raises(ValueError) as refused:
+        resumed.set_state(json.dumps(cursor).encode())
+    assert not isinstance(refused.value, PlanChanged), refused.value
+    # A custom reader's own cursor, its progress and its child's position under the names a share's takes,
+    # holds no mark of Dew's: another lowering's.
+    custom = {"counters": 3, "iterator": {"offset": 7}}
+    with contextlib.closing(ramp.train(DataPartition())) as resumed, pytest.raises(PlanChanged):
+        resumed.set_state(json.dumps(custom).encode())

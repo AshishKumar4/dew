@@ -395,11 +395,13 @@ def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before
     """A balance stating the microbatches it dealt a step's rows among (`WorkBalance.split`), as a run saved
     before balances dealt by row shard states it, orders each window, at any count of shares, and reads its
     batches as that Dew did, and a position that Dew saved inside a window resumes into the rows it would
-    have read, over one share or two, and under a ramp, each stating the shares its checkpoint's processes
-    read over, as the checkpoint hands it on (`balance.shares_held`; row 17560: such a run's position was
-    refused, its balance's field unknown, its order dealt by row shard, and a position its plan predates
-    stated no count of shares, which no position that Dew saved states)."""
+    have read, over one share or two, each stating the shares its checkpoint's processes read over, as the
+    checkpoint hands it on (`balance.shares_held`; row 17560: such a run's position was refused, its
+    balance's field unknown, its order dealt by row shard, and a position its plan predates stated no count
+    of shares, which no position that Dew saved states); its ramp's, which states no ramp's steps, is the
+    plan's change (row 17581's review)."""
     from dew.data.balance import balanced_order, shares_held
+    from dew.data.plan import PlanChanged
 
     def saved(position: dict, shares: int) -> bytes:
         return shares_held(json.dumps(position).encode(), shares)
@@ -431,9 +433,10 @@ def test_a_balance_dealing_among_microbatches_reads_and_resumes_as_it_did_before
     ramped = ramped_split()
     with contextlib.closing(ramped(DataPartition())) as stream:
         assert indices(stream, 6) == LEGACY_SPLIT["ramp"]["batches"]
-    with contextlib.closing(ramped(DataPartition())) as resumed:
+    # Its ramp's position states no ramp's steps, which no byte of it tells: the plan's change (row 17581's
+    # review), which an exact resume refuses and a relaxed one starts its data again past.
+    with contextlib.closing(ramped(DataPartition())) as resumed, pytest.raises(PlanChanged):
         resumed.set_state(saved(LEGACY_SPLIT["ramp"]["position"], 1))
-        assert indices(resumed, 3) == LEGACY_SPLIT["ramp"]["batches"][3:]
 
 
 def ramped_split():

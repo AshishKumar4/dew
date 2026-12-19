@@ -1226,6 +1226,10 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
     an enclosing `_read` (`_cleaned`) skip redundant recursive DCE passes."""
     read = closed if _cleaned else _read(closed)
     base = None if _scope is None else _scope.fusion_base
+    if kernels:
+        from dew.algebra import gated_read
+
+        read = gated_read.rewritten(read, _base=base)
     # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
     # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.
     made = _within(fusion.opened_launches(read, _base=base) if kernels else read, accurate, saturation,

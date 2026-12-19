@@ -148,7 +148,7 @@ class GatedCase:
         bias = jax.eval_shape(_wide_bias, self.biases[:2])
         epilogue = _wide_epilogue(self.hook, self.dtype, _wide_labels(self.names), bias.fn)
         down_bias = self.biases[2]
-        with generation.routes(alone=True), _template_backend():
+        with generation.probing(), _template_backend():
             try:
                 call, product = gemm._gemm_call(
                     self.rows, wide_kernel, sizes, None, (), (), epilogue,
@@ -501,7 +501,7 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
             route = _route(retry())
         return _untaken(route, what)
 
-    with generation.routes(alone=True):
+    with generation.probing():
         try:
             sorted_lhs = (sorted_rows, rows.shape[-1])
             refused = untabled(pair_case(rows, gather, epilogue, output_dtypes), gather,

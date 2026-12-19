@@ -782,31 +782,69 @@ def test_a_candidate_whose_block_no_multiprocessor_launches_is_named_before_it_r
     assert tuning_run.past_block(made, generation.gpu_target("sm90").multiprocessor) == ["wide", "many"]
 
 
-PRICES = dict(enumerate((1.00, 1.01, 1.60, 2.40, 1.02, 3.00)))
-"""Six configs' prices: three within 2% of the cheapest, three 60% to 200% dearer."""
+@pytest.mark.parametrize("admitted", [True, False], ids=["admitted", "unadmitted"])
+def test_a_calibrated_sweep_keeps_normalized_derived_baseline(admitted):
+    """A calibrated sweep shortlist (`_shortlist`) whose op normalizes `heuristics_config` via
+    `op.tuning_config` (as Mosaic attention strips `Tiles.mode`) and derives distinct baselines across
+    placements: keeps `admission.derived` when admitted (distinct from live rederivation) and keeps the
+    recorded placement's normalized heuristic when unadmitted (distinct from ambient), even when calibrated
+    prices rank the expected baseline last (row 17820)."""
+    from dew.nn.kernels import tuning_evidence
 
+    @dataclasses.dataclass(frozen=True)
+    class _TaggedConfig(norm_swiglu.RowsConfig):
+        mode: str | None = None
 
-@pytest.mark.parametrize("measured", [0, tuning_run.CALIBRATED - 1, tuning_run.CALIBRATED],
-                         ids=["uncalibrated", "one short", "calibrated"])
-def test_a_sweep_ranks_first_the_configs_its_calibrated_prices_leave_a_chance(measured):
-    """A tuning sweep's order over six priced configs (`_ranked`): with its GPU model's family calibrated
-    (`CALIBRATED` configs measured beside their prices), it measures the three within 2% of the cheapest, its
-    derived config always (a dear one too), the three dearer held in reserve, cheapest first; a family a
-    measurement short of it, each in its own order until the sweep's next measurement joins its calibration
-    (`_Calibration.measured`); an empty space, none (row 17604)."""
-    def rows(first: int, last: int) -> list[tuple[str, str, float, float]]:
-        # Measured within 5% of their prices, as a calibrated family's spread holds them.
-        return [("GPU", "rows", 1.0, 1.0 + 0.05 * (k % 3 - 1)) for k in range(first, last)]
+    class _NormalizedOp(norm_swiglu.RmsForward):
+        def _get_heuristics_config(self, ba):
+            base = super()._get_heuristics_config(ba)
+            rows = base.rows * 2 if generation.gpu_target().multiprocessors == 76 else base.rows
+            return _TaggedConfig(rows, base.warps, mode="derived")
 
-    calibration = tuning_run._Calibration(rows(0, measured))
-    ranked, wanted = tuning_run._ranked(list(PRICES), PRICES, 0, calibration, "GPU", "rows")
-    if measured < tuning_run.CALIBRATED:
-        assert (ranked, wanted) == (list(PRICES), 6)
-        calibration.measured(rows(measured, tuning_run.CALIBRATED))
-        ranked, wanted = tuning_run._ranked(list(PRICES), PRICES, 0, calibration, "GPU", "rows")
-    assert (sorted(ranked[:wanted]), ranked[wanted:]) == ([0, 1, 4], [2, 3, 5]), ranked
-    assert tuning_run._ranked(list(PRICES), PRICES, 5, calibration, "GPU", "rows")[1] == 4
-    assert tuning_run._ranked([], {}, 0, calibration, "GPU", "rows") == ([], 0)
+        def variants(self, ba):
+            base = super()._get_heuristics_config(ba)
+            return tuple(_TaggedConfig(r, base.warps, mode="derived" if r == base.rows else None)
+                         for r in (base.rows, base.rows * 2, base.rows * 4, base.rows * 8,
+                                   base.rows * 16, base.rows * 32))
+
+        def tuning_config(self, config):
+            return dataclasses.replace(config, mode=None) if isinstance(config, _TaggedConfig) else config
+
+    catalog, own = _rtx_4080_placements()
+    _, raw_call = _facted_calls(catalog, own)
+    norm, own_ba = raw_call.keyed, raw_call.arguments
+    fields = {f.name: getattr(norm.op, f.name) for f in dataclasses.fields(norm.op) if f.init}
+    op = _NormalizedOp(**fields)
+    keyed = tokamax.BoundArguments(op, norm.arguments)
+    with tuning_run._placed_in(catalog):
+        ambient_norm = op.tuning_config(tuning_run._live_bucket(op, keyed).heuristics_config)
+    with tuning_run._placed_in(own):
+        bucket = tuning_run._live_bucket(op, keyed)
+        derived_raw = bucket.heuristics_config
+        own_norm = op.tuning_config(derived_raw)
+        configs = sorted(bucket.autotuning_configs, key=lambda c: c.rows)
+    admitted_norm = next(c for c in configs if c not in (ambient_norm, own_norm))
+    assert derived_raw != own_norm and own_norm != ambient_norm and own_norm in configs
+    expected = admitted_norm if admitted else own_norm
+    admission = (tuning_evidence.Admission({c: f"digest-{i}" for i, c in enumerate(configs)}, admitted_norm)
+                 if admitted else None)
+    call = tuning.Observed(op, keyed, None, tokamax.BoundArguments(op, own_ba.arguments), admission, own)
+    space = tuning_run._space(op, keyed, [call])
+
+    kind = "derived-baseline-gpu"
+    family = tuning_run._family(op)
+    # Price expected baseline dearest (3.0x) so only explicit derived-baseline retention keeps it.
+    priced_by_config = {c: 3.0 if c == expected else 1.0 + 0.01 * i for i, c in enumerate(space)}
+    cal_rows = [(kind, family, 1.0, 1.0 + 0.05 * (k % 3 - 1)) for k in range(tuning_run.CALIBRATED)]
+    try:
+        tuning_run._calibration(kind).measured(cal_rows)
+        with tuning_run._placed_in(catalog):
+            ranked, wanted = tuning_run._shortlist(
+                op, keyed, space, priced_by_config, admission=admission, placed=own, kind=kind, family=family)
+    finally:
+        for ignored in (False, True):
+            tuning_run._CALIBRATIONS.pop((kind, ignored), None)
+    assert expected in ranked[:wanted], (expected, ranked, wanted)
 
 
 def test_a_sweep_whose_ranked_picks_are_refused_measures_the_next_ranked_configs():
@@ -883,11 +921,8 @@ def test_a_sweep_ignoring_tokamaxs_cache_calibrates_on_its_own_measurements_alon
             tuning_run._CALIBRATIONS.pop((kind, ignored), None)
 
 
-@lowers("sm90")
-def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
-    """A pulled launch's price in a sweep (`_timed`, `_price`) is that of the program the sweep times, its
-    forward and pullback together (`report.reversed_run`): a gated delta net's recurrence at its derived tiles
-    on a compile-only H100 prices dearer pulled than its forward alone, by its backward walks' (row 17604)."""
+def _mosaic_recurrence_replay():
+    """H100 `recurrence.MOSAIC` `(specs, fill, tiles)` fixture shared by sweep pricing tests."""
     from test_recurrence_mosaic import resource_operands
 
     from dew.nn import programs
@@ -899,8 +934,120 @@ def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
     bound = recurrence.MOSAIC.bind(*resource_operands("qwen3.5-27b-gdn", jnp.bfloat16, 1, 256), None,
                                    bound=1.0)
     specs, fill = programs.holes((bound.args, bound.kwargs), described, is_leaf=described)
+    return recurrence.MOSAIC, specs, fill, recurrence.MOSAIC.derived(bound, generation.gpu_target())
+
+
+@lowers("sm90")
+def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
+    """A pulled launch's price in a sweep (`_timed`, `_price`) is that of the program the sweep times, its
+    forward and pullback together (`report.reversed_run`): a gated delta net's recurrence at its derived tiles
+    on a compile-only H100 prices dearer pulled than its forward alone, by its backward walks' (row 17604)."""
     with generation.assumed("sm90"):
-        tiles = recurrence.MOSAIC.derived(bound, generation.gpu_target())
+        mosaic_op, specs, fill, tiles = _mosaic_recurrence_replay()
         alone, pulled = (tuning_run._price(tuning_run._timed(op, fill, tiles, None), specs)
-                         for op in (recurrence.MOSAIC, dataclasses.replace(recurrence.MOSAIC, pulled=True)))
+                         for op in (mosaic_op, dataclasses.replace(mosaic_op, pulled=True)))
     assert alone is not None and pulled is not None and pulled > alone, (alone, pulled)
+
+
+@lowers("sm90")
+def test_sweep_pricing_includes_xla_padding_and_excludes_unpriceable_replays_from_calibration():
+    """`tuning_run._price` accounts for candidate-dependent XLA padding/casts via `programs.flattened` +
+    `algebra.program.priced` (row 17848): pricing padded replays strictly above plain launches, matching
+    `jax.jit`-wrapped pad+cast identically to inline pad+cast, charging an inner padded tensor when it also
+    escapes, returning `None` on unpriceable XLA work (`gather`), and versioning `priced_seconds` so legacy
+    unversioned pick-store records do not enter calibration."""
+    with generation.assumed("sm90"):
+        mosaic_op, specs, fill, tiles = _mosaic_recurrence_replay()
+        plain = tuning_run._timed(mosaic_op, fill, tiles, None)
+        assert plain is not None
+
+        def padded(*arrays):
+            o, h = plain(*arrays)
+            return jnp.pad(o, ((0, 0), (0, 256), (0, 0), (0, 0))), h
+
+        def inline_pad_cast(*arrays):
+            o, h = plain(*arrays)
+            return jnp.pad(o, ((0, 0), (0, 256), (0, 0), (0, 0))).astype(jnp.float32), h
+
+        @jax.jit
+        def jit_pad(y):
+            return jnp.pad(y, ((0, 0), (0, 256), (0, 0), (0, 0)))
+
+        def wrapped_pad_cast(*arrays):
+            o, h = plain(*arrays)
+            return jit_pad(o).astype(jnp.float32), h
+
+        def escaping_pad_and_cast(*arrays):
+            o, h = plain(*arrays)
+            y = jit_pad(o)
+            return y, y.astype(jnp.float32), h
+
+        def unpriceable(*arrays):
+            o, h = plain(*arrays)
+            return o[:, jnp.arange(256)], h
+
+        p_plain = tuning_run._price(plain, specs)
+        p_padded = tuning_run._price(padded, specs)
+        p_inline = tuning_run._price(inline_pad_cast, specs)
+        p_wrapped = tuning_run._price(wrapped_pad_cast, specs)
+        p_both = tuning_run._price(escaping_pad_and_cast, specs)
+        p_unpriceable = tuning_run._price(unpriceable, specs)
+    assert p_plain is not None and p_padded is not None and p_padded > p_plain, (p_plain, p_padded)
+    assert p_inline is not None and p_wrapped == p_inline, (p_inline, p_wrapped)
+    assert p_both is not None and p_both > p_wrapped, (p_both, p_wrapped)
+    assert p_unpriceable is None, p_unpriceable
+    legacy = tokamax.BenchmarkData(
+        evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
+        metadata={"priced_seconds": p_padded})
+    current = tokamax.BenchmarkData(
+        evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
+        metadata={"priced_seconds": p_padded, "price_version": tuning_run.PRICE_VERSION})
+    assert tuning_run._measured_row("H100", "rows", legacy) is None
+    assert tuning_run._measured_row("H100", "rows", current) is not None
+
+    # A CUDA replay through `xla_products.dispatched` (`platform_dependent` `cond_p`) resolves its known
+    # arm once for both native launch discovery and XLA segment pricing; a replay whose schedule reports
+    # nonzero unpriced work (`erf_inv` -> `Work.unpriced_operations`) returns None instead of a partial price.
+    from dew.nn.kernels import gemm
+
+    g_specs = (jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((128, 128), jnp.bfloat16))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        p_gemm = tuning_run._price(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16), g_specs)
+        p_gemm_pad = tuning_run._price(
+            lambda a, b: jnp.pad(gemm.gemm(a, b, out_dtype=jnp.bfloat16), ((0, 128), (0, 0))), g_specs)
+    assert p_gemm is not None and p_gemm_pad is not None and p_gemm_pad > p_gemm, (p_gemm, p_gemm_pad)
+
+    def unpriced_schedule_xla(a, b):
+        return jax.lax.erf_inv(gemm.gemm(a, b, out_dtype=jnp.bfloat16).astype(jnp.float32))
+
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+        p_b200_plain = tuning_run._price(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16), g_specs)
+        p_b200_unpriced = tuning_run._price(unpriced_schedule_xla, g_specs)
+    assert p_b200_plain is not None and p_b200_unpriced is None, (p_b200_plain, p_b200_unpriced)
+
+
+def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
+    """`tuning_run._clock_reader` obtains the GPU's PCI bus via `_devices.gpu_place` rather than duplicating
+    CUDA driver lookup (row 17866), forwarding the bus id to NVML and returning None cleanly on absence or
+    driver error."""
+    import types
+
+    seen_bus: list[bytes] = []
+
+    class _FakeNvml:
+        def nvmlDeviceGetHandleByPciBusId_v2(self, bus, out_ptr):
+            seen_bus.append(bus)
+            return 0
+
+        def nvmlDeviceGetClockInfo(self, handle, kind, out_ptr):
+            out_ptr._obj.value = 1830
+            return 0
+
+    def failing_place(ordinal: int) -> str | None:
+        raise RuntimeError(f"driver error for {ordinal}")
+
+    device = types.SimpleNamespace(platform="gpu", local_hardware_id=2)
+    reader = tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda o: f"0000:1{o}:00.0")
+    assert reader is not None and reader() == 1830 and seen_bus == [b"0000:12:00.0"], seen_bus
+    assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda _: None) is None
+    assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=failing_place) is None

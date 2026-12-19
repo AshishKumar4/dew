@@ -56,7 +56,8 @@ from .kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, s
 from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv, held_conv1d
 from .norms import RMSNorm
 from .precision import at_least_fp32, float32_dot_general, rms_statistics
-from .sharding import RESIDUAL, declared
+from .scatter import gather_positions, token_placed
+from .sharding import RESIDUAL, declared, rows_like, whole_along
 
 __all__ = ["Engram", "PLELayer", "compressed_token_map"]
 
@@ -273,12 +274,16 @@ def _lookback(compressed, valid, positions, size: int, history=None, stop=None, 
     `kv_cache.staged`).
     """
     batch = compressed.shape[0]
+    laid = jnp.asarray(compressed)
     if history is None:
-        history = jnp.full((batch, size - 1), _DEAD, jnp.int32)
-    # The valid tokens packed to the front, after the history they follow.
+        history = rows_like(jnp.full((batch, size - 1), _DEAD, jnp.int32), laid)
+    # The valid tokens packed to the front, after the history they follow: the row read whole where an
+    # Explicit axis splits it, every gather of it along the whole row, a shared `[S]` vector of positions
+    # along its one axis, and each token's ids laid back as its row lies (`token_placed`, row 17787).
+    compressed, valid = whole_along(laid, 1), whole_along(jnp.asarray(valid), 1)
+    positions = whole_along(positions, positions.ndim - 1)
     order, _ = valid_order(valid)
-    packed = jnp.concatenate(
-        [history, jnp.take_along_axis(jnp.where(valid, compressed, _DEAD), order, axis=1)], axis=1)
+    packed = jnp.concatenate([history, gather_positions(jnp.where(valid, compressed, _DEAD), order)], axis=1)
     rank = prefix_sum(valid, dtype=jnp.int32) - 1 + (size - 1)
     shifts = jnp.arange(size)
     at = rank[..., None] - shifts
@@ -287,13 +292,12 @@ def _lookback(compressed, valid, positions, size: int, history=None, stop=None, 
     if stop is not None:
         dead = dead | ((ids == stop) & (shifts > 0))
     blocked = jnp.cumsum(dead, axis=-1) > 0
+    placed = token_placed(ids, laid), token_placed(blocked, laid)
     if every:
         tails = prefix_sum(valid, dtype=jnp.int32)[..., None] + jnp.arange(size - 1)
-        return ids, blocked, jnp.moveaxis(jnp.take_along_axis(packed[:, None, :], tails, axis=2), 1, 0)
+        return *placed, jnp.moveaxis(jnp.take_along_axis(packed[:, None, :], tails, axis=2), 1, 0)
     count = jnp.sum(valid, axis=1)
-    tail = jnp.arange(size - 1) + count[:, None]
-    history = jnp.take_along_axis(packed, tail, axis=1)
-    return ids, blocked, history
+    return *placed, gather_positions(packed, jnp.arange(size - 1) + count[:, None])
 
 
 def _forked_lookback(compressed, laid: Coordinates, forks: Forks, size: int, history=None, stop=None):

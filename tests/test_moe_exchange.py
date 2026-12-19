@@ -508,84 +508,130 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
                                       np.asarray(found["as they are"][index], np.float32), err_msg=name)
 
 
+def _hlo_exchange_programs(seen) -> list[tuple[str, set[str]]]:
+    """Each compiled span in `seen` that runs an `all-to-all` collective, beside its moved element dtypes."""
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    found: list[tuple[str, set[str]]] = []
+    for program in seen.programs:
+        if program.span is not None and program.span.executable is not None:
+            dtypes: set[str] = set()
+            for inst in hlo_instructions(program.span.executable).values():
+                if inst.op == "all-to-all":
+                    if inst.element:
+                        dtypes.add(inst.element)
+                    dtypes.update(inst.arrays)
+            if dtypes:
+                found.append((program.called, dtypes))
+    return found
+
+
 @pytest.mark.mesh(devices=4)
-def test_an_expert_layer_moves_its_rows_wired_in_a_draw_alone():
-    """An expert layer (`ExpertMLP`) exchanging its tokens over an expert-parallel mesh under a recipe whose
-    quantization of a row is its own (`expert_exchange.WIRES`): a call that draws (`moe.inference_exchanges`,
-    a server's step or a sampler's generation) moves its rows as their codes and scales; a training step's
-    moves them as they are, its gradient taken in the experts' banks alone and its call writing a cache, so
-    the recipe's weight gradient reads the rows as they are (row 17329's EP review: a step differentiating the
-    banks alone left the exchange's rows unperturbed, which moved them as their codes; then a step writing a
-    cache, which no draw named)."""
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.lowered import read_operations, typed
-    from dew.nn.moe import inference_exchanges
-    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+@pytest.mark.parametrize("family", ["expert_mlp", "gpt_oss", "value_experts"])
+def test_an_expert_layer_moves_its_rows_wired_in_a_draw_alone(family):
+    """Public generation (`sampling.generate`), serving prefill/decode (`Server`), and cache-writing training
+    on a 4-way expert mesh under BF16 MXFP8 across all three MoE families (`ExpertMLP`, GPT-OSS `GptOssMLP`,
+    and MoVA `ValueExperts`): generation and serving emit encoded `u8` expert exchanges for eligible banks
+    (and stay plain for ineligible banks), while cache-writing training moves plain rows with gradients
+    matching an unwired global dispatch."""
+    from flax import linen as nn
 
-    mesh = MeshSpec(expert=4).build(jax.devices()[:4])
-    layer = ExpertMLP(8, 128, 128, dispatch="exchange", dtype=jnp.bfloat16)
-    x = jnp.asarray(np.random.default_rng(17329).normal(size=(4, 8, 128)), jnp.bfloat16)
-    indices = jnp.asarray(np.tile(np.asarray(SHARED_SHARDS, np.int32), (4, 1)).reshape(4, 8, 2))
-    weights = jnp.full(indices.shape, 0.5, jnp.float32)
-    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
-                        low_precision=LowPrecision(recipe="blockwise_fp8", roles=("experts",)))
-
-    def moved(operation):
-        # Each array's element type a CPU's exchange moves (`expert_exchange._blocked`'s all-to-all).
-        return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
-
-    def trained(params):
-        out, _ = layer.apply(params, x, weights, indices, mutable=["cache"])
-        assert isinstance(out, jax.Array)
-        return jnp.sum(out.astype(jnp.float32))
-
-    def drawn(params):
-        return layer.apply(params, x, weights, indices)
-
-    with generation.run_precision(numerics), jax.set_mesh(mesh):
-        params = jax.jit(layer.init)(jax.random.key(0), x, weights, indices)
-        stepped = read_operations(jax.jit(jax.grad(trained)).lower(params), moved)
-        with inference_exchanges():
-            served = read_operations(jax.jit(drawn).lower(params), moved)
-    assert stepped and "ui8" not in stepped, stepped
-    assert "ui8" in served, served
-
-
-def test_a_decoder_draws_where_it_generates_and_never_where_it_trains_writing_a_cache():
-    """A decoder of routed experts (`Mixture`) traces as a draw (`moe.inference_exchanges`, which states an
-    expert layer's wire, `moe.ExpertMLP`) where it generates (`sampling.generate`, a draw's boundary) and
-    never in a training step, one that writes its decode cache as it differentiates its weights among them
-    (`objectives.lm.stacking`'s adaptation steps; row 17329's EP review: a cache's write permission named no
-    draw): each read of its embeddings records whether its call draws (`_cache.EXPERT_WIRE`)."""
-    from dew import _cache
+    from dew.inference import TextGeneration
+    from dew.inference.loading import place
+    from dew.inference.serving import Server
+    from dew.mesh import DEFAULT_RULES
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import read_operations, typed
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+    from dew.nn.value_experts import ValueExperts
     from dew.sampling import Sampling, generate
+    from dew.telemetry.compiles import Compiles
+    from dew.training import Layout
 
-    drawn = []
+    mesh = MeshSpec(expert=4).build(jax.devices()[:4])
+    layout = Layout(min_shard=1, tolerance=1.0)
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                        low_precision=LowPrecision(recipe="mxfp8", roles=("experts",)))
 
-    class Recorded(CausalTransformer):
-        def scaled_embeddings(self, x):
-            drawn.append(bool(_cache.EXPERT_WIRE.value))
-            return super().scaled_embeddings(x)
+    def make_model(*, dispatch: str, emb_features: int = 128) -> CausalTransformer:
+        # For MoVA `value_experts`, keep MLP width ineligible (48 % 32 != 0) so only `RoutedValues` wires.
+        extra: dict = {}
+        mlp_features = 128
+        if family == "gpt_oss":
+            extra["mlp"] = "swigluoai"
+        elif family == "value_experts":
+            extra["value_experts"] = ValueExperts(experts=4, top_k=2)
+            mlp_features = 48
+        return CausalTransformer(
+            vocab_size=32, emb_features=emb_features, num_layers=1, num_heads=4, num_kv_heads=4,
+            head_dim=32, mlp_features=mlp_features, max_seq_len=16, dtype="bfloat16",
+            mixture=Mixture(experts=4, top_k=2, dispatch=dispatch), **extra)
 
-    model = Recorded(vocab_size=16, emb_features=16, num_layers=1, num_heads=2, head_dim=8, mlp_features=32,
-                     max_seq_len=16, dtype="float32", mixture=Mixture(experts=4, top_k=2))
-    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
-    params = jax.jit(model.init)(jax.random.key(0), prompts)
-    _, opened = model.apply(params, 2, method=CausalTransformer.init_cache, mutable=["cache"])
+    def moved(operation):
+        return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
 
-    def trained(weights):
-        logits, _ = model.apply({**params, "params": weights, "cache": opened["cache"]}, prompts, decode=True,
-                                mutable=["cache"])
-        return jnp.sum(logits)
+    model = make_model(dispatch="exchange")
+    prompts = jnp.asarray([[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]], jnp.int32)
+    greedy = Sampling(temperature=0.0)
 
-    drawn.clear()
-    jax.grad(trained)(params["params"])
-    assert drawn and not any(drawn), drawn
-    drawn.clear()
-    generate(model, params, prompts, 2, key=jax.random.key(0), sampling=Sampling(temperature=0.0))
-    assert drawn and all(drawn), drawn
+    with generation.run_precision(numerics), jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        params = jax.jit(model.init)(jax.random.key(0), prompts)
+        placed_params = place(params, mesh, layout)
+        placed = TextGeneration(model, placed_params, sampling=greedy)
+        _, opened = model.apply(placed_params, 4, method=CausalTransformer.init_cache, mutable=["cache"])
+
+        def trained_cached(weights):
+            logits, _ = model.apply({**placed_params, "params": weights, "cache": opened["cache"]},
+                                    prompts, decode=True, mutable=["cache"])
+            assert isinstance(logits, jax.Array)
+            return jnp.sum(logits.astype(jnp.float32))
+
+        def trained_plain(weights):
+            logits = model.apply({**placed_params, "params": weights}, prompts, decode=False)
+            assert isinstance(logits, jax.Array)
+            return jnp.sum(logits.astype(jnp.float32))
+
+        stepped_ops = read_operations(
+            jax.jit(jax.grad(trained_cached)).lower(placed_params["params"]), moved)
+        assert stepped_ops and "ui8" not in stepped_ops, (family, stepped_ops)
+
+        grad_cached = jax.jit(jax.grad(trained_cached))(placed_params["params"])
+        grad_plain = jax.jit(jax.grad(trained_plain))(placed_params["params"])
+        for (path, one), (_, other) in zip(
+            jax.tree_util.tree_flatten_with_path(grad_cached)[0],
+            jax.tree_util.tree_flatten_with_path(grad_plain)[0], strict=True,
+        ):
+            np.testing.assert_array_equal(np.asarray(one), np.asarray(other),
+                                          err_msg=f"{family}:{jax.tree_util.keystr(path)}")
+
+        with Compiles(None) as gen_compiles:
+            drawn = generate(model, placed_params, prompts, 3, key=jax.random.key(0), sampling=greedy)
+        gen_progs = _hlo_exchange_programs(gen_compiles)
+        assert gen_progs and all("u8" in dtypes for _, dtypes in gen_progs), (family, gen_progs)
+
+        with Compiles(None) as init_compiles:
+            server = Server.from_task(placed, slots=4, capacity=16)
+        tickets = [server.submit(np.asarray(row), 3, key=0) for row in prompts]
+        with Compiles(None) as admit_compiles:
+            server.step()
+        with Compiles(None) as decode_compiles:
+            server.run()
+        admit_progs = _hlo_exchange_programs(admit_compiles)
+        steady_progs = _hlo_exchange_programs(init_compiles) + _hlo_exchange_programs(decode_compiles)
+        assert admit_progs and all("u8" in dtypes for _, dtypes in admit_progs), (family, admit_progs)
+        assert steady_progs and all("u8" in dtypes for _, dtypes in steady_progs), (family, steady_progs)
+        served_tokens = np.stack([t.result().host().tokens[0] for t in tickets])
+        np.testing.assert_array_equal(served_tokens, np.asarray(drawn.host().tokens), err_msg=family)
+
+        if family == "gpt_oss":
+            plain_model = make_model(dispatch="exchange", emb_features=48)
+            plain_params = place(jax.jit(plain_model.init)(jax.random.key(1), prompts), mesh, layout)
+            with Compiles(None) as plain_compiles:
+                generate(plain_model, plain_params, prompts, 2, key=jax.random.key(0), sampling=greedy)
+            plain_progs = _hlo_exchange_programs(plain_compiles)
+            assert plain_progs and all("u8" not in dtypes for _, dtypes in plain_progs), plain_progs
 
 
 @pytest.mark.mesh(devices=4)

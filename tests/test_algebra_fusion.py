@@ -332,6 +332,90 @@ def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_each_of_i
     assert again and both == first + again, (first, again, both)
 
 
+def test_a_biased_projection_traced_within_a_block_reading_its_bindings_binds_its_one_launch():
+    """A Dense layer's biased projection (Dew's, its bias in the template's epilogue on an assumed H100,
+    `projections.bias_hook`) traced cold within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`) binds and records one call, its launch's: the capability query asking whether
+    the launch takes the bias (`gemm.epilogue_capable`) a probe, which binds and records nothing
+    (`generation.probing`)."""
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    bf16 = jnp.bfloat16
+    layer = Dense(320, dtype=bf16, param_dtype=bf16)
+
+    def biased(x, kernel, bias):
+        return layer.apply({"params": {"kernel": kernel, "bias": bias}}, x)
+
+    types = (jax.ShapeDtypeStruct((640, 384), bf16), jax.ShapeDtypeStruct((384, 320), bf16),
+             jax.ShapeDtypeStruct((320,), bf16))
+    chosen = generation.chosen(grouped_matmul="mosaic")
+    with (generation.assumed("sm90", interpreted=True), chosen, grouped_matmul.weighed() as calls,
+          tuning.seen() as launched):
+        jax.make_jaxpr(biased)(*types)
+        bound = [kernel for _, kernel in calls if kernel == grouped_matmul.MosaicGmm.name]
+    emitted = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert len(bound) == len(emitted) == 1, (bound, emitted)
+
+
+def test_a_region_written_within_one_weighing_is_the_one_written_within_another():
+    """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
+    H100), its program traced anew within each of two weighings (`grouped_matmul.weighed_facts`, two
+    collections), is traced once: the second weighing takes the trace the first held, keyed by whether a
+    weighing collects, never by which (`fusion.choice_context` under `_cache.collecting_as_stated`), and
+    collects its calls again, alike in both."""
+    from dew.algebra import fusion
+    from dew.nn.kernels import grouped_matmul
+
+    operands = _chained_types(1408)
+    before = set(fusion._traces)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        with grouped_matmul.weighed_facts() as first:
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+        held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+        with grouped_matmul.weighed_facts() as second:
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+    assert held and taken.keys() == held.keys(), (held, taken)
+    assert all(taken[key] is held[key] for key in held), (held, taken)
+    assert first and first == second, (first, second)
+
+
+@pytest.mark.parametrize("written", ["a normed projection", "a product's input gradient and its consumers"])
+def test_a_program_rewritten_within_a_block_reading_its_bindings_binds_the_launches_it_emits_alone(written):
+    """A program rewritten at its compile point within a block reading the calls its traces bind
+    (`grouped_matmul.weighed`) binds one call for each launch it emits, none of a trace taken for its types
+    alone, which emits nothing: a model's norm on its fused kernel's path projected (`module_normed`: Dew's
+    Pallas RMSNorm before the template's product on an assumed H100, its launch opened in place and probed
+    in a trial, `fusion._opened_where_fused`, each region weighed for its decision), and a product's input
+    gradient with its consumers in its hook (`hooked.written`: the region traced for its types, then again
+    where it is written), each trace's calls bound where it is written alone (`_cache.bound_apart`)."""
+    from dew.nn.kernels import gemm, grouped_matmul, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def normed(x, w):
+        return module_normed(x, w, implementation="pallas")
+
+    def pulled(x, w, dy, other, scale):
+        _, pull = jax.vjp(lambda x: gemm.gemm(x, w, out_dtype=bf16, interpret_on_cpu=True), x)
+        (dx,) = pull(dy)
+        return ((dx.astype(f32) + other.astype(f32)) * scale[:, None]).astype(bf16)
+
+    typed = {"a normed projection": (normed, ((384, 512, bf16), (512, 256, bf16))),
+             "a product's input gradient and its consumers": (pulled, (
+                 (320, 128, bf16), (128, 192, bf16), (320, 192, bf16), (320, 128, bf16), (320, f32)))}
+    program, shapes = typed[written]
+    types = tuple(jax.ShapeDtypeStruct(shape[:-1], shape[-1]) for shape in shapes)
+    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"):
+        closed = jax.make_jaxpr(program)(*types)
+        with grouped_matmul.weighed() as calls, tuning.seen() as launched:
+            algebra.rewritten_program(closed)
+            bound = [kernel for _, kernel in calls if kernel == grouped_matmul.MosaicGmm.name]
+    emitted = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert emitted and len(bound) == len(emitted), (bound, emitted)
+
+
 def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
     H100) is traced once across a plain trace and one inside a block setting a context its trace keys on to
@@ -1830,32 +1914,37 @@ def test_a_products_moment_update_runs_in_its_kernel_gradients_launch_beside_the
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
-def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_input_gradients():
-    """A grouped product whose rows a gather reads (`gemm.gemm(gather=)`, an H100's launch interpreted),
-    differentiated in both its operands through its compile point (`dew.jit`), its input gradient's
-    consumers and its matrix gradient's moment update both after it: the input gradient's launch takes no
-    hook beside a gather (`gemm._rows_consumers`), so each of its candidates is refused and the walk passes
-    to the matrix's (`hooked.written`), whose update runs as the kernel gradient's epilogue, the moment its
-    side; the input gradient's consumers as written, and the step computes as written (`jax.jit`), bit for
-    bit."""
+@pytest.mark.parametrize("kind", ["gather", "prologue"])
+def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_input_gradients(kind):
+    """A grouped product whose rows a gather reads (`gemm.gemm(gather=)`, an H100's launch interpreted) or a
+    prologued dense product (`gemm.gemm(prologue=)`), differentiated in both its operands through `dew.jit`,
+    its input gradient's consumers and its matrix gradient's moment update both after it: `opened_launches`
+    keeps the prologued pullback intact (not orphaning its kernel gradient's prologue), the input gradient's
+    launch takes no outer hook beside a gather or prologue (`gemm._rows_consumers`), and `hooked.written`
+    attaches the moment update as the kernel gradient's epilogue, bit for bit equal to `jax.jit`."""
     import dew
     from dew.nn.kernels import gemm, grouped_matmul, tuning
+    from dew.nn.kernels.templates.hooks import Hook, Side
 
     bf16, f32 = jnp.bfloat16, jnp.float32
     rows, depth, width, groups = 256, 128, 192, 2
-    sizes = np.array([128, 128], np.int32)
+    grouped = kind == "gather"
+    sizes = np.array([128, 128], np.int32) if grouped else None
+    w_shape = (groups, depth, width) if grouped else (depth, width)
     rng = np.random.default_rng(17754)
-    gather = jnp.asarray(rng.permutation(rows), jnp.int32)
+    gather = jnp.asarray(rng.permutation(rows), jnp.int32) if grouped else None
 
     def small(shape, dtype):
         return jnp.asarray(rng.integers(-2, 3, shape), dtype)
 
-    operands = (small((rows, depth), bf16), small((groups, depth, width), bf16), small((rows, width), bf16),
-                small((groups, depth, width), f32))
+    operands = (small((rows, depth), bf16), small(w_shape, bf16), small((rows, width), bf16),
+                small(w_shape, f32), small((depth,), bf16))
 
-    def step(x, w, dy, moment):
-        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, sizes, gather=gather, out_dtype=bf16,
-                                                 interpret_on_cpu=True), x, w)
+    def step(x, w, dy, moment, scale):
+        prologue = (gemm.NO_HOOK if grouped
+                    else Hook(lambda a, s: a * s[None, :], (Side(scale, ("depth",)),)))
+        _, pull = jax.vjp(lambda x, w: gemm.gemm(x, w, sizes, gather=gather, prologue=prologue,
+                                                 out_dtype=bf16, interpret_on_cpu=True), x, w)
         dx, dw = pull(dy)
         return (dx.astype(f32) * 0.5).astype(bf16), moment * 0.875 + dw.astype(f32) * 0.125
 
@@ -1867,15 +1956,15 @@ def test_a_products_matrix_gradient_takes_its_hook_where_its_launch_refuses_the_
     def called(op) -> list:
         return [launch.arguments.arguments for launch in launches if isinstance(launch.op, op)]
 
-    # The input gradient's launches take no epilogue beside the gather; the matrix's reads the moment.
-    inputs = [getattr(arguments.get("hooks"), "epilogue", None)
-              for arguments in called(grouped_matmul.MosaicGmm)]
-    assert inputs and not any(inputs), launches
-    # Its one side, and what it stores (`grouped_mosaic`'s stored dtypes: the hook's, else the call's).
+    if grouped:
+        inputs = [getattr(arguments.get("hooks"), "epilogue", None)
+                  for arguments in called(grouped_matmul.MosaicGmm)]
+        assert inputs and not any(inputs), launches
     matrix = [([(str(each.dtype), each.ndim) for each in arguments["epilogue_operands"]],
                [str(jnp.dtype(each)) for each in arguments["hooks"].out_dtypes or (arguments["out_dtype"],)])
               for arguments in called(grouped_matmul.MosaicTgmm) if arguments.get("epilogue_operands")]
-    assert matrix and all(each == ([("float32", 3)], ["float32"]) for each in matrix), (matrix, launches)
+    assert matrix and all(each == ([("float32", len(w_shape))], ["float32"]) for each in matrix), (
+        matrix, launches)
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 

@@ -475,6 +475,10 @@ class FitRun:
     clock: TokenClock = dataclasses.field(default_factory=TokenClock)
     """The run's committed tokens as its budget, cadences and schedule read them (`FitPlan.committed`)."""
     stop_control: dict = dataclasses.field(default_factory=dict)
+    passes_words: tuple[int, ...] = ()
+    """The words of the key the fit's states draw their pass counts under, as its start places them
+    (`Trainer.placed_passes`' rule): its step's, its rollout's and its checkpoints' (row 17806); none where
+    the run draws no count."""
     last_local_saved: int | None = None
     places: dict[int, tuple[Any, int, int | None, int | None]] = dataclasses.field(default_factory=dict)
     """The data position, examples consumed and microbatches dispatched as each of the run's latest steps left

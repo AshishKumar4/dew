@@ -1137,6 +1137,20 @@ def _momentum(dw, momentum, decay, scale, rows):
     return momentum * decay + dw.astype(jnp.bfloat16).astype(jnp.float32) * scale * rows[:, None]
 
 
+def _momentum_drawn(seed: int) -> tuple:
+    """A grouped kernel gradient's operands, its momentum update's sides and the update XLA's sums give
+    (`_momentum` of `_kernel_gradient`), drawn small integers so every sum and product is exact: `(x, dy,
+    momentum, decay, scale, rows, want)`."""
+    rng = np.random.default_rng(seed)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), DEPTH, WIDTH)), jnp.float32)
+    decay, scale = (jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32) for _ in range(2))
+    rows = jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32)
+    return x, dy, momentum, decay, scale, rows, _momentum(_kernel_gradient(x, dy, SIZES), momentum, decay,
+                                                          scale, rows)
+
+
 @INTERPRETS
 @pytest.mark.parametrize(("kernel", "dense", "tile", "gpu"), [
     ("mosaic", False, COOPERATIVE, "sm90"), ("mosaic", True, COOPERATIVE, "sm90"),
@@ -1206,13 +1220,7 @@ def test_a_depth_split_grouped_kernel_gradients_epilogue_runs_each_groups_matrix
     kept depth-split, bitwise the update of the gradient XLA sums."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
-    rng = np.random.default_rng(17735)
-    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
-    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, WIDTH)), jnp.bfloat16)
-    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), DEPTH, WIDTH)), jnp.float32)
-    decay, scale = (jnp.asarray(rng.integers(1, 5, WIDTH) / 8, jnp.float32) for _ in range(2))
-    rows = jnp.asarray(rng.integers(1, 3, DEPTH) / 2, jnp.float32)
-    want = _momentum(_kernel_gradient(x, dy, SIZES), momentum, decay, scale, rows)
+    x, dy, momentum, decay, scale, rows, want = _momentum_drawn(17735)
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
     with jax.set_mesh(mesh):
         x = jax.device_put(x, NamedSharding(mesh, PartitionSpec(None, "tensor")))
@@ -1229,6 +1237,134 @@ def test_a_depth_split_grouped_kernel_gradients_epilogue_runs_each_groups_matrix
         got = updated(x, dy, momentum)
         assert tuple(jax.typeof(got).sharding.spec)[:2] == (None, "tensor"), jax.typeof(got).sharding
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("split", [False, True], ids=["its side replicated", "its side split"])
+def test_a_kernel_gradients_epilogue_side_split_by_its_type_takes_no_launch_reading_it_whole(split):
+    """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch outside any mesh's
+    context, its rows and cotangent whole on each of an Explicit mesh's two devices and the momentum its
+    epilogue updates replicated or split across them by its columns, its placement its type's alone: the
+    launch is placed as every operand it reads lies, the epilogue's sides among them (`launched_whole`, as
+    the forward's), so the replicated side's call takes Mosaic's launch and the split side's alone none,
+    which would read it as if whole (XLA gathering it to every device, or refusing), XLA's program running
+    the update where it lies (row 17801); bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    x, dy, momentum, decay, scale, rows, want = _momentum_drawn(17801)
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    placed = PartitionSpec(None, None, "tensor" if split else None)
+    momentum = jax.device_put(momentum, NamedSharding(mesh, placed))
+    x, dy = (jax.device_put(each, NamedSharding(mesh, PartitionSpec())) for each in (x, dy))
+
+    def updated(x, dy, momentum, *, interpret: bool):
+        sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+                 Side(scale, ("columns",)), Side(rows, ("rows",)))
+        return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32, epilogue=Hook(_momentum, sides),
+                           interpret_on_cpu=interpret)
+
+    with generation.assumed("sm90"):
+        # Its native launches as an sm90 traces them, the arguments' types carrying the mesh alone.
+        with tuning.seen() as launched:
+            jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
+        got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
+    mosaic = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert bool(mosaic) is not split, mosaic
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def _momentum_updated(x, dy, momentum, decay, scale, rows, *, interpret: bool, precision=None,
+                      update=_momentum, gather=None, prologue=None):
+    """`_momentum_drawn`'s grouped kernel gradient through its momentum `update` (`gemm.gemm_t`'s `Hook`), its
+    rows at `gather`'s table where given, formed by `prologue` where given."""
+    sides = (Side(momentum, ("groups", "rows", "columns")), Side(decay, ("columns",)),
+             Side(scale, ("columns",)), Side(rows, ("rows",)))
+    formed = {} if prologue is None else {"prologue": prologue}
+    return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32, epilogue=Hook(update, sides),
+                       interpret_on_cpu=interpret, precision=precision, gather=gather, **formed)
+
+
+def _momentum_per_column(dw, momentum, decay, scale, rows):
+    """`_momentum` over the gradient's width: an update reading its logical domain."""
+    return _momentum(dw, momentum, decay, scale, rows) / dw.shape[-1]
+
+
+def _momentum_per_row(dw, momentum, decay, scale, rows):
+    """`_momentum` over the gradient's depth (its rows, a matrix's or each group's): an update reading its
+    logical domain's rows."""
+    return _momentum(dw, momentum, decay, scale, rows) / dw.shape[-2]
+
+
+def _streams_summed(first, second):
+    """Two streams' rows summed: a `Parted` prologue's of rows holding them side by side."""
+    return first + second
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize(("update", "gathered", "parted"), [
+    (_momentum, False, False), (_momentum_per_column, False, False), (_momentum, True, False),
+    (_momentum_per_row, False, True)],
+    ids=["its momentum", "its momentum over its width", "its rows at a table",
+         "its momentum over its depth, two streams' rows"])
+def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_own_launch(update, gathered,
+                                                                                          parted):
+    """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch in its Explicit mesh's
+    context, its rows and cotangent whole on each of the mesh's two devices and the momentum its epilogue
+    updates split by its columns (a column-parallel projection's: the columns independent, no sum across
+    them): each device's columns its own Mosaic launch over the rows whole (`gemm_route.columns_mapped`), its
+    gradient's columns split as the momentum's, where the split side took no launch at all (row 17833); the
+    update bound on the call's whole width first (`locality.epilogue_restriction`), so one reading its width
+    reads 128 columns, not a device's 64, and one reading its depth the depth its prologue's ranges form
+    (two streams of 128 side by side, `Parted`), not their 256; the rows' table, replicated, whole on each
+    device; bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    x, dy, momentum, decay, scale, rows, _ = _momentum_drawn(17833)
+    drawn = np.random.default_rng(17833).permutation(ROWS)
+    table = (jnp.asarray(drawn, jnp.int32), None) if gathered else None
+    read = x if table is None else x[table[0]]
+    want = update(_kernel_gradient(read, dy, SIZES), momentum, decay, scale, rows)
+    prologue = Hook(hooks.Parted(_streams_summed, 2), ()) if parted else None
+    # Two streams side by side whose sum is the rows: the second the first's rows reversed less them.
+    x = jnp.concatenate([x[::-1], (x - x[::-1])], axis=-1) if parted else x
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+        whole = NamedSharding(mesh, PartitionSpec())
+        x, dy = (jax.device_put(each, whole) for each in (x, dy))
+        table = None if table is None else (jax.device_put(table[0], whole), None)
+        updated = functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows, update=update,
+                                    gather=table, prologue=prologue)
+        with tuning.seen() as launched:
+            jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
+        got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert widths == {WIDTH // 2}, widths
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_fp32_kernel_gradients_part_launches_read_no_split_side_of_its_epilogue():
+    """An fp32 grouped kernel gradient above the default precision (`gemm.gemm_t`, its bf16 parts each a
+    launch, `_in_parts`) traced for an sm90 outside its mesh's context, its momentum split by its type: the
+    part launches read no epilogue side (it runs once on the parts' sum), so each is placed as the rows and
+    cotangent it reads lie, whole, and takes Mosaic's launch, where the split side refused them too (row
+    17833)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    x, dy, momentum, decay, scale, rows, _ = _momentum_drawn(17834)
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+    whole = NamedSharding(mesh, PartitionSpec())
+    x, dy = (jax.device_put(each.astype(jnp.float32), whole) for each in (x, dy))
+    with generation.assumed("sm90"), tuning.seen() as launched:
+        jax.make_jaxpr(functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows,
+                                         interpret=False,
+                                         precision=jax.lax.Precision.HIGHEST))(x, dy, momentum)
+    parts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
+             and jnp.dtype(each.arguments.arguments["tokens"].dtype) == jnp.bfloat16]
+    assert parts, [type(each.op).__name__ for each in launched]
 
 
 @INTERPRETS

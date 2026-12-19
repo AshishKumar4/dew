@@ -25,16 +25,8 @@ from .attention_parallel import query_split, split_with_queries, tensor_shards
 from .documents import with_documents
 from .inputs import sequence_blocks
 from .residuals import Residual
-from .sharding import (
-    HEADS,
-    KV_HEADS,
-    explicit_spec,
-    manual_map,
-    rows_like,
-    rows_spec,
-    sequence_shards,
-    whole_along,
-)
+from .scatter import gather_positions
+from .sharding import HEADS, KV_HEADS, explicit_spec, manual_map, rows_like, rows_spec, sequence_shards
 from .visibility import same_chunk, visible
 
 
@@ -239,22 +231,18 @@ def compacted(attend, query, key, value, places, segment_ids, valid, key_valid=N
     compacted slot, its rank among the row's tokens. The padding's outputs
     come back unspecified. The moves sort along the sequence, which JAX
     refuses over an Explicit axis that splits it, so each operand is moved
-    with its sequence whole and placed back as it came (`whole_along`):
+    with its sequence whole and placed back as it came (`gather_positions`):
     a sequence axis still runs the band on its own slices, its halo of
     compacted tokens. The keys' validity a call states (`key_valid`) moves with its tokens where given."""
     batch, length = valid.shape
-    real = whole_along(jnp.asarray(valid, bool), 1)
+    real = jnp.asarray(valid, bool)
     order, count = valid_order(real)
     # Each slot's column in that order: a real token's rank among the real, a padding slot's after them.
     column = jnp.where(real, prefix_sum(real, dtype=jnp.int32) - 1,
                        count[:, None] + prefix_sum(~real, dtype=jnp.int32) - 1)
 
     def moved(x, to):
-        x = jnp.asarray(x)
-        taken = jnp.take_along_axis(whole_along(x, 1), to.reshape(*to.shape, *(1,) * (x.ndim - 2)), axis=1,
-                                    mode='promise_in_bounds')
-        placed = explicit_spec(x)
-        return taken if placed is None else jax.sharding.reshard(taken, placed)
+        return gather_positions(jnp.asarray(x), to, mode="promise_in_bounds")
 
     hidden = {} if key_valid is None else {"key_valid": moved(jnp.asarray(key_valid, bool), order)}
     out = attend(*(moved(x, order) for x in (query, key, value)),

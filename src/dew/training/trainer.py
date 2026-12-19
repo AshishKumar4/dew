@@ -187,7 +187,7 @@ from dew.training.memory import (
 )
 from dew.training.model_flops import model_shapes, prepare_counts, uncounted
 from dew.training.observe import Observe
-from dew.training.phase_passes import PhasePasses, SampledPasses
+from dew.training.phase_passes import DrawBindings, PhasePasses, SampledPasses, key_words, recorded_words
 from dew.training.planning import Planned, read_whole, splits
 from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
@@ -382,7 +382,9 @@ class Trainer(Generic[Loss, Effects]):
                 raise ValueError("a run's numerics name its parameter dtype and loss scaling: set "
                                  "TrainerAdvanced's numerics, or its param_dtype and dynamic_scale")
             dynamic_scale, param_dtype = numerics_read(objective, self.numerics)
-        self.objective = objective
+        # The objective as handed, which a fit runs but where it resumes a step that binds a copy for it
+        # (`PhasePasses.bound`, `Objective.resumed`).
+        self.objective = self.stated_objective = objective
         # A config's groups take what the objective draws fresh (`OptimConfig.claiming`); a built one keys.
         self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
         if isinstance(optimizer, optax.GradientTransformation):
@@ -418,6 +420,9 @@ class Trainer(Generic[Loss, Effects]):
         self.lower_for, self.tune_kernels = advanced.lower_for, advanced.tune_kernels
         self.inspection, self.param_dtype, self.diloco = inspection, param_dtype, diloco
         self.phase_passes = PhasePasses.of(objective, advanced.phase_passes, sampled_passes)
+        # The key each state a placement or a compiled step made draws its pass counts under (`passes_words`):
+        # each placement binds its own lineage, never the last one's (row 17806).
+        self._pass_draws = DrawBindings()
         # The later data phases' steps of the fit in progress, planned off its loop (`LaterPlans`).
         self._later: LaterPlans | None = None
         if diloco is not None:
@@ -829,8 +834,41 @@ class Trainer(Generic[Loss, Effects]):
         scan's runs of parameters stacked as the scan reads them; `stored` reads it on its stored layers.
         """
         ready_process()
+        # The trainer's own objective, which a checkpoint this placement admits binds a copy of in turn
+        # (`PhasePasses.bound`), as every fit binds it.
+        self.phase_passes.bound(self.stated_objective, self, self._compiler)
         with selecting(self.checkpoints):
-            return self._placed(self._started(), positioned=True)
+            start = self._started()
+            state, shardings, position = self._placed(start, positioned=True)
+            checkpoints, resume = self.checkpoints, start.resume
+            training = None if checkpoints is None or resume is None else checkpoints.training(resume)
+        # The state returned draws its pass counts as its checkpoint's run drew them (row 17806).
+        return self.placed_passes(state, training), shardings, position
+
+    def placed_passes(self, state: TrainState, training: JSON) -> TrainState:
+        """`state`, a placement's, bound to the key its run's pass counts draw under (`passes_words`): the
+        one its checkpoint's training record states (`training`, `recorded_words`), else this trainer's own
+        key's at its placement (a fresh state's, a handed one's, an earlier Dew's checkpoint's)."""
+        if self.phase_passes.sampled is not None:
+            self._pass_draws.bind(state, self._placed_words(training))
+        return state
+
+    def _placed_words(self, training: JSON) -> tuple[int, ...]:
+        """The words a state placed from a checkpoint whose training record is `training` draws its pass
+        counts under (`recorded_words`), else this trainer's key's; none where the run draws no count."""
+        if self.phase_passes.sampled is None:
+            return ()
+        return recorded_words(training) or key_words(self.key)
+
+    def passes_words(self, state: TrainState) -> tuple[int, ...]:
+        """The words of the key `state`'s run draws its pass counts under (`PhasePasses.draw`): those its
+        placement bound it to, carried to each state a compiled step made of it (`DrawBindings`), so a later
+        placement binds its own lineage and never this one (row 17806); this trainer's own key's for a state
+        no placement or step of it made (one `initial_state` drew, an abstract one); none where the run draws
+        no count."""
+        if self.phase_passes.sampled is None:
+            return ()
+        return self._pass_draws.words(state) or key_words(self.key)
 
     def _taking(self) -> contextlib.AbstractContextManager[None]:
         """The block a run builds its start and its first step's copies in: a run handed a step compiled
@@ -917,13 +955,13 @@ class Trainer(Generic[Loss, Effects]):
                                                          start.shardings, start.resume)
         checkpoints = self.checkpoints
         if checkpoints is None or resume is None:
-            self.phase_passes.keyed(None)
             if self.host_master:
                 from dew.training.execution import placed_host
-                return (placed_host(self.objective, lambda: self._staged_start(initializer, key),
-                                    self.state_mesh, shardings), shardings, None)
-            return (placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh),
-                    shardings, None)
+                fresh = placed_host(self.objective, lambda: self._staged_start(initializer, key),
+                                    self.state_mesh, shardings)
+            else:
+                fresh = placed_start(start.placing, initializer, key, abstract, shardings, self.device_mesh)
+            return fresh, shardings, None
         if self.host_master:
             from dew.training.execution import banked_frozen
             abstract = dataclasses.replace(abstract, variables=banked_frozen(
@@ -1073,13 +1111,19 @@ class Trainer(Generic[Loss, Effects]):
         prioritized keys nor a concurrent transfer limit. The loader's batch is not donated. The plan takes
         the fewest microbatches at least recomputation, a compile-only GPU holding the memory stated for it,
         at the pass count of the phase its batch was read in (`PhasePasses.scoped`)."""
+        return self._compiled_step(state, batch, trials, self.passes_words(state))
+
+    def _compiled_step(self, state: TrainState, batch: Batch, trials: Trials | None,
+                       words: tuple[int, ...]) -> CompiledStep:
+        """`compile`'s step, its pass counts drawn under `words` (`passes_words`, a fit's own), each state it
+        returns bound to them (`DrawBindings`)."""
         refuse_unreplayed(state, "step")
         self._update_known()
         self._handed_ahead()
         with self.phase_passes.scoped(self, self._compiler):
             compiled = self._took(self._compiler.compile(self._stepping(), state, batch, trials))
         assert compiled.step is not None
-        return self._compiler.drawing(compiled, self.key)
+        return self._compiler.drawing(compiled, words, functools.partial(self._pass_draws.bind, words=words))
 
     @ruled
     def _planned_unplaced(self, run: FitRun, start: Start, batch: Batch) -> None:
@@ -1240,6 +1284,9 @@ class Trainer(Generic[Loss, Effects]):
             if resume == "require" and (self.checkpoints is None or state is not None):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
             plan = None
+            if admitted is None:
+                # The trainer's own objective, which a resume this fit admits binds a copy of in turn.
+                self.phase_passes.bound(self.stated_objective, self, self._compiler)
             if admitted is None and (state is None or resume == "never"):
                 step = resumed_step(self, resume)
                 admitted = Resumed(step)
@@ -1294,7 +1341,11 @@ class Trainer(Generic[Loss, Effects]):
         # One stage's scan holds its runs stacked for its step alone: the state a run returns holds them on
         # their stored layers, as every reader by layer name reads them, at no device's cost but the copy.
         with contextlib.nullcontext() if ahead is None else ahead.taking():
-            return trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
+            returned = trained if self._staging.stages > 1 else self._staging.stored(trained, consumed=True)
+        # The state the fit returns draws on as its run drew, whichever copy of it this is (row 17806).
+        if self.phase_passes.sampled is not None:
+            self._pass_draws.bind(returned, run.passes_words)
+        return returned
 
     def _fit_plan(
         self,
@@ -1383,6 +1434,10 @@ class Trainer(Generic[Loss, Effects]):
             placed_state = self._opened(
                 plan, run, interval, current, position, placed, abstract,
                 resumed=initial is None and interval.resumable is not None, fresh=fresh)
+        # The fit's states draw their pass counts as the checkpoint it resumes drew them, else under this
+        # trainer's key: a state it was handed starts its run afresh (`PhasePasses.began`).
+        run.passes_words = self._placed_words(
+            None if initial is not None or run.resumed is None else run.resumed.training)
         return interval, position, placed_state
 
     def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
@@ -1393,7 +1448,7 @@ class Trainer(Generic[Loss, Effects]):
         if complete:
             return state
         # A rollout drawing its batches at the run's sampled pass count reads the run's draw (`PassDrawing`).
-        passes_drawn(self.rollout, self.phase_passes.draw(self.key))
+        passes_drawn(self.rollout, self.phase_passes.draw(run.passes_words))
         # The update's work beyond the model's, of an optimizer the objective steps its params with whole: one
         # that phases it apart (`Objective.optimizer`, a consistency distillation's two networks) states none.
         if self._config is not None and type(self.objective).optimizer is Objective.optimizer:
@@ -2125,20 +2180,14 @@ class Trainer(Generic[Loss, Effects]):
         ranked = plan.saved_suites(paused=paused) if scored else ()
         names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
         rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
-        if checkpoints is not None and (saving or run.local_due):
-            # A save due here lands before anything that may fail, the wait for a warm beside training
-            # raising its failure among them (`evaluation_faults="raise"`, row 17617): a persistent
-            # cadence's or a pause's, and a local cadence's, kept local (`_saves`).
-            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused)
-            checkpoints.wait()
+        self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
         run.wait_for_evaluation(interval)
-        live = not run.scores_compiled(rung, suites)
-        if checkpoints is not None and live:
+        if checkpoints is not None and not run.scores_compiled(rung, suites):
             # Its save landed before the evaluation scoring it, which then loses no training if it fails: the
-            # due save above where it was one.
+            # due one above where it was one.
             self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
             checkpoints.wait()
-            if live and (interval.resumable != current or checkpoints.lost(current)):
+            if interval.resumable != current or checkpoints.lost(current):
                 # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
                 # waits for one, the run training on unscored here.
                 _log.warning("step %d's evaluation would compile on the live path with no checkpoint of the "
@@ -2153,6 +2202,16 @@ class Trainer(Generic[Loss, Effects]):
             # Its suites' programs compiled at this rung, which later evaluations read again.
             run.scored_compiled(rung, suites)
         return scored and evaluation_due, state
+
+    def _landed_first(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position, *,
+                      due: bool, full: bool) -> None:
+        """The saves due at a step before it scores its validation, landed before anything there that may
+        fail, the wait for a warm beside training raising its failure among them (`evaluation_faults="raise"`,
+        row 17617), midway and at the run's end alike (row 17773): a persistent one where `due`, whole where
+        `full`, and a local cadence's, kept local (`_saves`)."""
+        if self.checkpoints is not None and (due or run.local_due):
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=full)
+            self.checkpoints.wait()
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,
@@ -2177,14 +2236,24 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        persistent = (interval.last_saved != current or (final and checkpoints.lost(current))) and (
-            run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
-        # A step resumed from its local copy alone saved persistently writes that copy again as one save with
-        # it, the scores published for it either tier's.
-        promoted = (persistent and interval.resumable == current and interval.last_saved != current
-                    and checkpoints.local_directory is not None and run.last_local_saved != current)
-        local = promoted or (run.local_due and run.last_local_saved != current)
-        if not persistent and scores and run.saved is not None and run.saved[0] == current:
+        # A step's save a full disk skipped (`Checkpoints.written`) is not written again mid-run (row 17774: a
+        # live evaluation's save wrote it again at once). Once its stream has closed, a save of it that
+        # settled short of room, skipped or landing short in flight (`Checkpoints.lost`), is written again as
+        # the run's last, which waits for room, before anything there may fail (its review).
+        skipped = run.saved is not None and run.saved[0] == current != interval.last_saved
+        unsaved = ((interval.last_saved != current and not skipped)
+                   or (run.train is None and checkpoints.lost(current)))
+        persistent = unsaved and (run.checkpoint_due or candidate or full
+                                  or (final and plan.checkpoint_final))
+        # A step whose local copy another save wrote (a resume's from that copy alone, the step's local
+        # cadence's before its evaluation) saved persistently is one save with that copy, under its save id,
+        # the scores published for it either tier's, the copy as it stands and the persistent write as its
+        # own policy writes it (`Checkpoints.local_save`; rows 16520, 17772).
+        held = run.last_local_saved == current or (interval.resumable == current
+                                                   and interval.last_saved != current)
+        linked = checkpoints.local_save(current) if persistent and held else None
+        local = linked is None and run.local_due and run.last_local_saved != current
+        if not persistent and scores and not skipped and run.saved is not None and run.saved[0] == current:
             checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
                                run.stop_control)
         if persistent or local:
@@ -2192,7 +2261,7 @@ class Trainer(Generic[Loss, Effects]):
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
                 training_best=not plan.validation and not plan.best, run=run,
-                local=local, persistent=persistent, promoted=promoted,
+                local=local, persistent=persistent, linked=linked,
                 provisional=not final and plan.evaluates,
                 weights_only=persistent and not run.checkpoint_due and not run.stopped and not full
                 and not (final and plan.checkpoint_final) and bool(winners)
@@ -2247,10 +2316,9 @@ class Trainer(Generic[Loss, Effects]):
         scored = run.scored if joined is not None else frozenset()
         if plan.evaluates and run.preempted is None and run.paused is None:
             missing = [name for name in plan.suites if name not in scored]
-            if checkpoints is not None and (not plan.suites or missing) and (plan.checkpoint_final
-                                                                             or run.checkpoint_due):
-                self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
-                checkpoints.wait()
+            if not plan.suites or missing:
+                due = plan.checkpoint_final or run.checkpoint_due
+                self._landed_first(plan, run, interval, state, position, due=due, full=due)
             # The final evaluation's, joined to the last step's (`joined`); the last step's past its failure.
             scores = {} if joined is None else joined.scores
             if not plan.suites or missing:
@@ -2393,7 +2461,7 @@ class Trainer(Generic[Loss, Effects]):
             agreed_same("training batch layout", lambda: batch_layout(batch))
             began = time.perf_counter()
             with region("compile"), run.held():
-                step = self.compile(state, batch, trials)
+                step = self._compiled_step(state, batch, trials, run.passes_words)
             planned = None if self._compiled is None else self._compiled.planned
             run.hold_step(signature, (step, self.step_flops), self.executable, planned,
                           self.phase_passes.program)

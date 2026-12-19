@@ -2,8 +2,10 @@
 other Dew saved (tests/fixtures/positions)."""
 
 import contextlib
+import dataclasses
+import importlib
 import itertools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from dew.data.dataset import DataPartition, Loader
 
@@ -43,3 +45,22 @@ def resumed_as_read(open_loader: Callable[[], Loader], steps: int, saved: bytes,
         again.set_state(saved)
         return ([ids(batch) for batch in itertools.islice(first, batches)],
                 [ids(batch) for batch in itertools.islice(again, batches)])
+
+
+@contextlib.contextmanager
+def stating_no_ramp_steps(monkeypatch) -> Iterator[None]:
+    """Reads planned within the block as a Dew planned them before plans stated a ramp's steps
+    (`dew.data.plan.RAMP_STEPS`): what a position such a Dew saved holds."""
+    from dew.data.plan import RAMP_STEPS
+
+    compiled = importlib.import_module("dew.data.compile")
+    made = vars(compiled)["_training_plan"]
+
+    def earlier(*args, **kwargs):
+        plan = made(*args, **kwargs)
+        return dataclasses.replace(plan, derived={name: fact for name, fact in plan.derived.items()
+                                                  if name != RAMP_STEPS})
+
+    with monkeypatch.context() as patched:
+        patched.setattr(compiled, "_training_plan", earlier)
+        yield

@@ -595,16 +595,15 @@ def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_
     np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
 
-@pytest.mark.parametrize(("length", "copied"), [(32768, ["convert_element_type"]), (131072, [])])
-def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrote_it(length, copied):
-    """QSA's selection (`qsa_bits`) of bf16 queries over windows of four traced for a B300: 32768 queries
-    over 8192 windows, its top-k a row its registers hold (`_top_k_rows`, its keep entering as int8, its
-    kernel's operand), and 131072 over 32768, its top-k walked in tiles (`_top_k_tiled`, its keep formed
-    into its order keys, no copy); its bits packed by their own launch (`packed_bits`): the search's
-    int8 choice `[B, S, G]` read by the packer as the search wrote it (`top_k_chosen`), no comparison or
-    conversion of a selection-sized array between them, where the mask's `!= 0` and the packer's `astype`
-    each formed one, and its `& keep` another pass (20.4 GB a step at 32768 tokens of a 40-layer model on
-    eight B300s)."""
+@pytest.mark.parametrize("length", [32768, 131072])
+def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrote_it(length):
+    """QSA's selection (`qsa_bits`) of bf16 queries over windows of four traced for a B300: both 32768 queries
+    over 8192 windows and 131072 over 32768 stage their order keys in shared memory (`_top_k_tiled`, forming
+    keys on load from `scores` and `keep` with no standalone selection-sized `int32` order-key buffer); its
+    bits packed by their own launch (`packed_bits`): the search's int8 choice `[B, S, G]` read by the packer
+    as the search wrote it (`top_k_chosen`), no comparison or conversion of a selection-sized array between
+    them, where the mask's `!= 0` and the packer's `astype` each formed one, and its `& keep` another pass
+    (20.4 GB a step at 32768 tokens of a 40-layer model on eight B300s)."""
     from dew.nn import programs
     from dew.nn.kernels import generation
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
@@ -635,9 +634,13 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
     copies = [(eq.primitive.name, str(eq.invars[0].aval), str(eq.outvars[0].aval)) for eq in equations
               if eq.primitive.name in ("ne", "convert_element_type")
               and any(map(selection_sized, eq.invars)) and any(map(selection_sized, eq.outvars))]
-    # The copies left the keep's alone (the row kernel's operand): no `!= 0` of the choice, nor a conversion
-    # back for the packer.
-    assert [name for name, *_ in copies] == copied, (copies, kernels)
+    # The copies left the keep's alone (the staged kernel's int8 operand): no `!= 0` of the choice, no
+    # conversion back for the packer, and no standalone selection-sized `int32` order-key buffer.
+    assert [name for name, *_ in copies] == ["convert_element_type"], (copies, kernels)
+    order_keys = [(eq.primitive.name, str(v.aval)) for eq in equations for v in eq.outvars
+                  if getattr(getattr(v, "aval", None), "size", 0) == size
+                  and getattr(getattr(v, "aval", None), "dtype", None) == jnp.int32]
+    assert not order_keys, order_keys
 
 
 @COMPILES_ON_CPU
