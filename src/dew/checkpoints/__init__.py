@@ -84,7 +84,7 @@ from dew import _records
 from dew._cleanup import attempted
 from dew._coordination import agreed, broadcast_from_process_zero, from_every_process, seen_by_every_process
 from dew._files import is_uri, write_atomically
-from dew._records import JSON, duration, json_value, record, share, text
+from dew._records import JSON, duration, json_value, record, share
 from dew.batch import PARAMETER_ROOTS, Variables, under_roots
 from dew.checkpoints import _host
 from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, _handler
@@ -148,6 +148,12 @@ from dew.checkpoints._state_trees import (
     parameter_storage,
     stored_shapes,
 )
+from dew.checkpoints._step_files import (
+    FROZEN_STORE,
+    frozen_entries as frozen_entries,
+    step_artifact as step_artifact,
+    stored_memory_timing,
+)
 from dew.checkpoints._step_records import (
     Selected,
     counted_processes,
@@ -189,17 +195,6 @@ type StateLeaf = (jax.Array | np.ndarray | Variables | optax.OptState
 
 Resume = Literal["auto", "require", "never"]
 """Whether a run continues its directory's latest checkpoint (`Checkpoints.resumed`)."""
-
-FROZEN_STORE = "frozen"
-"""The directory beside the steps that holds every variables collection but
-`params` once, the run's and each DiLoCo group's (`_variable_trees`), under the
-digest of its content (`_digest`). A step records
-each collection's digest and holds `params` and the optimizer state itself,
-so weights no step moves (a LoRA run's frozen base, a pipeline's towers) are
-written once a run, and a collection a step does move (batch statistics) is
-written again only when it changes. A digest no kept step records is
-deleted. The step names it relative to the run directory, so a copied run
-still restores."""
 
 RUN_FILE = "run.json"
 COOLDOWN_FILE = "cooldown.json"
@@ -332,33 +327,6 @@ def _kept(step: int, metrics: Mapping[str, float], custom: Mapping, payloads: Se
     ranked_by = custom.get('primary') or next(iter(rules), None)
     return Kept(step=step, metrics=Metrics(metrics), ranked_by=ranked_by,
                 mode=rules.get(ranked_by, {}).get('mode'), kind=kind, rankings=copy.deepcopy(rules))
-
-
-def _step_custom(step_directory: str) -> Mapping[str, object] | None:
-    header = step_header(epath.Path(step_directory))
-    return None if header is None else header.custom_metadata or {}
-
-
-def step_artifact(step_directory: str) -> JSON:
-    """The inference declaration the step at `step_directory` records (`Checkpoints.artifact`,
-    `_step_custom`); None where it records none, holds no model (kept for its profiles alone) or is no
-    Orbax step."""
-    custom = _step_custom(step_directory)
-    if custom is None or not {MODEL, ONE_ITEM} & set(_held_payloads(step_directory)):
-        return None
-    return json_value(custom.get("artifact"), "artifact")
-
-
-def frozen_entries(step_directory: str) -> list[str]:
-    """The `FROZEN_STORE` entries the step at `step_directory` records (`_step_custom`) of the items it holds
-    (`_frozen_held`), relative to its run directory, which `dew.io.publish` carries beside it; none for a
-    directory that is no Orbax step."""
-    custom = _step_custom(step_directory)
-    frozen = {} if custom is None else _frozen_held(record(custom.get("frozen") or {}, "frozen"),
-                                                    _held_payloads(step_directory))
-    digests = {text(digest, "frozen digest") for names in frozen.values()
-               for digest in record(names, "frozen").values()}
-    return [f"{FROZEN_STORE}/{digest}" for digest in sorted(digests)]
 
 
 def _check_shared(directory: str) -> None:
@@ -1113,14 +1081,41 @@ class Checkpoints:
         path.parent.mkdir(parents=True, exist_ok=True)
         write_atomically(path, json.dumps(dict(pending), sort_keys=True))
 
+    def memory_timing(self, step: int) -> str:
+        """The timing step `step`'s looped memory ran at: as its inference declaration states it, a step this
+        Dew saved (`stated_memory_timing`, its declaration as written: no read of it asks this back), else as
+        its tables' names say (`stored_memory_timing`), read off its persistent directory, or off the local
+        replica a process holding it read where a process lost its own (`_from_holder`)."""
+        from dew.inference.tasks import stated_memory_timing
+
+        if (stated := stated_memory_timing(saved_under(self, step, "artifact"))) is not None:
+            return stated
+        local = step == self._local_latest()
+        recovery = self._recovering(step) if local else None
+
+        def read() -> str:
+            root = self.local_path if local else self.directory
+            return stored_memory_timing(str(epath.Path(root) / str(step)), self.directory)
+
+        return read() if recovery is None else self._from_holder(recovery.holders, read)
+
     def artifact(self, step: int | str | None = None) -> JSON:
         """Return the selected step's inference declaration, from its custom metadata alone (`_custom`), as
         `control` reads a committed step's: the manager's metadata opens every array's TensorStore besides
         (1.7 s of a U-Net run's reload, which reads it before anything, row 3763); a local step's as its
         process holds it.
 
-        It is None when the step's objective declares no inference record."""
-        return saved_under(self, self.pinned(step), "artifact")
+        It is None when the step's objective declares no inference record. A declaration written before its
+        memory's timing was recorded reads at the timing its step's tables were stored under
+        (`memory_timing`, row 17554): the one source every reader of it shares, a resume's identity check
+        and a served model alike."""
+        from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+
+        pinned = self.pinned(step)
+        held = saved_under(self, pinned, "artifact")
+        if held is None or not record_needs_memory_timing(held):
+            return held
+        return with_record_memory_timing(held, self.memory_timing(pinned))
 
     def training(self, step: int) -> JSON:
         """What the objective's loss computed at `step` (`Objective.training_record`), which a resume holds
