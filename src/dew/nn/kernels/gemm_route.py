@@ -107,6 +107,19 @@ def _mosaic_route(call: tuple, product, whole: bool,
     return route
 
 
+def _beside_call(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *, whole: bool) -> tuple:
+    """`rows` by `matrices` side by side (each `[depth, width]`, one output each in `out_dtype`) as `gemm`
+    binds them, a dense call's: its call and its grouped case (`grouped_matmul.grouped_case`), the one binding
+    `side_by_side`'s eligibility and `beside_pays`' price read."""
+    grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
+    dtypes = (jnp.dtype(out_dtype),) * len(matrices)
+    call, product = _gemm_call(rows, grouped[0], DENSE_SIZES, None, (), (), None, (), (), dtypes,
+                               several=True, transpose_rhs=False, interpret=False, precision=precision,
+                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=(),
+                               beside=grouped[1:])
+    return call, grouped_matmul.grouped_case(*call, product=product, whole=whole)
+
+
 def beside_pays(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *, whole: bool) -> bool:
     """Whether `rows` by `matrices` side by side (`side_by_side`'s launch, each matrix padded to its own whole
     column tiles, `MosaicGmm._priced`) price no slower than one product of them concatenated (their widths
@@ -116,15 +129,9 @@ def beside_pays(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *, w
     A B300 site's rank of 320 beside its 4-wide inject over 32768 rows of 8192 prices 198 us so, 169 us
     concatenated."""
     target = generation.gpu_target()
-    grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
-    dtypes = (jnp.dtype(out_dtype),) * len(matrices)
-    call, product = _gemm_call(rows, grouped[0], DENSE_SIZES, None, (), (), None, (), (), dtypes,
-                               several=True, transpose_rhs=False, interpret=False, precision=precision,
-                               dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=(),
-                               beside=grouped[1:])
-    beside = _mosaic_seconds(grouped_matmul.grouped_case(*call, product=product, whole=whole), target)
-    width = sum(matrix.shape[-1] for matrix in grouped)
-    joined = jax.ShapeDtypeStruct((1, grouped[0].shape[1], width), grouped[0].dtype)
+    beside = _mosaic_seconds(_beside_call(rows, matrices, out_dtype, precision, whole=whole)[1], target)
+    width = sum(matrix.shape[-1] for matrix in matrices)
+    joined = jax.ShapeDtypeStruct((1, matrices[0].shape[0], width), matrices[0].dtype)
     call, product = _gemm_call(rows, joined, DENSE_SIZES, None, (), (), None, (), (), (jnp.dtype(out_dtype),),
                                several=False, transpose_rhs=False, interpret=False, precision=precision,
                                dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=())
@@ -583,14 +590,8 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     operands abstract (`jax.ShapeDtypeStruct`) or arrays, `whole` whether a launch sees them whole (no
     automatic mesh axis splits them; a device's own rows where the caller maps them per shard): a layer's
     choice of the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
-    sizes = DENSE_SIZES
+    call, case = _beside_call(rows, matrices, out_dtype, precision, whole=whole)
     grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
-    dtypes = (jnp.dtype(out_dtype),) * len(matrices)
-    call, product = _gemm_call(rows, grouped[0], sizes, None, (), (), None, (), (), dtypes, several=True,
-                               transpose_rhs=False, interpret=False, precision=precision, dense=True,
-                               paired=None, first=None, gather=None, scatter=None, summed_as=(),
-                               beside=grouped[1:])
-    case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
     forward = selection.decided(grouped_matmul.GROUPED, case)
     if forward.kernel == grouped_matmul.MosaicGmm.name:
         # Its forward a launch's, which runs where its pin does (a forward the pin refused raised where its
