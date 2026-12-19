@@ -17,7 +17,7 @@ from typing import Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import ShapedArray, Tracer
+from jax.core import ShapedArray
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import core
@@ -801,24 +801,14 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
 
 
-def same_closed_program(first: core.Jaxpr, other: core.Jaxpr) -> bool:
-    """Whether two closed Jaxprs compute one program in this process: identical context-aware structure
-    (`terms.jaxpr_digest(..., in_process=True)`) and matching captured constants (`_captured`, `_same`)."""
-    from dew.algebra.terms import jaxpr_digest
-
-    if jaxpr_digest(first, in_process=True) != jaxpr_digest(other, in_process=True):
-        return False
-    mine, theirs = _captured(first), _captured(other)
-    return len(mine) == len(theirs) and all(
-        _same(constant, held) for constant, held in zip(mine, theirs, strict=True))
-
-
 def _alike(first, other) -> bool:
     """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
     every tile: the same binding (a hook declared local), or restrictions each computed by a cell
     (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one
-    (`same_closed_program`), so any tile of either is that cell's map (row 17883: a grouped-query
+    (`terms.same_closed_program`), so any tile of either is that cell's map (row 17883: a grouped-query
     projection's round trip through bf16 at 128 query and 64 key columns)."""
+    from dew.algebra.terms import same_closed_program
+
     if other is first:
         return True
     mine, theirs = _cell(first), _cell(other)
@@ -846,29 +836,6 @@ def _cell(binding) -> tuple[tuple, core.Jaxpr] | None:
 
     closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
     return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes)), closed
-
-
-def _captured(program: core.Jaxpr) -> list:
-    """The constants a program captures, then each nested program's, in its equations' order."""
-    found = list(program.consts)
-    for equation in program.eqns:
-        for inner in core.jaxprs_in_params(equation.params):
-            found.extend(_captured(inner))
-    return found
-
-
-def _same(constant, other) -> bool:
-    """Whether two cells' captured constants are one value: the same object, or host values of one shape,
-    dtype and bits. A live value (an enclosing trace's, a device array) is its identity: two apart differ
-    whatever they hold, as a hook choosing between two of its trace's scalars by its width binds two
-    programs, and none is read back to compare."""
-    if constant is other:
-        return True
-    if any(isinstance(each, (Tracer, jax.Array)) for each in (constant, other)):
-        return False
-    constant, other = np.asarray(constant), np.asarray(other)
-    return (constant.shape == other.shape and constant.dtype == other.dtype
-            and np.ascontiguousarray(constant).tobytes() == np.ascontiguousarray(other).tobytes())
 
 
 def cell_columns(epilogue) -> int | None:
