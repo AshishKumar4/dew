@@ -768,6 +768,23 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
 
 
+def cell_computed(epilogue) -> bool:
+    """Whether an epilogue as bound (`bound`) computes each cell of its output from that cell's values alone,
+    so it runs alike on any columns of the domain it was bound on (a map over each device's columns,
+    `gemm_route.columns_mapped`): a hook its maker declares local, or a restriction with a cell
+    (`RowProgram.cell`, a dense program's row program's), a quantizer's by its activation's; never a dense
+    program that needs its rows whole, nor a user's hook unbound."""
+    from .quantized import QuantizedRows
+
+    rule = _program(epilogue)
+    if rule is None:
+        return _declared_local(epilogue)
+    if isinstance(rule, QuantizedRows):
+        rule = rule.activation
+    rule = rule.row if isinstance(rule, DenseProgram) else rule
+    return rule is None or rule.cell is not None
+
+
 def _restricts_whole(epilogue) -> bool:
     """Whether a grouped epilogue as bound (`bound`) computes each fragment of its output: a declared hook
     or a restriction with a cell (`RowProgram.cell`), a quantizer's by its activation's."""

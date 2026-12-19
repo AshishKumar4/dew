@@ -822,8 +822,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     # side of them), each device's columns its own launch over the rows whole (`columns_mapped`).
     if (mapped := columns_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
-            interpret_on_cpu=interpret_on_cpu, epilogue=epilogue), lhs, rhs, group_sizes, prologue_arrays,
-            gather, epilogue_sides)) is not None:
+            interpret_on_cpu=interpret_on_cpu), lhs, rhs, group_sizes, prologue_arrays, gather, epilogue,
+            epilogue_sides, out_dtype=out_dtype, precision=precision)) is not None:
         return mapped
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
