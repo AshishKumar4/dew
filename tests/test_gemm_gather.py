@@ -700,16 +700,15 @@ def test_a_staged_calls_unrouted_rows_are_stored_and_finished_and_never_read(gen
     priced none."""
     bf16, depth, width = jnp.bfloat16, 2048, 2048
     counts = np.concatenate([np.full(32, 256, np.int32), np.zeros(96, np.int32)])
-    priced = {}
-    for name, rows in (("staged", 16384), ("routed", 8192)):
-        op, call, tile, target = _grouped_launch(
-            lambda x, w: gemm.gemm(x, w, counts, out_dtype=bf16),
-            (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((128, depth, width), bf16)),
-            generation_name)
-        priced[name] = op._priced(call, tile, target)
-        if name == "staged":
-            none = type(call)(call.op, {**call.arguments, "sizes": np.zeros(128, np.int32)})
-            priced["none"], seconds = op._priced(none, tile, target), op._walk_seconds(none, tile, target)
+    calls = {name: _grouped_launch(
+        lambda x, w: gemm.gemm(x, w, counts, out_dtype=bf16),
+        (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((128, depth, width), bf16)),
+        generation_name) for name, rows in (("staged", 16384), ("routed", 8192))}
+    # Each priced at the staged call's tile.
+    op, staged_call, tile, target = calls["staged"]
+    none = type(staged_call)(staged_call.op, {**staged_call.arguments, "sizes": np.zeros(128, np.int32)})
+    priced = {name: op._priced(call, tile, target) for name, (_, call, _, _) in calls.items()}
+    priced["none"], seconds = op._priced(none, tile, target), op._walk_seconds(none, tile, target)
     staged, routed, unrouted = priced["staged"], priced["routed"], priced["none"]
     assert staged is not None and routed is not None, priced
     assert staged.operand_bytes == routed.operand_bytes and staged.output == routed.output, priced
@@ -722,11 +721,11 @@ def test_a_staged_calls_unrouted_rows_are_stored_and_finished_and_never_read(gen
 def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_its_planner_prices(
         generation_name):
     """A scattered down projection of 32 experts' 8192 rows (2048 to 2048) states its work as its planner
-    prices it (`row_tiles.table_census`, `mosaic_gpu._gmm_walk`): in a 128-expert bank its launch's
-    statement (`cost_estimate`) reads the 32 routed experts' matrices alone and walks their tiles alone, as
-    in a 32-expert bank but for its table's slots, where it stated all 128 matrices and every group's most
-    tiles (row 17903)."""
-    from dew.nn import programs
+    prices it (`row_tiles.table_census`, `mosaic_gpu._gmm_walk`): in a 128-expert bank its launch's work as
+    its emission counts it (`emission.launched_kernels`) reads the 32 routed experts' matrices alone and
+    walks their tiles alone, as in a 32-expert bank but for its table's slots, where it stated all 128
+    matrices and every group's most tiles (row 17903)."""
+    from dew.nn.kernels.templates import emission
 
     bf16, depth, width = jnp.bfloat16, 2048, 2048
     estimates = {}
@@ -741,12 +740,12 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
                   jax.ShapeDtypeStruct((8192,), jnp.int32))
         with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
             traced = jax.make_jaxpr(down)(*shapes)
-        [launch] = [each for each in programs.equations(traced.jaxpr)
-                    if "cost_estimate" in each.params and each.params.get("name") == tiling.GMM]
-        estimates[experts] = launch.params["cost_estimate"]
+        launches = emission.launched_kernels(traced.jaxpr)
+        assert launches is not None and len(launches) == 1, launches
+        estimates[experts] = launches[0][1].work
     many, few = estimates[128], estimates[32]
     assert many.flops == few.flops, estimates
-    assert 0 <= many.bytes_accessed - few.bytes_accessed < depth * width * 2, estimates
+    assert 0 <= many.device_bytes - few.device_bytes < depth * width * 2, estimates
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
@@ -755,46 +754,48 @@ def test_a_gathered_paired_gate_and_ups_price_reads_both_banks_and_its_rows_once
     bank, 7168 to 2048) streams both banks' matrices and the rows they multiply once
     (`mosaic_gpu.streamed_products`): its price's operand bytes past its gate alone's by its up bank's
     routed matrices, under twice them, where they were the gate's alone (row 17904)."""
-    from dew.nn import activations
-
     bf16, experts, hidden, inter = jnp.bfloat16, 256, 7168, 2048
     counts = np.concatenate([np.full(64, 32, np.int32), np.zeros(experts - 64, np.int32)])
     order = jnp.asarray(np.arange(2048), jnp.int32)
     bank = jax.ShapeDtypeStruct((experts, hidden, inter), bf16)
-    hook = Hook(activations.rounded_gated(activations.gated_hook("swiglu", None), bf16))
-
-    def gate_up(x, gate, up):
-        return gemm.gemm(x, gate, counts, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3, paired=up,
-                         gather=Gather(order, 8, in_range=True), epilogue=hook, named=("gate", "up", None))
 
     def gate(x, gate, up):
         del up
         return gemm.gemm(x, gate, counts, out_dtype=bf16, gather=Gather(order, 8, in_range=True))
 
     shapes = (jax.ShapeDtypeStruct((256, hidden), bf16), bank, bank)
-    op, call, tile, target = _grouped_launch(gate_up, shapes, generation_name)
+    op, call, tile, target = _grouped_launch(_gated_gate_up(counts, order), shapes, generation_name)
     alone_op, alone, _, _ = _grouped_launch(gate, shapes, generation_name)
     paired, single = op._priced(call, tile, target), alone_op._priced(alone, tile, target)
     assert paired is not None and single is not None, (paired, single)
     assert single.operand_bytes < paired.operand_bytes < 2 * single.operand_bytes, (paired, single)
 
 
-def _moe_decode(tokens: int) -> tuple:
-    """A 256-expert top-8 MoE layer's decode step of `tokens` tokens (7168 features, 2048 an expert's
-    hidden width): its gathered gate and up (SwiGLU in their epilogue) and its scattered down projection,
-    each a function and its abstract operands, the experts' sizes of eight rows a token spread over them."""
+def _gated_gate_up(sizes, order):
+    """A MoE layer's gathered gate and up (`paired`, SwiGLU in their epilogue, bf16): each expert's `sizes`
+    rows its tokens' eight rows at `order`."""
     from dew.nn import activations
 
-    bf16, experts, hidden, inter = jnp.bfloat16, 256, 7168, 2048
-    rows = 8 * tokens
-    slots = np.arange(rows) * 37 % experts
-    sizes = jnp.asarray(np.bincount(slots, minlength=experts), jnp.int32)
-    order = jnp.asarray(np.argsort(slots, kind="stable"), jnp.int32)
+    bf16 = jnp.bfloat16
     hook = Hook(activations.rounded_gated(activations.gated_hook("swiglu", None), bf16))
 
     def gate_up(x, gate, up):
         return gemm.gemm(x, gate, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3, paired=up,
                          gather=Gather(order, 8, in_range=True), epilogue=hook, named=("gate", "up", None))
+
+    return gate_up
+
+
+def _moe_decode(tokens: int) -> tuple:
+    """A 256-expert top-8 MoE layer's decode step of `tokens` tokens (7168 features, 2048 an expert's
+    hidden width): its gathered gate and up (SwiGLU in their epilogue) and its scattered down projection,
+    each a function and its abstract operands, the experts' sizes of eight rows a token spread over them."""
+    bf16, experts, hidden, inter = jnp.bfloat16, 256, 7168, 2048
+    rows = 8 * tokens
+    slots = np.arange(rows) * 37 % experts
+    sizes = jnp.asarray(np.bincount(slots, minlength=experts), jnp.int32)
+    order = jnp.asarray(np.argsort(slots, kind="stable"), jnp.int32)
+    gate_up = _gated_gate_up(sizes, order)
 
     def down(h, w):
         return gemm.gemm(h, w, sizes, compute=bf16, out_dtype=bf16, scatter=order)

@@ -250,7 +250,7 @@ def census(sizes, rows: int, tile: int, unit: int = TMA_ROWS, *, matrices: int,
     of the table its launch lays for them (`grouped_table`), its bank of `matrices` (a stack's layer's read
     from its `first`: never one its groups share), where its table is the host's (its sizes and first known
     as it traces, `static`), else None: the data's."""
-    if not static(sizes) or first is not None and not static(first):
+    if not static(sizes) or (first is not None and not static(first)):
         return None
     return table_census(grouped_table(sizes, rows, tile, first, unit, matrices), sizes.shape[0])
 

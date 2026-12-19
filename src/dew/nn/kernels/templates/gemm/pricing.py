@@ -1122,7 +1122,7 @@ class SplitWalk:
         past its products (`awaited`; copies issued before them, past its own walk, `awaited_early`), the
         programs a wave holds waiting apart, but a balanced tail's that one program combines
         (`awaited_tiles`), in series."""
-        if not self.finishing and not self.awaited or not self.stores:
+        if (not self.finishing and not self.awaited) or not self.stores:
             return 0.0
         tiles = unit_cost.busiest_programs(self.stores, self.wave, self.multiprocessors)
         held = self.wave // self.multiprocessors
