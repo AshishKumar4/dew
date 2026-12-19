@@ -115,20 +115,25 @@ def _beside_pays(case, rows, grouped: tuple, out_dtype, precision: PrecisionLike
     (a target stating no rate). A site's rank of 320 beside its 4-wide inject pads to four 128-column tiles
     where concatenated they take three."""
     target = generation.gpu_target()
-    implementation, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
-    beside = implementation.derived_seconds(bound, target)
+    beside = _mosaic_seconds(case, target)
     width = sum(matrix.shape[-1] for matrix in grouped)
     joined = jax.ShapeDtypeStruct((1, grouped[0].shape[1], width), grouped[0].dtype)
     call, product = _gemm_call(rows, joined, DENSE_SIZES, None, (), (), None, (), (), (jnp.dtype(out_dtype),),
                                several=False, transpose_rhs=False, interpret=False, precision=precision,
                                dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=())
-    implementation, bound = grouped_matmul.grouped_case(*call, product=product, whole=whole).call.bound[
-        grouped_matmul.MosaicGmm.name]
-    concatenated = implementation.derived_seconds(bound, target)
+    concatenated = _mosaic_seconds(grouped_matmul.grouped_case(*call, product=product, whole=whole), target)
     if beside is None or concatenated is None or not target.memory_rate:
         return True
     split = 2 * rows.shape[0] * width * jnp.dtype(out_dtype).itemsize / target.memory_rate
     return beside <= concatenated + split + (target.launch_seconds or 0.0)
+
+
+def _mosaic_seconds(case, target) -> float | None:
+    """The seconds Mosaic GPU's launch of `case` walks at the tile it derives (`MosaicGmm.derived_seconds`),
+    None where it derives none or the target states no rate."""
+    implementation, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
+    assert isinstance(implementation, grouped_matmul.MosaicGmm)  # the call binds Mosaic GPU's launch by name
+    return implementation.derived_seconds(bound, target)
 
 
 def _pin_refuses(call: tuple, launch: type = grouped_matmul.MosaicGmm) -> bool:

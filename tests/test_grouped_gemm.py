@@ -632,16 +632,19 @@ def _dense_call(rows: int, depth: int, widths: tuple[int, ...]):
                                (jnp.dtype(jnp.bfloat16),) * len(widths), several=len(widths) > 1,
                                transpose_rhs=False, interpret=False, precision=None, dense=True, paired=None,
                                first=None, gather=None, scatter=None, summed_as=(), beside=grouped[1:])
-    return grouped_matmul.grouped_case(*call, product=product, whole=True).call.bound[
+    launch, bound = grouped_matmul.grouped_case(*call, product=product, whole=True).call.bound[
         grouped_matmul.MosaicGmm.name]
+    assert isinstance(launch, grouped_matmul.MosaicGmm)
+    return launch, bound
 
 
 def test_a_b300s_matrices_side_by_side_walk_their_emitted_widths():
     """`MosaicGmm._priced` of matrices side by side (`gemm`'s `beside`), each padded to its own whole column
     tiles as its launch emits them (`_aligned_extents`): a gated residual site's rank of 320 beside its 4-wide
-    inject at a 128-column tile walks four column tiles a row tile (384 and 128 columns), a third more than
-    their 324 columns concatenated walk (three), where the walk once priced them as three (row 17769)."""
-    tile = tiling.Tiles(128, 128, 64, 4, 1, cluster=2, family="tcgen05.pair")
+    inject at one CTA's 128-column tile walks four column tiles a row tile (384 and 128 columns), a third
+    more than their 324 columns concatenated walk (three), where the walk once priced them as three (row
+    17769)."""
+    tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
     with generation.assumed("sm103"):
         target = generation.gpu_target()
         calls = (_dense_call(32768, 8192, (320, 4)), _dense_call(32768, 8192, (324,)))
