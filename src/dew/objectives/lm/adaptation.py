@@ -45,6 +45,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.core import unfreeze
 
+from dew._records import ADDED
 from dew.batch import BLOCKS_FIELD, COORDINATES_FIELD, Variables, thaw
 from dew.layout import (
     document_ranks,
@@ -60,6 +61,7 @@ from dew.nn.precision import at_least_fp32
 from dew.nn.projections import projection_groups
 from dew.nn.protocols import Bounded, CacheCapacity, Layered, ProjectionGroup, Serving, SteppedInContext
 from dew.nn.wrapping import DecoderHooks
+from dew.objectives.lm.chunked import ProbabilityWeights
 
 
 @dataclasses.dataclass(frozen=True)
@@ -408,7 +410,8 @@ def _step_rate(rate: float, parts: tuple[str, ...], head: HeadTerms, level: Leve
 
 
 def adapted_scores(model: nn.Module, variables, hidden, targets, weights, fields,
-                   adaptation: ChunkAdaptation, *, predict: bool, logits: bool) -> Adapted:
+                   adaptation: ChunkAdaptation, *, predict: bool, logits: bool,
+                   probability: ProbabilityWeights | None = None) -> Adapted:
     """A row's targets scored through its continuum levels stepped in context (module docstring):
     `hidden` the final states `[B, S, features]`, `targets` `[B, S]`, `weights` each target's weight in
     the loss, and `fields` the rows' token fields, their documents and real slots read as every
@@ -428,7 +431,8 @@ def adapted_scores(model: nn.Module, variables, hidden, targets, weights, fields
     rows, length = targets.shape
     block = min(windows)
     straddles, weights, runs, keys = _laid_out(fields, weights, rows, length, adaptation, windows)
-    chain = _Chain(model, variables, names, tuple(starts), adaptation, straddles, predict, rows)
+    chain = _Chain(model, variables, names, tuple(starts), adaptation, straddles, predict, rows,
+                   probability=probability)
     if adaptation.damped:
         chain = dataclasses.replace(chain, damping=chain.bounds(hidden))
     blocks = -(-length // block)
@@ -471,6 +475,10 @@ class _Chain:
     predict: bool
     rows: int
     damping: tuple[HeadTerms, tuple[LevelTerms, ...]] | None = None
+    probability: ProbabilityWeights | None = None
+
+    def _effective_weights(self, weights: jax.Array, losses: jax.Array) -> jax.Array:
+        return weights if self.probability is None else self.probability.weighed(weights, losses)
 
     @functools.cached_property
     def started(self) -> tuple:
@@ -554,7 +562,7 @@ class _Chain:
         terms = None
         if self.adaptation.damped:
             spread = _head_terms(self.model.apply(self.variables, passed, method="head_bounds")).spread
-            terms = _slot_terms(read, spread, block_weights)
+            terms = _slot_terms(read, spread, self._effective_weights(block_weights, losses))
         return losses, (top, log_z, block_logits, terms)
 
     def stepped(self, index: int, level, gradient, energy):
@@ -608,7 +616,8 @@ class _Chain:
                 losses, (*_, terms) = self.scored([version for version, _ in held],
                                                   [which for _, which in held], states, block_targets,
                                                   block_weights)
-                return jnp.sum(jnp.where(tail, block_weights * losses, 0.0)), terms
+                effective = self._effective_weights(block_weights, losses)
+                return jnp.sum(jnp.where(tail, effective * losses.astype(effective.dtype), 0.0)), terms
             gradient, terms = jax.grad(tail_loss, has_aux=True)(opens[index])
             closed[index] = jax.tree.map(jnp.add, partials[index], gradient)
             if self.adaptation.damped:
@@ -628,12 +637,13 @@ class _Chain:
         losses, pull, (top, log_z, block_logits, terms) = jax.vjp(
             lambda held: self.scored(held, chosen, states, block_targets, block_weights), versions,
             has_aux=True)
+        effective = self._effective_weights(block_weights, losses)
         carried = []
         for index in range(len(self.starts)):
             last_place = block_keys[index][:, -1]
             last = (block_runs == last_run[:, None]) & (block_keys[index] == last_place[:, None])
             # The last slot's window, one version's slots, takes its gradient from that version alone.
-            pulled = pull(jnp.where(last, block_weights, 0.0).astype(losses.dtype))[0][index]
+            pulled = pull(jnp.where(last, effective, 0.0).astype(losses.dtype))[0][index]
             reached = functools.reduce(lambda one, other: jax.tree.map(jnp.add, one, other), pulled)
             level = versions[index][0]
             for at, alternative in enumerate(versions[index][1:], start=1):
@@ -740,11 +750,12 @@ def decoded_alone(adaptation: ChunkAdaptation) -> str | None:
 @dataclasses.dataclass(frozen=True)
 class InContext:
     """How a run's generation steps its continuum level in context (`InContextDecoder`), as its saved task
-    records it (`dew.inference.tasks.TextSettings.adaptation`): its adaptation, and the id whose targets its
-    loss never counted (`LMObjective.pad_id`), which its level's steps take none of."""
+    records it (`dew.inference.tasks.TextSettings.adaptation`): its adaptation, the padding id its loss
+    never counts, and any probability weighting (`ProbabilityWeights`)."""
 
     adaptation: ChunkAdaptation
     pad_id: int | None = None
+    token_weights: ProbabilityWeights | None = dataclasses.field(default=None, metadata={ADDED: True})
 
 
 IN_CONTEXT = "in_context"
@@ -782,6 +793,7 @@ class InContextDecoder(DecoderHooks):
     adaptation: ChunkAdaptation
     pad_id: int | None = None
     """The objective's padding id (`LMObjective.pad_id`), a target its loss never counts."""
+    token_weights: ProbabilityWeights | None = None
 
     def __post_init__(self):
         refused = decoded_alone(self.adaptation)
@@ -848,7 +860,7 @@ class InContextDecoder(DecoderHooks):
         names = level_names(start)
         starts = (start,) if not names else tuple(start[name] for name in names)
         return _Chain(self.model, variables, names, starts, self.adaptation, straddles=False, predict=False,
-                      rows=rows)
+                      rows=rows, probability=self.token_weights)
 
     def _decode_opened(self, rows: int) -> dict:
         """Each row's chain before its first real token (`_Chain.first`), no slot waiting: its states in

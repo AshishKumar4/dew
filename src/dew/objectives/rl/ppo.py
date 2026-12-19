@@ -17,12 +17,13 @@ from dew.distributed.batches import shard_batch
 from dew.inference.tasks import Processor, TextGeneration, TextSettings
 from dew.layout import Coordinates, token_coordinates
 from dew.nn.backbones.decoder_stack import DecoderBank, nested_sites, part_stage_sites
+from dew.nn.backbones.loop_gathering import planned_gathering
 from dew.nn.dense import Dense
 from dew.nn.inputs import ModelInputs, local_rows, mesh_of
 from dew.nn.inspection import component, in_parts
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
-from dew.nn.protocols import BankedStacks, ForkedCalls, HiddenStates, OutputTable
+from dew.nn.protocols import BankedStacks, ForkedCalls, HiddenStates, LoopGathering, OutputTable
 from dew.objectives.base import (
     OMITTED,
     Aux,
@@ -185,9 +186,9 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     passes_progress = True
     _model_part = "policy"
     undelegated: ClassVar[Mapping[str, str]] = dict.fromkeys(
-        ("real_lengths", "scored_tokens", "model_flops", "training_flops", "loop_input_shape", "looped"),
-        "its actor's geometry reads a text batch, which a rollout's packed ids are not, until its actor "
-        "states a rollout's: its work refused by name (`MissingFlopsCount`), its loop gathered by none")
+        ("real_lengths", "scored_tokens", "model_flops", "training_flops"),
+        "its actor's counts omit the separate critic forward; its work is refused by name "
+        "(`MissingFlopsCount`)")
     """The capabilities its actor states that it answers by no delegation, each with its reason (row
     17565)."""
 
@@ -223,6 +224,14 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     def row_tokens(self, batch: Batch) -> int | None:
         """The actor's tokens a row, of the rows the actor and the critic both read."""
         return self.actor.row_tokens(batch)
+
+    def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
+        """The actor's `[rows, tokens]` per microbatch from packed rollout ids (`Objective.loop_input_shape`)."""
+        return self.actor.loop_input_shape(batch)
+
+    def looped(self, variables: Variables) -> tuple[LoopGathering, Variables] | None:
+        """The actor's looped decoder and policy subtree (`Objective.looped`); the critic runs separately."""
+        return self.actor.looped(part(variables, "policy"))
 
     def projected(self, params: Variables, *, updated: bool) -> Variables:
         """The actor's projection of the policy's tree, and the critic's of its own."""
@@ -337,7 +346,7 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         # The rollout's packed columns laid out once (`Coordinates`), the layout the backbone reads, its
         # groups' shared prompts among them (`packed_coordinates`).
         laid = packed_coordinates(batch, -1)
-        with component("critic"):
+        with component("critic"), planned_gathering(False):
             values = self.critic.apply(part(variables, "critic"), ids[:, :-1], coordinates=laid,
                                        mutable=list(opened) or False, **progressed(self.critic, progress))
         values, sown = values if opened else (values, {})

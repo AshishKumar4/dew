@@ -2129,6 +2129,76 @@ def test_a_restored_gathered_read_is_the_plans_only_where_the_loop_leaves_it_the
         assert compiler.stated_gathering(stepping, variables) is kept, stated
 
 
+@pytest.mark.mesh(devices=2)
+def test_ppo_with_unbanked_looped_actor_plans_gathers_and_matches_sharded_updates():
+    """Public `PPOObjective` with a packed rollout, an unbanked four-pass actor (`Loop(gathered=False)`),
+    and a non-looped critic exposes the actor's loop and policy subtree for FSDP gathered planning,
+    honors saved gathered-rung replay, and matches sharded actor/critic updates (row 17953)."""
+    import optax
+    from jax.sharding import NamedSharding, PartitionSpec
+    from test_run_artifact import ppo_batch
+
+    from dew.distributed.batches import batch_shardings, shard_batch
+    from dew.objectives.rl import PPOObjective, ValueHead
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training._candidates import candidate_for
+    from dew.training.narrow import stored_root
+    from dew.training.planning import FitSearch, Rung
+
+    seq_len = 2
+    actor_model = tiny(num_layers=4, loop=Loop(4, layers=(1, 3), gathered=False))
+    critic_model = ValueHead(tiny(num_layers=2, loop=None))
+    ppo = PPOObjective(actor_model, seq_len, critic=critic_model, beta=0.0)
+    sharded_ppo = PPOObjective(actor_model.clone(loop=Loop(4, layers=(1, 3), gathered="sharded")),
+                               seq_len, critic=critic_model.clone(), beta=0.0)
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    advanced = TrainerAdvanced(layout=Layout(min_shard=1))
+    trainer_g = Trainer(ppo, optax.sgd(0.1), key=0, mesh=mesh, checkpoints=None, tracker=None,
+                        advanced=advanced)
+    trainer_s = Trainer(sharded_ppo, optax.sgd(0.1), key=0, mesh=mesh, checkpoints=None, tracker=None,
+                        advanced=advanced)
+    raw_batch = ppo_batch(ppo, trainer_g, count=2)
+    batch = shard_batch(mesh, raw_batch)
+    assert ppo.loop_input_shape(batch) == (2, seq_len)
+
+    state_g, _, _ = trainer_g.place()
+    state_s, _, _ = trainer_s.place()
+    looped = ppo.looped(state_g.variables)
+    assert looped is not None and stored_root(state_g.variables, looped[1]) == ("policy",)
+
+    # FitSearch prices the gathered copy for the unbanked looped actor, and StepCompiler honors a
+    # saved/restored gathered rung on replay.
+    with trainer_g._traced_on(mesh) as schedule:
+        def lower(split, narrow, *_):
+            return candidate_for(trainer_g._stepping(), state_g, batch, schedule,
+                                 batch_shardings(mesh, batch), NamedSharding(mesh, PartitionSpec()),
+                                 split, narrow)
+
+        search = FitSearch(lower, lambda _: None, ppo, mesh,
+                           xla_defaults=False, narrow=False, ns_group=None, base=None, resumed=None)
+        copy_bytes = search.gathered_copy(lower(1, False))
+        assert copy_bytes is not None and copy_bytes > 0, copy_bytes
+
+    trainer_g._compiler.climb_to(Rung(loop_gathered=True))
+    assert trainer_g._compiler.stated_gathering(trainer_g._stepping(), state_g.variables) is True
+    trainer_s._compiler.climb_to(Rung(loop_gathered=True))
+    assert trainer_s._compiler.stated_gathering(trainer_s._stepping(), state_s.variables) is False
+
+    step_g = trainer_g.compile(state_g, batch)
+    step_s = trainer_s.compile(state_s, batch)
+    next_g, loss_g, *_ = step_g(state_g, batch)
+    next_s, loss_s, *_ = step_s(state_s, batch)
+    np.testing.assert_allclose(np.asarray(loss_g), np.asarray(loss_s), rtol=1e-5, atol=1e-5)
+    for part_name in ("policy", "critic"):
+        g_leaves = jax.tree.leaves(next_g.variables["params"][part_name])
+        s_leaves = jax.tree.leaves(next_s.variables["params"][part_name])
+        b_leaves = jax.tree.leaves(state_g.variables["params"][part_name])
+        assert any(not np.array_equal(np.asarray(a), np.asarray(b))
+                   for a, b in zip(g_leaves, b_leaves, strict=True))
+        for got, ref in zip(g_leaves, s_leaves, strict=True):
+            np.testing.assert_allclose(np.asarray(got), np.asarray(ref), rtol=1e-5, atol=1e-5)
+
+
 def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, int], devices: int,
                    label: str, *, layer_scan: str | None = None, seeds: int | None = None):
     """Check 1 of a gathered loop's training step on `devices` devices, `axes` the mesh's counts

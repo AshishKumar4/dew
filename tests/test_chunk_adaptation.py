@@ -515,6 +515,80 @@ def test_a_frozen_tree_steps_as_its_dict_does(select, rate):
     np.testing.assert_array_equal(np.asarray(frozen), np.asarray(held))
 
 
+@attending("xla")
+def test_probability_weighted_chunk_adaptation_matches_explicit_weighted_update():
+    """A probability-weighted language-model objective with `ChunkAdaptation` applies the same detached
+    probability weight inside the continuum level's inner update as the outer loss, and persists that
+    weighting into `InContextDecoder`."""
+    from dew.batch import TEXT_KEY
+    from dew.inference.tasks import TextGeneration
+    from dew.objectives.base import Step
+    from dew.objectives.lm.chunked import ProbabilityWeights, logits_cross_entropy
+
+    window, seq_len, rate = 3, 6, 0.5
+    weighing = ProbabilityWeights(floor=0.1)
+    adaptation = ChunkAdaptation(window=window, rate=rate)
+    objective = LMObjective(MODEL, seq_len, adaptation=adaptation, token_weights=weighing, ema_decay=None)
+    unweighted = LMObjective(MODEL, seq_len, adaptation=adaptation, ema_decay=None)
+    variables = drawn_variables(3, scale=0.35)
+    tokens = jnp.asarray(np.random.default_rng(7).integers(0, VOCAB, (2, seq_len + 1), dtype=np.int32))
+    step = Step(jnp.asarray(0), jax.random.key(0), None)
+
+    def explicit_second_window(params):
+        hidden = MODEL.apply(params, tokens[:, :-1], method="hidden_states")
+        targets = tokens[:, 1:]
+        start = MODEL.in_context_level(params)
+        assert start is not None
+
+        def window0_weighted_loss(level_per_row):
+            def row_loss(level, h, tgt):
+                held = MODEL.with_in_context_level(params, level)
+                passed = MODEL.apply(held, h[None], method="continuum_states")
+                logits = MODEL.apply(held, passed, method="head_logits")[0]
+                ce, _, _ = logits_cross_entropy(logits, tgt, predict=False)
+                w = weighing.held(ce)
+                return jnp.sum(w * ce)
+            return jnp.sum(jax.vmap(row_loss)(level_per_row, hidden[:, :window], targets[:, :window]))
+
+        batched = jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (2, *leaf.shape)), start)
+        grad0 = jax.grad(window0_weighted_loss)(batched)
+        stepped = jax.tree.map(lambda p, g: p - rate * g, batched, grad0)
+
+        def row_logits(level, h):
+            held = MODEL.with_in_context_level(params, level)
+            passed = MODEL.apply(held, h[None], method="continuum_states")
+            return MODEL.apply(held, passed, method="head_logits")[0]
+
+        logits0 = jax.vmap(row_logits)(batched, hidden[:, :window])
+        logits1 = jax.vmap(row_logits)(stepped, hidden[:, window:])
+        all_logits = jnp.concatenate([logits0, logits1], axis=1)
+        ce, _, _ = logits_cross_entropy(all_logits, targets, predict=False)
+        outer_loss = jnp.sum(weighing.held(ce) * ce) / ce.size
+        return outer_loss, logits1
+
+    def dew_loss(params):
+        stats, _, pred = objective.predict(params, {TEXT_KEY: tokens}, step, train=True, logits=True)
+        loss, _ = objective.reduce_loss(stats)
+        assert pred.logits is not None
+        return loss, pred.logits[:, window:]
+
+    (got_loss, got_logits1), got_grad = jax.value_and_grad(dew_loss, has_aux=True)(variables)
+    (exp_loss, exp_logits1), exp_grad = jax.value_and_grad(explicit_second_window, has_aux=True)(variables)
+    plain_logits1 = unweighted.token_scores(variables, tokens, logits=True).logits[:, window:]
+    assert not np.allclose(np.asarray(got_logits1), np.asarray(plain_logits1), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(got_logits1), np.asarray(exp_logits1), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_loss), np.asarray(exp_loss), rtol=1e-5, atol=1e-5)
+    for g_got, g_exp in zip(jax.tree.leaves(got_grad), jax.tree.leaves(exp_grad), strict=True):
+        np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_exp), rtol=1e-4, atol=1e-4)
+
+    settings = objective.task_settings()
+    assert settings is not None
+    built = TextGeneration.from_settings(MODEL, variables, settings, processor=None)
+    decoded_logits = built.model.apply(variables, tokens[:, :-1])
+    np.testing.assert_allclose(np.asarray(decoded_logits[:, window:]), np.asarray(exp_logits1),
+                               rtol=1e-5, atol=1e-5)
+
+
 def _qwix(pattern: str, calibration: str = "absmax", bwd_qtype: str | None = None, **options
           ) -> CausalTransformer:
     """The test decoder built with `options`, its products at modules `pattern` selects trained in int8

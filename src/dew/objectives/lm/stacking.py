@@ -44,11 +44,13 @@ from dew.nn.backbones.decoder_stack import StackView
 from dew.nn.continuum import feedforward_levels, with_feedforward_levels
 from dew.nn.protocols import SteppedFeedForward
 from dew.objectives.lm.adaptation import Adapted, ChunkAdaptation, _carried_onto, _moved, _rows, _stepped_mask
+from dew.objectives.lm.chunked import ProbabilityWeights
 
 
 def stacked_scores(model: nn.Module, variables, inputs: jax.Array, targets: jax.Array, weights: jax.Array,
                    fields: Mapping, adaptation: ChunkAdaptation, *, predict: bool,
-                   logits: bool, train: bool = False, rngs=None) -> tuple[jax.Array, Adapted]:
+                   logits: bool, train: bool = False, rngs=None,
+                   probability: ProbabilityWeights | None = None) -> tuple[jax.Array, Adapted]:
     """Each target's next-token loss with the decoder's feed-forward blocks of `adaptation.layers`
     stepped in context (module docstring), over `inputs` `[B, S]` and their `targets` `[B, S]`, each
     weighted as the loss weighs it (`weights`), the rows' token `fields` (their layout, flat or as
@@ -102,7 +104,7 @@ def stacked_scores(model: nn.Module, variables, inputs: jax.Array, targets: jax.
     # Each chunk's call: none where no row's chunk holds a slot, else the least width its longest holds.
     calls = jnp.where(spans > 0, jnp.searchsorted(jnp.asarray(widths), spans) + 1, 0)
 
-    reads = _Reads(model, variables, view, layout, rowed, blocks, train, rngs, predict, logits)
+    reads = _Reads(model, variables, view, layout, rowed, blocks, train, rngs, predict, logits, probability)
     branches = [reads.called(chunk)] if blocks is None else [reads.skipped, *map(reads.called, widths)]
 
     def chunk_call(levels, caches, block, written):
@@ -164,6 +166,7 @@ class _Reads:
     rngs: PRNGKey | RNGSequences | None
     predict: bool
     logits: bool
+    probability: ProbabilityWeights | None = None
 
     def row_forward(self, levels, row_cache, tokens, row_layout, row_blocks):
         """One row's chunk through the decoder at `levels`, from its cache: its final states, logits and
@@ -193,8 +196,9 @@ class _Reads:
                 levels, caches, read["tokens"], jax.tree.map(lambda leaf: leaf[:, None], here), blocks)
             losses, top, log_z = logits_cross_entropy(chunk_logits, read["targets"], predict=self.predict)
             counted = jnp.where(inside, jnp.asarray(read["weights"], losses.dtype), 0)
+            effective = counted if self.probability is None else self.probability.weighed(counted, losses)
             outputs = (losses, top, log_z, chunk_logits if self.logits else None, states)
-            return jnp.sum(counted * losses), (outputs, moved)
+            return jnp.sum(effective * losses.astype(effective.dtype)), (outputs, moved)
 
         @jax.checkpoint
         def call(levels, caches, block):
