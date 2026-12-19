@@ -2349,7 +2349,8 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
     entrywise = plain is not None and _entrywise(lhs, prologue, arrays, axes_of, {**plain, 'gather': None})
     prologue = _meaning_of(prologue)  # a bound prologue pulled back through its meaning, whole
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)
-    if entrywise and (found := pulled.launched(prologue, dtype, d_operand, lhs, arrays, group_sizes)):
+    if entrywise and (found := pulled.launched(prologue, dtype, d_operand, lhs, arrays, group_sizes,
+                                               interpret_on_cpu=plain['interpret_on_cpu'])):
         return found[0], tuple(found[1:])
     routed = routed_rows(group_sizes, lhs.shape[0])
     nonempty = jnp.sum(group_sizes) > 0

@@ -1085,6 +1085,29 @@ window a group's step (row 17619), and an FP8 product summed exactly a window at
 pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
 
 
+def test_a_b200s_gated_mlp_pullback_named_apart_interprets_as_its_products_do_on_a_cpu():
+    """A small gated MLP under minimal remat (`gated_mlp.wide_products`, its products interpreted on a CPU,
+    `interpret_on_cpu`) on an assumed B200 with its SwiGLU's pullback named its own launch
+    (`prologue_pullback="pallas"`): that launch (`pulled.launched`) interprets where the call's products do
+    (`xla_products.interpreted`), where it lowered for the assumed GPU on the CPU's program and refused
+    there (row 17645's review); its value, gradients and forward-over-reverse hold check 1."""
+    from test_gated_mlp import _held_to_check_1, _minimal_remat
+
+    from dew.nn.gated_mlp import wide_products
+    from dew.nn.residuals import recomputing
+
+    _, recomputed, retained = _minimal_remat()
+
+    def minimal_wide(r, g, u, d):
+        with recomputing(recomputed, retained=retained):
+            return wide_products(r, (g, u, d), "swiglu", interpret_on_cpu=True)
+
+    with (generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic", prologue_pullback="pallas"),
+          generation.routes() as routes):
+        _held_to_check_1(minimal_wide, "a named pullback's launch beside an sm100's products")
+    assert {route.kernel for route in routes if route.choice == "prologue_pullback"} == {"pallas"}, routes
+
+
 def test_a_b300s_gated_read_derives_two_programs_to_issue_its_read_out():
     """A B300 gated site's read as a step lowers it (`dew.jit`: its up projection of 32768 rows of a rank of
     256 into four streams of 2048, the streams' gated mean narrowed into the product's epilogue,
