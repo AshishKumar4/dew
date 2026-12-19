@@ -776,9 +776,10 @@ def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) ->
         ],
     )
     custom = pickle.loads(pickle.dumps(custom))
-    barrier_only = custom.replace(clocked={"Custom B300": targets.Clocked(store=(1.0e-7, 2.0e-12), barrier=9.0e-8)})
+    clk = targets.Clocked
+    barrier_only = custom.replace(clocked={"Custom B300": clk(store=(1.0e-7, 2.0e-12), barrier=9.0e-8)})
     assert "clocked.store" in {row[0] for row in barrier_only.provenance}
-    store_changed = custom.replace(clocked={"Custom B300": targets.Clocked(store=(2.5e-7, 4.0e-12), barrier=5.0e-8)})
+    store_changed = custom.replace(clocked={"Custom B300": clk(store=(2.5e-7, 4.0e-12), barrier=5.0e-8)})
     assert {"clocked.store", "memory"} & {row[0] for row in store_changed.provenance} == {"memory"}
     link_fields = {row[0] for row in custom.replace(host_links={"DevA": 64e9, "DevB": 16e9}).provenance}
     assert "host_links.DevA" in link_fields and "host_links.DevB" not in link_fields
@@ -787,15 +788,17 @@ def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) ->
             dense_peaks={mig_dev: {"bf16": 78e12}, "DevA": {"bf16": 1.0e15, "fp8": 4.0e15}},
         ).provenance
     }
-    assert {"dense_peaks.DevA.bf16", f"dense_peaks.{mig_dev}"} <= peak_fields and "dense_peaks.DevA.fp8" not in peak_fields
+    assert {"dense_peaks.DevA.bf16", f"dense_peaks.{mig_dev}"} <= peak_fields
+    assert "dense_peaks.DevA.fp8" not in peak_fields
     mig_fields = {
         row[0] for row in custom.replace(
             dense_peaks={mig_dev: {"bf16": 90e12}, "DevA": {"bf16": 1.0e15, "fp8": 2.0e15}},
         ).provenance
     }
     assert f"dense_peaks.{mig_dev}" not in mig_fields and "dense_peaks.DevA.bf16" in mig_fields
+    unk = [("unknown.metric", "measured", "Custom B300", "count", "probe")]
     with pytest.raises(ValueError):
-        _rime.TargetHandle("sm103", "Custom B300", provenance=[("unknown.metric", "measured", "Custom B300", "count", "probe")])
+        _rime.TargetHandle("sm103", "Custom B300", provenance=unk)
     with pytest.raises(ValueError):
         _rime.TargetHandle(
             "sm103", "Custom B300",
@@ -803,9 +806,7 @@ def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) ->
             provenance=[("dense_peaks.A.b", "documented", "A", "ops_per_second", "ambiguous")],
         )
     explicit = _rime.TargetHandle(
-        "sm103", "Custom B300",
-        provenance=[("unknown.metric", "measured", "Custom B300", "count", "probe")],
-        provenance_deps=["catalog_source"],
+        "sm103", "Custom B300", provenance=unk, provenance_deps=["catalog_source"],
     )
     assert {row[0] for row in explicit.replace(memory=64 * 10**9).provenance} == {"unknown.metric"}
 
