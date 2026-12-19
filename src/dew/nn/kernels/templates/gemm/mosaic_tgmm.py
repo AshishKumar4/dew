@@ -100,8 +100,10 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
          epilogue_axes: tuple = ()) -> jax.Array | tuple[jax.Array, ...]:
     """Each group's rows of `lhs` `[rows, depth]` transposed times its rows of `rhs` `[rows, width]`:
     `[groups, depth, width]` in `out_dtype`, an empty group's zero; `beside`, further cotangents side by side
-    (`Beside.gradients`), each one's an output of its own. The depth must divide by `tiles.block_m` and each
-    width by `tiles.block_n`, and the tile takes one multiprocessor; `tiles.block_k` is the rows a step takes.
+    (`Beside.gradients`), each one's an output of its own, the rows read once for them all (at their table
+    where gathered: a mixture's gate and up kernel gradients). The depth must divide by `tiles.block_m` and
+    each width by `tiles.block_n`, and the tile takes one multiprocessor; `tiles.block_k` is the rows a step
+    takes.
 
     Dew: `prologue(rows, *side_tiles)` transforms each `[block_k, block_m]` stage of `lhs`'s rows (a
     cooperative tile's consumer, half its depth) in place before the group masking and the MMA; side operands
@@ -138,8 +140,10 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     (m, k), (n, k2) = (lhs.shape, rhs.shape) if k_major else (lhs.shape[::-1], rhs.shape[::-1])
     m, g = m // ranges, group_sizes.shape[0]  # `m` one column range's width (`ranged_refused`)
     k, k2 = (rows if table is None else table.shape[0] for rows, table in zip((k, k2), tables, strict=True))
+    # The rows' table reads them once for every cotangent beside (`ring_0`'s gather, `_tgmm_scheduled`); a
+    # cotangent's would read each one's rows at it, which no view of them takes.
     side_by_side = Beside.gradients((rhs, *beside), tiles, family, parts=(
-        prologue, gather, step_scales, mx_scales, k_major or None, epilogue_operands or None))
+        prologue, tables[1], step_scales, mx_scales, k_major or None, epilogue_operands or None))
     n = n if side_by_side is None else side_by_side.width
     # Dew: a depth the tile's rows do not divide takes a partial last row tile (`ragged_rows`); a cluster's
     # tiles (`tile_rows`, `tile_columns`: a pair's products spanning two CTAs, or a multicast's row tiles

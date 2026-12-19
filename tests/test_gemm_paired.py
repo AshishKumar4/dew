@@ -432,6 +432,64 @@ def test_a_pairs_kernel_gradients_take_one_launch_where_their_cotangents_sit_sid
         np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
 
 
+def _gathered_pair_gradients(tokens, table, sizes, gate, up, cotangents, **options):
+    """A mixture's gate and up kernel gradients over its tokens where they lie (`gemm.gemm`'s `gather` and
+    `paired`): the pair's pullback's matrices' cotangents."""
+    def pair(tokens, gate, up):
+        return gemm.gemm(tokens, gate, sizes, paired=up, gather=table, out_dtype=tokens.dtype,
+                         out_dtypes=(tokens.dtype,) * 2, **options)
+
+    _, pull = jax.vjp(pair, tokens, gate, up)
+    return pull(cotangents)[1:]
+
+
+def _gathered_together(launches) -> list:
+    """The kernel gradient launches `launches` saw reading their rows at a table with cotangents beside."""
+    return [seen for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)
+            and seen.arguments.arguments.get("beside") and seen.arguments.arguments.get("gather")]
+
+
+@runs("sm90")
+def test_a_gathered_pairs_kernel_gradients_take_one_launch_reading_its_rows_where_they_lie():
+    """`gemm`'s `_gradients_together` of a pair whose rows are its tokens at a table (a mixture's gate and up,
+    `gather`): one kernel gradient launch, its cotangents side by side and its rows read at the table once
+    for both, where each took a launch of its own reading them (row 17768); small integers exact."""
+    draw = np.random.default_rng(1962)
+    tokens = jnp.asarray(draw.integers(-2, 3, (128, 128)), jnp.bfloat16)
+    table = jnp.asarray(draw.permutation(np.repeat(np.arange(128), 2)), jnp.int32)
+    sizes = jnp.asarray([96, 160], jnp.int32)
+    gate, up = (jnp.asarray(draw.integers(-2, 3, (2, 128, 128)), jnp.bfloat16) for _ in range(2))
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16) for _ in range(2))
+
+    def gradients(kernel):
+        with generation.chosen(grouped_matmul=kernel):
+            return _gathered_pair_gradients(tokens, table, sizes, gate, up, cotangents, interpret_on_cpu=True)
+
+    with generation.assumed("sm90"), tuning.seen() as launches:
+        got = gradients("mosaic")
+    assert _gathered_together(launches), [type(seen.op).__name__ for seen in launches]
+    with generation.assumed("sm90"):
+        want = gradients("xla")
+    for found, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(found, np.float32), np.asarray(expected, np.float32))
+
+
+def test_a_b300s_mixtures_gate_and_up_kernel_gradients_read_their_gathered_rows_once():
+    """A B300's mixture of 32768 tokens of 2048, routed eight ways to 262144 rows over 256 experts, its gate
+    and up 512 wide each (`gemm.gemm`'s `gather` and `paired`), traced as a step lowers it: its kernel
+    gradients one launch at the tile it derives, its rows read at their table once for both, where each
+    read them in a launch of its own (row 17768)."""
+    bf16 = jnp.bfloat16
+    matrix = jax.ShapeDtypeStruct((256, 2048, 512), bf16)
+    cotangent = jax.ShapeDtypeStruct((262144, 512), bf16)
+    shapes = (jax.ShapeDtypeStruct((32768, 2048), bf16), jax.ShapeDtypeStruct((262144,), jnp.int32),
+              jax.ShapeDtypeStruct((256,), jnp.int32), matrix, matrix, (cotangent, cotangent))
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.eval_shape(_gathered_pair_gradients, *shapes)
+    together = _gathered_together(launches)
+    assert together and all(seen.config is not None for seen in together), together
+
+
 def test_a_vmapped_grouped_pairs_kernel_gradients_take_each_batches_own_groups():
     """`gemm._gemm_t_beside`: the group sizes an operand beside the cotangents, never a constant a
     batching rule lifts (sizes per batch, as a pipeline stage's)."""

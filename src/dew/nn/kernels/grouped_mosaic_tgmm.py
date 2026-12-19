@@ -472,14 +472,16 @@ class MosaicTgmm(_Mosaic):
 
     def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
         """Whether `config` runs the call's cotangents side by side (`tgmm_call`'s `beside`), as the launch
-        refuses them (`beside.refusal`: the parts `mosaic_tgmm.tgmm` reads besides, a prologue, tables and a
-        rows-contiguous layout's, and a pair's products, `Beside.gradients`)."""
+        refuses them (`beside.refusal`: the parts `mosaic_tgmm.tgmm` reads besides, a prologue, the
+        cotangents' table and a rows-contiguous layout's, and a pair's products, `Beside.gradients`); the
+        rows' table reads them once for every cotangent."""
         from .templates.gemm import beside, pricing
 
         arguments = ba.arguments
         # Each width as the launch pads it (`_aligned_extents`).
         widths = _beside_widths(self._widths(ba), config, self._operand_dtype(ba), target)
-        parts = (arguments['hooks'].prologue, arguments.get('gather'), self.K_MAJOR or None)
+        tables = arguments.get('gather') or (None, None)
+        parts = (arguments['hooks'].prologue, tables[1], self.K_MAJOR or None)
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         return beside.refusal(config, family, widths, parts=parts) is None
 
