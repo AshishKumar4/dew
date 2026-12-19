@@ -276,10 +276,7 @@ def _reversed(index: Index, place: int, held: set[int]) -> Written | None:
     summed = _only_reader(index, product.outvars[0])
     if summed is None or summed in held or jaxpr.eqns[summed].primitive not in _ADDS:
         return None
-    # The product beside another term, once (`y + y` reads it twice, one reader all the same).
     first, second = jaxpr.eqns[summed].invars
-    if (first is product.outvars[0]) == (second is product.outvars[0]):
-        return None
     term = second if first is product.outvars[0] else first
     rounded = _only_reader(index, jaxpr.eqns[summed].outvars[0])
     if rounded is None or jaxpr.eqns[rounded].primitive is not jax.lax.convert_element_type_p:
