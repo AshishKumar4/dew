@@ -1375,8 +1375,9 @@ def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_o
 
 
 def _blocks_centered(dw, momentum):
-    """A momentum updated by its gradient less each 32-column block's mean: a hook reading whole blocks."""
-    blocks = dw.reshape(*dw.shape[:-1], -1, 32)
+    """A momentum updated by its gradient less each 32-column block's mean: a hook reading whole blocks (a
+    tile no 32 columns divide, as its output's dtype is traced at, its one block)."""
+    blocks = dw.reshape(*dw.shape[:-1], -1, 32 if dw.shape[-1] % 32 == 0 else dw.shape[-1])
     return momentum + (blocks - blocks.mean(-1, keepdims=True)).reshape(dw.shape)
 
 
