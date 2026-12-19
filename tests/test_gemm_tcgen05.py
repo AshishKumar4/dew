@@ -1051,6 +1051,7 @@ def test_a_b300s_adapted_shift_prices_its_side_copies_at_its_multiprocessors_sha
         [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in launches
                             if isinstance(each.op, grouped_matmul.MosaicGmm)
                             and each.arguments.arguments["hooks"].epilogue is not None]
+        assert isinstance(tile, tiling.Tiles), tile
         walk = op._priced(ba, tile, target)
     # A consumer's share of the tile's sources and state, at its share of its multiprocessor's rate.
     sides = 7 * tile.share * tile.block_n * jnp.dtype(jnp.bfloat16).itemsize

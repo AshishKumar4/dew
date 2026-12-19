@@ -1178,7 +1178,7 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     staged = side_columns(family, width, reading.columns, tuple(side_axes for _, side_axes, _, _ in sides))
     slots = side_slots(staged, width)
 
-    def chunk_copies(start, issued: jax.Array | bool) -> Callable[[], None]:
+    def chunk_copies(start, *, issued: jax.Array | bool) -> Callable[[], None]:
         # The side tiles' copies of the chunk at column `start`, into its slot, issued where `issued` (a
         # chunk the last one's finish issued, its await alone), and their await.
         copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
@@ -1188,7 +1188,7 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
 
     if staged < width:
         assert awaited is None, "a side tile staged in chunks is copied as each chunk is read out"
-        chunk_copies(0, True)
+        chunk_copies(0, issued=True)
     else:
         def late() -> None:
             copies, held = _side_copies(sides, origins, group, wg)
@@ -1212,8 +1212,8 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
         if staged < width:
             ahead = start + staged
             if not isinstance(ahead, int) or ahead < width:
-                chunk_copies(ahead, ahead < width)
-            chunk_copies(start, False)()
+                chunk_copies(ahead, issued=ahead < width)
+            chunk_copies(start, issued=False)()
             columns, slot = {'columns': slice(0, staged)}, start // staged % slots
         # The epilogue and each output's store in the accumulator's layout: a form's write reads it (a
         # packed output's pairs, `quantized.paired`).
