@@ -739,6 +739,7 @@ mod tests {
         let mut fetches = 0usize;
         let (cached_path, cold_src) = archive::resolve_verified_archive(
             &cache_root,
+            None,
             &out_cold,
             commit,
             top_dir,
@@ -756,9 +757,12 @@ mod tests {
             "// authentic HiGHS source\n"
         );
 
-        // 2. Warm build re-verifies cached `.tar.gz` without fetching and extracts cleanly.
+        // 2. Warm build re-verifies cached `.tar.gz` without fetching and extracts cleanly, and
+        //    mirrors the verified tarball into a newly attached shared archive cache when absent.
+        let shared_root = base.join("shared_artifacts_highs");
         let (_, warm_src) = archive::resolve_verified_archive(
             &cache_root,
+            Some(&shared_root),
             &out_warm,
             commit,
             top_dir,
@@ -770,10 +774,110 @@ mod tests {
             fs::read_to_string(warm_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
             "// authentic HiGHS source\n"
         );
+        let shared_archive = shared_root.join(format!("highs-{commit}.tar.gz"));
+        assert!(
+            shared_archive.is_file(),
+            "warm local hit should mirror verified archive into writable shared cache"
+        );
+
+        // 2b. Offline consumer (fresh local cache + failing network fetcher) resolves from the
+        //     shared archive cache, verifies SHA-256, and warms its own local cache without network.
+        let offline_local = base.join("offline_local_cache");
+        let out_offline = base.join("out_offline");
+        let (offline_path, offline_src) = archive::resolve_verified_archive(
+            &offline_local,
+            Some(&shared_root),
+            &out_offline,
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("offline netns: curl cannot resolve github.com".to_owned()),
+        )
+        .expect("offline build must succeed from verified shared archive cache");
+        assert_eq!(offline_path, offline_local.join(format!("highs-{commit}.tar.gz")));
+        assert!(offline_path.is_file());
+        assert_eq!(
+            fs::read_to_string(offline_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            "// authentic HiGHS source\n"
+        );
+
+        // 2c. Cold online fetch with a writable shared root publishes verified bytes to BOTH local
+        //     and shared caches so a subsequent offline builder succeeds without network.
+        let cold2_local = base.join("cold2_local");
+        let cold2_shared = base.join("cold2_shared");
+        let out_cold2 = base.join("out_cold2");
+        let (_, _) = archive::resolve_verified_archive(
+            &cold2_local,
+            Some(&cold2_shared),
+            &out_cold2,
+            commit,
+            top_dir,
+            &expected_sha,
+            |dst| fs::copy(&good_tar, dst).map(|_| ()).map_err(|e| e.to_string()),
+        )
+        .expect("cold fetch with writable shared cache");
+        assert!(cold2_shared.join(format!("highs-{commit}.tar.gz")).is_file());
+
+        let offline2_local = base.join("offline2_local");
+        let (off2_path, off2_src) = archive::resolve_verified_archive(
+            &offline2_local,
+            Some(&cold2_shared),
+            &base.join("out_offline2"),
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("offline netns: must use verified shared archive without network".to_owned()),
+        )
+        .expect("second offline builder must resolve from cold-published shared cache");
+        assert_eq!(off2_path, offline2_local.join(format!("highs-{commit}.tar.gz")));
+        assert_eq!(
+            fs::read_to_string(off2_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            "// authentic HiGHS source\n"
+        );
+
+        // 2d. Tampered archive in shared cache MUST fail closed (never silently refetch or unpack).
+        let bad_shared = base.join("bad_shared");
+        fs::create_dir_all(&bad_shared).unwrap();
+        fs::copy(&bad_tar, bad_shared.join(format!("highs-{commit}.tar.gz"))).unwrap();
+        let err = archive::resolve_verified_archive(
+            &base.join("empty_local_for_bad_shared"),
+            Some(&bad_shared),
+            &base.join("out_bad_shared"),
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("tampered shared cache must refuse loudly, not refetch".to_owned()),
+        )
+        .expect_err("tampered shared archive must fail SHA-256 verification");
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+
+        // 2e. Symlink in shared cache MUST fail closed even when targeting the authentic tarball.
+        #[cfg(unix)]
+        {
+            let link_shared = base.join("link_shared");
+            fs::create_dir_all(&link_shared).unwrap();
+            std::os::unix::fs::symlink(
+                &good_tar,
+                link_shared.join(format!("highs-{commit}.tar.gz")),
+            )
+            .unwrap();
+            let err = archive::resolve_verified_archive(
+                &base.join("empty_local_for_link_shared"),
+                Some(&link_shared),
+                &base.join("out_link_shared"),
+                commit,
+                top_dir,
+                &expected_sha,
+                |_| Err("symlinked shared cache must refuse loudly, not refetch".to_owned()),
+            )
+            .expect_err("symlinked shared archive must be rejected");
+            assert!(err.contains("regular file"), "unexpected error: {err}");
+        }
 
         // 3. Oversized cached archive is refused before reading past the bound.
         let err = archive::resolve_verified_archive_bounded(
             &cache_root,
+            None,
             &out_tampered,
             commit,
             top_dir,
@@ -789,6 +893,7 @@ mod tests {
         fs::copy(&bad_tar, &cached_path).unwrap();
         let err = archive::resolve_verified_archive(
             &cache_root,
+            None,
             &out_tampered,
             commit,
             top_dir,
@@ -806,6 +911,7 @@ mod tests {
             std::os::unix::fs::symlink(&good_tar, &cached_path).unwrap();
             let err = archive::resolve_verified_archive(
                 &cache_root,
+                None,
                 &out_tampered,
                 commit,
                 top_dir,
@@ -910,6 +1016,7 @@ mod tests {
             .expect("prepare_cmake_prefix");
             let (_, src_dir) = archive::resolve_verified_archive(
                 &cache_root,
+                None,
                 &shared_out,
                 commit,
                 top_dir,
