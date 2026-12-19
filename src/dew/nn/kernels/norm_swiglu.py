@@ -69,10 +69,10 @@ from ..sharding import (
     automatic_axes,
     excess_axes,
     explicit_spec,
-    holds_sum,
     manual_map,
     on_shards,
     spec_partitions,
+    sums_taken,
     summed_to,
     typed_mesh,
     whole_along,
@@ -331,15 +331,13 @@ def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
 
 
 def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
-    """Whether the kernel can run on its `operands`' shards, none holding a sum to take (`holds_sum`): on a
-    split mesh `spec` places them (`shard_spec` or `_packed_specs`), each map's shard its whole rows however
-    the mesh splits them (`whole_rows`). In a `shard_map` checking varying axes, each shard its own, the
-    launch states its outputs' varying type (`sharding.varied_alike`) where a GPU compiles it; Pallas's
-    interpreter evaluates the kernel's body on the shards' varying values, whose gathers by unvarying indices
-    JAX refuses, so an interpreted call runs XLA's arithmetic there. Its mesh the context's, else the one its
-    first operand's type places it on (`sharding.typed_mesh`), as its launch maps it (row 17924)."""
-    if any(holds_sum(operand) for operand in operands if operand is not None):
-        return False
+    """Whether the kernel can run on its `operands`' shards: on a split mesh `spec` places them (`shard_spec`
+    or `_packed_specs`), each map's shard its whole rows however the mesh splits them (`whole_rows`). In a
+    `shard_map` checking varying axes, each shard its own, the launch states its outputs' varying type
+    (`sharding.varied_alike`) where a GPU compiles it; Pallas's interpreter evaluates the kernel's body on the
+    shards' varying values, whose gathers by unvarying indices JAX refuses, so an interpreted call runs XLA's
+    arithmetic there. Its mesh the context's, else the one its first operand's type places it on
+    (`sharding.typed_mesh`), as its launch maps it (row 17924)."""
     if not generation.triton_runs() and any(
             jax.typeof(operand).mat.varying for operand in operands if operand is not None):
         return False
@@ -377,7 +375,7 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     kernel's own whose pair a mesh axis splits, as the gated product makes it whole before either product
     reads it (`dew.nn.sharding.whole_along`, row 12224). Logical axes never split the pair: `packed_axes`
     names none there."""
-    if gate_up.ndim < 2 or holds_sum(gate_up):
+    if gate_up.ndim < 2:
         return None
     placed = explicit_spec(gate_up)
     if placed is not None and spec_partitions(placed.spec, gate_up.ndim)[-2] is not None:
@@ -451,7 +449,9 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
     last `kept` of the first's whole dimensions (a collapsed read's features of
     its streams'), or each output its own of a tuple (written streams beside a
     value a row: `formed_statistics`). Its map on the context's mesh, else on the
-    one its first operand's type places it on (`sharding.typed_mesh`, row 17924)."""
+    one its first operand's type places it on (`sharding.typed_mesh`, row 17924),
+    of its operands' sums where they hold partial ones (`sharding.sums_taken`)."""
+    operands = sums_taken(operands)
     with typed_mesh(operands[0]):
         if not automatic_axes():
             return local(*operands)
@@ -1992,7 +1992,7 @@ def packed_swiglu(gate_up, portable, *, axes=None):
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
-
+    gate_up = sums_taken(gate_up)
     with typed_mesh(gate_up):
         if not automatic_axes():
             return local(gate_up)

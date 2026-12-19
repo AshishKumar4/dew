@@ -703,32 +703,84 @@ def test_a_swiglu_placed_by_its_type_outside_a_mesh_context_runs_each_devices_ro
     assert rows == {16}, rows
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_swiglu_of_partial_sums_takes_xlas_program():
-    """A SwiGLU's gate and up and a packed pair, each a product contracting features an Explicit axis of two
-    splits and left unreduced over it (`out_sharding`'s `unreduced`: each device's partial sums): their
-    kernels' admission hands them to XLA's program, whose arithmetic reduces them first, on a GPU that would
-    run the kernel, where reading their spec's entries raised (`PartitionSpec.__iter__`, row 17929)."""
+def _gated_operands(x, w, form: str) -> tuple:
+    """A SwiGLU's packed pair `[tokens, 2, hidden]` and its gate and up, products of `x` by `w` contracting
+    the features an Explicit data axis splits: their sums (`form` "summed"), each device's partial sums
+    (`out_sharding`'s `unreduced`), or their sums typed `reduced` over the axis (each device its whole
+    value, its cotangent summed over the axis)."""
+    from jax.sharding import PartitionSpec
+
+    def placed(spec: str, *operands):
+        if form == "unreduced":
+            return jnp.einsum(spec, *operands, out_sharding=PartitionSpec(unreduced={"data"}))
+        product = jnp.einsum(spec, *operands, out_sharding=PartitionSpec())
+        return product if form == "summed" else jax.sharding.reshard(product, PartitionSpec(reduced={"data"}))
+
+    return placed("tk,kph->tph", x, w), *(placed("tk,kh->th", x, w[:, at]) for at in (0, 1))
+
+
+def _split_products(dtype, values: bool) -> tuple:
+    """A 2-device Explicit data mesh and `_gated_operands`' factors on it in `dtype`: 16 tokens of 256
+    features split along the features, into 2 x 128; small integers where `values`, ones elsewhere."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    x = jax.device_put(jnp.ones((16, 256), jnp.bfloat16), NamedSharding(mesh, PartitionSpec(None, "data")))
-    w = jax.device_put(jnp.ones((256, 2, 128), jnp.bfloat16),
-                       NamedSharding(mesh, PartitionSpec("data", None, None)))
-    taken = {}
+    rng = np.random.default_rng(17929)
+    x, w = ((rng.integers(-2, 3, shape) if values else np.ones(shape))
+            for shape in ((16, 256), (256, 2, 128)))
+    return mesh, tuple(jax.device_put(jnp.asarray(each, dtype), NamedSharding(mesh, spec))
+                       for each, spec in ((x, PartitionSpec(None, "data")), (w, PartitionSpec("data"))))
 
-    def admitted(x, w):
-        pair = jnp.einsum("tk,kph->tph", x, w,
-                          out_sharding=PartitionSpec(None, None, None, unreduced={"data"}))
-        gate, up = (jnp.einsum("tk,kh->th", x, w[:, at],
-                               out_sharding=PartitionSpec(None, None, unreduced={"data"})) for at in (0, 1))
-        taken["packed"] = norm_swiglu.packed_swiglu_kernel("pallas", pair)
-        taken["pair"] = norm_swiglu.swiglu_kernel("pallas", gate, up)
-        return pair
 
-    with jax.set_mesh(mesh), generation.assumed("sm90"):
-        jax.make_jaxpr(admitted)(x, w)
-    assert taken == {"packed": "xla", "pair": "xla"}, taken
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
+def test_a_swiglu_of_partial_sums_runs_on_their_sums_through_its_public_product(packed):
+    """A SwiGLU (`gated_product`, `packed_gated_product`) of each device's partial sums of its operands
+    (`_gated_operands`' "unreduced", fp32 products of small integers) and its pullback to their factors are
+    those of its operands' sums, bitwise: its operands' sums taken first, whichever its dispatch runs
+    (`sharding.sums_taken`), where its XLA program's nonlinear arithmetic on partial sums raised (row
+    17929)."""
+    mesh, factors = _split_products(jnp.float32, values=True)
+    product = packed_gated_product("swiglu") if packed else gated_product("swiglu")
+
+    def loss(x, w, form):
+        pair, gate, up = _gated_operands(x, w, form)
+        y = product(pair) if packed else product(gate, up)
+        return jnp.sum(y * y)
+
+    with jax.set_mesh(mesh):
+        pulled = {form: jax.jit(jax.value_and_grad(loss, argnums=(0, 1)), static_argnums=2)(
+            *factors, form) for form in ("unreduced", "summed")}
+    for got, want in zip(*(jax.tree.leaves(pulled[form]) for form in ("unreduced", "summed")), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("form", ["unreduced", "reduced"])
+def test_a_swiglus_kernel_takes_operands_holding_sums_and_differentiates_them(form):
+    """A bf16 SwiGLU's gate and up and its packed pair (`_gated_operands`), each device's partial sums or
+    their sums typed `reduced`, traced for an H100 with their pullback: their kernels take them
+    (`swiglu_kernel`, `packed_swiglu_kernel`), partial sums summed first and reduced ones as they are, and
+    launch, where their admission handed both to XLA's program (row 17929's review)."""
+    mesh, factors = _split_products(jnp.bfloat16, values=False)
+    chosen = {}
+
+    def pulled(x, w):
+        pair, gate, up = _gated_operands(x, w, form)
+        chosen["packed"] = norm_swiglu.packed_swiglu_kernel("pallas", pair)
+        chosen["pair"] = norm_swiglu.swiglu_kernel("pallas", gate, up)
+
+        def loss(pair, gate, up):
+            packed = packed_gated_product("swiglu", implementation="pallas")(pair)
+            plain = gated_product("swiglu", implementation="pallas")(gate, up)
+            return jnp.sum(packed.astype(jnp.float32) + plain.astype(jnp.float32))
+
+        return jax.grad(loss, argnums=(0, 1, 2))(pair, gate, up)
+
+    with jax.set_mesh(mesh), generation.assumed("sm90"), tuning.seen() as seen:
+        jax.make_jaxpr(pulled)(*factors)
+    assert chosen == {"packed": "pallas", "pair": "pallas"}, chosen
+    assert any(isinstance(each.op, norm_swiglu.SwigluForward) for each in seen), seen
 
 
 @pytest.mark.mesh(devices=4)

@@ -1288,6 +1288,24 @@ def holds_sum(x: jax.Array) -> bool:
     return _holds_sum(explicit_placement(jax.typeof(x)))
 
 
+def sums_taken[T](tree: T) -> T:
+    """`tree` with each array whose type holds partial sums still to take over a mesh axis (`unreduced`:
+    each device its own term) resharded to their sum, its placement otherwise its type's, as a nonlinear
+    operation reads it, which JAX refuses on partial sums; one whose type states a `reduced` axis (its whole
+    value on each device, its cotangent summed over the axis) and every other leaf as it is. A row kernel's
+    operands and its XLA program's take it alike (`activations._dispatched`, `norm_swiglu._per_shard`, row
+    17929)."""
+    def taken(leaf):
+        sharding = jax.typeof(leaf).sharding if isinstance(leaf, jax.Array) else None
+        if not isinstance(sharding, jax.sharding.NamedSharding) or not sharding.spec.unreduced:
+            return leaf
+        with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
+            return jax.sharding.reshard(leaf, sharding.spec.update(unreduced=frozenset(),
+                                                                    unreduced_kind=None))
+
+    return jax.tree.map(taken, tree)
+
+
 def _holds_sum(placed: jax.sharding.NamedSharding | None) -> bool:
     return placed is not None and bool(placed.spec.reduced or placed.spec.unreduced)
 
