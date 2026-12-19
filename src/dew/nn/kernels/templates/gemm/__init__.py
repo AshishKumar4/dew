@@ -7,6 +7,7 @@ import math
 from collections.abc import Sequence
 
 import jax
+import numpy as np
 from jax import lax, numpy as jnp
 from jax.core import Tracer
 
@@ -228,6 +229,22 @@ def as_groups(matrix: jax.Array) -> jax.Array:
 
         return bodies.settled_view(matrix[None], matrix)
     return matrix if matrix.ndim == 3 else matrix.reshape(grouped_shape(matrix.shape))
+
+
+def shares_matrix(matrices: int, groups: int) -> bool:
+    """Whether a grouped call's groups all read its one matrix (`matrices` as `as_groups` holds them, one;
+    several `groups`): its groups an epilogue's coordinates alone (a batch row's columns beside a product of
+    every row by one weight, `adapted_read.shifted`), its matrix read once a tile as any group's, its kernel
+    gradient one sum over the routed rows (`routed_group`), never a matrix a group."""
+    return matrices == 1 and groups > 1
+
+
+def routed_group(group_sizes: jax.Array | np.ndarray) -> jax.Array | np.ndarray:
+    """One group of every row `group_sizes` routes, on the host where they are: a call whose groups share one
+    matrix as its products take it (`shares_matrix`), rows past the routed ones none of it."""
+    if isinstance(group_sizes, np.ndarray):
+        return np.sum(group_sizes, keepdims=True, dtype=np.int32)
+    return jnp.sum(group_sizes, keepdims=True, dtype=jnp.int32)
 
 
 def grouped_shape(shape: tuple[int, ...]) -> tuple[int, ...]:

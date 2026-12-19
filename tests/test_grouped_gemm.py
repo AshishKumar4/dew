@@ -173,6 +173,83 @@ def _counted_alike(traced, config: tiling.Tiles, walk=None):
     return alike
 
 
+@INTERPRETS
+@pytest.mark.parametrize(("generation_name", "kernel"),
+                         [("sm90", "mosaic"), ("sm100", "mosaic"), ("sm90", "xla")],
+                         ids=["an H100's launch", "a B200's launch", "XLA's"])
+def test_a_grouped_calls_groups_sharing_one_matrix_read_it_once_and_sum_its_gradient(generation_name, kernel):
+    """A grouped call of three groups (40, 0 and 70 rows of 160, the last 50 past them) whose groups read one
+    matrix (`[1, 64, 128]`, `templates.gemm.shares_matrix`): its groups its epilogue's coordinates alone, a
+    column vector a group added to its rows' products (an adapted read's batch rows'). Interpreted as an
+    H100's and a B200's launch and as XLA's: every routed row its product with the one matrix plus its
+    group's vector, the rows past the groups zero; the matrix's gradient one sum over the routed rows, no
+    gradient a group (none of the rows past them), the rows' and the vectors' theirs; exact (row 17847)."""
+    rng = np.random.default_rng(17847)
+    sizes = np.asarray([40, 0, 70], np.int32)
+    rows = jnp.asarray(rng.integers(-2, 3, (160, 64)), jnp.bfloat16)
+    matrix = jnp.asarray(rng.integers(-2, 3, (1, 64, 128)) / 4, jnp.bfloat16)
+    vectors = jnp.asarray(rng.integers(-4, 5, (3, 128)) / 4, jnp.float32)
+    cotangent = jnp.asarray(rng.integers(-2, 3, (160, 128)), jnp.float32)
+
+    def added(acc, vector):
+        return acc + vector
+
+    def call(rows, matrix, vectors):
+        hook = Hook(added, (Side(vectors, ("groups", "columns")),))
+        with generation.chosen(grouped_matmul=kernel):
+            return gemm.gemm(rows, matrix, sizes, epilogue=hook, out_dtype=jnp.float32,
+                             interpret_on_cpu=kernel == "mosaic")
+
+    def stepped(rows, matrix, vectors):
+        out, pull = jax.vjp(call, rows, matrix, vectors)
+        return out, *pull(cotangent)
+
+    with generation.assumed(generation_name, interpreted=True):
+        got = jax.jit(stepped)(rows, matrix, vectors)
+    owner = np.repeat(np.arange(3), sizes)
+    routed = np.asarray(rows, np.float32)[:sizes.sum()]
+    product = routed @ np.asarray(matrix[0], np.float32) + np.asarray(vectors)[owner]
+    want_out = np.concatenate([product, np.zeros((160 - sizes.sum(), 128), np.float32)])
+    dy = np.asarray(cotangent)[:sizes.sum()]
+    want_rows = np.concatenate([dy @ np.asarray(matrix[0], np.float32).T, np.zeros((50, 64), np.float32)])
+    want_matrix = (routed.T @ dy)[None]
+    want_vectors = np.stack([dy[owner == group].sum(0) for group in range(3)])
+    for found, expected in zip(got, (want_out, want_rows, want_matrix, want_vectors), strict=True):
+        np.testing.assert_array_equal(np.asarray(found, np.float32), expected.astype(np.float32))
+
+
+def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_one_groups():
+    """A B300's grouped call whose three groups share one matrix (`shares_matrix`), its epilogue a column
+    vector a group, traced with its gradients: its product's launch reads the one matrix (`[1, depth,
+    width]`) by its three groups' tables, its kernel gradient's one group of the routed rows (a `[1, depth,
+    width]` sum, none a group), and CUTLASS's launch, a group's own matrix each, takes neither (row 17847)."""
+    from dew.nn.kernels.grouped_cutlass import CutlassGmm
+
+    sizes = np.asarray([256, 256, 512], np.int32)
+
+    def stepped(rows, matrix, vectors, cotangent):
+        def call(rows, matrix, vectors):
+            hook = Hook(lambda acc, vector: acc + vector, (Side(vectors, ("groups", "columns")),))
+            return gemm.gemm(rows, matrix, sizes, epilogue=hook, out_dtype=jnp.bfloat16)
+        out, pull = jax.vjp(call, rows, matrix, vectors)
+        return out, *pull(cotangent)
+
+    bf16, f32 = (functools.partial(jax.ShapeDtypeStruct, dtype=dtype)
+                 for dtype in (jnp.bfloat16, jnp.float32))
+    shapes = bf16((1024, 256)), bf16((1, 256, 512)), f32((3, 512)), bf16((1024, 512))
+    with generation.assumed("sm103"), tuning.seen() as launched:
+        jax.eval_shape(stepped, *shapes)
+    products = [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+                and each.arguments.arguments["hooks"].epilogue is not None]
+    gradients = [each.arguments.arguments for each in launched
+                 if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert products and all(call["kernel"].shape[0] == 1 and call["sizes"].shape == (3,)
+                            for call in products), launched
+    assert gradients and all(call["sizes"].shape == (1,) for call in gradients), launched
+    assert not any(CutlassGmm.in_contract(each.arguments) for each in launched
+                   if isinstance(each.op, grouped_matmul.MosaicGmm)), launched
+
+
 def test_a_grouped_derivation_weighs_each_tile_once_a_call():
     """A call's derivations weigh each tile once however many of them ask (its filling areas', its program
     counts', its splits': a cold hybrid step's 448 grouped derivations weighed 64,000 tiles, 45 s of its

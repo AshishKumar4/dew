@@ -8,7 +8,8 @@ first product of the stream the starts weigh. Formed apart, the departure and th
 a wide `[tokens, width]` array the shift reads back; here the second product's epilogue forms the whole
 shift and rounds it once, so neither is written. Each source's weight is its row's share and its batch
 row's `c_s` (`('groups', 'columns')`: the read's time rows `at` weigh each batch row's tokens alike,
-`TimeReads`, each batch row's tokens one group, whatever their count), less its start: a start the read
+`TimeReads`, each batch row's tokens one group, whatever their count; every group the one matrix,
+`shares_matrix`, its gradient one sum), less its start: a start the read
 states (`ω_s` concrete, a layer's own) a constant of the epilogue's program, as a program folds a constant;
 one a scan reads as data (a layer row of its starts, traced) a row's value beside its share,
 `ω_s·(share_s - 1)`, and `β_s` the column's (a mixture's weight then `share_s - ω_s`, a row's alone). The
@@ -19,6 +20,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from . import gemm
 from .templates.gemm.hooks import ColumnLocal
@@ -39,8 +41,10 @@ def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array
     tokens = sources[0].shape[0]
     wide = shares.dtype
     groups = 1 if betas is None else betas.shape[0]
-    sizes = jnp.full((groups,), tokens // groups, jnp.int32)
-    matrices = jnp.broadcast_to(matrix.astype(low.dtype), (groups, *matrix.shape))
+    # Each batch row's tokens a group, equal and known as the read traces (its launches' tables the host's,
+    # `gemm._held`), every group the one matrix (`templates.gemm.shares_matrix`): its groups the epilogue's
+    # coordinates of each row's columns alone, the matrix read and its gradient formed once.
+    sizes = np.full((groups,), tokens // groups, np.int32)
     count = len(sources)
     # A row's values a source: its share, then where its start is data its `ω_s·(share_s - 1)` (a mixture's
     # `share_s - ω_s` alone); a column's, an anchored read's `c_s`, where its start is data `β_s`.
@@ -63,7 +67,7 @@ def shifted(sources: tuple, shares: jax.Array, low: jax.Array, matrix: jax.Array
                               columned=bool(columns), folded=folded)
     epilogue = Hook(ColumnLocal(shift, rows_local=True), sides)
     out_dtype = wide if state is None else state.dtype
-    return gemm.gemm(low, matrices, sizes, epilogue=epilogue, out_dtype=out_dtype,
+    return gemm.gemm(low, matrix.astype(low.dtype)[None], sizes, epilogue=epilogue, out_dtype=out_dtype,
                      interpret_on_cpu=interpret_on_cpu)
 
 

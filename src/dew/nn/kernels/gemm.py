@@ -81,10 +81,12 @@ from dew.nn.kernels.templates.gemm import (
     grouped_spec,
     launched_whole,
     quantized,
+    routed_group,
     routed_rows,
     rows_gathered_wide,
     rows_permuted,
     scattered,
+    shares_matrix,
     sides as hook_sides,
 )
 from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_row
@@ -955,14 +957,16 @@ def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, g
     rows as its own launch would, one launch's ramp and tail for them all), at their table where gathered (a
     mixture's gate and up over its tokens where they lie), each in its matrix's own shape; None
     where any is not the plain one `_made_kernel_gradient` forms apart (a prologue, the cotangents' table, a
-    stack's matrix, a transposed one, a wider cotangent, a dtype of its own, an output no reverse pass
-    reaches), each then its own. Through `epilogue` where given into `out_dtype` (`_matrix_hooked`'s: its
-    matrices' cotangents' consumers), refused (`KernelRefused`) where Mosaic GPU's launch takes them apart."""
+    stack's matrix or one its groups share, a transposed one, a wider cotangent, a dtype of its own, an output
+    no reverse pass reaches), each then its own. Through `epilogue` where given into `out_dtype`
+    (`_matrix_hooked`'s: its matrices' cotangents' consumers), refused (`KernelRefused`) where Mosaic GPU's
+    launch takes them apart."""
     rows, prologue = multiplied[0], multiplied[1]
     table, read = plain['tables']
     if (len(matrices) < 2 or prologue is not None or read is not None
             or plain['first'] is not None or plain['transpose_rhs'] or any(work is not None for work in works)
-            or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1):
+            or any(d is None for d in d_products) or len({matrix.dtype for matrix in matrices}) > 1
+            or (not plain['dense'] and shares_matrix(matrices[0].shape[0], group_sizes.shape[0]))):
         return None
     from dew.nn.kernels.gemm_route import kernel_gradients_beside
 
@@ -2170,7 +2174,8 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
     every other. Each operand's rows are read at its table of `plain['tables']` where given (`gemm_t`'s
     `gather`: a gathered product's tokens, `lhs` then the tokens, and a scattered product's cotangent).
     Stored through `epilogue` beside `epilogue_sides` in `out_dtype` where given (`_matrix_hooked`'s), else
-    in the matrix's dtype."""
+    in the matrix's dtype. A matrix its groups share (`shares_matrix`) its one sum over the routed rows
+    (`routed_group`), its rows formed by their groups' prologue first, never a gradient a group."""
     from dew.nn.kernels.gemm_route import _prologue_keeps_launch
 
     tables = plain['tables']
@@ -2178,10 +2183,11 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
                'gather': None if all(table is None for table in tables) else tables, 'epilogue': epilogue,
                'epilogue_sides': epilogue_sides,
                'out_dtype': matrix.dtype if out_dtype is None else out_dtype}
-    sizes = None if plain['dense'] else group_sizes
-    if work is None and (prologue is None or _prologue_keeps_launch(
+    shared = not plain['dense'] and shares_matrix(matrix.shape[0], group_sizes.shape[0])
+    sizes = None if plain['dense'] else routed_group(group_sizes) if shared else group_sizes
+    if work is None and (prologue is None or (not shared and _prologue_keeps_launch(
             lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
-            options)):
+            options))):
         gradient = _gemm_t(lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes,
                            **options)
     else:
