@@ -44,7 +44,7 @@ import jax.numpy as jnp
 from jax.extend import core as jcore
 from jax.sharding import PartitionSpec
 
-from dew.algebra import forms, parted, views
+from dew.algebra import forms, parted, terms, views
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, plain_call, spread_scalar, stages_bound
 from dew.nn.derivative_kinds import KernelGlue, marked_call_p
 from dew.nn.programs import entrywise, shape_of
@@ -640,17 +640,13 @@ def _region_together(index: Index, place: int, pullback: _Reached,
     kept = tuple(each.kept[0] for each in planned)
     if len({forms.aval(var).dtype for var in kept}) != 1:
         return None
-    from dew.nn.kernels.templates.gemm import locality
-
-    cells = tuple(_cell_program(first, each.hooked, each.stored[0])
-                  for first, each in zip(firsts, planned, strict=True))
-    if any(cell is None for cell in cells):
+    first_cell = _cell_program(firsts[0], planned[0].hooked, planned[0].stored[0])
+    if first_cell is None:
         return None
-    first_cell = cells[0]
-    assert first_cell is not None
-    if not all(other is not None and locality.same_closed_program(first_cell, other)
-               for other in cells[1:]):
-        return None
+    for first, each in zip(firsts[1:], planned[1:], strict=True):
+        other = _cell_program(first, each.hooked, each.stored[0])
+        if other is None or not terms.same_closed_program(first_cell, other):
+            return None
     viewed_all: dict[jcore.Var, jcore.Var] = {}
     fenced_all: set[jcore.Var] = set()
     made_all: set[jcore.Var] = set()

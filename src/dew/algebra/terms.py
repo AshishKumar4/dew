@@ -1240,6 +1240,39 @@ def jaxpr_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = False) -> tuple[str, 
     return digest
 
 
+def _captured_consts(program: jcore.Jaxpr) -> list:
+    """The constants a program captures, then each nested program's, in its equations' order."""
+    found = list(program.consts)
+    for equation in program.eqns:
+        for inner in jcore.jaxprs_in_params(equation.params):
+            found.extend(_captured_consts(inner))
+    return found
+
+
+def _same_captured(constant, other) -> bool:
+    """Whether two closed programs' captured constants are one value: the same object, or host values of one
+    shape, dtype and bits. Live values (an enclosing trace's, a device array) compare by identity without
+    reading device buffers."""
+    if constant is other:
+        return True
+    if any(isinstance(each, (jax_core.Tracer, jax.Array)) for each in (constant, other)):
+        return False
+    constant, other = np.asarray(constant), np.asarray(other)
+    return (constant.shape == other.shape and constant.dtype == other.dtype
+            and np.ascontiguousarray(constant).tobytes() == np.ascontiguousarray(other).tobytes())
+
+
+def same_closed_program(first: jcore.Jaxpr, other: jcore.Jaxpr) -> bool:
+    """Whether two closed Jaxprs compute one program in this process: identical context-aware structure
+    (`jaxpr_digest(..., in_process=True)`) and matching captured constants (`_captured_consts`,
+    `_same_captured`)."""
+    if jaxpr_digest(first, in_process=True) != jaxpr_digest(other, in_process=True):
+        return False
+    mine, theirs = _captured_consts(first), _captured_consts(other)
+    return len(mine) == len(theirs) and all(
+        _same_captured(constant, held) for constant, held in zip(mine, theirs, strict=True))
+
+
 def body_key(closed: jcore.Jaxpr, *, cached_only: bool = False) -> Hashable | None:
     """Exact DAG-memoized structural key for whole-body reuse. Bodies holding concrete device buffers or
     traced values (even in a nested call) are not shared; a constant on the host is keyed by its value.
