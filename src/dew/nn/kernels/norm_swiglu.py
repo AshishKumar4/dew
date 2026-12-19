@@ -1158,15 +1158,18 @@ class RmsForward(_Relieved):
         # its own warps (`_row_warps`) where four would take the row engine's warpgroup walk
         # (`rows.reduce_rows`), which ran slower on an H100 at every wide row timed, the seam's too though
         # it stages its two sources.
-        target = generation.interpreted_target() if interpret else generation.gpu_target()
         ungated = ba.arguments['gate'] is None
+        if not (ungated and rows == 1):
+            return RowsConfig(rows, 4)
+        target = generation.interpreted_target() if interpret else generation.gpu_target()
+        if not row_engine.warpgroups(target, mosaic=True) or not _warpgroup_lowers(
+                ba.arguments.get('epilogue'), reverse=False, interpret=interpret):
+            return RowsConfig(rows, 4)
         scale = ba.arguments['scale']
         period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
-        mosaic = _warpgroup_lowers(ba.arguments.get('epilogue'), reverse=False, interpret=interpret)
-        walked = ungated and rows == 1 and row_engine.warpgroups(target, mosaic)
-        direct = (walked and row_engine.whole_programs(
-            target, ba.arguments['x'].shape[0], width, period, 1, mosaic=mosaic) is not None)
-        return RowsConfig(rows, _row_warps(width, target if direct else None) if walked else 4)
+        direct = row_engine.whole_programs(
+            target, ba.arguments['x'].shape[0], width, period, 1, mosaic=True) is not None
+        return RowsConfig(rows, _row_warps(width, target if direct else None))
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
         return _rows_variants(ba.heuristics_config, _row_width(ba))
@@ -1706,8 +1709,8 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
     from dew.nn.kernels import stream_map
 
     at, out = formed_rows.anchor(formed, ValueError), jnp.dtype(dtype)
-    parts = formed.sides[at].value.shape[-2]
-    plan = stream_map.plan_formed_write(formed, parts=parts, first=at, dtype=out)
+    parts, width = formed.sides[at].value.shape[-2:]
+    plan = stream_map.plan_formed_write(formed, parts=parts, first=at, dtype=out, width=width)
     # The norm's case of the streams' rows as the launch lays them, including the derived write budget.
     case = dataclasses.replace(norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
                                written_fits=plan is not None)

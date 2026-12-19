@@ -858,6 +858,15 @@ def test_a_partial_offset_reads_as_the_bf16_offset_a_watched_read_forms(interpre
                          "partial offset", scaled=8e-3)
 
 
+def _anchored_value_and_grad(read, operands, *, cast_f32: bool = False):
+    def step(sources, queries):
+        def loss(src, q):
+            (out,) = read(src, q, operands["starts"], operands["bias"], operands["known"])
+            return jnp.sum(out.astype(jnp.float32) if cast_f32 else out)
+        return jax.value_and_grad(loss, argnums=(0, 1))(sources, queries)
+    return step
+
+
 def _anchored_launches(sources: int, shared: bool, width: int = WIDTH
                        ) -> list[tuple[str, assembled.Binary, str]]:
     """An anchored read's forward and its reverse over `sources` 64 bf16 rows of `width` compiled for a
@@ -867,15 +876,10 @@ def _anchored_launches(sources: int, shared: bool, width: int = WIDTH
     values, at, operands = _operands("anchored", lead=(64,), width=width, sources=sources, shared=shared)
     specs = tuple(jax.ShapeDtypeStruct(np.shape(v), jnp.bfloat16) for v in values)
     read = _read("anchored", at, operands, stream=False, interpret=None)
-
-    def step(*sources):
-        def loss(sources, queries):
-            out, = read(sources, queries, operands["starts"], operands["bias"], operands["known"])
-            return jnp.sum(out)
-        return jax.value_and_grad(loss, argnums=(0, 1))(sources, operands["queries"])
+    vjp = _anchored_value_and_grad(read, operands)
 
     with generation.assumed("sm103"), refusals.scope():
-        executable = lowered_for(step, specs, "sm103").compile()
+        executable = lowered_for(lambda *src: vjp(src, operands["queries"]), specs, "sm103").compile()
     found = []
     for binary, elf in assembled.carried_entries(assembled.executable_thunks(executable)):
         listing = sass.sass_listing(elf)
@@ -888,7 +892,7 @@ def _anchored_launches(sources: int, shared: bool, width: int = WIDTH
 def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(shared):
     """An anchored read's forward and reverse compiled for a compile-only B300: its forward one row walk
     (`rows.row_walk`), no sums launch of its own; its reverse a batch row's weights' sums column walk and
-    map, or every row's weights' one row walk. Each row walk's row sums (each source's square and query
+    map, or every row's weights' one row walk. Each summing walk's row sums (each source's square and query
     dot, and their cotangents' sums) exchanged together (`scan.summed_together`): its warpgroup barriers
     (`BAR.SYNC`) as many over four sources as over two, where a barrier pair a sum grew with them (row
     17647)."""
@@ -899,26 +903,34 @@ def test_an_anchored_reads_row_sums_take_one_barrier_pair_whatever_their_count(s
         return counted
 
     two, four = barriers(2), barriers(4)
-    summing = {"mixed_anchored", *(("mixed_anchored_reverse",) if shared else ())}
+    summing = {"mixed_anchored", "mixed_anchored_reverse" if shared else "mixed_anchored_reverse_sums"}
     launched = SHARED_LAUNCHES if shared else ROW_LAUNCHES
     assert set(two) == set(four) == launched, (two, four)
     assert {name: two[name] for name in summing} == {name: four[name] for name in summing}, (two, four)
 
 
-@pytest.mark.parametrize("width", [4096, 2048], ids=["past its shared memory", "past a thread's registers"])
+@pytest.mark.parametrize("width", [4096, 2048, 2304],
+                         ids=["past its shared memory", "past a thread's registers",
+                              "smaller dividing direct tile"])
 def test_an_anchored_reads_reverse_past_a_row_walks_resources_takes_its_column_walks(width):
     """A 16-layer looped model's later read (`ResidualReads(2, TimeReads(8), core_read=True)`: 17 sources)
     under every row's weights, compiled for a compile-only B300: its reverse's row walk would sum each
     source's bias gradient and the query's over its rows in 18 x 4096 fp32 of shared memory, past a
-    multiprocessor's, or at 2048 wide hold 279 registers a thread, past the 255 one addresses, so the walk is
-    not admitted (`rows.row_walked`) and the reverse takes its sums and map column walks; every launch
-    within the shared memory a CTA holds."""
+    multiprocessor's, or at 2048/2304 wide hold too many registers a thread, so the walk is not admitted
+    (`rows.row_walked`) and the reverse takes its sums and map column walks (at 2304 = 9 x 256, taking the
+    largest dividing direct tile 256 rather than falling back to masked Triton when 512 does not divide
+    2304); every launch within shared memory and unspilled."""
     from dew.nn.kernels import targets
 
     found = _anchored_launches(17, shared=True, width=width)
     budget = targets.shared_budget(generation.gpu_target("sm103"))
-    assert "mixed_anchored_reverse_sums" in {name for name, _, _ in found}, [name for name, _, _ in found]
+    sums_launches = [(b, s) for name, b, s in found if name == "mixed_anchored_reverse_sums"]
+    assert sums_launches, [name for name, _, _ in found]
+    assert all(s.count("BAR.SYNC") == 4 for _, s in sums_launches), [
+        (b.shared, s.count("BAR.SYNC")) for b, s in sums_launches]
     assert all(binary.shared <= budget for _, binary, _ in found), [(n, b.shared) for n, b, _ in found]
+    assert all(binary.spills == 0 and binary.frame == 0 for _, binary, _ in found), [
+        (n, b.registers, b.spills, b.frame) for n, b, _ in found]
 
 
 def test_a_mixed_reads_walk_counts_every_row_it_walks():
@@ -945,3 +957,37 @@ def test_a_mixed_reads_walk_counts_every_row_it_walks():
 
     fewest, more, most = (counted(rows) for rows in (4096, 8192, 12288))
     assert most - more == more - fewest > 0, (fewest, more, most)
+
+
+def an_anchored_reads_multi_round_column_walk_sums_hold_on_gpu():
+    """Native Mosaic GPU parity (`test_gpu_numerics`) for multi-round `_quad_totals` / `StagedStored` in
+    `mixed_anchored_reverse_sums`: 17 sources (`> scan.QUADS = 32` sums) exercise both full and partial quad
+    rounds and verify every source's gradient (including the final partial-round slot) against float64."""
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import rows as row_engine
+
+    if not row_engine.warpgroups(generation.gpu_target(), mosaic=True):
+        pytest.skip("requires a Mosaic GPU target for warpgroup quad sums")
+    values, at, operands = _operands("anchored", lead=(16,), width=2048, sources=17, shared=True)
+    read = _read("anchored", at, operands, stream=False, interpret=None)
+
+    step = _anchored_value_and_grad(read, operands, cast_f32=True)
+    bf16_sources = tuple(jnp.asarray(v, jnp.bfloat16) for v in values)
+    queries = jnp.asarray(operands["queries"], jnp.float32)
+    lowered = jax.jit(step).lower(bf16_sources, queries)
+    names = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)}
+    assert "mixed_anchored_reverse_sums" in names, names
+    got_loss, (got_sources, got_queries) = lowered.compile()(bf16_sources, queries)
+    with jax.enable_x64(new_val=True):
+        wide = functools.partial(np.asarray, dtype=np.float64)
+        ref_ops = {k: None if v is None else wide(v) for k, v in operands.items()}
+        ref_read = _read("anchored", wide(at), ref_ops, stream=False, interpret=None)
+        ref_step = _anchored_value_and_grad(ref_read, ref_ops)
+        ref_loss, (ref_sources, ref_queries) = jax.jit(ref_step)(
+            tuple(jnp.asarray(np.asarray(s, np.float64)) for s in bf16_sources), wide(operands["queries"]))
+    assert_rows_near(np.asarray(got_queries, np.float64), np.asarray(ref_queries), "quad queries",
+                     scaled=2e-2)
+    assert_rows_near(np.asarray([[got_loss]], np.float64), np.asarray([[ref_loss]], np.float64), "quad loss",
+                     scaled=2e-2)
+    for idx, (g, r) in enumerate(zip(got_sources, ref_sources, strict=True)):
+        assert_rows_near(np.asarray(g, np.float64), np.asarray(r), f"quad source {idx}", scaled=2e-2)

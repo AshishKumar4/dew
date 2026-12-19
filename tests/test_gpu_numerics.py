@@ -106,7 +106,15 @@ def numerics_cells(tmp_path_factory) -> list[Cell]:
              isolated(tmp_path_factory)(
                  float64_terms_tests.a_dense_layers_terms_are_its_placements_own_on_a_gpu_host, "placed"),
              fault=OWN, at_run="fresh processes of each placement"),
+        Cell("a multi-round column-walk quad sum holds on a Mosaic GPU",
+             _quad_sums_on_gpu, fault=OWN, at_run="native Mosaic GPU warpgroup quad-reduction kernel"),
     ]
+
+
+def _quad_sums_on_gpu() -> None:
+    import test_mixed_sources
+
+    test_mixed_sources.an_anchored_reads_multi_round_column_walk_sums_hold_on_gpu()
 
 
 def norm_cells(_) -> list[Cell]:

@@ -1471,6 +1471,45 @@ def _check_overbudget_formed_routes(specs, arrays, *, parts: int, extra_parts: f
     assert not [r for r in alg_routes if r.choice is generation.Choice.RMS_NORM], alg_routes
 
 
+def _check_column_walk_sum_reservations(tokens: int, width: int) -> None:
+    """Direct Mosaic column walks hold O(1) sum registers (`hc_mult=10, mixes=120` plans 5 groups unspilled
+    on B300), while masked Triton targets (`sm80` A100) retain their full `walk.sums` reservation."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import stream_map
+    from dew.nn.kernels.templates import assembled, rows as row_engine
+
+    def hc10_tail(groups: int, cols: int = width):
+        return row_engine.ColumnWalk(rowed=(10,), scalars=(), tables=(10 * 110,), outputs=(), sums=110,
+                                     accumulated=(), groups=groups, width=cols)
+
+    with generation.assumed("sm103"):
+        assert hc10_tail(5, width).registers == 0
+        assert stream_map.fewest_groups(10, hc10_tail, row_engine.column_tiles()) == 5
+        # Non-dividing masked width (192 % 128 != 0) keeps its full sum reservation before grouping.
+        assert hc10_tail(5, 192).registers == 110
+        assert stream_map.fewest_groups(10, lambda g: hc10_tail(g, 192), row_engine.column_tiles()) == 10
+        specs10 = (jax.ShapeDtypeStruct((tokens, 10, width), jnp.bfloat16),
+                   jax.ShapeDtypeStruct((tokens, 10, 10), jnp.bfloat16),
+                   jax.ShapeDtypeStruct((tokens, 10), jnp.bfloat16),
+                   jax.ShapeDtypeStruct((tokens, width), jnp.bfloat16),
+                   jax.ShapeDtypeStruct((120, 10 * width), jnp.float32))
+        low10 = lowered_for(
+            lambda o, c, p, y, t: norm_swiglu.formed_statistics(
+                _hc_write_hook(o, c, p, y, 10), dtype=jnp.bfloat16, table=t), specs10, "sm103")
+        bins10 = [(b.kernel.split("__")[0], b.registers, b.frame)
+                  for b in assembled.binaries(low10.compile())]
+    assert bins10 and all(frame == 0 for _, _, frame in bins10), bins10
+    with generation.assumed("sm80"):
+        a100_walk = row_engine.ColumnWalk(rowed=(17,), scalars=(2,), tables=(39,), outputs=(), sums=68,
+                                          accumulated=(), width=192)
+        assert a100_walk.registers == 70
+        assert row_engine._column_geometry(generation.gpu_target("sm80"), 2048, a100_walk, size=64,
+                                           mosaic=False) == (False, 256, 256)
+        assert row_engine._column_geometry(generation.gpu_target("sm80"), 192, a100_walk, size=64,
+                                           mosaic=True) == (False, 256, 256)
+
+
 def test_a_wide_hyper_connections_statistics_walk_tiles_overflow_mixes_without_spilling():
     """An 8-stream hyper-connection (`parts=8, mixes=80`, row 17784) compiled for a compile-only B300 and
     checked interpreted against XLA: `formed_statistics` runs once (owning the written streams and squares),
@@ -1503,6 +1542,7 @@ def test_a_wide_hyper_connections_statistics_walk_tiles_overflow_mixes_without_s
     assert calls[0] == "formed_statistics" and calls.count("formed_statistics") == 1, calls
     assert "formed_statistics_mixes" in calls, calls
     assert bins and all(frame == 0 for _, _, frame in bins), bins
+    _check_column_walk_sum_reservations(tokens, width)
 
     rng = np.random.default_rng(17784)
     # Multi-tile width (512 > 128 column tile) verifies `group * tiles + tile` indexing in grouped tail.

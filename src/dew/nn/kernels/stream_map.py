@@ -234,11 +234,11 @@ class SlicePlan:
     rowed_spec: tuple[tuple[int, tuple[int, ...]], ...]
     scalar_spec: tuple[tuple[int, tuple[int, ...]], ...]
 
-    def walk(self, out) -> rows.ColumnWalk:
+    def walk(self, out, width: int | None = None) -> rows.ColumnWalk:
         return rows.ColumnWalk(
             rowed=tuple(len(cols) for _, cols in self.rowed_spec),
             scalars=tuple(len(cols) for _, cols in self.scalar_spec),
-            tables=(), outputs=((self.hi - self.lo, out),), sums=1, accumulated=())
+            tables=(), outputs=((self.hi - self.lo, out),), sums=1, accumulated=(), width=width)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -249,17 +249,18 @@ class WritePlan:
     slices: tuple[SlicePlan, ...] = ()
 
 
-def _whole_write_walk(kinds: Sequence[str], parts: int, out, mixes: int = 0) -> rows.ColumnWalk:
+def _whole_write_walk(kinds: Sequence[str], parts: int, out, mixes: int = 0,
+                      width: int | None = None) -> rows.ColumnWalk:
     """`ColumnWalk` for a whole-write `formed_statistics` launch with `mixes` fused table rows."""
     rowed_parts = tuple(parts if kind == "rows" else 1 for kind in kinds if kind in ("rows", "tile"))
     scalar_counts = tuple(1 if kind == "value" else parts for kind in kinds if kind not in ("rows", "tile"))
     return rows.ColumnWalk(rowed=rowed_parts, scalars=scalar_counts,
                            tables=(mixes * parts,) if mixes else (), outputs=((parts, out),),
-                           sums=1 + mixes, accumulated=())
+                           sums=1 + mixes, accumulated=(), width=width)
 
 
 def _slice_write_plan(jaxpr, operand_meta: Sequence[tuple[bool, int]], out_count: int, out, lo: int,
-                      hi: int) -> tuple[SlicePlan, rows.ColumnWalk]:
+                      hi: int, width: int | None = None) -> tuple[SlicePlan, rows.ColumnWalk]:
     """Derive exact active inputs and `ColumnWalk` for output slice `[lo, hi)` of `jaxpr` via DCE."""
     _, used = partial_eval.dce_jaxpr(jaxpr, used_outputs=[lo <= k < hi for k in range(out_count)])
     rowed_spec: list[tuple[int, tuple[int, ...]]] = []
@@ -277,11 +278,12 @@ def _slice_write_plan(jaxpr, operand_meta: Sequence[tuple[bool, int]], out_count
     if not rowed_spec:
         rowed_spec.append((0, (0,)))
     spec = SlicePlan(lo, hi, tuple(used), tuple(rowed_spec), tuple(scalar_spec))
-    return spec, spec.walk(out)
+    return spec, spec.walk(out, width)
 
 
 def _verified_part_slices(jaxpr, operand_meta: Sequence[tuple[bool, int]], out_count: int, out, budget: int,
-                          refused: Callable[[str], Exception] | None = None) -> tuple[SlicePlan, ...] | None:
+                          refused: Callable[[str], Exception] | None = None,
+                          width: int | None = None) -> tuple[SlicePlan, ...] | None:
     """Partition `range(out_count)` into the fewest contiguous slices whose DCE write plans all satisfy
     `walk.live <= budget`; refuses via `refused` (or returns None when `refused` is None) when even one output
     part exceeds the hardware budget."""
@@ -290,7 +292,7 @@ def _verified_part_slices(jaxpr, operand_meta: Sequence[tuple[bool, int]], out_c
     def plan_of(lo: int, hi: int) -> tuple[SlicePlan, rows.ColumnWalk]:
         key = (lo, hi)
         if key not in cache:
-            cache[key] = _slice_write_plan(jaxpr, operand_meta, out_count, out, lo, hi)
+            cache[key] = _slice_write_plan(jaxpr, operand_meta, out_count, out, lo, hi, width)
         return cache[key]
 
     def fits(lo: int, hi: int) -> bool:
@@ -315,7 +317,8 @@ def _verified_part_slices(jaxpr, operand_meta: Sequence[tuple[bool, int]], out_c
     return tuple(plan_of(span.start, span.stop)[0] for span in chosen)
 
 
-def plan_formed_write(hook, *, parts: int, first: int, dtype) -> WritePlan | None:
+def plan_formed_write(hook, *, parts: int, first: int, dtype,
+                      width: int | None = None) -> WritePlan | None:
     """Derive a verified `WritePlan` for `hook` against `rows.column_tiles()` once for `WRITTEN` route
     selection and emission (row 17784): returns an empty `WritePlan` without DCE when the whole write already
     fits, a verified slice plan for wide writes, or `None` when even one output exceeds budget."""
@@ -325,7 +328,7 @@ def plan_formed_write(hook, *, parts: int, first: int, dtype) -> WritePlan | Non
     kinds = formed_rows.kinds_of(hook, ValueError)
     order = formed_rows.ordered(first, len(kinds))
     expanded = tuple(kinds[at] for at in order for _ in range(formed_rows.operands(kinds[at], parts)))
-    if _whole_write_walk(expanded, parts, out).live <= budget:
+    if _whole_write_walk(expanded, parts, out, width=width).live <= budget:
         return WritePlan()
     made = formed_rows.Formed(
         hook.fn, kinds, tuple(jnp.dtype(side.value.dtype).name for side in hook.sides), "float32", parts,
@@ -333,7 +336,7 @@ def plan_formed_write(hook, *, parts: int, first: int, dtype) -> WritePlan | Non
     operand_meta = tuple((kind in ("rows", "tile"), parts if kind in ("rows", "values", "pairs") else 1)
                          for kind in expanded)
     plan_jaxpr = jax.make_jaxpr(made)(*formed_rows.tile_reads(made)).jaxpr
-    slices = _verified_part_slices(plan_jaxpr, operand_meta, parts, out, budget)
+    slices = _verified_part_slices(plan_jaxpr, operand_meta, parts, out, budget, width=width)
     return None if slices is None else WritePlan(slices=slices)
 
 
@@ -358,7 +361,7 @@ def _tiled_formed_write(made: formed_rows.Formed, sides: tuple, kinds: Sequence[
         slices = plan.slices
     else:
         plan_jaxpr = jax.make_jaxpr(made)(*formed_rows.tile_reads(made)).jaxpr
-        slices = _verified_part_slices(plan_jaxpr, operand_meta, parts, out, budget, refused)
+        slices = _verified_part_slices(plan_jaxpr, operand_meta, parts, out, budget, refused, width=width)
         assert slices is not None
     offsets: list[int] = []
     offset = 0
@@ -369,7 +372,7 @@ def _tiled_formed_write(made: formed_rows.Formed, sides: tuple, kinds: Sequence[
     square_parts: list[jax.Array] = []
     for sp in slices:
         lo, hi, used_plan = sp.lo, sp.hi, sp.used
-        rowed_spec, scalar_spec, walk = sp.rowed_spec, sp.scalar_spec, sp.walk(out)
+        rowed_spec, scalar_spec, walk = sp.rowed_spec, sp.scalar_spec, sp.walk(out, width)
         rowed_arrays = [
             _slice_cols(sides[at].reshape(rows_count, operand_meta[at][1], width), cols).reshape(
                 rows_count, len(cols) * width)
@@ -425,7 +428,7 @@ def statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed, roun
     budget = rows.column_tiles()
 
     def walk_of(count: int) -> rows.ColumnWalk:
-        return _whole_write_walk(kinds, parts, out, count)
+        return _whole_write_walk(kinds, parts, out, count, width=width)
 
     first_mixes = next((count for count in range(mixes, -1, -1) if walk_of(count).live <= budget), None)
     if first_mixes is None:
@@ -482,7 +485,7 @@ def mixes_forward(streams: jax.Array, table: jax.Array, *, parts: int, width: in
 
     def tail_walk(count: int, groups: int) -> rows.ColumnWalk:
         return rows.ColumnWalk(rowed=(parts,), scalars=(), tables=(parts * count,), outputs=(),
-                               sums=count, accumulated=(), groups=groups)
+                               sums=count, accumulated=(), groups=groups, width=width)
 
     spans = bounded_mix_ranges(mixes, lambda count: tail_walk(count, parts).live <= budget, start=start)
     mix_sums = []
