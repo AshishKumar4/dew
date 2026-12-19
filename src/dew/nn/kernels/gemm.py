@@ -951,9 +951,9 @@ def _gradients_together(multiplied: tuple, d_products: tuple, matrices: tuple, g
                         epilogue: MatrixCotangent | ColumnLocal | None = None,
                         out_dtype=None) -> list | None:
     """The kernel gradients of a call's matrices, a pair's or those side by side, from one launch over their
-    cotangents side by side (`gemm_route.kernel_gradients_beside`), the rows read once for them all, at their
-    table where gathered (a mixture's gate and up over its tokens where they lie), each in its matrix's own
-    shape; None
+    cotangents side by side (`gemm_route.kernel_gradients_beside`: each cotangent's column tiles reading the
+    rows as its own launch would, one launch's ramp and tail for them all), at their table where gathered (a
+    mixture's gate and up over its tokens where they lie), each in its matrix's own shape; None
     where any is not the plain one `_made_kernel_gradient` forms apart (a prologue, the cotangents' table, a
     stack's matrix, a transposed one, a wider cotangent, a dtype of its own, an output no reverse pass
     reaches), each then its own. Through `epilogue` where given into `out_dtype` (`_matrix_hooked`'s: its
