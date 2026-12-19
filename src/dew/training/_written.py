@@ -126,7 +126,8 @@ def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,
     laid = _Laid(rung={**trainer._compiler.checkpoint_rung(), "host": list(trainer.layout.host)},
                  training={**trainer.phase_passes.training_record(trainer.objective,
                                                                   trained=trainer.phase_passes.trained),
-                           **trainer.phase_passes.drawn_record(trainer.key), **numerics_record()},
+                           **trainer.phase_passes.drawn_record(run.passes_words),
+                           **numerics_record()},
                  boxed=trainer.objective.parameter_axes, held_apart=trainer._staging.apart,
                  staging=trainer._staging)
     # A stream's place typed after each batch (`dew.data.dataset.Cursored`), encoded here, where it is stored.
