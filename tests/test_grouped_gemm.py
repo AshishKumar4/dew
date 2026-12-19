@@ -182,8 +182,10 @@ def test_a_grouped_calls_groups_sharing_one_matrix_read_it_once_and_sum_its_grad
     matrix (`[1, 64, 128]`, `templates.gemm.shares_matrix`): its groups its epilogue's coordinates alone, a
     column vector a group added to its rows' products (an adapted read's batch rows'). Interpreted as an
     H100's and a B200's launch and as XLA's: every routed row its product with the one matrix plus its
-    group's vector, the rows past the groups zero; the matrix's gradient one sum over the routed rows, no
-    gradient a group (none of the rows past them), the rows' and the vectors' theirs; exact (row 17847)."""
+    group's vector (a row past the groups unrouted, its epilogue reading the last group's vector as any
+    grouped call's, `axes.at_rows`); the matrix's gradient one sum over the routed rows, no gradient a group
+    (none of the rows past them), the rows' theirs (zero past the groups), the vectors' each its rows'
+    cotangents' sum; exact (row 17847)."""
     rng = np.random.default_rng(17847)
     sizes = np.asarray([40, 0, 70], np.int32)
     rows = jnp.asarray(rng.integers(-2, 3, (160, 64)), jnp.bfloat16)
@@ -206,16 +208,19 @@ def test_a_grouped_calls_groups_sharing_one_matrix_read_it_once_and_sum_its_grad
 
     with generation.assumed(generation_name, interpreted=True):
         got = jax.jit(stepped)(rows, matrix, vectors)
+    routed_rows = int(sizes.sum())
     owner = np.repeat(np.arange(3), sizes)
-    routed = np.asarray(rows, np.float32)[:sizes.sum()]
-    product = routed @ np.asarray(matrix[0], np.float32) + np.asarray(vectors)[owner]
-    want_out = np.concatenate([product, np.zeros((160 - sizes.sum(), 128), np.float32)])
-    dy = np.asarray(cotangent)[:sizes.sum()]
+    every_owner = np.concatenate([owner, np.full(160 - routed_rows, 2)])  # past the groups, the last's
+    routed = np.asarray(rows, np.float32)[:routed_rows]
+    want_out = routed @ np.asarray(matrix[0], np.float32) + np.asarray(vectors)[owner]
+    dy = np.asarray(cotangent)[:routed_rows]
     want_rows = np.concatenate([dy @ np.asarray(matrix[0], np.float32).T, np.zeros((50, 64), np.float32)])
     want_matrix = (routed.T @ dy)[None]
-    want_vectors = np.stack([dy[owner == group].sum(0) for group in range(3)])
-    for found, expected in zip(got, (want_out, want_rows, want_matrix, want_vectors), strict=True):
-        np.testing.assert_array_equal(np.asarray(found, np.float32), expected.astype(np.float32))
+    want_vectors = np.stack([np.asarray(cotangent)[every_owner == group].sum(0) for group in range(3)])
+    out, *grads = (np.asarray(each, np.float32) for each in got)
+    for found, expected in zip((out[:routed_rows], *grads), (want_out, want_rows, want_matrix, want_vectors),
+                               strict=True):
+        np.testing.assert_array_equal(found, expected.astype(np.float32))
 
 
 def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_one_groups():
