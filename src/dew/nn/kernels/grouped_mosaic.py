@@ -1899,6 +1899,7 @@ class MosaicGmm(_Mosaic):
         launch on an H100, where the walk priced none of them."""
         from dew._rime import facts as cost
 
+        from .templates.gemm import pricing
         from .templates.gemm.locality import effective_hooks
 
         hooks = effective_hooks(ba)
@@ -1907,8 +1908,9 @@ class MosaicGmm(_Mosaic):
         formed = 0.0 if prologue is None else cost.walked(cost.repeated(prologue, block), target)
         if self._prologue_rewritten(ba, family):
             formed = max(0.0, formed - (step or 0.0))
-        finishing = 0.0 if epilogue is None else cost.overlapped(
-            cost.units(cost.repeated(epilogue, outputs), cost.rates(target, device=True))[0], target)
+        finishing = 0.0 if epilogue is None else pricing.finished(cost.overlapped(
+            cost.units(cost.repeated(epilogue, outputs), cost.rates(target, device=True))[0], target), tile,
+            family)
         return formed, finishing
 
     def _slice_bytes(self, ba, config: tiling.Tiles, target) -> int:

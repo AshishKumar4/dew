@@ -842,6 +842,19 @@ window a group's step (row 17619), and an FP8 product summed exactly a window at
 pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
 
 
+def test_a_b300s_four_streams_read_derives_two_programs_to_issue_its_read_out():
+    """A B300's four-stream hyper-connection read (`_streams_read`: 32768 rows of 256 by its gates' 8192-wide
+    matrix, its streams' gated mean narrowed into its epilogue) derives two programs a multiprocessor: its
+    epilogue's work priced as its consumers issue it (`pricing.finished`, tensor memory's reads a chunk at a
+    time), which one consumer warp a scheduler issued at a third of its device rate and two hid behind the
+    other's products, where its whole price at the device's rates ranked one program alike (row 17760)."""
+    product, shapes = _streams_read(None, rows=32768)
+    with generation.assumed("sm103"), tuning.seen() as seen:
+        jax.eval_shape(product, *shapes)
+    tiles = {each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)}
+    assert tiles and all(tile is not None and tile.programs == 2 for tile in tiles), tiles
+
+
 def test_a_b300s_kernel_gradient_reads_tensor_memory_out_at_its_planned_read_out():
     """A B300's kernel gradient through a column-local update at a tile staged 32 columns wide
     (`_column_local_gradient`, row 17765), its 4736 by 512 gradient 148 tiles, one wave of the B300's

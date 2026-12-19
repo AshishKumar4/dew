@@ -183,7 +183,8 @@ class Walk:
         depth walk, not a typical group's estimated share of it; `tail`, its last wave's balanced tail where
         its launch takes one (`dense_tail`), whose saving its walk deducts (`SplitWalk.saved`); `finishing`,
         the seconds its epilogue's own work takes over the whole output beside its store (a fused loss's
-        reduction of every logit), its epilogue's as the store's."""
+        reduction of every logit, `finished`), its epilogue's the longer of the two: its stores drain while
+        its consumers work the next chunk."""
         output = self.tiles.cluster * self.routed
         if step_seconds is None or bandwidth is None or output == 0:
             return None
@@ -191,7 +192,7 @@ class Walk:
                          multiprocessors, operand_bytes, bandwidth, step_seconds,
                          held * width * 4 / bandwidth / step_seconds,
                          0.0 if launch_seconds is None else launch_seconds / step_seconds,
-                         (held * width * stored / bandwidth + finishing) / step_seconds,
+                         max(held * width * stored / bandwidth, finishing) / step_seconds,
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
                          itemsizes, self.routed_steps if uniform_depth else 0, serial / step_seconds,
                          0.0 if tail is None else tail.saved)
@@ -265,6 +266,13 @@ class Decoded(NamedTuple):
     itemsize: float
     copies: int
     work: unit_cost.Work | None = None
+
+
+def finished(seconds: float, tiles: "Tiles", family: mosaic.Family) -> float:
+    """An epilogue's work over its output at its device's rates (`seconds`) as its consumers issue it: each
+    scheduler's consumer warps (a warpgroup's one, of each program its multiprocessor runs) each issuing
+    `family.read_out_issue` cycles apart, the scheduler's whole rate where as many warps hide that wait."""
+    return seconds * max(1.0, family.read_out_issue / (tiles.programs * tiles.warpgroups))
 
 
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],

@@ -347,6 +347,11 @@ class Issuer[Accumulator](abc.ABC):
     retires (warpgroup MMA's), registers the walk's next step then writes (row 5416). A register model prices
     its register-A products one at a time, none overlapping what the walk forms after them."""
 
+    read_out_issue: float = 1.0
+    """The cycles a consumer warp waits between its epilogue's issues as it reads its tile out (`pricing.
+    finished`): one where each scheduler issues the epilogue's work every cycle, as its device's rates price
+    it, its values in registers as the products leave them; more where each chunk waits on its own read."""
+
     products_overlap: bool
     """Whether a warpgroup's products run asynchronously, an issued product's accumulator held while the
     program goes on (warpgroup MMA's), where each mma.sync product completes before the next: a launch's
