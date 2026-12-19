@@ -790,11 +790,13 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         # it, after the chunk before it is stored: read all at once, every load was in flight together and a
         # thread held the tile's whole row, ptxas's least spill-free cap 144 at 128 columns and 208 at 192
         # where a chunk's model holds 112 (the compile gate's caps scan, EM-least). Fewer where its hook
-        # takes fewer (`columns`, `gemm.pricing.hook_chunk`: a narrower stated staging's), never more.
+        # takes fewer (`columns`, `gemm.pricing.hook_chunk`: a narrower stated staging's), never more; a
+        # width no whole number of them its last chunk the rest (a 160-column tile's 64, 64 and 32, row 17930).
         width = accumulators[0].shape[1]
         columns = self._read_columns(width, columns)
         for first in range(0, width, columns):
-            yield first, tuple(self.read(acc, first=first, columns=columns) for acc in accumulators)
+            yield first, tuple(self.read(acc, first=first, columns=min(columns, width - first))
+                               for acc in accumulators)
 
     def rolled_chunks(self, accumulators: tuple, columns: int | None = None) -> tuple[int, int] | None:
         # Tensor memory read at a traced column (`column_span`, a multiple of the chunk's: Mosaic GPU's view
