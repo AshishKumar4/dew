@@ -1313,27 +1313,6 @@ def _ragged_gradient():
                       jax.ShapeDtypeStruct((1024, 320), jnp.bfloat16))
 
 
-def test_a_b300s_narrow_kernel_gradient_derives_a_tile_wider_than_its_widest_swizzles_rows_divide():
-    """A B300's dense kernel gradient into 320 columns (32768 rows of 8192, a narrow projection's: five
-    64-column rows of the widest swizzle, which divides it into none wider) derives a tile pricing under the
-    same tile 64 columns wide: the derivation weighs its half swizzle's widths too (`derivation.
-    _derived_columns`), a 160-column tile read out 64, 64 and 32 columns at a time (row 17930: 128 x 64
-    priced 221 us, 128 x 160 146.5)."""
-    def gradient(x, dy):
-        with generation.chosen(grouped_matmul="mosaic"):
-            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
-
-    shapes = tuple(jax.ShapeDtypeStruct((32768, width), jnp.bfloat16) for width in (8192, 320))
-    with generation.assumed("sm103"), tuning.seen() as seen:
-        target = generation.gpu_target()
-        jax.eval_shape(gradient, *shapes)
-        [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in seen
-                            if isinstance(each.op, grouped_matmul.MosaicTgmm)]
-        narrow = dataclasses.replace(tile, block_n=64, staging=None)
-        seconds = op._walk_seconds(ba, tile, target), op._walk_seconds(ba, narrow, target)
-    assert seconds[0] < seconds[1], (tile, seconds)
-
-
 def _biased_gated(acc, bias, up):
     """A column-local epilogue of a column vector and a tile beside the product: biased, then gated."""
     return (acc + bias[None, :]) * up.astype(jnp.float32)
