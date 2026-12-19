@@ -33,9 +33,10 @@ from dew.nn.kernels import formed_rows, generation
 from dew.nn.kernels.norm_swiglu import whole_rows
 from dew.nn.kernels.templates import rows
 from dew.nn.precision import float32_dot_general
-from dew.nn.sharding import automatic_axes, explicit_spec, manual_map, typed_mesh, whole_spec
+from dew.nn.sharding import automatic_axes, explicit_spec, manual_map, sums_first, typed_mesh, whole_spec
 
 
+@sums_first
 def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, gradient: bool = True,
                   interpret=None) -> tuple[jax.Array, jax.Array | None]:
     """`(dstreams, dtable)`: the streams' cotangent `[..., parts, width]` in `dtype` (the streams' own where

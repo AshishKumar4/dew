@@ -1306,6 +1306,29 @@ def sums_taken[T](tree: T) -> T:
     return jax.tree.map(taken, tree)
 
 
+def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
+    """A public row operation (a norm, a SwiGLU's dispatch, a mixed-source read) of its operands' sums where
+    they hold partial ones (`sums_taken`), taken at the boundary every implementation it chooses shares: its
+    kernel's map and its XLA program alike, which JAX's nonlinear arithmetic refuses partial sums in (row
+    17929's review: the XLA program of a norm was handed them past its kernel's map)."""
+    @functools.wraps(operation)
+    def summed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        args, kwargs = sums_taken((args, kwargs))
+        return operation(*args, **kwargs)
+
+    return summed
+
+
+def reduced_by(*arrays) -> frozenset[str]:
+    """The mesh axes every one of `arrays` states `reduced` over (its whole value on each device, its
+    cotangent summed over them), none where one states none: the reduction a map over them keeps on the
+    operands and the outputs it places alike (`norm_swiglu._per_shard`, `mixed_sources.rows_per_shard`), as
+    XLA's elementwise program keeps it, so their cotangents are summed as the types say."""
+    sets = [placed.spec.reduced if (placed := explicit_placement(jax.typeof(array))) is not None
+            else frozenset() for array in arrays if isinstance(array, jax.Array)]
+    return frozenset.intersection(*sets) if sets else frozenset()
+
+
 def _holds_sum(placed: jax.sharding.NamedSharding | None) -> bool:
     return placed is not None and bool(placed.spec.reduced or placed.spec.unreduced)
 

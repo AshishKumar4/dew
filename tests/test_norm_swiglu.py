@@ -783,6 +783,58 @@ def test_a_swiglus_kernel_takes_operands_holding_sums_and_differentiates_them(fo
     assert any(isinstance(each.op, norm_swiglu.SwigluForward) for each in seen), seen
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
+def test_a_swiglus_kernel_places_reduced_operands_output_and_cotangents_as_its_xla_program_does(packed):
+    """A bf16 SwiGLU's gate and up or its packed pair typed `reduced` over the data axis (`_gated_operands`'
+    "reduced": each device its whole value, its cotangent summed over the axis), traced for an H100: its
+    kernel's map places its output and its operands' cotangents as XLA's program does, the output
+    `reduced` over the axis, the map's specs carrying its operands' reduction (`sharding.reduced_by`),
+    where their dimensions alone placed its output plainly (row 17929's review)."""
+    mesh, factors = _split_products(jnp.bfloat16, values=False)
+
+    def placed(implementation: str):
+        product = (packed_gated_product if packed else gated_product)("swiglu", implementation=implementation)
+
+        def run(x, w):
+            pair, gate, up = _gated_operands(x, w, "reduced")
+            operands = (pair,) if packed else (gate, up)
+            y = product(*operands)
+            pulled = jax.grad(lambda *each: jnp.sum(product(*each).astype(jnp.float32)),
+                              argnums=tuple(range(len(operands))))(*operands)
+            return y, pulled
+
+        with jax.set_mesh(mesh), generation.assumed("sm90"):
+            return [each.sharding.spec for each in jax.tree.leaves(jax.eval_shape(run, *factors))]
+
+    kernel, portable = placed("pallas"), placed("xla")
+    assert kernel == portable and kernel[0].reduced == {"data"}, (kernel, portable)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("fused", [False, True], ids=["XLA's program", "its kernel"])
+def test_a_norm_of_partial_sums_is_its_sums_norm_whichever_runs(fused):
+    """An unweighted and a weighted RMS norm (`norms.unweighted_rmsnorm`, `rms_normalized`) of each device's
+    partial sums of a product over the data axis (`_gated_operands`' "unreduced" gate, fp32 small
+    integers), XLA's program's or its kernel's, are their sums' norms, bitwise: every public row
+    operation takes its operands' sums first (`sharding.sums_first`), where XLA's program squared the
+    partial sums and raised (row 17929's review)."""
+    mesh, factors = _split_products(jnp.float32, values=True)
+    implementation = "pallas" if fused else "xla"
+
+    def normed(x, w, form):
+        _, gate, _ = _gated_operands(x, w, form)
+        scale = jnp.ones(gate.shape[-1:], jnp.float32)
+        return (norms.unweighted_rmsnorm(gate, 1e-6, implementation=implementation),
+                rms_normalized(gate, scale, 1e-6, jnp.float32, False, False, True,
+                               implementation=implementation))
+
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        got, want = (jax.jit(normed, static_argnums=2)(*factors, form) for form in ("unreduced", "summed"))
+    for found, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
 def test_a_swiglu_split_by_its_type_beside_logical_features_runs_each_devices_rows(packed):

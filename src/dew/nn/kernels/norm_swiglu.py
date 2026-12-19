@@ -71,9 +71,9 @@ from ..sharding import (
     explicit_spec,
     manual_map,
     on_shards,
+    reduced_by,
     spec_partitions,
     summed_to,
-    sums_taken,
     typed_mesh,
     whole_along,
 )
@@ -370,11 +370,11 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     """`(in_spec, out_spec)` for `packed_swiglu` (`[..., 2, H]` -> `[..., H]`) on a split mesh from
     `gate_up`'s explicit sharding or logical `axes` (`shard_spec`), each dimension's Explicit axes and the
     Auto ones `axes` name together as an unpacked SwiGLU's are (`whole_rows` of no whole dimension: a
-    logical spec naming its features' Auto axis alone gathered the batch its type splits, row 17935), or
-    None if unplaced, rank < 2, or an Explicit axis splits the pair axis `-2` (row 822): a caller of the
-    kernel's own whose pair a mesh axis splits, as the gated product makes it whole before either product
-    reads it (`dew.nn.sharding.whole_along`, row 12224). Logical axes never split the pair: `packed_axes`
-    names none there."""
+    logical spec naming its features' Auto axis alone gathered the batch its type splits, row 17935), each
+    its `reduced` axes (`sharding.reduced_by`, row 17929), or None if unplaced, rank < 2, or an Explicit
+    axis splits the pair axis `-2` (row 822): a caller of the kernel's own whose pair a mesh axis splits,
+    as the gated product makes it whole before either product reads it (`dew.nn.sharding.whole_along`, row
+    12224). Logical axes never split the pair: `packed_axes` names none there."""
     if gate_up.ndim < 2:
         return None
     placed = explicit_spec(gate_up)
@@ -384,8 +384,8 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     if shard_spec(packed_axes, gate_up) is None:
         return None
     _, entries, _ = whole_rows(gate_up, packed_axes, 0)
-    return (jax.sharding.PartitionSpec(*entries),
-            jax.sharding.PartitionSpec(*entries[:-2], entries[-1]))
+    place = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(gate_up))
+    return place(*entries), place(*entries[:-2], entries[-1])
 
 
 def whole_rows(first, axes, whole: int) -> tuple:
@@ -449,18 +449,19 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tu
     last `kept` of the first's whole dimensions (a collapsed read's features of
     its streams'), or each output its own of a tuple (written streams beside a
     value a row: `formed_statistics`). Its map on the context's mesh, else on the
-    one its first operand's type places it on (`sharding.typed_mesh`, row 17924),
-    of its operands' sums where they hold partial ones (`sharding.sums_taken`)."""
-    operands = sums_taken(operands)
+    one its first operand's type places it on (`sharding.typed_mesh`, row 17924);
+    its rows and outputs `reduced` as its rows' types all are (`sharding.reduced_by`,
+    row 17929), its public dispatch taking partial sums (`sharding.sums_first`)."""
     with typed_mesh(operands[0]):
         if not automatic_axes():
             return local(*operands)
         first, entries, placed = whole_rows(operands[0], axes, whole)
         kept = whole if kept is None else kept
         weights = {index for index, replicated in enumerate(replicated) if replicated}
+        reduced = reduced_by(*(operand for index, operand in enumerate(operands) if index not in weights))
 
         def kept_spec(dims: int) -> jax.sharding.PartitionSpec:
-            return jax.sharding.PartitionSpec(*entries, *(None,) * dims)
+            return jax.sharding.PartitionSpec(*entries, *(None,) * dims, reduced=reduced)
 
         specs = tuple(map(kept_spec, kept)) if isinstance(kept, tuple) else kept_spec(kept)
         outputs = on_shards(local, kept_spec(whole),
@@ -1992,7 +1993,6 @@ def packed_swiglu(gate_up, portable, *, axes=None):
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
                  _realized(forward, _typed(backward)))
-    gate_up = sums_taken(gate_up)
     with typed_mesh(gate_up):
         if not automatic_axes():
             return local(gate_up)

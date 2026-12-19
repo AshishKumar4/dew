@@ -437,15 +437,14 @@ def _dispatched(activation, portable, kernel_choice, kernel):
     """The product over the operands: SwiGLU's Pallas `kernel(*operands, portable)` where
     `kernel_choice(*operands)` chooses it (every order of its derivative is the portable product's;
     every level runs the kernels), else `portable`, which every other activation runs, on the operands'
-    sums where they hold partial ones (`sharding.sums_taken`). Whichever runs is
+    sums where they hold partial ones (`sharding.sums_first`, row 17929). Whichever runs is
     one region of `activation`'s gated product over the operands (`derivative_kinds.Activation`), the seam a
     fusion pass's epilogue replaces from its kind (`_gate_function`'s activation and the rounded product,
     `_gated`); inlined, it is what the dispatcher emits."""
-    def product(*operands: jax.Array) -> jax.Array:
-        from .sharding import sums_taken
+    from .sharding import sums_first
 
-        # Partial sums its operands hold taken first, whichever runs (`sharding.sums_taken`, row 17929).
-        operands = sums_taken(operands)
+    @sums_first
+    def product(*operands: jax.Array) -> jax.Array:
         chosen = 'xla' if activation != 'swiglu' else kernel_choice(*operands)
         return kernel(*operands, portable) if chosen == 'pallas' else portable(*operands)
 
