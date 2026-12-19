@@ -809,6 +809,71 @@ def test_a_sweep_ranks_first_the_configs_its_calibrated_prices_leave_a_chance(me
     assert tuning_run._ranked([], {}, 0, calibration, "GPU", "rows") == ([], 0)
 
 
+@pytest.mark.parametrize("admitted", [True, False], ids=["admitted", "unadmitted"])
+def test_a_calibrated_sweep_keeps_normalized_derived_baseline(admitted):
+    """A calibrated sweep shortlist (`_shortlist`) whose op normalizes `heuristics_config` via
+    `op.tuning_config` (as Mosaic attention strips `Tiles.mode`) and derives distinct baselines across
+    placements: keeps `admission.derived` when admitted (distinct from live rederivation) and keeps the
+    recorded placement's normalized heuristic when unadmitted (distinct from ambient), even when calibrated
+    prices rank the expected baseline last (row 17820)."""
+    from dew.nn.kernels import tuning_evidence
+
+    @dataclasses.dataclass(frozen=True)
+    class _TaggedConfig(norm_swiglu.RowsConfig):
+        mode: str | None = None
+
+    class _NormalizedOp(norm_swiglu.RmsForward):
+        def _get_heuristics_config(self, ba):
+            base = super()._get_heuristics_config(ba)
+            rows = base.rows * 2 if generation.gpu_target().multiprocessors == 76 else base.rows
+            return _TaggedConfig(rows, base.warps, mode="derived")
+
+        def variants(self, ba):
+            base = super()._get_heuristics_config(ba)
+            return tuple(_TaggedConfig(r, base.warps, mode="derived" if r == base.rows else None)
+                         for r in (base.rows, base.rows * 2, base.rows * 4, base.rows * 8,
+                                   base.rows * 16, base.rows * 32))
+
+        def tuning_config(self, config):
+            return dataclasses.replace(config, mode=None) if isinstance(config, _TaggedConfig) else config
+
+    catalog, own = _rtx_4080_placements()
+    _, raw_call = _facted_calls(catalog, own)
+    norm, own_ba = raw_call.keyed, raw_call.arguments
+    fields = {f.name: getattr(norm.op, f.name) for f in dataclasses.fields(norm.op) if f.init}
+    op = _NormalizedOp(**fields)
+    keyed = tokamax.BoundArguments(op, norm.arguments)
+    with tuning_run._placed_in(catalog):
+        ambient_norm = op.tuning_config(tuning_run._live_bucket(op, keyed).heuristics_config)
+    with tuning_run._placed_in(own):
+        bucket = tuning_run._live_bucket(op, keyed)
+        derived_raw = bucket.heuristics_config
+        own_norm = op.tuning_config(derived_raw)
+        configs = sorted(bucket.autotuning_configs, key=lambda c: c.rows)
+    admitted_norm = next(c for c in configs if c not in (ambient_norm, own_norm))
+    assert derived_raw != own_norm and own_norm != ambient_norm and own_norm in configs
+    expected = admitted_norm if admitted else own_norm
+    admission = (tuning_evidence.Admission({c: f"digest-{i}" for i, c in enumerate(configs)}, admitted_norm)
+                 if admitted else None)
+    call = tuning.Observed(op, keyed, None, tokamax.BoundArguments(op, own_ba.arguments), admission, own)
+    space = tuning_run._space(op, keyed, [call])
+
+    kind = "derived-baseline-gpu"
+    family = tuning_run._family(op)
+    # Price expected baseline dearest (3.0x) so only explicit derived-baseline retention keeps it.
+    priced_by_config = {c: 3.0 if c == expected else 1.0 + 0.01 * i for i, c in enumerate(space)}
+    cal_rows = [(kind, family, 1.0, 1.0 + 0.05 * (k % 3 - 1)) for k in range(tuning_run.CALIBRATED)]
+    try:
+        tuning_run._calibration(kind).measured(cal_rows)
+        with tuning_run._placed_in(catalog):
+            ranked, wanted = tuning_run._shortlist(
+                op, keyed, space, priced_by_config, admission=admission, placed=own, kind=kind, family=family)
+    finally:
+        for ignored in (False, True):
+            tuning_run._CALIBRATIONS.pop((kind, ignored), None)
+    assert expected in ranked[:wanted], (expected, ranked, wanted)
+
+
 def test_a_sweep_whose_ranked_picks_are_refused_measures_the_next_ranked_configs():
     """A sweep (`_swept`) wanting two configs of a launch whose first-ranked its call refuses at its placement
     (`_Facted`'s pin at 76 multiprocessors, certification's `_timeable_at`) and whose next its measurement

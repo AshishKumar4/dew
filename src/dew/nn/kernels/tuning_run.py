@@ -395,6 +395,18 @@ def _swept[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[O
         held += measure(_candidate_compiles(op, ba, calls, compiled, batch))
 
 
+def _shortlist(op: KernelOp, ba: tokamax.BoundArguments, space: Sequence[Hashable],
+               prices: Mapping[Hashable, float | None], *,
+               admission: tuning_evidence.Admission | None, placed: Placement, kind: str,
+               family: str) -> tuple[list[Hashable], int]:
+    """Rank `space` by calibrated `prices`, keeping the normalized derived baseline (`admission.derived` when
+    admitted, else `op.tuning_config(heuristics_config)` under `placed`)."""
+    with _placed_in(placed):
+        derived = (admission.derived if admission is not None
+                   else op.tuning_config(_live_bucket(op, ba).heuristics_config))
+    return _ranked(space, prices, derived, _calibration(kind), kind, family)
+
+
 def _space(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
     """The configs a launch's sweep takes: those every one of `calls` takes (`_takes`), else its bucket's."""
     return _takes(calls) if calls else list(_live_bucket(op, ba).autotuning_configs)
@@ -478,8 +490,8 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     specs = [jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays]
     with _placed_in(placed):
         prices = {config: _price(_timed(op, fill, config, replays), specs) for config in space}
-    ranked, wanted = _ranked(space, prices, _live_bucket(op, ba).heuristics_config, _calibration(kind), kind,
-                             family)
+    ranked, wanted = _shortlist(op, ba, space, prices, admission=admission, placed=placed, kind=kind,
+                                family=family)
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
     read = {}
     clocks: dict[Hashable, float | None] = {}
