@@ -26,26 +26,10 @@ tools=$(cd "$(dirname "$0")" && pwd)
 home=${DEW_RUST_HOME:-$HOME/.cache/dew/rust}
 target=$(realpath -m "${CARGO_TARGET_DIR:-$home/target}")
 
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  described() {
-    git ls-files -s -- rust
-    git diff HEAD -- rust
-    git ls-files -z --others --exclude-standard -- rust | xargs -0r sha256sum
-  }
-else
-  described() {
-    find rust -type f ! -path 'rust/target/*' -print0 | sort -z | xargs -0r sha256sum
-  }
-fi
+ext_digest=$(python3 "$tools/rust_inputs.py" extension-digest)
+[ -n "$ext_digest" ] || { echo "build_rust.sh: failed to compute extension input digest" >&2; exit 1; }
 key=$({
-  described
-  cat rust-toolchain.toml 2>/dev/null || true
-  if [ -f licenses/highs-LICENSE ]; then
-    printf 'highs-license='
-    sha256sum licenses/highs-LICENSE
-  else
-    echo 'highs-license=MISSING'
-  fi
+  printf '%s\n' "$ext_digest"
   printf 'RUSTFLAGS=%s\nCARGO_ENCODED_RUSTFLAGS=%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}"
   uname -m
   echo abi3-py312
@@ -162,28 +146,6 @@ publish_mirror() {  # source: best-effort atomic mirror publish with dead-writer
   return 0
 }
 
-if [ -n "$prebuilt" ]; then
-  rc=0
-  copied_open "$prebuilt/$extension" "$destination" || rc=$?
-  [ "$rc" -eq 0 ] && exit 0
-  [ "$rc" -eq 1 ] || exit "$rc"
-fi
-rc=0
-copied_open "$kept/$extension" "$destination" "${prebuilt:+$prebuilt/$extension}" || rc=$?
-if [ "$rc" -eq 0 ]; then
-  reap_mirror_tmp
-  exit 0
-fi
-[ "$rc" -eq 1 ] || exit "$rc"
-
-mkdir -p "$home/src" "$staged"
-wait_file=""
-gen_tmp=""
-owned_gen=""
-build_lock_open=0
-meta_lock_open=0
-fd7_open=0
-
 has_live_waiter() {  # key: returns 0 if any live waiter holds `.wait.<key>.*`
   for w in "$staged/.wait.$1".*; do
     [ -e "$w" ] || continue
@@ -204,6 +166,61 @@ reap_generation() {  # gen_dir key: removes `gen_dir` when both its owner and sa
     fi
   fi
 }
+
+sweep_staged_locked() {  # caller holds `$home/.staged.lock`
+  for w in "$staged"/.wait.*; do
+    [ -e "$w" ] || continue
+    if flock -n "$w" true 2>/dev/null; then
+      rm -f "$w"
+    fi
+  done
+  for d in "$staged"/.gen.*; do
+    [ -d "$d" ] || continue
+    if [ ! -e "$d/owner.lock" ] || flock -n "$d/owner.lock" true 2>/dev/null; then
+      rm -rf "$d"
+    fi
+  done
+  for g in "$staged"/*.gen; do
+    [ -d "$g" ] || continue
+    gkey=$(basename "$g" .gen)
+    reap_generation "$g" "$gkey"
+  done
+}
+
+reap_staged_nonblocking() {  # best-effort non-blocking sweep of abandoned staged generations on warm hits (row 17933)
+  [ -d "$staged" ] || return 0
+  (
+    exec 5>"$home/.staged.lock" || exit 0
+    flock -n 5 || exit 0
+    sweep_staged_locked
+  ) 2>/dev/null || true
+}
+
+if [ -n "$prebuilt" ]; then
+  rc=0
+  copied_open "$prebuilt/$extension" "$destination" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    reap_staged_nonblocking
+    exit 0
+  fi
+  [ "$rc" -eq 1 ] || exit "$rc"
+fi
+rc=0
+copied_open "$kept/$extension" "$destination" "${prebuilt:+$prebuilt/$extension}" || rc=$?
+if [ "$rc" -eq 0 ]; then
+  reap_mirror_tmp
+  reap_staged_nonblocking
+  exit 0
+fi
+[ "$rc" -eq 1 ] || exit "$rc"
+
+mkdir -p "$home/src" "$staged"
+wait_file=""
+gen_tmp=""
+owned_gen=""
+build_lock_open=0
+meta_lock_open=0
+fd7_open=0
 
 cleanup() {
   rc=$?
@@ -258,23 +275,7 @@ exec 5>"$home/.staged.lock"
 meta_lock_open=1
 flock 5
 
-for w in "$staged"/.wait.*; do
-  [ -e "$w" ] || continue
-  if flock -n "$w" true 2>/dev/null; then
-    rm -f "$w"
-  fi
-done
-for d in "$staged"/.gen.*; do
-  [ -d "$d" ] || continue
-  if [ ! -e "$d/owner.lock" ] || flock -n "$d/owner.lock" true 2>/dev/null; then
-    rm -rf "$d"
-  fi
-done
-for g in "$staged"/*.gen; do
-  [ -d "$g" ] || continue
-  gkey=$(basename "$g" .gen)
-  reap_generation "$g" "$gkey"
-done
+sweep_staged_locked
 
 pinned=0
 if ready_file "$gen/artifact"; then
@@ -340,7 +341,13 @@ while [ "$pinned" -eq 0 ]; do
 
   # The checkout's sources into the kept source directory, a file rewritten only where its bytes differ
   # (an unchanged file keeps its time there), so cargo's fingerprints see only what changed.
-  python3 "$tools/sync_tree.py" rust "$home/src/rust" --except target
+  sync_except=$(python3 "$tools/rust_inputs.py" sync-except)
+  [ -n "$sync_except" ] || { echo "build_rust.sh: failed to resolve sync exclusions" >&2; exit 1; }
+  set --
+  for sub in $sync_except; do
+    set -- "$@" --except "$sub"
+  done
+  python3 "$tools/sync_tree.py" rust "$home/src/rust" "$@"
   if [ -f rust-toolchain.toml ]; then
     cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
   fi

@@ -34,6 +34,8 @@ def _loaded(path: Path, name: str) -> types.ModuleType:
 followed = _loaded(Path(__file__).resolve().with_name("followed.py"), "armada_followed")
 fetched = _loaded(Path(__file__).resolve().parents[1] / "fetched_fixtures.py", "armada_fetched_fixtures")
 """tools/fetched_fixtures.py, whose `manifest` says where a fetched fixture's pin is."""
+rust_inputs = _loaded(Path(__file__).resolve().parents[1] / "rust_inputs.py", "armada_rust_inputs")
+"""tools/rust_inputs.py: single source of truth for Cargo extension vs Lean proof build inputs."""
 
 
 def code_of(name: str) -> bytes:
@@ -337,8 +339,9 @@ FIXTURES = Path("tests/fixtures")
 directories up to it (`native_inputs`)."""
 
 
-NATIVE_BUILD = ("rust", "rust-toolchain.toml", "tools/build_rust.sh", "tools/sync_tree.py")
-"""What rust/'s Python extension is built from (tools/build_rust.sh): its sources, toolchain and build."""
+NATIVE_BUILD = rust_inputs.EXTENSION_BUILD
+"""What rust/'s Python extension is built from (tools/rust_inputs.py): Cargo sources (excluding rust/lean
+and rust/target), toolchain, licenses/highs-LICENSE, and build scripts."""
 
 
 def native(path: Path) -> bool:
@@ -349,16 +352,10 @@ def native(path: Path) -> bool:
 
 def native_build() -> bytes:
     """The identity of rust/'s Python extension (`native`), built here or not: the bytes of what it is built
-    from (`NATIVE_BUILD`), each file by its path, rust/'s own build directory (`target`) aside, so a planner,
-    which never builds it, keys its importers as the task that built and imported it does."""
-    digest = hashlib.sha256()
-    for name in NATIVE_BUILD:
-        root = Path(name)
-        found = [root] if root.is_file() else sorted(path for path in root.rglob("*") if path.is_file()
-                                                     and "target" not in path.relative_to(root).parts)
-        for path in found:
-            digest.update(str(path).encode() + b"\0" + path.read_bytes() + b"\0")
-    return digest.digest()
+    from (`NATIVE_BUILD`), each file by its path, rust/'s build (`target`) and Lean proof (`lean`) trees
+    aside, so a planner, which never builds it, keys its importers as the task that built and imported it
+    does without invalidating normal CI rows on Lean-only edits (rows 17586, 17704)."""
+    return rust_inputs.extension_digest(Path("."))
 
 
 def built(path: Path) -> bool:

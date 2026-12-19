@@ -22,7 +22,7 @@ def checkout_of(
     (checkout / "rust").mkdir(parents=True)
     (checkout / "rust/Cargo.toml").write_text("[workspace]\n")
     (checkout / "tools").mkdir()
-    for name in ("build_rust.sh", "sync_tree.py"):
+    for name in ("build_rust.sh", "sync_tree.py", "rust_inputs.py"):
         shutil.copy(TOOLS / name, checkout / "tools" / name)
     (checkout / "tools/rust_toolchain.sh").write_text(
         'echo "cargo ran" >> "$SEEN"\n'
@@ -66,15 +66,21 @@ def test_local_mirror_publishes_and_serves_cold_checkouts_without_shared_mount_c
     assert not Path(first_env["SHARED"]).exists()
 
     # Second cold checkout consumes the mirrored entry with zero cargo builds, populates DEW_RUST_PREBUILT,
-    # and reaps abandoned `.tmp/*.part` leftovers even on a warm mirror hit.
+    # and reaps both abandoned mirror `.tmp/*.part` files and abandoned staged generations on a warm hit
+    # (rows 17910, 17933).
     dead_warm = pub_tmp / "dead-warm.000003.part"
     dead_warm.write_text("abandoned-after-warm")
     prebuilt = tmp_path / "gang-prebuilt"
     second, second_env = checkout_of(tmp_path / "second", kept=kept, prebuilt=prebuilt)
+    abandoned_gen = Path(second_env["DEW_RUST_HOME"]) / "staged" / "abandoned-waiter.gen"
+    abandoned_gen.mkdir(parents=True)
+    (abandoned_gen / "artifact").write_text("orphaned-generation")
+    (abandoned_gen / "owner.lock").write_text("")
     subprocess.run(["sh", "tools/build_rust.sh"], cwd=second, env=second_env, check=True)
     assert (second / "src/_rime.abi3.so").read_text() == "built\n"
     assert not Path(second_env["SEEN"]).exists()
     assert not dead_warm.exists()
+    assert not abandoned_gen.exists()
 
     # A warm mirror hit whose required DEW_RUST_PREBUILT write fails must exit nonzero with the
     # destination error on stderr and NEVER fall through to Cargo.

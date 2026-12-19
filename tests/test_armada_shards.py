@@ -1276,30 +1276,58 @@ def test_a_sites_map_task_past_the_target_is_reported_though_its_test_is_recorde
          "fix": "fewer units a task (per_task, conditioning_per_task)"}]
 
 
+def _live(stat: Path) -> bool:
+    """Whether the process whose /proc stat file is `stat` is alive and not a zombie."""
+    try:
+        return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except FileNotFoundError:
+        return False
+
+
 def _ends(stat: Path, seconds: float = 10.0) -> bool:
     """Whether the process whose /proc stat file is `stat` ends within `seconds`: one killed but not yet
     reaped (a zombie, state Z) runs no more."""
     import time
 
-    def running() -> bool:
-        try:
-            return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
-        except FileNotFoundError:
-            return False
     gone = time.monotonic() + seconds
-    while running() and time.monotonic() < gone:
+    while _live(stat) and time.monotonic() < gone:
         time.sleep(0.1)
-    return not running()
+    return not _live(stat)
+
+
+def _reaped(stat: Path, seconds: float = 10.0) -> bool:
+    """Whether the process whose /proc stat file is `stat` is completely reaped (`stat` gone, never left as
+    a lingering zombie `Z`) within `seconds`."""
+    import time
+
+    gone = time.monotonic() + seconds
+    while stat.exists() and time.monotonic() < gone:
+        time.sleep(0.05)
+    return not stat.exists()
+
+
+def _published_pid(path: Path, seconds: float = 10.0) -> Path:
+    """Wait up to `seconds` for `path` to hold a non-empty PID and return its `/proc/<pid>/stat` path."""
+    import time
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.is_file():
+            text = path.read_text().strip()
+            if text.isdigit():
+                return Path("/proc") / text / "stat"
+        time.sleep(0.05)
+    raise AssertionError(f"PID file never published within {seconds}s: {path}")
 
 
 def test_a_capture_naming_no_owner_arms_under_child_groups_and_its_collector_dies_with_its_process(tmp_path):
     """natives.Capture called as ops' gang watcher calls it (`Capture(spy)`, tools/armada on its path, no
-    `start`) arms its collector under the process owner beside it (child_groups): the collector ends once the
-    process that started it is killed (a 4-host gang's ranks died at once of the argument the watcher did not
-    pass)."""
+    `start`) arms its collector under the process owner beside it (child_groups): the collector is live while
+    the owner runs and ends once the process that started it is killed."""
     import signal
     import subprocess
 
+    collector_file = tmp_path / "collector"
     watcher = tmp_path / "watcher.py"
     watcher.write_text(f"""import sys, time
 from pathlib import Path
@@ -1307,15 +1335,16 @@ sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
 from natives import Capture
 capture = Capture(Path(sys.executable))
 assert capture.collector is not None and not capture.why, capture.why
-Path({str(tmp_path / "collector")!r}).write_text(str(capture.collector.pid))
-print("armed", flush=True)
+tmp = Path({str(collector_file)!r} + ".tmp")
+tmp.write_text(str(capture.collector.pid))
+tmp.replace(Path({str(collector_file)!r}))
 time.sleep(600)
 """)
     owner = subprocess.Popen([sys.executable, str(watcher)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True)
     try:
-        assert owner.stdout is not None and owner.stdout.readline().strip() == "armed", owner.stdout.read()
-        collector = Path("/proc") / (tmp_path / "collector").read_text() / "stat"
+        collector = _published_pid(collector_file)
+        assert _live(collector), "the watcher's collector was not live before owner termination"
         owner.send_signal(signal.SIGKILL)
         owner.wait(30)
     finally:
@@ -1324,11 +1353,25 @@ time.sleep(600)
     assert _ends(collector), "the watcher's collector outlived it"
 
 
+def _write_sleeper(script: Path, pid_file: Path, *, burn: float = 0.0) -> None:
+    """Write a child script that optionally burns CPU, publishes its PID atomically, then sleeps 600 s."""
+    burn_code = (
+        f"end = time.process_time() + {burn!r}\nwhile time.process_time() < end:\n    pass\n"
+        if burn > 0 else ""
+    )
+    script.write_text(
+        f"import os, time\nfrom pathlib import Path\n{burn_code}"
+        f"tmp = Path({str(pid_file)!r} + '.tmp')\ntmp.write_text(str(os.getpid()))\n"
+        f"tmp.replace(Path({str(pid_file)!r}))\ntime.sleep(600)\n",
+    )
+
+
 def test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finished_ones_cpu_kept(tmp_path):
-    """A GitHub shard runs its tasks as tools/armada/shard_task.py runs each, two at once: one that ends keeps
-    its exit, its output and the CPU it spent; one past its bound, whose native capture's real collector has
-    started (natives.Capture under the task's process owner, as running.py starts it), is killed whole and
-    reaped at once, its collector gone with it, holding none of its output."""
+    """A GitHub shard runs its tasks as tools/armada/shard_task.py runs each: a finished task keeps its exit,
+    output, and CPU; a SIGKILL-terminated task preserves negative signal exit `-9` for OOM receipt detection;
+    and a timed-out task whose native capture collector (`child_groups.start`) and non-cooperative lifeline-
+    free separate-session worker (`start_new_session=True`) both run are killed, completely reaped (no
+    zombies), and accounted in full subtree CPU (row 17701)."""
     import concurrent.futures
     import os
     import time
@@ -1337,27 +1380,119 @@ def test_a_shards_task_past_its_bound_is_reaped_with_its_collector_and_a_finishe
     finished = tmp_path / "finished.py"
     finished.write_text("import time\nend = time.process_time() + 0.3\nwhile time.process_time() < end:\n"
                         "    pass\nprint('done', flush=True)\n")
+    killed_script = tmp_path / "killed.py"
+    killed_script.write_text("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n")
+    collector_file = tmp_path / "collector"
+    worker_file = tmp_path / "worker"
+    burner_file = tmp_path / "burner"
+    burner = tmp_path / "burner.py"
+    _write_sleeper(burner, burner_file, burn=0.45)
+    middle = tmp_path / "middle.py"
+    middle.write_text(f"""import os, subprocess, sys
+from pathlib import Path
+grandchild = subprocess.Popen([sys.executable, {str(burner)!r}], start_new_session=True)
+tmp = Path({str(worker_file)!r} + ".tmp")
+tmp.write_text(str(os.getpid()))
+tmp.replace(Path({str(worker_file)!r}))
+grandchild.wait()
+""")
     expired = tmp_path / "expired.py"
-    expired.write_text(f"""import sys, time
+    expired.write_text(f"""import subprocess, sys
 from pathlib import Path
 sys.path.insert(0, {str(ROOT / "tools" / "armada")!r})
 import child_groups, natives
 capture = natives.Capture(Path(sys.executable), {{}}, start=child_groups.start)
 assert capture.collector is not None and not capture.why, capture.why
-Path({str(tmp_path / "collector")!r}).write_text(str(capture.collector.pid))
-print("armed", flush=True)
-time.sleep(600)
+# Launch a 2-level chain of lifeline-free separate-session descendants (`expired -> middle -> burner`):
+# subreaper kills each generation via pinned direct-child PIDs and reaps all through ECHILD.
+worker = subprocess.Popen([sys.executable, {str(middle)!r}], start_new_session=True)
+tmp = Path({str(collector_file)!r} + ".tmp")
+tmp.write_text(str(capture.collector.pid))
+tmp.replace(Path({str(collector_file)!r}))
+worker.wait()
 """)
+    kill_rc, _, kill_timed_out, kill_cpu = shard_task.ran(
+        [sys.executable, str(killed_script)], cwd=str(tmp_path), env=dict(os.environ), seconds=30,
+    )
+    assert (kill_rc, kill_timed_out) == (-9, False) and kill_rc in (137, -9) and kill_cpu is not None
+
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         began = time.monotonic()
         done = pool.submit(shard_task.ran, [sys.executable, str(finished)], cwd=str(tmp_path),
                            env=dict(os.environ), seconds=60)
         stuck = pool.submit(shard_task.ran, [sys.executable, str(expired)], cwd=str(tmp_path),
-                            env=dict(os.environ), seconds=5)
+                            env=dict(os.environ), seconds=6)
+        collector = _published_pid(collector_file)
+        worker_stat = _published_pid(worker_file)
+        burner_stat = _published_pid(burner_file)
+        assert _live(collector) and _live(worker_stat) and _live(burner_stat)
         rc, output, timed_out, cpu = done.result()
-        assert (rc, timed_out) == (0, False) and "done" in output and cpu >= 0.2
-        rc, output, timed_out, _ = stuck.result()
-    assert (rc, timed_out) == (124, True) and "armed" in output
-    assert time.monotonic() - began < 5 + shard_task.DRAIN_SECONDS
-    collector = Path("/proc") / (tmp_path / "collector").read_text() / "stat"
-    assert _ends(collector), "the expired task's collector outlived it"
+        assert (rc, timed_out) == (0, False) and "done" in output and cpu is not None and cpu >= 0.2
+        rc, _, timed_out, expired_cpu = stuck.result()
+    assert (rc, timed_out) == (124, True)
+    assert expired_cpu is not None and expired_cpu >= 0.35, f"missed separate-session CPU: {expired_cpu}"
+    assert time.monotonic() - began < 6 + shard_task.DRAIN_SECONDS
+    assert _reaped(collector), "the expired task's collector was not reaped"
+    assert _reaped(worker_stat), "the expired task's separate-session worker was not reaped"
+    assert _reaped(burner_stat), "the expired task's separate-session grandchild was not reaped"
+
+
+def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(tmp_path):
+    """When the inner helper stalls (SIGSTOP before its inner timer fires) or dies externally (SIGKILL with
+    a live separate-session descendant), the outer per-task subreaper scope kills/adopts and reaps every
+    generation through ECHILD, reports `cpu_seconds=None`, and preserves `-9` on external SIGKILL."""
+    import concurrent.futures
+    import contextlib
+    import os
+    import signal
+
+    shard_task = load("shard_task", "tools/armada")
+    missing_rc, _, missing_timed_out, missing_cpu = shard_task.ran(
+        [str(tmp_path / "does-not-exist-binary")], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0,
+    )
+    assert missing_rc != 0 and not missing_timed_out and missing_cpu is None
+
+    for mode in ("stall", "sigkill"):
+        case_dir = tmp_path / mode
+        case_dir.mkdir()
+        helper_file = case_dir / "helper_pid"
+        payload_file = case_dir / "payload_pid"
+        worker_file = case_dir / "outer_worker_pid"
+        worker = case_dir / "outer_worker.py"
+        _write_sleeper(worker, worker_file)
+        stuck = case_dir / "outer_stuck.py"
+        stuck.write_text(f"""import os, subprocess, sys
+from pathlib import Path
+child = subprocess.Popen([sys.executable, {str(worker)!r}], start_new_session=True)
+for target, pid in (({str(payload_file)!r}, os.getpid()), ({str(helper_file)!r}, os.getppid())):
+    tmp = Path(target + ".tmp")
+    tmp.write_text(str(pid))
+    tmp.replace(Path(target))
+child.wait()
+""")
+        helper_stat: Path | None = None
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(
+                shard_task.ran, [sys.executable, str(stuck)], cwd=str(case_dir), env=dict(os.environ),
+                seconds=3.0 if mode == "stall" else 30.0, outer_grace=1.5,
+            )
+            try:
+                helper_stat = _published_pid(helper_file)
+                payload_stat = _published_pid(payload_file)
+                worker_stat = _published_pid(worker_file)
+                assert _live(helper_stat) and _live(payload_stat) and _live(worker_stat)
+                helper_pid = int(helper_stat.parent.name)
+                os.kill(helper_pid, signal.SIGSTOP if mode == "stall" else signal.SIGKILL)
+                rc, _, timed_out, cpu = fut.result()
+            finally:
+                if helper_stat is not None and _live(helper_stat):
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.kill(int(helper_stat.parent.name), signal.SIGCONT)
+                        os.kill(int(helper_stat.parent.name), signal.SIGKILL)
+        if mode == "stall":
+            assert (rc, timed_out, cpu) == (124, True, None)
+        else:
+            assert (rc, timed_out, cpu) == (-9, False, None)
+        assert _reaped(helper_stat), f"{mode}: inner helper was not reaped by outer scope"
+        assert _reaped(payload_stat), f"{mode}: payload survived outer scope cleanup"
+        assert _reaped(worker_stat), f"{mode}: separate-session worker survived outer scope cleanup"
