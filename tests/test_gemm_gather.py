@@ -831,7 +831,7 @@ def test_an_amperes_shifted_last_windows_issue_every_share_holding_their_groups_
     the shift and counted four (row 17903's review)."""
     bf16, depth, width = jnp.bfloat16, 64, 64
     counts = np.asarray([68, 56, 12], np.int32)
-    tile = tiling.Tiles(128, 64, 32, 3, 1, warpgroups=2, family="mma.sync")
+    tile = tiling.Tiles(128, 64, 64, 3, 1, warpgroups=2, family="mma.sync")
     shapes = (jax.ShapeDtypeStruct((136, depth), bf16), jax.ShapeDtypeStruct((3, depth, width), bf16))
     flops, _ = _stated_work(lambda x, w: gemm.gemm(x, w, counts, out_dtype=bf16), shapes, "sm80", tile)
     assert flops == 2 * 5 * 64 * depth * width, flops
