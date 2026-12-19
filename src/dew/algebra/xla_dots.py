@@ -30,7 +30,7 @@ def written(index: Index, held: set[int]) -> list[Written]:
     rounded them (`_narrowed_dot`), where the program lowers as rewritten (`LOWERED_AS_REWRITTEN`: a JVP
     past it gives each of its tangent's products the narrow type, rounding each before their sum where the
     program as written rounds their sum once). Each only where the value it absorbs has no other reader; the
-    sums' order within float32 changes (check 1, not bit for bit)."""
+    sums' order within float32 changes (check 1, not bit for bit). Each one's places join `held`."""
     from dew.algebra import setting
 
     reorders, narrows = not setting.accurate(), LOWERED_AS_REWRITTEN.get()
@@ -52,6 +52,7 @@ def written(index: Index, held: set[int]) -> list[Written]:
         inputs = tuple(var for var in equation.invars if isinstance(var, jcore.Var))
         if len(inputs) != len(equation.invars):
             continue
+        held.update(places)
         dots.append(Written(tuple(places), inputs, (made,), place, functools.partial(_dotted, params),
                             ("xla dot", index.structure(inputs, tuple(places), (made,)))))
     return dots

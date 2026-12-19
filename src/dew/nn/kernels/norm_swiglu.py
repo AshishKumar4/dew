@@ -1,50 +1,38 @@
-"""Row RMSNorm, its residual seam and its gated form, and elementwise SwiGLU,
-with hand-written reverse passes.
+"""Row RMSNorm, its residual seam and its gated form, and elementwise SwiGLU, with hand-written reverses.
 
-The kernels follow linkedin/Liger-Kernel's ops/rms_norm.py, ops/fused_add_rms_norm.py
-and ops/swiglu.py: save only a row's mean square, accumulate weight gradients
-per program, and recompute sigmoid from the two narrow SwiGLU inputs in
-reverse. The gated norm is Qwen3-Next's output norm (fla's FusedRMSNormGated
-computes the same function).
+The kernels follow linkedin/Liger-Kernel's ops/rms_norm.py, ops/fused_add_rms_norm.py and ops/swiglu.py: save
+only a row's mean square, accumulate weight gradients per program, and recompute sigmoid from the two narrow
+SwiGLU inputs in reverse. The gated norm is Qwen3-Next's output norm (fla's FusedRMSNormGated computes the
+same function).
 
-The norm alone lost to XLA's fusions in a Qwen3.5-0.8B full fine-tune (bf16,
-4 x 3072 rows, an A100): its reverse pass ran far below HBM
-bandwidth, the residual stream's gradient joined it in a separate pass that
-XLA had fused into its own reverse fusion, and a latency-bound third kernel
-summed the weight gradient. So the norm owns a pre-norm block's seam
-(`stream_rms_norm`): its forward reads the stream and the branch once and
-writes their sum beside the norm, and its reverse adds the stream's own
-cotangent to the norm's in the one pass. Each program keeps its
-weight-gradient sums in a register tile, elementwise, and XLA sums the
-programs' sums.
+The norm alone lost to XLA's fusions in a Qwen3.5-0.8B full fine-tune (bf16, 4 x 3072 rows, an A100): its
+reverse pass ran far below HBM bandwidth, the residual stream's gradient joined it in a separate pass that XLA
+had fused into its own reverse fusion, and a latency-bound third kernel summed the weight gradient. So the
+norm owns a pre-norm block's seam (`stream_rms_norm`): its forward reads the stream and the branch once and
+writes their sum beside the norm, and its reverse adds the stream's own cotangent to the norm's in the one
+pass. Each program keeps its weight-gradient sums in a register tile, elementwise, and XLA sums the programs'
+sums.
 
-At Qwen3.5-0.8B's shapes (4 x 3072 rows of 1024, bf16; the gated norm over 16
-heads of 128) the fused seam, gated norm and SwiGLU ran ahead of XLA's fusions
-of the same math on an A100 and an H100, level with torch's Inductor and Liger,
-the gated norm's reverse alone behind its bar (fla 0.5.2's FusedRMSNormGated).
+At Qwen3.5-0.8B's shapes (4 x 3072 rows of 1024, bf16; the gated norm over 16 heads of 128) the fused seam,
+gated norm and SwiGLU ran ahead of XLA's fusions of the same math on an A100 and an H100, level with torch's
+Inductor and Liger, the gated norm's reverse alone behind its bar (fla 0.5.2's FusedRMSNormGated).
 
-A packed projection's `[..., 2, H]` output takes SwiGLU's own launch
-(`packed_swiglu`), which reads both halves and writes their gradient where
-the projection put them, so a joined gate and up GEMM costs no copy.
+A packed projection's `[..., 2, H]` output takes SwiGLU's own launch (`packed_swiglu`), which reads both
+halves and writes their gradient where the projection put them, so a joined gate and up GEMM costs no copy.
 
-Dew's portable rounded_to also rounds cotangents. These fused VJPs instead
-use Liger's numerical contract: fp32 intermediate gradients and one cast at
-each gradient output, the stream's cotangent included. Forwards retain the
-model's cast sites, including cast-before-scale RMSNorm and SiLU rounded
-before the up product, and the seam's sum rounds as the block's own add does.
-RMSNorm's weight gradient reads that forward's rounded activation; SwiGLU's
-backward recomputes SiLU in fp32, as Liger does. At c53's [257,127] bf16
-shape, Liger's norm dx was 1.26e-3 RMS from float64 against the rounded VJP's
-1.78e-3; SwiGLU's gate gradient was 1.00e-3 against 1.45e-3 (A100).
+Dew's portable rounded_to also rounds cotangents. These fused VJPs instead use Liger's numerical contract:
+fp32 intermediate gradients and one cast at each gradient output, the stream's cotangent included. Forwards
+retain the model's cast sites, including cast-before-scale RMSNorm and SiLU rounded before the up product, and
+the seam's sum rounds as the block's own add does. RMSNorm's weight gradient reads that forward's rounded
+activation; SwiGLU's backward recomputes SiLU in fp32, as Liger does. At c53's [257,127] bf16 shape, Liger's
+norm dx was 1.26e-3 RMS from float64 against the rounded VJP's 1.78e-3; SwiGLU's gate gradient was 1.00e-3
+against 1.45e-3 (A100).
 
-The fp32 activation/input-gradient tests hold relative differences below
-1e-5. Every output and gradient keeps the project's 2x-XLA float64 budget.
-Weight-gradient accumulation is separately judged by the exact float64 sum
-of the identical rounded factors, within XLA's sum error plus one final
-rounding, at 24,576 rows too: each program's plain fp32 sums elementwise
-over its rows, the programs' sums met once. The bf16 tests compare
-outputs and every gradient against float64, not bitwise against XLA's
-differently rounded autodiff.
+The fp32 activation/input-gradient tests hold relative differences below 1e-5. Every output and gradient keeps
+the project's 2x-XLA float64 budget. Weight-gradient accumulation is separately judged by the exact float64
+sum of the identical rounded factors, within XLA's sum error plus one final rounding, at 24,576 rows too: each
+program's plain fp32 sums elementwise over its rows, the programs' sums met once. The bf16 tests compare
+outputs and every gradient against float64, not bitwise against XLA's differently rounded autodiff.
 """
 import dataclasses
 import functools
@@ -71,6 +59,7 @@ from ..precision import (
     EXACT_FLOAT32,
     activation_and_slope,
     at_least_fp32,
+    float32_dot_general,
     logistic_value,
     rms_weighted,
     rounded_to,
@@ -601,6 +590,12 @@ NORM: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_NORM, Kernel('xla', (), generic=
 """The norm selector: the fused kernel over rows a receipt measured (`NormCase.received`) where its
 requirements hold, else XLA's arithmetic."""
 
+WRITTEN: Op[NormCase] = Op(Choice.RMS_NORM, (FUSED_NORM, Kernel('xla', (), generic=True)),
+                           lambda case: 'pallas')
+"""A hyper-connection's written streams' selector (`formed_statistics`): its launch wherever the fused norm's
+requirements hold, a run's norms' choice (`rms_norm`) naming it alike: it writes the streams once, where XLA
+writes them and reads them back for their squares and the next site's map, whatever a norm's receipt."""
+
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
                branch=None, axes=None, epilogue=None, inject=None) -> str:
@@ -995,9 +990,10 @@ def _typed(backward, parameters: int = 0):
     stored dtype, a per-shard partial before its sum, so an input's cotangent waits on no cross-device sum, as
     a projection's per-shard reverse mode ties its own. Given a hook on the first operand's cotangent
     (`hooked`'s `hook` and `stored_as`, `_realized`), `backward` returns its fused outputs beside the
-    cotangents, passed on as they are."""
+    cotangents, passed on as they are; a `formed` first operand (`_realized`'s) it is handed alike."""
     def typed(saved, operands, cotangents, **hooked):
         made = backward(saved, operands, cotangents, **hooked)
+        hooked = {name: value for name, value in hooked.items() if name != "formed"}
         gradients, fused = (made[0], made[1]) if hooked else (made, None)
         # The first cotangent as its consumers read it: its own, or theirs where the launch stores only
         # theirs (a collapsed norm's).
@@ -1023,7 +1019,7 @@ def _typed(backward, parameters: int = 0):
     return typed
 
 
-def _realized(forward, backward, *, hooking: bool = False) -> Realization:
+def _realized(forward, backward, *, hooking: bool = False, forming: bool = False) -> Realization:
     """A fused kernel's launch as the binder takes it (`derivatives.Realization`): its value and what its
     reverse reads saved (`forward(*operands)`), its first-order reverse mode the kernel's own
     (`backward(saved, operands, cotangents)`, `_typed`'s: one cotangent an operand, None for a None operand)
@@ -1031,16 +1027,19 @@ def _realized(forward, backward, *, hooking: bool = False) -> Realization:
     meaning. Its value is its primal too, where no derivative is taken: the span declared with its statement
     (`derivatives.bound_span`) a reader takes for the meaning (`norm_stage`: a product's prologue). With
     `hooking`, its pullback hooked too (`Realization.hooked`): `backward` takes a hook on its first operand's
-    cotangent, whose consumers the algebra pass fuses into the reverse launch."""
-    def pulled(saved, operands, cotangents, live):
-        leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents), operands,
-                                                        strict=True) if operand is not None]
+    cotangent, whose consumers the algebra pass fuses into the reverse launch. With `forming`, its pullback
+    with its first operand formed in the launch (`Realization.formed`): `backward` takes `formed`, a `Hook`
+    making that operand's tiles from its sides, which the algebra pass fills with the program making it, the
+    operand itself handed as a zero never read."""
+    def pulled(saved, operands, cotangents, live, **formed):
+        leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents, **formed),
+                                                        operands, strict=True) if operand is not None]
         return tuple(leaves[index] for index in live)
 
-    def hooked(saved, operands, cotangents, live, *, hook, stored_as):
+    def hooked(saved, operands, cotangents, live, *, hook, stored_as, **formed):
         # The pullback with its first operand's cotangent's consumers fused (`_rms_backward_call`'s hook):
         # their outputs, then `pulled`'s other results, its first dropped (`Realization.hooked`).
-        gradients, fused = backward(saved, operands, cotangents, hook=hook, stored_as=stored_as)
+        gradients, fused = backward(saved, operands, cotangents, hook=hook, stored_as=stored_as, **formed)
         leaves = [gradient for gradient, operand in zip(gradients, operands, strict=True)
                   if operand is not None]
         return fused, tuple(leaves[index] for index in live if index)
@@ -1049,7 +1048,7 @@ def _realized(forward, backward, *, hooking: bool = False) -> Realization:
         return forward(*operands)[0]
 
     return Realization(value, launch=True, forward=forward, pulled=pulled, primal=value,
-                       hooked=hooked if hooking else None)
+                       hooked=hooked if hooking else None, formed=pulled if forming else None)
 
 
 class _Norm(NamedTuple):
@@ -1580,17 +1579,18 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
         outputs, mean_square = _collapsed_with_mean_square(streams, pre, scale, norm)
         return outputs, (mean_square,)
 
-    def backward(saved, operands, cotangents, **hooked):
+    def backward(saved, operands, cotangents, formed=None, **hooked):
+        # Its streams formed in the launch (`_realized`'s `forming`): the zero handed for them never read.
         (mean_square,) = saved
         streams, pre, scale = operands
         dread, dy = map(_cotangent, cotangents)
-        *gradients, fused = _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm,
-                                                     **hooked)
+        *gradients, fused = _collapsed_backward_call(None if formed is not None else streams, pre, scale,
+                                                     mean_square, dy, dread, norm, formed=formed, **hooked)
         return (tuple(gradients), fused) if hooked else tuple(gradients)
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
                            meaning=_Stored(portable, norm, 2, collapsed=True)),
-                 _realized(forward, _typed(backward, parameters=1), hooking=True))
+                 _realized(forward, _typed(backward, parameters=1), hooking=True, forming=True))
     return _per_shard(local, _parted_axes(axes), (streams, pre, scale), (False, False, True), 2, kept=1)
 
 
@@ -1601,42 +1601,65 @@ def _parted_axes(axes):
     return None if not axes else (*axes[:-1], None, axes[-1])
 
 
-@tuning.lowered_once(('row_block', 'warps', 'dtype', 'interpret', 'formed'))
-def _statistics_rows(*sides, row_block: int, warps: int, dtype, interpret: bool, formed) -> tuple:
-    """Streams formed from their `sides` (`formed`: a `formed_rows.Formed`, as its launch takes it) written
-    in `dtype` beside each row's fp32 sum of their squares, one row reduction (`rows.reduce_rows`): the
-    streams' tiles formed as each phase reads them, rounded to `dtype`, their squares summed in fp32 as the
-    rows' sum reads them and the rounded tiles written as the map forms them again, the sum each row's
-    statistic. Lowered once a configuration, as a norm's launch."""
+@tuning.lowered_once(('dtype', 'interpret', 'formed'))
+def _statistics_walk(sides: tuple, table, *, dtype, interpret: bool, formed) -> tuple:
+    """Streams formed from their laid `sides` (`formed`, a `formed_rows.Formed`) written in `dtype` beside
+    each row's fp32 sums of them as written: their squares' and, with `table` (`[mixes, parts * width]`),
+    each of its rows' dot with the row's streams flattened parts-major (`hyper_connections.stream_mixes`'):
+    one column walk (`rows.column_walk`), its table's tiles read once a program (`[rows]`, `[rows,
+    mixes]`)."""
     from dew.nn.kernels.templates import rows
 
     made = formed_rows.taken(formed)
-    out = jnp.dtype(dtype)
+    out, parts = jnp.dtype(dtype), made.parts
+    kinds = tuple(made.kinds[at] for at in made.order
+                  for _ in range(formed_rows.operands(made.kinds[at], parts)))
+    # Each laid operand a rowed one (a stream's parts side by side, a row's columns) or a row's scalars.
+    rowed = [at for at, kind in enumerate(kinds) if kind in ("rows", "tile")]
+    scalar = [at for at, kind in enumerate(kinds) if kind not in ("rows", "tile")]
+    width = sides[0].shape[1] // parts
+    mixes = 0 if table is None else table.shape[0]
+    # Row `k * parts + p` the table's row `k` at part `p`'s columns.
+    tables = () if table is None else (table.astype(jnp.float32).reshape(mixes * parts, width),)
 
-    def terms(streams, *, weight, statistic, mask):
-        del weight, statistic, mask
-        written = tuple(_round(each, out, interpret) for each in streams)
-        return functools.reduce(jnp.add, map(jnp.square, written)), written
+    def body(parts_read, values, table_tiles):
+        # The hook's tiles a launch's rank-2 ones (`formed_rows.whole`'s): a warpgroup walk's row `[1,
+        # columns]` and value `[1, 1]`, its made tiles its row again; the masked launch's as they are read.
+        lifted = parts_read[0][0].ndim == 1
+        reads: list = [None] * len(kinds)
+        for at, read in [*zip(rowed, parts_read, strict=True), *zip(scalar, values, strict=True)]:
+            tiles = tuple(each.reshape(1, -1) if lifted else each for each in read)
+            reads[at] = tiles if kinds[at] not in ("tile", "value") else tiles[0]
+        written = tuple(_round(each.reshape(-1) if lifted else each, out, interpret) for each in made(*reads))
+        # The written values summed in fp32, each exact there.
+        wide = tuple(each.astype(jnp.float32) for each in written)
 
-    def finish(written, total):
-        return (written,), total
+        def summands():
+            # Each made as the walk sums it: no mix's product held beside the others'.
+            yield functools.reduce(jnp.add, map(jnp.square, wide))
+            for k in range(mixes):
+                yield functools.reduce(jnp.add, (table_tiles[0][k * parts + p] * tile
+                                                 for p, tile in enumerate(wide)))
 
-    streams, squares = rows.reduce_rows(sides, terms, finish, name="formed_statistics",
-                                        dtypes=(rows.Parted(out),), interpret=interpret, row_block=row_block,
-                                        warps=warps, parts=made.parts, parted=made.roles,
-                                        formed=(formed, len(sides)))
-    return streams, squares
+        return ((written,), summands(), ())
 
-
-def _formed_width(ba) -> int:
-    """A formed launch's stream width: its first side's, a stream's parts side by side (`Formed.order`)."""
-    return ba.arguments['sides'][0].shape[1] // formed_rows.taken(ba.arguments['formed']).parts
+    walk = rows.ColumnWalk(rowed=tuple(parts if kinds[at] == "rows" else 1 for at in rowed),
+                           scalars=tuple(1 if kinds[at] == "value" else parts for at in scalar),
+                           tables=(mixes * parts,) if mixes else (), outputs=((parts, out),), sums=1 + mixes,
+                           accumulated=())
+    (streams,), sums, _ = rows.column_walk(tuple(sides[at] for at in rowed),
+                                           tuple(sides[at].reshape(sides[at].shape[0], -1) for at in scalar),
+                                           tables, body, walk, width=width, name="formed_statistics",
+                                           interpret=interpret)
+    assert sums is not None  # a walk of its squares at least
+    summed = jnp.sum(sums, axis=1)
+    return streams, summed[:, 0], summed[:, 1:] if mixes else None
 
 
 @dataclasses.dataclass(frozen=True)
 class FormedStatistics(_Relieved):
-    """A hyper-connection's written streams and each row's sum of their squares (`_statistics_rows`), its
-    programs a norm forward's rows (`RowsConfig`)."""
+    """A hyper-connection's written streams and each row's sums of them (`_statistics_walk`): one column
+    walk, its tile and programs its own (`rows.column_walk`), its one config the heuristic, read by none."""
 
     config_cls: ClassVar[type[RowsConfig]] = RowsConfig
 
@@ -1648,68 +1671,82 @@ class FormedStatistics(_Relieved):
         del name
         return formed_rows.traced(value)
 
-    def _fwd(self, sides: tuple, *, dtype: str, interpret: bool, config: RowsConfig, formed,
+    def _fwd(self, sides: tuple, table, *, dtype: str, interpret: bool, config: RowsConfig, formed,
              return_residuals: bool = False):
-        return _statistics_rows(*sides, row_block=config.rows, warps=config.warps, dtype=dtype,
-                                interpret=interpret, formed=formed), None
+        del config
+        return _statistics_walk(sides, table, dtype=dtype, interpret=interpret, formed=formed), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
-        return RowsConfig(_row_block(_formed_width(ba)), 4)
+        width = ba.arguments['sides'][0].shape[1] // formed_rows.taken(ba.arguments['formed']).parts
+        return RowsConfig(_row_block(width), 4)
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
-        return _rows_variants(ba.heuristics_config, _formed_width(ba))
+        return (ba.heuristics_config,)
 
 
 _FORMED_STATISTICS = FormedStatistics()
 
 
-def _written_statistics(formed: Hook, at: int, out, *, kernel: str, interpret: bool) -> tuple:
-    """`formed_statistics` of the streams its side `at` holds (`formed_rows.anchor`), on whichever tokens it
-    is given (a shard's, or every token where XLA's program runs over a mesh as it is): its launch
-    (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same where `kernel` is
-    'xla' (the streams formed whole, rounded, their squares summed in fp32)."""
+def _written_statistics(formed: Hook, at: int, table, out, *, kernel: str, interpret: bool) -> tuple:
+    """`formed_statistics` of the streams its side `at` holds (`formed_rows.anchor`), on the tokens it is
+    given (a shard's, or every token where XLA's program runs over the mesh as it is): its launch
+    (`_FORMED_STATISTICS`, interpreted where `interpret`), or XLA's program of the same, `kernel` 'xla'."""
     out = jnp.dtype(out)
     if kernel == 'xla':
-        # The sides read on their own axes (`formed_rows.whole`): a mesh may split the streams' features,
-        # which a launch's operands merge with their parts (row 17621). The squares summed over each token's
-        # parts where they are whole, the streams' parts split again after (row 17727).
+        # The sides read on their own axes (`formed_rows.whole`: no split features merged with their parts nor
+        # split tokens flattened, row 17621); the squares summed where each token's parts are whole (17727).
         streams = formed_rows.whole(formed, _refused("formed_side")).astype(out)
-        squares = jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(-2, -1))
-        return formed_rows.parts_placed(streams, formed.sides[at]), squares
-    *lead, parts, width = formed.sides[at].value.shape
-    made, laid = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
-    streams, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
-    return streams.reshape(*lead, parts, width), squares.reshape(lead)
+        wide = streams.astype(jnp.float32)
+        squares = jnp.sum(jnp.square(wide), axis=(-2, -1))
+        placed = formed_rows.parts_placed(streams, formed.sides[at])
+        if table is None:
+            return placed, squares
+        # The map's product as the next site's mapping takes it (`hyper_connections.stream_mixes`).
+        mixes, parts, width = table.shape[0], *streams.shape[-2:]
+        sums = float32_dot_general(wide, table.astype(jnp.float32).reshape(mixes, parts, width),
+                                   (((wide.ndim - 2, wide.ndim - 1), (1, 2)), ((), ())))
+        return placed, squares, sums
+    *rows, parts, width = formed.sides[at].value.shape
+    lead = tuple(rows)
+    made, laid = formed_rows.formed_sides(formed, lead, parts, _refused("formed_side"))
+    streams, squares, sums = _FORMED_STATISTICS(laid, table, dtype=out.name, formed=made, interpret=interpret)
+    written = (streams.reshape(*lead, parts, width), squares.reshape(lead))
+    if sums is None:
+        return written
+    return (*written, sums.reshape(*lead, table.shape[0]))
 
 
-def formed_statistics(formed: Hook, *, dtype, axes=None, implementation: str = 'auto'):
+def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementation: str = 'auto'):
     """A hyper-connection's written streams and each token's fp32 sum of their squares: `(streams, squares)`,
     the streams `[..., parts, width]` formed by `formed` (a `Hook`, `fn(*reads)` the streams' `parts` tiles,
     as the program forming them rounds each, from its sides' reads, each side's kind by its axes,
-    `formed_rows.KINDS`: the streams it mixes `[..., parts, width]`, a mix's weights a pair of parts a token,
-    the write's a value a part, its branch a token's columns) rounded to `dtype` and written once, and
-    `squares` `[...]` their sum of squares, each value rounded first (`hyper_connections.stream_mixes`'):
-    one launch where the norm's selector takes the streams' rows (`NORM`; `implementation` as a norm's), the
-    streams neither formed by a mix product and an add apart nor read back for their statistics, else XLA's
-    program of the same. `axes`, the streams' features' logical axes, a mesh's split of the tokens run a
-    shard each (`_per_shard`), XLA's program over the mesh as it is. Forward alone: the algebra pass's form
-    of a differentiated step's write."""
+    `formed_rows.KINDS`) rounded to `dtype` and written once, `squares` `[...]` their sum of squares, each
+    value rounded first (`hyper_connections.stream_mixes`'); with `table` (`[mixes, parts * width]`, the next
+    site's map) `(streams, squares, sums)`, `sums` `[..., mixes]` each token's fp32 written streams flattened
+    parts-major against each of its rows, unscaled. One launch where its selector takes the streams' rows
+    (`WRITTEN`; `implementation` as a norm's), else XLA's program of the same. `axes`, the streams'
+    features' logical axes: a mesh's split of the tokens runs a shard each (`_per_shard`), the table whole on
+    each, XLA's program over the mesh as it is. Forward alone: the algebra pass's form of a step's write."""
     at, out = formed_rows.anchor(formed, ValueError), jnp.dtype(dtype)
     # The norm's case of the streams' rows as the launch lays them: the streams it mixes, their shape.
-    kernel = _selected(NORM, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)), implementation)
+    kernel = _selected(WRITTEN, norm_case(formed.sides[at].value, None, out, _parted_axes(axes)),
+                       implementation)
     if kernel == 'xla':
         # XLA's program partitions itself, whatever places the tokens: no map of whole rows (`_per_shard`),
         # which a mesh's split of no stated axes leaves none of.
-        return _written_statistics(formed, at, out, kernel=kernel, interpret=False)
+        return _written_statistics(formed, at, table, out, kernel=kernel, interpret=False)
     order = formed_rows.ordered(at, len(formed.sides))
+    count = len(order)
 
     def local(*values):
-        given = dict(zip(order, values, strict=True))
+        given = dict(zip(order, values[:count], strict=True))
         hook = Hook(formed.fn, tuple(Side(given[each], side.axes) for each, side in enumerate(formed.sides)))
-        return _written_statistics(hook, at, out, kernel=kernel, interpret=not generation.cuda_at_least(8, 0))
+        return _written_statistics(hook, at, values[count] if table is not None else None, out, kernel=kernel,
+                                   interpret=not generation.cuda_at_least(8, 0))
 
-    values = tuple(formed.sides[each].value for each in order)
-    return _per_shard(local, _parted_axes(axes), values, (False,) * len(values), 2, kept=(2, 0))
+    values = (*(formed.sides[each].value for each in order), *(() if table is None else (table,)))
+    return _per_shard(local, _parted_axes(axes), values, (False,) * count + (True,) * (table is not None), 2,
+                      kept=(2, 0) if table is None else (2, 0, 1))
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
