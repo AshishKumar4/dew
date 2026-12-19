@@ -1,7 +1,7 @@
-"""Pinned Git-tree capability reader shared by train CI (`dew-ops` agent) and GitHub Actions shards (row 17995).
+"""Pinned Git-tree capability reader shared by train CI (`dew-ops`) and GitHub Actions shards (row 17995).
 
 Reads `tools/armada/capabilities.json` strictly as a regular blob from a pinned commit via `git ls-tree` and
-`git cat-file` without ever opening candidate-controlled checkout paths or following symlinks outside the repo.
+`git cat-file` without opening candidate-controlled checkout paths or following symlinks outside the repo.
 Standard library only so both Dew workflows and `dew-ops` supervisors can load this module directly by path.
 """
 
