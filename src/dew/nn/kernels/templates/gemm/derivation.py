@@ -383,9 +383,13 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     # holds (`_turned`).
     scaled_pair = family.pairs_product and jnp.dtype(dtype) in family.block_formats
     narrower = family.staged_column_unit(dtype) if staged or scaled_pair or odd else swizzled
+    # An odd width's narrower widths those wider than its widest swizzle's (a 320-column call's 160 beside
+    # 64; a 64-column call's none), but on a family whose tiles hold one swizzle's width at most (its products
+    # read registers), every one.
+    floor = 0 if staged or scaled_pair or family.operands_in_registers else max(columns, default=0)
     if narrower < swizzled:
         columns = sorted({*columns, *(block_n for block_n in range(widest - widest % narrower, 0, -narrower)
-                                      if width % block_n == 0)}, reverse=True)
+                                      if width % block_n == 0 and block_n > floor)}, reverse=True)
     return [block_n for block_n in columns if block_n % unit_of_call == 0]
 
 
