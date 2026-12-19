@@ -1046,10 +1046,10 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
 
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
-    if group_sizes is not None:  # a bank its groups share one group of the routed rows (row 17892)
+    if group_sizes is not None:  # a layer or bank its groups share one group of the routed rows (row 17892)
+        matrix, _, layer = layer_matrices(matrix, None, group_sizes, layer)
         group_sizes = product_sizes(group_sizes, grouped_shape(matrix.shape)[0], stacked=layer is not None)
-    # The packed launch reads a plain table: a `Gather`'s rows formed in XLA.
-    gather = None if gather is None else gather_rows(gather)
+    gather = None if gather is None else gather_rows(gather)  # a plain table: a `Gather`'s rows formed in XLA
     matrix.admitted()
     bank = matrix if layer is None else matrix.layer(layer)
     # Held as given, frozen and grouped where read (`_packed_launch`, `_layer_decoded`; row 14220).
@@ -1062,7 +1062,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     launch = grouped_quantized.MosaicPackedGmm()
     count = rows.shape[0] if gather is None else gather.shape[0]
     sizes = jnp.asarray([count], jnp.int32) if group_sizes is None else group_sizes.astype(jnp.int32)
-    first = None if layer is None else jnp.asarray(layer, jnp.int32) * sizes.shape[0]
+    first = None if layer is None else jnp.asarray(layer, jnp.int32) * matrix.shape[1]
     # The launch's matrix: the bank grouped as it lies, its words' whole depth (`NvFp4`, each factor deferred
     # to the epilogue).
     unit = jax.ShapeDtypeStruct(grouped_shape(words.shape)[:1], jnp.float32)

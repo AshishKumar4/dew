@@ -457,13 +457,18 @@ def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_as_exact_as_apa
                         seeds=8, truth_fn=with_gradients(truth))
 
 
-@pytest.mark.parametrize(("kernel", "gathered"), [("packed", False), ("packed", True), ("xla", True)])
-def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel, gathered):
+@pytest.mark.parametrize(("kernel", "gathered", "shared"), [
+    ("packed", False, False), ("packed", True, False), ("xla", True, False), ("packed", False, True),
+    ("xla", False, True)])
+def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel, gathered, shared):
     """`gemm.nvfp4_product` on a scanned packed load's stack (row 4861): `mosaic_gpu.gmm`'s `first` reading
-    the layer's experts in place, else decoded; `gathered`: a scanned MoE layer's gather (row 5391)."""
-    banks = [nvfp4_bank(20 + 4 * layer, 4, 256, 128)[0] for layer in range(3)]
+    the layer's experts in place, else decoded; `gathered`: a scanned MoE layer's gather (row 5391);
+    `shared`: a layer of one matrix its two groups share, 96 of its 128 rows routed, that layer's matrix's
+    call (row 17892: the packed launch read the next layer's matrix for its second group, XLA's product was
+    handed two groups of its one), its unrouted rows none of it."""
+    banks = [nvfp4_bank(20 + 4 * layer, 1 if shared else 4, 256, 128)[0] for layer in range(3)]
     stack = jax.tree.map(lambda *fields: jnp.stack(fields), *banks)
-    sizes = jnp.asarray([40, 0, 56, 24], jnp.int32)
+    sizes = jnp.asarray([40, 56] if shared else [40, 0, 56, 24], jnp.int32)
     rows, cotangent = _ints(21, 128, 256), _ints(22, 128, 128)
     table = jnp.asarray(np.random.default_rng(23).integers(0, 100, 128), jnp.int32) if gathered else None
 
@@ -481,6 +486,8 @@ def test_a_stack_of_nvfp4_banks_is_read_at_its_layer_as_that_layers_bank(kernel,
             got, want = stacked(jnp.asarray(layer)), alone(bank)
             for got_leaf, want_leaf in zip(got, want, strict=True):
                 assert np.asarray(got_leaf).tobytes() == np.asarray(want_leaf).tobytes(), layer
+            if shared:
+                assert np.any(np.asarray(got[0])[:96]) and not np.any(np.asarray(got[0])[96:]), layer
     assert {route.kernel for route in routes if route.choice == "nvfp4"} == {kernel}, routes
 
 

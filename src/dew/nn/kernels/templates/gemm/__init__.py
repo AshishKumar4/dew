@@ -279,10 +279,11 @@ def product_sizes(group_sizes: jax.Array | np.ndarray, matrices: int, *, stacked
 
 def layer_matrices(rhs, paired, group_sizes, layer) -> tuple:
     """A grouped call's matrix and its pair's as its launches read them, and its stack's `layer` left: a
-    stack's layer (`gemm.gemm`'s `[layers, matrices, depth, width]` at `layer`) of one matrix its groups all
-    share (`shares_matrix`) that matrix's call (a slice of one matrix, its gradient the stack's at the layer,
-    zero at every other), no layer left, so every launch, price and pullback reads its geometry from its
-    operand, none a next layer's matrix for its next group; every other call as it is. Refused where a
+    stack's layer (`gemm.gemm`'s `[layers, matrices, depth, width]` at `layer`, a packed stack's each leaf's
+    alike: `nvfp4_product`'s) of one matrix its groups all share (`shares_matrix`) that matrix's call (a
+    slice of one matrix, its gradient the stack's at the layer, zero at every other), no layer left, so
+    every launch, price and pullback reads its geometry from its operand, none a next layer's matrix for its
+    next group (row 17892); every other call as it is. Refused where a
     stack's layer holds fewer matrices than its groups (they read its first, one each, the rest unread) or a
     bank's are not one a group, and are not one matrix its groups share, as XLA's product is."""
     if group_sizes is None:
@@ -293,8 +294,9 @@ def layer_matrices(rhs, paired, group_sizes, layer) -> tuple:
                          f"{held}")
     if layer is None or not shares_matrix(held, groups):
         return rhs, paired, layer
-    layers = (None if matrix is None else lax.dynamic_index_in_dim(matrix, layer, 0, keepdims=False)
-              for matrix in (rhs, paired))
+    layers = (None if matrix is None else jax.tree.map(
+        lambda leaf: lax.dynamic_index_in_dim(leaf, layer, 0, keepdims=False), matrix)
+        for matrix in (rhs, paired))
     return (*layers, None)
 
 
