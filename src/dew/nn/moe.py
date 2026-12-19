@@ -1250,11 +1250,13 @@ def rows_wire(first: jax.Array | Layered | formats.NvFp4, compute: Dtype, rows: 
     """The recipe (`WIRES`) whose quantization of an expert layer's rows its first projections read them
     through, which an exchange moves them as (`expert_dispatch`'s `wire`): the run's low-precision recipe
     where it takes experts of `first`'s widths (`_recipe_takes_experts`, never a packed bank's) and
-    quantizes each row on its own, the rows of the compute dtype the projections read them in; None
-    elsewhere, the rows moved as they are."""
+    quantizes each row on its own, for floating rows rounded to the floating compute dtype on the sender
+    before encoding (`_rounds`); None elsewhere, the rows moved as they are."""
     held = recipe_role()
     stack = first.stack if isinstance(first, Layered) else first
-    if (held is None or held[0].recipe not in WIRES or jnp.dtype(rows) != jnp.dtype(compute)
+    if (held is None or held[0].recipe not in WIRES
+            or not jnp.issubdtype(jnp.dtype(rows), jnp.floating)
+            or not jnp.issubdtype(jnp.dtype(compute), jnp.floating)
             or not _recipe_takes_experts(stack)):
         return None
     return held[0].recipe
@@ -1372,8 +1374,8 @@ def expert_dispatch[Parameters](
         input_weights: jax.Array | None = None, initializing: bool = False,
         capacity_factor: float | None = None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
-        sizes: jax.Array | None = None, combined: bool = False,
-        initial: jax.Array | None = None, wire: str | None = None) -> Projected:
+        sizes: jax.Array | None = None, combined: bool = False, initial: jax.Array | None = None,
+        wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
     """Run every routed token through its expert, and return the slots in
     token order, or with `combined` each token's slots weighed by `input_weights` and summed, after its
     `initial` row (`[..., width]`, a mixture's shared experts' output) where given: the sum's first term,
@@ -1430,12 +1432,9 @@ def expert_dispatch[Parameters](
     capacity's dropped slots, an exchange's padding and its shards' counts, rows split over the devices),
     it counts its own, as without them.
 
-    `wire`, a low-precision recipe (`WIRES`) whose quantization of each row `project` reads the rows through
-    first (`rows_wire`), derived automatically at dispatch for eligible banks when `wire is None` inside a
-    draw (`inference_exchanges`): an exchange moves the rows as that quantization's codes and scales, about
-    half a bf16 row's bytes, and the shard's projection reads them decoded, exactly as it would have read
-    them (`Wired`); one differentiated in its rows moves them as they are. None moves them as they are.
-    """
+    `wire`, a low-precision recipe (`WIRES`, `rows_wire`) derived automatically in draws when None: exchanges
+    move rows as quantized codes and scales (`Wired`, sender-rounded to `wire_dtype` when stated) and decode
+    them in the projection; differentiated calls and `wire=None` elsewhere move raw rows."""
     if wire is not None and wire not in WIRES:
         raise ValueError(f"an exchange's wire is a recipe of {WIRES}, whose quantization of a row is its "
                          f"own, got {wire!r}")
@@ -1458,8 +1457,9 @@ def expert_dispatch[Parameters](
     if (wire is None and dispatch == 'exchange' and not initializing and bool(_cache.EXPERT_WIRE.value)
             and parameter_axes and expert_bank(parameter_axes[0])
             and isinstance(parameters, tuple) and parameters
-            and isinstance(parameters[0], (jax.Array, Layered, formats.NvFp4))):
-        wire = rows_wire(parameters[0], output_dtype, x.dtype)
+            and isinstance(parameters[0], (jax.Array, Layered, formats.NvFp4))
+            and (wire_dtype is not None or jnp.dtype(x.dtype) == jnp.dtype(output_dtype))):
+        wire = rows_wire(parameters[0], output_dtype if wire_dtype is None else wire_dtype, x.dtype)
     capacity = None
     # A dispatch of no slot queues none (`capacity_positions` reads a sequence's slots).
     if capacity_factor is not None and indices.size:
@@ -1477,7 +1477,8 @@ def expert_dispatch[Parameters](
     run = functools.partial(
         _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts,
         dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
-        capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire)
+        capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire,
+        wire_dtype=wire_dtype)
     if mesh.shape.get(STAGE_AXIS, 1) > 1:
         # A pipeline's stages trace the dispatch inside their own manual
         # axes, which a jvp rule traced outside them cannot hold.
@@ -1584,7 +1585,7 @@ def _dispatched[Parameters](
         num_experts: int, dispatch: str, output_dtype: Dtype, initializing: bool,
         capacity: int | None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
-        combined: bool = False, wire: str | None = None) -> Projected:
+        combined: bool = False, wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
     """`expert_dispatch` past its checks, over the parameters it is given, `indices` the slots or the slots
     and their counts (`expert_dispatch`'s `sizes`), which a dispatch sorting them where they are reads
     alone; `combined`, its `input_weights` the slots' output weights and `initial` its sums' first term;
@@ -1643,7 +1644,7 @@ def _dispatched[Parameters](
         # summed there (`_exchange_combined`); any other's slots each sent (`_exchange_shard`).
         inner = functools.partial(_exchange_combined if combined else _exchange_shard, project,
                                   num_experts=num_experts, shards=shards, output_dtype=output_dtype,
-                                  capacity=capacity, wire=wire)
+                                  capacity=capacity, wire=wire, wire_dtype=wire_dtype)
     else:
         inner = functools.partial(_sorted_locally, project, num_experts=num_experts,
                                   gathered_project=gathered_project, combined=combined,
@@ -1813,7 +1814,8 @@ def _exchange_shard[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array, parameters: Parameters,
         input_weights: jax.Array | None, *, num_experts: int, shards: int,
-        output_dtype: Dtype, capacity: int | None, wire: str | None = None) -> Projected:
+        output_dtype: Dtype, capacity: int | None, wire: str | None = None,
+        wire_dtype: Dtype | None = None) -> Projected:
     """Run one device's share of `expert_dispatch`'s exchange, inside its
     shard_map, its projections' largest magnitudes the largest over its rounds.
 
@@ -1875,26 +1877,31 @@ def _exchange_shard[Parameters](
         return computed.astype(output_dtype), observed
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
-                                 slots=slots, landing_rows=shards * share, updates=updates, wire=wire)
+                                 slots=slots, landing_rows=shards * share, updates=updates, wire=wire,
+                                 wire_dtype=wire_dtype)
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
 def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
             rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int, updates: int | None,
-            wire: str | None) -> Projected:
+            wire: str | None, wire_dtype: Dtype | None) -> Projected:
     """An exchange's rounds (`_exchange_shard`, `_exchange_combined`), its `slots` rows sent from `routed()`
-    (every slot's row, in the order the exchange sends them; under a `wire`, as its recipe's quantization of
-    them, `Wired`): each round's runs from its start (`runs_of(start)`, the runs it sends and receives and
-    what its projection reads of them), its rows landing in `landing_rows` rows and projected there
-    (`projected(rows, parameters, runs)`, its rows and their largest magnitudes), the parameters read wide
-    (`_read_wide`); a round `share` rows a pair of devices, as many as the most rows a pair holds (`most`: a
-    device's every slot to one shard, or what a capacity lets it keep) may take, each past the first taken
-    where the routing needs it (`rounds`, every device's alike, from the gathered table). Each round's rows go
-    back over its runs into the rounds' total (`_exchanged`, into rows no other round writes), and their
-    largest magnitudes are kept. The rounds past the first run as one bound loop (`overflow_rounds`)."""
+    (every slot's row, in the order the exchange sends them; under a `wire`, rounded to `wire_dtype` when
+    stated before encoding as its recipe's quantization, `Wired`, matching the first projection's compute
+    cast while keeping `send` in its original dtype for differentiated transport and leaving explicit wires
+    with `wire_dtype=None` unrounded): each round's runs from its start (`runs_of(start)`, the runs it sends
+    and receives and what its projection reads of them), its rows landing in `landing_rows` rows and
+    projected there (`projected(rows, parameters, runs)`, its rows and their largest magnitudes), the
+    parameters read wide (`_read_wide`); a round `share` rows a pair of devices, as many as the most rows a
+    pair holds (`most`: a device's every slot to one shard, or what a capacity lets it keep) may take, each
+    past the first taken where the routing needs it (`rounds`, every device's alike, from the gathered
+    table). Each round's rows go back over its runs into the rounds' total (`_exchanged`, into rows no other
+    round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
+    (`overflow_rounds`)."""
     send = routed()
-    wired = None if wire is None else wired_rows(wire, send)
+    wired = None if wire is None else wired_rows(
+        wire, send if wire_dtype is None else send.astype(wire_dtype))
     leaves, wide, read = _read_wide(parameters)
     sent, received, held_runs = runs_of(0)
     arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
@@ -1917,7 +1924,7 @@ def _exchange_combined[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array, parameters: Parameters, input_weights: jax.Array,
         initial: jax.Array | None = None, *, num_experts: int, shards: int, output_dtype: Dtype,
-        capacity: int | None, wire: str | None = None) -> Projected:
+        capacity: int | None, wire: str | None = None, wire_dtype: Dtype | None = None) -> Projected:
     """Run one device's share of a combined exchange (`expert_dispatch`'s `combined`), inside its shard_map:
     each token's row sent once to each shard holding any of its experts (a pair,
     `expert_exchange._token_pairs`), not once a slot, in a `ragged_all_to_all`; each shard projects every slot
@@ -2015,7 +2022,8 @@ def _exchange_combined[Parameters](
         return sums.astype(output_dtype), observed
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
-                                 slots=slots, landing_rows=landing, updates=moves, wire=wire)
+                                 slots=slots, landing_rows=landing, updates=moves, wire=wire,
+                                 wire_dtype=wire_dtype)
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,
                                 None if initial is None else initial.reshape(count, -1))
@@ -2231,7 +2239,7 @@ class ExpertMLP(nn.Module):
             project, x, indices, (*kernels, *scales), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
-            sizes=sizes, combined=not self.scale_inputs, initial=joined)
+            sizes=sizes, combined=not self.scale_inputs, initial=joined, wire_dtype=compute)
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]
