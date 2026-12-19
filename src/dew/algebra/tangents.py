@@ -287,11 +287,21 @@ def derived_rule(primal: Callable, name: str | Callable[..., str], *, layout: st
             if not any(_narrow(operand) for operand in primals):
                 return value, tangent(named, layout, primals, directions, value, axes=reduced, chosen=chosen)
             # A narrower float's tangent worked in float32, its value the primal's there (its narrow value,
-            # rounded, is no float32 value a form reads), rounded once to the value's dtype.
-            wide, along = (tuple(map(_widened, operands)) for operands in (primals, directions))
-            worked = primal(*fixed, *wide)
-            found = tangent(named, layout, wide, along, worked, axes=reduced, chosen=chosen)
-            return value, jax.tree.map(lambda leaf, of: leaf.astype(of.dtype), found, value)
+            # rounded, is no float32 value a form reads), rounded once to the value's dtype. Recompute
+            # elementwise widened slopes on the backward side rather than saving an fp32 slope residual
+            # across forward->backward when the narrower primal is half its size (or already saved).
+            dtypes = jax.tree.map(lambda leaf: leaf.dtype, value)
+
+            def narrow_tangent(ps, ds):
+                wide, along = (tuple(map(_widened, operands)) for operands in (ps, ds))
+                worked = primal(*fixed, *wide)
+                found = tangent(named, layout, wide, along, worked, axes=reduced, chosen=chosen)
+                return jax.tree.map(lambda leaf, dtype: leaf.astype(dtype), found, dtypes)
+
+            if layout == "elementwise":
+                return value, jax.checkpoint(
+                    narrow_tangent, policy=jax.checkpoint_policies.nothing_saveable)(primals, directions)
+            return value, narrow_tangent(primals, directions)
 
     return rule
 

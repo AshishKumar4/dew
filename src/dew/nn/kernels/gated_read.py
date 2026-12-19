@@ -32,6 +32,11 @@ RUNS = 16
 streams 16 columns a run), sixteen a thread of its four warps."""
 
 
+def native_supported() -> bool:
+    """Whether the active target supports `read_reverse`'s native GPU Triton launch."""
+    return generation.backend() == "gpu" and generation.triton_runs()
+
+
 def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: jax.Array | None = None, *,
                  axes=None, interpret: bool | None = None) -> tuple[jax.Array, jax.Array]:
     """`(d_up, d_streams)`, the cotangents of `_gated_read(ways, up, streams)`'s operands given its read's
@@ -54,7 +59,7 @@ def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: ja
         raise ValueError(f"a gated read's reverse takes the up product [..., ways * width], its streams "
                          f"[..., ways, width] and the read's cotangent [..., width] of one rows, not "
                          f"{up.shape}, {streams.shape}, {d_read.shape}")
-    walked = interpret is not None or generation.backend() == "gpu"
+    walked = interpret is not None or native_supported()
     if walked and automatic_axes():
         found = _per_shard(up, streams, d_read, other, axes=axes, interpret=bool(interpret))
     else:
