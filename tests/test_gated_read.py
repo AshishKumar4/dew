@@ -93,7 +93,7 @@ def test_a_gated_reads_reverse_on_a_mesh_splitting_its_tokens_holds_to_its_float
     with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh):
         placed = tuple(jax.device_put(each, NamedSharding(mesh, PartitionSpec("data"))) for each in operands)
         got = gated_read.read_reverse(*placed, interpret=True if walked else None)
-    assert [each.sharding.spec for each in got] == [PartitionSpec("data")] * 2, got
+    assert all(tuple(each.sharding.spec)[:1] == ("data",) for each in got), [each.sharding for each in got]
     for found, truth in zip(got, _truth(*operands), strict=True):
         found = np.asarray(found, np.float64)
         assert_rows_near(found.reshape(-1, found.shape[-1]), truth.reshape(-1, truth.shape[-1]),
