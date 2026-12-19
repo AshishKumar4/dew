@@ -66,11 +66,11 @@ def compared(result, reference, truth, step: int) -> list[float]:
 
 def main() -> None:
     rank, coordinator, output = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-    jax.distributed.initialize(coordinator_address=coordinator, num_processes=2,
-                               process_id=rank, local_device_ids=[0], initialization_timeout=30)
     from moe_exchange_worker import held_within
     from moe_support import reference_case, training_shardings, training_step
+    from process_support import join_pool
 
+    join_pool(rank, 2, coordinator, output)
     try:
         mesh = MeshSpec(expert=2).build()
         tokens, replicated = NamedSharding(mesh, P('expert')), NamedSharding(mesh, P())

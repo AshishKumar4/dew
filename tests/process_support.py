@@ -852,6 +852,21 @@ def marking_progress(out: Path) -> None:
     jax.monitoring.register_event_duration_secs_listener(marked)
 
 
+def join_pool(rank: int, processes: int, coordinator: str, output: Path, *,
+              initialization_timeout: int = 30) -> None:
+    """Join a multi-process CPU test pool and mark JAX progress milestones on `output` so `pool_reports`
+    only aborts genuinely stalled ranks and never kills a slow working rank mid-compile."""
+    if processes > 1:
+        import jax
+
+        jax.distributed.initialize(
+            coordinator_address=coordinator, num_processes=processes,
+            process_id=rank, local_device_ids=[0], initialization_timeout=initialization_timeout,
+        )
+    marking_progress(output)
+    progress_of(output).touch()
+
+
 class Waited:
     """A pool's ranks waited on for one request, each by a deadline of its own, `timeout` seconds from the
     request or from its own last milestone (`progress_of` its `outs`), so a rank stalled fails the pool
