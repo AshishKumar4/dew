@@ -464,3 +464,41 @@ def _check_narrow_dw_lowerings() -> None:
             )
         assert any(r.choice == "grouped_matmul" and r.kernel == "mosaic" for r in sided_routes), (
             list(sided_routes))
+
+        # A legal side-free `ColumnLocal(unit=512, rows_local=True)` epilogue at (4, 8192) BF16 must not be
+        # traced on a 256-column dummy tile during receipt matching (row 18012).
+        from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+        def unit512_hook(acc):
+            assert acc.shape[-1] % 512 == 0, acc.shape
+            return (acc.reshape(acc.shape[0], -1, 512) * 0.5).reshape(acc.shape).astype(bf16)
+
+        def unit512_dw(dy, x):
+            return gemm.gemm_t(
+                dy, x, None, out_dtype=bf16,
+                epilogue=Hook(ColumnLocal(unit512_hook, unit=512, rows_local=True), ()))
+
+        with generation.routes() as unit512_routes:
+            jax.eval_shape(
+                unit512_dw,
+                jax.ShapeDtypeStruct((32768, 4), bf16),
+                jax.ShapeDtypeStruct((32768, 8192), bf16),
+            )
+        assert any(r.choice == "grouped_matmul" for r in unit512_routes), list(unit512_routes)
+
+    # A multi-output side-free raw forward epilogue at an existing forward receipt cell (sm90 DiT-B) must
+    # not be probed as a single-array TGMM consumer before route selection (row 18012).
+    h100 = jax.sharding.Mesh(compile_only_gpus("sm90", 1), ("data",))
+    with jax.default_matmul_precision("default"), compiling_for("sm90", h100), refusals.scope():
+        def multi_out_fwd(x, w):
+            return gemm.gemm(
+                x, w, None, out_dtype=bf16, out_dtypes=(bf16, bf16),
+                epilogue=Hook(lambda acc: (acc.astype(bf16), (acc * 0.5).astype(bf16)), ()))
+
+        with generation.routes() as multi_routes:
+            jax.eval_shape(
+                multi_out_fwd,
+                jax.ShapeDtypeStruct((8192, 768), bf16),
+                jax.ShapeDtypeStruct((768, 3072), bf16),
+            )
+        assert any(r.choice == "grouped_matmul" for r in multi_routes), list(multi_routes)
