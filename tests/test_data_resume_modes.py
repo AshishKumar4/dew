@@ -143,7 +143,7 @@ def test_a_ramped_position_saved_before_plans_stated_its_steps_restarts_or_is_re
 def _configured_ramped_train(tmp_path, rows_path, name: str, ramp: tuple[int, int, int] | None,
                              steps: int, data_resume: str, *, keep=None, local_dir=None,
                              checkpoint_every: int = 1, checkpoint_final: bool = True,
-                             local_every: int | None = None):
+                             local_every: int | None = None, eval_every: int | str | None = "passes"):
     """Run `RunConfig.train` whose `self.data` records batch 64 while the supplied Parquet `dataset` trains
     batch 32 (proving backfill reads each saved plan's `BatchStage`, not `self.data`)."""
     from dew.checkpoints import Keep
@@ -157,7 +157,7 @@ def _configured_ramped_train(tmp_path, rows_path, name: str, ramp: tuple[int, in
         data=recorded,
         optim=OptimConfig(lr=PEAK),
         trainer=TrainerConfig(
-            name=name, checkpoint_dir=str(tmp_path), steps=steps, log_every=1,
+            name=name, checkpoint_dir=str(tmp_path), steps=steps, log_every=1, eval_every=eval_every,
             checkpoint_every=checkpoint_every, checkpoint_final=checkpoint_final,
             local_directory=None if local_dir is None else str(local_dir), local_every=local_every,
             batch_ramp=None if ramp is None else Ramp(*ramp), data_resume=data_resume,
@@ -294,6 +294,7 @@ def _check_dual_tier_and_remote_provenance(tmp_path, rows_path, whole, monkeypat
     local root, concurrent atomic `run.json` replacement reads the fstated descriptor's bytes, and remote
     URIs require `legacy_ramp.json`."""
     import json
+    import os
     import shutil
 
     from resumed_support import stating_no_ramp_steps
@@ -327,6 +328,34 @@ def _check_dual_tier_and_remote_provenance(tmp_path, rows_path, whole, monkeypat
                                 local_every=1)._header(1, local=True).custom_metadata or {}).get("save")
     assert isinstance(pers_save, str) and isinstance(local_save, str) and pers_save != local_save
     assert isinstance(foreign_save, str) and foreign_save not in {pers_save, local_save}
+    # RunConfig.train rewriting run.json while selecting local_save must freeze both local_save and
+    # durable pers_save so later loss of the local tier still permits unchanged exact resume from durable.
+    t_dur, t_loc = tmp_path / "train_dur", tmp_path / "train_loc"
+    shutil.copytree(z_durable / "dual", t_dur / "dual")
+    shutil.copytree(a_scratch / "dual", t_loc / "dual")
+    t_run = json.loads((t_dur / "dual" / "run.json").read_text())
+    t_run["fields"]["trainer"]["local_directory"] = str(t_loc)
+    t_run_path = t_dur / "dual" / "run.json"
+    orig_st = os.stat(t_run_path)
+    t_run_path.write_text(json.dumps(t_run, indent=2, sort_keys=True))
+    os.utime(t_run_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    class _Cut(RuntimeError):
+        pass
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Trainer, "_fit", lambda self, *_a, **_kw: (_ for _ in ()).throw(_Cut()))
+        with pytest.raises(_Cut):
+            _configured_ramped_train(t_dur, rows_path, "dual", (8, 8, 24), 2, "relaxed",
+                                     local_dir=t_loc, checkpoint_every=1, checkpoint_final=False,
+                                     local_every=1)
+    train_frozen = {entry["save"] for entry in json.loads(
+        (t_dur / "dual" / "legacy_ramp.json").read_text())["steps"]["1"]}
+    assert {pers_save, local_save} <= train_frozen
+    shutil.rmtree(t_loc / "dual")
+    resumed_after_loss = _configured_ramped_train(t_dur, rows_path, "dual", (8, 24, 8), 2, "exact",
+                                                  checkpoint_every=1, checkpoint_final=False)
+    np.testing.assert_array_equal(np.asarray(resumed_after_loss.variables["params"]["w"]),
+                                  np.asarray(whole.variables["params"]["w"]))
     # Repointing incoming config to b_foreign must only preserve outgoing run's own tiers, never foreign_save.
     loaded_dual = RunConfig.load(str(z_durable / "dual" / "run.json"))
     dataclasses.replace(
@@ -352,7 +381,98 @@ def _check_dual_tier_and_remote_provenance(tmp_path, rows_path, whole, monkeypat
                                             checkpoint_every=1, checkpoint_final=False)
     np.testing.assert_array_equal(np.asarray(resumed_pers.variables["params"]["w"]),
                                   np.asarray(whole.variables["params"]["w"]))
+    _check_mixed_cadence_and_direct_position(tmp_path, rows_path, monkeypatch)
     _check_raced_and_remote_provenance(tmp_path, monkeypatch)
+
+
+def _check_mixed_cadence_and_direct_position(tmp_path, rows_path, monkeypatch) -> None:
+    """With independent cadences (durable step 2, local step 3), `RunConfig.train` freezes both tiers before
+    overwriting `run.json`, so losing local storage still allows unchanged exact resume from durable step 2
+    (and still refuses a changed ramp); current-format cursors resolve without invoking `step_provenance`."""
+    import json
+    import shutil
+
+    from resumed_support import stating_no_ramp_steps
+
+    import dew.checkpoints as ckpt_mod
+    from dew.checkpoints import _step_records as step_records
+    from dew.data.dataset import DataPartition
+    from dew.data.ramp import needs_ramp_steps
+
+    u_dur, u_loc = tmp_path / "unequal_dur", tmp_path / "unequal_loc"
+    with stating_no_ramp_steps(monkeypatch):
+        state3 = _configured_ramped_train(u_dur, rows_path, "run", (8, 24, 8), 3, "relaxed",
+                                          local_dir=u_loc, checkpoint_every=2, checkpoint_final=False,
+                                          local_every=1)
+    assert (u_dur / "run" / "2").exists() and not (u_dur / "run" / "3").exists()
+    assert (u_loc / "run" / "process0" / "3").exists()
+    # A newer durable weights-only best snapshot at step 3 hides durable resumable step 2 from filename scans.
+    from dew.checkpoints import Ranking
+
+    ckpt_dur = Checkpoints(str(u_dur / "run"))
+    ckpt_dur.save(3, state3, metrics={"val/loss": 0.0},
+                  ranking=Ranking("val/loss", 0.0, weights_only=True), weights_only=True)
+    ckpt_dur.wait()
+    ckpt_cold = Checkpoints(str(u_dur / "run"))
+    with monkeypatch.context() as patched:
+        def _forbid_cold_meta(*_args, **_kwargs):
+            raise AssertionError("split-payload role checks must not read step metadata")
+
+        patched.setattr(ckpt_cold, "_custom", _forbid_cold_meta)
+        patched.setattr(ckpt_mod.ocp.metadata, "get_step_metadata", _forbid_cold_meta)
+        assert (u_dur / "run" / "3").exists() and ckpt_cold.latest == 2 and ckpt_cold.resumed() == 2
+    assert step_records.step_provenance(ckpt_dur, 2).is_latest
+    ckpt_u = Checkpoints(str(u_dur / "run"), local_directory=str(u_loc / "run"), local_every=1)
+    pers2_save = (ckpt_u._header(2, local=False).custom_metadata or {}).get("save")
+    w3_save = (ckpt_u._header(3, local=False).custom_metadata or {}).get("save")
+    loc3_save = (ckpt_u._header(3, local=True).custom_metadata or {}).get("save")
+    assert isinstance(pers2_save, str) and isinstance(w3_save, str) and isinstance(loc3_save, str)
+    assert len({pers2_save, w3_save, loc3_save}) == 3
+
+    class _Interrupted(RuntimeError):
+        pass
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Trainer, "_fit", lambda self, *_a, **_kw: (_ for _ in ()).throw(_Interrupted()))
+        with pytest.raises(_Interrupted):
+            _configured_ramped_train(u_dur, rows_path, "run", (16, 8, 16), 4, "relaxed",
+                                     local_dir=u_loc, checkpoint_every=2, checkpoint_final=False,
+                                     local_every=1)
+    frozen_steps = json.loads((u_dur / "run" / "legacy_ramp.json").read_text())["steps"]
+    assert pers2_save in {entry["save"] for entry in frozen_steps["2"]}
+    assert loc3_save in {entry["save"] for entry in frozen_steps["3"]}
+    assert w3_save not in {entry["save"] for entry in frozen_steps["3"]}
+    shutil.rmtree(u_loc / "run")
+    _assert_ramp_steps_refused(
+        lambda: _configured_ramped_train(u_dur, rows_path, "run", (16, 8, 16), 4, "exact",
+                                         checkpoint_every=2, checkpoint_final=False),
+        "unequal_changed_after_local_loss",
+    )
+    whole4 = _configured_ramped_train(tmp_path / "whole4", rows_path, "ref", (8, 24, 8), 4, "exact",
+                                      checkpoint_every=100, checkpoint_final=False)
+    resumed4 = _configured_ramped_train(u_dur, rows_path, "run", (8, 24, 8), 4, "exact",
+                                        checkpoint_every=2, checkpoint_final=False, eval_every=None)
+    assert int(resumed4.step) == 4
+    np.testing.assert_array_equal(np.asarray(resumed4.variables["params"]["w"]),
+                                  np.asarray(whole4.variables["params"]["w"]))
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("step_provenance must stay lazy on non-legacy cursors")
+
+    def _forbid_meta(*_args, **_kwargs):
+        raise AssertionError("split-payload role checks must not read step metadata")
+
+    ckpt_step4 = Checkpoints(str(u_dur / "run"))
+    with monkeypatch.context() as patched:
+        patched.setattr(ckpt_step4, "_custom", _forbid_meta)
+        patched.setattr(ckpt_mod.ocp.metadata, "get_step_metadata", _forbid_meta)
+        assert ckpt_step4.latest == 4 and ckpt_step4.resumed() == 4
+    with monkeypatch.context() as patched:
+        patched.setattr(ckpt_mod, "step_provenance", _forbid)
+        patched.setattr(step_records, "step_provenance", _forbid)
+        pos4 = ckpt_step4.position(4, DataPartition())
+        _, restored_pos4 = ckpt_step4.restore(None, step=4, share=DataPartition())
+    assert pos4 is not None and restored_pos4 == pos4 and not needs_ramp_steps(pos4)
 
 
 def _check_raced_and_remote_provenance(tmp_path, monkeypatch) -> None:
