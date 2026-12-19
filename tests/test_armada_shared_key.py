@@ -353,19 +353,32 @@ def test_rusts_built_extension_keys_no_row_apart_and_what_it_is_built_from_keys_
     assert keyed() != planned
 
 
-@pytest.mark.parametrize("name", ["rust/src/lib.rs", "rust-toolchain.toml"])
+@pytest.mark.parametrize("name", ["rust/src/lib.rs", "rust-toolchain.toml", "licenses/highs-LICENSE"])
 def test_a_change_to_what_rusts_extension_is_built_from_keeps_the_cache_on(ci, tmp_path, name):
-    """rust/ and its toolchain, what rust/'s extension is built from (digests.NATIVE_BUILD), are placed: a
-    change to them re-keys the rows whose runs read the extension (`native_build`) and leaves the test cache
-    on, so a train holding a Rust head reruns those rows, never its whole suite with the cache off."""
+    """Cargo extension inputs (`digests.NATIVE_BUILD`, including `licenses/highs-LICENSE` and excluding
+    `rust/lean/`) are placed: a change to them re-keys rows that read `_rime.abi3.so` (`native_build`) while
+    keeping the cache on; a Lean-only change under `rust/lean/` keeps the cache on without re-keying
+    `native_build` (rows 17586, 17704)."""
     (tmp_path / "rust/src").mkdir(parents=True)
+    (tmp_path / "rust/lean").mkdir(parents=True)
+    (tmp_path / "licenses").mkdir(parents=True)
     (tmp_path / "rust/src/lib.rs").write_text("pub fn a() {}\n")
+    (tmp_path / "rust/lean/Proof.lean").write_text("theorem t : True := trivial\n")
     (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.90"\n')
+    (tmp_path / "licenses/highs-LICENSE").write_text("MIT\n")
     (tmp_path / ".armada.json").write_text(json.dumps({"environment": {"key": []}}))
     git(tmp_path, "init", "-q")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "base")
     base = git(tmp_path, "rev-parse", "HEAD").strip()
+    before_digest = ci.digests.native_build()
+    # A Lean-only edit keeps cache policy 'on' and leaves the Cargo extension digest unchanged.
+    (tmp_path / "rust/lean/Proof.lean").write_text("theorem t : True := trivial\n-- proof\n")
+    git(tmp_path, "commit", "-qam", "lean-only")
+    assert ci.policy(base) == "on"
+    assert ci.digests.native_build() == before_digest
+    # A Cargo build-input edit keeps cache policy 'on' and changes `native_build()`.
     (tmp_path / name).write_text((tmp_path / name).read_text() + "# changed\n")
     git(tmp_path, "commit", "-qam", "change")
     assert ci.policy(base) == "on"
+    assert ci.digests.native_build() != before_digest

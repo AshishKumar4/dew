@@ -10,9 +10,13 @@ on:
       - pyproject.toml
       - tools/armada/fixtures.epoch
       - rust/**
+      - '!rust/lean/**'
       - rust-toolchain.toml
+      - licenses/highs-LICENSE
       - tools/build_rust.sh
       - tools/sync_tree.py
+      - tools/rust_toolchain.sh
+      - tools/rust_inputs.py
       - .github/workflows/train-gha.yml
   workflow_dispatch:
     inputs:
@@ -139,7 +143,7 @@ jobs:
         # The one statement of the kept extension's path and key, which every reader and the save alias.
         with: &rust-artifacts
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh', 'tools/sync_tree.py') }}
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', '!rust/lean/**', 'rust-toolchain.toml', 'licenses/highs-LICENSE', 'tools/build_rust.sh', 'tools/sync_tree.py', 'tools/rust_toolchain.sh', 'tools/rust_inputs.py') }}
       - name: Build rust/'s extension
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         shell: bash

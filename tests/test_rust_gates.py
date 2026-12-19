@@ -198,3 +198,167 @@ def test_a_kani_shard_verifies_its_share_of_the_harnesses_kani_lists_and_is_red_
     with pytest.raises(KeyboardInterrupt):
         gates.verified(1, 1)
     assert killed[-1] == 4242 and not list(root.glob("rust/crates/*/kani-list.json"))
+
+
+def _assert_prunes_and_aborts_on_helper_failure(
+    gates, root: Path, env: dict[str, str], tmp_path: Path,
+) -> None:
+    """`iter_files` prunes `rust/target` and `rust/lean` before `os.walk` descent, propagates directory scan
+    errors in included subtrees, and `build_rust.sh` aborts nonzero without running Cargo or writing the
+    mirror when scanning fails or `rust_inputs.py` fails on either subcommand."""
+    (root / "rust/target/release").mkdir(parents=True)
+    (root / "rust/target/release/huge.o").write_bytes(b"build-output")
+    (root / "rust/lean/.lake/build").mkdir(parents=True)
+    (root / "rust/lean/.lake/build/proof.olean").write_bytes(b"lean-output")
+    visited_dirs: list[str] = []
+    real_walk = gates.rust_inputs.os.walk
+
+    def spy_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited_dirs.append(Path(dirpath).relative_to(root).as_posix())
+            yield dirpath, dirnames, filenames
+
+    gates.rust_inputs.os.walk = spy_walk
+    try:
+        assert gates.rust_inputs.extension_digest(root) == gates.rust_inputs.extension_digest(root)
+    finally:
+        gates.rust_inputs.os.walk = real_walk
+    assert not any(d.startswith(("rust/target", "rust/lean")) for d in visited_dirs), visited_dirs
+
+    # Directory scan failure in an included subtree MUST raise (never silently produce a partial digest).
+    real_scandir = gates.rust_inputs.os.scandir
+    blocked = (root / "rust/crates/demo/src").resolve()
+
+    def denying_scandir(path="."):
+        if Path(path).resolve() == blocked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    gates.rust_inputs.os.scandir = denying_scandir
+    try:
+        with pytest.raises(PermissionError):
+            gates.rust_inputs.extension_digest(root)
+    finally:
+        gates.rust_inputs.os.scandir = real_scandir
+
+    # Real broken input (and chmod 0o000 subtree when non-root) plus failing `sync-except` must abort
+    # `build_rust.sh` nonzero with zero Cargo run and zero mirror write.
+    bad_root = tmp_path / "bad-repo"
+    shutil.copytree(root, bad_root)
+    bad_kept, bad_seen = tmp_path / "bad-kept", tmp_path / "bad-seen"
+    bad_env = {**env, "DEW_RUST_KEPT": str(bad_kept), "SEEN": str(bad_seen)}
+    broken_link = bad_root / "rust/crates/demo/src/dangling.rs"
+    broken_link.symlink_to("does-not-exist.rs")
+    res = subprocess.run(["sh", "tools/build_rust.sh"], cwd=bad_root, env=bad_env,
+                         capture_output=True, text=True)
+    assert res.returncode != 0 and not bad_seen.exists() and not bad_kept.exists()
+    broken_link.unlink()
+
+    if os.geteuid() != 0:
+        inaccessible = bad_root / "rust/crates/demo/src"
+        inaccessible.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                gates.rust_inputs.extension_digest(bad_root)
+            res = subprocess.run(["sh", "tools/build_rust.sh"], cwd=bad_root, env=bad_env,
+                                 capture_output=True, text=True)
+            assert res.returncode != 0 and not bad_seen.exists() and not bad_kept.exists()
+        finally:
+            inaccessible.chmod(0o755)
+
+    (bad_root / "tools/rust_inputs.py").write_text(
+        "import sys\n"
+        "if sys.argv[1] == 'extension-digest': print('0' * 64)\n"
+        "else: raise SystemExit('sync-except failed')\n",
+    )
+    res = subprocess.run(["sh", "tools/build_rust.sh"], cwd=bad_root, env=bad_env,
+                         capture_output=True, text=True)
+    assert res.returncode != 0 and not bad_seen.exists() and not bad_kept.exists()
+
+
+def test_cargo_keys_include_highs_license_and_exclude_lean_across_gates_build_and_workflow(gates, tmp_path):
+    """Canonical Cargo build inputs (`tools/rust_inputs.py`) include `licenses/highs-LICENSE` and exclude
+    `rust/lean/` across `tools/rust_gates.py`, `tools/build_rust.sh`, and `.github/workflows/train-gha.yml`:
+    a Lean-only edit re-keys only `lean` (leaving Cargo gates and `build_rust.sh` warm), while a
+    `licenses/highs-LICENSE` edit re-keys every Rust gate and triggers a fresh extension build."""
+    import re
+
+    import yaml
+
+    root = tmp_path / "repo"
+    laid(root, {
+        "rust/Cargo.toml": "[workspace]\n",
+        "rust/crates/demo/src/lib.rs": "pub fn f() {}\n",
+        "rust/lean/Proof.lean": "theorem t : True := trivial\n",
+        "rust-toolchain.toml": '[toolchain]\nchannel = "1.90"\n',
+        "licenses/highs-LICENSE": "MIT v1\n",
+        "tools/rust_toolchain.sh": (
+            'echo "cargo ran" >> "$SEEN"\n'
+            'mkdir -p "$CARGO_TARGET_DIR/release" && echo built > "$CARGO_TARGET_DIR/release/lib_rime.so"\n'
+        ),
+        "tools/aeneas_lean.sh": "#!/bin/sh\n",
+        "tools/miri.sh": "#!/bin/sh\n",
+        "tools/kani.sh": "#!/bin/sh\n",
+    })
+    for name in ("build_rust.sh", "sync_tree.py", "rust_inputs.py", "rust_gates.py"):
+        shutil.copy(TOOL.parent / name, root / "tools" / name)
+    for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
+                ["git", "config", "user.name", "t"], ["git", "add", "."], ["git", "commit", "-qm", "base"]):
+        subprocess.run(cmd, cwd=root, check=True)
+
+    kept, home, seen = tmp_path / "kept", tmp_path / "home", tmp_path / "seen"
+    cleared = ("CARGO_TARGET_DIR", "DEW_RUST_KEPT", "DEW_RUST_PREBUILT", "DEW_RUST_HOME")
+    env = {**{k: v for k, v in os.environ.items() if k not in cleared},
+           "HOME": str(tmp_path), "DEW_RUST_HOME": str(home), "DEW_RUST_KEPT": str(kept), "SEEN": str(seen)}
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=root, env=env, check=True)
+    assert seen.read_text().splitlines() == ["cargo ran"]
+
+    base_keys = {g: gates.key(root, [g]) for g in ("test", "miri", "kani", "lean")}
+
+    # Lean-only edit: changes ONLY `lean` gate key; Cargo gates stay identical and `build_rust.sh` hits cache.
+    (root / "rust/lean/Proof.lean").write_text("theorem t : True := trivial\n-- updated\n")
+    lean_keys = {g: gates.key(root, [g]) for g in ("test", "miri", "kani", "lean")}
+    assert lean_keys["lean"] != base_keys["lean"]
+    for g in ("test", "miri", "kani"):
+        assert lean_keys[g] == base_keys[g]
+    (root / "src/_rime.abi3.so").unlink()
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=root, env=env, check=True)
+    assert seen.read_text().splitlines() == ["cargo ran"]
+
+    # `licenses/highs-LICENSE` edit: changes EVERY Rust gate key and forces `build_rust.sh` to rebuild.
+    (root / "licenses/highs-LICENSE").write_text("MIT v2\n")
+    lic_keys = {g: gates.key(root, [g]) for g in ("test", "miri", "kani", "lean")}
+    for g in ("test", "miri", "kani", "lean"):
+        assert lic_keys[g] != lean_keys[g]
+    (root / "src/_rime.abi3.so").unlink()
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=root, env=env, check=True)
+    assert seen.read_text().splitlines() == ["cargo ran", "cargo ran"]
+
+    # Build-script edit (`tools/rust_toolchain.sh`, executed by `build_rust.sh`): changes BOTH
+    # `rust_inputs.extension_digest` AND `build_rust.sh`'s local mirror key, forcing a fresh build.
+    before_tool_digest = gates.rust_inputs.extension_digest(root)
+    (root / "tools/rust_toolchain.sh").write_text(
+        (root / "tools/rust_toolchain.sh").read_text() + "# toolchain updated\n",
+    )
+    assert gates.rust_inputs.extension_digest(root) != before_tool_digest
+    (root / "src/_rime.abi3.so").unlink()
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=root, env=env, check=True)
+    assert seen.read_text().splitlines() == ["cargo ran", "cargo ran", "cargo ran"]
+
+    _assert_prunes_and_aborts_on_helper_failure(gates, root, env, tmp_path)
+
+    # Workflow push trigger paths and `rust-artifacts` cache key match `rust_inputs.gha_extension_globs()`.
+    workflow = yaml.safe_load((TOOL.parents[1] / ".github/workflows/train-gha.yml").read_text())
+    expected_globs = list(gates.rust_inputs.gha_extension_globs())
+    on_block = workflow.get("on") or workflow.get(True)
+    push_paths = on_block["push"]["paths"]
+    for pattern in expected_globs:
+        assert pattern in push_paths, (pattern, push_paths)
+    restore_rust = next(
+        step for step in workflow["jobs"]["warm-cache"]["steps"] if step.get("id") == "restore-rust"
+    )
+    key_expr = restore_rust["with"]["key"]
+    match = re.search(r"hashFiles\(([^)]+)\)", key_expr)
+    assert match is not None, key_expr
+    listed = [tok.strip().strip("'\"") for tok in match.group(1).split(",")]
+    assert listed == expected_globs, (listed, expected_globs)

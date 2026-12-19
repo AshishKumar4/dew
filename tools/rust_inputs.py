@@ -1,0 +1,110 @@
+"""Canonical input sets for Rust native extension builds and Rime verification gates (rows 17586, 17704).
+
+One source of truth feeding:
+- `tools/build_rust.sh` (local mirror key via `extension-digest` and `sync_tree.py` exclusions via `sync-except`),
+- `tools/armada/digests.py` (`NATIVE_BUILD` / `native_build()` result-cache keys for `_rime.abi3.so`),
+- `tools/rust_gates.py` (Cargo gates `test`/`miri`/`kani` vs Lean proof gate `lean`), and
+- `.github/workflows/train-gha.yml` (push warmer paths and `rust-artifacts` cache key).
+
+`rust/lean/` holds Lean 4 proofs that never enter Cargo compilation of `_rime.abi3.so`; `licenses/highs-LICENSE`
+is read verbatim by `rust/crates/rime-highs/build.rs`.
+"""
+
+import hashlib
+import os
+import stat
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+RUST_ROOT = "rust"
+CARGO_EXCLUDED_SUBDIRS = ("target", "lean")
+"""Top-level directories under `rust/` excluded from Cargo builds and extension cache keys."""
+CARGO_EXTRA_FILES = ("rust-toolchain.toml", "licenses/highs-LICENSE")
+"""Repository files outside `rust/` read by Cargo / `build.rs` when compiling the workspace."""
+EXTENSION_TOOL_FILES = ("tools/build_rust.sh", "tools/sync_tree.py", "tools/rust_toolchain.sh",
+                        "tools/rust_inputs.py")
+"""Every script executed or read while building `src/_rime.abi3.so`."""
+EXTENSION_BUILD = (RUST_ROOT, *CARGO_EXTRA_FILES, *EXTENSION_TOOL_FILES)
+"""Complete inputs that determine `src/_rime.abi3.so` (`digests.native_build` and `tools/build_rust.sh`)."""
+GATE_CARGO_COMMON = (RUST_ROOT, *CARGO_EXTRA_FILES, "tools/rust_toolchain.sh", "tools/rust_gates.py",
+                     "tools/rust_inputs.py")
+"""Inputs shared by every Cargo-based Rust gate (`test`, `miri`, `kani`), excluding `rust/lean/`."""
+LEAN_PATHS = ("rust/lean",)
+"""Inputs read only by the Lean 4 proof gate (`tools/rust_gates.py lean`)."""
+_CHUNK_BYTES = 1 << 16
+
+
+def git_cargo_pathspecs(paths: tuple[str, ...], *, include_lean: bool = False) -> tuple[str, ...]:
+    """`paths` with git pathspec exclusions for build outputs (`rust/target`, and `rust/lean` unless
+    `include_lean=True`)."""
+    excluded = ("target",) if include_lean else CARGO_EXCLUDED_SUBDIRS
+    exclusions = tuple(f":!{RUST_ROOT}/{sub}" for sub in excluded) if RUST_ROOT in paths else ()
+    return (*paths, *exclusions)
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def iter_files(root: Path, paths: tuple[str, ...], *, exclude_rust_subdirs: bool = True) -> Iterator[Path]:
+    """Yield files under `root` belonging to `paths` in deterministic sorted order, pruning excluded
+    subdirectories (`rust/target`, `rust/lean`, and any nested `target`) BEFORE descending. Missing
+    optional root entries are skipped; inaccessible directories or broken inputs raise `OSError`."""
+    excluded = set(CARGO_EXCLUDED_SUBDIRS) if exclude_rust_subdirs else set()
+    for name in paths:
+        target = root / name
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            continue
+        st = os.stat(target)
+        if stat.S_ISREG(st.st_mode):
+            yield target
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        for dirpath, dirnames, filenames in os.walk(target, followlinks=False, onerror=_raise_walk_error):
+            current = Path(dirpath)
+            at_rust_root = name == RUST_ROOT and current == target
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d != "target" and not (at_rust_root and d in excluded)
+            )
+            for fname in sorted(filenames):
+                candidate = current / fname
+                if stat.S_ISREG(os.stat(candidate).st_mode):
+                    yield candidate
+
+
+def extension_digest(root: Path = Path(".")) -> bytes:
+    """Stream-hash every file in `EXTENSION_BUILD` under `root` (pruning `CARGO_EXCLUDED_SUBDIRS` before
+    descent)."""
+    digest = hashlib.sha256()
+    for path in iter_files(root, EXTENSION_BUILD, exclude_rust_subdirs=True):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        with path.open("rb") as fh:
+            while chunk := fh.read(_CHUNK_BYTES):
+                digest.update(chunk)
+        digest.update(b"\0")
+    return digest.digest()
+
+
+def gha_extension_globs() -> tuple[str, ...]:
+    """GitHub Actions `hashFiles` / `push.paths` patterns matching `EXTENSION_BUILD` exactly."""
+    return (
+        f"{RUST_ROOT}/**",
+        *(f"!{RUST_ROOT}/{sub}/**" for sub in CARGO_EXCLUDED_SUBDIRS if sub != "target"),
+        *CARGO_EXTRA_FILES,
+        *EXTENSION_TOOL_FILES,
+    )
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "extension-digest":
+        print(extension_digest(Path(".")).hex())
+    elif cmd == "sync-except":
+        print("\n".join(CARGO_EXCLUDED_SUBDIRS))
+    else:
+        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except>")
