@@ -53,7 +53,7 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import optax
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew.algebra.terms import parameter_key, parameters_key
 from dew.mesh import STAGE_AXIS, LayoutRefused
@@ -134,7 +134,7 @@ def _sharded(sharding: NamedSharding, mesh: Mesh, spec: Sequence) -> NamedShardi
     updated = (
         base
         if reduced == base.reduced and unreduced == base.unreduced
-        else P(
+        else PartitionSpec(
             *base.partitions,
             reduced=reduced,
             unreduced=unreduced,

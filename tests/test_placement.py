@@ -362,6 +362,9 @@ def _check_sharding_transform_specs(mesh, P, uk_max) -> None:
     assert _piece_sharding(s_unred, mesh, 2).spec == P(
         None, None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
     assert _sharded(s_red, mesh, ("fsdp",)).spec == P("fsdp", reduced={"data"})
+    sub_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("fsdp",),
+                                 axis_types=(jax.sharding.AxisType.Explicit,))
+    assert _sharded(s_unred, sub_mesh, ("fsdp",)).spec == P("fsdp")
 
     # Layout.check and Layout.validate handle reduced specs without crashing.
     from flax import linen as nn
