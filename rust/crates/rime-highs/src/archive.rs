@@ -337,12 +337,15 @@ pub(crate) fn stream_bounded_to_file<R: Read>(
 
 /// Streams an already-opened no-follow regular file handle into `dst_path` while computing its
 /// SHA-256 and enforcing `max_bytes` before and during reading (zero full-file RAM copy).
-fn stream_verify_handle_to_file(
+/// Streams an already-opened no-follow regular file handle, verifying its FIPS 180-4 SHA-256
+/// under `max_bytes` and optionally writing verified bytes into `dst_path` (zero full-file RAM
+/// copy for hashing).
+fn stream_verify_handle(
     mut src: File,
     display_src: &Path,
     expected_sha256: &str,
     max_bytes: usize,
-    dst_path: &Path,
+    dst_path: Option<&Path>,
 ) -> Result<(), String> {
     let meta = src
         .metadata()
@@ -360,12 +363,12 @@ fn stream_verify_handle_to_file(
             meta.len()
         ));
     }
-    let mut dst = File::create(dst_path).map_err(|e| {
-        format!(
-            "create staged HiGHS archive {}: {e}",
-            dst_path.display()
-        )
-    })?;
+    let mut dst = match dst_path {
+        Some(path) => Some(File::create(path).map_err(|e| {
+            format!("create staged HiGHS archive {}: {e}", path.display())
+        })?),
+        None => None,
+    };
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: usize = 0;
@@ -379,26 +382,33 @@ fn stream_verify_handle_to_file(
         total = total.saturating_add(n);
         if total > max_bytes {
             drop(dst);
-            let _ = fs::remove_file(dst_path);
+            if let Some(path) = dst_path {
+                let _ = fs::remove_file(path);
+            }
             return Err(format!(
                 "HiGHS archive {} exceeds maximum size ({total} > {max_bytes} bytes)",
                 display_src.display()
             ));
         }
         hasher.update(&buf[..n]);
-        dst.write_all(&buf[..n]).map_err(|e| {
-            format!(
-                "write staged HiGHS archive {}: {e}",
-                dst_path.display()
-            )
-        })?;
+        if let Some(out) = dst.as_mut() {
+            let path = dst_path.unwrap_or(display_src);
+            out.write_all(&buf[..n]).map_err(|e| {
+                format!("write staged HiGHS archive {}: {e}", path.display())
+            })?;
+        }
     }
-    dst.flush()
-        .map_err(|e| format!("flush staged HiGHS archive {}: {e}", dst_path.display()))?;
+    if let Some(out) = dst.as_mut() {
+        let path = dst_path.unwrap_or(display_src);
+        out.flush()
+            .map_err(|e| format!("flush staged HiGHS archive {}: {e}", path.display()))?;
+    }
     let got_sha = hasher.finalize_hex();
     if got_sha != expected_sha256 {
         drop(dst);
-        let _ = fs::remove_file(dst_path);
+        if let Some(path) = dst_path {
+            let _ = fs::remove_file(path);
+        }
         return Err(format!(
             "HiGHS archive {} SHA-256 mismatch: expected {expected_sha256}, got {got_sha}",
             display_src.display()
@@ -407,40 +417,106 @@ fn stream_verify_handle_to_file(
     Ok(())
 }
 
-fn try_mirror_verified_archive(
-    shared_root: &Path,
+/// Result of resolving and extracting the authenticated HiGHS source archive.
+pub(crate) struct ResolvedArchive {
+    pub(crate) archive_path: PathBuf,
+    pub(crate) src_dir: PathBuf,
+    pub(crate) mirror_notice: Option<String>,
+}
+
+/// Verifies or repairs/populates the node-local `DEW_RUST_KEPT/highs` mirror from already-verified
+/// bytes. Never touches network filesystems, fails closed on `FsError::Refused` (symlinks or
+/// non-regular entries) and on unrepairable corrupt mirrors, and surfaces an explicit notice if a
+/// missing optional mirror cannot be written (e.g. read-only mount).
+fn sync_kept_mirror(
+    kept_root: &Path,
     archive_rel: &Path,
+    expected_sha256: &str,
+    max_bytes: usize,
     verified_bytes: &[u8],
-) {
-    if fs::create_dir_all(shared_root).is_err() {
-        return;
-    }
-    if matches!(
-        rime_fs::open_regular_under(shared_root, archive_rel),
-        Err(FsError::NotFound(_))
-    ) {
-        let _ = rime_fs::write_atomic_under(shared_root, archive_rel, verified_bytes);
+) -> Result<Option<String>, String> {
+    let kept_archive = kept_root.join(archive_rel);
+    match rime_fs::open_regular_under(kept_root, archive_rel) {
+        Ok(existing) => match stream_verify_handle(
+            existing,
+            &kept_archive,
+            expected_sha256,
+            max_bytes,
+            None,
+        ) {
+            Ok(()) => Ok(None),
+            Err(corrupt_err) => {
+                rime_fs::write_atomic_under(kept_root, archive_rel, verified_bytes).map_err(
+                    |repair_err| {
+                        format!(
+                            "corrupt HiGHS mirror {} ({corrupt_err}) could not be repaired: {repair_err}",
+                            kept_archive.display()
+                        )
+                    },
+                )?;
+                Ok(Some(format!(
+                    "repaired corrupt HiGHS mirror {} ({corrupt_err})",
+                    kept_archive.display()
+                )))
+            }
+        },
+        Err(FsError::Refused(refused)) => Err(format!(
+            "HiGHS mirror {} refused (must be a regular file under non-symlink root): {refused}",
+            kept_archive.display()
+        )),
+        Err(FsError::Io(io_err)) => Err(format!(
+            "failed inspecting HiGHS mirror {}: {io_err}",
+            kept_archive.display()
+        )),
+        Err(FsError::NotFound(_)) => {
+            let pub_res = fs::create_dir_all(kept_root)
+                .map_err(|e| FsError::Io(e.to_string()))
+                .and_then(|()| rime_fs::write_atomic_under(kept_root, archive_rel, verified_bytes));
+            match pub_res {
+                Ok(()) => Ok(None),
+                Err(FsError::Refused(refused)) => Err(format!(
+                    "HiGHS mirror {} refused during publication: {refused}",
+                    kept_archive.display()
+                )),
+                Err(pub_err) => match rime_fs::open_regular_under(kept_root, archive_rel) {
+                    Ok(raced) => {
+                        stream_verify_handle(raced, &kept_archive, expected_sha256, max_bytes, None)?;
+                        Ok(None)
+                    }
+                    Err(FsError::Refused(refused)) => Err(format!(
+                        "HiGHS mirror {} refused after publish error ({pub_err}): {refused}",
+                        kept_archive.display()
+                    )),
+                    Err(FsError::NotFound(_)) => Ok(Some(format!(
+                        "optional HiGHS mirror {} not updated ({pub_err}); continuing with verified local cache",
+                        kept_archive.display()
+                    ))),
+                    Err(FsError::Io(io_err)) => Err(format!(
+                        "publish HiGHS mirror {} failed ({pub_err}) and re-open failed: {io_err}",
+                        kept_archive.display()
+                    )),
+                },
+            }
+        }
     }
 }
 
-/// Resolves the SHA-256-verified HiGHS source archive under `cache_root` (falling back to
-/// ordered shared fleet archive caches `shared_cache_roots` such as `$DEW_RUST_KEPT/highs` and
-/// `$DEW_RUST_ARTIFACTS/highs` before attempting any network download) using handle-relative
-/// no-follow I/O (`rime_fs`), publishes verified bytes atomically when writable, and extracts into
-/// a digest-namespaced source tree under `out_dir`.
-///
-/// Returns `(resolved_archive_path, extracted_src_dir)`.
+/// Resolves the SHA-256-verified HiGHS source archive under node-local `cache_root` (falling back
+/// to the optional node-local mirror `kept_cache_root`, i.e. `$DEW_RUST_KEPT/highs`, before
+/// attempting any network download; never opening network filesystems under `build_rust.sh`'s
+/// `.build.lock`) using handle-relative no-follow I/O (`rime_fs`), verifies/repairs the optional
+/// mirror on warm hits, and extracts into a digest-namespaced source tree under `out_dir`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_verified_archive_bounded<F>(
     cache_root: &Path,
-    shared_cache_roots: &[&Path],
+    kept_cache_root: Option<&Path>,
     out_dir: &Path,
     commit: &str,
     top_dir: &str,
     expected_sha256: &str,
     max_bytes: usize,
     fetch: F,
-) -> Result<(PathBuf, PathBuf), String>
+) -> Result<ResolvedArchive, String>
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
@@ -457,154 +533,164 @@ where
     let archive_name = format!("highs-{commit}.tar.gz");
     let archive_rel = Path::new(&archive_name);
     let cached_archive = cache_root.join(archive_rel);
-    let mut shared_roots: Vec<&Path> = Vec::with_capacity(shared_cache_roots.len());
-    for &root in shared_cache_roots {
-        if root != cache_root && !shared_roots.contains(&root) {
-            shared_roots.push(root);
-        }
-    }
+    let kept_root = kept_cache_root.filter(|p| *p != cache_root);
 
-    let resolved_archive = match rime_fs::open_regular_under(cache_root, archive_rel) {
-        Ok(file) => {
-            stream_verify_handle_to_file(
-                file,
-                &cached_archive,
-                expected_sha256,
-                max_bytes,
-                &verified_tar,
-            )?;
-            let needs_mirror = shared_roots.iter().any(|shared| {
-                matches!(
-                    rime_fs::open_regular_under(shared, archive_rel),
-                    Err(FsError::NotFound(_))
-                )
-            });
-            if needs_mirror
-                && let Ok(verified_bytes) = rime_fs::read_regular_under(
+    let (resolved_archive, mirror_notice) =
+        match rime_fs::open_regular_under(cache_root, archive_rel) {
+            Ok(file) => {
+                stream_verify_handle(
+                    file,
+                    &cached_archive,
+                    expected_sha256,
+                    max_bytes,
+                    Some(&verified_tar),
+                )?;
+                let notice = if let Some(kept) = kept_root {
+                    let verified_bytes = rime_fs::read_regular_under(
+                        stage.path(),
+                        Path::new("verified.tar.gz"),
+                        Some(max_bytes),
+                    )
+                    .map_err(|e| format!("read staged verified HiGHS archive: {e}"))?;
+                    sync_kept_mirror(kept, archive_rel, expected_sha256, max_bytes, &verified_bytes)?
+                } else {
+                    None
+                };
+                (cached_archive, notice)
+            }
+            Err(FsError::NotFound(_)) => {
+                let from_kept = if let Some(kept) = kept_root {
+                    let kept_archive = kept.join(archive_rel);
+                    match rime_fs::open_regular_under(kept, archive_rel) {
+                        Ok(file) => {
+                            stream_verify_handle(
+                                file,
+                                &kept_archive,
+                                expected_sha256,
+                                max_bytes,
+                                Some(&verified_tar),
+                            )?;
+                            Some(kept_archive)
+                        }
+                        Err(FsError::NotFound(_)) => None,
+                        Err(err) => {
+                            return Err(format!(
+                                "HiGHS mirror {} refused (must be a regular file under non-symlink root): {err}",
+                                kept_archive.display()
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if from_kept.is_none() {
+                    // Download into an exclusively owned private directory inside `out_dir` (never
+                    // a predictable PID-only path in shared `cache_root`), stream-verify on a
+                    // no-follow handle, then publish atomically into `cache_root` (and sync the
+                    // optional node-local `DEW_RUST_KEPT/highs` mirror).
+                    let fetch_dir = PrivateTempDir::new_in(out_dir, "highs-fetch").map_err(|e| {
+                        format!(
+                            "create private HiGHS download dir in {}: {e}",
+                            out_dir.display()
+                        )
+                    })?;
+                    let download_rel = Path::new("download.tar.gz");
+                    let download_path = fetch_dir.path().join(download_rel);
+                    fetch(&download_path)?;
+                    let dl_file = rime_fs::open_regular_under(fetch_dir.path(), download_rel)
+                        .map_err(|e| {
+                            format!(
+                                "downloaded HiGHS archive {} refused: {e}",
+                                download_path.display()
+                            )
+                        })?;
+                    stream_verify_handle(
+                        dl_file,
+                        &download_path,
+                        expected_sha256,
+                        max_bytes,
+                        Some(&verified_tar),
+                    )?;
+                }
+
+                let verified_bytes = rime_fs::read_regular_under(
                     stage.path(),
                     Path::new("verified.tar.gz"),
                     Some(max_bytes),
                 )
-            {
-                for &shared in &shared_roots {
-                    try_mirror_verified_archive(shared, archive_rel, &verified_bytes);
-                }
-            }
-            cached_archive
-        }
-        Err(FsError::NotFound(_)) => {
-            let mut from_shared: Option<(PathBuf, &Path)> = None;
-            for &shared in &shared_roots {
-                let shared_archive = shared.join(archive_rel);
-                match rime_fs::open_regular_under(shared, archive_rel) {
-                    Ok(file) => {
-                        stream_verify_handle_to_file(
-                            file,
-                            &shared_archive,
-                            expected_sha256,
-                            max_bytes,
-                            &verified_tar,
-                        )?;
-                        from_shared = Some((shared_archive, shared));
-                        break;
-                    }
-                    Err(FsError::NotFound(_)) => continue,
-                    Err(err) => {
-                        return Err(format!(
-                            "shared HiGHS archive {} refused (must be a regular file under non-symlink root): {err}",
-                            shared_archive.display()
-                        ));
-                    }
-                }
-            }
+                .map_err(|e| format!("read staged verified HiGHS archive: {e}"))?;
 
-            if from_shared.is_none() {
-                // Download into an exclusively owned private directory inside `out_dir` (never a
-                // predictable PID-only path in shared `cache_root`), stream-verify on a no-follow
-                // handle, then publish atomically into `cache_root` (and best-effort into any
-                // configured writable shared mirror roots).
-                let fetch_dir = PrivateTempDir::new_in(out_dir, "highs-fetch").map_err(|e| {
-                    format!("create private HiGHS download dir in {}: {e}", out_dir.display())
-                })?;
-                let download_rel = Path::new("download.tar.gz");
-                let download_path = fetch_dir.path().join(download_rel);
-                fetch(&download_path)?;
-                let dl_file = rime_fs::open_regular_under(fetch_dir.path(), download_rel)
+                let local_pub = fs::create_dir_all(cache_root)
                     .map_err(|e| {
-                        format!(
-                            "downloaded HiGHS archive {} refused: {e}",
-                            download_path.display()
-                        )
-                    })?;
-                stream_verify_handle_to_file(
-                    dl_file,
-                    &download_path,
-                    expected_sha256,
-                    max_bytes,
-                    &verified_tar,
-                )?;
-            }
+                        format!("create HiGHS cache directory {}: {e}", cache_root.display())
+                    })
+                    .and_then(|()| {
+                        rime_fs::write_atomic_under(cache_root, archive_rel, &verified_bytes)
+                            .map_err(|e| e.to_string())
+                    });
+                let (resolved, mut notice) = match local_pub {
+                    Ok(()) => (cached_archive, None),
+                    Err(pub_err) => match (
+                        rime_fs::open_regular_under(cache_root, archive_rel),
+                        &from_kept,
+                    ) {
+                        (Ok(raced), _) => {
+                            stream_verify_handle(
+                                raced,
+                                &cached_archive,
+                                expected_sha256,
+                                max_bytes,
+                                Some(&verified_tar),
+                            )?;
+                            (cached_archive, None)
+                        }
+                        (Err(FsError::Refused(refused)), _) => {
+                            return Err(format!(
+                                "cached HiGHS archive {} refused after publish error ({pub_err}): {refused}",
+                                cached_archive.display()
+                            ));
+                        }
+                        (Err(_), Some(kept_archive)) => (
+                            kept_archive.clone(),
+                            Some(format!(
+                                "local HiGHS cache {} not updated ({pub_err}); using verified mirror {}",
+                                cached_archive.display(),
+                                kept_archive.display()
+                            )),
+                        ),
+                        (Err(e), None) => {
+                            return Err(format!(
+                                "publish cached HiGHS archive {} failed ({pub_err}) and re-open failed: {e}",
+                                cached_archive.display()
+                            ));
+                        }
+                    },
+                };
 
-            let verified_bytes = rime_fs::read_regular_under(
-                stage.path(),
-                Path::new("verified.tar.gz"),
-                Some(max_bytes),
-            )
-            .map_err(|e| format!("read staged verified HiGHS archive: {e}"))?;
-
-            let local_pub = fs::create_dir_all(cache_root)
-                .map_err(|e| format!("create HiGHS cache directory {}: {e}", cache_root.display()))
-                .and_then(|()| {
-                    rime_fs::write_atomic_under(cache_root, archive_rel, &verified_bytes)
-                        .map_err(|e| e.to_string())
-                });
-            let resolved = match local_pub {
-                Ok(()) => cached_archive,
-                Err(pub_err) => match (
-                    rime_fs::open_regular_under(cache_root, archive_rel),
-                    &from_shared,
-                ) {
-                    (Ok(raced), _) => {
-                        stream_verify_handle_to_file(
-                            raced,
-                            &cached_archive,
-                            expected_sha256,
-                            max_bytes,
-                            &verified_tar,
-                        )?;
-                        cached_archive
+                if from_kept.is_none()
+                    && let Some(kept) = kept_root
+                {
+                    let mirror_res = sync_kept_mirror(
+                        kept,
+                        archive_rel,
+                        expected_sha256,
+                        max_bytes,
+                        &verified_bytes,
+                    )?;
+                    if notice.is_none() {
+                        notice = mirror_res;
                     }
-                    (Err(FsError::Refused(refused)), _) => {
-                        return Err(format!(
-                            "cached HiGHS archive {} refused after publish error ({pub_err}): {refused}",
-                            cached_archive.display()
-                        ));
-                    }
-                    (Err(_), Some((shared_archive, _))) => shared_archive.clone(),
-                    (Err(e), None) => {
-                        return Err(format!(
-                            "publish cached HiGHS archive {} failed ({pub_err}) and re-open failed: {e}",
-                            cached_archive.display()
-                        ));
-                    }
-                },
-            };
-
-            let source_shared = from_shared.as_ref().map(|(_, root)| *root);
-            for &shared in &shared_roots {
-                if source_shared != Some(shared) {
-                    try_mirror_verified_archive(shared, archive_rel, &verified_bytes);
                 }
+                (resolved, notice)
             }
-            resolved
-        }
-        Err(err) => {
-            return Err(format!(
-                "cached HiGHS archive {} refused (must be a regular file under non-symlink root): {err}",
-                cached_archive.display()
-            ));
-        }
-    };
+            Err(err) => {
+                return Err(format!(
+                    "cached HiGHS archive {} refused (must be a regular file under non-symlink root): {err}",
+                    cached_archive.display()
+                ));
+            }
+        };
 
     let src_dir = digest_src_dir(out_dir, expected_sha256);
     if src_dir.exists() {
@@ -635,24 +721,28 @@ where
     }
     fs::rename(&unpacked, &src_dir)
         .map_err(|e| format!("publish isolated HiGHS source {}: {e}", src_dir.display()))?;
-    Ok((resolved_archive, src_dir))
+    Ok(ResolvedArchive {
+        archive_path: resolved_archive,
+        src_dir,
+        mirror_notice,
+    })
 }
 
 pub(crate) fn resolve_verified_archive<F>(
     cache_root: &Path,
-    shared_cache_roots: &[&Path],
+    kept_cache_root: Option<&Path>,
     out_dir: &Path,
     commit: &str,
     top_dir: &str,
     expected_sha256: &str,
     fetch: F,
-) -> Result<(PathBuf, PathBuf), String>
+) -> Result<ResolvedArchive, String>
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
     resolve_verified_archive_bounded(
         cache_root,
-        shared_cache_roots,
+        kept_cache_root,
         out_dir,
         commit,
         top_dir,

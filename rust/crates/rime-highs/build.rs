@@ -28,26 +28,21 @@ fn cache_root() -> PathBuf {
     PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set")).join("highs-cache")
 }
 
-fn shared_cache_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::with_capacity(2);
-    for var in ["DEW_RUST_KEPT", "DEW_RUST_ARTIFACTS"] {
-        if let Some(val) = env::var_os(var).filter(|v| !v.is_empty()) {
-            let dir = PathBuf::from(val).join("highs");
-            if !roots.contains(&dir) {
-                roots.push(dir);
-            }
-        }
-    }
-    roots
+/// Optional node-local artifact mirror (`$DEW_RUST_KEPT/highs`). Never reads or writes
+/// `DEW_RUST_ARTIFACTS` (the network store), which `tools/build_rust.sh` forbids touching while
+/// `.build.lock` is held over `cargo`.
+fn kept_cache_root() -> Option<PathBuf> {
+    env::var_os("DEW_RUST_KEPT")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("highs"))
 }
 
 fn resolve_highs_source(out_dir: &Path) -> PathBuf {
     let root = cache_root();
-    let shared_owned = shared_cache_roots();
-    let shared_refs: Vec<&Path> = shared_owned.iter().map(PathBuf::as_path).collect();
-    let (cached_archive, src_dir) = archive::resolve_verified_archive(
+    let kept = kept_cache_root();
+    let resolved = archive::resolve_verified_archive(
         &root,
-        &shared_refs,
+        kept.as_deref(),
         out_dir,
         HIGHS_COMMIT,
         HIGHS_TOP_DIR,
@@ -87,8 +82,11 @@ fn resolve_highs_source(out_dir: &Path) -> PathBuf {
         },
     )
     .unwrap_or_else(|err| panic!("{err}"));
-    println!("cargo:rerun-if-changed={}", cached_archive.display());
-    src_dir
+    if let Some(notice) = resolved.mirror_notice {
+        println!("cargo:warning={notice}");
+    }
+    println!("cargo:rerun-if-changed={}", resolved.archive_path.display());
+    resolved.src_dir
 }
 
 fn verify_c_api_abi(include_dir: &Path) {
@@ -220,7 +218,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
     println!("cargo:rerun-if-env-changed=DEW_RUST_HOME");
     println!("cargo:rerun-if-env-changed=DEW_RUST_KEPT");
-    println!("cargo:rerun-if-env-changed=DEW_RUST_ARTIFACTS");
 
     let target = env::var("TARGET").expect("TARGET set");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));

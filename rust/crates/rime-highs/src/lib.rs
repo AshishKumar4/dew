@@ -737,9 +737,9 @@ mod tests {
         // 1. Cold fetch verifies archive handle-bound, caches `.tar.gz`, ignores legacy unpacked dir,
         //    and extracts into digest-namespaced `$OUT_DIR/highs-src-<sha16>`.
         let mut fetches = 0usize;
-        let (cached_path, cold_src) = archive::resolve_verified_archive(
+        let cold = archive::resolve_verified_archive(
             &cache_root,
-            &[],
+            None,
             &out_cold,
             commit,
             top_dir,
@@ -750,6 +750,8 @@ mod tests {
             },
         )
         .expect("cold archive resolution");
+        let cached_path = cold.archive_path;
+        let cold_src = cold.src_dir;
         assert_eq!(fetches, 1);
         assert_eq!(cold_src, archive::digest_src_dir(&out_cold, &expected_sha));
         assert_eq!(
@@ -757,12 +759,12 @@ mod tests {
             "// authentic HiGHS source\n"
         );
 
-        // 2. Warm build re-verifies cached `.tar.gz` without fetching and extracts cleanly, and
-        //    mirrors the verified tarball into a newly attached shared archive cache when absent.
-        let shared_root = base.join("shared_artifacts_highs");
-        let (_, warm_src) = archive::resolve_verified_archive(
+        // 2. Warm build re-verifies cached `.tar.gz` without fetching and mirrors into a newly
+        //    attached local `DEW_RUST_KEPT/highs` mirror.
+        let kept_root = base.join("kept_highs");
+        let warm = archive::resolve_verified_archive(
             &cache_root,
-            &[shared_root.as_path()],
+            Some(&kept_root),
             &out_warm,
             commit,
             top_dir,
@@ -770,120 +772,123 @@ mod tests {
             |_| Err("warm build must not refetch".to_owned()),
         )
         .expect("warm archive resolution");
+        assert!(warm.mirror_notice.is_none());
         assert_eq!(
-            fs::read_to_string(warm_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            fs::read_to_string(warm.src_dir.join("src/interfaces/highs_c_api.cpp")).unwrap(),
             "// authentic HiGHS source\n"
         );
-        let shared_archive = shared_root.join(format!("highs-{commit}.tar.gz"));
+        let kept_archive = kept_root.join(format!("highs-{commit}.tar.gz"));
         assert!(
-            shared_archive.is_file(),
-            "warm local hit should mirror verified archive into writable shared cache"
+            kept_archive.is_file(),
+            "warm local hit should mirror verified archive into writable kept mirror"
         );
 
-        // 2b. Offline consumer (fresh local cache + empty primary DEW_RUST_KEPT + seeded fallback
-        //     DEW_RUST_ARTIFACTS + failing network fetcher) resolves from the fallback cache,
-        //     verifies SHA-256, mirrors to primary kept cache, and warms its local cache offline.
+        // 2b. Warm local hit with a CORRUPT existing mirror MUST detect and atomically repair it
+        //     (surfacing a repair notice) so a subsequent offline reader succeeds without network.
+        fs::copy(&bad_tar, &kept_archive).unwrap();
+        let repaired = archive::resolve_verified_archive(
+            &cache_root,
+            Some(&kept_root),
+            &base.join("out_warm_repair"),
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("warm build must not refetch when repairing mirror".to_owned()),
+        )
+        .expect("warm local hit must repair corrupt kept mirror");
+        assert!(
+            repaired
+                .mirror_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("repaired corrupt HiGHS mirror")),
+            "expected explicit mirror repair notice, got {:?}",
+            repaired.mirror_notice
+        );
+
+        // Offline consumer (fresh local cache + failing fetcher) now resolves cleanly from the
+        // repaired `DEW_RUST_KEPT/highs` mirror.
         let offline_local = base.join("offline_local_cache");
-        let offline_kept = base.join("offline_kept_highs");
         let out_offline = base.join("out_offline");
-        let (offline_path, offline_src) = archive::resolve_verified_archive(
+        let offline = archive::resolve_verified_archive(
             &offline_local,
-            &[offline_kept.as_path(), shared_root.as_path()],
+            Some(&kept_root),
             &out_offline,
             commit,
             top_dir,
             &expected_sha,
             |_| Err("offline netns: curl cannot resolve github.com".to_owned()),
         )
-        .expect("offline build must succeed from verified shared archive cache");
-        assert_eq!(offline_path, offline_local.join(format!("highs-{commit}.tar.gz")));
-        assert!(offline_path.is_file());
-        assert!(
-            offline_kept.join(format!("highs-{commit}.tar.gz")).is_file(),
-            "offline fallback hit should mirror verified archive into primary DEW_RUST_KEPT cache"
-        );
+        .expect("offline build must succeed from repaired kept mirror");
+        assert_eq!(offline.archive_path, offline_local.join(format!("highs-{commit}.tar.gz")));
+        assert!(offline.archive_path.is_file());
         assert_eq!(
-            fs::read_to_string(offline_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            fs::read_to_string(offline.src_dir.join("src/interfaces/highs_c_api.cpp")).unwrap(),
             "// authentic HiGHS source\n"
         );
 
-        // 2c. Cold online fetch with a writable shared root publishes verified bytes to BOTH local
-        //     and shared caches so a subsequent offline builder succeeds without network.
+        // 2c. Warm local hit with a SYMLINKED mirror MUST fail closed (never ignore `Refused`).
+        #[cfg(unix)]
+        {
+            let link_mirror = base.join("warm_link_mirror");
+            fs::create_dir_all(&link_mirror).unwrap();
+            std::os::unix::fs::symlink(
+                &good_tar,
+                link_mirror.join(format!("highs-{commit}.tar.gz")),
+            )
+            .unwrap();
+            let err = archive::resolve_verified_archive(
+                &cache_root,
+                Some(&link_mirror),
+                &base.join("out_warm_link_mirror"),
+                commit,
+                top_dir,
+                &expected_sha,
+                |_| Err("warm build must not refetch".to_owned()),
+            )
+            .err()
+            .expect("warm local hit with symlinked mirror must fail closed");
+            assert!(err.contains("refused"), "unexpected error: {err}");
+        }
+
+        // 2d. Cold online fetch with a writable kept mirror publishes verified bytes to BOTH local
+        //     and kept mirror so a subsequent offline builder succeeds without network.
         let cold2_local = base.join("cold2_local");
-        let cold2_shared = base.join("cold2_shared");
+        let cold2_kept = base.join("cold2_kept");
         let out_cold2 = base.join("out_cold2");
-        let (_, _) = archive::resolve_verified_archive(
+        let cold2 = archive::resolve_verified_archive(
             &cold2_local,
-            &[cold2_shared.as_path()],
+            Some(&cold2_kept),
             &out_cold2,
             commit,
             top_dir,
             &expected_sha,
             |dst| fs::copy(&good_tar, dst).map(|_| ()).map_err(|e| e.to_string()),
         )
-        .expect("cold fetch with writable shared cache");
-        assert!(cold2_shared.join(format!("highs-{commit}.tar.gz")).is_file());
+        .expect("cold fetch with writable kept mirror");
+        assert!(cold2.mirror_notice.is_none());
+        assert!(cold2_kept.join(format!("highs-{commit}.tar.gz")).is_file());
 
-        let offline2_local = base.join("offline2_local");
-        let (off2_path, off2_src) = archive::resolve_verified_archive(
-            &offline2_local,
-            &[cold2_shared.as_path()],
-            &base.join("out_offline2"),
-            commit,
-            top_dir,
-            &expected_sha,
-            |_| Err("offline netns: must use verified shared archive without network".to_owned()),
-        )
-        .expect("second offline builder must resolve from cold-published shared cache");
-        assert_eq!(off2_path, offline2_local.join(format!("highs-{commit}.tar.gz")));
-        assert_eq!(
-            fs::read_to_string(off2_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
-            "// authentic HiGHS source\n"
-        );
-
-        // 2d. Tampered archive in shared cache MUST fail closed (never silently refetch or unpack).
-        let bad_shared = base.join("bad_shared");
-        fs::create_dir_all(&bad_shared).unwrap();
-        fs::copy(&bad_tar, bad_shared.join(format!("highs-{commit}.tar.gz"))).unwrap();
+        // 2e. Offline consumer seeing a tampered archive in kept mirror MUST fail closed.
+        let bad_kept = base.join("bad_kept");
+        fs::create_dir_all(&bad_kept).unwrap();
+        fs::copy(&bad_tar, bad_kept.join(format!("highs-{commit}.tar.gz"))).unwrap();
         let err = archive::resolve_verified_archive(
-            &base.join("empty_local_for_bad_shared"),
-            &[bad_shared.as_path()],
-            &base.join("out_bad_shared"),
+            &base.join("empty_local_for_bad_kept"),
+            Some(&bad_kept),
+            &base.join("out_bad_kept"),
             commit,
             top_dir,
             &expected_sha,
-            |_| Err("tampered shared cache must refuse loudly, not refetch".to_owned()),
+            |_| Err("tampered kept mirror must refuse loudly, not refetch".to_owned()),
         )
-        .expect_err("tampered shared archive must fail SHA-256 verification");
+        .err()
+        .expect("tampered kept archive must fail SHA-256 verification");
         assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
-
-        // 2e. Symlink in shared cache MUST fail closed even when targeting the authentic tarball.
-        #[cfg(unix)]
-        {
-            let link_shared = base.join("link_shared");
-            fs::create_dir_all(&link_shared).unwrap();
-            std::os::unix::fs::symlink(
-                &good_tar,
-                link_shared.join(format!("highs-{commit}.tar.gz")),
-            )
-            .unwrap();
-            let err = archive::resolve_verified_archive(
-                &base.join("empty_local_for_link_shared"),
-                &[link_shared.as_path()],
-                &base.join("out_link_shared"),
-                commit,
-                top_dir,
-                &expected_sha,
-                |_| Err("symlinked shared cache must refuse loudly, not refetch".to_owned()),
-            )
-            .expect_err("symlinked shared archive must be rejected");
-            assert!(err.contains("regular file"), "unexpected error: {err}");
-        }
 
         // 3. Oversized cached archive is refused before reading past the bound.
         let err = archive::resolve_verified_archive_bounded(
             &cache_root,
-            &[],
+            None,
             &out_tampered,
             commit,
             top_dir,
@@ -891,7 +896,8 @@ mod tests {
             16,
             |_| Err("oversized cache must refuse loudly, not refetch".to_owned()),
         )
-        .expect_err("archive exceeding max_bytes must fail");
+        .err()
+        .expect("archive exceeding max_bytes must fail");
         assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
 
         // 4. Tampering cached `.tar.gz` with mutated C++ source (identical LICENSE.txt) is refused
@@ -899,14 +905,15 @@ mod tests {
         fs::copy(&bad_tar, &cached_path).unwrap();
         let err = archive::resolve_verified_archive(
             &cache_root,
-            &[],
+            None,
             &out_tampered,
             commit,
             top_dir,
             &expected_sha,
             |_| Err("tampered cache must refuse loudly, not silently refetch".to_owned()),
         )
-        .expect_err("tampered cached archive must fail SHA-256 verification");
+        .err()
+        .expect("tampered cached archive must fail SHA-256 verification");
         assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
         assert!(!archive::digest_src_dir(&out_tampered, &expected_sha).exists());
 
@@ -917,14 +924,15 @@ mod tests {
             std::os::unix::fs::symlink(&good_tar, &cached_path).unwrap();
             let err = archive::resolve_verified_archive(
                 &cache_root,
-                &[],
+                None,
                 &out_tampered,
                 commit,
                 top_dir,
                 &expected_sha,
                 |_| Err("symlink must refuse loudly, not refetch".to_owned()),
             )
-            .expect_err("symlinked cached archive must be rejected");
+            .err()
+            .expect("symlinked cached archive must be rejected");
             assert!(err.contains("regular file"), "unexpected error: {err}");
         }
 
@@ -1020,16 +1028,17 @@ mod tests {
                 &[],
             )
             .expect("prepare_cmake_prefix");
-            let (_, src_dir) = archive::resolve_verified_archive(
+            let src_dir = archive::resolve_verified_archive(
                 &cache_root,
-                &[],
+                None,
                 &shared_out,
                 commit,
                 top_dir,
                 sha,
                 |dst| fs::copy(tar_src, dst).map(|_| ()).map_err(|e| e.to_string()),
             )
-            .expect("resolve_verified_archive");
+            .expect("resolve_verified_archive")
+            .src_dir;
             let build_dir = cmake_prefix.join("build");
             let cfg = Command::new("cmake")
                 .arg("-S")
