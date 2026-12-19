@@ -671,26 +671,16 @@ def _assert_target_handle_legacy_pickle_and_provenance(h100: targets.GpuTarget) 
     class _LegacyGpuTarget:
         def __reduce__(self):
             legacy_state = {
-                "generation": h100.generation,
-                "device_kind": h100.device_kind,
-                "shared_limit": h100.shared_limit,
-                "dense_peaks": h100.dense_peaks,
-                "aliases": h100.aliases,
-                "multiprocessors": h100.multiprocessors,
-                "clock_hz": h100.clock_hz,
-                "memory_bandwidth": h100.memory_bandwidth,
-                "memory": h100.memory,
-                "l2_bytes": h100.l2_bytes,
-                "l2_partitions": h100.l2_partitions,
-                "measured": h100.measured,
-                "clocked": h100.clocked,
-                "int8_triton_gemm": h100.int8_triton_gemm,
-                "triton_gemm_fusions": h100.triton_gemm_fusions,
-                "dot_merger": h100.dot_merger,
-                "vmem_rate": h100.vmem_rate,
-                "compile_topology": h100.compile_topology,
-                "host_links": h100.host_links,
-                "clocks": h100.clocks,
+                "generation": h100.generation, "device_kind": h100.device_kind,
+                "shared_limit": h100.shared_limit, "dense_peaks": h100.dense_peaks,
+                "aliases": h100.aliases, "multiprocessors": h100.multiprocessors,
+                "clock_hz": h100.clock_hz, "memory_bandwidth": h100.memory_bandwidth,
+                "memory": h100.memory, "l2_bytes": h100.l2_bytes,
+                "l2_partitions": h100.l2_partitions, "measured": h100.measured,
+                "clocked": h100.clocked, "int8_triton_gemm": h100.int8_triton_gemm,
+                "triton_gemm_fusions": h100.triton_gemm_fusions, "dot_merger": h100.dot_merger,
+                "vmem_rate": h100.vmem_rate, "compile_topology": h100.compile_topology,
+                "host_links": h100.host_links, "clocks": h100.clocks,
             }
             return (object.__new__, (targets.GpuTarget,), legacy_state)
 
@@ -704,10 +694,44 @@ def _assert_target_handle_legacy_pickle_and_provenance(h100: targets.GpuTarget) 
     assert "clocked.gather" in b300_prov and b300_prov["clocked.gather"][2] == "NVIDIA B200"
     b300_unpickled = pickle.loads(pickle.dumps(b300_built))
     assert b300_unpickled._rime_handle.provenance == b300_built._rime_handle.provenance
+    # B300 store-only override keeps clocked.gather unchanged -> retains gather provenance;
+    # changing gather itself drops clocked.gather while preserving clockMHz and memory.
+    b300_store_only = b300_built.replace(
+        clocked={
+            **b300_built.clocked,
+            b300_built.device_kind: dataclasses.replace(b300_built.clocks, store=(1.2e-7, 3.0e-12)),
+        }
+    )
+    assert "clocked.gather" in {row[0] for row in b300_store_only._rime_handle.provenance}
+    b300_gather_changed = b300_built.replace(
+        clocked={
+            **b300_built.clocked,
+            b300_built.device_kind: dataclasses.replace(b300_built.clocks, gather=(1.0e-7, 2.0e-9)),
+        }
+    )
+    gather_fields = {row[0] for row in b300_gather_changed._rime_handle.provenance}
+    assert "clocked.gather" not in gather_fields and "clockMHz" in gather_fields and "memory" in gather_fields
     b300_reclocked = b300_built.replace(clock_hz=1.9e9)
     reclocked_fields = {row[0] for row in b300_reclocked._rime_handle.provenance}
     assert "clocked.gather" not in reclocked_fields and "clockMHz" not in reclocked_fields
     assert "memory" in reclocked_fields
+    assert b300_built.replace(clock_hz=b300_built.clock_hz) == b300_built
+
+    # RTX PRO 6000: clock_hz (2617 MHz boost) and clockMHz (2377 MHz under-load in loaded_clock)
+    # invalidate independently, including after pickling.
+    rtx = pickle.loads(pickle.dumps(generation.gpu_target("NVIDIA RTX PRO 6000 Blackwell Server Edition")))
+    assert rtx.part is not None
+    rtx_boost_changed = rtx.replace(clock_hz=2.5e9)
+    boost_fields = {row[0] for row in rtx_boost_changed._rime_handle.provenance}
+    assert "clock_hz" not in boost_fields and "clockMHz" in boost_fields
+    rtx_loaded_changed = rtx.replace(
+        measured={
+            **rtx.measured,
+            rtx.device_kind: dataclasses.replace(rtx.part, loaded_clock=2.1e9),
+        }
+    )
+    loaded_fields = {row[0] for row in rtx_loaded_changed._rime_handle.provenance}
+    assert "clockMHz" not in loaded_fields and "clock_hz" in loaded_fields
 
 
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:

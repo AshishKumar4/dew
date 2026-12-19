@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -16,7 +17,7 @@ use rime_facts::bounds::{
 };
 use rime_facts::catalog::{
     self, Architecture, ArchitectureRates, Clocked, Control, FactProvenance, IsaLegality, Measured,
-    Multiprocessor, RegisterRaises, SETMAXNREG, TargetSpec,
+    Multiprocessor, ProvenanceDep, RegisterRaises, SETMAXNREG, TargetSpec,
 };
 use rime_facts::{Provenance, ProvenanceKind, UnitKind};
 
@@ -2416,11 +2417,33 @@ fn facts_extract_residual_features(
 }
 
 /// Native Rust handle holding a target prepared for pricing (`PricedTarget`): its facts, read in
-/// O(1), and its units' rates, derived once.
+/// O(1), its units' rates, derived once, its bound provenance leaf dependencies, and its cached
+/// cross-process semantic key and hash.
 #[pyclass(name = "TargetHandle", module = "_rime", frozen)]
 #[derive(Clone)]
 pub struct PyTargetHandle {
-    pub priced: PricedTarget,
+    pub priced: Arc<PricedTarget>,
+    provenance_deps: Arc<[ProvenanceDep]>,
+    semantic_hash: u64,
+    semantic_key: Arc<str>,
+}
+
+impl PyTargetHandle {
+    fn from_spec(spec: TargetSpec, provenance_deps: Vec<ProvenanceDep>) -> PyResult<Self> {
+        debug_assert_eq!(spec.provenance.len(), provenance_deps.len());
+        let digest = spec.semantic_key_digest();
+        let semantic_hash = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let semantic_key: Arc<str> = Arc::from(TargetSpec::format_semantic_key(&digest));
+        let priced = Arc::new(PricedTarget::new(spec).map_err(val_err)?);
+        Ok(Self {
+            priced,
+            provenance_deps: Arc::from(provenance_deps),
+            semantic_hash,
+            semantic_key,
+        })
+    }
 }
 
 #[pymethods]
@@ -2447,7 +2470,8 @@ impl PyTargetHandle {
         vmem_rate=None,
         compile_topology=None,
         host_links=None,
-        provenance=None
+        provenance=None,
+        provenance_deps=None
     ))]
     fn new(
         generation: String,
@@ -2470,6 +2494,7 @@ impl PyTargetHandle {
         compile_topology: Option<String>,
         host_links: Option<&Bound<'_, PyAny>>,
         provenance: Option<Vec<PyProvenanceRow>>,
+        provenance_deps: Option<Vec<String>>,
     ) -> PyResult<Self> {
         let dense_peaks_map = extract_named_map(dense_peaks, |inner| {
             extract_named_map(Some(inner), |v| v.extract::<f64>())
@@ -2516,9 +2541,23 @@ impl PyTargetHandle {
             host_links: host_links_map,
             provenance: parsed_prov,
         };
-        Ok(Self {
-            priced: PricedTarget::new(spec).map_err(val_err)?,
-        })
+        let parsed_deps = match provenance_deps {
+            Some(raw_deps) => {
+                if raw_deps.len() != spec.provenance.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "provenance_deps length ({}) does not match provenance length ({})",
+                        raw_deps.len(),
+                        spec.provenance.len()
+                    )));
+                }
+                raw_deps
+                    .iter()
+                    .map(|raw| ProvenanceDep::parse_exact(raw).map_err(val_err))
+                    .collect::<PyResult<Vec<_>>>()?
+            }
+            None => ProvenanceDep::deps_for_spec(&spec),
+        };
+        Self::from_spec(spec, parsed_deps)
     }
 
     #[pyo3(signature = (**kwargs))]
@@ -2529,144 +2568,140 @@ impl PyTargetHandle {
         if kw.is_empty() {
             return Ok(self.clone());
         }
-        let mut spec = self.priced.spec().clone();
-        let mut any_changed = false;
+        let old = self.priced.spec();
+        let mut updated: Option<TargetSpec> = None;
         for (k, v) in kw.iter() {
             let name: String = k.extract()?;
-            let changed = match name.as_str() {
+            match name.as_str() {
                 "generation" => {
                     let next: String = v.extract()?;
-                    let diff = next != spec.generation;
-                    spec.generation = next;
-                    diff
+                    if next != old.generation {
+                        updated.get_or_insert_with(|| old.clone()).generation = next;
+                    }
                 }
                 "device_kind" => {
                     let next: String = v.extract()?;
-                    let diff = next != spec.device_kind;
-                    spec.device_kind = next;
-                    diff
+                    if next != old.device_kind {
+                        updated.get_or_insert_with(|| old.clone()).device_kind = next;
+                    }
                 }
                 "shared_limit" => {
                     let next: Option<i64> = v.extract()?;
-                    let diff = next != spec.shared_limit;
-                    spec.shared_limit = next;
-                    diff
+                    if next != old.shared_limit {
+                        updated.get_or_insert_with(|| old.clone()).shared_limit = next;
+                    }
                 }
                 "dense_peaks" => {
                     let next = extract_named_map(Some(&v), |inner| {
                         extract_named_map(Some(inner), |x| x.extract::<f64>())
                     })?;
-                    let diff = next != spec.dense_peaks;
-                    spec.dense_peaks = next;
-                    diff
+                    if next != old.dense_peaks {
+                        updated.get_or_insert_with(|| old.clone()).dense_peaks = next;
+                    }
                 }
                 "aliases" => {
                     let next: Vec<String> = v.extract()?;
-                    let diff = next != spec.aliases;
-                    spec.aliases = next;
-                    diff
+                    if next != old.aliases {
+                        updated.get_or_insert_with(|| old.clone()).aliases = next;
+                    }
                 }
                 "multiprocessors" => {
                     let next: Option<NonZeroU32> = v.extract()?;
-                    let diff = next != spec.multiprocessors;
-                    spec.multiprocessors = next;
-                    diff
+                    if next != old.multiprocessors {
+                        updated.get_or_insert_with(|| old.clone()).multiprocessors = next;
+                    }
                 }
                 "clock_hz" => {
                     let next: Option<f64> = v.extract()?;
-                    let diff = next != spec.clock_hz;
-                    spec.clock_hz = next;
-                    diff
+                    if next != old.clock_hz {
+                        updated.get_or_insert_with(|| old.clone()).clock_hz = next;
+                    }
                 }
                 "memory_bandwidth" => {
                     let next: Option<f64> = v.extract()?;
-                    let diff = next != spec.memory_bandwidth;
-                    spec.memory_bandwidth = next;
-                    diff
+                    if next != old.memory_bandwidth {
+                        updated.get_or_insert_with(|| old.clone()).memory_bandwidth = next;
+                    }
                 }
                 "memory" => {
                     let next: Option<i64> = v.extract()?;
-                    let diff = next != spec.memory;
-                    spec.memory = next;
-                    diff
+                    if next != old.memory {
+                        updated.get_or_insert_with(|| old.clone()).memory = next;
+                    }
                 }
                 "l2_bytes" => {
                     let next: Option<i64> = v.extract()?;
-                    let diff = next != spec.l2_bytes;
-                    spec.l2_bytes = next;
-                    diff
+                    if next != old.l2_bytes {
+                        updated.get_or_insert_with(|| old.clone()).l2_bytes = next;
+                    }
                 }
                 "l2_partitions" => {
                     let next: Option<i64> = v.extract()?;
-                    let diff = next != spec.l2_partitions;
-                    spec.l2_partitions = next;
-                    diff
+                    if next != old.l2_partitions {
+                        updated.get_or_insert_with(|| old.clone()).l2_partitions = next;
+                    }
                 }
                 "measured" => {
                     let next = extract_named_map(Some(&v), extract_measured)?;
-                    let diff = next != spec.measured;
-                    spec.measured = next;
-                    diff
+                    if next != old.measured {
+                        updated.get_or_insert_with(|| old.clone()).measured = next;
+                    }
                 }
                 "clocked" => {
                     let next = extract_named_map(Some(&v), extract_clocked)?;
-                    let diff = next != spec.clocked;
-                    spec.clocked = next;
-                    diff
+                    if next != old.clocked {
+                        updated.get_or_insert_with(|| old.clone()).clocked = next;
+                    }
                 }
                 "int8_triton_gemm" => {
                     let next: bool = v.extract()?;
-                    let diff = next != spec.int8_triton_gemm;
-                    spec.int8_triton_gemm = next;
-                    diff
+                    if next != old.int8_triton_gemm {
+                        updated.get_or_insert_with(|| old.clone()).int8_triton_gemm = next;
+                    }
                 }
                 "triton_gemm_fusions" => {
                     let next: bool = v.extract()?;
-                    let diff = next != spec.triton_gemm_fusions;
-                    spec.triton_gemm_fusions = next;
-                    diff
+                    if next != old.triton_gemm_fusions {
+                        updated.get_or_insert_with(|| old.clone()).triton_gemm_fusions = next;
+                    }
                 }
                 "dot_merger" => {
                     let next: bool = v.extract()?;
-                    let diff = next != spec.dot_merger;
-                    spec.dot_merger = next;
-                    diff
+                    if next != old.dot_merger {
+                        updated.get_or_insert_with(|| old.clone()).dot_merger = next;
+                    }
                 }
                 "vmem_rate" => {
                     let next: Option<f64> = v.extract()?;
-                    let diff = next != spec.vmem_rate;
-                    spec.vmem_rate = next;
-                    diff
+                    if next != old.vmem_rate {
+                        updated.get_or_insert_with(|| old.clone()).vmem_rate = next;
+                    }
                 }
                 "compile_topology" => {
                     let next: Option<String> = v.extract()?;
-                    let diff = next != spec.compile_topology;
-                    spec.compile_topology = next;
-                    diff
+                    if next != old.compile_topology {
+                        updated.get_or_insert_with(|| old.clone()).compile_topology = next;
+                    }
                 }
                 "host_links" => {
                     let next = extract_named_map(Some(&v), |x| x.extract::<f64>())?;
-                    let diff = next != spec.host_links;
-                    spec.host_links = next;
-                    diff
+                    if next != old.host_links {
+                        updated.get_or_insert_with(|| old.clone()).host_links = next;
+                    }
                 }
                 other => {
                     return Err(PyTypeError::new_err(format!(
                         "TargetHandle.replace() got unexpected keyword argument {other:?}"
                     )));
                 }
-            };
-            if changed {
-                any_changed = true;
-                spec.invalidate_provenance_for(&name);
             }
         }
-        if !any_changed {
+        let Some(mut spec) = updated else {
             return Ok(self.clone());
-        }
-        Ok(Self {
-            priced: PricedTarget::new(spec).map_err(val_err)?,
-        })
+        };
+        let mut deps = self.provenance_deps.to_vec();
+        spec.retain_valid_provenance(&mut deps, old);
+        Self::from_spec(spec, deps)
     }
 
     #[getter] fn generation(&self) -> &str { &self.priced.spec().generation }
@@ -2816,26 +2851,29 @@ impl PyTargetHandle {
         self.priced.spec().tensor_rate(mode)
     }
 
-    fn semantic_key(&self) -> String {
-        self.priced.spec().semantic_key()
+    fn semantic_key(&self) -> &str {
+        &self.semantic_key
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, PyTargetHandle>>()
-            .is_ok_and(|o| self.priced.spec().semantic_eq(o.priced.spec()))
+        other.extract::<PyRef<'_, PyTargetHandle>>().is_ok_and(|o| {
+            Arc::ptr_eq(&self.priced, &o.priced)
+                || (self.semantic_hash == o.semantic_hash
+                    && self.priced.spec().semantic_eq(o.priced.spec()))
+        })
     }
 
     fn __hash__(&self) -> u64 {
-        let digest = self.priced.spec().semantic_key_digest();
-        u64::from_le_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ])
+        self.semantic_hash
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let cls = py.get_type::<PyTargetHandle>();
         let s = self.priced.spec();
+        let deps = PyList::empty(py);
+        for dep in self.provenance_deps.iter() {
+            deps.append(dep.as_str())?;
+        }
         let items: Vec<Py<PyAny>> = vec![
             s.generation.as_str().into_pyobject(py)?.into_any().unbind(),
             s.device_kind.as_str().into_pyobject(py)?.into_any().unbind(),
@@ -2861,6 +2899,7 @@ impl PyTargetHandle {
             s.compile_topology.as_deref().into_pyobject(py)?.into_any().unbind(),
             self.host_links(py)?.into_any().unbind(),
             self.provenance(py)?.into_any().unbind(),
+            deps.into_any().unbind(),
         ];
         let args = PyTuple::new(py, items)?;
         (cls, args).into_pyobject(py)
@@ -2894,9 +2933,8 @@ fn facts_family_for(generation: &str) -> Option<String> {
 }
 
 fn target_handle_from_spec(spec: TargetSpec) -> PyResult<PyTargetHandle> {
-    Ok(PyTargetHandle {
-        priced: PricedTarget::new(spec).map_err(val_err)?,
-    })
+    let deps = ProvenanceDep::deps_for_spec(&spec);
+    PyTargetHandle::from_spec(spec, deps)
 }
 
 #[pyfunction]
