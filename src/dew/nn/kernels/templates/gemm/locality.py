@@ -17,7 +17,7 @@ from typing import Protocol, runtime_checkable
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.core import ShapedArray
+from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import fuser
 from jax.extend import core
@@ -377,7 +377,13 @@ def dense_needs(hooks):
 
 
 def dense_hook_shape(hook, shape):
+    """The tile `hook` is traced at in place of a `shape` one: its program's whole inputs where it needs them
+    (`DenseProgram`), else `shape` widened to whole units of its columns: a codec's block, its output form's
+    (`RowProgram.unit`) and a unit it is declared local at (`hooks.local_unit`: a block-wise update's, row
+    17897), so no probe calls it at a part of one."""
+    from .hooks import local_unit
     from .quantized import QuantizedRows
+
     codec = _codec(hook)
     if codec is not None:
         return shape[0], math.lcm(shape[1], codec.block)
@@ -391,7 +397,7 @@ def dense_hook_shape(hook, shape):
     # A restriction runs on whole output-form units of columns (`RowProgram.unit`).
     rule = rule.row if isinstance(rule, DenseProgram) else rule
     unit = rule.unit if isinstance(rule, RowProgram) else 1
-    return shape[0], math.lcm(shape[1], unit)
+    return shape[0], math.lcm(shape[1], unit, local_unit(hook) or 1)
 
 
 def dense_fits(hooks, before, after):
@@ -434,6 +440,18 @@ def _program(hook):
     if isinstance(hook, QuantizedRows):
         return hook if hook.activation is None or isinstance(hook.activation, DenseProgram) else None
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
+
+
+def proven(rule) -> int | None:
+    """The columns `rule`, a hook's whole program restricted to a fragment (`RowProgram`, a dense one's
+    `DenseProgram`), computes on its own in whole multiples of where it computes each cell of a row and its
+    unit of columns alone (`RowProgram.cell`): its unit, None where no cell restricts. At one column any slice
+    of a tile's columns computes its own, column-local by proof as a declared hook is (`hooks.ColumnLocal`);
+    at an output form's blocks (`quantized.Form`'s sums of three, 24 or 32 columns) a slice of whole blocks
+    does, a launch's read-out chunked only at multiples of them (`hooks.local_unit`, `pricing.hook_stagings`):
+    a plain epilogue's (`bound`) and a recipe codec's activation (`quantized.QuantizedRows`)."""
+    row = rule.row if isinstance(rule, DenseProgram) else rule
+    return row.unit if isinstance(row, RowProgram) and row.cell is not None else None
 
 
 def tile_callable(hook) -> bool:
@@ -742,9 +760,13 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 if recipe is not None:
                     return tuning.prepared_as(recipe)
             rule = RowProgram(hook, tuple(inputs), tuple(axes), unit)
+            # Column-local as declared, or an epilogue's at the unit its restriction proves (`proven`); a
+            # prologue's pullback reads its declaration alone (`gemm_route._pulled_launch`).
+            local = 1 if column_local(hook) else proven(rule) if name == 'epilogue' else None
             if ba.get('dense'):
                 rule = DenseProgram(rule)
-            return tuning.prepared_as(ColumnLocal(rule, rows_local=True) if column_local(hook) else rule)
+            held = rule if local is None else ColumnLocal(rule, rows_local=True, unit=local)
+            return tuning.prepared_as(held)
         return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
 
     before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)
@@ -761,12 +783,14 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         unit = math.lcm(*(form.unit for form in forms if form is not None))
         after = bind('epilogue', extent, first, jnp.float32, hooks.accumulators, unit)
         # Matrices side by side (`beside`), each its own output of its own width, the logical domain its
-        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding is the
-        # first's (a hook declared local, bound as it is at every width), sideless; another width's own
-        # domain binds another program, which no launch shares, so none runs it.
-        if set(beside) - {first} and (ba.get('epilogue_operands') or any(
-                bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit) is not after
-                for width in set(beside) - {first})):
+        # epilogue is bound on: one epilogue every output's tiles run only where each width's binding runs
+        # the first's program (`_alike`: a hook declared local, bound as it is at every width, or one cell's
+        # program at every width, the same values captured), sideless; another width's own domain binds
+        # another program (a hook reading its width), which no launch shares, so none runs it.
+        widths = set(beside) - {first}
+        if widths and (ba.get('epilogue_operands') or not all(
+                _alike(after, bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit))
+                for width in widths)):
             after, handed = None, hooks.epilogue
         elif not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
@@ -777,21 +801,91 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
 
 
-def cell_computed(epilogue) -> bool:
-    """Whether an epilogue as bound (`bound`) computes each cell of its output from that cell's values alone,
-    so it runs alike on any columns of the domain it was bound on (a map over each device's columns,
-    `gemm_route.columns_mapped`): a hook its maker declares local, or a restriction with a cell
-    (`RowProgram.cell`, a dense program's row program's), a quantizer's by its activation's; never a dense
-    program that needs its rows whole, nor a user's hook unbound."""
+def _alike(first, other) -> bool:
+    """Whether two bindings of one epilogue (`bound`'s, each its own output's domain) run one program on
+    every tile: the same binding (a hook declared local), or restrictions each computed by a cell
+    (`RowProgram.cell`) of one context (its axes, unit and operands' dtypes) whose closed programs are one:
+    their structure the same in this process (`terms.jaxpr_digest`'s in-process key: every equation, its
+    primitive, parameters and context, every nested program, by their identities) and each constant they
+    and their nested programs capture, in turn, one value (`_same`), so any tile of either is that cell's
+    map (row 17883: a grouped-query projection's round trip through bf16 at 128 query and 64 key
+    columns)."""
+    if other is first:
+        return True
+    mine, theirs = _cell(first), _cell(other)
+    if mine is None or theirs is None:
+        return False
+    (context, captured), (other_context, other_captured) = mine, theirs
+    return context == other_context and len(captured) == len(other_captured) and all(
+        _same(constant, held) for constant, held in zip(captured, other_captured, strict=True))
+
+
+def _cell(binding) -> tuple[tuple, list] | None:
+    """A binding's cell (`RowProgram.cell`, at traced block indices and its unit's operands) as `_alike`
+    compares it: its context beside its closed program's in-process structure, and the constants it and
+    its nested programs capture (`_captured`), held live, never read back; None where no cell computes it."""
+    from dew.algebra.terms import jaxpr_digest
+
+    rule = _program(binding)
+    rule = rule.row if isinstance(rule, DenseProgram) else rule
+    if not isinstance(rule, RowProgram) or rule.cell is None:
+        return None
+    cell = rule.cell
+    shapes = tuple(jax.ShapeDtypeStruct(tuple(1 if axis is None else (1, rule.unit)[axis] for axis in dims),
+                                        full.dtype)
+                   for dims, full in zip(rule.axes, rule.inputs, strict=True))
+    index = jax.ShapeDtypeStruct((), jnp.int32)
+
+    def cell_of(row, column, *tiles):
+        return cell((row, column), (), *tiles)
+
+    closed = jax.make_jaxpr(cell_of)(index, index, *shapes)
+    structure = jaxpr_digest(closed, in_process=True)
+    return (rule.axes, rule.unit, tuple(shape.dtype for shape in shapes), structure), _captured(closed)
+
+
+def _captured(program: core.Jaxpr) -> list:
+    """The constants a program captures, then each nested program's, in its equations' order."""
+    found = list(program.consts)
+    for equation in program.eqns:
+        for inner in core.jaxprs_in_params(equation.params):
+            found.extend(_captured(inner))
+    return found
+
+
+def _same(constant, other) -> bool:
+    """Whether two cells' captured constants are one value: the same object, or host values of one shape,
+    dtype and bits. A live value (an enclosing trace's, a device array) is its identity: two apart differ
+    whatever they hold, as a hook choosing between two of its trace's scalars by its width binds two
+    programs, and none is read back to compare."""
+    if constant is other:
+        return True
+    if any(isinstance(each, (Tracer, jax.Array)) for each in (constant, other)):
+        return False
+    constant, other = np.asarray(constant), np.asarray(other)
+    return (constant.shape == other.shape and constant.dtype == other.dtype
+            and np.ascontiguousarray(constant).tobytes() == np.ascontiguousarray(other).tobytes())
+
+
+def cell_columns(epilogue) -> int | None:
+    """The columns of each cell an epilogue as bound (`bound`) computes from that cell's values alone, so it
+    runs alike on any whole cells of the domain it was bound on (a map over each device's columns,
+    `gemm_route.columns_mapped`): a hook its maker declares local, at its declared unit (`hooks.local_unit`:
+    a block-wise hook's 32), or a restriction with a cell (`RowProgram.cell`, a dense program's row
+    program's), at its unit, a quantizer's by its activation's; None for a dense program that needs its rows
+    whole, or a user's hook unbound."""
+    from .hooks import local_unit
     from .quantized import QuantizedRows
 
     rule = _program(epilogue)
     if rule is None:
-        return _declared_local(epilogue)
+        return (local_unit(epilogue) or 1) if _declared_local(epilogue) else None
     if isinstance(rule, QuantizedRows):
         rule = rule.activation
     rule = rule.row if isinstance(rule, DenseProgram) else rule
-    return not isinstance(rule, RowProgram) or rule.cell is not None
+    if not isinstance(rule, RowProgram):
+        return 1
+    return None if rule.cell is None else rule.unit
 
 
 def _restricts_whole(epilogue) -> bool:

@@ -11,6 +11,7 @@ the read's cotangent and the streams' other cotangent once each and writes the t
 each program a block of rows by a block of every stream's runs, each stream's gate and slope formed in fp32 in
 registers (`precision.logistic_and_slope`), each cotangent rounded once."""
 
+import contextlib
 import math
 
 import jax
@@ -23,7 +24,7 @@ from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import outputs
 from dew.nn.kernels.templates.gemm import wide
 from dew.nn.precision import logistic_and_slope
-from dew.nn.sharding import automatic_axes, manual_map
+from dew.nn.sharding import automatic_axes, manual_map, typed_mesh
 
 ROWS = 8
 """The rows a program reads."""
@@ -49,10 +50,12 @@ def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: ja
 
     `s` the one logistic and `s'` its slope as the run's numerics form it (`precision.logistic_and_slope`),
     each formed in fp32 and rounded once. A launch's on a GPU or interpreted (`interpret`), XLA's arithmetic
-    of the same elsewhere (`_arithmetic`). On a mesh a launch reads each device's own rows (`_per_shard`:
-    the rows the streams' logical `axes`, `[..., ways, width]`'s, and their own placement place); XLA's
-    arithmetic runs over the mesh as it is; either way each cotangent placed as its operand's type places it
-    (`mesh.explicit_placement`, its mesh with it: a replicated one's replicated)."""
+    of the same elsewhere (`_arithmetic`). On a mesh, the context's or, outside any, the one the streams'
+    type places them on (`sharding.typed_mesh`), a launch reads each device's own rows (`_per_shard`:
+    the rows the streams' logical `axes`, `[..., ways, width]`'s, and their own placement place, each Auto
+    axis no axes name holding them whole); XLA's arithmetic runs over the mesh as it is; either way each
+    cotangent placed as its operand's type places it (`mesh.explicit_placement`, its mesh with it: a
+    replicated one's replicated)."""
     *lead, ways, width = streams.shape
     if up.shape != (*lead, ways * width) or d_read.shape != (*lead, width) or (
             other is not None and other.shape != streams.shape):
@@ -60,10 +63,11 @@ def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: ja
                          f"[..., ways, width] and the read's cotangent [..., width] of one rows, not "
                          f"{up.shape}, {streams.shape}, {d_read.shape}")
     walked = interpret is not None or native_supported()
-    if walked and automatic_axes():
-        found = _per_shard(up, streams, d_read, other, axes=axes, interpret=bool(interpret))
-    else:
-        found = _flat(up, streams, d_read, other, walked=walked, interpret=bool(interpret))
+    with typed_mesh(streams) if walked else contextlib.nullcontext():
+        if walked and automatic_axes():
+            found = _per_shard(up, streams, d_read, other, axes=axes, interpret=bool(interpret))
+        else:
+            found = _flat(up, streams, d_read, other, walked=walked, interpret=bool(interpret))
     placed = (explicit_placement(jax.typeof(up)), explicit_placement(jax.typeof(streams)))
     d_up, d_streams = (each if sharding is None else jax.sharding.reshard(each, sharding)
                        for each, sharding in zip(found, placed, strict=True))

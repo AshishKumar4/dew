@@ -659,6 +659,22 @@ def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_eac
 
 
 @pytest.mark.mesh(devices=4)
+def test_a_swiglu_split_by_an_explicit_data_axis_beside_an_auto_axis_takes_its_kernel_by_its_placement():
+    """A bf16 SwiGLU's operands split by an Explicit data axis of two beside an Auto tensor axis of two, no
+    logical axes named, on an H100: the fused kernel takes them, placed as their type places them, the Auto
+    axis whole in its map (`norm_swiglu.shard_spec`), where its admission refused them before any shard was
+    mapped (row 17873)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                axis_types=(AxisType.Explicit, AxisType.Auto))
+    gate, up = (jax.device_put(jnp.ones((32, 256), jnp.bfloat16), NamedSharding(mesh, PartitionSpec("data")))
+                for _ in range(2))
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        assert norm_swiglu.swiglu_kernel("pallas", gate, up) == "pallas"
+
+
+@pytest.mark.mesh(devices=4)
 def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_mixed_streams():
     """Row 15739: a collapsed norm's forward and reverse forming its streams in their launches from a
     hyper-connection's mix (`_collapsed_with_mean_square`'s and `_collapsed_backward_call`'s `formed`,

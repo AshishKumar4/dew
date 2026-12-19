@@ -569,15 +569,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         divide its block's parts (`_parts_staged`)."""
         from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import column_local
+        from .templates.gemm.hooks import local_unit
 
         hooks = ba.arguments['hooks']
-        if hooks.epilogue is not None and column_local(hooks.epilogue):
+        unit = None if hooks.epilogue is None else local_unit(hooks.epilogue)
+        if unit is not None:
             held = hooks.accumulators + sum(len(held_axes(axes)) > 1 and run_index(axes) == 0
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
-            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms), target)
+            tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms, unit), target)
         return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
 
     def _read_out(self, ba, tile: tiling.Tiles, stagings: tuple, target) -> tiling.Tiles:
@@ -1066,18 +1067,29 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return self.candidate(ba, config, target) and self.dense_hook_geometry(ba, config, target)
 
     def dense_hook_geometry(self, ba, config, target):
+        """`_GroupedLaunch.dense_hook_geometry` of a launch whose fragments run its hooks' programs: a hook
+        declared local at a unit (`hooks.local_unit`: a block-wise update's) read out at whole units of it
+        a chunk (`hooks.read_out`), checked before any register model or emitter calls it at a part of one,
+        whether or not its call is split (row 17897: a 24-column block's update read out 64 columns at a
+        time); a dense hook's (`locality.dense_needs`) whole at the tile its fragment spans."""
         from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import read_out
+        from .templates.gemm.hooks import local_unit, read_out
         from .templates.gemm.locality import dense_fits, dense_needs
 
         hooks = ba.arguments['hooks']
-        if not dense_needs(hooks):
+        epilogue = hooks.after()
+        unit, dense = None if epilogue is None else local_unit(epilogue), dense_needs(hooks)
+        if not dense and (unit or 1) == 1:
             return True
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         width = pricing.tile_columns(config, family)
         stored = _stored_dtypes(ba)
         read = read_out(family, (config.share, width), stored, quantized.forms_of(hooks.out_forms, stored),
-                        config.staging, hooks.after()).columns or family.chunk_columns(width)
+                        config.staging, epilogue).columns or family.chunk_columns(width)
+        if unit and read % unit:
+            return False
+        if not dense:
+            return True
         rewritten = self._prologue_rewritten(ba, family)
         role_rows = family.rewriting.role_rows if rewritten else config.share
         # The tile a prologue sees: a consumer's depth half of a kernel gradient's stage, or its role's rows.

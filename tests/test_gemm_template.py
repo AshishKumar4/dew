@@ -540,6 +540,36 @@ def test_a_launch_storing_its_rows_block_sums_compiles_within_the_resources_it_p
     assert not (failed := kc.mosaic_failures(found, traced_models=True)), failed
 
 
+@pytest.mark.parametrize(("call", "block", "unit", "read"), [
+    (_dense_row_sums, 32, 32, 32), (_dense_row_sums, 24, 24, 64), (_indexer_scores, 3, 3, 64)],
+    ids=["32-column sums", "24-column sums", "three heads"])
+def test_a_block_summed_epilogue_reads_a_32_column_staging_out_at_whole_blocks_alone(call, block, unit, read):
+    """A launch storing its rows' sums over blocks of columns (`quantized.Form(block, summed)`) on a B200:
+    its whole program restricted at a unit of its blocks binds it local at that unit (`locality.proven`,
+    `hooks.local_unit`), not at any slice (`hooks.column_local`), so a tcgen05 tile staging 32 columns reads
+    it out 32 at a time where its blocks are 32 columns (row 17199's review: its issuer's 64 doubled the
+    live accumulator and side columns where it was taken as not local), and at its issuer's own 64 where
+    no 32-column chunk holds whole blocks (24, three), as the call's read-out decision states it for its
+    kernel and its register model (`hooks.read_out`)."""
+    from dew.nn.kernels.grouped_mosaic import _stored_dtypes
+    from dew.nn.kernels.templates import stores
+
+    function, shapes = call(block)
+    with generation.assumed("sm100"), tuning.seen() as seen:
+        jax.eval_shape(function, *shapes)
+        target = generation.gpu_target()
+    [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    bound = launch.arguments.arguments["hooks"]
+    tile = tiling.Tiles(128, 64, 64, 4, 1, family="tcgen05", staging=(32, stores.OUTPUT_BUFFERS))
+    family = pricing.family_of(tile, jnp.bfloat16, target)
+    dtypes = _stored_dtypes(launch.arguments)
+    forms = quantized.forms_of(bound.out_forms, dtypes)
+    assert hooks.local_unit(bound.epilogue) == unit and not hooks.column_local(bound.epilogue), bound
+    reading = hooks.read_out(family, (tile.share, pricing.tile_columns(tile, family)), dtypes, forms,
+                             tile.staging, bound.epilogue)
+    assert reading.columns == read, reading
+
+
 def test_an_a100s_indexer_shaped_row_sums_replay_for_tuning_at_their_stated_sizes():
     """Row 17199 review: the indexer-shaped call's launch as the tuner records, keys, stores and times it
     (`tuning.seen`, `tuning_run`) states its groups' sizes by their values, as the call does (`tuning.shapes`:
@@ -1246,9 +1276,10 @@ def test_a_kernel_gradients_epilogue_side_split_by_its_type_takes_no_launch_read
     context, its rows and cotangent whole on each of an Explicit mesh's two devices and the momentum its
     epilogue updates replicated or split across them by its columns, its placement its type's alone: the
     launch is placed as every operand it reads lies, the epilogue's sides among them (`launched_whole`, as
-    the forward's), so the replicated side's call takes Mosaic's launch and the split side's alone none,
-    which would read it as if whole (XLA gathering it to every device, or refusing), XLA's program running
-    the update where it lies (row 17801); bitwise the update of the gradient XLA sums."""
+    the forward's), so the replicated side's call takes Mosaic's launch over its whole width and the split
+    side's none reading it as if whole (row 17801): each device's columns their own launch, on the mesh the
+    momentum's type names (`gemm_route.columns_mapped`, `sharding.typed_mesh`: row 17871, where it took
+    none, XLA's program running the update); bitwise the update of the gradient XLA sums."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     x, dy, momentum, decay, scale, rows, want = _momentum_drawn(17801)
@@ -1268,8 +1299,9 @@ def test_a_kernel_gradients_epilogue_side_split_by_its_type_takes_no_launch_read
         with tuning.seen() as launched:
             jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
         got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
-    mosaic = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
-    assert bool(mosaic) is not split, mosaic
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert widths == {WIDTH // 2 if split else WIDTH}, widths
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
@@ -1344,13 +1376,122 @@ def test_a_kernel_gradients_columns_split_by_an_explicit_axis_run_each_devices_o
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+def _blocks_centered(dw, momentum):
+    """A momentum updated by its gradient less each 32-column block's mean: a hook reading whole blocks,
+    every tile it is called at whole blocks of 32 columns."""
+    blocks = dw.reshape(*dw.shape[:-1], -1, 32)
+    return momentum + (blocks - blocks.mean(-1, keepdims=True)).reshape(dw.shape)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_kernel_gradients_columns_split_off_its_epilogues_blocks_keep_the_whole_epilogue():
+    """A grouped kernel gradient (`gemm.gemm_t`) of 96 columns traced for an sm90's native launch in its
+    Explicit mesh's context, the momentum its epilogue updates split by its columns over two devices (48
+    each), its update declared local at blocks of 32 columns (`hooks.ColumnLocal(unit=32)`: each block less
+    its mean): a device's 48 columns hold no whole blocks, so its columns are not mapped one launch a device
+    (`gemm_route.columns_mapped`, `locality.cell_columns`), where the map cut the middle block (row 17897);
+    the update takes the call's whole domain, bitwise the update of the gradient XLA sums, its dtype and its
+    launch's key traced at whole blocks (`sides.gradient_probe`, `grouped_launch.epilogue_extent`)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    x, dy, momentum, *_ = _momentum_drawn(17897)
+    dy, momentum = dy[:, :96], momentum[..., :96]
+    want = _blocks_centered(_kernel_gradient(x, dy, SIZES), momentum)
+
+    def updated(x, dy, momentum, *, interpret: bool):
+        hook = Hook(hooks.ColumnLocal(_blocks_centered, rows_local=True, unit=32),
+                    (Side(momentum, ("groups", "rows", "columns")),))
+        return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32, epilogue=hook,
+                           interpret_on_cpu=interpret)
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+        whole = NamedSharding(mesh, PartitionSpec())
+        x, dy = (jax.device_put(each, whole) for each in (x, dy))
+        with tuning.seen() as launched:
+            jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
+        got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert 48 not in widths, widths
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def _blocks_less_their_most(dw, momentum, *, unit: int):
+    """A momentum updated by its gradient less each `unit`-column block's most: a hook reading whole blocks,
+    every tile it is called at whole blocks of `unit` columns, exact."""
+    blocks = dw.reshape(*dw.shape[:-1], -1, unit)
+    return momentum + (blocks - blocks.max(-1, keepdims=True)).reshape(dw.shape)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("split", [False, True], ids=["whole", "its columns split over two devices"])
+@pytest.mark.parametrize("gpu", ["sm100", "sm103"])
+def test_a_kernel_gradients_update_local_at_24_columns_is_never_read_out_at_64(gpu, split):
+    """A grouped kernel gradient (`gemm.gemm_t`) of 384 columns traced for a B200's or a B300's launch, its
+    momentum update declared local at blocks of 24 columns (`hooks.ColumnLocal(unit=24)`), whole or its
+    momentum split by its columns over two devices (192 each, whole blocks, `gemm_route.columns_mapped`): a
+    tcgen05 tile reads its accumulators out 64 columns at a time, no staging of it whole blocks of 24
+    (`pricing.read_out_columns`), so no tile of it takes the call (`_Mosaic.dense_hook_geometry`), its
+    register model never tracing the update at a part of a block (row 17897: a 128 x 64 tile traced it at
+    64 columns, which the update refused); interpreted, bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(17897)
+    x = jnp.asarray(rng.integers(-2, 3, (ROWS, DEPTH)), jnp.bfloat16)
+    dy = jnp.asarray(rng.integers(-2, 3, (ROWS, 384)), jnp.bfloat16)
+    momentum = jnp.asarray(rng.integers(-8, 9, (len(SIZES), DEPTH, 384)), jnp.float32)
+    update = functools.partial(_blocks_less_their_most, unit=24)
+    want = update(_kernel_gradient(x, dy, SIZES), momentum)
+
+    def updated(x, dy, momentum):
+        hook = Hook(hooks.ColumnLocal(update, rows_local=True, unit=24), (Side(momentum, ("groups", "rows",
+                                                                                         "columns")),))
+        return gemm.gemm_t(x, dy, jnp.asarray(SIZES), out_dtype=jnp.float32, epilogue=hook,
+                           interpret_on_cpu=True)
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh) if split else contextlib.nullcontext(), generation.assumed(gpu):
+        if split:
+            momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+            x, dy = (jax.device_put(each, NamedSharding(mesh, PartitionSpec())) for each in (x, dy))
+        got = jax.jit(updated)(x, dy, momentum)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_kernel_gradients_columns_split_beside_an_auto_data_axis_run_each_devices_own_launch():
+    """A grouped kernel gradient (`gemm.gemm_t`) traced for an sm90's native launch on four devices, an Auto
+    data axis of two beside an Explicit tensor axis of two (`MeshSpec(tensor=2, explicit=('tensor',))`'s),
+    its rows and cotangent whole and the momentum its epilogue updates split by its columns over the tensor
+    axis: each device's columns its own Mosaic launch (`gemm_route.columns_mapped`), the data axis held by
+    the map too, every operand whole over it (`sharding.manual_map`), where the Auto axis alone kept the call
+    off the template (row 17871); bitwise the update of the gradient XLA sums."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    x, dy, momentum, decay, scale, rows, want = _momentum_drawn(17871)
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Explicit))
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        momentum = jax.device_put(momentum, NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+        x, dy = (jax.device_put(each, NamedSharding(mesh, PartitionSpec())) for each in (x, dy))
+        updated = functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows)
+        with tuning.seen() as launched:
+            jax.make_jaxpr(functools.partial(updated, interpret=False))(x, dy, momentum)
+        got = jax.jit(functools.partial(updated, interpret=True))(x, dy, momentum)
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert widths == {WIDTH // 2}, widths
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 @pytest.mark.mesh(devices=2)
 def test_an_fp32_kernel_gradients_part_launches_read_no_split_side_of_its_epilogue():
-    """An fp32 grouped kernel gradient above the default precision (`gemm.gemm_t`, its bf16 parts each a
-    launch, `_in_parts`) traced for an sm90 outside its mesh's context, its momentum split by its type: the
-    part launches read no epilogue side (it runs once on the parts' sum), so each is placed as the rows and
-    cotangent it reads lie, whole, and takes Mosaic's launch, where the split side refused them too (row
-    17833)."""
+    """An fp32 grouped kernel gradient above the default precision (`gemm.gemm_t`) traced for an sm90 outside
+    its mesh's context, its momentum split by its type: each device's columns their own Mosaic launch, on
+    the mesh the momentum's type names (`gemm_route.columns_mapped`, `sharding.typed_mesh`, row 17871), none
+    reading the split side as if whole, where the split side refused every launch (row 17833)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     x, dy, momentum, decay, scale, rows, _ = _momentum_drawn(17834)
@@ -1362,9 +1503,9 @@ def test_an_fp32_kernel_gradients_part_launches_read_no_split_side_of_its_epilog
         jax.make_jaxpr(functools.partial(_momentum_updated, decay=decay, scale=scale, rows=rows,
                                          interpret=False,
                                          precision=jax.lax.Precision.HIGHEST))(x, dy, momentum)
-    parts = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)
-             and jnp.dtype(each.arguments.arguments["tokens"].dtype) == jnp.bfloat16]
-    assert parts, [type(each.op).__name__ for each in launched]
+    widths = {each.arguments.arguments["cotangent"].shape[-1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicTgmm)}
+    assert widths == {WIDTH // 2}, [type(each.op).__name__ for each in launched]
 
 
 @INTERPRETS
