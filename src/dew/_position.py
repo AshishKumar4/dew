@@ -468,39 +468,67 @@ def replanned(position: bytes, rewrite: Callable[[Mapping[str, object]], Mapping
     (`ramped`), an elastic or per-share read's (`PLAN`, `per_share_read`); one that holds none, or whose
     plans `rewrite` leaves as they are, as it is, byte for byte (row 17627: a share's own position read back
     from its checkpoint was another's bytes)."""
+    return _walked(position, lambda plan, _: rewrite(plan))[0]
+
+
+type _RewriteAt = Callable[[Mapping[str, object], int | None], Mapping[str, object]]
+
+
+def replanned_at(position: bytes, rewrite: _RewriteAt) -> bytes:
+    """`replanned` passing each data plan alongside its ramp origin offset in records (`Global.origin`, each
+    phase's `start + shift` in a global phases cursor, or `Ramped.origin` for an elastic ramped cursor; None
+    for non-ramped envelopes), preserving exact bytes when `rewrite` leaves every plan unchanged."""
     return _walked(position, rewrite)[0]
 
 
-type _Rewrite = Callable[[Mapping[str, object]], Mapping[str, object]]
+def _replanned_global(globally: Global, rewrite: _RewriteAt) -> Mapping[str, object]:
+    assert globally.plan is not None
+    held = record(globally.plan, "saved data plan")
+    if "phases" in held:
+        shifts = globally.shifted
+
+        def phased_at(index: int, phase: JSON, key: str) -> Mapping[str, object] | None:
+            if phase is None:
+                return None
+            start = (globally.completed[index - 1][1]
+                     if index and index - 1 < len(globally.completed) else 0)
+            return rewrite(record(phase, key), start + shifts.get(index, 0))
+
+        raw = listed(held["phases"], "saved phase plans", read=lambda value, _: value,
+                     what="phases' data plans")
+        return {"phases": [phased_at(index, value, f"saved phase plans[{index}]")
+                           for index, value in enumerate(raw)]}
+    return rewrite(held, globally.origin)
 
 
-def _walked(position: bytes, rewrite: _Rewrite | None) -> tuple[bytes, Callable[[], dict]]:
+def _walked(position: bytes, rewrite: _RewriteAt | None,
+            offset: int | None = None) -> tuple[bytes, Callable[[], dict]]:
     """The one walk of `position` through every envelope a Dew read writes (a read of phases' own reader's,
     `phased`; a global position's, `decode`; a ramp's read's, `ramped`; an elastic or per-share read's,
     `PLAN`, `per_share_read`), each child walked as its envelope holds it: its bytes with each data plan's
-    record rewritten by `rewrite` (`replanned`; byte for byte where none changes, or `rewrite` is None), and
-    its place, read where asked (`place`): every field its read restores by, each order and plan in it
-    unplaced (row 17823: the two walked it apart, and the ramp's place left out its origin)."""
+    record rewritten by `rewrite` (`replanned`/`replanned_at`; byte for byte where none changes, or `rewrite`
+    is None), and its place, read where asked (`place`): every field its read restores by, each order and
+    plan in it unplaced (row 17823: the two walked it apart, and the ramp's place left out its origin)."""
     if (held := _enveloped(position, STEP_PHASES)) is not None:
         # Its phase's reader's position read whole as its own restore reads it (`phased`), so a checkpoint's
         # position table on another process count refuses a damaged one as the read would (row 17501).
         own = phased(held).position
         if own is None:
             return position, lambda: {STEP_PHASES: {**held, "position": None}}
-        moved, placed = _walked(own, rewrite)
+        moved, placed = _walked(own, rewrite, None)
         if moved != own:
             written = {**held, "position": base64.b64encode(moved).decode()}
             position = json.dumps({STEP_PHASES: written}).encode()
         return position, lambda: {STEP_PHASES: {**held, "position": placed()}}
     if (globally := decode(position)) is not None:
         if globally.plan is not None and rewrite is not None:
-            plan = _replanned(globally.plan, rewrite)
+            plan = _replanned_global(globally, rewrite)
             if plan != globally.plan:
                 globally = dataclasses.replace(globally, plan=plan)
                 position = encode(globally)
         return position, functools.partial(_global_place, globally)
     if (read := ramped(position)) is not None:
-        source, placed = _walked(read.source, rewrite)
+        source, placed = _walked(read.source, rewrite, read.origin)
         if source != read.source:
             read = dataclasses.replace(read, source=source)
             position = encode_ramped(read)
@@ -509,7 +537,7 @@ def _walked(position: bytes, rewrite: _Rewrite | None) -> tuple[bytes, Callable[
             PLAN in shared[1]):
         elastic, state = shared
         plan = record(state[PLAN], "saved data plan")
-        if (rewritten := rewrite(plan)) != plan:
+        if (rewritten := rewrite(plan, offset)) != plan:
             state = {**state, PLAN: rewritten}
             position = json.dumps({REPLICATED: state} if elastic else state).encode()
     return position, functools.partial(_shared_place, position)

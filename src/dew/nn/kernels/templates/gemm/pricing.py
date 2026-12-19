@@ -176,7 +176,7 @@ class Walk:
                target: targets.GpuTarget | None = None,
                partial_bytes: float | None = None, serial: float = 0.0,
                tail: tail_of.Quote | None = None, finishing: float = 0.0,
-               awaited: tuple[float, int | None] = (0.0, None)) -> "SplitWalk | None":
+               awaited: "Awaits | None" = None) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -201,7 +201,8 @@ class Walk:
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
                          itemsizes, self.routed_steps if uniform_depth else 0, serial / step_seconds,
                          0.0 if tail is None else tail.saved, finishing / step_seconds, self.read_out_issue,
-                         self.tiles.warpgroups, awaited[0] / step_seconds, awaited[1])
+                         self.tiles.warpgroups, *((0.0, None, False) if awaited is None
+                                                  else (awaited.seconds / step_seconds, *awaited[1:])))
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -267,8 +268,19 @@ def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, d
                 turns=walk_turns(tiles, family), read_out_issue=family.read_out_issue)
 
 
+class Awaits(NamedTuple):
+    """A tile's wait on its epilogue side tiles' copies (`side_awaits`): its `seconds`, the `tiles` of a
+    program that wait so in series (every tile of the busiest multiprocessor's over its programs where None),
+    and whether its copies were issued `early`, before its products, which its own walk then hides
+    (`SplitWalk.finished`)."""
+
+    seconds: float = 0.0
+    tiles: int | None = None
+    early: bool = False
+
+
 def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
-                turns: int, tail: tail_of.Tail | None = None) -> tuple[float, int | None]:
+                turns: int, tail: tail_of.Tail | None = None) -> Awaits:
     """The seconds a consumer's tile waits on its epilogue side tiles' copies past its products and the tiles
     of a program that wait so (`SplitWalk.awaited`, `awaited_tiles`), `sides` each side operand's axes and
     dtype, staged at its `part` of a tile at its read-out's `read` columns (`allocations.side_shapes`): each
@@ -278,21 +290,22 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
     its walk takes its accumulators in two `turns`: its finish, behind the last tile's, finds the products
     done, its copies' wait its own still (a B300's gated read at a one-CTA 128 x 64 tile, its sides copied
     so: 327 us against 329 us copied as it finished, wave 26). At one turn its next products wait on its
-    finish, its copies under them: none, but on the tiles of its balanced `tail` that several programs walk,
-    which whichever arrives last loads as it combines them: as many as the busiest program's range reaches
-    (`_shared_reached`). None where the target measures no copy (row 17645)."""
+    finish, its copies issued before its own products (`early`), which hide what of them they last (a
+    rank-64 read's one step hides little, row 17895); and on the tiles of its balanced `tail` that several
+    programs walk, which whichever arrives last loads as it combines them: as many as the busiest program's
+    range reaches (`_shared_reached`), in full. None where the target measures no copy (row 17645)."""
     from dew.nn.kernels.templates.gemm import allocations
 
     if not sides or target.copy_latency is None:
-        return 0.0, None
+        return Awaits()
     staged, shapes = allocations.side_shapes(family, part, read, tuple(side_axes for side_axes, _ in sides))
     fixed, per_byte = target.copy_latency
     moved = sum(math.prod(shape) * jnp.dtype(dtype).itemsize
                 for shape, (_, dtype) in zip(shapes, sides, strict=True))
     seconds = -(-part[1] // staged) * (fixed + per_byte * moved)
     if turns > 1 or not allocations.copied_early(family, whole=staged >= part[1]):
-        return seconds, None
-    return (0.0, None) if tail is None else (seconds, _shared_reached(tail))
+        return Awaits(seconds)
+    return Awaits(seconds, early=True) if tail is None else Awaits(seconds, _shared_reached(tail))
 
 
 def _shared_reached(tail: tail_of.Tail) -> int:
@@ -1029,6 +1042,9 @@ class SplitWalk:
     awaited_tiles: int | None = None
     """The tiles of one program's walk that wait so, in series (`side_awaits`: a balanced tail's tiles its
     busiest combiner loads), every tile of the busiest multiprocessor's over its programs where None."""
+    awaited_early: bool = False
+    """Whether its side tiles' copies are issued before each tile's products, so each tile's own walk hides
+    what of their wait it lasts (`Awaits.early`)."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1072,8 +1088,9 @@ class SplitWalk:
         underfilled wave's one a multiprocessor, however many its tile admits), each `issue` cycles apart, a
         scheduler's whole rate where as many warps hide that wait. Its tiles are the output's, once each
         whatever its slices (a split's epilogue runs once on their sum). Each of its programs' tiles waits on
-        its side tiles' copies in turn past its products (`awaited`), the programs a wave holds waiting
-        apart, but a balanced tail's that one program combines (`awaited_tiles`), in series."""
+        its side tiles' copies in turn past its products (`awaited`; copies issued before them, past its own
+        walk, `awaited_early`), the programs a wave holds waiting apart, but a balanced tail's that one
+        program combines (`awaited_tiles`), in series."""
         if not self.finishing and not self.awaited:
             return 0.0
         tiles = unit_cost.busiest_programs(self.output, self.wave, self.multiprocessors)
@@ -1084,7 +1101,13 @@ class SplitWalk:
         # one program's that combines them, in series whatever shares its multiprocessor.
         waiting = tiles / resident
         waiting = waiting if self.awaited_tiles is None else min(waiting, self.awaited_tiles)
-        return share * max(1.0, self.issue / (resident * self.consumers)) + waiting * self.awaited
+        awaited = self.awaited
+        if self.awaited_early:
+            # Copies issued before a tile's products wait past them only as long as they outlast its walk:
+            # its program's share of the busiest multiprocessor's products or stream, a tile at a time (its
+            # own steps: the other programs' products run while it waits, row 17895).
+            awaited = max(0.0, awaited - max(self._walked(1)) / max(tiles, 1))
+        return share * max(1.0, self.issue / (resident * self.consumers)) + waiting * awaited
 
     def seconds(self, splits: int) -> float:
         """The call's time at `splits` slices a tile: its busiest program's walk, its epilogue's store of the
@@ -1105,13 +1128,20 @@ class SplitWalk:
         one wave or split, after the walk (a one-wave call bound by its stream finishes each tile's reads
         before its epilogue); at two turns over several waves, each tile's beside the next tile's products in
         the other turn, the first tile's products before any (its fill) and the last wave's after every
-        product and every read (its drain). Unsplit, a balanced tail's saving (`saved`) comes off it."""
+        product and every read (its drain). A multiprocessor of several programs at one turn each overlaps
+        alike, one program's finish beside another's products (a B300's one-CTA 128 x 64 read at two programs
+        ran 343.8 us at one turn against 332 at two, wave 28, where its one turn priced 600). One wave is
+        quoted serially, a conservative quote: each program walks one tile, and the programs a
+        multiprocessor holds start together, their products sharing its tensor cores, so no measured
+        overlap of one's finish beside another's products stands for it. Unsplit, a balanced tail's saving
+        (`saved`) comes off it."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waited = self.busiest(splits) * self.serial
         waves = unit_cost.spread(self.output * splits, self.wave)
         saved = self.saved if splits == 1 else 0.0
         finished = self.finished()
-        if self.turns < 2 or waves < 2 or splits > 1:
+        overlapped = self.turns >= 2 or self.wave >= 2 * self.multiprocessors
+        if not overlapped or waves < 2 or splits > 1:
             return (self.walk(splits) + finished + waited + self.stored + added) * self.step_seconds - saved
         products, stream = self._walked(splits)
         drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output

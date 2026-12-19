@@ -75,6 +75,7 @@ from dew.nn.kernels.templates.gemm import (
     Gather,
     as_given,
     as_groups,
+    banks_shared,
     epilogue_vjp,
     gather_rows,
     gradient_groups,
@@ -82,13 +83,12 @@ from dew.nn.kernels.templates.gemm import (
     grouped_spec,
     launched_whole,
     layer_matrices,
+    product_sizes,
     quantized,
-    routed_group,
     routed_rows,
     rows_gathered_wide,
     rows_permuted,
     scattered,
-    shares_matrix,
     sides as hook_sides,
 )
 from dew.nn.kernels.templates.gemm.factored import factored, owed_product, per_row
@@ -211,7 +211,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     before = _prologued(before, prologue_meaning, prologue_tiling)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
-    groups_read = bool(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
+    groups_read = not banks_shared(beside) or any(GROUPS in axes for axes in (*prologue_axes, *epilogue_axes))
     rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer, groups_read=groups_read)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
@@ -1054,10 +1054,11 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
 
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
-    # The packed launch reads a plain table: a `Gather`'s rows formed in XLA.
-    gather = None if gather is None else gather_rows(gather)
+    if group_sizes is not None:  # a layer or bank its groups share one group of the routed rows (row 17892)
+        matrix, _, layer = layer_matrices(matrix, None, group_sizes, layer)
+        group_sizes = product_sizes(group_sizes, grouped_shape(matrix.shape)[0], stacked=layer is not None)
+    gather = None if gather is None else gather_rows(gather)  # a plain table: a `Gather`'s rows formed in XLA
     matrix.admitted()
-    bank = matrix if layer is None else matrix.layer(layer)
     # Held as given, frozen and grouped where read (`_packed_launch`, `_layer_decoded`; row 14220).
     words, scales = jnp.asarray(matrix.words), jnp.asarray(matrix.scales)
     # A matrix whose words hold depths past its own (`NvFp4.depth`: zero codes under zero scales) multiplies
@@ -1068,9 +1069,9 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     launch = grouped_quantized.MosaicPackedGmm()
     count = rows.shape[0] if gather is None else gather.shape[0]
     sizes = jnp.asarray([count], jnp.int32) if group_sizes is None else group_sizes.astype(jnp.int32)
-    first = None if layer is None else jnp.asarray(layer, jnp.int32) * sizes.shape[0]
-    # The launch's matrix: the bank grouped as it lies, its words' whole depth (`NvFp4`, each factor deferred
-    # to the epilogue).
+    first = None if layer is None else jnp.asarray(layer, jnp.int32) * matrix.shape[1]
+    bank = matrix if layer is None else matrix.layer(layer, sizes.shape[0])  # its call's groups' matrices
+    # The launch's matrix: the bank as it lies, its words' whole depth, each factor deferred (`NvFp4`).
     unit = jax.ShapeDtypeStruct(grouped_shape(words.shape)[:1], jnp.float32)
     banked = jax.tree.unflatten(jax.tree.structure(dataclasses.replace(matrix, depth=None)),
                                 [grouped_spec(words), grouped_spec(scales), unit])
@@ -2469,9 +2470,8 @@ def _grouped(lhs, rhs, paired, group_sizes, layer=None, *, groups_read: bool = T
     product every kernel takes (`routed_group`: CUTLASS's a matrix a group, row 17875)."""
     rhs, paired, layer = layer_matrices(rhs, paired, group_sizes, layer)
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
-    if (group_sizes is not None and layer is None and not groups_read
-            and shares_matrix(grouped_shape(rhs.shape)[0], sizes.shape[0])):
-        sizes = routed_group(sizes)
+    if group_sizes is not None:
+        sizes = product_sizes(sizes, grouped_shape(rhs.shape)[0], stacked=layer is not None, read=groups_read)
     stored = 1 if group_sizes is None else rhs.shape[1]
     return rhs, paired, sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
 

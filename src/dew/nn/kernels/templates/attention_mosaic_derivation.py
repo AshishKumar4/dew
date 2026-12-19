@@ -160,8 +160,11 @@ def _priced(target: targets.GpuTarget) -> targets.GpuTarget:
         return target
     measured = {kind: dataclasses.replace(part, l2_bytes_per_second=None)
                 for kind, part in canonical.measured.items()}
-    return dataclasses.replace(canonical, multiprocessors=target.multiprocessors,
-                               shared_limit=target.shared_limit, measured=measured)
+    return canonical.replace(
+        multiprocessors=target.multiprocessors,
+        shared_limit=target.shared_limit,
+        measured=measured,
+    )
 
 
 def _candidates[Config: (Tiles, BackwardTiles)](

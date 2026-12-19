@@ -12,26 +12,12 @@ use crate::extract::{
     ExactExtraction, ExtractGraph, ExtractionResult, FEASIBLE_SLACK, MultiLevelCost,
     SparseMilpBase, extract_exact_dag_monotone_slice, prune_and_check_acyclic,
 };
+use crate::milp::MilpProblem;
 use crate::pricing::{
     ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
     RegionRawWorkEvaluator, lower_bound_margin_down, lower_div_real, raw_work_milp_level,
     schedule_certifiability, sum_chosen_work,
 };
-
-/// One sparse CSR MILP step ready for an external solver (`scipy.optimize.milp` / HiGHS).
-#[derive(Debug, Clone)]
-pub struct MilpStepProblem {
-    pub width: usize,
-    pub cost_vec: Vec<f64>,
-    pub row_data: Vec<f64>,
-    pub row_indices: Vec<i32>,
-    pub row_indptr: Vec<i32>,
-    pub row_lower: Vec<f64>,
-    pub row_upper: Vec<f64>,
-    pub integrality: Vec<f64>,
-    pub var_lower: Vec<f64>,
-    pub var_upper: Vec<f64>,
-}
 
 /// Verified DAG choices, exact canonical cost/work, and optimality certification returned by
 /// `MilpSession::finish_choices` (decoupled from legacy `ExtractedTermArena` reconstruction).
@@ -70,7 +56,7 @@ enum PrefixDisposition {
 /// cuts, finite objective equality `opt_value == c · sol`, and optional dual lower bound
 /// `dual_bound <= opt_value` on `step` BEFORE any `MilpSession` state mutation occurs.
 pub(crate) fn validate_milp_primal_reply(
-    step: &MilpStepProblem,
+    step: &MilpProblem,
     nogood_cuts: &[Vec<usize>],
     opt_value: f64,
     sol: &[f64],
@@ -125,7 +111,7 @@ pub(crate) fn validate_milp_primal_reply(
                 "MILP variable {j} value {v} violates upper bound {hi}"
             )));
         }
-        if step.integrality[j] >= 0.5 {
+        if step.integrality[j] != 0 {
             let rounded = v.round();
             if (v - rounded).abs() > BINARY_TOL || !(0.0..=1.0).contains(&rounded) {
                 return Err(AlgebraError::ExtractionFailed(format!(
@@ -244,8 +230,8 @@ pub(crate) fn validate_milp_primal_reply(
 /// certification vs feasible-only tracking, `Dearer` enforcement, and `ExtractedTermArena`
 /// reconstruction.
 ///
-/// The thin Python seam ONLY passes each `MilpStepProblem`'s CSR arrays to HiGHS (`_solved`) and
-/// feeds `(opt_value, sol, dual_bound)` back into `submit_solution`.
+/// The oracle driver passes a borrowed `&MilpProblem` to the solver and feeds
+/// `(opt_value, sol, dual_bound)` back into `submit_solution` without copying CSR arrays.
 #[derive(Debug, Clone)]
 pub struct MilpSession {
     extract_graph: ExtractGraph,
@@ -278,7 +264,7 @@ pub struct MilpSession {
     depth: usize,
     phase: MilpPhase,
     /// Strictly enforces one pending problem/response at a time (`next_step` fails while `Some`).
-    pending_step: Option<MilpStepProblem>,
+    pending_step: Option<MilpProblem>,
     pending_inf_cols: Vec<usize>,
     pending_objective: Vec<f64>,
     pending_unit: f64,
@@ -754,7 +740,7 @@ impl MilpSession {
         ))
     }
 
-    fn build_step_problem(&self, cost_vec: Vec<f64>) -> MilpStepProblem {
+    fn build_step_problem(&self, cost_vec: Vec<f64>) -> MilpProblem {
         let base_nnz = self.base.row_data.len();
         let extra_nnz = self.extra_row_data.len();
         let mut row_data = Vec::with_capacity(base_nnz + extra_nnz);
@@ -788,11 +774,9 @@ impl MilpSession {
         row_upper.extend_from_slice(&self.extra_row_upper);
 
         let num_nodes = self.base.candidate_node_ids.len();
-        let mut integrality = vec![0.0; self.total_width];
-        for v in &mut integrality[..num_nodes] {
-            *v = 1.0;
-        }
-        MilpStepProblem {
+        let mut integrality = vec![0u8; self.total_width];
+        integrality[..num_nodes].fill(1);
+        MilpProblem {
             width: self.total_width,
             cost_vec,
             row_data,
@@ -985,11 +969,17 @@ impl MilpSession {
         }
     }
 
-    /// Returns the next sparse CSR MILP problem to pass to HiGHS, or `Ok(None)` when complete.
+    /// Borrows the currently active pending [`MilpProblem`], if one is awaiting `submit_solution`.
+    pub fn pending_step(&self) -> Option<&MilpProblem> {
+        self.pending_step.as_ref()
+    }
+
+    /// Prepares and borrows the next sparse CSR MILP problem to pass to HiGHS, or `Ok(None)` when
+    /// complete.
     ///
     /// Enforces strictly one pending problem/response at a time: calling `next_step` again while a
     /// previously emitted step is still awaiting `submit_solution` returns `Err`.
-    pub fn next_step(&mut self) -> Result<Option<MilpStepProblem>, AlgebraError> {
+    pub fn next_step(&mut self) -> Result<Option<&MilpProblem>, AlgebraError> {
         if self.pending_step.is_some() {
             return Err(AlgebraError::ExtractionFailed(
                 "next_step called while a MILP step is still awaiting submit_solution".into(),
@@ -1007,21 +997,18 @@ impl MilpSession {
             }
             let step = self.build_step_problem(inf_obj);
             self.phase = MilpPhase::InfProbe;
-            self.pending_step = Some(step.clone());
-            return Ok(Some(step));
+            return Ok(Some(self.pending_step.insert(step)));
         }
         if self.phase == MilpPhase::RetryLevel {
             let step = self.build_step_problem(self.pending_objective.clone());
             self.phase = MilpPhase::LevelSolve;
-            self.pending_step = Some(step.clone());
-            return Ok(Some(step));
+            return Ok(Some(self.pending_step.insert(step)));
         }
         if self.depth >= self.base.num_levels {
             if self.kept_choices.is_none() {
                 let step = self.build_step_problem(vec![0.0; self.total_width]);
                 self.phase = MilpPhase::FallbackFeasible;
-                self.pending_step = Some(step.clone());
-                return Ok(Some(step));
+                return Ok(Some(self.pending_step.insert(step)));
             }
             self.phase = MilpPhase::Done;
             return Ok(None);
@@ -1049,8 +1036,7 @@ impl MilpSession {
                 self.pending_inf_cols = inf_cols;
                 let step = self.build_step_problem(inf_obj);
                 self.phase = MilpPhase::InfProbe;
-                self.pending_step = Some(step.clone());
-                return Ok(Some(step));
+                return Ok(Some(self.pending_step.insert(step)));
             }
         }
 
@@ -1145,12 +1131,11 @@ impl MilpSession {
         self.pending_unit = unit;
         let step = self.build_step_problem(objective);
         self.phase = MilpPhase::LevelSolve;
-        self.pending_step = Some(step.clone());
-        Ok(Some(step))
+        Ok(Some(self.pending_step.insert(step)))
     }
 
     /// Consumes and fully validates the solver output `(opt_value, sol, dual_bound)` for the
-    /// single active pending `MilpStepProblem`.
+    /// single active pending [`MilpProblem`].
     ///
     /// Rejects any violated variable bound, integrality, CSR constraint/pin/cut residual,
     /// objective mismatch, or cyclic/disconnected DAG mask BEFORE mutating session state.
@@ -1557,7 +1542,7 @@ mod tests {
             .is_err()
         );
 
-        let build_valid_sol = |step: &MilpStepProblem, pick_col: usize| -> (f64, Vec<f64>) {
+        let build_valid_sol = |step: &MilpProblem, pick_col: usize| -> (f64, Vec<f64>) {
             let mut sol = vec![0.0; step.width];
             sol[pick_col] = 1.0;
             sol[nlit] = 1.0;
@@ -1571,7 +1556,7 @@ mod tests {
                 for k in start..end {
                     let c = step.row_indices[k] as usize;
                     let a = step.row_data[k];
-                    if step.integrality[c] < 0.5 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
+                    if step.integrality[c] == 0 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
                         bound_col = Some(c);
                     } else if (c == pick_col || c == nlit) && a < 0.0 {
                         rhs_needed += -a;
@@ -1611,26 +1596,32 @@ mod tests {
         assert!(sess.finish_choices(true, false).is_err());
 
         // Step 0: InfProbe for candidate D (`extra = +inf`).
-        let inf_step = sess.next_step().unwrap().expect("InfProbe step");
+        let (inf_width, inf_obj, inf_sol) = {
+            let inf_step = sess.next_step().unwrap().expect("InfProbe step");
+            let (obj, sol) = build_valid_sol(inf_step, na);
+            (inf_step.width, obj, sol)
+        };
         // Calling next_step again while pending MUST fail!
         assert!(sess.next_step().is_err());
         // InfProbe with opt_value <= 0.5 MUST still validate the mask (all-zero mask rejected!).
-        assert!(sess.submit_solution(0.0, &vec![0.0; inf_step.width], Some(0.0)).is_err());
+        assert!(sess.submit_solution(0.0, &vec![0.0; inf_width], Some(0.0)).is_err());
         // InfProbe claiming opt_value=0.0 while selecting the infinite col MUST fail!
-        let mut bad_inf = vec![0.0; inf_step.width];
+        let mut bad_inf = vec![0.0; inf_width];
         bad_inf[nd] = 1.0;
         assert!(sess.submit_solution(0.0, &bad_inf, Some(0.0)).is_err());
         // Valid finite witness (candidate A) resolves InfProbe cleanly and fixes D's upper bound to 0.
-        let (inf_obj, inf_sol) = build_valid_sol(&inf_step, na);
         assert_eq!(inf_obj, 0.0);
         sess.submit_solution(inf_obj, &inf_sol, Some(0.0)).unwrap();
 
         // Level 0 solve: test strict reply validation before accepting candidate A.
-        let step0 = sess.next_step().unwrap().expect("level 0 step");
+        let (step0_width, obj_a0, sol_a0) = {
+            let step0 = sess.next_step().unwrap().expect("level 0 step");
+            let (obj, sol) = build_valid_sol(step0, na);
+            (step0.width, obj, sol)
+        };
         assert!(sess.next_step().is_err());
-        let (obj_a0, sol_a0) = build_valid_sol(&step0, na);
         // Zeroed bound variable despite positive level-0 cost MUST be rejected!
-        let mut zero_bound = vec![0.0; step0.width];
+        let mut zero_bound = vec![0.0; step0_width];
         zero_bound[na] = 1.0;
         assert!(sess.submit_solution(0.0, &zero_bound, Some(0.0)).is_err());
         // Mismatched opt_value != c·x MUST be rejected!
@@ -1650,22 +1641,27 @@ mod tests {
         assert!(sess.finish_choices(true, false).is_err());
 
         // Level 1 solve (attempt 1): solver picks slack-admitted C (worse level 0, cheaper level 1).
-        let step1 = sess.next_step().unwrap().expect("level 1 step");
-        let rows_before_cut = step1.row_lower.len();
-        let (obj_c1, sol_c1) = build_valid_sol(&step1, nc);
+        let (rows_before_cut, obj_c1, sol_c1) = {
+            let step1 = sess.next_step().unwrap().expect("level 1 step");
+            let (obj, sol) = build_valid_sol(step1, nc);
+            (step1.row_lower.len(), obj, sol)
+        };
         sess.submit_solution(obj_c1, &sol_c1, Some(obj_c1)).unwrap();
 
         // Session MUST retry level 1 with an added no-good cut excluding C!
-        let step1_retry = sess
-            .next_step()
-            .unwrap()
-            .expect("must retry level 1 with no-good cut instead of abandoning level");
-        assert!(step1_retry.row_lower.len() > rows_before_cut);
+        let (rows_after_cut, obj_b1, sol_b1) = {
+            let step1_retry = sess
+                .next_step()
+                .unwrap()
+                .expect("must retry level 1 with no-good cut instead of abandoning level");
+            let (obj, sol) = build_valid_sol(step1_retry, nb);
+            (step1_retry.row_lower.len(), obj, sol)
+        };
+        assert!(rows_after_cut > rows_before_cut);
         // Re-submitting excluded C MUST now be rejected by CSR cut residual validation!
         assert!(sess.submit_solution(obj_c1, &sol_c1, Some(obj_c1)).is_err());
 
         // Retry submission picks exact optimum B with certified dual bound.
-        let (obj_b1, sol_b1) = build_valid_sol(&step1_retry, nb);
         sess.submit_solution(obj_b1, &sol_b1, Some(obj_b1)).unwrap();
         assert!(sess.next_step().unwrap().is_none());
         assert!(sess.is_certified());
@@ -1692,14 +1688,11 @@ mod tests {
             base2,
         )
         .unwrap();
-        let s_inf = sess_feas.next_step().unwrap().unwrap();
-        let (o_i, x_i) = build_valid_sol(&s_inf, na);
+        let (o_i, x_i) = build_valid_sol(sess_feas.next_step().unwrap().unwrap(), na);
         sess_feas.submit_solution(o_i, &x_i, None).unwrap();
-        let s0 = sess_feas.next_step().unwrap().unwrap();
-        let (o0, x0) = build_valid_sol(&s0, nb);
+        let (o0, x0) = build_valid_sol(sess_feas.next_step().unwrap().unwrap(), nb);
         sess_feas.submit_solution(o0, &x0, None).unwrap();
-        let s1 = sess_feas.next_step().unwrap().unwrap();
-        let (o1, x1) = build_valid_sol(&s1, nb);
+        let (o1, x1) = build_valid_sol(sess_feas.next_step().unwrap().unwrap(), nb);
         sess_feas.submit_solution(o1, &x1, None).unwrap();
         assert!(sess_feas.next_step().unwrap().is_none());
         assert!(!sess_feas.is_certified());
@@ -1805,19 +1798,45 @@ mod tests {
             base,
         )
         .unwrap();
-        let step0 = sess.next_step().unwrap().unwrap();
-        assert!(
-            step0.width > sess.base.width,
-            "Chunk MILP must allocate linear critical-path span variables t_c"
-        );
         // Find column indices for `n_chain`, `n_sub`, `n_single`.
         let col_chain = sess.base.candidate_node_ids.iter().position(|&id| id == n_chain).unwrap();
         let col_sub = sess.base.candidate_node_ids.iter().position(|&id| id == n_sub).unwrap();
         let col_single = sess.base.candidate_node_ids.iter().position(|&id| id == n_single).unwrap();
         let bound_col = sess.base.candidate_node_ids.len() + sess.base.num_order_vars;
+        let base_width = sess.base.width;
         let t_root = sess.chunk_root_span_var.unwrap();
+        let (step0_width, ok_single) = {
+            let step0 = sess.next_step().unwrap().unwrap();
+            assert!(
+                step0.width > base_width,
+                "Chunk MILP must allocate linear critical-path span variables t_c"
+            );
+            // Valid assignment for `n_single` (`t_root = 128`) MUST pass all CSR checks cleanly!
+            let mut ok_single = vec![0.0; step0.width];
+            ok_single[col_single] = 1.0;
+            ok_single[t_root] = 128.0;
+            for r in 0..step0.row_lower.len() {
+                let s = step0.row_indptr[r] as usize;
+                let e = step0.row_indptr[r + 1] as usize;
+                let mut has_b = false;
+                let mut req = 0.0f64;
+                for k in s..e {
+                    let c = step0.row_indices[k] as usize;
+                    let a = step0.row_data[k];
+                    if c == bound_col && a == 1.0 {
+                        has_b = true;
+                    } else if a < 0.0 {
+                        req += -a * ok_single[c];
+                    }
+                }
+                if has_b && req > ok_single[bound_col] {
+                    ok_single[bound_col] = req;
+                }
+            }
+            (step0.width, ok_single)
+        };
         // Attempting to claim `t_root = 128` for `n_chain + n_sub` MUST be rejected by span propagation!
-        let mut fake_chain = vec![0.0; step0.width];
+        let mut fake_chain = vec![0.0; step0_width];
         fake_chain[col_chain] = 1.0;
         fake_chain[col_sub] = 1.0;
         fake_chain[t_root] = 128.0;
@@ -1825,29 +1844,6 @@ mod tests {
         fake_chain[bound_col] = 1.0;
         assert!(sess.submit_solution(1.0, &fake_chain, Some(1.0)).is_err());
 
-        // Valid assignment for `n_single` (`t_root = 128`) MUST pass all CSR checks cleanly!
-        let mut ok_single = vec![0.0; step0.width];
-        ok_single[col_single] = 1.0;
-        ok_single[t_root] = 128.0;
-        // Compute exact bound_var required by CSR rows for `ok_single`.
-        for r in 0..step0.row_lower.len() {
-            let s = step0.row_indptr[r] as usize;
-            let e = step0.row_indptr[r + 1] as usize;
-            let mut has_b = false;
-            let mut req = 0.0f64;
-            for k in s..e {
-                let c = step0.row_indices[k] as usize;
-                let a = step0.row_data[k];
-                if c == bound_col && a == 1.0 {
-                    has_b = true;
-                } else if a < 0.0 {
-                    req += -a * ok_single[c];
-                }
-            }
-            if has_b && req > ok_single[bound_col] {
-                ok_single[bound_col] = req;
-            }
-        }
         let obj0 = ok_single[bound_col];
         sess.submit_solution(obj0, &ok_single, Some(obj0)).unwrap();
     }
@@ -1905,7 +1901,7 @@ mod tests {
         assert_eq!(cost_better.cmp_exact(&cost_worse), std::cmp::Ordering::Less);
         assert!(!cost_worse.is_dearer_than(&cost_better));
 
-        let build_sol = |step: &MilpStepProblem, pick_col: usize| -> (f64, Vec<f64>) {
+        let build_sol = |step: &MilpProblem, pick_col: usize| -> (f64, Vec<f64>) {
             let mut sol = vec![0.0; step.width];
             sol[pick_col] = 1.0;
             sol[n_lit] = 1.0;
@@ -1917,7 +1913,7 @@ mod tests {
                 for k in s..e {
                     let c = step.row_indices[k] as usize;
                     let a = step.row_data[k];
-                    if step.integrality[c] < 0.5 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
+                    if step.integrality[c] == 0 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
                         bound_col = Some(c);
                     } else if (c == pick_col || c == n_lit) && a < 0.0 {
                         req += -a;
@@ -1956,9 +1952,11 @@ mod tests {
             build_milp_base(&g, 0),
         )
         .unwrap();
-        while let Some(step) = sess_gap.next_step().unwrap() {
-            let (obj_w, sol_w) = build_sol(&step, n_worse);
-            let (obj_b, _) = build_sol(&step, n_better);
+        while let Some((obj_w, sol_w, obj_b)) = sess_gap.next_step().unwrap().map(|step| {
+            let (obj_w, sol_w) = build_sol(step, n_worse);
+            let (obj_b, _) = build_sol(step, n_better);
+            (obj_w, sol_w, obj_b)
+        }) {
             sess_gap.submit_solution(obj_w, &sol_w, Some(obj_b)).unwrap();
         }
         assert!(sess_gap.is_solver_within_tol());
@@ -1985,8 +1983,7 @@ mod tests {
             build_milp_base(&g, 0),
         )
         .unwrap();
-        while let Some(step) = sess_spoof.next_step().unwrap() {
-            let (obj_w, sol_w) = build_sol(&step, n_worse);
+        while let Some((obj_w, sol_w)) = sess_spoof.next_step().unwrap().map(|step| build_sol(step, n_worse)) {
             sess_spoof.submit_solution(obj_w, &sol_w, Some(obj_w)).unwrap();
         }
         assert!(!sess_spoof.is_certified());
@@ -2009,8 +2006,7 @@ mod tests {
             build_milp_base(&g, 0),
         )
         .unwrap();
-        while let Some(step) = sess_opt.next_step().unwrap() {
-            let (obj_b, sol_b) = build_sol(&step, n_better);
+        while let Some((obj_b, sol_b)) = sess_opt.next_step().unwrap().map(|step| build_sol(step, n_better)) {
             sess_opt.submit_solution(obj_b, &sol_b, Some(obj_b)).unwrap();
         }
         assert!(sess_opt.is_certified());
@@ -2035,8 +2031,7 @@ mod tests {
             build_milp_base(&g, 0),
         )
         .unwrap();
-        while let Some(step) = sess_checked.next_step().unwrap() {
-            let (obj_b, sol_b) = build_sol(&step, n_better);
+        while let Some((obj_b, sol_b)) = sess_checked.next_step().unwrap().map(|step| build_sol(step, n_better)) {
             sess_checked.submit_solution(obj_b, &sol_b, Some(obj_b)).unwrap();
         }
         assert!(sess_checked.is_solver_within_tol());
@@ -2124,7 +2119,7 @@ mod tests {
         let col_a_main = col_of(na_main);
         let col_lit = col_of(n_lit);
 
-        let build_branch_sol = |step: &MilpStepProblem, active_cols: &[usize]| -> (f64, Vec<f64>) {
+        let build_branch_sol = |step: &MilpProblem, active_cols: &[usize]| -> (f64, Vec<f64>) {
             let mut sol = vec![0.0; step.width];
             sol[col_lit] = 1.0;
             for &c in active_cols {
@@ -2144,7 +2139,7 @@ mod tests {
                 for k in s..e {
                     let c = step.row_indices[k] as usize;
                     let a = step.row_data[k];
-                    if step.integrality[c] < 0.5 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
+                    if step.integrality[c] == 0 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
                         bound_col = Some(c);
                     } else if a < 0.0 && sol[c] > 0.0 {
                         req += -a * sol[c];
@@ -2177,39 +2172,41 @@ mod tests {
         .unwrap();
 
         // Depth 0: optimal branch A.
-        let s0 = sess.next_step().unwrap().expect("depth 0");
-        let (o0, x0) = build_branch_sol(&s0, &[col_a_root, col_a_main]);
+        let (o0, x0) = build_branch_sol(sess.next_step().unwrap().expect("depth 0"), &[col_a_root, col_a_main]);
         sess.submit_solution(o0, &x0, Some(o0)).unwrap();
 
         // Depth 1: optimal branch A (`seq1 = 0`).
-        let s1 = sess.next_step().unwrap().expect("depth 1");
-        let (o1, x1) = build_branch_sol(&s1, &[col_a_root, col_a_main]);
+        let (o1, x1) = build_branch_sol(sess.next_step().unwrap().expect("depth 1"), &[col_a_root, col_a_main]);
         sess.submit_solution(o1, &x1, Some(o1)).unwrap();
 
         // Depth 2 `InfProbe`: `na_main` has `+inf` at level 2. Solver returns slack-admitted C!
-        let s2_inf = sess.next_step().unwrap().expect("depth 2 InfProbe");
-        assert_eq!(s2_inf.cost_vec[col_a_main], 1.0);
-        let rows_before = s2_inf.row_lower.len();
-        let (o_c, x_c) = build_branch_sol(&s2_inf, &[col_c_root]);
+        let (rows_before, o_c, x_c) = {
+            let s2_inf = sess.next_step().unwrap().expect("depth 2 InfProbe");
+            assert_eq!(s2_inf.cost_vec[col_a_main], 1.0);
+            let (o_c, x_c) = build_branch_sol(s2_inf, &[col_c_root]);
+            (s2_inf.row_lower.len(), o_c, x_c)
+        };
         assert_eq!(o_c, 0.0);
         sess.submit_solution(o_c, &x_c, Some(0.0)).unwrap();
 
         // Session MUST retry `InfProbe` with an exact no-good cut excluding C, WITHOUT disabling `na_main`!
-        let s2_retry = sess.next_step().unwrap().expect("retried depth 2 InfProbe");
-        assert!(s2_retry.row_lower.len() > rows_before);
-        assert_eq!(s2_retry.var_upper[col_a_main], 1.0);
-        assert_eq!(s2_retry.cost_vec[col_a_main], 1.0);
+        let (rows_after, o_a, x_a) = {
+            let s2_retry = sess.next_step().unwrap().expect("retried depth 2 InfProbe");
+            assert_eq!(s2_retry.var_upper[col_a_main], 1.0);
+            assert_eq!(s2_retry.cost_vec[col_a_main], 1.0);
+            let (o_a, x_a) = build_branch_sol(s2_retry, &[col_a_root, col_a_main]);
+            (s2_retry.row_lower.len(), o_a, x_a)
+        };
+        assert!(rows_after > rows_before);
         // Re-submitting excluded C MUST be rejected!
         assert!(sess.submit_solution(o_c, &x_c, Some(0.0)).is_err());
 
         // Now only branch A is feasible (`opt_value = 1.0`, `dual_bound = 1.0`).
-        let (o_a, x_a) = build_branch_sol(&s2_retry, &[col_a_root, col_a_main]);
         assert_eq!(o_a, 1.0);
         sess.submit_solution(o_a, &x_a, Some(1.0)).unwrap();
 
         // Depth 3: optimal branch A (`main1 = 0`).
-        let s3 = sess.next_step().unwrap().expect("depth 3");
-        let (o3, x3) = build_branch_sol(&s3, &[col_a_root, col_a_main]);
+        let (o3, x3) = build_branch_sol(sess.next_step().unwrap().expect("depth 3"), &[col_a_root, col_a_main]);
         sess.submit_solution(o3, &x3, Some(o3)).unwrap();
         assert!(sess.next_step().unwrap().is_none());
 
@@ -2225,7 +2222,7 @@ mod tests {
         //    an excluded all-ones binary mask pass floating-point CSR slack): exact integer check rejects!
         let k = 100_002usize;
         let cut_cols: Vec<usize> = (0..k).collect();
-        let step_cut = MilpStepProblem {
+        let step_cut = MilpProblem {
             width: k,
             cost_vec: vec![0.0; k],
             row_data: vec![1.0; k],
@@ -2233,7 +2230,7 @@ mod tests {
             row_indptr: vec![0, k as i32],
             row_lower: vec![f64::NEG_INFINITY],
             row_upper: vec![(k - 1) as f64],
-            integrality: vec![1.0; k],
+            integrality: vec![1u8; k],
             var_lower: vec![0.0; k],
             var_upper: vec![1.0; k],
         };
@@ -2249,7 +2246,7 @@ mod tests {
             .expect("dropping one variable satisfies the exact binary no-good cut");
 
         // 2. Non-finite CSR row `lhs` (`f64::MAX + f64::MAX -> +inf`) MUST be rejected!
-        let step_row_inf = MilpStepProblem {
+        let step_row_inf = MilpProblem {
             width: 2,
             cost_vec: vec![0.0, 0.0],
             row_data: vec![f64::MAX, f64::MAX],
@@ -2257,7 +2254,7 @@ mod tests {
             row_indptr: vec![0, 2],
             row_lower: vec![0.0],
             row_upper: vec![f64::INFINITY],
-            integrality: vec![1.0, 1.0],
+            integrality: vec![1u8, 1u8],
             var_lower: vec![0.0, 0.0],
             var_upper: vec![1.0, 1.0],
         };
@@ -2267,7 +2264,7 @@ mod tests {
         );
 
         // 3. Non-finite objective `c · x` (`f64::MAX + f64::MAX -> +inf`) MUST be rejected!
-        let step_obj_inf = MilpStepProblem {
+        let step_obj_inf = MilpProblem {
             width: 2,
             cost_vec: vec![f64::MAX, f64::MAX],
             row_data: Vec::new(),
@@ -2275,7 +2272,7 @@ mod tests {
             row_indptr: vec![0],
             row_lower: Vec::new(),
             row_upper: Vec::new(),
-            integrality: vec![1.0, 1.0],
+            integrality: vec![1u8, 1u8],
             var_lower: vec![0.0, 0.0],
             var_upper: vec![1.0, 1.0],
         };
@@ -2406,7 +2403,7 @@ mod tests {
         }
 
         // Helper to build a feasible MILP solution picking column `pick_col` (plus optional lit col).
-        let build_leaf_sol = |step: &MilpStepProblem, pick_col: usize, extra_col: Option<usize>| -> (f64, Vec<f64>) {
+        let build_leaf_sol = |step: &MilpProblem, pick_col: usize, extra_col: Option<usize>| -> (f64, Vec<f64>) {
             let mut sol = vec![0.0; step.width];
             sol[pick_col] = 1.0;
             if let Some(ec) = extra_col {
@@ -2420,7 +2417,7 @@ mod tests {
                 for k in s..e {
                     let c = step.row_indices[k] as usize;
                     let a = step.row_data[k];
-                    if step.integrality[c] < 0.5
+                    if step.integrality[c] == 0
                         && a == 1.0
                         && step.row_lower[r] == 0.0
                         && step.row_upper[r].is_infinite()
@@ -2468,8 +2465,11 @@ mod tests {
             .iter()
             .position(|&nid| nid == n_lit)
             .unwrap();
-        while let Some(step) = sess_reg.next_step().unwrap() {
-            let (obj_c, sol_c) = build_leaf_sol(&step, col_c, Some(col_lit));
+        while let Some((obj_c, sol_c)) = sess_reg
+            .next_step()
+            .unwrap()
+            .map(|step| build_leaf_sol(step, col_c, Some(col_lit)))
+        {
             sess_reg.submit_solution(obj_c, &sol_c, Some(obj_c)).unwrap();
         }
         assert!(!sess_reg.is_certified());
@@ -2546,8 +2546,11 @@ mod tests {
             .iter()
             .position(|&nid| nid == cn_c)
             .unwrap();
-        while let Some(step) = sess_chunk.next_step().unwrap() {
-            let (obj_c, sol_c) = build_leaf_sol(&step, col_c_chunk, None);
+        while let Some((obj_c, sol_c)) = sess_chunk
+            .next_step()
+            .unwrap()
+            .map(|step| build_leaf_sol(step, col_c_chunk, None))
+        {
             sess_chunk
                 .submit_solution(obj_c, &sol_c, Some(obj_c))
                 .unwrap();
@@ -2573,7 +2576,7 @@ mod tests {
         };
         assert!(!crate::pricing::chain_is_monotone_and_certifiable(&non_monotone_chain));
 
-        let build_leaf_sol = |step: &MilpStepProblem, pick_col: usize, extra_col: Option<usize>| -> (f64, Vec<f64>) {
+        let build_leaf_sol = |step: &MilpProblem, pick_col: usize, extra_col: Option<usize>| -> (f64, Vec<f64>) {
             let mut sol = vec![0.0; step.width];
             sol[pick_col] = 1.0;
             if let Some(ec) = extra_col {
@@ -2587,7 +2590,7 @@ mod tests {
                 for k in s..e {
                     let c = step.row_indices[k] as usize;
                     let a = step.row_data[k];
-                    if step.integrality[c] < 0.5
+                    if step.integrality[c] == 0
                         && a == 1.0
                         && step.row_lower[r] == 0.0
                         && step.row_upper[r].is_infinite()
@@ -2713,8 +2716,11 @@ mod tests {
                     .iter()
                     .position(|&nid| nid == n_lit)
                     .unwrap();
-                while let Some(step) = sess.next_step().unwrap() {
-                    let (obj, sol) = build_leaf_sol(&step, col_fast, Some(col_lit));
+                while let Some((obj, sol)) = sess
+                    .next_step()
+                    .unwrap()
+                    .map(|step| build_leaf_sol(step, col_fast, Some(col_lit)))
+                {
                     sess.submit_solution(obj, &sol, Some(obj)).unwrap();
                 }
                 let outcome = sess.finish_choices(true, false).unwrap();
@@ -2795,8 +2801,11 @@ mod tests {
                     .iter()
                     .position(|&nid| nid == n_fast)
                     .unwrap();
-                while let Some(step) = sess.next_step().unwrap() {
-                    let (obj, sol) = build_leaf_sol(&step, col_fast, None);
+                while let Some((obj, sol)) = sess
+                    .next_step()
+                    .unwrap()
+                    .map(|step| build_leaf_sol(step, col_fast, None))
+                {
                     sess.submit_solution(obj, &sol, Some(obj)).unwrap();
                 }
                 let outcome = sess.finish_choices(true, false).unwrap();

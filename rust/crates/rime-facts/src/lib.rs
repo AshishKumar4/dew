@@ -349,6 +349,27 @@ impl UnitKind {
             Self::Ratio => "ratio",
         }
     }
+
+    /// Parses one of the exact physical unit tags; rejects unknown values loudly.
+    pub fn parse_exact(raw: &str) -> Result<Self, FactsError> {
+        match raw {
+            "count" => Ok(Self::Count),
+            "bytes" => Ok(Self::Bytes),
+            "bytes_per_cycle" => Ok(Self::BytesPerCycle),
+            "hz" => Ok(Self::Hertz),
+            "mhz" => Ok(Self::Megahertz),
+            "seconds" => Ok(Self::Seconds),
+            "picoseconds" => Ok(Self::Picoseconds),
+            "bytes_per_second" => Ok(Self::BytesPerSecond),
+            "ops_per_second" => Ok(Self::OpsPerSecond),
+            "fma_per_cycle_per_sm" => Ok(Self::FmaPerCyclePerSm),
+            "cycles" => Ok(Self::Cycles),
+            "ratio" => Ok(Self::Ratio),
+            other => Err(FactsError::InvalidJson(format!(
+                "unknown unit kind {other:?}"
+            ))),
+        }
+    }
 }
 
 /// Target-qualified provenance attached to every hardware fact.

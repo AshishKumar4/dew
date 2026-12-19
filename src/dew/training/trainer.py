@@ -113,7 +113,7 @@ from dew.state import MODEL_STATE, TrainState, drawn_in, occupied, refuse_unrepl
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
-from dew.training import _cooling as cooling, streaming
+from dew.training import _cooling as cooling, restoring as _restoring, streaming
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
 from dew.training._fit import (
     Emptied,
@@ -385,6 +385,8 @@ class Trainer(Generic[Loss, Effects]):
         # The objective as handed, which a fit runs but where it resumes a step that binds a copy for it
         # (`PhasePasses.bound`, `Objective.resumed`).
         self.objective = self.stated_objective = objective
+        self._admitted_training: str | None = None
+        self._resumed_objectives: dict[str, Objective[Loss, Effects]] = {}
         # A config's groups take what the objective draws fresh (`OptimConfig.claiming`); a built one keys.
         self._given = optimizer if isinstance(optimizer, optax.GradientTransformation) else None
         if isinstance(optimizer, optax.GradientTransformation):
@@ -834,9 +836,7 @@ class Trainer(Generic[Loss, Effects]):
         scan's runs of parameters stacked as the scan reads them; `stored` reads it on its stored layers.
         """
         ready_process()
-        # The trainer's own objective, which a checkpoint this placement admits binds a copy of in turn
-        # (`PhasePasses.bound`), as every fit binds it.
-        self.phase_passes.bound(self.stated_objective, self, self._compiler)
+        _restoring.reset_objective(self)
         with selecting(self.checkpoints):
             start = self._started()
             state, shardings, position = self._placed(start, positioned=True)
@@ -915,6 +915,7 @@ class Trainer(Generic[Loss, Effects]):
         if checkpoints is not None and step is not None:
             abstract = self._staging.state(abstract.with_window(checkpoints.accumulation_template(step)),
                                           self._staging.staged_shapes)
+        abstract = _restoring.stamped(self, abstract)
         shardings, validation = self._validated(abstract)
         return Start(initializer, key, abstract, draw.through, draw.built, step, shardings, draw.replay,
                      validation.device_bytes, kept=stated is not None)
@@ -982,7 +983,7 @@ class Trainer(Generic[Loss, Effects]):
         if int(state.window_size) % self.accumulation:
             raise ValueError("checkpoint accumulation window_size differs from this trainer")
         self._display.note(f"Resumed from step {resume} in {checkpoints.source(resume)}")
-        return state, shardings, position
+        return _restoring.stamped(self, state), _restoring.stamped(self, shardings), position
 
     def _artifact(self) -> JSON:
         """The objective's inference record, which a checkpoint carries for loaders. Training and resuming
@@ -1120,7 +1121,7 @@ class Trainer(Generic[Loss, Effects]):
         refuse_unreplayed(state, "step")
         self._update_known()
         self._handed_ahead()
-        with self.phase_passes.scoped(self, self._compiler):
+        with _restoring.with_state_objective(self, state), self.phase_passes.scoped(self, self._compiler):
             compiled = self._took(self._compiler.compile(self._stepping(), state, batch, trials))
         assert compiled.step is not None
         return self._compiler.drawing(compiled, words, functools.partial(self._pass_draws.bind, words=words))
@@ -1141,7 +1142,8 @@ class Trainer(Generic[Loss, Effects]):
         """The plan the run's step compiles at (`StepCompiler.plan`), taken as `compile` takes its compile;
         the caller reads its lowering before releasing it or serializing its executable (`compile_ahead`),
         `placed` the variables as placed where `state` holds their shapes alone."""
-        planned, compiled = self._compiler.plan(self._stepping(), state, batch, trials, frontier, placed)
+        with _restoring.with_state_objective(self, state):
+            planned, compiled = self._compiler.plan(self._stepping(), state, batch, trials, frontier, placed)
         self._took(compiled)
         return planned
 
@@ -1285,8 +1287,8 @@ class Trainer(Generic[Loss, Effects]):
                 raise ValueError("resume='require' needs a checkpoint to continue, without an initial state")
             plan = None
             if admitted is None:
-                # The trainer's own objective, which a resume this fit admits binds a copy of in turn.
-                self.phase_passes.bound(self.stated_objective, self, self._compiler)
+                self._admitted_training = None
+                self.phase_passes.bound(_restoring.objective_for(self, state), self, self._compiler)
             if admitted is None and (state is None or resume == "never"):
                 step = resumed_step(self, resume)
                 admitted = Resumed(step)

@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -356,4 +357,125 @@ def ramped(dataset: Loader, ramp: Ramp) -> Loader:
     return dataclasses.replace(dataset, train=train, ramp=ramp)
 
 
-__all__ = ["RampedStream", "ramped"]
+def ramp_steps_label(stages: Sequence[Stage]) -> str:
+    """`stages` formatted as `plan.RAMP_STEPS` and `balance_steps` state them."""
+    return ",".join(f"{stage.batch}@{stage.records}" for stage in stages)
+
+
+def needs_ramp_steps(position: bytes) -> bool:
+    """Whether `position` holds a rampable non-`WorkBalance` data plan lacking `plan.RAMP_STEPS`."""
+    from dew.data.plan import RAMP_STEPS
+
+    missing = False
+
+    def inspect(plan: Mapping[str, object], offset: int | None) -> Mapping[str, object]:
+        nonlocal missing
+        if offset is None:
+            return plan
+        rules = plan.get("rules")
+        derived = plan.get("derived")
+        if (isinstance(rules, Mapping) and "balance" not in rules
+                and (not isinstance(derived, Mapping) or RAMP_STEPS not in derived)):
+            missing = True
+        return plan
+
+    _position.replanned_at(position, inspect)
+    return missing
+
+
+def _plan_batch_size(plan: Mapping[str, object]) -> int | None:
+    """Final batch size recorded in `plan`'s own outer `BatchStage` (`plan.described_order`)."""
+    from dew.data.plan import described_order
+
+    order = described_order(plan)
+    if not isinstance(order, Mapping):
+        return None
+    stages = order.get("stages")
+    if not isinstance(stages, list):
+        return None
+    for stage in reversed(stages):
+        if isinstance(stage, Mapping) and stage.get("class") == "dew.data.pipeline.BatchStage":
+            size = stage.get("size")
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                return size
+    return None
+
+
+def _recorded_ramp(run_record: Mapping[str, object]) -> tuple[Ramp, int] | None:
+    """The original `(ramp, window)` recorded in `run.json`; None when provenance is absent or invalid."""
+    from dew import registry
+
+    fields = run_record.get("fields")
+    if not isinstance(fields, Mapping):
+        return None
+    trainer = fields.get("trainer")
+    if not isinstance(trainer, Mapping):
+        return None
+    raw_ramp = trainer.get("batch_ramp")
+    if raw_ramp is None or trainer.get("update_tokens") is not None:
+        return None
+    ramp: object = None
+    with contextlib.suppress(TypeError, ValueError, KeyError):
+        ramp = registry.from_record(Ramp, raw_ramp)
+    if not isinstance(ramp, Ramp):
+        return None
+    acc = trainer.get("accumulation")
+    if acc is None:
+        return ramp, 1
+    if isinstance(acc, int) and not isinstance(acc, bool) and acc >= 1:
+        return ramp, acc
+    return None
+
+
+def recorded_ramp_record(run_record: Mapping[str, object]) -> Mapping[str, object] | None:
+    """Minimal attested ramp provenance extracted from `run_record`, or None if unramped/invalid."""
+    parsed = _recorded_ramp(run_record)
+    if parsed is None:
+        return None
+    ramp, window = parsed
+    return {"fields": {"trainer": {
+        "batch_ramp": {"start": ramp.start, "increment": ramp.increment, "samples": ramp.samples},
+        "accumulation": None if window == 1 else window,
+    }}}
+
+
+def ramp_held(position: bytes, run_record: Mapping[str, object]) -> bytes:
+    """`position` with each rampable non-`WorkBalance` plan lacking `plan.RAMP_STEPS` populated from the
+    attested `(batch_ramp, accumulation)` in `run_record` and each saved plan's own recorded `BatchStage`
+    size, walking cursors through `_position.replanned_at` and preserving exact bytes on no-ops."""
+    from dew._records import record
+    from dew.data.plan import RAMP_STEPS
+
+    parsed = _recorded_ramp(run_record)
+    if parsed is None:
+        return position
+    ramp, window = parsed
+
+    def with_steps(plan: Mapping[str, object], offset: int | None) -> Mapping[str, object]:
+        if offset is None:
+            return plan
+        rules = record(plan.get("rules", {}), "saved data plan rules")
+        derived = record(plan.get("derived", {}), "saved derived order")
+        if "balance" in rules or RAMP_STEPS in derived:
+            return plan
+        final = _plan_batch_size(plan)
+        if final is None:
+            return plan
+        stages: tuple[Stage, ...] | None = None
+        with contextlib.suppress(ValueError):
+            stages = stages_from(ramp.stages(final, window), offset)
+        if stages is None:
+            return plan
+        return {**plan, "derived": {**derived, RAMP_STEPS: ramp_steps_label(stages)}}
+
+    return _position.replanned_at(position, with_steps)
+
+
+__all__ = [
+    "RampedStream",
+    "needs_ramp_steps",
+    "ramp_held",
+    "ramp_steps_label",
+    "ramped",
+    "recorded_ramp_record",
+]

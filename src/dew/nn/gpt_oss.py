@@ -158,7 +158,7 @@ class GptOssExperts(nn.Module):
             project, x.astype(compute_dtype), indices, (*parameters, *scales), axes,
             num_experts=self.num_local_experts,
             dispatch=self.dispatch, output_dtype=compute_dtype, initializing=self.is_initializing(),
-            capacity_factor=self.capacity_factor)
+            capacity_factor=self.capacity_factor, wire_dtype=compute_dtype)
         # What each bank holding a history quantized, recorded here, outside the dispatch's transformations.
         held = [name for name, history in zip(("gate_up_proj", "down_proj"), histories, strict=True)
                 if history is not None]

@@ -182,12 +182,12 @@ def test_a_grouped_calls_groups_sharing_one_matrix_read_it_once_and_sum_its_grad
     matrix (`[1, 64, 128]`, `templates.gemm.shares_matrix`): its groups its epilogue's coordinates alone, a
     column vector a group added to its rows' products (an adapted read's batch rows'). Interpreted as an
     H100's and a B200's launch and as XLA's: every routed row its product with the one matrix plus its
-    group's vector (a row past the groups unrouted, its epilogue reading the last group's vector as any
-    grouped call's, `axes.at_rows`); the matrix's gradient one sum over the routed rows, no gradient a group
-    (none of the rows past them), the rows' theirs (zero past the groups), the vectors' each its rows'
-    cotangents' sum; exact (row 17847). A stack of two such layers (`[2, 1, 64, 128]`) read at each `layer`
-    alike: every group the layer's one matrix (none the next layer's), its gradient the stack's there, zero
-    at the other layer."""
+    group's vector, and a row past the groups unrouted, its epilogue the last group's vector on no product
+    as any grouped call's (`axes.at_rows`, row 17891); the matrix's gradient one sum over the routed rows,
+    no gradient a group (none of the rows past them), the rows' theirs (zero past the groups), the vectors'
+    each its rows' cotangents' sum; exact (row 17847). A stack of two such layers (`[2, 1, 64, 128]`) read
+    at each `layer` alike: every group the layer's one matrix (none the next layer's), its gradient the
+    stack's there, zero at the other layer."""
     rng = np.random.default_rng(17847)
     sizes = np.asarray([40, 0, 70], np.int32)
     rows = jnp.asarray(rng.integers(-2, 3, (160, 64)), jnp.bfloat16)
@@ -219,13 +219,15 @@ def test_a_grouped_calls_groups_sharing_one_matrix_read_it_once_and_sum_its_grad
         with generation.assumed(generation_name, interpreted=True):
             got = jax.jit(stepped)(rows, matrix, vectors, None if layer is None else jnp.int32(layer))
         read = np.asarray(stack[layer or 0, 0], np.float32)
-        want_out = routed @ read + np.asarray(vectors)[owner]
+        # Every row: a row past the groups no product's, its epilogue the last group's vector (row 17891).
+        want_out = (np.concatenate([routed @ read, np.zeros((160 - routed_rows, 128), np.float32)])
+                    + np.asarray(vectors)[every_owner])
         want_rows = np.concatenate([dy @ read.T, np.zeros((50, 64), np.float32)])
         summed = (routed.T @ dy)[None]
         want_matrix = summed if layer is None else np.stack(
             [summed if at == layer else np.zeros_like(summed) for at in range(2)])
         out, *grads = (np.asarray(each, np.float32) for each in got)
-        for found, expected in zip((out[:routed_rows], *grads),
+        for found, expected in zip((out, *grads),
                                    (want_out, want_rows, want_matrix, want_vectors), strict=True):
             np.testing.assert_array_equal(found, expected.astype(np.float32), err_msg=f"layer {layer}")
 
@@ -278,13 +280,15 @@ def test_a_grouped_calls_shared_matrix_launches_once_and_its_kernel_gradient_is_
     assert any(len(call.get("beside") or ()) == 1 for call in gradients), launched  # both cotangents at once
 
 
-def test_groups_sharing_a_matrix_no_hook_reads_them_by_take_cutlass_named_as_one_group(monkeypatch):
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "a second shared matrix side by side"])
+def test_groups_sharing_a_matrix_no_hook_reads_them_by_take_cutlass_named_as_one_group(monkeypatch, beside):
     """A grouped call whose two groups share its one matrix (`[256, 128]` bf16 rows, a `[1, 128, 128]`
-    matrix, groups `[128, 128]`), no hook reading its groups, differentiated on an H100 whose run names
-    CUTLASS (a stand-in wheel's trace, `test_dense._stand_in_cutlass`): its groups one group of their routed
-    rows before any route is asked (`gemm._grouped`), so CUTLASS's launches take its product and both its
-    gradients, each reading one group's size, where CUTLASS, a matrix a group, refused the named route over
-    its two groups (row 17875)."""
+    matrix, groups `[128, 128]`), no hook reading its groups, alone and beside a second matrix they share
+    (`[1, 128, 64]`, `beside`: a grouped-query projection's query and key banks), differentiated on an H100
+    whose run names CUTLASS (a stand-in wheel's trace, `test_dense._stand_in_cutlass`): its groups one group
+    of their routed rows before any route is asked (`gemm._grouped`), so CUTLASS's launches take every
+    product and gradient, each reading one group's size, where CUTLASS, a matrix a group, refused the named
+    route over its two groups (row 17875), and each product of the pair apart (row 17888)."""
     from reference_error import equations
     from test_dense import _stand_in_cutlass
 
@@ -292,17 +296,63 @@ def test_groups_sharing_a_matrix_no_hook_reads_them_by_take_cutlass_named_as_one
     bf16 = jnp.bfloat16
     sizes = jnp.asarray([128, 128], jnp.int32)
 
-    def stepped(rows, matrix, cotangent):
+    def stepped(rows, matrix, key, cotangent, key_cotangent):
+        if beside:
+            outs, pull = jax.vjp(lambda rows, matrix, key: gemm.gemm(rows, matrix, sizes, beside=(key,),
+                                                                     out_dtype=bf16), rows, matrix, key)
+            return outs, *pull((cotangent, key_cotangent))
         out, pull = jax.vjp(lambda rows, matrix: gemm.gemm(rows, matrix, sizes, out_dtype=bf16), rows, matrix)
         return out, *pull(cotangent)
 
-    shapes = tuple(jax.ShapeDtypeStruct(shape, bf16) for shape in ((256, 128), (1, 128, 128), (256, 128)))
+    shapes = tuple(jax.ShapeDtypeStruct(shape, bf16)
+                   for shape in ((256, 128), (1, 128, 128), (1, 128, 64), (256, 128), (256, 64)))
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="cutlass"):
         graph = jax.make_jaxpr(stepped)(*shapes)
     calls = [eqn for eqn in equations(graph, platform="cuda") if eqn.primitive.name == "ffi_call"]
     assert {eqn.params["target_name"] for eqn in calls} == {"dew_cutlass_gmm", "dew_cutlass_tgmm"}, calls
     read = {tuple(var.aval.shape) for eqn in calls for var in eqn.invars if var.aval.dtype == jnp.int32}
     assert read == {(1,)}, read
+
+
+@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+def test_a_bf16_windows_shared_matrix_is_one_group_on_every_route_its_epilogue_each_groups(kernel):
+    """A lossless bf16 window (`Bf16Window`, `[1, 256, 128]`: one step of its stages, 256 deep) its two
+    groups share (40 and 70 rows of 128, the last 18 past them): its product (`gemm.window_product`) named
+    Mosaic GPU's (an H100's, interpreted) and named XLA's alike take its groups as one of the routed rows
+    (`templates.gemm.product_sizes`), where
+    XLA's ragged dot was handed two groups of one decoded matrix and refused them (row 17892), a row past
+    the groups none of it; and `gemm.gemm` of it through an epilogue of a column vector a group reads each
+    logical group's vector, a row past the groups the last's; exact."""
+    from dew.nn.kernels.formats import Bf16Window
+
+    rng = np.random.default_rng(17892)
+    sizes = np.asarray([40, 70], np.int32)
+    rows = jnp.asarray(rng.integers(-2, 3, (128, 256)), jnp.bfloat16)
+    weights = np.asarray(rng.integers(-4, 5, (1, 256, 128)) / 4, jnp.bfloat16)
+    window = Bf16Window.of(weights)
+    vectors = jnp.asarray(rng.integers(-4, 5, (2, 128)) / 4, jnp.float32)
+
+    def added(acc, vector):
+        return acc + vector
+
+    def call(rows, vectors):
+        return gemm.gemm(rows, window, jnp.asarray(sizes), epilogue=Hook(added, (Side(vectors, ("groups",
+                         "columns")),)), out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    def product(rows):
+        return gemm.window_product(rows, window, jnp.asarray(sizes), out_dtype=jnp.float32,
+                                   interpret_on_cpu=True)
+
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel),
+          generation.routes() as seen):
+        got = np.asarray(jax.jit(product)(rows)), np.asarray(jax.jit(call)(rows, vectors))
+    assert any(route.kernel == kernel for route in seen), seen
+    routed = int(sizes.sum())
+    owner = np.concatenate([np.repeat(np.arange(2), sizes), np.full(128 - routed, 1)])
+    products = np.concatenate([np.asarray(rows, np.float32)[:routed] @ np.asarray(weights[0], np.float32),
+                               np.zeros((128 - routed, 128), np.float32)])
+    for found, want in zip(got, (products, products + np.asarray(vectors)[owner]), strict=True):
+        np.testing.assert_array_equal(found, want)
 
 
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])

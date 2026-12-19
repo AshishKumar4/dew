@@ -567,6 +567,83 @@ def test_a_phase_continuing_a_split_balanced_ramped_corpus_over_shares_trains_ea
     assert len(set(trained)) == len(trained) == 32, shares
 
 
+def test_an_indexed_two_phase_balanced_ramped_stream_resolves_its_handoff_once():
+    """An indexed two-phase `WorkBalance(split=2)` + `Ramp` stream resolves its phase-1 handoff once with
+    actual share and ramp geometry (zero source reads at compile time, one 16-row work window read before
+    batch 1 across all shares), delivering exact rows through handoff and resume on every share."""
+    from dew.data.dataset import Ramp, closed
+    from dew.data.pipeline import Phases
+    from dew.data.ramp import ramped
+    from dew.data.sources.base import Provider, _indexed_manifest
+
+    base = rows(96)
+    reads: list[int] = []
+
+    class _CountedRows:
+        def __len__(self) -> int:
+            return len(base)
+
+        def __getitem__(self, index: int):
+            reads.append(int(index))
+            return base[index]
+
+    @dataclasses.dataclass(frozen=True)
+    class _CountedIndexed(Provider):
+        identity: str = "docs"
+
+        def label(self) -> str:
+            return self.identity
+
+        def describe(self) -> str:
+            return f"counted:{self.identity}"
+
+        def fingerprint(self):
+            return {"store": "counted", "identity": self.identity, "rows": len(base)}
+
+        def supports(self, read) -> bool:
+            return read == "indexed"
+
+        def records(self, read):
+            return _CountedRows()
+
+        def consumed(self, read):
+            return self
+
+        def manifest(self):
+            return _indexed_manifest(self, self.describe(), 1024)
+
+        def metadata(self):
+            return {"rows": len(base), "count_rules": {}}
+
+    source = _CountedIndexed()
+    phased = tuple(Pipeline(source, name="docs").repeat() for _ in range(2))
+    data = compile(Pipeline(Phases(phased, (1, None))).batch(8, balance=WorkBalance(split=2, steps=2)),
+                   read="indexed", seed=0, loading=READ)
+    assert reads == [], f"compile-time metadata staging should not replay work windows: {len(reads)}"
+
+    train = ramped(data, Ramp(start=4, increment=4, samples=16)).train
+    streams = [train(DataPartition(share, 4)) for share in range(4)]
+    try:
+        # Exactly one 16-row work window read for the actual end=4 handoff across all 4 shares.
+        assert len(reads) == 16, f"expected one 16-row handoff window before batch 1, got {len(reads)}"
+        whole = [indices(stream, 6) for stream in streams]
+    finally:
+        for stream in streams:
+            closed(stream)
+
+    trained = [index for steps in zip(*whole, strict=True) for step in steps for index in step]
+    assert len(set(trained)) == len(trained) == 32, whole
+    for stop in (1, 2):
+        for share in range(4):
+            with contextlib.closing(train(DataPartition(share, 4))) as saving:
+                first = indices(saving, stop)
+                saved = saving.get_state()
+            with contextlib.closing(train(DataPartition(share, 4))) as resumed:
+                resumed.set_state(saved)
+                rest = indices(resumed, 6 - stop)
+            assert first + rest == whole[share], (stop, share)
+
+
 @pytest.mark.parametrize("saved", ["its own", "an earlier Dew's, its checkpoint's shares stated"])
 def test_a_microbatch_balanced_position_resumed_over_another_count_of_shares_is_refused(saved):
     """A position a read balancing among microbatches (`WorkBalance.split`) saved over two shares deals its

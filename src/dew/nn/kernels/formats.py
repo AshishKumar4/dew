@@ -253,10 +253,12 @@ class NvFp4(_Packed):
         return dataclasses.replace(self, words=columns_of(self.words, spans, -2),
                                    scales=columns_of(self.scales, spans, -2), scale=scale)
 
-    def layer(self, index: jax.Array) -> "NvFp4":
+    def layer(self, index: jax.Array, groups: int | None = None) -> "NvFp4":
         """A stack of banks' bank at layer `index` (a traced index): its fields led by a layers axis before
-        their group axis (a scanned load's stacked banks, row 4861), each field's slice at it."""
-        return NvFp4(*(jax.lax.dynamic_index_in_dim(jnp.asarray(field), index, keepdims=False)
+        their group axis (a scanned load's stacked banks, row 4861), each field's slice at it; its first
+        `groups` matrices where given (a layer holding more than its call's groups reads its first,
+        `templates.gemm.layer_matrices`, row 17892)."""
+        return NvFp4(*(jax.lax.dynamic_index_in_dim(jnp.asarray(field), index, keepdims=False)[:groups]
                        for field in (self.words, self.scales, self.scale)), form=self.form, depth=self.depth)
 
 

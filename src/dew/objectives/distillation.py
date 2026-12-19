@@ -477,6 +477,14 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         variant._teacher_in_recipe = in_recipe
         return variant
 
+    def resumed_training(self, training: JSON) -> JSON:
+        """Canonical resume binding: only the resolved teacher recipe for `DistillationObjective`'s own
+        `resumed`, so legacy omitted-key and resumed explicit-key checkpoints share one AOT binding while
+        subclasses overriding `resumed` keep the full saved training record."""
+        if type(self).resumed is not DistillationObjective.resumed:
+            return super().resumed_training(training)
+        return {TEACHER_RECIPE: saved_teacher_recipe(training) if isinstance(training, dict) else None}
+
     def model_variables(self, variables: Variables) -> Variables:
         """Return the student's model tree, without the teacher or the feature projections."""
         return self.student.model_variables(self.student_variables(variables))

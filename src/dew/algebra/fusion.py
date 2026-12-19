@@ -1652,33 +1652,31 @@ def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[i
     return tuple(place for place in prologue if place not in held)
 
 
-class _Narrowing(NamedTuple):
-    """A product region whose epilogue ends in a sum over runs of its columns (`_narrowed`): its stages split
-    the product's `ways * width` columns into `ways` streams of `width` (`split`, a reshape), read each
-    stream beside values of that split shape from outside (`sides`) and sum the streams (`total`), as a
-    gated read of a hyper-connection's streams does: written as one launch over its matrix's streams side
-    by side a run at a time, its epilogue the narrowed read (`wide.Narrowed`), no value of the product's
-    width written but its rounding where read past it."""
+class NarrowedRead(NamedTuple):
+    """Self-contained narrowed-read plan shared by `fusion` and `gated_read`."""
 
-    ways: int
-    width: int
     rounding: jcore.Var
-    """The product as its epilogue reads it: its rounding (a narrowing convert right after it), or the
-    product itself where it is its own 16-bit value."""
-    chain: tuple[int, ...]
-    """The places of its stages between the rounding and the split that the split reads through, each
-    entrywise of the rounding alone: the epilogue's."""
-    split: int
-    tail: tuple[int, ...]
-    """The places of its stages from the split on: each stream's, the sum, and the sum's own."""
-    total: int
+    chain: tuple[jcore.JaxprEqn, ...]
+    split: jcore.JaxprEqn
+    streams: tuple[jcore.JaxprEqn, ...]
+    total: jcore.JaxprEqn
+    after: tuple[jcore.JaxprEqn, ...]
     sides: tuple[jcore.Var, ...]
+    ways: int
+
+    @property
+    def final(self) -> jcore.Var:
+        return (self.after[-1] if self.after else self.total).outvars[0]
+
+
+class _Narrowing(NamedTuple):
+    """A product region whose epilogue ends in a sum over runs of its columns (`_narrowed`): its stream
+    `width`, resolved `read` plan (`NarrowedRead`), replayed side layouts (`laid`), and fallback (`plain`)."""
+
+    width: int
+    read: NarrowedRead
     laid: tuple[int, ...]
-    """The places of the layouts (`CAPTURED`) that make its sides of other values (the streams' normed rows
-    reshaped to the split shape): bound again in the region before its launch (`Region.replayed`), each kept
-    in the program for its other readers."""
     plain: Region
-    """The region without the sum (`_epilogued_region`'s), its fewer (`_fewer`)."""
 
 
 def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region) -> Region | None:
@@ -1787,8 +1785,12 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     written = min([*readers, places[-1] + 1])
     if any((made_at := index.producer.get(var)) is not None and made_at >= written for var in inputs):
         return None
-    plan = _Narrowing(ways, width, rounding, tuple(chain), at, tuple(tail), total, tuple(sides), tuple(laid),
-                      plain)
+    after_split = tuple(place for place in tail if place > at)
+    read = NarrowedRead(
+        rounding, tuple(jaxpr.eqns[place] for place in chain), split,
+        tuple(jaxpr.eqns[place] for place in after_split if place < total), jaxpr.eqns[total],
+        tuple(jaxpr.eqns[place] for place in after_split if place > total), tuple(sides), ways)
+    plan = _Narrowing(width, read, tuple(laid), plain)
     rowed = {var for var in inputs if rows and shape_of(var)[:len(rows)] == rows != shape_of(var)}
     held = LaidRows(rows, frozenset(var for var in inputs if var is lhs or (var is not matrix and (
         placed[var] == {True} if var in placed else var in rowed))), flattened=False)
@@ -1856,54 +1858,44 @@ def spread_scalar(equation: jcore.JaxprEqn) -> bool:
             and not shape_of(equation.invars[0]))
 
 
-def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, saved: bool, returned: bool):
-    """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
-    (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
-    the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
-    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the launch."""
+def narrowed_epilogue(plan: NarrowedRead, sides: Sequence, *, saved: bool, returned: bool):
+    """A narrowed read's `wide.Narrowed` epilogue: replays `plan.chain` and `plan.streams`, accumulates in
+    wide precision for floating sums (rounding once to `sum_dtype`), then replays `plan.after`."""
     from dew.nn.kernels.templates.axes import RUNS
     from dew.nn.kernels.templates.gemm import wide
     from dew.nn.kernels.templates.hooks import Hook, Side
 
-    plan = region.narrowed
-    assert plan is not None
-    chain = [jaxpr.eqns[place] for place in plan.chain]
-    split = jaxpr.eqns[plan.split]
-    streams = [jaxpr.eqns[place] for place in plan.tail if plan.split < place < plan.total]
-    total = jaxpr.eqns[plan.total]
-    after = [jaxpr.eqns[place] for place in plan.tail if place > plan.total]
-    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
-    ways, count = plan.ways, len(plan.sides)
+    final, count = plan.final, len(plan.sides)
+    sum_dtype = forms.aval(plan.total.outvars[0]).dtype
+    wide_dtype = (jnp.promote_types(sum_dtype, jnp.float32) if jnp.issubdtype(sum_dtype, jnp.floating)
+                  else sum_dtype)
 
     def combine(*tiles):
-        parts, rows = tiles[:ways], tiles[ways:]
+        parts, rows = tiles[:plan.ways], tiles[plan.ways:]
 
         def read(way):
-            values = stages_bound(chain, {plan.rounding: parts[way]}, parts[way].shape)
-            values[split.outvars[0]] = values[split.invars[0]]
-            # A runs side's tile of this stream, laid as the stream's part is (its run axis of one dropped).
-            values.update(zip(plan.sides, (rows[side * ways + way].reshape(parts[way].shape)
+            values = stages_bound(plan.chain, {plan.rounding: parts[way]}, parts[way].shape)
+            values[plan.split.outvars[0]] = values[plan.split.invars[0]]
+            values.update(zip(plan.sides, (rows[side * plan.ways + way].reshape(parts[way].shape)
                                            for side in range(count)), strict=True))
-            return stages_bound(streams, values, parts[way].shape)[total.invars[0]]
+            return stages_bound(plan.streams, values, parts[way].shape)[plan.total.invars[0]]
 
-        # The streams summed in their order, as the program's sum adds them.
-        summed = read(0)
-        for way in range(1, ways):
-            summed = summed + read(way)
-        return stages_bound(after, {total.outvars[0]: summed}, summed.shape)[final]
+        summed = read(0).astype(wide_dtype)
+        for way in range(1, plan.ways):
+            summed = summed + read(way).astype(wide_dtype)
+        return stages_bound(
+            plan.after, {plan.total.outvars[0]: summed.astype(sum_dtype)}, summed.shape)[final]
 
-    epilogue = wide.Narrowed(combine, ways, forms.aval(final).dtype, rounded=forms.aval(plan.rounding).dtype,
-                             saved=saved, returned=returned)
+    epilogue = wide.Narrowed(combine, plan.ways, forms.aval(final).dtype,
+                             rounded=forms.aval(plan.rounding).dtype, saved=saved, returned=returned)
     return Hook(epilogue, tuple(Side(side, ("rows", RUNS, "columns")) for side in sides))
 
 
 def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None) -> Callable:
     """`region`'s call where it ends in a narrowed read (`_Narrowing`): its product one launch over its
-    matrix's streams side by side a run at a time (`wide.interleaved`), its epilogue the read
-    (`_narrowed_epilogue`), its rows flattened; the rounding it returns where the program reads it past the
-    launch laid back in the matrix's own column order, and each stage to the split read past it formed again
-    from that rounding, as the program forms it (the chain's and the split's); each bound by `held`, its
-    plan (`LaidRows.bound`: at one device's rows where `shards.of` maps it)."""
+    matrix's streams side by side a run at a time (`wide.interleaved`), its epilogue `narrowed_epilogue`,
+    its rows flattened; the rounding it returns where the program reads it past the launch laid back in the
+    matrix's own column order, and each stage to the split read past it formed again from that rounding."""
     from dew.nn.kernels import gemm
     from dew.nn.kernels.templates.gemm import wide
 
@@ -1911,12 +1903,13 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None) ->
         return stages_bound(equations, values, issue=bound if held is None else held.bound)
     plan = region.narrowed
     assert plan is not None
+    read = plan.read
     product = jaxpr.eqns[region.product]
-    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
+    final = read.final
     kept = [var for var in region.outputs if var is not final]
-    formed = [jaxpr.eqns[place] for place in (*plan.chain, plan.split)]
-    ways, width, run = plan.ways, plan.width, wide.run_columns(plan.ways)
-    rounded, out = forms.aval(plan.rounding).dtype, forms.aval(final).dtype
+    formed = (*read.chain, read.split)
+    ways, width, run = read.ways, plan.width, wide.run_columns(read.ways)
+    rounded, out = forms.aval(read.rounding).dtype, forms.aval(final).dtype
 
     def call(*inputs):
         values = dict(zip(region.inputs, inputs, strict=True))
@@ -1924,8 +1917,8 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None) ->
         rows = lhs.shape[:-1]
         streams = wide.interleaved(*(matrix[:, way * width:(way + 1) * width] for way in range(ways)))
         staged([jaxpr.eqns[place] for place in plan.laid], values)
-        sides = [values[var].reshape(-1, ways, width) for var in plan.sides]
-        hook = _narrowed_epilogue(jaxpr, region, sides, saved=True, returned=bool(kept))
+        sides = [values[var].reshape(-1, ways, width) for var in read.sides]
+        hook = narrowed_epilogue(read, sides, saved=True, returned=bool(kept))
         assumed = generation.assumption()
         made = gemm.gemm(lhs.reshape(-1, lhs.shape[-1]), streams, None, epilogue=hook,
                          out_dtype=out, out_dtypes=(rounded, out), precision=product.params["precision"],
@@ -1934,7 +1927,7 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region, held: LaidRows | None) ->
         if kept:
             # The matrix's own column order: each stream's runs back in place.
             rounding = made[0].reshape(-1, width // run, ways, run).transpose(0, 2, 1, 3)
-            values[plan.rounding] = rounding.reshape(*rows, ways * width)
+            values[read.rounding] = rounding.reshape(*rows, ways * width)
             staged(formed, values)
         return tuple(values[var] for var in region.outputs)
 
@@ -1953,7 +1946,7 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
 
     plan = region.narrowed
     assert plan is not None
-    if select(fused_gemm.EPILOGUE, fused_gemm.Tiling((plan.ways, plan.width))).kernel != 'fused':
+    if select(fused_gemm.EPILOGUE, fused_gemm.Tiling((plan.read.ways, plan.width))).kernel != 'fused':
         named = fused_gemm.Analysis(None, None, None, refused="the call names XLA's for a product's epilogue")
         return RegionDecision(taken=False, launchable=False, launched=True, analysis=named)
     mapped = shards.of(index, region)
@@ -1981,26 +1974,27 @@ def _narrowed_priced(index: Index, region: Region, mapped: shards.Shards | None
 
     jaxpr, plan, laid = index.jaxpr, region.narrowed, shards.plan_of(region, mapped)
     assert plan is not None and laid is not None
+    read = plan.read
     target = generation.gpu_target()
     product = jaxpr.eqns[region.product]
     lhs, (value,) = product.invars[0], product.outvars
     rows = laid.extent
-    depth, width = shape_of(lhs)[-1], plan.ways * plan.width
+    depth, width = shape_of(lhs)[-1], read.ways * plan.width
     dtype, precision = jnp.dtype(forms.aval(lhs).dtype), product.params["precision"]
-    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
-    rounded, out = forms.aval(plan.rounding).dtype, forms.aval(final).dtype
+    final = read.final
+    rounded, out = forms.aval(read.rounding).dtype, forms.aval(final).dtype
     kept = [var for var in region.outputs if var is not final]
-    sides = [jax.ShapeDtypeStruct((rows, plan.ways, plan.width), forms.aval(var).dtype)
-             for var in plan.sides]
+    sides = [jax.ShapeDtypeStruct((rows, read.ways, plan.width), forms.aval(var).dtype)
+             for var in read.sides]
     # The launch a forward runs: its rounding stored only where the program reads it past the launch (a
     # reverse's residual alone is no forward's store, `wide.Narrowed.unsaved`).
-    hook = _narrowed_epilogue(jaxpr, region, sides, saved=bool(kept), returned=bool(kept))
+    hook = narrowed_epilogue(read, sides, saved=bool(kept), returned=bool(kept))
     walks = (fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=hook,
                                        out_dtypes=(rounded, out) if kept else (out,), target=target),
              fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=None,
                                        out_dtypes=(forms.aval(value).dtype,), target=target))
     stages = [jaxpr.eqns[place] for place in region.places if place != region.product]
-    consumers = shards.laid_window(region, mapped, (value, *plan.sides), stages)
+    consumers = shards.laid_window(region, mapped, (value, *read.sides), stages)
     nbytes = sum(math.prod(shape_of(var)) * forms.aval(var).dtype.itemsize for var in consumers.outvars)
     side_bytes = sum(math.prod(side.shape) * side.dtype.itemsize for side in sides)
     return fused_gemm.priced(fused_gemm.Region(

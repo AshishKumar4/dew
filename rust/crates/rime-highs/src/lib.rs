@@ -10,6 +10,8 @@
 //!   `MilpProposal` as an untrusted primal/dual witness and verifies primal feasibility and
 //!   exact canonical cost before acceptance.
 
+#[cfg(test)]
+mod archive;
 mod ffi;
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
@@ -493,10 +495,8 @@ impl MilpOracle for HighsOracle {
         }
 
         let mut col_values = vec![0.0_f64; problem.width];
-        let mut col_dual = vec![0.0_f64; problem.width];
-        let mut row_value = vec![0.0_f64; problem.row_lower.len()];
-        let mut row_dual = vec![0.0_f64; problem.row_lower.len()];
-        // SAFETY: output buffers match `num_col` and `num_row` exactly.
+        // SAFETY: `col_values` matches `num_col` exactly; HiGHS `Highs_getSolution` checks each
+        // output pointer for NULL before writing, so unused dual and row-activity arrays stay NULL.
         let sol_rc = unsafe {
             Highs_getSolution(
                 handle.ptr,
@@ -505,21 +505,9 @@ impl MilpOracle for HighsOracle {
                 } else {
                     std::ptr::null_mut()
                 },
-                if problem.width > 0 {
-                    col_dual.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
-                if !row_value.is_empty() {
-                    row_value.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
-                if !row_dual.is_empty() {
-                    row_dual.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                },
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         if !HighsHandle::status_ok(sol_rc) {
@@ -693,5 +681,441 @@ mod tests {
             .expect("tight solve optimal");
         assert!((prop.objective - 2.0).abs() < 1e-9);
         assert!((prop.dual_bound.expect("dual bound") - 2.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn verified_archive_cache_rejects_mutated_cpp_and_ignores_legacy_unpacked_dir() {
+        use std::fs;
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("rime_highs_archive_auth_{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let stage_good = base.join("stage_good");
+        let stage_bad = base.join("stage_bad");
+        let cache_root = base.join("cache");
+        let out_cold = base.join("out_cold");
+        let out_warm = base.join("out_warm");
+        let out_tampered = base.join("out_tampered");
+        let top_dir = "HiGHS-testpin";
+        let commit = "testpin";
+
+        let build_tar = |stage: &std::path::Path, cpp_body: &str, archive_out: &std::path::Path| {
+            let root = stage.join(top_dir);
+            fs::create_dir_all(root.join("src/interfaces")).unwrap();
+            fs::write(root.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.15)\n").unwrap();
+            fs::write(root.join("LICENSE.txt"), "MIT License\n").unwrap();
+            fs::write(root.join("src/interfaces/highs_c_api.cpp"), cpp_body).unwrap();
+            let status = Command::new("tar")
+                .arg("-czf")
+                .arg(archive_out)
+                .arg("-C")
+                .arg(stage)
+                .arg(top_dir)
+                .status()
+                .expect("tar must run");
+            assert!(status.success(), "tar failed: {status}");
+        };
+
+        let good_tar = base.join("good.tar.gz");
+        let bad_tar = base.join("bad.tar.gz");
+        build_tar(&stage_good, "// authentic HiGHS source\n", &good_tar);
+        // Same LICENSE.txt, 1-byte different non-license C++ source.
+        build_tar(&stage_bad, "// tampered HiGHS source!\n", &bad_tar);
+
+        let good_bytes = fs::read(&good_tar).unwrap();
+        let expected_sha = archive::sha256_hex(&good_bytes);
+        assert_ne!(expected_sha, archive::sha256_hex(&fs::read(&bad_tar).unwrap()));
+
+        // Pre-plant a tampered legacy unpacked directory + `.rime_ready` marker under `cache_root`.
+        let legacy_dir = cache_root.join(top_dir);
+        fs::create_dir_all(legacy_dir.join("src/interfaces")).unwrap();
+        fs::write(legacy_dir.join("CMakeLists.txt"), "legacy\n").unwrap();
+        fs::write(legacy_dir.join(".rime_ready"), b"ok\n").unwrap();
+        fs::write(legacy_dir.join("src/interfaces/highs_c_api.cpp"), "// legacy tampered!\n").unwrap();
+
+        // 1. Cold fetch verifies archive handle-bound, caches `.tar.gz`, ignores legacy unpacked dir,
+        //    and extracts into digest-namespaced `$OUT_DIR/highs-src-<sha16>`.
+        let mut fetches = 0usize;
+        let cold = archive::resolve_verified_archive(
+            &cache_root,
+            None,
+            &out_cold,
+            commit,
+            top_dir,
+            &expected_sha,
+            |dst| {
+                fetches += 1;
+                fs::copy(&good_tar, dst).map(|_| ()).map_err(|e| e.to_string())
+            },
+        )
+        .expect("cold archive resolution");
+        let cached_path = cold.archive_path;
+        let cold_src = cold.src_dir;
+        assert_eq!(fetches, 1);
+        assert_eq!(cold_src, archive::digest_src_dir(&out_cold, &expected_sha));
+        assert_eq!(
+            fs::read_to_string(cold_src.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            "// authentic HiGHS source\n"
+        );
+
+        // 2. Warm build re-verifies cached `.tar.gz` without fetching and mirrors into a newly
+        //    attached local `DEW_RUST_KEPT/highs` mirror.
+        let kept_root = base.join("kept_highs");
+        let warm = archive::resolve_verified_archive(
+            &cache_root,
+            Some(&kept_root),
+            &out_warm,
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("warm build must not refetch".to_owned()),
+        )
+        .expect("warm archive resolution");
+        assert!(warm.mirror_notice.is_none());
+        assert_eq!(
+            fs::read_to_string(warm.src_dir.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            "// authentic HiGHS source\n"
+        );
+        let kept_archive = kept_root.join(format!("highs-{commit}.tar.gz"));
+        assert!(
+            kept_archive.is_file(),
+            "warm local hit should mirror verified archive into writable kept mirror"
+        );
+
+        // 2b. Warm local hit with a CORRUPT existing mirror MUST detect and atomically repair it
+        //     (surfacing a repair notice) so a subsequent offline reader succeeds without network.
+        fs::copy(&bad_tar, &kept_archive).unwrap();
+        let repaired = archive::resolve_verified_archive(
+            &cache_root,
+            Some(&kept_root),
+            &base.join("out_warm_repair"),
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("warm build must not refetch when repairing mirror".to_owned()),
+        )
+        .expect("warm local hit must repair corrupt kept mirror");
+        assert!(
+            repaired
+                .mirror_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("repaired corrupt HiGHS mirror")),
+            "expected explicit mirror repair notice, got {:?}",
+            repaired.mirror_notice
+        );
+
+        // Offline consumer (fresh local cache + failing fetcher) now resolves cleanly from the
+        // repaired `DEW_RUST_KEPT/highs` mirror.
+        let offline_local = base.join("offline_local_cache");
+        let out_offline = base.join("out_offline");
+        let offline = archive::resolve_verified_archive(
+            &offline_local,
+            Some(&kept_root),
+            &out_offline,
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("offline netns: curl cannot resolve github.com".to_owned()),
+        )
+        .expect("offline build must succeed from repaired kept mirror");
+        assert_eq!(offline.archive_path, offline_local.join(format!("highs-{commit}.tar.gz")));
+        assert!(offline.archive_path.is_file());
+        assert_eq!(
+            fs::read_to_string(offline.src_dir.join("src/interfaces/highs_c_api.cpp")).unwrap(),
+            "// authentic HiGHS source\n"
+        );
+
+        // 2c. Warm local hit with a SYMLINKED mirror MUST fail closed (never ignore `Refused`).
+        #[cfg(unix)]
+        {
+            let link_mirror = base.join("warm_link_mirror");
+            fs::create_dir_all(&link_mirror).unwrap();
+            std::os::unix::fs::symlink(
+                &good_tar,
+                link_mirror.join(format!("highs-{commit}.tar.gz")),
+            )
+            .unwrap();
+            let err = archive::resolve_verified_archive(
+                &cache_root,
+                Some(&link_mirror),
+                &base.join("out_warm_link_mirror"),
+                commit,
+                top_dir,
+                &expected_sha,
+                |_| Err("warm build must not refetch".to_owned()),
+            )
+            .err()
+            .expect("warm local hit with symlinked mirror must fail closed");
+            assert!(err.contains("refused"), "unexpected error: {err}");
+        }
+
+        // 2d. Cold online fetch with a writable kept mirror publishes verified bytes to BOTH local
+        //     and kept mirror so a subsequent offline builder succeeds without network.
+        let cold2_local = base.join("cold2_local");
+        let cold2_kept = base.join("cold2_kept");
+        let out_cold2 = base.join("out_cold2");
+        let cold2 = archive::resolve_verified_archive(
+            &cold2_local,
+            Some(&cold2_kept),
+            &out_cold2,
+            commit,
+            top_dir,
+            &expected_sha,
+            |dst| fs::copy(&good_tar, dst).map(|_| ()).map_err(|e| e.to_string()),
+        )
+        .expect("cold fetch with writable kept mirror");
+        assert!(cold2.mirror_notice.is_none());
+        assert!(cold2_kept.join(format!("highs-{commit}.tar.gz")).is_file());
+
+        // 2e. Offline consumer seeing a tampered archive in kept mirror MUST fail closed.
+        let bad_kept = base.join("bad_kept");
+        fs::create_dir_all(&bad_kept).unwrap();
+        fs::copy(&bad_tar, bad_kept.join(format!("highs-{commit}.tar.gz"))).unwrap();
+        let err = archive::resolve_verified_archive(
+            &base.join("empty_local_for_bad_kept"),
+            Some(&bad_kept),
+            &base.join("out_bad_kept"),
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("tampered kept mirror must refuse loudly, not refetch".to_owned()),
+        )
+        .err()
+        .expect("tampered kept archive must fail SHA-256 verification");
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+
+        // 3. Oversized cached archive is refused before reading past the bound.
+        let err = archive::resolve_verified_archive_bounded(
+            &cache_root,
+            None,
+            &out_tampered,
+            commit,
+            top_dir,
+            &expected_sha,
+            16,
+            |_| Err("oversized cache must refuse loudly, not refetch".to_owned()),
+        )
+        .err()
+        .expect("archive exceeding max_bytes must fail");
+        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+
+        // 4. Tampering cached `.tar.gz` with mutated C++ source (identical LICENSE.txt) is refused
+        //    loudly BEFORE extraction so mutated bytes can never compile under the pin.
+        fs::copy(&bad_tar, &cached_path).unwrap();
+        let err = archive::resolve_verified_archive(
+            &cache_root,
+            None,
+            &out_tampered,
+            commit,
+            top_dir,
+            &expected_sha,
+            |_| Err("tampered cache must refuse loudly, not silently refetch".to_owned()),
+        )
+        .err()
+        .expect("tampered cached archive must fail SHA-256 verification");
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+        assert!(!archive::digest_src_dir(&out_tampered, &expected_sha).exists());
+
+        // 5. Symlink at the cached archive slot is refused even if it points to the authentic tarball.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&cached_path).unwrap();
+            std::os::unix::fs::symlink(&good_tar, &cached_path).unwrap();
+            let err = archive::resolve_verified_archive(
+                &cache_root,
+                None,
+                &out_tampered,
+                commit,
+                top_dir,
+                &expected_sha,
+                |_| Err("symlink must refuse loudly, not refetch".to_owned()),
+            )
+            .err()
+            .expect("symlinked cached archive must be rejected");
+            assert!(err.contains("regular file"), "unexpected error: {err}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_pin_cmake_fixture_relinks_second_pin_despite_older_source_mtime() {
+        use std::fs;
+        use std::process::Command;
+
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("rime_highs_twopin_cmake_{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let cache_root = base.join("cache");
+        let shared_out = base.join("shared_out");
+        let stage_p1 = base.join("stage_p1");
+        let stage_p2 = base.join("stage_p2");
+        let top_dir = "HiGHS-pin";
+
+        let make_pin_archive = |stage: &std::path::Path,
+                                ret_code: i32,
+                                old_mtime: bool,
+                                out_tar: &std::path::Path| {
+            let root = stage.join(top_dir);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(
+                root.join("CMakeLists.txt"),
+                concat!(
+                    "cmake_minimum_required(VERSION 3.15)\n",
+                    "project(pin_fixture C)\n",
+                    "add_library(pin_fixture STATIC pin_impl.c)\n",
+                    "add_executable(pin_driver main.c)\n",
+                    "target_link_libraries(pin_driver PRIVATE pin_fixture)\n",
+                    "add_custom_target(run_pin_driver\n",
+                    "  COMMAND $<TARGET_FILE:pin_driver>\n",
+                    "  DEPENDS pin_driver\n",
+                    ")\n",
+                ),
+            )
+            .unwrap();
+            let impl_path = root.join("pin_impl.c");
+            fs::write(
+                &impl_path,
+                format!("int rime_pin_value(void) {{ return {ret_code}; }}\n"),
+            )
+            .unwrap();
+            let main_path = root.join("main.c");
+            fs::write(
+                &main_path,
+                "#include <stdio.h>\nint rime_pin_value(void);\nint main(void) { printf(\"PIN_VALUE=%d\\n\", rime_pin_value()); return 0; }\n",
+            )
+            .unwrap();
+            if old_mtime {
+                // Force Pin 2's source mtimes to year 2000 (strictly older than Pin 1's `.o`/`.a`)
+                // using portable std::fs::File::set_modified (works across Linux/macOS/Windows).
+                let year_2000 =
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+                for p in [&impl_path, &main_path, &root.join("CMakeLists.txt")] {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(p)
+                        .expect("open source file for mtime")
+                        .set_modified(year_2000)
+                        .expect("set_modified year 2000");
+                }
+            }
+            let st = Command::new("tar")
+                .arg("-czf")
+                .arg(out_tar)
+                .arg("-C")
+                .arg(stage)
+                .arg(top_dir)
+                .status()
+                .expect("tar must run");
+            assert!(st.success(), "tar failed: {st}");
+        };
+
+        let tar_p1 = base.join("pin1.tar.gz");
+        let tar_p2 = base.join("pin2.tar.gz");
+        make_pin_archive(&stage_p1, 101, false, &tar_p1);
+        make_pin_archive(&stage_p2, 202, true, &tar_p2);
+        let sha_p1 = archive::sha256_hex(&fs::read(&tar_p1).unwrap());
+        let sha_p2 = archive::sha256_hex(&fs::read(&tar_p2).unwrap());
+        assert_ne!(sha_p1, sha_p2);
+
+        let build_and_run_pin = |commit: &str, sha: &str, tar_src: &std::path::Path| -> i32 {
+            let (cmake_prefix, _) = archive::prepare_cmake_prefix(
+                &shared_out,
+                "host-fixture",
+                commit,
+                sha,
+                &[],
+            )
+            .expect("prepare_cmake_prefix");
+            let src_dir = archive::resolve_verified_archive(
+                &cache_root,
+                None,
+                &shared_out,
+                commit,
+                top_dir,
+                sha,
+                |dst| fs::copy(tar_src, dst).map(|_| ()).map_err(|e| e.to_string()),
+            )
+            .expect("resolve_verified_archive")
+            .src_dir;
+            let build_dir = cmake_prefix.join("build");
+            let cfg = Command::new("cmake")
+                .arg("-S")
+                .arg(&src_dir)
+                .arg("-B")
+                .arg(&build_dir)
+                .arg("-DCMAKE_BUILD_TYPE=Release")
+                .status()
+                .expect("cmake configure");
+            assert!(cfg.success(), "cmake configure failed: {cfg}");
+            let bld = Command::new("cmake")
+                .arg("--build")
+                .arg(&build_dir)
+                .args(["--config", "Release", "--target", "run_pin_driver"])
+                .output()
+                .expect("cmake build and execute run_pin_driver");
+            assert!(
+                bld.status.success(),
+                "cmake run_pin_driver failed: {}\n{}",
+                bld.status,
+                String::from_utf8_lossy(&bld.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&bld.stdout);
+            stdout
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("PIN_VALUE="))
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or_else(|| panic!("missing PIN_VALUE=... in cmake output:\n{stdout}"))
+        };
+
+        assert_eq!(build_and_run_pin("pin1", &sha_p1, &tar_p1), 101);
+        // Pin 2 reuses the exact same `shared_out` with year-2000 source mtimes; per-key CMake
+        // prefix + digest-namespaced source dir MUST compile and link Pin 2 (`202`), never Pin 1.
+        assert_eq!(build_and_run_pin("pin2", &sha_p2, &tar_p2), 202);
+
+        // Failed cleanup of a stale tree MUST return Err and leave the prior stamp untouched.
+        let stamp_path = shared_out.join("rime_highs_toolchain.stamp");
+        let stamp_before = fs::read_to_string(&stamp_path).unwrap();
+        let failed_cleanup = archive::prepare_cmake_prefix_with_remover(
+            &shared_out,
+            "host-fixture",
+            "pin3",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &[],
+            |p| {
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("highs-cmake-"))
+                {
+                    Err(format!("injected removal failure on {}", p.display()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(
+            failed_cleanup.is_err(),
+            "failed stale cleanup must propagate error rather than silently advancing stamp"
+        );
+        assert_eq!(
+            fs::read_to_string(&stamp_path).unwrap(),
+            stamp_before,
+            "failed cleanup must not establish the new build stamp"
+        );
+
+        // Streaming fetch limiter MUST abort before writing >max_bytes even with no Content-Length.
+        let bounded_dst = base.join("streamed.bin");
+        let mut unbounded = std::io::repeat(0x5au8);
+        let limit = 128 * 1024;
+        let err = archive::stream_bounded_to_file(&mut unbounded, "synthetic", &bounded_dst, limit)
+            .expect_err("unbounded stream must fail once exceeding max_bytes");
+        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+        assert!(
+            !bounded_dst.exists(),
+            "aborted oversized stream must not leave partial download file on disk"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
