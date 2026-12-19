@@ -196,7 +196,6 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
                             layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
-    rhs, paired, layer = _shared_layer(rhs, paired, group_sizes, layer)
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
@@ -206,7 +205,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
     dense = group_sizes is None and layer is None
     before = _prologued(before, prologue_meaning, prologue_tiling)
-    group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
+    rhs, paired, group_sizes, first = _grouped(lhs, rhs, paired, group_sizes, layer)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
     several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
@@ -2457,15 +2456,17 @@ def _tupled(hook, *args) -> tuple:
     return as_tuple(hook(*args))
 
 
-def _grouped(lhs, rhs, group_sizes, layer=None) -> tuple[jax.Array, jax.Array | None]:
-    """A call's group sizes (a dense product's one group of every row) and the matrix of its matrices
-    (`as_groups`, `rhs` held as given across its derivative) the first group reads, None for the first: a
-    stack's at `layer` (`gemm`) the layer's first, its stored groups a layer apart. Spread over every
-    layer's groups, a launch tiled the stack's, most empty: Qwen3-30B-A3B's 128 experts over 8 layers on an
-    H100 took a decode step longer over 1024 groups than summing offsets."""
+def _grouped(lhs, rhs, paired, group_sizes, layer=None) -> tuple:
+    """A call's matrix and its pair's as its launches read them, its group sizes (a dense product's one group
+    of every row) and the matrix of its matrices (`as_groups`, `rhs` held as given across its derivative) the
+    first group reads, None for the first: a stack's at `layer` (`gemm`) the layer's first, its stored groups
+    a layer apart; a layer of one matrix its groups share the layer's matrix itself (`_shared_layer`). Spread
+    over every layer's groups, a launch tiled the stack's, most empty: Qwen3-30B-A3B's 128 experts over 8
+    layers on an H100 took a decode step longer over 1024 groups than summing offsets."""
+    rhs, paired, layer = _shared_layer(rhs, paired, group_sizes, layer)
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes.astype(np.int32)
     stored = 1 if group_sizes is None else rhs.shape[1]
-    return sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
+    return rhs, paired, sizes, None if layer is None else jnp.asarray(layer, jnp.int32) * stored
 
 
 def _held(group_sizes) -> Callable:
@@ -2487,8 +2488,9 @@ def _shared_layer(rhs, paired, group_sizes, layer) -> tuple:
     its next group. Every other call as it is."""
     if layer is None or group_sizes is None or not shares_matrix(rhs.shape[1], group_sizes.shape[0]):
         return rhs, paired, layer
-    return tuple(None if matrix is None else jax.lax.dynamic_index_in_dim(matrix, layer, 0, keepdims=False)
-                 for matrix in (rhs, paired)) + (None,)
+    layers = (None if matrix is None else jax.lax.dynamic_index_in_dim(matrix, layer, 0, keepdims=False)
+              for matrix in (rhs, paired))
+    return (*layers, None)
 
 
 def _matrices_grouped(rhs, paired, beside: tuple) -> tuple:

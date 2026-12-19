@@ -27,6 +27,7 @@ from jax.experimental import pallas as pl
 
 from dew.nn.kernels import tables
 from dew.nn.kernels.templates import axes, mosaic
+from dew.nn.kernels.templates.gemm import shares_matrix
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.gemm.tiling import Tiles
@@ -125,7 +126,7 @@ class GroupInfo:
 
 
 def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tables.Column | None,
-                  unit: int = TMA_ROWS, shared: bool = False) -> tables.Column:
+                  unit: int = TMA_ROWS, matrices: int | None = None) -> tables.Column:
     """A grouped call's tile table (`TileGroup`'s columns, int32 `[cdiv(m, row_tile) + groups, 5]`) over its
     `m` padded rows at `row_tile`-row tiles. A group's tiles start at its first row (rounded down to the
     `unit` rows its family's copies start at, `row_unit`), whole tiles after it, so that a group fitting
@@ -133,13 +134,14 @@ def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tabl
     its bounds come from a single running sum of the sizes (`_one_tile`). Otherwise the tiles are
     packed in group order, the slots starting at a prefix sum of the tiles before them (`_packed`).
     The last group's interval covers any remaining rows to `m`: these tiles multiply nothing. Each group
-    reads its own matrix from `first`, every group the one where they share it (`shared`,
-    `shares_matrix`: its groups an epilogue's coordinates alone). On the host where the sizes are
+    reads its own matrix from `first`, every group the one where they share the call's `matrices`
+    (`shares_matrix`: its groups an epilogue's coordinates alone). On the host where the sizes are
     known as the call traces (`static`) and its first matrix is (none, or a constant), a constant of the
     launch."""
     sizes = group_sizes.astype(np.int32)
     xp = np if static(sizes) and (first is None or static(first)) else jnp
     matrix = xp.asarray(0 if first is None else first, np.int32)
+    shared = matrices is not None and shares_matrix(matrices, sizes.shape[0], stacked=first is not None)
     last = 0 if shared else sizes.shape[0] - 1
     if m <= row_tile and sizes.shape[0]:
         return _one_tile(sizes, m, matrix, last, xp)

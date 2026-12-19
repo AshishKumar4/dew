@@ -246,8 +246,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     walked, unit = _gmm_walked(lhs, gather, scatter, joined, tiles, dtype, transpose_lhs, dense, interpret)
     lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
     row_tile = tiles.block_m * tiles.cluster
-    one_matrix = not dense and shares_matrix(matrices, g, stacked=first is not None)
-    table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, one_matrix)
+    table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit, matrices)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
     prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
         prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
