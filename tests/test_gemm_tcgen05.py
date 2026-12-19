@@ -257,10 +257,10 @@ def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_i
                      tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))])
 
 
-def _nvfp4_chain_up():
+def _nvfp4_chain_up(declared: bool = True):
     from test_gemm_nvfp4_chain import _finished_up_projection
 
-    return _finished_up_projection()
+    return _finished_up_projection(declared)
 
 
 def _mx_gradient():
@@ -805,6 +805,7 @@ COMPILED = {
     "balanced tail, B300": ("sm103", lambda: _tail_product("sm103", 4096, 4096, 4096)),
     "dense, claimed, B200": ("sm100", lambda: _claimed_product(4096, 4096, 4096)),
     "delayed nvfp4 up projection": ("sm100", lambda: _nvfp4_chain_up()),
+    "delayed nvfp4 up projection, its activation proven local": ("sm100", lambda: _nvfp4_chain_up(False)),
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
     "column-local kernel gradient read out narrow, B300": ("sm103", _column_local_gradient),
@@ -903,32 +904,15 @@ def test_a_b300s_plain_two_sided_epilogue_reads_its_tile_out_a_chunk_at_a_time()
 
 
 def test_a_b200s_nvfp4_up_projections_codec_reads_its_plain_activation_column_local_as_proven():
-    """A gated MLP's NVFP4 up projection on a B200 (`test_gemm_nvfp4_chain._finished_up_projection`'s: SwiGLU
-    of its gate's rounded product then quantization, `quantized.QuantizedRows`) of a plain activation, its
-    SwiGLU undeclared: its launch binds the codec column-local, its activation's whole program restricted to
-    a cell of a row and a column (`locality.proven`), as the declared SwiGLU's is, and reads its tile out by
-    whole blocks a chunk at a time, where read out at its issuer's own width it spilled
-    (`pricing.hook_stagings`; row 17762's review)."""
-    from test_gemm_nvfp4_chain import _swiglu
-
-    from dew.nn.kernels import formats
-    from dew.nn.kernels.templates.gemm import quantized
+    """A gated MLP's NVFP4 up projection on a B200 (`_nvfp4_chain_up`: SwiGLU of its gate's rounded product
+    then quantization, `quantized.QuantizedRows`) of a plain activation, its SwiGLU undeclared: its launch
+    binds the codec column-local, its activation's whole program restricted to a cell of a row and a column
+    (`locality.proven`), as the declared SwiGLU's is, and reads its tile out by whole blocks a chunk at a
+    time, where read out at its issuer's own width it spilled (`pricing.hook_stagings`; its compile beside
+    the declared one's, `COMPILED`; row 17762's review)."""
     from dew.nn.kernels.templates.gemm.hooks import column_local
 
-    def product(x, gate, w_up):
-        with generation.chosen(nvfp4_block="mosaic"):
-            rows = formats.NvFp4Block.quantized(x, jnp.float32(2.0 ** -6))
-            return gemm.nvfp4_block_finished(
-                rows, formats.NvFp4Block.quantized(w_up), jnp.asarray([8], jnp.int32),
-                epilogue=Hook(quantized.QuantizedRows(_swiglu.hook, recipe="nvfp4"),
-                              (Side(gate, ("rows", "columns")),)),
-                out_dtypes=(jnp.bfloat16, jnp.uint8, jnp.uint8), epilogue_scalars=(jnp.float32(2.0 ** -9),),
-                dense=True,
-                out_forms=(None, quantized.Form(2, packed=True), quantized.Form(16, transposed=True)))
-
-    shapes = (jax.ShapeDtypeStruct((1024, 4096), jnp.float32),
-              jax.ShapeDtypeStruct((1024, 14336), jnp.bfloat16),
-              jax.ShapeDtypeStruct((1, 14336, 4096), jnp.float32))
+    product, shapes = _nvfp4_chain_up(declared=False)
     with generation.assumed("sm100"), tuning.seen() as seen:
         jax.eval_shape(product, *shapes)
     launches = [each for each in seen if getattr(each.arguments.arguments.get("hooks"), "epilogue", None)]
