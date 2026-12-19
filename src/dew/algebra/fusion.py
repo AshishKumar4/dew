@@ -272,10 +272,11 @@ def _joined(program: jcore.Jaxpr, laid: frozenset[int], written: Sequence[frozen
     if not launch:
         return bool(replays)
     shaped = {place: form for place in laid if (form := product_form(program.eqns[place])) is not None}
-    # One product a value reads, beside kernel gradients (a projection's reverse: its rows' cotangent and its
-    # matrix's gradient); a launch of several (a pair's, products side by side or chained) runs as one
-    # launch its regions would split.
-    if sum(not form.transpose_lhs for form in shaped.values()) > 1:
+    # One product a value reads, beside at most one kernel gradient (a projection's reverse: its rows'
+    # cotangent and its matrix's gradient); a launch of several (a pair's, products side by side or chained,
+    # or a paired/beside pullback's multiple kernel gradients) runs as one launch its regions would split.
+    if (sum(not form.transpose_lhs for form in shaped.values()) > 1
+            or sum(form.transpose_lhs for form in shaped.values()) > 1):
         return False
     products = set(shaped)
     replayed = set().union(*replays)
