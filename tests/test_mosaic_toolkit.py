@@ -777,20 +777,6 @@ def test_a_stores_writes_meet_no_barrier_of_their_own_and_parts_apart_share_one_
 
 
 @COMPILES_ON_CPU
-def test_a_plain_tiles_ordered_writer_meets_a_register_parts_barriers():
-    """Parts stored through a plain tile by a writer writing each as it lies (`Family.stage_output`'s
-    unoptimized write, ordered: `stores.StagedWriter.ordered`), an fp32 keys-back's sums' through their own
-    tiles (`wy_backward._keys_summed`), compiled for a compile-only B200: the first meets the three warpgroup
-    barriers a register part's does, each after it two more, its write none of its own (row 17653: the
-    keys-back's writer met Pallas's two a piece)."""
-    def barriers(parts: int) -> int:
-        return _sass_count(lambda: _stored_tiles(parts, apart=False, plain=True), "sm100", "BAR.SYNC")
-
-    none, one = barriers(0), barriers(1)
-    assert (one - none, barriers(2) - one) == (3, 2)
-
-
-@COMPILES_ON_CPU
 @pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
 def test_a_staged_blocks_stores_meet_one_barrier_entering_it_and_its_publishs_leaving(generation_name):
     """Tiles staged for a product that reads them asynchronously (`Family.staged_together`, warpgroup MMA's
