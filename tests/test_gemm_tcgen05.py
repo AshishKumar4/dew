@@ -842,16 +842,40 @@ window a group's step (row 17619), and an FP8 product summed exactly a window at
 pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
 
 
-def test_a_b300s_four_streams_read_derives_two_programs_to_issue_its_read_out():
-    """A B300's four-stream hyper-connection read (`_streams_read`: 32768 rows of 256 by its gates' 8192-wide
-    matrix, its streams' gated mean narrowed into its epilogue) derives two programs a multiprocessor: its
-    epilogue's work priced as its consumers issue it (`pricing.finished`, tensor memory's reads a chunk at a
-    time), which one consumer warp a scheduler issued at a third of its device rate and two hid behind the
-    other's products, where its whole price at the device's rates ranked one program alike (row 17760)."""
-    product, shapes = _streams_read(None, rows=32768)
+def test_a_b300s_gated_read_derives_two_programs_to_issue_its_read_out():
+    """A B300 gated site's read as a step lowers it (`dew.jit`: its up projection of 32768 rows of a rank of
+    256 into four streams of 2048, the streams' gated mean narrowed into the product's epilogue,
+    `joined.mapped_with`) derives two programs a multiprocessor: its epilogue's work priced as its consumers
+    issue it beside their products (`pricing.finished`, tensor memory's reads a chunk at a time), which one
+    consumer warp a scheduler issued at under half its device rate and two programs at twice that, where its
+    price at the device's rates beside its store ranked one program alike (row 17760)."""
+    from flax import linen
+
+    import dew
+    from dew.nn.dense import Dense
+    from dew.nn.hyper_connections import _gated_read
+    from dew.nn.joined import mapped_with
+    from dew.nn.precision import float32_dot_general
+
+    tokens, hc, width, rank, bf16 = 32768, 4, 2048, 256, jnp.bfloat16
+
+    class Read(linen.Module):
+        @linen.compact
+        def __call__(self, gates, normed):
+            up = Dense(hc * width, use_bias=False, dtype=bf16, dot_general=float32_dot_general, name="up")
+
+            def gated(product, normed):
+                return _gated_read(hc, product, normed)
+
+            read = mapped_with(up, gates, gated, normed)
+            return gated(up(gates), normed) if read is None else read
+
+    params = {"params": {"up": {"kernel": jax.ShapeDtypeStruct((rank, hc * width), bf16)}}}
+    shapes = tuple(jax.ShapeDtypeStruct((1, tokens, extent), bf16) for extent in (rank, hc * width))
     with generation.assumed("sm103"), tuning.seen() as seen:
-        jax.eval_shape(product, *shapes)
-    tiles = {each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)}
+        dew.jit(Read().apply).trace(params, *shapes)
+    tiles = {each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+             and each.arguments.arguments["hooks"].epilogue is not None}
     assert tiles and all(isinstance(tile, tiling.Tiles) and tile.programs == 2 for tile in tiles), tiles
 
 

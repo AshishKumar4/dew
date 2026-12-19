@@ -183,8 +183,8 @@ class Walk:
         depth walk, not a typical group's estimated share of it; `tail`, its last wave's balanced tail where
         its launch takes one (`dense_tail`), whose saving its walk deducts (`SplitWalk.saved`); `finishing`,
         the seconds its epilogue's own work takes over the whole output beside its store (a fused loss's
-        reduction of every logit, `finished`), its epilogue's the longer of the two: its stores drain while
-        its consumers work the next chunk."""
+        reduction of every logit, `finished`), on its consumers' chain beside their products while its stores
+        drain beside the stream."""
         output = self.tiles.cluster * self.routed
         if step_seconds is None or bandwidth is None or output == 0:
             return None
@@ -192,10 +192,10 @@ class Walk:
                          multiprocessors, operand_bytes, bandwidth, step_seconds,
                          held * width * 4 / bandwidth / step_seconds,
                          0.0 if launch_seconds is None else launch_seconds / step_seconds,
-                         max(held * width * stored / bandwidth, finishing) / step_seconds,
+                         held * width * stored / bandwidth / step_seconds,
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
                          itemsizes, self.routed_steps if uniform_depth else 0, serial / step_seconds,
-                         0.0 if tail is None else tail.saved)
+                         0.0 if tail is None else tail.saved, finishing / step_seconds)
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -968,6 +968,10 @@ class SplitWalk:
     saved: float = 0.0
     """The seconds its last wave's balanced tail saves against walking it (`tail.Quote.saved`, the tail's own
     pricing), which its unsplit walk takes less: none where it takes no tail."""
+    finished: float = 0.0
+    """Its epilogue's own work over the whole output as its consumers issue it (`finished`), in steps: on
+    their chain beside their products, which no stream hides (a B300's four-stream read at one program a
+    multiprocessor, its products a sixth of its time)."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1002,7 +1006,7 @@ class SplitWalk:
         # The busiest multiprocessor's programs' shares of the operands, at its share of the memory's rate.
         stream = unit_cost.streamed(self.operand_bytes / programs, running, self.bandwidth,
                                     self.multiprocessors) / self.step_seconds
-        return self.busiest(splits), stream
+        return self.busiest(splits) + self.finished, stream
 
     def seconds(self, splits: int) -> float:
         """The call's time at `splits` slices a tile: its busiest program's walk, its epilogue's store of the
