@@ -366,7 +366,7 @@ def narrowed_float32(x: jax.Array) -> jax.Array:
     def apply(_, moving):
         # Traced where JAX evaluates the map, which may lie outside its caller's x64 scope; a reduced or
         # unreduced placement's each device's part (train 1455's review: no bit operation has its rule).
-        return _bitwise(_narrowed_bits, moving, wide=True)
+        return bitwise(_narrowed_bits, moving, wide=True)
 
     def pullback(_, cotangent):
         # The cotangent widened from its bits, a subnormal float32 one kept, which a flushing convert zeroes
@@ -485,8 +485,8 @@ def widened_exactly(x: jax.typing.ArrayLike, dtype: DTypeLike) -> jax.Array:
         return jnp.asarray(x, resolved)
     # Put the linear rule *inside* the device map: a pending sum's cotangent has the dual placement,
     # which JAX's linear transpose of a global custom map would compare to its primal placement.
-    return _bitwise(lambda part: _widened_array(part, resolved), jnp.asarray(x),
-                    wide=resolved == np.dtype(np.float64))
+    return bitwise(lambda part: _widened_array(part, resolved), jnp.asarray(x),
+                   wide=resolved == np.dtype(np.float64))
 
 
 def _widened_array(x: jax.Array, resolved: np.dtype) -> jax.Array:
@@ -507,10 +507,10 @@ def _widened_array(x: jax.Array, resolved: np.dtype) -> jax.Array:
                       summed_first=True)
 
 
-def _bitwise(fn, moving: jax.Array, *, wide: bool) -> jax.Array:
-    """`fn(moving)`, a map on its bits (`widened_exactly`'s, `narrowed_float32`'s), in x64 where `wide`
-    whatever x64 scope a map is traced in; over an Explicit placement holding reduced or unreduced axes,
-    each device's own part (`shard_map`), as no bit operation has a rule for them."""
+def bitwise(fn, moving: jax.Array, *, wide: bool = False) -> jax.Array:
+    """`fn(moving)`, a local map on its bits (`widened_exactly`, `narrowed_float32`, `fake_quant`), in x64
+    where `wide` whatever x64 scope a map is traced in; over an Explicit placement holding reduced or
+    unreduced axes, each device's own part (`shard_map`), as no bit operation has a rule for them."""
     with jax.enable_x64(new_val=True) if wide else contextlib.nullcontext():
         sharding = jax.typeof(moving).sharding
         if isinstance(sharding, jax.sharding.NamedSharding) and (

@@ -450,6 +450,14 @@ def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
         assert isinstance(got_fp8.sharding, NamedSharding)
         assert not got_fp8.sharding.spec.unreduced
         np.testing.assert_array_equal(np.asarray(got_fp8), np.full((4, 16), 1.0, np.float32))
+        fp8_red = jax.device_put(
+            jnp.full((4, 16), 1.5, jnp.float32),
+            NamedSharding(mesh, P("fsdp", None, reduced={"data"})),
+        )
+        got_red = jax.jit(fp8_codes)(fp8_red)
+        assert isinstance(got_red.sharding, NamedSharding)
+        assert got_red.sharding.spec == P("fsdp", None, reduced={"data"})
+        np.testing.assert_array_equal(np.asarray(got_red), np.full((4, 16), 1.5, np.float32))
 
     # Compiled Blackwell (sm100) packing parity: reduced and unreduced inputs emit the same packed u32
     # opt-barrier words as plain FP8 codes, without degrading to byte stores.
