@@ -1396,30 +1396,26 @@ class MosaicForward(_Mainloop[Tiles]):
     def registered(self, query, value, score_params, residuals, table=None, sources=None,
                    scales=None, initial=None, drop=None, start=None, bits=None, *,
                    ids: bool = False) -> ForwardRegisters:
-        """Build `ForwardRegisters` facts for this forward call: a call of packed keys (`bits`) reads a
-        tile's words of them a step, as a call of runs past its walk's registers does, and a call of
-        documents (`ids`) its tile's ids."""
+        """Build `ForwardRegisters` facts matching `_launched`'s finalized exponent mode (row 17825)."""
         params = tuple(zip(self.score_kinds, (kept_dtype(param.dtype) for param in score_params),
                            strict=True))
         computed = query.dtype if scales is not None else value.dtype
         spec, taken = self._folded(query, residuals)
-        return ForwardRegisters(query.dtype, query.shape[-1], value.shape[-1], residuals is Kept.SPLIT,
-                                not spec.base2, params, self.parts,
-                                self._scales(table, sources, scales, computed), codes=scales is not None,
-                                positions=math.ceil(query.shape[1] / self.per_span)
-                                if self.form == "spans" and self.per_span > 1 else 0, per_span=self.per_span,
-                                runs=(start.shape[-1] if start.ndim == 3 else 1)
-                                if self.form == "spans" and start is not None else 0, bits=bits is not None,
-                                merged=initial is not None and residuals is not Kept.SPLIT,
-                                started=initial is not None and residuals is Kept.SPLIT,
-                                dropped=drop is not None, reduced=spec.reduces_exponent,
-                                weight_parts=2 if drop is not None and value.dtype == jnp.float16 else 1,
-                                scaled_products=scaled_drop(computed, drop, initial),
-                                prologue=(None if self.query_mod is None else (
-                                    self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths,
-                                    self.query_trig)), accurate=spec.accurate,
-                                prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
-                                out_dtype=self.out_dtype, output=self._output, ids=ids)
+        prologue = None if self.query_mod is None else (
+            self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths, self.query_trig)
+        spans = self.form == "spans"
+        positions = math.ceil(query.shape[1] / self.per_span) if spans and self.per_span > 1 else 0
+        runs = (start.shape[-1] if start.ndim == 3 else 1) if spans and start is not None else 0
+        return ForwardRegisters(
+            query.dtype, query.shape[-1], value.shape[-1], residuals is Kept.SPLIT, not spec.base2, params,
+            self.parts, self._scales(table, sources, scales, computed), codes=scales is not None,
+            positions=positions, per_span=self.per_span, runs=runs, bits=bits is not None,
+            merged=initial is not None and residuals is not Kept.SPLIT,
+            started=initial is not None and residuals is Kept.SPLIT, dropped=drop is not None,
+            weight_parts=2 if drop is not None and value.dtype == jnp.float16 else 1,
+            scaled_products=scaled_drop(computed, drop, initial), prologue=prologue, accurate=spec.accurate,
+            natural_units=spec.natural, score_mod=self.score_mod, prescaled=spec.prescale != 1.0,
+            rewalk_prescaled=taken != 1.0, out_dtype=self.out_dtype, output=self._output, ids=ids)
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]

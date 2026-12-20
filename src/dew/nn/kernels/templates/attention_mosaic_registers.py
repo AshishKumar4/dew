@@ -30,6 +30,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     bundle_of,
     dq_shared,
     finishes_whole,
+    forward_approximable,
     forward_block_plan,
     held_hook,
     powered_in_kernel,
@@ -355,11 +356,9 @@ class ForwardRegisters:
     out_dtype: Any = None
     output: tuple | None = None
     ids: bool = False
-    reduced: bool = True
-    """Whether its walk's exponentials reduce their exponent (`algebra.Forward.reduces_exponent`), its
-    proposal pricing their live tiles (`forward_registers`' `reduced`); a natural relaunch's where `accurate`
-    (its form `compensated`), the native exponential's else."""
     accurate: bool = False
+    natural_units: bool = False
+    score_mod: Any = None
 
     def __post_init__(self):
         object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
@@ -368,7 +367,7 @@ class ForwardRegisters:
            columns: int | None = None, masked: bool = False) -> int | None:
         if not family.budgets_registers:
             return None
-        if self.prologue is None and self.output is None:
+        if self.score_mod is None and self.prologue is None and self.output is None:
             return _forward_registers_cached(self, family, tiles, peaks, columns, masked)
         return self._at(family, tiles, peaks=peaks, columns=columns, masked=masked)
 
@@ -376,12 +375,16 @@ class ForwardRegisters:
             columns: int | None, masked: bool) -> int:
         width = _width(self.width, family, self.dtype)
         in_kernel_prescale = self.prescaled or (tiles.natural_form and self.rewalk_prescaled)
+        query_jaxpr: jax_core.Jaxpr | None = None
         if self.prologue is not None:
             hook, kinds, dtypes, widths, query_trig = self.prologue
             rows = prologue_rows(family, tiles.block_q)
             rewrite = (rows, width, prologue_out_widths(kinds, widths)) in query_trig
-            before = prologue_registers(family, rows, width, self.dtype, hook, kinds, dtypes, widths,
-                                        rewrite_trig=rewrite)
+            query_closed, _ = staged_prologue_for(rows, width, self.dtype, hook, kinds, dtypes, widths,
+                                                  rewrite_trig=rewrite)
+            query_body = query_closed.jaxpr
+            query_jaxpr = query_body
+            before = _prologue_registers_of(family, rows, kinds, query_body)
         elif (in_kernel_prescale and powered_in_kernel(family, self.dtype, parts=self.parts)
               and query_swizzle(family) is None):
             before = resources.live_registers(family, [], [(tiles.block_q, width, self.dtype)])
@@ -399,10 +402,19 @@ class ForwardRegisters:
         ahead = tiles.ahead is not False and not scopes_products(family) and logits_ahead(
             family, tiles, value_width, self.dtype, stages=tiles.stages, parts=self.parts, coded=self.codes,
             scaled=self.scaled, training=self.residuals)
+        if tiles.natural_form:
+            reduced = self.accurate
+        else:
+            approx = forward_approximable(
+                score_mod=self.score_mod, score_params=self.params, tile=(tiles.block_q, tiles.block_k),
+                query=query_jaxpr, output=None if plan.program is None else plan.program.jaxpr)
+            reduced = attention_algebra.reduces_exponent_for(
+                base2=not self.natural, natural=self.natural_units, accurate=self.accurate,
+                approximate=approx)
         return max(before, forward_registers(
             family, tiles, value_width, self.dtype, self.residuals, ahead=ahead,
             natural=tiles.natural_form or self.natural, params=self.params, width=width, parts=self.parts,
-            reduced=self.accurate if tiles.natural_form else self.reduced,
+            reduced=reduced,
             scaled=self.scaled, codes=self.codes, positions=self.positions, per_span=self.per_span,
             runs=self.runs, bits=self.bits, merged=self.merged, started=self.started, dropped=self.dropped,
             weight_parts=self.weight_parts, scaled_products=self.scaled_products, block_plan=plan,
@@ -492,14 +504,20 @@ def staged_prologue_for(block_q: int, width: int, dtype, hook: Callable, kinds: 
         make, store=_STAGED_PROLOGUES, cap=_STAGED_PROLOGUES_HELD, extract=lambda staged: staged[0])
 
 
+def _prologue_registers_of(family: mosaic.Family, block_q: int, kinds: tuple[Kind, ...],
+                           body: jax_core.Jaxpr) -> int:
+    """Peak registers held by an already-staged query prologue `body`."""
+    late = tuple(range(2, 2 + len(kinds)))
+    return resources.live_registers(family, [], peak_hook_tiles(body, (block_q, None), late=late))
+
+
 def prologue_registers(family: mosaic.Family, block_q: int, width: int, dtype, hook: Callable,
                        kinds: tuple[Kind, ...], dtypes: tuple[str, ...], widths: tuple[int, ...], *,
                        rewrite_trig: bool = False) -> int:
     """Peak registers held by a query prologue before the walk (`peak_hook_tiles` with late-loaded params)."""
     closed, _ = staged_prologue_for(block_q, width, dtype, hook, kinds, dtypes, widths,
                                     rewrite_trig=rewrite_trig)
-    late = tuple(range(2, 2 + len(kinds)))
-    return resources.live_registers(family, [], peak_hook_tiles(closed.jaxpr, (block_q, None), late=late))
+    return _prologue_registers_of(family, block_q, kinds, closed.jaxpr)
 
 
 def prologue_columns(block_q: int, width: int, dtype, hook: Callable, kinds: tuple[Kind, ...],

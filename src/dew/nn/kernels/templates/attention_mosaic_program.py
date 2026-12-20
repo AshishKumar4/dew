@@ -716,12 +716,33 @@ def refused(dtype, width: int, value_width: int, hooks: Hooks | None, *, backwar
     return None
 
 
+def jaxprs_approximable(jaxprs: Sequence[jax_core.Jaxpr]) -> bool:
+    """Whether none of `jaxprs` contains an `APPROXIMATED` transcendental (`approx_math=True`)."""
+    return not any(eqn.primitive in operation_work.APPROXIMATED
+                   for jaxpr in jaxprs for eqn in equations(jaxpr))
+
+
+def forward_approximable(*, score_mod, score_params: tuple, tile: tuple[int, int],
+                         query: jax_core.Jaxpr | None = None,
+                         output: jax_core.Jaxpr | None = None) -> bool:
+    """Whether a forward walk's finalized in-kernel score, query-prologue, and output hooks all permit
+    `approx_math=True`, shared by register pricing (`ForwardRegisters`) and launch emission (`_launched`,
+    row 17825)."""
+    traced: list[jax_core.Jaxpr] = (
+        list(_score_jaxprs(score_mod, score_params, tile, differentiated=False))
+        if callable(score_mod) else [])
+    if query is not None:
+        traced.append(query)
+    if output is not None:
+        traced.append(output)
+    return jaxprs_approximable(traced)
+
+
 def approximate(hooks: Hooks, tile: tuple[int, int], value_width: int, *, differentiated: bool,
                 query: jax_core.Jaxpr | None = None, output: jax_core.Jaxpr | None = None) -> bool:
     """Whether `hooks` contain no `APPROXIMATED` transcendentals, permitting `approx_math=True`."""
-    traced = _hook_jaxprs(hooks, tile, value_width, differentiated=differentiated, query=query, output=output)
-    return not any(eqn.primitive in operation_work.APPROXIMATED
-                   for jaxpr in traced for eqn in equations(jaxpr))
+    return jaxprs_approximable(_hook_jaxprs(hooks, tile, value_width, differentiated=differentiated,
+                                            query=query, output=output))
 
 
 def reducing(family: mosaic.Family, consumers: int, hooked: bool, *, scaled: bool = False,
