@@ -1230,21 +1230,42 @@ def _assert_unsealed_sweep_and_tpu_provenance(
         tuning_run._CALIBRATIONS.clear()
         tuning_run._CALIBRATIONS.update(saved_calibrations)
 
-    tpu_a = tmp_path / "libtpu_a.so"
-    tpu_b = tmp_path / "libtpu_b.so"
-    tpu_a.write_bytes(b"libtpu-build-a")
-    tpu_b.write_bytes(b"libtpu-build-b")
+    tpu_lib = tmp_path / "libtpu.so"
+    tpu_lib.write_bytes(b"libtpu-build-v1")
+    tpu_picks = tmp_path / "tpu_picks.json"
+    fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
     with monkeypatch.context() as mp:
         mp.setattr(_cache, "keeps_picks", lambda: True)
-        mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
+        mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(tpu_picks))
         mp.setattr(jax, "default_backend", lambda: "tpu")
-        mp.setenv("TPU_LIBRARY_PATH", str(tpu_a))
-        tpu_code_a = tuning_run._calibration_code(ba.op)
-        mp.setenv("TPU_LIBRARY_PATH", str(tpu_b))
-        tpu_code_b = tuning_run._calibration_code(ba.op)
-        assert tpu_code_a is not None and tpu_code_b is not None and tpu_code_a != tpu_code_b
-        assert len(pick_store._stored_picks("NVIDIA B200")) == 1
-        assert tuning_run._stored_rows("NVIDIA B200") == []
+        mp.setenv("TPU_LIBRARY_PATH", str(tpu_lib))
+        tpu_code_v1 = tuning_run._calibration_code(ba.op)
+        assert tpu_code_v1 is not None
+        with generation.assumed("sm100"):
+            bm_tpu = tuning_run._benchmarks(
+                {configs[0]: (fake_run, 1.0, 2.0)}, {}, {configs[0]: p_native}, calibration_code=tpu_code_v1,
+            )
+            tpu_picks.write_text(pick_store.dumps_picks("TPU v5e", [(ba, tuning.Timings(bm_tpu))]))
+        assert len(tuning_run._stored_rows("TPU v5e")) == 1
+
+        # Replacing bytes in place at the same path invalidates calibration while keeping picks readable.
+        tpu_lib.write_bytes(b"libtpu-build-v2-changed")
+        tpu_code_v2 = tuning_run._calibration_code(ba.op)
+        assert tpu_code_v2 is not None and tpu_code_v2 != tpu_code_v1
+        assert len(pick_store._stored_picks("TPU v5e")) == 1
+        assert tuning_run._stored_rows("TPU v5e") == []
+
+        # A mapped libtpu.so inode takes precedence over a retargeted TPU_LIBRARY_PATH symlink, and an
+        # unlinked `(deleted)` mapping refuses to seal timings.
+        loaded_lib = tmp_path / "libtpu_loaded.so"
+        loaded_lib.write_bytes(b"libtpu-loaded-client-image")
+        st = loaded_lib.stat()
+        dev_hex = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}"
+        fake_maps = tmp_path / "fake_maps"
+        fake_maps.write_text(f"7f00-7f01 r-xp 0000 {dev_hex} {st.st_ino} {loaded_lib}\n")
+        assert _builds.tpu_compiler_identity(fake_maps) == f"libtpu:{_builds.file_digest(loaded_lib)}"
+        fake_maps.write_text(f"7f00-7f01 r-xp 0000 {dev_hex} {st.st_ino} {loaded_lib} (deleted)\n")
+        assert _builds.tpu_compiler_identity(fake_maps) is None
 
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
