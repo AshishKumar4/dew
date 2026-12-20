@@ -361,6 +361,11 @@ def test_cargo_keys_include_highs_license_and_exclude_lean_across_gates_build_an
     })
     for name in ("build_rust.sh", "sync_tree.py", "rust_inputs.py", "rust_gates.py"):
         shutil.copy(TOOL.parent / name, root / "tools" / name)
+    (root / "rust/crates/rime-highs").mkdir(parents=True, exist_ok=True)
+    shutil.copy(
+        TOOL.parents[1] / "rust/crates/rime-highs/highs_archive.py",
+        root / "rust/crates/rime-highs/highs_archive.py",
+    )
     for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
                 ["git", "config", "user.name", "t"], ["git", "add", "."], ["git", "commit", "-qm", "base"]):
         subprocess.run(cmd, cwd=root, check=True)

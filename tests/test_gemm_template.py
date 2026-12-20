@@ -922,7 +922,7 @@ def a_dense_kernel_gradients_balanced_tail_holds_check_1(rows: int, depth: int, 
 def _balanced_gradient(rows: int, depth: int, width: int, out_dtype, generation_name: str, tile) -> tuple:
     """`generation_name`'s part with 8 multiprocessors, and `(x, w, dy)` to the dense kernel gradient
     at `tile` (else the derived one), whose tail its launch balances there; `w` unread."""
-    target = dataclasses.replace(generation.gpu_target(generation_name), multiprocessors=8, measured={})
+    target = generation.gpu_target(generation_name).replace(multiprocessors=8, measured={})
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     gradient = grouped_matmul.MosaicTgmm()
     exact = jnp.dtype(out_dtype) == jnp.float32

@@ -2133,8 +2133,9 @@ def _kept_key(kernel, key: tuple) -> str | None:
         fields = (primitive, [str(aval) for aval in avals],
                   [[at, given, str(aval)] for at, (given, aval) in buffers], [*grid],
                   [[axis, size] for axis, size in cluster], tuning.encoded(threads), forms, platform,
-                  tuning.encoded(capability), tuning.encoded(generation.gpu_target()),
-                  tuning.encoded(generation.interpreted_target()), interpreting, tuning.encoded(stated), body)
+                  tuning.encoded(capability), generation.gpu_target()._rime_handle.semantic_key(),
+                  generation.interpreted_target()._rime_handle.semantic_key(), interpreting,
+                  tuning.encoded(stated), body)
     except TypeError as unencoded:
         _log.debug("%s's count is kept by no start: %s", name, unencoded)
         return None

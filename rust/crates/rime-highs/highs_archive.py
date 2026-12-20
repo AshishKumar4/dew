@@ -1,0 +1,1227 @@
+"""Single canonical HiGHS source-archive resolver and pinned no-follow mirror publisher.
+
+Shared by `tools/build_rust.sh` (outside `.build.lock`, for both HiGHS archives and `_rime.abi3.so`
+mirror reap/publish) and `rust/crates/rime-highs/build.rs` (`verify-local` under
+`DEW_HIGHS_LOCAL_ONLY=1`; full `stage --publish-mirror` on direct Cargo builds such as
+`tools/rust_gates.py test` and Windows/macOS `setup.py` builds).
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import secrets
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+
+_IS_UNIX = (
+    os.name != "nt"
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NONBLOCK")
+)
+
+_CHUNK_BYTES = 65_536
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_REQUIRED_KEYS = frozenset(
+    ("commit", "sha256", "top_dir", "url", "max_bytes", "curl_retry", "curl_retry_delay")
+)
+
+
+@dataclass(frozen=True, slots=True)
+class HighsPin:
+    commit: str
+    sha256: str
+    top_dir: str
+    url: str
+    max_bytes: int
+    curl_retry: int
+    curl_retry_delay: int
+
+    @property
+    def archive_name(self) -> str:
+        return f"highs-{self.commit}.tar.gz"
+
+
+class VerifyKind(Enum):
+    OK = "ok"
+    MISSING = "missing"
+    SYMLINK = "symlink"
+    NOT_REGULAR = "not_regular"
+    NOT_DIRECTORY = "not_directory"
+    IS_DIRECTORY = "is_directory"
+    OVERSIZE = "oversize"
+    SHA_MISMATCH = "sha_mismatch"
+    IO_ERROR = "io_error"
+    STAGE_IO = "stage_io"
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyResult:
+    kind: VerifyKind
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.kind is VerifyKind.OK
+
+
+class InstallKind(Enum):
+    OK = "ok"
+    TRANSIENT_FETCH = "transient_fetch"
+    HTTP_FATAL = "http_fatal"
+    INTEGRITY = "integrity"
+    LOCAL_IO = "local_io"
+
+
+@dataclass(frozen=True, slots=True)
+class InstallResult:
+    kind: InstallKind
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.kind is InstallKind.OK
+
+
+class _DestWriteError(OSError):
+    """Distinguishes local destination write failures from source read failures while streaming."""
+
+
+class _NotRegularFileError(OSError):
+    """Raised on portable platforms when a target exists and is neither a directory nor regular file."""
+
+
+_TRANSIENT_HTTP_STATUSES = frozenset((408, 425, 429, 500, 502, 503, 504))
+_TRANSIENT_CURL_EXITS = frozenset((6, 7, 18, 28, 35, 52, 55, 56, 92))
+_CURLE_HTTP_RETURNED_ERROR = 22
+_CURLE_FILESIZE_EXCEEDED = 63
+
+
+@dataclass(frozen=True, slots=True)
+class FetchExit:
+    returncode: int
+    http_status: int | None
+    stderr: str
+
+
+def _configure_utf8_stdio() -> None:
+    """Forces UTF-8 on real pipe streams (notably Windows Python 3.12/3.13 ANSI pipes)."""
+    for stream, err_mode in ((sys.stdout, "strict"), (sys.stderr, "replace")):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors=err_mode)
+            except (OSError, ValueError):
+                pass
+
+
+def _warn(msg: str, prefix: str = "highs_archive") -> None:
+    sys.stderr.write(f"{prefix}: warning: {msg}\n")
+
+
+def _close_fd_capture(fd: int, first_err: OSError | None = None) -> OSError | None:
+    if fd < 0:
+        return first_err
+    try:
+        os.close(fd)
+    except OSError as exc:
+        return first_err if first_err is not None else exc
+    return first_err
+
+
+def _is_highs_part_name(name: str) -> bool:
+    """Matches only `highs-<40-hex>.<token>.part` temp files owned by the HiGHS mirror publisher."""
+    if not (name.startswith("highs-") and name.endswith(".part")):
+        return False
+    stem = name[len("highs-") : -len(".part")]
+    commit, sep, suffix = stem.partition(".")
+    return bool(sep) and bool(suffix) and len(commit) == 40 and all(ch in _HEX_CHARS for ch in commit)
+
+
+def _is_ext_part_name(name: str) -> bool:
+    """Matches only `<32-hex>.<6+-alnum>.part` temp files owned by the extension mirror publisher."""
+    parts = name.split(".")
+    if len(parts) != 3 or parts[2] != "part":
+        return False
+    key, tok, _ = parts
+    return (
+        len(key) == 32
+        and all(ch in _HEX_CHARS for ch in key)
+        and len(tok) >= 6
+        and tok.isalnum()
+    )
+
+
+def parse_pin(path: Path) -> HighsPin:
+    data: dict[str, str] = {}
+    for idx, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError(f"{path}:{idx}: expected key=value")
+        key_raw, val_raw = line.split("=", 1)
+        key = key_raw.strip()
+        val = val_raw.strip()
+        if key not in _REQUIRED_KEYS:
+            raise ValueError(f"{path}:{idx}: unknown key {key!r}")
+        if key in data:
+            raise ValueError(f"{path}:{idx}: duplicate key {key!r}")
+        data[key] = val
+
+    missing = sorted(_REQUIRED_KEYS - data.keys())
+    if missing:
+        raise ValueError(f"{path}: missing required key(s): {', '.join(missing)}")
+
+    commit = data["commit"]
+    sha256 = data["sha256"].lower()
+    if len(commit) != 40 or any(ch not in _HEX_CHARS for ch in commit):
+        raise ValueError(f"{path}: invalid commit {commit!r}")
+    if len(sha256) != 64 or any(ch not in "0123456789abcdef" for ch in sha256):
+        raise ValueError(f"{path}: invalid sha256 {data['sha256']!r}")
+
+    max_bytes = int(data["max_bytes"])
+    curl_retry = int(data["curl_retry"])
+    curl_retry_delay = int(data["curl_retry_delay"])
+    top_dir = data["top_dir"]
+    url = data["url"]
+    if not top_dir or not url or max_bytes <= 0 or curl_retry <= 0 or curl_retry_delay < 0:
+        raise ValueError(f"{path}: invalid pin value")
+
+    return HighsPin(
+        commit=commit,
+        sha256=sha256,
+        top_dir=top_dir,
+        url=url,
+        max_bytes=max_bytes,
+        curl_retry=curl_retry,
+        curl_retry_delay=curl_retry_delay,
+    )
+
+
+def _lstat_no_reparse(path: Path) -> os.stat_result:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR) != 0:
+        raise OSError(errno.ELOOP, "refusing symlink")
+    return st
+
+
+def _open_dir_nofollow_unix(path: Path, *, create: bool = False) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
+    try:
+        return os.open(path, flags)
+    except FileNotFoundError:
+        if not create:
+            raise
+    if os.path.islink(path):
+        raise OSError(errno.ELOOP, "refusing symlink")
+    os.makedirs(path, exist_ok=True)
+    return os.open(path, flags)
+
+
+def _open_child_dir_nofollow_unix(parent_fd: int, name: str, *, create: bool = False) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if not create:
+            raise
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    return os.open(name, flags, dir_fd=parent_fd)
+
+
+def _open_under(root: Path, sub: str, name: str) -> int:
+    if _IS_UNIX:
+        rfd = _open_dir_nofollow_unix(root, create=False)
+        try:
+            sfd = _open_child_dir_nofollow_unix(rfd, sub, create=False)
+        finally:
+            os.close(rfd)
+        try:
+            return os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC,
+                dir_fd=sfd,
+            )
+        finally:
+            os.close(sfd)
+
+    root_st = _lstat_no_reparse(root)
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise OSError(errno.ENOTDIR, "not a directory")
+    sub_path = root / sub
+    sub_st = _lstat_no_reparse(sub_path)
+    if not stat.S_ISDIR(sub_st.st_mode):
+        raise OSError(errno.ENOTDIR, "not a directory")
+    target = sub_path / name
+    tgt_st = _lstat_no_reparse(target)
+    if stat.S_ISDIR(tgt_st.st_mode):
+        raise OSError(errno.EISDIR, "is a directory")
+    if not stat.S_ISREG(tgt_st.st_mode):
+        raise _NotRegularFileError(errno.EINVAL, "not a regular file")
+    return os.open(target, os.O_RDONLY | _O_BINARY | _O_CLOEXEC)
+
+
+def _classify_open_oserror(exc: OSError) -> VerifyResult:
+    detail = exc.strerror or str(exc)
+    if isinstance(exc, _NotRegularFileError):
+        return VerifyResult(VerifyKind.NOT_REGULAR, detail)
+    if exc.errno == errno.ENOENT:
+        return VerifyResult(VerifyKind.MISSING, "not found")
+    if exc.errno == errno.ELOOP:
+        return VerifyResult(VerifyKind.SYMLINK, "refusing symlink")
+    if exc.errno == errno.ENOTDIR:
+        return VerifyResult(VerifyKind.NOT_DIRECTORY, detail)
+    if exc.errno == errno.EISDIR:
+        return VerifyResult(VerifyKind.IS_DIRECTORY, detail)
+    return VerifyResult(VerifyKind.IO_ERROR, detail)
+
+
+def _write_all_fd(dst_fd: int, chunk: bytes) -> None:
+    view = memoryview(chunk)
+    try:
+        while view:
+            written = os.write(dst_fd, view)
+            view = view[written:]
+    except OSError as exc:
+        raise _DestWriteError(exc.errno, exc.strerror or str(exc)) from exc
+
+
+def _stream_verify_fd(
+    fd: int,
+    expected_sha: str,
+    max_bytes: int,
+    dst_fd: int | None = None,
+    *,
+    check_reg: bool = True,
+) -> VerifyResult:
+    try:
+        if check_reg:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                return VerifyResult(VerifyKind.IS_DIRECTORY, "is a directory")
+            if not stat.S_ISREG(st.st_mode):
+                return VerifyResult(VerifyKind.NOT_REGULAR, "not a regular file")
+            if st.st_size > max_bytes:
+                return VerifyResult(
+                    VerifyKind.OVERSIZE,
+                    f"exceeds maximum size ({st.st_size} > {max_bytes} bytes)",
+                )
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, _CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return VerifyResult(
+                    VerifyKind.OVERSIZE,
+                    f"exceeds maximum size ({total} > {max_bytes} bytes)",
+                )
+            hasher.update(chunk)
+            if dst_fd is not None:
+                _write_all_fd(dst_fd, chunk)
+    except _DestWriteError:
+        raise
+    except OSError as exc:
+        return VerifyResult(VerifyKind.IO_ERROR, exc.strerror or str(exc))
+    got = hasher.hexdigest()
+    if got != expected_sha:
+        return VerifyResult(
+            VerifyKind.SHA_MISMATCH,
+            f"SHA-256 mismatch (expected {expected_sha}, got {got})",
+        )
+    return VerifyResult(VerifyKind.OK)
+
+
+def _open_stage_output(stage_to: Path) -> int:
+    if _IS_UNIX:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC
+        return os.open(stage_to, flags, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY | _O_CLOEXEC
+    return os.open(stage_to, flags, 0o600)
+
+
+def _verify_archive_under(
+    root: Path, pin: HighsPin, *, stage_to: Path | None = None
+) -> VerifyResult:
+    """Verifies `root/highs/<archive_name>` without following symlinks and optionally streams the
+    verified bytes into private extraction file `stage_to` in the same pass."""
+    try:
+        fd = _open_under(root, "highs", pin.archive_name)
+    except OSError as exc:
+        return _classify_open_oserror(exc)
+
+    stage_fd = -1
+    created_stage = False
+    res = VerifyResult(VerifyKind.IO_ERROR, "uninitialized")
+    try:
+        if stage_to is not None:
+            stage_fd = _open_stage_output(stage_to)
+            created_stage = True
+        res = _stream_verify_fd(
+            fd,
+            pin.sha256,
+            pin.max_bytes,
+            dst_fd=stage_fd if stage_fd >= 0 else None,
+            check_reg=True,
+        )
+        if res.ok and stage_fd >= 0:
+            os.fsync(stage_fd)
+            fd_to_close = stage_fd
+            stage_fd = -1
+            os.close(fd_to_close)
+    except OSError as exc:
+        res = VerifyResult(VerifyKind.STAGE_IO, f"stage output {stage_to}: {exc.strerror or exc}")
+    finally:
+        stage_close_err = _close_fd_capture(stage_fd)
+        if stage_close_err is not None and res.ok:
+            res = VerifyResult(
+                VerifyKind.STAGE_IO,
+                f"stage output {stage_to}: {stage_close_err.strerror or stage_close_err}",
+            )
+        src_close_err = _close_fd_capture(fd)
+        if src_close_err is not None:
+            _warn(
+                f"error closing {root / 'highs' / pin.archive_name}: "
+                f"{src_close_err.strerror or src_close_err}"
+            )
+            if res.ok:
+                res = VerifyResult(VerifyKind.IO_ERROR, src_close_err.strerror or str(src_close_err))
+        if created_stage and not res.ok and stage_to is not None:
+            try:
+                stage_to.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return res
+
+
+_TERMINAL_LOCAL_KINDS = frozenset((
+    VerifyKind.IO_ERROR,
+    VerifyKind.NOT_DIRECTORY,
+    VerifyKind.IS_DIRECTORY,
+    VerifyKind.STAGE_IO,
+))
+
+
+def _check_local_cache_decision(
+    home_dir: Path, pin: HighsPin, *, stage_to: Path | None = None
+) -> tuple[VerifyResult, InstallResult | None]:
+    """Single canonical local-cache verification decision shared by initial `stage` inspection
+    and every peer-race recheck. Returns `None` ONLY when the local archive is missing or
+    replaceable (`MISSING`, `SHA_MISMATCH`, `OVERSIZE`, `SYMLINK`, `NOT_REGULAR`)."""
+    local_path = home_dir / "highs" / pin.archive_name
+    res = _verify_archive_under(home_dir, pin, stage_to=stage_to)
+    if res.ok:
+        return res, InstallResult(InstallKind.OK)
+    if res.kind is VerifyKind.STAGE_IO:
+        return res, InstallResult(InstallKind.LOCAL_IO, res.detail)
+    if res.kind in _TERMINAL_LOCAL_KINDS:
+        return res, InstallResult(InstallKind.LOCAL_IO, f"{local_path}: {res.detail}")
+    return res, None
+
+
+def _same_highs_dir(home_dir: Path, kept_dir: Path) -> bool:
+    return os.path.realpath(home_dir / "highs") == os.path.realpath(kept_dir / "highs")
+
+
+def _create_exclusive_in_dir_unix(dir_fd: int, prefix: str, suffix: str) -> tuple[int, str]:
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC
+    for _ in range(64):
+        name = f"{prefix}{secrets.token_hex(6)}{suffix}"
+        try:
+            fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+            return fd, name
+        except FileExistsError:
+            continue
+    raise OSError(errno.EEXIST, "failed to allocate exclusive temp file")
+
+
+def _create_exclusive_portable(directory: Path, prefix: str, suffix: str) -> tuple[int, Path]:
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_BINARY | _O_CLOEXEC
+    for _ in range(64):
+        candidate = directory / f"{prefix}{secrets.token_hex(6)}{suffix}"
+        try:
+            fd = os.open(candidate, flags, 0o600)
+            return fd, candidate
+        except FileExistsError:
+            continue
+    raise OSError(errno.EEXIST, "failed to allocate exclusive temp file")
+
+
+def _parse_last_http_status(raw_headers: bytes) -> int | None:
+    status: int | None = None
+    for raw_line in raw_headers.splitlines():
+        line = raw_line.decode("ascii", errors="ignore").strip()
+        if not line.startswith("HTTP/"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and len(parts[1]) == 3 and parts[1].isdigit():
+            status = int(parts[1])
+    return status
+
+
+def _classify_stream_and_finish(
+    stream_res: VerifyResult,
+    fetch_exit: FetchExit | None,
+    label: str,
+) -> InstallResult:
+    if stream_res.kind is VerifyKind.OVERSIZE:
+        return InstallResult(InstallKind.INTEGRITY, f"{label}: {stream_res.detail}")
+    if fetch_exit is not None and fetch_exit.returncode != 0:
+        rc = fetch_exit.returncode
+        status = fetch_exit.http_status
+        msg = fetch_exit.stderr or (f"HTTP {status}" if status is not None else f"curl exit {rc}")
+        if rc == _CURLE_FILESIZE_EXCEEDED:
+            return InstallResult(
+                InstallKind.INTEGRITY,
+                f"{label}: remote archive exceeds max_bytes (curl exit {rc}: {msg})",
+            )
+        if rc == _CURLE_HTTP_RETURNED_ERROR:
+            if status in _TRANSIENT_HTTP_STATUSES:
+                return InstallResult(InstallKind.TRANSIENT_FETCH, f"{label}: HTTP {status} ({msg})")
+            status_desc = f"HTTP {status}" if status is not None else f"curl exit {rc}"
+            return InstallResult(InstallKind.HTTP_FATAL, f"{label}: {status_desc} ({msg})")
+        if rc in _TRANSIENT_CURL_EXITS:
+            return InstallResult(InstallKind.TRANSIENT_FETCH, f"{label}: {msg}")
+        return InstallResult(InstallKind.HTTP_FATAL, f"{label}: curl exit {rc} ({msg})")
+    if stream_res.kind is VerifyKind.SHA_MISMATCH:
+        return InstallResult(InstallKind.INTEGRITY, f"{label}: {stream_res.detail}")
+    if not stream_res.ok:
+        return InstallResult(InstallKind.TRANSIENT_FETCH, f"{label}: {stream_res.detail}")
+    return InstallResult(InstallKind.OK)
+
+
+def _install_verified_local_unix(
+    home_dir: Path,
+    pin: HighsPin,
+    label: str,
+    open_source: Callable[[], tuple[int, Callable[[bool], FetchExit] | None]],
+    *,
+    check_reg: bool,
+) -> InstallResult:
+    local_path = home_dir / "highs" / pin.archive_name
+    hfd = lfd = tmp_fd = -1
+    tmp_name = ""
+    finish: Callable[[bool], FetchExit] | None = None
+    finished = False
+    try:
+        hfd = _open_dir_nofollow_unix(home_dir, create=True)
+        lfd = _open_child_dir_nofollow_unix(hfd, "highs", create=True)
+        tmp_fd, tmp_name = _create_exclusive_in_dir_unix(lfd, f".{pin.archive_name}.", ".tmp")
+        src_fd, finish = open_source()
+        stream_res = _stream_verify_fd(
+            src_fd, pin.sha256, pin.max_bytes, dst_fd=tmp_fd, check_reg=check_reg
+        )
+        if stream_res.ok:
+            os.fsync(tmp_fd)
+            os.fchmod(tmp_fd, 0o644)
+        fd_to_close = tmp_fd
+        tmp_fd = -1
+        os.close(fd_to_close)
+        fetch_exit: FetchExit | None = None
+        if finish is not None:
+            # Kill ONLY when we aborted before EOF (e.g. OVERSIZE); at EOF (including SHA_MISMATCH)
+            # await natural exit so a completed HTTP 200 digest failure never becomes a signal exit.
+            abort_early = stream_res.kind is VerifyKind.OVERSIZE
+            fetch_exit = finish(abort_early)
+            finished = True
+        outcome = _classify_stream_and_finish(stream_res, fetch_exit, label)
+        if not outcome.ok:
+            os.unlink(tmp_name, dir_fd=lfd)
+            tmp_name = ""
+            return outcome
+        # Atomic rename replaces any corrupt/truncated file or symlink at the local cache slot.
+        os.replace(tmp_name, pin.archive_name, src_dir_fd=lfd, dst_dir_fd=lfd)
+        tmp_name = ""
+        return InstallResult(InstallKind.OK)
+    except OSError as exc:
+        if finish is not None and not finished:
+            finish(True)
+        fd_to_close = tmp_fd
+        tmp_fd = -1
+        _close_fd_capture(fd_to_close)
+        if tmp_name and lfd >= 0:
+            try:
+                os.unlink(tmp_name, dir_fd=lfd)
+            except OSError:
+                pass
+        _, local_decision = _check_local_cache_decision(home_dir, pin)
+        if local_decision is not None:
+            return local_decision
+        return InstallResult(InstallKind.LOCAL_IO, f"{local_path}: {exc.strerror or exc}")
+    finally:
+        _close_fd_capture(tmp_fd)
+        _close_fd_capture(lfd)
+        _close_fd_capture(hfd)
+
+
+def _install_verified_local_portable(
+    home_dir: Path,
+    pin: HighsPin,
+    label: str,
+    open_source: Callable[[], tuple[int, Callable[[bool], FetchExit] | None]],
+    *,
+    check_reg: bool,
+) -> InstallResult:
+    local_dir = home_dir / "highs"
+    local_path = local_dir / pin.archive_name
+    tmp_fd = -1
+    tmp_path: Path | None = None
+    finish: Callable[[bool], FetchExit] | None = None
+    finished = False
+    try:
+        for d, desc in ((home_dir, "local home"), (local_dir, "local highs cache")):
+            if d.exists() or os.path.islink(d):
+                if not stat.S_ISDIR(_lstat_no_reparse(d).st_mode):
+                    raise OSError(errno.ENOTDIR, f"{desc} is not a directory")
+            else:
+                os.makedirs(d, exist_ok=True)
+                _lstat_no_reparse(d)
+        tmp_fd, tmp_path = _create_exclusive_portable(local_dir, f".{pin.archive_name}.", ".tmp")
+        src_fd, finish = open_source()
+        stream_res = _stream_verify_fd(
+            src_fd, pin.sha256, pin.max_bytes, dst_fd=tmp_fd, check_reg=check_reg
+        )
+        if stream_res.ok:
+            os.fsync(tmp_fd)
+        fd_to_close = tmp_fd
+        tmp_fd = -1
+        os.close(fd_to_close)
+        fetch_exit: FetchExit | None = None
+        if finish is not None:
+            abort_early = stream_res.kind is VerifyKind.OVERSIZE
+            fetch_exit = finish(abort_early)
+            finished = True
+        outcome = _classify_stream_and_finish(stream_res, fetch_exit, label)
+        if not outcome.ok:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+                tmp_path = None
+            return outcome
+        os.replace(tmp_path, local_path)
+        tmp_path = None
+        return InstallResult(InstallKind.OK)
+    except OSError as exc:
+        if finish is not None and not finished:
+            finish(True)
+        fd_to_close = tmp_fd
+        tmp_fd = -1
+        _close_fd_capture(fd_to_close)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _, local_decision = _check_local_cache_decision(home_dir, pin)
+        if local_decision is not None:
+            return local_decision
+        return InstallResult(InstallKind.LOCAL_IO, f"{local_path}: {exc.strerror or exc}")
+
+
+def _install_verified_local_from_source(
+    home_dir: Path,
+    pin: HighsPin,
+    label: str,
+    open_source: Callable[[], tuple[int, Callable[[bool], FetchExit] | None]],
+    *,
+    check_reg: bool = True,
+) -> InstallResult:
+    """Prepares the local exclusive staging file BEFORE invoking `open_source` so unwritable
+    `$DEW_RUST_HOME/highs` fails immediately as `InstallKind.LOCAL_IO` without spawning `curl`."""
+    if _IS_UNIX:
+        return _install_verified_local_unix(home_dir, pin, label, open_source, check_reg=check_reg)
+    return _install_verified_local_portable(home_dir, pin, label, open_source, check_reg=check_reg)
+
+
+def _pull_from_mirror(home_dir: Path, kept_dir: Path, pin: HighsPin) -> InstallResult | None:
+    """Returns `InstallResult(OK)` on hit, `InstallResult(LOCAL_IO)` if the local cache cannot be
+    written, or `None` when the mirror is absent/invalid so the caller may fall back to fetch."""
+    mirror_path = kept_dir / "highs" / pin.archive_name
+    try:
+        if _same_highs_dir(home_dir, kept_dir):
+            return None
+        src_fd = _open_under(kept_dir, "highs", pin.archive_name)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        open_res = _classify_open_oserror(exc)
+        _warn(f"ignoring invalid HiGHS mirror {mirror_path}: {open_res.detail}")
+        return None
+    try:
+        res = _install_verified_local_from_source(
+            home_dir,
+            pin,
+            str(mirror_path),
+            lambda: (src_fd, None),
+            check_reg=True,
+        )
+    finally:
+        close_err = _close_fd_capture(src_fd)
+        if close_err is not None:
+            _warn(f"ignoring HiGHS mirror {mirror_path}: {close_err.strerror or close_err}")
+    if res.ok or res.kind is InstallKind.LOCAL_IO:
+        return res
+    _warn(f"ignoring invalid HiGHS mirror {mirror_path}: {res.detail}")
+    return None
+
+
+def _create_header_capture_path(home_dir: Path, pin: HighsPin) -> Path:
+    hdr_dir = home_dir / "highs"
+    if _IS_UNIX:
+        hfd = _open_dir_nofollow_unix(home_dir, create=True)
+        try:
+            lfd = _open_child_dir_nofollow_unix(hfd, "highs", create=True)
+        finally:
+            os.close(hfd)
+        try:
+            fd, name = _create_exclusive_in_dir_unix(lfd, f".{pin.archive_name}.", ".hdr")
+            os.close(fd)
+            return hdr_dir / name
+        finally:
+            os.close(lfd)
+    fd, path = _create_exclusive_portable(hdr_dir, f".{pin.archive_name}.", ".hdr")
+    os.close(fd)
+    return path
+
+
+def _read_and_remove_http_status(hdr_path: Path) -> int | None:
+    try:
+        raw = hdr_path.read_bytes()
+    except OSError:
+        raw = b""
+    try:
+        hdr_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return _parse_last_http_status(raw)
+
+
+def _download_with_retries(home_dir: Path, pin: HighsPin) -> InstallResult:
+    """Fresh private file per attempt; retries ONLY transient curl/HTTP failures while treating
+    local I/O, non-transient HTTP statuses (e.g. 404), exit 63, and digest mismatches as terminal."""
+    last_res = InstallResult(InstallKind.TRANSIENT_FETCH, "download did not run")
+    for attempt in range(1, pin.curl_retry + 1):
+        _, local_decision = _check_local_cache_decision(home_dir, pin)
+        if local_decision is not None:
+            return local_decision
+        spawn_err: list[str] = []
+        hdr_box: list[Path | None] = [None]
+
+        def open_curl() -> tuple[int, Callable[[bool], FetchExit] | None]:
+            hdr_path = _create_header_capture_path(home_dir, pin)
+            hdr_box[0] = hdr_path
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "curl",
+                        "-fsSL",
+                        "--max-filesize",
+                        str(pin.max_bytes),
+                        "-D",
+                        str(hdr_path),
+                        pin.url,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except OSError as exc:
+                hdr_path.unlink(missing_ok=True)
+                hdr_box[0] = None
+                spawn_err.append(exc.strerror or str(exc))
+                raise
+            assert proc.stdout is not None and proc.stderr is not None
+
+            def finish_curl(abort_early: bool) -> FetchExit:
+                assert proc.stdout is not None and proc.stderr is not None
+                proc.stdout.close()
+                if abort_early:
+                    proc.kill()
+                stderr_out = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                proc.stderr.close()
+                rc = proc.wait()
+                http_status = _read_and_remove_http_status(hdr_path)
+                hdr_box[0] = None
+                return FetchExit(returncode=rc, http_status=http_status, stderr=stderr_out)
+
+            return proc.stdout.fileno(), finish_curl
+
+        res = _install_verified_local_from_source(
+            home_dir,
+            pin,
+            pin.url,
+            open_curl,
+            check_reg=False,
+        )
+        if hdr_box[0] is not None:
+            try:
+                hdr_box[0].unlink(missing_ok=True)
+            except OSError:
+                pass
+        if spawn_err:
+            _, local_decision = _check_local_cache_decision(home_dir, pin)
+            if local_decision is not None:
+                return local_decision
+            return InstallResult(InstallKind.LOCAL_IO, f"{pin.url}: {spawn_err[0]}")
+        if res.ok:
+            return InstallResult(InstallKind.OK)
+        _, local_decision = _check_local_cache_decision(home_dir, pin)
+        if local_decision is not None:
+            return local_decision
+        last_res = res
+        if res.kind is not InstallKind.TRANSIENT_FETCH:
+            break
+        if attempt < pin.curl_retry and pin.curl_retry_delay > 0:
+            time.sleep(pin.curl_retry_delay)
+    _, local_decision = _check_local_cache_decision(home_dir, pin)
+    if local_decision is not None:
+        return local_decision
+    return last_res
+
+
+def _open_regular_lock_unix(tmp_fd: int) -> int:
+    lock_fd = os.open(
+        ".lock",
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC,
+        0o644,
+        dir_fd=tmp_fd,
+    )
+    try:
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "mirror lock is not a regular file")
+        return lock_fd
+    except BaseException:
+        _close_fd_capture(lock_fd)
+        raise
+
+
+def _sweep_parts_unix(tmp_fd: int, is_owned_part: Callable[[str], bool]) -> None:
+    """Sweeps ONLY dead unlocked regular part files matching `is_owned_part` inside pinned `tmp_fd`.
+
+    `os.scandir(tmp_fd)` leaves `tmp_fd` open (it duplicates internally and closes its own handle),
+    so passing `tmp_fd` directly leaks zero descriptors.
+    """
+    import fcntl
+
+    with os.scandir(tmp_fd) as entries:
+        for entry in entries:
+            if not is_owned_part(entry.name):
+                continue
+            fd = -1
+            try:
+                fd = os.open(
+                    entry.name,
+                    os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC,
+                    dir_fd=tmp_fd,
+                )
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                os.unlink(entry.name, dir_fd=tmp_fd)
+            except OSError:
+                continue
+            finally:
+                _close_fd_capture(fd)
+
+
+def _publish_pinned_unix(
+    *,
+    kept_dir: Path,
+    dest_subdir: str,
+    dest_name: str,
+    part_prefix: str,
+    is_owned_part: Callable[[str], bool],
+    write_payload: Callable[[int], None],
+    warn_prefix: str,
+    allow_rmdir_empty_dest: bool,
+) -> None:
+    """Shared pinned no-follow mirror publication engine used by both HiGHS and `_rime.abi3.so`.
+
+    Pins `kept_dir`, `dest_subdir`, and `.tmp` via `O_DIRECTORY | O_NOFOLLOW`, serializes temp
+    registration on regular-file non-blocking `.tmp/.lock`, sweeps only owned stale parts, writes
+    and syncs payload, replaces atomically via `dir_fd`, and traps all `OSError`s (including
+    delayed `os.close` write errors) inside the optional-mirror warning boundary.
+    """
+    import fcntl
+
+    dst_display = kept_dir / dest_subdir / dest_name
+    kept_fd = -1
+    dest_fd = -1
+    tmp_fd = -1
+    lock_fd = -1
+    part_fd = -1
+    part_name = ""
+    pub_err: OSError | None = None
+    try:
+        kept_fd = _open_dir_nofollow_unix(kept_dir, create=True)
+        dest_fd = _open_child_dir_nofollow_unix(kept_fd, dest_subdir, create=True)
+        try:
+            dst_st = os.lstat(dest_name, dir_fd=dest_fd)
+            if stat.S_ISLNK(dst_st.st_mode):
+                raise OSError(errno.ELOOP, "refusing symlink")
+            if allow_rmdir_empty_dest and stat.S_ISDIR(dst_st.st_mode):
+                os.rmdir(dest_name, dir_fd=dest_fd)
+            elif not stat.S_ISREG(dst_st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+        except FileNotFoundError:
+            pass
+
+        tmp_fd = _open_child_dir_nofollow_unix(kept_fd, ".tmp", create=True)
+        lock_fd = _open_regular_lock_unix(tmp_fd)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _sweep_parts_unix(tmp_fd, is_owned_part)
+        part_fd, part_name = _create_exclusive_in_dir_unix(tmp_fd, part_prefix, ".part")
+        fcntl.flock(part_fd, fcntl.LOCK_EX)
+        fd_to_close = lock_fd
+        lock_fd = -1
+        os.close(fd_to_close)
+
+        write_payload(part_fd)
+        os.fsync(part_fd)
+        os.fchmod(part_fd, 0o644)
+
+        # Re-acquire `.lock` before closing `part_fd` so no concurrent sweeper can touch `part_name`
+        # after `part_fd`'s flock releases, and any delayed close error aborts BEFORE `os.replace`.
+        lock_fd = _open_regular_lock_unix(tmp_fd)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        part_close = part_fd
+        part_fd = -1
+        os.close(part_close)
+
+        try:
+            dst_st = os.lstat(dest_name, dir_fd=dest_fd)
+            if stat.S_ISLNK(dst_st.st_mode):
+                raise OSError(errno.ELOOP, "refusing symlink")
+            if not stat.S_ISREG(dst_st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+        except FileNotFoundError:
+            pass
+
+        os.replace(part_name, dest_name, src_dir_fd=tmp_fd, dst_dir_fd=dest_fd)
+        part_name = ""
+    except OSError as exc:
+        pub_err = exc
+    finally:
+        if part_name and tmp_fd >= 0:
+            try:
+                os.unlink(part_name, dir_fd=tmp_fd)
+            except OSError as exc:
+                if pub_err is None:
+                    pub_err = exc
+        for fd in (part_fd, lock_fd, tmp_fd, dest_fd, kept_fd):
+            pub_err = _close_fd_capture(fd, pub_err)
+    if pub_err is not None:
+        _warn(f"failed to publish {dst_display}: {pub_err.strerror or pub_err}", prefix=warn_prefix)
+
+
+def _publish_mirror_portable(
+    pin: HighsPin, home_dir: Path, kept_dir: Path, mirror_path: Path
+) -> None:
+    mirror_dir = kept_dir / "highs"
+    pub_tmp = kept_dir / ".tmp"
+    part_fd = -1
+    part_path: Path | None = None
+    src_fd = -1
+    pub_err: OSError | None = None
+    try:
+        for d in (kept_dir, mirror_dir, pub_tmp):
+            if d.exists() or os.path.islink(d):
+                if not stat.S_ISDIR(_lstat_no_reparse(d).st_mode):
+                    raise OSError(errno.ENOTDIR, f"{d} is not a directory")
+            else:
+                os.makedirs(d, exist_ok=True)
+                _lstat_no_reparse(d)
+        if mirror_path.exists() or os.path.islink(mirror_path):
+            if not stat.S_ISREG(_lstat_no_reparse(mirror_path).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+        part_fd, part_path = _create_exclusive_portable(pub_tmp, f"highs-{pin.commit}.", ".part")
+        src_fd = _open_under(home_dir, "highs", pin.archive_name)
+        src_res = _stream_verify_fd(src_fd, pin.sha256, pin.max_bytes, dst_fd=part_fd, check_reg=True)
+        src_close = src_fd
+        src_fd = -1
+        os.close(src_close)
+        if not src_res.ok:
+            raise OSError(errno.EINVAL, src_res.detail)
+        os.fsync(part_fd)
+        part_close = part_fd
+        part_fd = -1
+        os.close(part_close)
+        if mirror_path.exists() or os.path.islink(mirror_path):
+            if not stat.S_ISREG(_lstat_no_reparse(mirror_path).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+        os.replace(part_path, mirror_path)
+        part_path = None
+    except OSError as exc:
+        pub_err = exc
+    finally:
+        for fd in (src_fd, part_fd):
+            pub_err = _close_fd_capture(fd, pub_err)
+        if part_path is not None:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError as exc:
+                if pub_err is None:
+                    pub_err = exc
+    if pub_err is not None:
+        _warn(f"failed to publish {mirror_path}: {pub_err.strerror or pub_err}")
+
+
+def publish_mirror(pin: HighsPin, home_dir: Path, kept_dir: Path) -> None:
+    """Best-effort unlocked mirror publish/repair from a verified local archive. Never aborts a
+    verified local build when the optional mirror is uninspectable, symlinked, or unwritable."""
+    mirror_dir = kept_dir / "highs"
+    mirror_path = mirror_dir / pin.archive_name
+    try:
+        if _same_highs_dir(home_dir, kept_dir):
+            return
+        if not _verify_archive_under(home_dir, pin).ok:
+            return
+        mirror_res = _verify_archive_under(kept_dir, pin)
+        if mirror_res.ok:
+            return
+        if mirror_res.kind in (VerifyKind.SYMLINK, VerifyKind.NOT_REGULAR):
+            _warn(f"failed to publish {mirror_path}: {mirror_res.detail}")
+            return
+        if mirror_res.kind in (VerifyKind.IS_DIRECTORY, VerifyKind.NOT_DIRECTORY):
+            _warn(f"failed to inspect HiGHS mirror {mirror_path}: {mirror_res.detail}")
+            return
+        if mirror_res.kind is not VerifyKind.MISSING:
+            _warn(f"repairing invalid HiGHS mirror {mirror_path} ({mirror_res.detail})")
+
+        if _IS_UNIX:
+            def write_highs_payload(part_fd: int) -> None:
+                src_fd = _open_under(home_dir, "highs", pin.archive_name)
+                try:
+                    src_res = _stream_verify_fd(
+                        src_fd, pin.sha256, pin.max_bytes, dst_fd=part_fd, check_reg=True
+                    )
+                    if not src_res.ok:
+                        raise OSError(errno.EINVAL, src_res.detail)
+                finally:
+                    close_err = _close_fd_capture(src_fd)
+                    if close_err is not None:
+                        raise close_err
+
+            _publish_pinned_unix(
+                kept_dir=kept_dir,
+                dest_subdir="highs",
+                dest_name=pin.archive_name,
+                part_prefix=f"highs-{pin.commit}.",
+                is_owned_part=_is_highs_part_name,
+                write_payload=write_highs_payload,
+                warn_prefix="highs_archive",
+                allow_rmdir_empty_dest=False,
+            )
+        else:
+            _publish_mirror_portable(pin, home_dir, kept_dir, mirror_path)
+    except OSError as exc:
+        _warn(f"failed to publish {mirror_path}: {exc.strerror or exc}")
+
+
+def reap_ext_mirror(kept_dir: Path) -> None:
+    """Best-effort non-blocking sweep of dead extension `.part` files inside pinned `kept_dir/.tmp`."""
+    if not _IS_UNIX:
+        return
+    import fcntl
+
+    kfd = tfd = lfd = -1
+    try:
+        kfd = _open_dir_nofollow_unix(kept_dir, create=False)
+        tfd = _open_child_dir_nofollow_unix(kfd, ".tmp", create=False)
+        lfd = _open_regular_lock_unix(tfd)
+        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _sweep_parts_unix(tfd, _is_ext_part_name)
+    except OSError:
+        pass
+    finally:
+        for fd in (lfd, tfd, kfd):
+            _close_fd_capture(fd)
+
+
+def publish_ext_mirror(kept_dir: Path, key: str, ext: str, src_path: Path) -> None:
+    """Best-effort pinned no-follow mirror publication for `_rime.abi3.so`."""
+    if not _IS_UNIX:
+        return
+
+    def write_ext_payload(part_fd: int) -> None:
+        sfd = os.open(src_path, os.O_RDONLY | _O_CLOEXEC)
+        try:
+            total = 0
+            while True:
+                chunk = os.read(sfd, _CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(part_fd, view) :]
+            if total == 0:
+                raise OSError(errno.EINVAL, "empty source artifact")
+        finally:
+            close_err = _close_fd_capture(sfd)
+            if close_err is not None:
+                raise close_err
+
+    _publish_pinned_unix(
+        kept_dir=kept_dir,
+        dest_subdir=key,
+        dest_name=ext,
+        part_prefix=f"{key}.",
+        is_owned_part=_is_ext_part_name,
+        write_payload=write_ext_payload,
+        warn_prefix="build_rust.sh",
+        allow_rmdir_empty_dest=True,
+    )
+
+
+def _emit_resolved(pin: HighsPin, home_dir: Path, stage_to: Path | None = None) -> None:
+    archive_path = home_dir / "highs" / pin.archive_name
+    lines = [pin.commit, pin.sha256, pin.top_dir, str(pin.max_bytes), str(archive_path)]
+    if stage_to is not None:
+        lines.append(str(stage_to))
+    sys.stdout.write("\n".join(lines) + "\n")
+
+
+def _parse_stage_flags(rest: list[str]) -> tuple[Path | None, bool, Path | None]:
+    do_publish = False
+    stage_to: Path | None = None
+    pos: list[str] = []
+    idx = 0
+    while idx < len(rest):
+        arg = rest[idx]
+        if arg == "--publish-mirror":
+            do_publish = True
+        elif arg == "--stage-to":
+            if idx + 1 >= len(rest) or not rest[idx + 1]:
+                raise ValueError("--stage-to requires a destination path")
+            stage_to = Path(rest[idx + 1])
+            idx += 1
+        else:
+            pos.append(arg)
+        idx += 1
+    kept_dir = Path(pos[0]) if pos and pos[0] else None
+    return kept_dir, do_publish, stage_to
+
+
+def main(argv: list[str]) -> int:
+    _configure_utf8_stdio()
+    if len(argv) < 2:
+        sys.stderr.write(
+            "usage: highs_archive.py <verify-local|stage|publish|reap-ext|publish-ext> ...\n"
+        )
+        return 2
+    mode = argv[1]
+    if mode == "reap-ext":
+        if len(argv) != 3:
+            sys.stderr.write("usage: highs_archive.py reap-ext <kept_dir>\n")
+            return 2
+        reap_ext_mirror(Path(argv[2]))
+        return 0
+    if mode == "publish-ext":
+        if len(argv) != 6:
+            sys.stderr.write("usage: highs_archive.py publish-ext <kept_dir> <key> <ext> <src>\n")
+            return 2
+        publish_ext_mirror(Path(argv[2]), argv[3], argv[4], Path(argv[5]))
+        return 0
+
+    if len(argv) < 4:
+        sys.stderr.write(
+            "usage: highs_archive.py <verify-local|stage|publish> "
+            "<pin_file> <home_dir> [kept_dir] [--publish-mirror] [--stage-to <path>]\n"
+        )
+        return 2
+    pin_file = Path(argv[2])
+    try:
+        pin = parse_pin(pin_file)
+        kept_dir, do_publish, stage_to = _parse_stage_flags(argv[4:])
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"highs_archive: {exc}\n")
+        return 2
+
+    home_dir = Path(argv[3])
+
+    if mode == "verify-local":
+        res = _verify_archive_under(home_dir, pin, stage_to=stage_to)
+        if res.ok:
+            _emit_resolved(pin, home_dir, stage_to)
+            return 0
+        local_path = home_dir / "highs" / pin.archive_name
+        if res.kind is VerifyKind.MISSING:
+            sys.stderr.write(
+                f"highs_archive: verified local HiGHS archive {local_path} is missing while "
+                "DEW_HIGHS_LOCAL_ONLY=1; refusing network download under build lock\n"
+            )
+        else:
+            sys.stderr.write(
+                f"highs_archive: cached HiGHS archive {local_path} refused: {res.detail}\n"
+            )
+        return 1
+
+    if mode == "stage":
+        local_path = home_dir / "highs" / pin.archive_name
+        local_res, local_decision = _check_local_cache_decision(home_dir, pin, stage_to=stage_to)
+        if local_decision is not None:
+            if not local_decision.ok:
+                sys.stderr.write(f"highs_archive: error: {local_decision.detail}\n")
+                return 1
+        else:
+            if local_res.kind is not VerifyKind.MISSING:
+                _warn(f"repairing invalid local HiGHS archive {local_path}: {local_res.detail}")
+            pulled = _pull_from_mirror(home_dir, kept_dir, pin) if kept_dir is not None else None
+            if pulled is not None and not pulled.ok:
+                sys.stderr.write(
+                    f"highs_archive: error: failed staging HiGHS archive {pin.archive_name}: "
+                    f"{pulled.detail}\n"
+                )
+                return 1
+            if pulled is None:
+                dl_res = _download_with_retries(home_dir, pin)
+                if not dl_res.ok:
+                    sys.stderr.write(
+                        f"highs_archive: error: failed staging verified HiGHS archive "
+                        f"{pin.archive_name}: {dl_res.detail}\n"
+                    )
+                    return 1
+            if stage_to is not None:
+                stage_res = _verify_archive_under(home_dir, pin, stage_to=stage_to)
+                if not stage_res.ok:
+                    sys.stderr.write(
+                        f"highs_archive: error: failed staging verified copy to {stage_to}: "
+                        f"{stage_res.detail}\n"
+                    )
+                    return 1
+        if do_publish and kept_dir is not None:
+            publish_mirror(pin, home_dir, kept_dir)
+        _emit_resolved(pin, home_dir, stage_to)
+        return 0
+
+    if mode == "publish":
+        if kept_dir is not None:
+            publish_mirror(pin, home_dir, kept_dir)
+        return 0
+
+    sys.stderr.write(f"highs_archive: unknown mode {mode!r}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

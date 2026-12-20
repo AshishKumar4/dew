@@ -817,7 +817,7 @@ def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names
     GPU no target names (8.7, which the wheel runs as it runs every 8.x) takes the kernels a named GPU of its
     family takes (row 16562: a whitelist of the named generations refused it)."""
     wheel = pytest.importorskip("dew_cutlass")
-    unnamed = dataclasses.replace(generation.gpu_target("sm86"), generation="sm87")
+    unnamed = generation.gpu_target("sm86").replace(generation="sm87")
     assert generation.cutlass_build(unnamed) == wheel.architecture(8, 7) is not None
 
 

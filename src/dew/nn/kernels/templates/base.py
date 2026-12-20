@@ -15,6 +15,7 @@ import tokamax
 
 from dew import _cache, _code, _facts
 from dew._facts import Held
+from dew._rime import facts as _rime_facts
 from dew.nn.kernels import generation, targets, tuning, verdict_store
 from dew.nn.kernels.templates import refusals, resources
 from dew.nn.precision import wide_cpu_arithmetic
@@ -122,9 +123,12 @@ def _derivation_key(derive: Callable, op, ba: tokamax.BoundArguments, inputs: tu
     code and its hooks' (`op_provenance`) and the installation's seal. None where one of them has no JSON
     form (`tuning.encoded`) or the installation no seal."""
     identity, target, refusals, deterministic = inputs
+    target_handle = _rime_facts.target_handle_of(target)
     try:
-        fields = (f"{derive.__module__}.{derive.__qualname__}", identity, tuning.encoded(target),
-                  tuning.encoded(refusals), deterministic, *(tuning.encoded(context) for context in contexts))
+        fields = (f"{derive.__module__}.{derive.__qualname__}", identity,
+                  tuning.encoded(target) if target_handle is None else target_handle.semantic_key(),
+                  tuning.encoded(refusals), deterministic,
+                  *(tuning.encoded(context) for context in contexts))
     except TypeError as unencoded:
         _log.debug("%s's derivation is kept by no start: %s", type(op).__name__, unencoded)
         return None

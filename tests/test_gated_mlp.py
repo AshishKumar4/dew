@@ -708,7 +708,7 @@ def test_a_b300_stating_a_gather_fact_prices_its_expert_pairs_rows_by_their_gath
 
     def preferred(per_gather: float) -> list:
         clocks = dataclasses.replace(b300.clocks, gather=(0.0, per_gather))
-        stated = dataclasses.replace(b300, clocked={**b300.clocked, b300.device_kind: clocks})
+        stated = b300.replace(clocked={**b300.clocked, b300.device_kind: clocks})
         assert stated.gather_latency == (0.0, per_gather)
         with generation.assumed(stated), generation.routes() as routes:
             gated_mlp.fuses_grouped(tokens, experts, None, ("swiglu", None), group_sizes=counts,

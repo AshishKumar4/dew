@@ -35,7 +35,12 @@ class Rime(build_ext):
             cargo = ["cargo", "rustc", "--release", "--locked", "--lib", "--manifest-path", "rust/Cargo.toml",
                      "-p", "rime-py", *(looked_up if sys.platform == "darwin" else [])]
             target = built / "target"
-            subprocess.run(cargo, cwd=ROOT, check=True, env={**os.environ, "CARGO_TARGET_DIR": str(target)})
+            env = {
+                **os.environ,
+                "CARGO_TARGET_DIR": str(target),
+                "PYO3_PYTHON": os.environ.get("PYO3_PYTHON") or sys.executable,
+            }
+            subprocess.run(cargo, cwd=ROOT, check=True, env=env)
             module = target / "release" / ("_rime.dll" if sys.platform == "win32" else "lib_rime.dylib")
         installed = Path(self.get_ext_fullpath(ext.name))
         installed.parent.mkdir(parents=True, exist_ok=True)

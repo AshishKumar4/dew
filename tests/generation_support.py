@@ -10,7 +10,6 @@ lowering a generation's Mosaic GPU kernels runs on a CPU or on a GPU that copies
 """
 
 import contextlib
-import dataclasses
 import importlib.util
 import os
 from pathlib import Path
@@ -181,7 +180,7 @@ def cublas_compiled(fn, call: str):
     return library_arm(without_ynn(fn, compiler_options=CUBLAS), call)
 
 
-ONE_MULTIPROCESSOR = dataclasses.replace(generation.gpu_target("sm90"), multiprocessors=1)
+ONE_MULTIPROCESSOR = generation.gpu_target("sm90").replace(multiprocessors=1)
 """An H100's facts on one multiprocessor (`generation.assumed`, interpreted): a persistent launch's programs
 as many as one multiprocessor holds, fewer than a call's tiles, each walking several in turn
 (`templates.recurrence.mainloop._persisted`)."""

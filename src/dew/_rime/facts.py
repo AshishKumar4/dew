@@ -12,7 +12,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import _rime
 
@@ -115,12 +115,26 @@ TPU_PASSES: dict[str, int] = {
 }
 
 
-class _HasRimeHandle(Protocol):
+class TargetView:
+    """Slotted base marker for Python views backed by a single native `TargetHandle`."""
+
+    __slots__ = ()
+
     @property
-    def _rime_handle(self) -> TargetHandle: ...
+    def _rime_handle(self) -> TargetHandle:
+        raise NotImplementedError
 
 
-type TargetLike = TargetHandle | _HasRimeHandle
+type TargetLike = TargetHandle | TargetView
+
+
+def target_handle_of(value) -> TargetHandle | None:
+    """Native `TargetHandle` backing `value` (`TargetHandle` or exact slotted `TargetView`), else None."""
+    if isinstance(value, TargetHandle):
+        return value
+    if isinstance(value, TargetView) and not type(value).__dictoffset__:
+        return value._rime_handle
+    return None
 
 
 @functools.cache

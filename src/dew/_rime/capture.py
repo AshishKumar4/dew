@@ -439,6 +439,9 @@ class _RegionEncoder:
         if isinstance(cur, jax_core.Jaxpr):
             sub_slot = self._scan_jaxpr(cur.jaxpr, cur.consts)
             return _NK.NATIVE, f"jax:ClosedJaxpr:{sub_slot}".encode(), []
+        if (handle := rime_facts.target_handle_of(cur)) is not None:
+            tag = f"{type(cur).__module__}.{type(cur).__qualname__}:{handle.semantic_key()}".encode()
+            return _NK.NATIVE, tag, []
         if isinstance(cur, rime_facts.VALUE_TYPES):
             _, args = cur.__reduce__()
             tag = f"rime:{type(cur).__qualname__}".encode()

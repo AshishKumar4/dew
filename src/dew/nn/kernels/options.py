@@ -35,6 +35,7 @@ from jax.sharding import AbstractMesh, NamedSharding, Sharding
 from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
 from dew._devices import deviceless, run_flag
 from dew._facts import Facts, stated
+from dew._rime import facts as _rime_facts
 from dew._stated import Unestablished
 from dew.nn.kernels.generation import Assumption, route_marks, withdrawn
 from dew.nn.kernels.templates import refusals
@@ -1843,6 +1844,8 @@ def _price_state(value, *, provenance: bool = True):
         return ("set", tuple(sorted(map(priced, value), key=repr)))
     if isinstance(value, np.dtype):
         return "dtype", value.name
+    if (handle := _rime_facts.target_handle_of(value)) is not None:
+        return type(value).__module__, type(value).__qualname__, handle.semantic_key()
     if not callable(value) and dataclasses.is_dataclass(value) and type(value).__module__.startswith("dew."):
         return (type(value).__module__, type(value).__qualname__, tuple(
             (field.name, priced(getattr(value, field.name))) for field in dataclasses.fields(value)))

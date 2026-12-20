@@ -234,6 +234,20 @@ def _rime_value(stored: dict) -> Rebuilt:
         raise Unreadable(f"{name}'s stored args are not this checkout's: {error}") from error
 
 
+def _target_handle(stored: dict) -> _rime_facts.TargetHandle:
+    args = decoded(stored.get("args"))
+    if not isinstance(args, tuple):
+        raise Unreadable(f"TargetHandle's stored args are no tuple: {args!r}")
+    try:
+        return _rime_facts.TargetHandle(*args)
+    except (TypeError, ValueError) as error:
+        raise Unreadable(f"TargetHandle's stored args are not this checkout's: {error}") from error
+
+
+def _gpu_target(stored: dict) -> targets.GpuTarget:
+    return targets.GpuTarget._from_handle(_target_handle(stored))
+
+
 def _dataclass(stored: dict) -> Rebuilt:
     cls = _located(_field(_records.text, stored.get("dataclass"), "dataclass"))
     fields = stored.get("fields")
@@ -373,6 +387,12 @@ _KINDS = (
     _Kind("rime", lambda value: isinstance(value, _rime_facts.VALUE_TYPES),
           lambda value: type(value).__name__, _rime_value,
           beside=lambda value: {"args": encoded(value.__reduce__()[1])}),
+    _Kind("target_handle", lambda value: isinstance(value, _rime_facts.TargetHandle),
+          lambda value: value.semantic_key(), _target_handle,
+          beside=lambda value: {"args": encoded(value.__reduce__()[1])}),
+    _Kind("gpu_target", lambda value: isinstance(value, targets.GpuTarget),
+          lambda value: value._rime_handle.semantic_key(), _gpu_target,
+          beside=lambda value: {"args": encoded(value._rime_handle.__reduce__()[1])}),
     _Kind("dataclass", dataclasses.is_dataclass, lambda value: _named(type(value)), _dataclass,
          beside=lambda value: {"fields": {field.name: encoded(getattr(value, field.name))
                                           for field in dataclasses.fields(value) if field.init}}),

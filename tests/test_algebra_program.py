@@ -1080,7 +1080,7 @@ def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():
     """A step of C seconds takes max(C, (L + C) / S) for a copy of L through S stages (row 4123)."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     copy = dataclasses.replace(target.part, copy=(1000e-9, 0.0))
-    target = dataclasses.replace(target, measured={target.device_kind: copy})
+    target = target.replace(measured={target.device_kind: copy})
     step = kernel_cost.Chain(products=4, columns=4 * 128)
     work = kernel_cost.walked(kernel_cost.Work(chains=(step,)), target)
     hidden = kernel_cost.Chain(products=4, columns=4 * 128, copies=1, stages=4)
@@ -1422,7 +1422,7 @@ def test_device_memory_is_priced_at_the_parts_measured_stream():
     hopper = targets.TARGETS["sm90"]
 
     def memory_rate(device_kind, clocked):
-        target = dataclasses.replace(hopper, device_kind=device_kind, memory_bandwidth=clocked)
+        target = hopper.replace(device_kind=device_kind, memory_bandwidth=clocked)
         return kernel_cost.rates(target, device=True).device
 
     (measured,) = {memory_rate("NVIDIA GH200 480GB", clocked) for clocked in (4.0e12, 4.9e12)}

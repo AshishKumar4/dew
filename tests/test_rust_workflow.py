@@ -438,6 +438,11 @@ def _assert_shards_plan_handoff(
     })
     for name in ("build_rust.sh", "sync_tree.py", "rust_inputs.py"):
         shutil.copy(TOOLS / name, repo / "tools" / name)
+    (repo / "rust/crates/rime-highs").mkdir(parents=True, exist_ok=True)
+    shutil.copy(
+        TOOLS.parent / "rust/crates/rime-highs/highs_archive.py",
+        repo / "rust/crates/rime-highs/highs_archive.py",
+    )
     for name in ("capabilities.json", "capabilities.py", "invocation.py", "session.py", "shard_task.py"):
         shutil.copy(TOOLS / "armada" / name, repo / "tools/armada" / name)
     for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],

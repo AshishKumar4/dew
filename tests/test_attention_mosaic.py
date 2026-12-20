@@ -872,7 +872,7 @@ def test_the_backward_is_on_par_interpreted():
     _check_backward("causal", (1, 256, 2, 1), (("sm90", "fused-keys-first"),), interpret=True, width=128)
     # A key head's group of four query heads walked in turn, its dK/dV summed in the walk (`walked_group`),
     # where its key heads' programs fill the GPU: a GPU of one multiprocessor's here.
-    lone = dataclasses.replace(targets.TARGETS["sm90"], multiprocessors=1)
+    lone = targets.TARGETS["sm90"].replace(multiprocessors=1)
     _check_backward("causal", (1, 128, 4, 1), ((lone, "fused-keys-first"),), interpret=True, width=64)
     # Each key head its own query head's on the fused launch (the folded form's): dQ's interpreted copies as
     # many as dK/dV's pair.
@@ -1445,7 +1445,7 @@ def test_causal_grid_ordering_and_l2_head_tiling():
             assert ((names == ("groups", "q_tiles", "local_heads") and grid[2] % 4 == 0)
                     if target_name == "sm80" else names == ("q_tiles", "batch", "heads"))
 
-    small_l2 = dataclasses.replace(targets.TARGETS["sm80"], l2_bytes=200_000)
+    small_l2 = targets.TARGETS["sm80"].replace(l2_bytes=200_000)
     q_s = jax.ShapeDtypeStruct((2, 128, 4, 64), jnp.bfloat16)
     k_s = jax.ShapeDtypeStruct((2, 128, 2, 64), jnp.bfloat16)
     sp_s = template.spans(128, 128, 2, causal=True)

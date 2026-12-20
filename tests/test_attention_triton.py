@@ -790,8 +790,6 @@ def test_each_triton_program_compiles_within_its_block(generation_name):
 @COMPILES_ON_CPU
 def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_compiles():
     """Row 3584: a Triton launch exceeding sm120's 99 KB block steps down during certification."""
-    import dataclasses
-
     import kernel_compile
     from jax.sharding import NamedSharding, PartitionSpec
 
@@ -799,7 +797,7 @@ def test_a_triton_launch_asking_past_its_block_steps_down_before_its_program_com
     from dew.nn.kernels.templates import compiling
 
     limit = targets.TARGETS["sm120"].shared_limit
-    said = dataclasses.replace(targets.TARGETS["sm120"], shared_limit=targets.TARGETS["sm80"].shared_limit)
+    said = targets.TARGETS["sm120"].replace(shared_limit=targets.TARGETS["sm80"].shared_limit)
     spans = template.spans(512, 512, 1, causal=True)
     mesh = kernel_compile._device("sm120")
     shape = jax.ShapeDtypeStruct(

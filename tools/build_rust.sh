@@ -6,6 +6,9 @@
 # machine's architecture and the abi3-py312 ABI, so a commit that leaves rust/ alone builds nothing. A key built is
 # kept in the node's local mirror (DEW_RUST_KEPT, or ~/.cache/dew/rust-artifacts when unset): reads open a kept
 # entry once and fall through to a build if evicted; writes publish atomically after the local checkout install.
+# The pinned HiGHS source archive (`highs/highs-<commit>.tar.gz`) is likewise resolved (mirror pull or
+# transient-retry HTTP fetch) and published to DEW_RUST_KEPT/highs strictly outside `.build.lock`, so
+# Cargo only reads its verified node-local DEW_RUST_HOME/highs input.
 # Where DEW_RUST_PREBUILT names an attempt-owned directory populated during connected gang preparation before
 # entering an offline network namespace, it is checked first and populated on hit or build so mirror eviction
 # before rank startup never forces an offline build.
@@ -23,8 +26,9 @@ library=_rime
 extension=$library.abi3.so
 destination=${DEW_RUST_DESTINATION:-src}/$extension
 tools=$(cd "$(dirname "$0")" && pwd)
-home=${DEW_RUST_HOME:-$HOME/.cache/dew/rust}
-target=$(realpath -m "${CARGO_TARGET_DIR:-$home/target}")
+home=$(realpath -ms -- "${DEW_RUST_HOME:-$HOME/.cache/dew/rust}")
+export DEW_RUST_HOME="$home"
+target=$(realpath -ms -- "${CARGO_TARGET_DIR:-$home/target}")
 
 ext_digest=$(python3 "$tools/rust_inputs.py" extension-digest)
 [ -n "$ext_digest" ] || { echo "build_rust.sh: failed to compute extension input digest" >&2; exit 1; }
@@ -35,9 +39,9 @@ key=$({
   echo abi3-py312
   echo "glibc=${DEW_RUST_GLIBC:-}"
 } | sha256sum | cut -c1-32)
-kept_root=${DEW_RUST_KEPT:-$HOME/.cache/dew/rust-artifacts}
+kept_root=$(realpath -ms -- "${DEW_RUST_KEPT:-$HOME/.cache/dew/rust-artifacts}")
 kept=$kept_root/$key
-prebuilt=${DEW_RUST_PREBUILT:+$DEW_RUST_PREBUILT/$key}
+prebuilt=${DEW_RUST_PREBUILT:+$(realpath -ms -- "$DEW_RUST_PREBUILT")/$key}
 staged=$home/staged
 gen=$staged/$key.gen
 
@@ -94,54 +98,41 @@ copied_open() {  # source destination [extra_destination]: pin `source` once (0=
   return 1
 }
 
-sweep_mirror_tmp_locked() {  # pub_tmp: caller holds `$pub_tmp/.lock`
-  for stale in "$1"/*.part; do
-    [ -e "$stale" ] || continue
-    if flock -n "$stale" true 2>/dev/null; then
-      rm -f "$stale"
-    fi
-  done
+highs_pin_file="rust/crates/rime-highs/highs_pin.txt"
+highs_resolver="rust/crates/rime-highs/highs_archive.py"
+
+reap_mirror_tmp() {  # best-effort non-blocking sweep of dead extension `.part` files inside pinned `$kept_root/.tmp`
+  if [ -f "$highs_resolver" ]; then
+    python3 "$highs_resolver" reap-ext "$kept_root"
+  fi
+  return 0
 }
 
-reap_mirror_tmp() {  # best-effort non-blocking sweep of dead `.tmp/*.part` writers in `$kept_root`
-  pub_tmp="$kept_root/.tmp"
-  [ -d "$pub_tmp" ] || return 0
-  (
-    exec 3>"$pub_tmp/.lock" || exit 0
-    flock -n 3 || exit 0
-    sweep_mirror_tmp_locked "$pub_tmp"
-  ) 2>/dev/null || true
+publish_mirror() {  # source: best-effort pinned no-follow mirror publish for `_rime.abi3.so`
+  if [ -f "$highs_resolver" ]; then
+    python3 "$highs_resolver" publish-ext "$kept_root" "$key" "$extension" "$1"
+  else
+    echo "build_rust.sh: warning: missing $highs_resolver; skipping mirror publish for $kept/$extension" >&2
+  fi
+  return 0
 }
 
-publish_mirror() {  # source: best-effort atomic mirror publish with dead-writer reaping and diagnostics
-  src=$1
-  rmdir "$kept/$extension" 2>/dev/null || true
-  if [ -d "$kept/$extension" ]; then
-    echo "build_rust.sh: warning: failed to publish $kept/$extension: destination is a non-empty directory" >&2
-    return 0
-  fi
-  pub_tmp="$kept_root/.tmp"
-  if ! err=$(mkdir -p "$pub_tmp" "$kept" 2>&1); then
-    echo "build_rust.sh: warning: failed to publish $kept/$extension: $err" >&2
-    return 0
-  fi
-  # Serialize only temp-lease registration and dead-writer reaping on `$pub_tmp/.lock`; keep the
-  # `.so` stream and atomic rename unlocked so parallel publications never block each other.
-  if ! err=$( (
-    exec 3>"$pub_tmp/.lock" || exit 1
-    flock 3 || exit 1
-    sweep_mirror_tmp_locked "$pub_tmp"
-    part=$(mktemp "$pub_tmp/$key.XXXXXX.part") || exit 1
-    exec 9<>"$part" || { rm -f "$part"; exit 1; }
-    flock -x 9 || { rm -f "$part"; exit 1; }
-    exec 3>&-
-    if (exec 3< "$src" && cat <&3 >&9) && [ -s "$part" ] && chmod 644 "$part" && mv -T "$part" "$kept/$extension"; then
-      exit 0
+stage_highs_from_mirror() {  # unlocked pre-build verification, local repair, mirror pull, and HTTP staging
+  if [ -f "$highs_pin_file" ]; then
+    if [ ! -f "$highs_resolver" ]; then
+      echo "build_rust.sh: missing $highs_resolver" >&2
+      exit 1
     fi
-    rm -f "$part"
+    python3 "$highs_resolver" stage "$highs_pin_file" "$home" "$kept_root" >/dev/null
+  elif [ -f rust/crates/rime-highs/build.rs ]; then
+    echo "build_rust.sh: missing $highs_pin_file" >&2
     exit 1
-  ) 2>&1 ); then
-    echo "build_rust.sh: warning: failed to publish $kept/$extension: ${err:-copy failed}" >&2
+  fi
+}
+
+publish_highs_mirror() {  # unlocked post-build mirror publish/repair from verified `$home/highs`
+  if [ -f "$highs_pin_file" ] && [ -f "$highs_resolver" ]; then
+    python3 "$highs_resolver" publish "$highs_pin_file" "$home" "$kept_root"
   fi
   return 0
 }
@@ -336,6 +327,7 @@ while [ "$pinned" -eq 0 ]; do
       break
     fi
     [ "$rc" -eq 1 ] || exit "$rc"
+    stage_highs_from_mirror
     continue
   fi
 
@@ -369,7 +361,7 @@ while [ "$pinned" -eq 0 ]; do
     set -- build "$@"
     built=$target/release/lib$library.so
   fi
-  (cd "$home/src" && CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" cargo "$@")
+  (cd "$home/src" && DEW_RUST_HOME=$home DEW_HIGHS_LOCAL_ONLY=1 CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" cargo "$@")
 
   # Create and lock the private generation object under `.staged.lock` (metadata-only), stream
   # Cargo's mutable output outside `.staged.lock` while `.build.lock` still protects `$target`, then
@@ -416,4 +408,5 @@ if [ "$installed_from_mirror" -eq 0 ]; then
   else
     reap_mirror_tmp
   fi
+  publish_highs_mirror
 fi
