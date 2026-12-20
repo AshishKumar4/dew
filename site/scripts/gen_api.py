@@ -294,7 +294,8 @@ def fields(cls: griffe.Class) -> list[griffe.Attribute]:
     for name, member in cls.members.items():
         if member.is_alias or not member.is_attribute or name.startswith("_") or name in ("parent", "name"):
             continue
-        if "class-attribute" in member.labels and member.annotation is not None and "ClassVar" not in str(member.annotation):
+        if ("class-attribute" in member.labels and member.annotation is not None
+                and "ClassVar" not in str(member.annotation)):
             found.append(member)
     return found
 
@@ -319,7 +320,8 @@ def parameters(function: griffe.Function) -> list[str]:
         if parameter.default is not None:
             text += f" = {parameter.default}" if parameter.annotation is not None else f"={parameter.default}"
         out.append(text)
-        if kind == "positional-only" and parameter is [p for p in function.parameters if p.kind and p.kind.value == "positional-only"][-1]:
+        pos_only = [p for p in function.parameters if p.kind and p.kind.value == "positional-only"]
+        if kind == "positional-only" and parameter is pos_only[-1]:
             out.append("/")
     return out
 
@@ -495,7 +497,8 @@ def kind_label(obj: griffe.Object) -> str:
     return "attribute"
 
 
-def render_object(entry: Entry, linker: Linker, context: str) -> str:
+def render_object(item: EntryLayout, linker: Linker, context: str) -> str:
+    entry = item.entry
     obj = entry.obj
     own = linker.by_path.get(entry.canonical, "")
     lines = [f"## {entry.name}", ""]
@@ -519,12 +522,10 @@ def render_object(entry: Entry, linker: Linker, context: str) -> str:
                 lines.append(f"<dt><code>{attribute.name}{annotation}</code></dt>")
                 lines.append(f"<dd>\n\n{prose(attribute.docstring.value, linker, context, own)}\n\n</dd>")
             lines += ["</dl>", ""]
-        for name, member in obj.members.items():
-            if not P.method(name) or member.is_alias or not member.is_function:
-                continue
-            lines += [f"### {entry.name}.{name}", "", "```python", function_signature(member), "```", ""]
-            if member.docstring:
-                lines += [prose(member.docstring.value, linker, context, own), ""]
+        for method in item.methods:
+            lines += [f"### {entry.name}.{method.name}", "", "```python", function_signature(method.member), "```", ""]
+            if method.member.docstring:
+                lines += [prose(method.member.docstring.value, linker, context, own), ""]
     return "\n".join(lines)
 
 
@@ -902,39 +903,71 @@ def undocumented(package: griffe.Module, pages: dict[str, Page], home: dict[str,
     return problems
 
 
-def _public_methods(entry: Entry) -> list[str]:
-    """Method names of a class entry that appear in the generated API reference."""
+@dataclass(frozen=True)
+class MethodLayout:
+    name: str
+    member: griffe.Object
+    anchor: str
+
+
+@dataclass(frozen=True)
+class EntryLayout:
+    entry: Entry
+    local: bool
+    anchor: str
+    methods: tuple[MethodLayout, ...]
+
+
+@dataclass(frozen=True)
+class PageLayout:
+    entries: tuple[EntryLayout, ...]
+
+
+def _page_layout(path: str, page: Page, home: dict[str, str]) -> PageLayout:
+    """Single ordered anchor layout for `page`: allocates local heading anchors first (matching rendered
+    Markdown order), then forwarding anchors for re-exported symbols and their public methods, preserving
+    summary order."""
+    anchor = Slugger()
+    laid: list[EntryLayout | None] = [None] * len(page.entries)
+    indexed = [(index, entry, home[entry.canonical] == path) for index, entry in enumerate(page.entries)]
+    for want_local in (True, False):
+        for index, entry, is_local in indexed:
+            if is_local != want_local:
+                continue
+            entry_anchor = anchor(entry.name)
+            methods = tuple(
+                MethodLayout(name, member, anchor(f"{entry.name}.{name}"))
+                for name, member in _public_method_items(entry)
+            )
+            laid[index] = EntryLayout(entry, is_local, entry_anchor, methods)
+    return PageLayout(tuple(item for item in laid if item is not None))
+
+
+def _public_method_items(entry: Entry) -> list[tuple[str, griffe.Object]]:
+    """Public `(name, member)` method pairs of a class entry shown in the generated API reference."""
     if not entry.obj.is_class:
         return []
-    return [name for name, member in entry.obj.members.items()
+    return [(name, member) for name, member in entry.obj.members.items()
             if P.method(name) and not member.is_alias and member.is_function]
 
 
-def _summary_rows(path: str, page: Page, home: dict[str, str], linker: Linker) -> list[str]:
-    """Summary-table rows for `page`, emitting forwarding anchors for re-exported symbols and linking
-    each forwarded method anchor to its canonical method URL so existing deep links keep working."""
-    anchor = Slugger()
-    for entry in page.entries:
-        if home[entry.canonical] == path:
-            anchor(entry.name)
-            for method_name in _public_methods(entry):
-                anchor(f"{entry.name}.{method_name}")
+def _summary_rows(layout: PageLayout, home: dict[str, str], linker: Linker) -> list[str]:
+    """Summary-table rows driven directly by `layout`, emitting resolved forwarding anchors and links."""
     rows = []
-    for entry in page.entries:
+    for item in layout.entries:
+        entry = item.entry
         url = linker.by_path.get(entry.canonical, "")
-        local = home[entry.canonical] == path
         anchors = ""
         method_note = ""
-        if not local:
-            anchors = f'<span id="{anchor(entry.name)}"></span>'
+        if not item.local:
+            anchors = f'<span id="{item.anchor}"></span>'
             forwarded_methods = []
-            for method_name in _public_methods(entry):
-                method_id = anchor(f"{entry.name}.{method_name}")
-                method_url = linker.by_path.get(f"{entry.canonical}.{method_name}", url)
-                forwarded_methods.append(f'<span id="{method_id}"></span>[`{method_name}`]({method_url})')
+            for method in item.methods:
+                method_url = linker.by_path.get(f"{entry.canonical}.{method.name}", url)
+                forwarded_methods.append(f'<span id="{method.anchor}"></span>[`{method.name}`]({method_url})')
             if forwarded_methods:
                 method_note = f" Methods: {', '.join(forwarded_methods)}."
-        note = ("" if local else
+        note = ("" if item.local else
                 f" Documented in [`{home[entry.canonical]}`](/{page_slug(home[entry.canonical])}/).{method_note}")
         rows.append(
             f"| {anchors}[`{entry.name}`]({url}) | "
@@ -943,30 +976,33 @@ def _summary_rows(path: str, page: Page, home: dict[str, str], linker: Linker) -
     return rows
 
 
-def linked(pages: dict[str, Page], home: dict[str, str]) -> Linker:
-    """Every documented name's URL: its page and the anchor of its heading there."""
+def linked(layouts: dict[str, PageLayout]) -> Linker:
+    """Every documented name's URL derived directly from the resolved `PageLayout` anchors."""
     linker = Linker()
     for path in P.pages:
-        linker.add(path, f"/{page_slug(path)}/")
-        # The headings render_object writes, in page order, so the anchors match
-        # even when two names differ only in case, like `Sample` and `sample`.
-        anchor = Slugger()
-        for entry in pages[path].entries:
-            if home[entry.canonical] == path:
-                url = f"/{page_slug(path)}/#{anchor(entry.name)}"
-                linker.add(entry.canonical, url, entry.name)
-                linker.add(f"{path}.{entry.name}", url)
-                for name in _public_methods(entry):
-                    method = f"/{page_slug(path)}/#{anchor(f'{entry.name}.{name}')}"
-                    linker.add(f"{entry.canonical}.{name}", method, f"{entry.name}.{name}")
-                    linker.add(f"{path}.{entry.name}.{name}", method)
+        slug = page_slug(path)
+        linker.add(path, f"/{slug}/")
+        for item in layouts[path].entries:
+            if not item.local:
+                continue
+            entry = item.entry
+            url = f"/{slug}/#{item.anchor}"
+            linker.add(entry.canonical, url, entry.name)
+            linker.add(f"{path}.{entry.name}", url)
+            for method in item.methods:
+                method_url = f"/{slug}/#{method.anchor}"
+                linker.add(f"{entry.canonical}.{method.name}", method_url, f"{entry.name}.{method.name}")
+                linker.add(f"{path}.{entry.name}.{method.name}", method_url)
     return linker
 
 
 def main() -> None:
     global P
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="Check public API coverage without writing generated files.")
+    parser.add_argument(
+        "--check", action="store_true",
+        help="Check public API coverage without writing generated files.",
+    )
     parser.add_argument("--config", type=Path, help="A JSON file of another package's `Package` fields.")
     args = parser.parse_args()
     if args.config:
@@ -974,8 +1010,9 @@ def main() -> None:
     content, generated = P.repo / P.content, P.repo / P.generated
     package = load()
     pages, home = documented(package, P.pages)
+    layouts = {path: _page_layout(path, pages[path], home) for path in P.pages}
 
-    linker = linked(pages, home)
+    linker = linked(layouts)
 
     # Coverage: every module that declares __all__ has a page, and every exported
     # name and every name the docs import is documented.
@@ -1013,12 +1050,12 @@ def main() -> None:
         body = []
         if module.docstring:
             body += [prose(module.docstring.value, linker, path, f"/{page_slug(path)}/"), ""]
-        rows = _summary_rows(path, page, home, linker)
+        rows = _summary_rows(layouts[path], home, linker)
         if rows:
             body += ["| Name | Summary |", "|---|---|", *rows, ""]
-        for entry in page.entries:
-            if home[entry.canonical] == path:
-                body.append(render_object(entry, linker, path))
+        for item in layouts[path].entries:
+            if item.local:
+                body.append(render_object(item, linker, path))
         frontmatter = {
             "title": path,
             "description": summary,

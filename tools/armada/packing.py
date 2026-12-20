@@ -6,7 +6,7 @@ are read through it, so one replaced there is replaced for every caller."""
 import heapq
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -26,16 +26,19 @@ class RecordedPlan(NamedTuple):
     warm_units: dict[str, list[float]]
 
 
-def recorded_plan() -> RecordedPlan:
+def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
     """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units`) and, for
     each file with at least one standing cold entry, its cold-time floor (sum of `max(warm, cold)` unit
     weights) and its warm-basis per-unit weights so setup inferred from prior warm or mixed fleet cuts is
-    measured on each prior row's actual warm/cold basis before adding cold test weights."""
+    measured on each prior row's actual warm/cold basis before adding cold test weights. When `only` is
+    given, unrelated files in the duration record are skipped before reading marks or shared setups."""
     parted, warmed, cold = ci.run_keys.parted_record_with_cold()
     recorded: dict[str, list[float]] = {}
     cold_floors: dict[str, float] = {}
     warm_units: dict[str, list[float]] = {}
     for name, tests in parted.items():
+        if only is not None and name not in only:
+            continue
         if not (own := ci.run_keys.own_tests(name, tests)):
             continue
         nodes = list(own)
@@ -54,30 +57,39 @@ def recorded_tests() -> dict[str, list[float]]:
 
 
 class MeasuredWeight(NamedTuple):
-    """A file's measured fleet duration paired with its winning source table (`'files'` or `'rows'`) and cut."""
+    """A file's measured fleet duration paired with its winning source table (`'files'` or `'rows'`),
+    cut count, heaviest individual shard duration, and optional complete multi-shard row cut."""
 
     seconds: float
     source: str
     cut: int
+    heaviest: float | None = None
+    row_cut: tuple[float, int] | None = None
 
 
 def measured_weights(
     files: list[str], timings: dict, python: str = ci.PYTHONS[0],
+    grouped: Mapping[tuple[str, str], Mapping[int, Mapping[int, float]]] | None = None,
 ) -> dict[str, MeasuredWeight | None]:
-    """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`)
-    and cut count that supplied it: armada's estimate of its whole runs, or its rows' sum at the cut they
-    name where the timings hold none (`measured_cut`: the fleet keeps a plan's rows from run to run, and
-    drops the file timings a run did not itself measure, ledger 5579); None for a file the fleet has not
-    timed whole or at every group of a cut, which the plan estimates (`estimated`)."""
+    """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`),
+    cut count, heaviest observed shard, and any complete multi-shard row cut from one grouped index: armada's
+    estimate of its whole runs, or its rows' sum at the cut they name where the timings hold none
+    (`measured_cut`: the fleet keeps a plan's rows from run to run, and drops the file timings a run did not
+    itself measure, ledger 5579); None for a file the fleet has not timed whole or at every group of a cut,
+    which the plan estimates (`estimated`)."""
     measured: dict[str, MeasuredWeight | None] = {}
     whole_files = timings.get("files", {})
+    by_row = ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
     for name in files:
+        rows = ci.cuts.measured_rows(by_row.get((python, name), {}))
+        row_cut = (sum(rows), len(rows)) if rows is not None and len(rows) > 1 else None
         held = whole_files.get(ci.row(python, name, ""))
         if held is not None:
-            measured[name] = MeasuredWeight(held, "files", 1)
+            measured[name] = MeasuredWeight(held, "files", 1, held, row_cut)
         else:
-            cut = ci.measured_cut(timings, python, name)
-            measured[name] = None if cut is None else MeasuredWeight(cut[0], "rows", cut[1])
+            measured[name] = (
+                None if rows is None else MeasuredWeight(sum(rows), "rows", len(rows), max(rows), row_cut)
+            )
     return measured
 
 
@@ -88,16 +100,18 @@ def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | N
 
 
 def estimated(files: list[str], timings: dict, python: str,
-              recorded: Mapping[str, list[float]]) -> dict[str, "Imputed"]:
+              recorded: Mapping[str, list[float]],
+              grouped: Mapping[tuple[str, str], Mapping[int, Mapping[int, float]]] | None = None,
+              ) -> dict[str, "Imputed"]:
     """For each of `files`, which no run measured whole or at every group of one cut (`weights` gives None),
     an estimate of its seconds under `python`, never taken for a measure: the cut some of whose groups its
     rows in `timings` measured, its other groups imputed (`cuts.imputed_cut`, from its tests' times
     `recorded`), else its tests' times recorded summed. A file of neither is absent, and runs alone."""
-    grouped = ci.grouped_rows(timings.get("rows", {}))
+    by_row = ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
     found = {}
     for name in files:
         tests = recorded.get(name, [])
-        if (cut := ci.cuts.imputed_cut(ci.session, grouped.get((python, name), {}), tests)) is not None:
+        if (cut := ci.cuts.imputed_cut(ci.session, by_row.get((python, name), {}), tests)) is not None:
             found[name] = cut
         elif sum(tests) > 0:
             found[name] = ci.cuts.Imputed(sum(tests), None, 0)
@@ -128,8 +142,8 @@ sources (kernels/), which the environment installs as a built wheel, never as th
 license, an image and thresh's annotations are placed alike: each is the input of the files whose runs read
 it, of none where none does. rust/ is placed by its extension (digests.py's `NATIVE_BUILD`, owned by
 tools/rust_inputs.py): Cargo sources and licenses/highs-LICENSE key rows whose runs read `_rime.abi3.so`
-(`native_build`), while rust/lean/ is placed without re-keying normal CI rows or rebuilding Cargo. A change elsewhere is placed by none,
-and runs the whole suite (`policy`): a workflow change reran every file while no record placed it (5 of 10
+(`native_build`), while rust/lean/ is placed without re-keying normal CI rows or rebuilding Cargo. A change
+elsewhere is placed by none, and runs the whole suite (`policy`): a workflow change reran every file while no
 trains ran with the cache off, 0.75% of rows reused), a change to a kernel package's wrapper ran a train's
 whole suite on both Pythons, and a Rust head ran every train holding one cold."""
 

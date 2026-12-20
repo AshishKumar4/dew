@@ -101,12 +101,13 @@ def measured_cut(groups: Mapping[str, float]) -> tuple[float, int] | None:
 
 class Imputed(NamedTuple):
     """A file's estimated seconds where no run measured every group of one cut of it (`imputed_cut`, ci.py's
-    `estimated`): the cut its estimate is of (None where it is its tests' record alone), and how many of that
-    cut's groups no run measured, each imputed."""
+    `estimated`): the cut its estimate is of (None where it is its tests' record alone), how many of that
+    cut's groups no run measured (each imputed), and the heaviest measured group's seconds if any."""
 
     seconds: float
     cut: int | None
     imputed: int
+    heaviest: float | None = None
 
 
 def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imputed | None:
@@ -132,7 +133,7 @@ def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imp
     middle = statistics.median(held.values())
     missing = [index for index in range(1, count + 1) if index not in held]
     imputed = [recorded[index - 1] * pace if pace is not None else middle for index in missing]
-    return Imputed(sum(held.values()) + sum(imputed), count, len(missing))
+    return Imputed(sum(held.values()) + sum(imputed), count, len(missing), max(held.values()))
 
 
 def weighed(session, tests: list[float], seconds: float, target: float,
