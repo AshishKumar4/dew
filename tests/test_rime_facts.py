@@ -526,11 +526,12 @@ def _assert_selector_layer2_calibration() -> None:
     # Inactive `h100/recurrence` must skip residual feature/quote construction entirely.
     assert not facts.calibration_active(h100, "recurrence")
     inactive_quotes, inactive_cals = 0, 0
+    real_quote_launches = selective.emission.quote_launches
 
-    def _forbid_sel_quote(launches, target):
+    def _forbid_sel_quote(found, target, **kwargs):
         nonlocal inactive_quotes
         inactive_quotes += 1
-        return facts.quote_emitted(launches, target)
+        return real_quote_launches(found, target, **kwargs)
 
     def _forbid_sel_cal(target, family, launches, physics_seconds, **kwargs):
         nonlocal inactive_cals
@@ -538,7 +539,7 @@ def _assert_selector_layer2_calibration() -> None:
         return real_cal(target, family, launches, physics_seconds, **kwargs)
 
     with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
-        mp.setattr(facts, "quote_emitted", _forbid_sel_quote)
+        mp.setattr(selective.emission, "quote_launches", _forbid_sel_quote)
         mp.setattr(facts, "calibrated_seconds", _forbid_sel_cal)
         mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()

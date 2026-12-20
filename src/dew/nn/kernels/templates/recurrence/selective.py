@@ -1927,22 +1927,23 @@ class Selective(base.Template[Tiles]):
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
         held = self._forward_held(ba, tiles.chunk, target)
-
-        def resident(kernel) -> int:
-            planned = emission.resident_of(kernel) if tiles.blocked else held
-            return emission.resident_at(kernel, planned, target)
-
-        launched = self._price_found(found, target, resident)
+        planned = None if tiles.blocked else (lambda _kernel: held)
+        launched = self._price_found(found, target, planned)
         return launched + cost.seconds(self._laid(ba, blocked=tiles.blocked, chunk=tiles.chunk), target)
 
-    def _price_found(self, found, target: targets.GpuTarget, resident: Callable) -> float:
+    def _price_found(
+        self, found, target: targets.GpuTarget, planned: Callable | None = None,
+    ) -> float:
         """Price emitted scan launches, skipping residual feature construction on inactive cells."""
         family_name = self.resolved_calibration_family
         if cost.calibration_active(target, family_name):
-            return emission.quote_launches(found, target, resident=resident).calibrated(target, family_name)
+            return emission.quote_launches(found, target, planned=planned).calibrated(target, family_name)
         return sum(
-            cost.launch_seconds(launch.work, emission.launch_programs(kernel), target,
-                                warps=launch.warps, resident=resident(kernel))
+            cost.launch_seconds(
+                launch.work, emission.launch_programs(kernel), target, warps=launch.warps,
+                resident=emission.resident_at(
+                    kernel, emission.resident_of(kernel) if planned is None else planned(kernel), target),
+            )
             for kernel, launch in found
         )
 
@@ -1985,8 +1986,7 @@ class Selective(base.Template[Tiles]):
                                            *_backward_operands(scan, x.dtype, dt.dtype, b.dtype, c.dtype))
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
-        launched = self._price_found(
-            found, target, lambda kernel: emission.resident_at(kernel, tiles.resident, target))
+        launched = self._price_found(found, target, lambda _kernel: tiles.resident)
         return launched + cost.seconds(self._laid_back(ba, tiles), target)
 
     @staticmethod

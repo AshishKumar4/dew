@@ -2458,15 +2458,12 @@ def launched_kernels(jaxpr: jax_core.Jaxpr) -> list[tuple[jax_core.JaxprEqn, Lau
 
 def emitted_launch(
     kernel: jax_core.JaxprEqn, counted: Launched, target: targets.GpuTarget, *,
-    resident: Callable[[jax_core.JaxprEqn], int] | None = None,
+    planned: Callable[[jax_core.JaxprEqn], int] | None = None,
 ) -> tuple[EmittedLaunch, int | None]:
     """Build the canonical `EmittedLaunch` and its single compiled scheduling bound `held_of`."""
     held = held_of(kernel, target)
-    if resident is not None:
-        eff_resident = resident(kernel)
-    else:
-        planned = resident_of(kernel)
-        eff_resident = planned if held is None else max(1, min(planned, held))
+    wanted = resident_of(kernel) if planned is None else planned(kernel)
+    eff_resident = wanted if held is None else max(1, min(wanted, held))
     return EmittedLaunch(
         name=kernel_names.kernel_of(kernel.params.get("name") or "")[0],
         work=counted.work,
@@ -2479,11 +2476,11 @@ def emitted_launch(
 
 def quote_launches(
     found: Sequence[tuple[jax_core.JaxprEqn, Launched]], target: targets.GpuTarget, *,
-    resident: Callable[[jax_core.JaxprEqn], int] | None = None,
+    planned: Callable[[jax_core.JaxprEqn], int] | None = None,
 ) -> NativeQuote:
     """Price each emitted launch in `found` on `target` once via `facts.quote_emitted`."""
     return quote_emitted(tuple(
-        emitted_launch(kernel, counted, target, resident=resident)[0] for kernel, counted in found
+        emitted_launch(kernel, counted, target, planned=planned)[0] for kernel, counted in found
     ), target)
 
 
