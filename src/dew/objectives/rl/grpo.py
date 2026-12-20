@@ -23,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.artifacts import TokenScores
-from dew.batch import SEGMENTS_FIELD, Variables, loop_passes_given, thaw
+from dew.batch import SEGMENTS_FIELD, Batch, Variables, loop_passes_given, thaw
 from dew.data.prompts import LENGTH_KEY, PROMPT_KEY
 from dew.inputs import Field, InputSpec
 from dew.layout import real_slots
@@ -70,6 +70,7 @@ from .sessions import (
     SUPPORT_COLUMNS_KEY,
     SUPPORT_KEY,
     TEACHER_LOG_PROBS_KEY,
+    centered_heads,
     packed_coordinates,
     routing_of,
 )
@@ -500,6 +501,14 @@ class GRPOObjective(TokenScorer):
         teacher = jnp.asarray(batch[TEACHER_LOG_PROBS_KEY])[:, 1:]
         return self._over_head(variables, terms, oprd_surrogate_loss, logits_oprd_surrogate_loss, targets,
                                support, teacher, ascent)
+
+    def admit(self, batch: Batch) -> None:
+        """`Objective.admit`, and under score centering each trained sampled id's sampler head of some mass
+        (`sessions.centered_heads`): every batch the run trains on, handed to it packed or made by a rollout
+        (row 17793: a batch packed elsewhere reached the loss unadmitted)."""
+        super().admit(batch)
+        if self.score_centering:
+            centered_heads(batch)
 
     def centered_scores(self, variables: Variables, batch, terms: _Terms, effective: jax.Array,
                         keep: jax.Array, importance=None) -> tuple[jax.Array, dict[str, jax.Array]]:
