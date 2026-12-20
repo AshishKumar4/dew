@@ -828,9 +828,58 @@ def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) ->
     assert {row[0] for row in explicit.replace(memory=64 * 10**9).provenance} == {"unknown.metric"}
 
 
-def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:
-    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest, and `GpuTarget`
-    delegates to one Rust owner."""
+def _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods: list[str]) -> None:
+    """Exercise packaged calibrator updates through the normal `code_digest` / `whole_digest` paths
+    using two valid gzipped calibrator payloads: closures reaching `dew._rime.facts` re-key while
+    pure Python closures stay untouched."""
+    import gzip
+    import json
+
+    from dew import _code
+    from dew._rime import facts as rime_facts
+
+    payload_a = gzip.compress(json.dumps(rime_facts.ResidualCalibrator.pure_physics().to_dict()).encode())
+    payload_b = gzip.compress(
+        json.dumps(
+            rime_facts.ResidualCalibrator.fit([("b200", "gemm", 1.0e-4, 1.2e-4)]).to_dict()
+        ).encode()
+    )
+    assert payload_a != payload_b
+
+    def _clear_caches() -> None:
+        _code._contents_at.cache_clear()
+        _code._closure_digest.cache_clear()
+        _code.whole_digest.cache_clear()
+        _code.code_digest.cache_clear()
+
+    real_read = _code._read
+
+    def _digests_for(raw_bundle: bytes) -> tuple[str, str, str, str]:
+        def _fake_read(relative: str) -> bytes:
+            return raw_bundle if relative == _code._CALIBRATOR_RESOURCE else real_read(relative)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_code, "_read", _fake_read)
+            _clear_caches()
+            return (
+                _code.code_digest("dew.nn.kernels.targets"),
+                _code._digest(stored_mods),
+                _code.whole_digest(),
+                _code.code_digest("dew._records"),
+            )
+
+    try:
+        t_a, s_a, w_a, p_a = _digests_for(payload_a)
+        t_b, s_b, w_b, p_b = _digests_for(payload_b)
+        assert t_a != t_b and s_a != s_b and w_a != w_b
+        assert p_a == p_b
+    finally:
+        _clear_caches()
+
+
+def test_rime_source_digest_in_code_digest_and_target_handle_single_owner(monkeypatch) -> None:
+    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest and packaged
+    calibrator bundle digest, and `GpuTarget` delegates to one Rust owner."""
     import _rime
     from dew import _code
     from dew.algebra.stored import DERIVING
@@ -852,6 +901,7 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert _code._digest(stored_mods, rust_digest=alt_digest) != _code._digest(stored_mods)
     assert _code._whole_digest(rust_digest=alt_digest) != _code.whole_digest()
     assert _code._digest(pure_mods, rust_digest=alt_digest) == _code._digest(pure_mods)
+    _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods)
 
     h100 = targets.TARGETS["sm90"]
     handle = h100._rime_handle

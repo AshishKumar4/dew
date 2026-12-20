@@ -438,6 +438,10 @@ pub struct RegressionTree {
 }
 
 impl RegressionTree {
+    pub fn has_split(&self) -> bool {
+        self.nodes.iter().any(|n| n.left != 0)
+    }
+
     pub fn validate(&self, feature_dim: usize) -> Result<(), BoundsError> {
         if self.nodes.is_empty() {
             return Err(BoundsError::InvalidModel(
@@ -526,6 +530,16 @@ pub struct GbdtEnsemble {
     pub min_target: f64,
     pub max_target: f64,
     pub members: Vec<GbdtMember>,
+}
+
+impl GbdtEnsemble {
+    /// Returns whether any tree in the ensemble learned at least one real feature split
+    /// (preventing a splitless constant ensemble from activating Layer 2).
+    pub fn has_learned_splits(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.trees.iter().any(RegressionTree::has_split))
+    }
 }
 
 struct BinnedDataset {
