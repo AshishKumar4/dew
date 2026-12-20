@@ -37,11 +37,11 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Models and interop
 
-- Formats read and written. [871, 2548, 2534, 2535, 13744, 17808]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
 - Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805]
+- Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
@@ -67,7 +67,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17809]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
