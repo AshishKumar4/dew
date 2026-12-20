@@ -1833,32 +1833,16 @@ class StepCompiler[L, E](Ladder[L, E]):
                 self.ahead = None
             return None
         assert isinstance(first, int)
-        scope = contextlib.nullcontext() if on_cpu else handed_ahead(ahead)
-
-        def load_admitted() -> tuple[jax.stages.Compiled, jax.stages.Compiled | None] | None:
-            refusals: list[Exception] = []
-            step_loaded = admitted_or_missed(lambda: ahead.executable.loaded(devices), refusals)
-            if step_loaded is None:
-                return None
-            sampled_ahead = ahead.sampled
-            if not has_sampled or sampled_ahead is None:
-                return step_loaded, None
-            sampled_loaded = admitted_or_missed(lambda: sampled_ahead.executable.loaded(devices), refusals)
-            return None if sampled_loaded is None else (step_loaded, sampled_loaded)
-
-        with scope:
-            loaded_pair, loaded_ok = agreed_values(
-                "pre-trace ahead load", load_admitted, lambda pair: pair is not None)
-        if loaded_pair is None or not all(loaded_ok):
+        loaded_pair = self._load_pretraced_pair(ahead, devices, has_sampled, on_cpu)
+        if loaded_pair is None:
             # Actual communicator/memory load refusal on an admitted artifact: retire it and its links so
             # live planning measures fresh links and never retries the rejected binary (rows 18878, 18907).
             self.ahead = None
             return None
         step_exe, sampled_exe = loaded_pair
-        in_moving = step_exe.in_avals[0][0]
-        in_shardings = step_exe.input_shardings[0][0]
-        valid_types = isinstance(in_moving, TrainState) and isinstance(in_shardings, TrainState)
-        if not all(from_every_process(valid_types)):
+        in_moving, in_shardings = step_exe.in_avals[0][0], step_exe.input_shardings[0][0]
+        if not all(from_every_process(isinstance(in_moving, TrainState)
+                                      and isinstance(in_shardings, TrainState))):
             self.ahead = None
             return None
         assert isinstance(in_moving, TrainState) and isinstance(in_shardings, TrainState)
@@ -1872,10 +1856,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         if callable(unplaced):
             unplaced()
             extra, is_placed = 0, True
-        elif unplaced is None:
-            extra, is_placed = 0, True
         else:
-            extra, is_placed = unplaced, False
+            extra, is_placed = (0, True) if unplaced is None else (unplaced, False)
         room = planned.fits(mesh, candidate.held + extra, candidate.built + extra, placed=is_placed)
         if not room.fit:
             self.ahead = None
@@ -1894,6 +1876,29 @@ class StepCompiler[L, E](Ladder[L, E]):
                 self._keep_plan(batch, rung, first, policy)
                 write_rung()
         return planned, flops, ahead.plan, validation, keep
+
+    @staticmethod
+    def _load_pretraced_pair(
+        ahead: AheadOfTime, devices: list, has_sampled: bool, on_cpu: bool,
+    ) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None] | None:
+        """Deserialize an admitted AOT step (and optional sampled companion) under `agreed_values`."""
+        scope = contextlib.nullcontext() if on_cpu else handed_ahead(ahead)
+
+        def load_admitted() -> tuple[jax.stages.Compiled, jax.stages.Compiled | None] | None:
+            refusals: list[Exception] = []
+            step_loaded = admitted_or_missed(lambda: ahead.executable.loaded(devices), refusals)
+            if step_loaded is None:
+                return None
+            sampled_ahead = ahead.sampled
+            if not has_sampled or sampled_ahead is None:
+                return step_loaded, None
+            sampled_loaded = admitted_or_missed(lambda: sampled_ahead.executable.loaded(devices), refusals)
+            return None if sampled_loaded is None else (step_loaded, sampled_loaded)
+
+        with scope:
+            loaded_pair, loaded_ok = agreed_values(
+                "pre-trace ahead load", load_admitted, lambda pair: pair is not None)
+        return loaded_pair if loaded_pair is not None and all(loaded_ok) else None
 
     def _replayable(self, recorded: JSON, source: str, *, staged: bool) -> JSON:
         """`recorded`, a saved plan (an ahead step's, a checkpoint's), where this run may take it; None, its
