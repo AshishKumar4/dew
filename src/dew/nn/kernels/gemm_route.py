@@ -182,8 +182,7 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 
 
 def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
-                 epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike
-                 ) -> jax.Array | None:
+                 epilogue: Callable | None, epilogue_sides: tuple, *, out_dtype) -> jax.Array | None:
     """`gradient` (a kernel gradient's `gemm._gemm_t`, its other arguments bound) of `lhs`'s rows transposed
     times `rhs`'s through `epilogue`, mapped over each device's cells of the gradient (`sharding.manual_map`)
     where a mesh splits its rows (`lhs`'s columns: a feature split of the rows, an FSDP axis's), its columns
@@ -218,8 +217,7 @@ def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gat
     kept, splits, splitting = found
     with typed_mesh(splitting):
         return _cells_mapped(gradient, operands, (prologue, prologue_arrays, prologue_axes),
-                             (tables, structure), epilogue, epilogue_sides, kept, splits,
-                             out_dtype=out_dtype, precision=precision)
+                             (tables, structure), epilogue, epilogue_sides, kept, splits, out_dtype=out_dtype)
 
 
 def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes: tuple) -> tuple | None:
@@ -278,8 +276,7 @@ def _kept_splits(operands: tuple, prologue_axes: tuple, head: int, epilogue_axes
 
 
 def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: tuple, epilogue,
-                  epilogue_sides, kept: dict, splits: dict, *, out_dtype,
-                  precision: PrecisionLike) -> jax.Array | None:
+                  epilogue_sides, kept: dict, splits: dict, *, out_dtype) -> jax.Array | None:
     """`cells_mapped`'s map over its `splits`' devices' cells on the mesh in context, each operand split along
     its `kept` dimensions: None where their axes are not the mesh's or held manual already, or no cell
     computes the bound epilogue, or a device's columns hold no whole cells of it."""
@@ -304,7 +301,7 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
         # share of it (a prologue scaling by its rows' width, which a share's would halve).
         held, summed = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
                                     jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
-                                    out_dtype=out_dtype, precision=precision)
+                                    out_dtype=out_dtype)
         shards = {name: math.prod(mesh.shape[axis] for axis in mesh_axes(split))
                   for name, split in splits.items()}
         if prologued and not _prologue_follows(held, lhs.shape[-1], shards['rows']):
@@ -373,7 +370,7 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
 
 
 def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable | None,
-                 epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike) -> tuple[Hooks, jnp.dtype]:
+                 epilogue_sides: tuple, *, out_dtype) -> tuple[Hooks, jnp.dtype]:
     """A kernel gradient's hooks and summation dtype before restricting them to a device's cells (its
     `grouped_matmul.tgmm_call`'s bound hooks, `grouped_launch._hooks_stated`: `transposed_hooks`, its
     prologue's ranges the gradient's depth), every operand abstract (its shape and dtype alone: nothing
@@ -390,13 +387,11 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
                                        prologue_axes, epilogue, epilogue_axes, compute)
     summed = _summed_dtype(epilogue, out_dtype, lhs, rhs, epilogue_arrays, epilogue_axes, hooks.ranges)
     tables = None if gather is None else jax.tree.map(abstract, tuple(gather))
-    call = grouped_matmul.tgmm_call(
-        abstract(lhs, compute), abstract(rhs, compute), sizes, sides, tables, out_dtype=out_dtype,
-        hooks=hooks, interpret=False, dense=dense, summed_as=summed,
+    binding = grouped_matmul.MosaicTgmm().bind_hooks(
+        abstract(lhs, compute), abstract(rhs, compute), sizes, sides, tables,
+        out_dtype=jnp.dtype(out_dtype).name, hooks=hooks, interpret=False, dense=dense,
         epilogue_operands=tuple(map(abstract, epilogue_arrays)))
-    case = grouped_matmul.grouped_case(*call, product=declared(
-        compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype)), whole=False)
-    return case.call.bound[grouped_matmul.MosaicTgmm.name][1].arguments['hooks'], summed
+    return binding.arguments['hooks'], summed
 
 
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:

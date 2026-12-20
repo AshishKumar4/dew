@@ -307,6 +307,25 @@ def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
         assert [_route(_dense_case(gpu, forward, (2560, 4096), 12288, jnp.float32, stored=jnp.float32,
                                    groups=groups)) for groups in (1, 8)] == ["xla", "mosaic"], gpu
     _check_narrow_kernel_gradient_pricing()
+    from dew.nn.kernels import gemm, tuning
+
+    def modes(hook):
+        with tuning.seen() as launches:
+            operands = (jax.ShapeDtypeStruct((512, n), jnp.bfloat16) for n in (128, 192))
+            jax.eval_shape(lambda x, dy: gemm.gemm_t(x, dy, None, precision=highest,
+                                                      out_dtype=jnp.float32, epilogue=hook), *operands)
+        return [each.arguments.arguments["exact_sums"] for each in launches
+                if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+
+    def rounded(acc):
+        return acc.astype(jnp.bfloat16)
+
+    def widened(acc):
+        return rounded(acc).astype(jnp.float32)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        assert modes(rounded) == modes(widened) == modes(jax.jit(widened)) == [False]
+        assert modes(lambda acc: acc + widened(acc)) == modes(None) == [True]
 
 
 def _check_narrow_kernel_gradient_pricing() -> None:

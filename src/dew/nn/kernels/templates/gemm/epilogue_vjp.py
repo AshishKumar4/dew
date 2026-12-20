@@ -12,19 +12,38 @@ from dew.nn.programs import called, computed
 def read_rounded_alone(jaxpr, var, width) -> bool:
     """Whether `jaxpr` reads `var` only through conversions to `width` (and calls whose programs do,
     `called`): every value it computes of `var` then a function of that rounding."""
+    return all(dtype == width for dtype in _first_conversions(jaxpr, var))
+
+
+def accumulator_dtype(jaxpr, result):
+    """An accumulator read only through one narrowing is summed for that rounding. A later
+    widening in the hook has the same effect as one made by the output store."""
+    widths = set(_first_conversions(jaxpr, jaxpr.invars[0]))
+    if len(widths) == 1:
+        width = widths.pop()
+        if width is not None and jnp.issubdtype(width, jnp.floating) and dtype_lossless_in(width, result):
+            return width
+    return result
+
+
+def _first_conversions(jaxpr, var):
+    """The dtype each use converts to before reading the value, or None for a full-width read."""
     if var in jaxpr.outvars:
-        return False
+        yield None
+        return
     for eqn in jaxpr.eqns:
         if var not in eqn.invars:
             continue
-        if eqn.primitive is jax.lax.convert_element_type_p and eqn.outvars[0].aval.dtype == width:
+        if eqn.primitive is jax.lax.convert_element_type_p:
+            yield eqn.outvars[0].aval.dtype
             continue
         body = called(eqn)
-        if body is None or not all(read_rounded_alone(body, inner, width)
-                                   for inner, outer in zip(body.invars, eqn.invars, strict=True)
-                                   if outer is var):
-            return False
-    return True
+        if body is None:
+            yield None
+            return
+        for inner, outer in zip(body.invars, eqn.invars, strict=True):
+            if outer is var:
+                yield from _first_conversions(body, inner)
 
 
 def rounding(jaxpr, var):

@@ -835,7 +835,9 @@ def _summed_dtype(epilogue: Callable | None, dtype, lhs, rhs, sides: tuple = (),
     shape = (lhs.shape[1] // parts, rhs.shape[1])
     specs = (jax.ShapeDtypeStruct(hook_sides.gradient_tile(axes, shape), side.dtype)
              for side, axes in zip(sides, axes_of, strict=True))
-    return jax.eval_shape(epilogue, jax.ShapeDtypeStruct(shape, jnp.float32), *specs).dtype
+    graph, result = jax.make_jaxpr(epilogue, return_shape=True)(jax.ShapeDtypeStruct(shape, jnp.float32),
+                                                               *specs)
+    return epilogue_vjp.accumulator_dtype(graph.jaxpr, result.dtype)
 
 
 def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes,
@@ -873,8 +875,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     if (mapped := cells_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
             interpret_on_cpu=interpret_on_cpu), lhs, rhs, group_sizes,
-            (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides, out_dtype=out_dtype,
-            precision=precision)) is not None:
+            (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
+            out_dtype=out_dtype)) is not None:
         return mapped
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
