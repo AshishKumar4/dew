@@ -221,14 +221,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     def forbid_gpu_trace(*args, **kwargs):
         nonlocal gpu_trace_calls
         gpu_trace_calls += 1
-        diff = ({k: (seen_keys[-1].get(k), ahead.pretrace_key.get(k))
-                 for k in set(seen_keys[-1]) | set(ahead.pretrace_key)
-                 if seen_keys[-1].get(k) != ahead.pretrace_key.get(k)}
-                if seen_keys and isinstance(seen_keys[-1], dict) and isinstance(ahead.pretrace_key, dict)
-                else (seen_keys, ahead.pretrace_key))
-        raise AssertionError(
-            f"pre-trace AOT hit must not invoke candidate_for (ahead={live_trainer._compiler.ahead is not None}, diff={diff})"
-        )
+        raise AssertionError("pre-trace AOT hit must not invoke candidate_for")
 
     live_trainer = fine_tune(mesh, dtype="bfloat16", ahead=ahead)
     with (under_numerics(live_trainer.numerics), assumed(ahead.target, portable=False),

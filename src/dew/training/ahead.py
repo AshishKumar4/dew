@@ -606,8 +606,11 @@ class AheadOfTime:
 def autotune_digest(devices: Sequence) -> str:
     """Digest of autotune state affecting compiled executables: `compiling.autotuned(devices)` plus any
     loaded autotune results file or per-fusion autotune cache directory from `XLA_FLAGS` (row 18761)."""
+    tuned = compiling.autotuned(devices)
+    parts: list[object] = [tuned]
+    if not tuned:
+        return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
     flags = os.environ.get("XLA_FLAGS", "")
-    parts: list[object] = [compiling.autotuned(devices)]
     for name, span in _xla_flags.spans(flags):
         if name == "--xla_gpu_load_autotune_results" and "=" in span:
             path = Path(span.split("=", 1)[1].strip("'\""))
