@@ -2050,23 +2050,25 @@ class Objective(ABC, Generic[Loss, Effects]):
         return variables if cls._model_part is None else part(variables, cls._model_part)
 
     def model_variables(self, variables: Variables) -> Variables:
-        """Return the model's own tree out of `variables`, a tree this objective trains.
-
-        That is the tree the model applies with, and another objective over
-        the same model starts from it. It is the whole tree, or the model's
-        part, trained and frozen collections together, of an objective that
-        nests the model beside other networks or frozen ones.
-        """
+        """Return the model's own tree out of `variables` (trained and frozen collections together, or the
+        model's part when the objective nests the model beside other networks)."""
         return self.model_tree(variables)
 
     def check(self, batch: Batch) -> None:
-        """Refuse a host batch this objective cannot train on, as a run holds its batches
-        (docs/design/training.md, the producer's contract): a field its declared inputs name missing or of
-        another per-example shape (`InputSpec.check`), or an id outside the table it indexes
-        (`InputSpec.bounded`). The admission a fit runs on every training batch its loader hands the model as
-        it is (no device step reshaping it), and one a caller may run on a batch of their own."""
+        """Refuse a host batch this objective cannot train on (docs/design/training.md, the producer's
+        contract): a field its declared inputs name missing or of another per-example shape
+        (`InputSpec.check`), or a value it cannot train on (`admit`). A fit's admission of every batch its
+        loader hands the model as it is, and one a caller may run on their own."""
         if self.inputs is not None:
             self.inputs.check(batch)
+        self.admit(batch)
+
+    def admit(self, batch: Batch) -> None:
+        """Refuse a host batch of values this objective cannot train on, which no device step makes: an id
+        outside the table it indexes (`InputSpec.bounded`), and what an objective reads of its own
+        (`GRPOObjective`'s sampler heads). Every batch its learner trains on meets it: a loader's before its
+        phase's device steps (`check` where none reshapes it), a rollout's as made (`rolled_out`)."""
+        if self.inputs is not None:
             self.inputs.bounded(batch)
 
     def bind_widths(self, widths: Mapping[str, object]) -> None:
@@ -2076,14 +2078,8 @@ class Objective(ABC, Generic[Loss, Effects]):
         del widths
 
     def task_settings(self) -> DataclassInstance | None:
-        """Return the task settings a saved step records beside its model, an
-        instance of `settings`, or None when the objective declares no
-        inference contract.
-
-        They are what the objective's task is built with and a loader cannot
-        read off the model: a sampling policy, a token budget, a tokenizer, a
-        process. `inference_record` puts them beside the model's record.
-        """
+        """Return the task settings a saved step records beside its model (`settings`), or None when the
+        objective declares no inference contract (`inference_record` puts them beside the model's record)."""
         return None
 
     def progress(self, step: Step) -> Progress:

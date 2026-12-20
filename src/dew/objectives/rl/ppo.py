@@ -224,6 +224,10 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         """The actor's tokens a row, of the rows the actor and the critic both read."""
         return self.actor.row_tokens(batch)
 
+    def admit(self, batch: Batch) -> None:
+        """The actor's admission (`GRPOObjective.admit`) of the batch its policy and its critic read."""
+        self.actor.admit(batch)
+
     def projected(self, params: Variables, *, updated: bool) -> Variables:
         """The actor's projection of the policy's tree, and the critic's of its own."""
         return projected_parts(params, {"policy": self.actor, "critic": self.critic}, updated=updated)

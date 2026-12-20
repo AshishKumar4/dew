@@ -154,6 +154,7 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
     keeping the rollout's draws off the step's stream; both are checkpointed, so a
     resumed run samples forward.
     """
+    from dew._coordination import agreed
     from dew.distributed.batches import shard_batch
 
     if rollout is None:
@@ -171,6 +172,9 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
         with programs_admitted(mesh, held):
             made = carried(rollout(policy, _unread(batch), key, **further, objective=objective), batch,
                            consumed)
+        # The batch the step trains on, as its objective admits it, a share's refusal every process's
+        # (`Objective.admit`; row 17793: a rollout's batch reached the loss unadmitted).
+        agreed("rollout admission", lambda: objective.admit(made))
         prepared = marked(made)
         # The count the rollout's batch consumes is what it read, as `ConsumedCount`s count it.
         batch = shard_batch(mesh, prepared if CONSUMED_COUNT not in made else {

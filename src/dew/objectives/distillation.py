@@ -300,6 +300,10 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         """The tokens each row of the batch the student reads holds."""
         return self.student.row_tokens(batch)
 
+    def admit(self, batch: Batch) -> None:
+        """Delegate batch value admission to the student objective (`Objective.admit`)."""
+        self.student.admit(batch)
+
     def model_flops(self, model, batch: Batch) -> float:
         """The student's forward, the frozen teacher's and the feature projections' on the batch's real
         tokens; `model` is unread, each component counting its own."""
