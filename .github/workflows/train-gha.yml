@@ -568,6 +568,8 @@ jobs:
       shard_ids: ${{ steps.plan.outputs.shard_ids }}
       expected: ${{ steps.plan.outputs.expected }}
       rust_artifact: ${{ steps.rust.outputs.artifact }}
+      rust_source: ${{ steps.rust.outputs.source }}
+      rust_rejected: ${{ steps.rust.outputs.rejected }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -634,43 +636,77 @@ jobs:
           mkdir -p "$handoff/prebuilt"
           # Verify every restored cache entry against its publisher SHA-256 receipt at trusted
           # ingress before any candidate checkout's build_rust.sh (current or older pin) can read
-          # it. Unreceipted, malformed, symlinked, or byte-mismatched entries are removed so the
-          # builder compiles once; verified entries stay intact and fail directly on loader errors.
+          # it. Unreceipted, malformed, symlinked, or byte-mismatched entries are reported and
+          # removed so the builder compiles once; verified entries stay intact and fail directly on
+          # loader errors without rebuilding.
+          verified=""
+          rejected=""
           if [ -d "$cache_root" ]; then
             for dir in "$cache_root"/*; do
               [ -e "$dir" ] || [ -L "$dir" ] || continue
-              [ "$(basename "$dir")" != ".tmp" ] || continue
-              ok=0
-              if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+              key=$(basename "$dir")
+              [ "$key" != ".tmp" ] || continue
+              reason=""
+              actual=""
+              if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+                reason="not-dir-or-symlink"
+              else
                 entry="$dir/_rime.abi3.so"
                 receipt="$entry.sha256"
-                if [ -f "$entry" ] && [ ! -L "$entry" ] && [ -s "$entry" ] && [ -f "$receipt" ] && [ ! -L "$receipt" ]; then
+                if [ ! -f "$entry" ] || [ -L "$entry" ]; then
+                  reason="missing-or-symlink-entry"
+                elif [ ! -s "$entry" ]; then
+                  reason="empty-entry"
+                elif [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
+                  reason="missing-or-symlink-receipt"
+                else
                   expected=$(tr -d ' \t\r\n' < "$receipt" | tr 'A-F' 'a-f' || true)
                   case "$expected" in
-                    ''|*[!0-9a-f]*) ;;
+                    ''|*[!0-9a-f]*) reason="malformed-receipt" ;;
                     *)
-                      if [ "${#expected}" -eq 64 ] && actual=$(sha256sum "$entry" | awk '{print $1}') && [ "$actual" = "$expected" ]; then
-                        ok=1
+                      if [ "${#expected}" -ne 64 ]; then
+                        reason="malformed-receipt"
+                      elif ! actual=$(sha256sum "$entry" | awk '{print $1}'); then
+                        reason="unreadable-entry"
+                      elif [ "$actual" != "$expected" ]; then
+                        reason="digest-mismatch"
                       fi
                       ;;
                   esac
                 fi
               fi
-              if [ "$ok" -ne 1 ]; then
+              if [ -n "$reason" ]; then
+                echo "shards-plan: rejected cached Rust entry ${key} (${reason})" >&2
+                rejected="${rejected:+${rejected},}${key}:${reason}"
                 rm -rf "$dir"
+              else
+                verified="${verified}${key} ${actual}"$'\n'
               fi
             done
           fi
+          # Persist ingress rejections before the builder runs so shards-finalize's receipt still
+          # reports why a restored entry was purged even if the subsequent build or import fails.
+          echo "rejected=$rejected" >> "$GITHUB_OUTPUT"
           DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
-          [ -s src/_rime.abi3.so ]
           python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("_rime", "src/_rime.abi3.so"); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)'
+          built_sha=$(sha256sum src/_rime.abi3.so | awk '{print $1}')
+          built_prebuilt=$(find "$handoff/prebuilt" -mindepth 2 -maxdepth 2 -type f -name '_rime.abi3.so' | head -n 1 || true)
+          built_key=${built_prebuilt:+$(basename "$(dirname "$built_prebuilt")")}
+          source="rebuilt"
+          if [ -n "$built_key" ] && printf '%s' "$verified" | grep -Fxq "${built_key} ${built_sha}"; then
+            source="cached"
+          fi
+          echo "shards-plan: Rust handoff source=${source} key=${built_key:-legacy} rejected=${rejected:-none}" >&2
           cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
           if [ -z "$(find "$handoff/prebuilt" -type f -name '_rime.abi3.so' -size +0c)" ] && [ -d "$cache_root" ]; then
             mkdir -p "$handoff/kept"
             cp -a "$cache_root/." "$handoff/kept/"
             rm -rf "$handoff/kept/.tmp"
           fi
-          echo "artifact=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "artifact=true"
+            echo "source=$source"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: steps.rust.outputs.artifact == 'true'
         with:
@@ -1087,6 +1123,8 @@ jobs:
           INPUT_BASE: ${{ inputs.base }}
           INPUT_NONCE: ${{ inputs.nonce }}
           EXPECTED_JSON: ${{ needs.shards-plan.outputs.expected }}
+          RUST_SOURCE: ${{ needs.shards-plan.outputs.rust_source }}
+          RUST_REJECTED: ${{ needs.shards-plan.outputs.rust_rejected }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1117,6 +1155,8 @@ jobs:
           else:
             conclusion = "success"
 
+          rust_source = os.environ.get("RUST_SOURCE") or None
+          rust_rejected = [item for item in (os.environ.get("RUST_REJECTED") or "").split(",") if item]
           receipt = {
             "sha": os.environ["INPUT_SHA"],
             "base": os.environ["INPUT_BASE"],
@@ -1125,10 +1165,14 @@ jobs:
             "expected_indices": expected,
             "missing_indices": missing,
             "tasks": tasks,
+            "rust_handoff": {"source": rust_source, "rejected": rust_rejected},
             "conclusion": conclusion,
           }
           (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
-          print(f"shards-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} failed={failed}")
+          print(
+            f"shards-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} "
+            f"failed={failed} rust_source={rust_source} rust_rejected={rust_rejected}"
+          )
           PY
       - uses: actions/upload-artifact@v4
         if: always()

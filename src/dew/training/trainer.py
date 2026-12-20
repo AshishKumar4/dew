@@ -2016,13 +2016,14 @@ class Trainer(Generic[Loss, Effects]):
 
         def prepare(batch: Batch) -> Batch:
             # Every batch as its loader states it, before it is placed (`Produced`), and as its objective
-            # admits it (`Objective.check`), where no device step of its phase (`PhasePasses.steps`)
-            # reshapes it, else its token ids within its model's table (`InputSpec.bounded`): an id past
-            # the table reads no row; its gather fills NaN.
+            # admits it (`Objective.check`), its values alone where a device step of its phase
+            # (`PhasePasses.steps`) reshapes it (`Objective.admit`): an id past the table reads no row; its
+            # gather fills NaN. A rollout's prompts hold their token ids within the table, the batch the
+            # rollout makes of them admitted as the one its step trains on (`rolled_out`).
             if produced is not None:
                 produced.checked(batch)
-            if whole and not phases.steps(batch):
-                objective.check(batch)
+            if whole:
+                (objective.admit if phases.steps(batch) else objective.check)(batch)
             elif inputs is not None:
                 inputs.bounded(batch)
             return counted(batch)

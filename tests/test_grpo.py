@@ -592,13 +592,80 @@ def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     for sessions in ([truncated, headless], [headless], [massless]):
         with pytest.raises(ValueError):
             pack(sessions, 8, rows=2, centered=True)
+    # Empty and all-masked headless packs carry no trained tokens, so public `pack(..., centered=True)` keeps
+    # accepting them (whereas learner admission still requires the head columns the loss reads).
+    truncated_headless = Session("t", "g", 0, 3, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0),),
+                                 Status.TRUNCATED, 1.0)
+    assert HEAD_IDS_KEY not in pack([], 8, rows=2, centered=True)
+    assert HEAD_IDS_KEY not in pack([truncated_headless], 8, rows=1, centered=True)
     completed = Session("t", "g", 0, 0, (call,), Status.COMPLETED, 1.0)
-    np.testing.assert_array_equal(pack([completed], 8, rows=1, centered=True)[HEAD_IDS_KEY],
+    from dew.objectives.rl import pack as exported_pack
+
+    np.testing.assert_array_equal(exported_pack([completed], 8, rows=1, centered=True)[HEAD_IDS_KEY],
                                   packed[HEAD_IDS_KEY])
     for wrong in ({"head_ids": heads[:1], "head_log_probs": logs[:1]},
                   {"head_ids": heads, "head_log_probs": ((-0.25, -1.5, -2.0), logs[1])}):
         with pytest.raises(ValueError):
             Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, **wrong)
+
+
+@pytest.mark.parametrize("ingress", ["handed to it", "made by its rollout"])
+def test_a_run_centering_its_scores_refuses_a_batch_trained_on_ids_of_no_head(ingress):
+    """A GRPO run centering its scores, its batch packed elsewhere and handed to it (`Trainer.fit` over
+    arrays whole) or made by a rollout of its own (any callable, `TrainerAdvanced.rollout`): one whose every
+    trained call recorded its sampler's head (including legitimate `-inf` absence on a nonnegative id) trains,
+    while headless tokens, missing head columns on an empty pack, or mixed finite + NaN/+inf entries on a
+    nonnegative id are refused before placement (`Objective.admit`, `sessions.centered_heads`; rows 17793,
+    17838). `PPOObjective` and `DistillationObjective` delegate admission to their wrapped objective."""
+    import optax
+
+    from dew.objectives.distillation import DistillationObjective
+    from dew.objectives.rl import PPOObjective, ValueHead
+    from dew.objectives.rl.sessions import Call, Session, Status, pack
+    from dew.training import Layout, Trainer
+
+    def session(index: int, **head) -> Session:
+        return Session("t", "g", 0, index, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, **head),),
+                       Status.COMPLETED, 1.0)
+
+    head = {"head_ids": ((3, 5, -1), (7, 2, 1)),
+            "head_log_probs": ((-0.25, -1.5, -np.inf), (-0.5, -1.0, -3.0))}
+
+    def fit_batch(packed):
+        made = None if ingress == "handed to it" else lambda policy, batch, key, *, objective: packed
+        trainer = Trainer(GRPOObjective(TinyHead(vocab_size=16), 7, score_centering=True), optax.sgd(0.1),
+                          key=jax.random.key(0), advanced=TrainerAdvanced(layout=Layout(min_shard=1),
+                                                                          rollout=made))
+        return trainer.fit(packed, steps=1)
+
+    rows = jax.device_count()
+    valid = pack([session(0, **head), session(1, **head)], 8, rows=rows)
+    # Legitimate `-inf` absence on a nonnegative id alongside a finite entry is admitted.
+    with_absent = {**valid, HEAD_LOG_PROBS_KEY: valid[HEAD_LOG_PROBS_KEY].copy()}
+    sampled_pos = np.nonzero(with_absent[RESPONSE_MASK_KEY] != 0)
+    with_absent[HEAD_LOG_PROBS_KEY][sampled_pos[0][0], sampled_pos[1][0], 1] = -np.inf
+    assert int(fit_batch(with_absent).step) == 1
+    with pytest.raises(ValueError):
+        fit_batch(pack([session(0, **head), session(1)], 8, rows=rows))
+    with pytest.raises(ValueError):
+        fit_batch(pack([], 8, rows=rows))
+    for corrupt in (np.nan, np.inf):
+        bad = {**valid, HEAD_LOG_PROBS_KEY: valid[HEAD_LOG_PROBS_KEY].copy()}
+        bad[HEAD_LOG_PROBS_KEY][sampled_pos[0][0], sampled_pos[1][0], 1] = corrupt
+        with pytest.raises(ValueError):
+            fit_batch(bad)
+    valid_pack = pack([session(0, **head)], 8, rows=1)
+    bad_pack = pack([session(0, **head), session(1)], 8, rows=2)
+    ppo = PPOObjective(TinyHead(vocab_size=16), 7, critic=ValueHead(TinyHead(vocab_size=16)),
+                       score_centering=True)
+    distilled = DistillationObjective(
+        student=GRPOObjective(TinyHead(vocab_size=16), 7, score_centering=True),
+        teacher=GRPOObjective(TinyHead(vocab_size=16), 7),
+    )
+    for wrapped in (ppo, distilled):
+        wrapped.check(valid_pack)
+        with pytest.raises(ValueError):
+            wrapped.check(bad_pack)
 
 
 OPRD_GRPO_SEEDS = 16

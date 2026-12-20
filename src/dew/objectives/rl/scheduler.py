@@ -1083,11 +1083,8 @@ class RolloutScheduler:
         whitening = (self._whitening(mesh, mine, None)
                      if self.estimator == "global" and not penalized else None)
         # A share's packing that fails (a support past its capacity) fails every process, not one.
-        # Under score centering every trained sampled id carries its sampler's head (`pack`'s `centered`).
-        centered = grpo is not None and grpo.score_centering
         packed = _within(mesh, "rollout packing",
-                         lambda: self._packed(entries[0], rollouts, whitening=whitening, centered=centered)
-                         if sampling else {})
+                         lambda: self._packed(entries[0], rollouts, whitening=whitening) if sampling else {})
         if mesh is not None:
             packed = first_reader_batch(mesh, agreed_records(packed, self.support_capacity))
         if self.acquisition.rescores and grpo is not None:
@@ -1208,15 +1205,14 @@ class RolloutScheduler:
         return packed if mesh is None else first_reader_batch(mesh, packed)
 
     def _packed(self, entry: _Entry, rollouts: Sequence[Session], *,
-                whitening: tuple[float, float] | None = None, centered: bool = False
-                ) -> dict[str, np.ndarray]:
+                whitening: tuple[float, float] | None = None) -> dict[str, np.ndarray]:
         """The admitted rollouts packed into this call's rows, with the proximal likelihoods the
         calls recorded where the acquisition drew them from the step's variables."""
         packed = pack(rollouts, self.acquisition.width,
                       rows=self.acquisition.rows(len(entry.tasks), self.groups),
                       estimator=self.estimator, truncation=self.truncation, credit=self.credit,
                       support_capacity=self.support_capacity, overlong=self.overlong, whitening=whitening,
-                      share=self.share, centered=centered)
+                      share=self.share)
         if entry.passes is not None:
             # Every row at the count its groups drew at, which its scoring and its step's microbatches read.
             packed[LOOP_PASSES] = np.full(rows_of(packed), entry.passes, np.int32)

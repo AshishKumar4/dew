@@ -225,6 +225,10 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         """The actor's tokens a row, of the rows the actor and the critic both read."""
         return self.actor.row_tokens(batch)
 
+    def admit(self, batch: Batch) -> None:
+        """The actor's admission (`GRPOObjective.admit`) of the batch its policy and its critic read."""
+        self.actor.admit(batch)
+
     def loop_input_shape(self, batch: Batch) -> tuple[int, int] | None:
         """The actor's `[rows, tokens]` per microbatch from packed rollout ids
         (`Objective.loop_input_shape`)."""

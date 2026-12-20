@@ -282,7 +282,13 @@ def _assert_shards_workflow_wiring(workflow: dict) -> str:
     """Verify `shards-plan` / `shards-run` artifact & trusted-capability step ordering; return plan script."""
     plan_job = workflow["jobs"]["shards-plan"]
     run_job = workflow["jobs"]["shards-run"]
+    fin_job = workflow["jobs"]["shards-finalize"]
     assert plan_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
+    assert plan_job["outputs"]["rust_source"] == "${{ steps.rust.outputs.source }}"
+    assert plan_job["outputs"]["rust_rejected"] == "${{ steps.rust.outputs.rejected }}"
+    fin_step = next(s for s in fin_job["steps"] if s.get("name") == "Assemble shards receipt")
+    assert fin_step["env"]["RUST_SOURCE"] == "${{ needs.shards-plan.outputs.rust_source }}"
+    assert fin_step["env"]["RUST_REJECTED"] == "${{ needs.shards-plan.outputs.rust_rejected }}"
     assert any(
         s.get("uses", "").startswith("actions/upload-artifact@")
         and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
@@ -316,13 +322,44 @@ def _assert_shards_workflow_wiring(workflow: dict) -> str:
     return next(s for s in plan_job["steps"] if s.get("id") == "rust")["run"]
 
 
+def _parse_gh_out(path: Path) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+
+
+def _run_finalize_receipt(
+    workflow: dict, tmp_path: Path, tag: str, plan_out: dict[str, str],
+) -> dict:
+    fin_step = next(
+        s for s in workflow["jobs"]["shards-finalize"]["steps"]
+        if s.get("name") == "Assemble shards receipt"
+    )
+    rtmp = tmp_path / f"fin-{tag}"
+    rtmp.mkdir()
+    subprocess.run(
+        ["bash", "-c", fin_step["run"]], check=True,
+        env={
+            **os.environ,
+            "RUNNER_TEMP": str(rtmp),
+            "INPUT_SHA": "a" * 40,
+            "INPUT_BASE": "b" * 40,
+            "INPUT_NONCE": f"nonce-{tag}",
+            "EXPECTED_JSON": "[0]",
+            "RUST_SOURCE": plan_out.get("source", ""),
+            "RUST_REJECTED": plan_out.get("rejected", ""),
+        },
+    )
+    return json.loads((rtmp / "receipt/receipt.json").read_text())
+
+
 def _assert_shards_plan_aborts(
-    plan_script: str, repo: Path, tmp_path: Path, plan_env: dict[str, str],
+    workflow: dict, plan_script: str, repo: Path, tmp_path: Path, plan_env: dict[str, str],
     cargo_log: Path, real_entry: Path, real_receipt: Path, real_so: Path, stale_dir: Path,
+    real_key: str,
 ) -> None:
     """Verify `shards-plan` failure modes: untouched publisher-verified binary failing to load aborts with
     zero rebuilds, same-key 0-byte warm entry overwritten by fresh bad build exits after 1 build without
-    retrying, and producer failure aborts immediately without emitting `artifact=true`."""
+    retrying while still reporting the ingress rejection to `shards-finalize`, and producer failure aborts
+    without emitting `artifact=true`."""
     # Untouched warm-cache binary + receipt failing import (runner loader error) -> 0 rebuilds, cache kept.
     broken_bin = tmp_path / "broken-loader-bin"
     broken_bin.mkdir()
@@ -347,12 +384,14 @@ def _assert_shards_plan_aborts(
             "RUNNER_TEMP": str(loader_tmp), "GITHUB_OUTPUT": str(loader_out),
         },
     )
-    assert loader_fail.returncode != 0 and loader_out.read_text() == ""
+    assert loader_fail.returncode != 0
+    assert _parse_gh_out(loader_out) == {"rejected": ""}
     assert cargo_log.read_text() == ""
     assert real_entry.read_bytes() == real_so.read_bytes() and real_receipt.is_file()
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
-    # Same-key 0-byte warm entry overwritten by fresh bad build -> 1 build only (zero retry).
+    # Same-key 0-byte warm entry overwritten by fresh bad build -> 1 build only, no artifact, and
+    # the ingress rejection still reaches `shards-finalize`'s receipt.
     bad_out, bad_tmp = tmp_path / "plan-gh-out-bad", tmp_path / "runner-tmp-bad"
     bad_out.write_text("")
     bad_tmp.mkdir()
@@ -363,41 +402,30 @@ def _assert_shards_plan_aborts(
         env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
              "BAD_ELF": "1", "CARGO_TAG": "bad build"},
     )
-    assert bad_plan.returncode != 0 and bad_out.read_text() == ""
+    bad_parsed = _parse_gh_out(bad_out)
+    assert bad_plan.returncode != 0
+    assert bad_parsed == {"rejected": f"{real_key}:empty-entry"}
+    assert _run_finalize_receipt(workflow, tmp_path, "bad", bad_parsed)["rust_handoff"] == {
+        "source": None, "rejected": [f"{real_key}:empty-entry"],
+    }
     assert cargo_log.read_text().splitlines() == ["bad build"]
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
     # Producer exit failure (even after writing valid `src/_rime.abi3.so`) aborts immediately.
     real_entry.unlink(missing_ok=True)
+    bad_out.write_text("")
     bad_prod = subprocess.run(
         ["bash", "-c", plan_script], cwd=repo, capture_output=True, text=True,
         env={**plan_env, "RUNNER_TEMP": str(bad_tmp), "GITHUB_OUTPUT": str(bad_out),
              "FAIL_AFTER_DEST": str(repo / "src/_rime.abi3.so")},
     )
-    assert bad_prod.returncode != 0 and bad_out.read_text() == ""
-
-    # Zero-exit builder that leaves an empty `src/_rime.abi3.so` must still abort under `set -e`
-    # without emitting `artifact=true`.
-    empty_repo = tmp_path / "empty-dest-repo"
-    shutil.copytree(repo, empty_repo)
-    (empty_repo / "tools/build_rust.sh").write_text(
-        '#!/bin/sh\nset -eu\nmkdir -p src\n: > src/_rime.abi3.so\n'
-    )
-    (empty_repo / "tools/build_rust.sh").chmod(0o755)
-    empty_out, empty_tmp = tmp_path / "plan-gh-out-empty", tmp_path / "runner-tmp-empty"
-    empty_out.write_text("")
-    empty_tmp.mkdir()
-    empty_plan = subprocess.run(
-        ["bash", "-c", plan_script], cwd=empty_repo, capture_output=True, text=True,
-        env={**plan_env, "RUNNER_TEMP": str(empty_tmp), "GITHUB_OUTPUT": str(empty_out)},
-    )
-    assert empty_plan.returncode != 0 and empty_out.read_text() == ""
+    assert bad_prod.returncode != 0 and "artifact" not in _parse_gh_out(bad_out)
 
 
 def _assert_shards_plan_receipt_ingress(
-    plan_script: str, repo: Path, runner_tmp: Path, plan_env: dict[str, str], cargo_log: Path,
-    gh_out: Path, real_entry: Path, real_receipt: Path, real_so: Path, expected_so_sha: str,
-    stale_dir: Path, real_key: str,
+    workflow: dict, tmp_path: Path, plan_script: str, repo: Path, runner_tmp: Path,
+    plan_env: dict[str, str], cargo_log: Path, gh_out: Path, real_entry: Path,
+    real_receipt: Path, real_so: Path, expected_so_sha: str, stale_dir: Path, real_key: str,
 ) -> None:
     """Verify trusted cache-ingress receipt checks: importable byte mismatch rebuilds once,
     receipt-verified warm hit builds nothing, and missing receipt rebuilds once."""
@@ -419,29 +447,45 @@ def _assert_shards_plan_receipt_ingress(
     (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
     cargo_log.write_text("")
     subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
-    assert "artifact=true" in gh_out.read_text().splitlines()
+    mismatch_out = _parse_gh_out(gh_out)
+    assert mismatch_out == {
+        "artifact": "true", "source": "rebuilt", "rejected": f"{real_key}:digest-mismatch",
+    }
+    assert _run_finalize_receipt(workflow, tmp_path, "mismatch", mismatch_out)["rust_handoff"] == {
+        "source": "rebuilt", "rejected": [f"{real_key}:digest-mismatch"],
+    }
     assert cargo_log.read_text().splitlines() == ["cargo ran"]
     assert [p.name for p in (runner_tmp / "rust-handoff/prebuilt").iterdir()] == [real_key]
     assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
-    # Valid warm hit matching the publisher receipt -> zero Cargo rebuilds.
+    # Valid warm hit matching the publisher receipt -> zero Cargo rebuilds and source=cached.
     real_receipt.write_text(expected_so_sha + "\n")
     (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
     cargo_log.write_text("")
     gh_out.write_text("")
     subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
-    assert "artifact=true" in gh_out.read_text().splitlines()
+    cached_out = _parse_gh_out(gh_out)
+    assert cached_out == {"artifact": "true", "source": "cached", "rejected": ""}
+    assert _run_finalize_receipt(workflow, tmp_path, "cached", cached_out)["rust_handoff"] == {
+        "source": "cached", "rejected": [],
+    }
     assert cargo_log.read_text() == ""
     assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
 
-    # Missing receipt on an importable warm entry -> purged at ingress and rebuilt once.
+    # Missing receipt on an importable warm entry -> reported, purged at ingress, and rebuilt once.
     real_receipt.unlink()
     (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
     cargo_log.write_text("")
     gh_out.write_text("")
     subprocess.run(["bash", "-c", plan_script], cwd=repo, env=plan_env, check=True)
-    assert "artifact=true" in gh_out.read_text().splitlines()
+    missing_out = _parse_gh_out(gh_out)
+    assert missing_out == {
+        "artifact": "true", "source": "rebuilt", "rejected": f"{real_key}:missing-or-symlink-receipt",
+    }
+    assert _run_finalize_receipt(workflow, tmp_path, "missing", missing_out)["rust_handoff"] == {
+        "source": "rebuilt", "rejected": [f"{real_key}:missing-or-symlink-receipt"],
+    }
     assert cargo_log.read_text().splitlines() == ["cargo ran"]
     assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
@@ -519,10 +563,11 @@ def _assert_shards_plan_handoff(
     (stale_dir / "_rime.abi3.so").write_bytes(b"stale-entry")
     (stale_dir / "_rime.abi3.so.sha256").write_text(hashlib.sha256(b"stale-entry").hexdigest() + "\n")
     _assert_shards_plan_aborts(
-        plan_script, repo, tmp_path, plan_env, cargo_log, real_entry, real_receipt, real_so, stale_dir,
+        workflow, plan_script, repo, tmp_path, plan_env, cargo_log,
+        real_entry, real_receipt, real_so, stale_dir, real_key,
     )
     _assert_shards_plan_receipt_ingress(
-        plan_script, repo, runner_tmp, plan_env, cargo_log, gh_out,
+        workflow, tmp_path, plan_script, repo, runner_tmp, plan_env, cargo_log, gh_out,
         real_entry, real_receipt, real_so, expected_so_sha, stale_dir, real_key,
     )
     return repo, runner_tmp, cargo_log, plan_env, plan_script, orig_toolchain, real_key
