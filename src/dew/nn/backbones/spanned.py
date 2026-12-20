@@ -20,7 +20,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Protocol, runtime_checkable
 
 import jax
@@ -294,7 +294,9 @@ def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed,
     reverse = functools.partial(_pulled, replayed, count, moving, pulled, row_groups)
     has_bank = call_operands[5] is not None
     if not pulled and has_bank and (capturing := _SPAN_CAPTURE.get()) is not None:
-        endpoints, sown, saved_steps = scanned(*call_operands, arrays, hoisted, is_vjp=False)
+        w_c, o_c, rngs_c, r_c, stream_c, initial_c, fixed_c, rw_c = call_operands
+        endpoints, sown, saved_steps = scanned(
+            w_c, o_c, rngs_c, r_c, stream_c, initial_c, fixed_c, rw_c, arrays, hoisted, is_vjp=False)
         capturing.append((endpoints, sown, saved_steps))
         return endpoints, sown
     if not pulled and has_bank and (replaying := _SPAN_REPLAY.get()) is not None:
@@ -503,7 +505,7 @@ class _ChunkedStage(Protocol):
     groups: tuple[tuple[int, int], ...]
 
 
-def _chunk_slices(run: nn.Module, weights: dict, others: dict,
+def _chunk_slices(run: nn.Module, weights: Mapping, others: Mapping,
                   chunk: int | None) -> tuple[tuple[int, int], ...] | None:
     """Physical replay slices `((start, stop), ...)` for a singleton-grouped `PipelineStage` when `chunk`
     splits its period into two or more chunks with disjoint `layers_j` variables; None otherwise."""

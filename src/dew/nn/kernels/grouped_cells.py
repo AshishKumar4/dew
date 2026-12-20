@@ -704,6 +704,17 @@ QKV_4B_SHORT = (('chained', 2560, (1024, 1024, 8192)),)
 """Qwen3.5-4B's query, key and value chained input gradient, where its receipt measured the template behind
 XLA at 1 x 2048 (rows 9665, 9768, 10151)."""
 
+ADAPTED_SHIFT_XLA_RECEIPTS: tuple[tuple[str, str], ...] = (
+    ('sm103', "CUPTI on B300: adapted multi-source epilogue shift trails XLA departure formation"),
+)
+
+
+def adapted_shift_prefers_xla(generation_name: str) -> bool:
+    """Whether a measured receipt records XLA departure formation ahead of the fused adapted-shift epilogue
+    on `generation_name`."""
+    return any(gen == generation_name for gen, _ in ADAPTED_SHIFT_XLA_RECEIPTS)
+
+
 TOGETHER = (
     Together('sm90', Made.INPUT_GRADIENT, Timed(frozenset(QKV_4B_SHORT), 2048, 2048), 'apart',
              QKV_CHAINED_TIMED),

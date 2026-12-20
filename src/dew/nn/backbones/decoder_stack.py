@@ -964,9 +964,13 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 # where its sublayers read apart, the stream before it where its mixer differences against it.
                 bank = (PassRead(applied, None if row.mid is None else bank, row.mid, bank.differential)
                         if row.mid is not None or bank.differential else None)
-            banked = {} if bank is None else {'prior_bank': bank}
-            out = layer(carry, train=train, decode=decode, kv_store=written,
-                        per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)
+            if bank is None:
+                out = layer(carry, train=train, decode=decode, kv_store=written,
+                            per_layer_input=per_layer_input, attention_metadata=attention_metadata)
+            else:
+                out = layer(carry, train=train, decode=decode, kv_store=written,
+                            per_layer_input=per_layer_input, attention_metadata=attention_metadata,
+                            prior_bank=bank)
             if applied is not None:
                 out = applied.unshifted(out)
             changes = {} if written is None or store is None else {

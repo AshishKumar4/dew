@@ -482,15 +482,15 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
 
     ids = batch()["text"]
 
+    def _mean_sq(model, v_in, x, params):
+        y = model.apply({**v_in, "params": params}, x, train=True)
+        return jnp.mean(y ** 2), y
+
     @attending("template")
     def run(remat, *, output_gate: bool):
         model = model_for("dense", remat=remat, dropout_rate=0.0, output_gate=output_gate)
         variables = nn.unbox(model.init(jax.random.key(0), ids))
-
-        def loss(params):
-            y = model.apply({**variables, "params": params}, ids, train=True)
-            return jnp.mean(y ** 2), y
-
+        loss = functools.partial(_mean_sq, model, variables, ids)
         traced = jax.make_jaxpr(jax.value_and_grad(loss, has_aux=True))(variables["params"])
         ctx_count = sum(
             eqn.primitive.name == "name" and eqn.params.get("name") == Residual.CONTEXT
@@ -526,12 +526,8 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
             @attending(route_name)
             def _fn(v, x):
                 v_in = jax.tree.map(lambda a: a.astype(jnp.float64), v) if wide else v
-
-                def loss(p):
-                    y = model.apply({**v_in, "params": p}, x, train=True)
-                    return jnp.mean(y ** 2), y
-
-                (val, out), grads = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
+                (val, out), grads = jax.value_and_grad(
+                    functools.partial(_mean_sq, model, v_in, x), has_aux=True)(v_in["params"])
                 return (val, out, *jax.tree.leaves(grads))
 
             return jax.jit(_fn)

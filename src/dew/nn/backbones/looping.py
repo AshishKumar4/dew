@@ -44,6 +44,7 @@ from typing import Any, Literal, NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+from flax.core.scope import PRNGSequenceFilter
 from flax import linen as nn
 from flax.core import lift
 from flax.core.scope import DenyList, intersect_filters, is_filter_empty
@@ -573,8 +574,8 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
     # Construct wide FP32 offset slots once when `raw_in` is compact and `step_gate=False` so all consumers
     # (memory update, `previous_weight`, read sources, and `core_read`) sum cotangents in FP32 before
     # rounding back to BF16 endpoints.
-    use_slots = isinstance(raw_in, SpanOffsets) and not reads.step_gate
-    point_in = raw_in.slots() if use_slots else bank_point(incoming)
+    point_in = (raw_in.slots() if isinstance(raw_in, SpanOffsets) and not reads.step_gate
+                else bank_point(incoming))
     point_sum = sum_slots(point_in) if isinstance(point_in, tuple) else jnp.sum(point_in, axis=0)
     lanes = None
     if isinstance(incoming, MemoryBank):
@@ -2045,11 +2046,13 @@ class _Passes:
         shared = self.shared is not None
         stacked = tuple(collection for collection in mapped if not shared or collection != 'cache')
         broadcast = DenyList(mapped)
+        scope = self.model.scope
         check_constancy = (
             self.model.is_initializing()
-            or not is_filter_empty(intersect_filters(self.model.scope.mutable, broadcast)))
-        if self.pass_rngs is not None and self.model.scope is not None:
-            split_rngs = dict.fromkeys(self.model.scope.rngs, False)
+            or (scope is not None and not is_filter_empty(intersect_filters(scope.mutable, broadcast))))
+        split_rngs: dict[PRNGSequenceFilter, bool]
+        if self.pass_rngs is not None and scope is not None:
+            split_rngs = {name: False for name in scope.rngs}
         else:
             split_rngs = {'params': False, 'dropout': True}
         scan = nn.scan(later, variable_axes={stacked: 0}, variable_carry='cache' if shared else False,

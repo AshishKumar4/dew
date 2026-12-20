@@ -2244,32 +2244,24 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
         v = moved_reads(m_ref.init(jax.random.key(seed + 10), t, train=True), seed + 10)
         return v, t, c
 
-    def _step(model):
+    def _step(model, *, dt=jnp.float32):
         def run(v, t, c):
             def loss(p):
                 y, st = model.apply({**v, "params": p}, t, train=True, mutable=["aux_losses"])
-                aux = sum((jnp.sum(a.astype(jnp.float32)) for a in jax.tree.leaves(st)
-                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
-                return jnp.sum(y.astype(jnp.float32) * c.astype(jnp.float32)) + 0.01 * aux, y
+                aux = sum((jnp.sum(a.astype(dt)) for a in jax.tree.leaves(st)
+                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, dt))
+                return jnp.sum(jnp.asarray(y, dt) * c.astype(dt)) + 0.01 * aux, y
             (_, y), g = jax.value_and_grad(loss, has_aux=True)(v["params"])
             return (y, *jax.tree.leaves(g))
         return jax.jit(run)
 
-    def _truth(v, t, c):
-        def loss(p):
-            y, st = m_f64.apply({**v, "params": p}, t, train=True, mutable=["aux_losses"])
-            aux = sum((jnp.sum(a.astype(jnp.float64)) for a in jax.tree.leaves(st)
-                       if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float64))
-            return jnp.sum(y.astype(jnp.float64) * c.astype(jnp.float64)) + 0.01 * aux, y
-        (_, y), g = jax.value_and_grad(loss, has_aux=True)(v["params"])
-        return (y, *jax.tree.leaves(g))
-
     m_off = CausalTransformer(**base_kw, dtype=jnp.bfloat16,
                               remat=dataclasses.replace(REMAT_POLICIES["minimal_with_context_offload_gate"],
                                                         spanned_local=True, spanned_chunk=2))
+    truth_step = _step(m_f64, dt=jnp.float64)
     for m_chk, lbl in ((m_c2, "spanned_chunk=2 bf16"), (m_c3, "spanned_chunk=3 bf16"),
                        (m_off, "spanned_chunk=2 offload bf16")):
-        assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=jax.jit(_truth))
+        assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step)
 
 
 def test_span_offsets_shared_slots_cancelling_cotangents():
