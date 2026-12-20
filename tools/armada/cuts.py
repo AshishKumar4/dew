@@ -16,6 +16,12 @@ CUT = re.compile(r"(\d+)/(\d+)")
 variant's is none (`measured_cut`)."""
 
 
+def _keep_limit(session, target: float) -> float:
+    """Heaviest group weight a retained cut may hold: within `KEPT` of `target`, never past the wall
+    budget (`WALL_CAP * WALL_FILL`)."""
+    return min(session.KEPT * target, session.WALL_CAP * session.WALL_FILL)
+
+
 def split(session, tests: list[float], seconds: float, target: float, cut: int = 1) -> list[float]:
     """The weights of the groups a file that took `seconds` as `cut` groups runs as. Of those
     seconds, what its recorded `tests`' times leave is what each group paid besides its tests (its
@@ -46,7 +52,7 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
                 for run in session.groups(tests, needed) if run]
     setup = max(seconds - sum(tests), 0.0) / cut
     heaviest = max(sum(tests[run.start:run.stop]) for run in session.groups(tests, cut)) if cut > 1 else None
-    if heaviest is not None and heaviest + setup <= session.KEPT * target:
+    if heaviest is not None and heaviest + setup <= _keep_limit(session, target):
         count = cut
     else:
         room = max(target - setup, target / 2)
@@ -190,4 +196,4 @@ def stale(session, own: dict[str, float], observed: dict[str, float], seconds: f
         count = len(split(session, weights, seconds, target, cut))
         return max(sum(ran[run.start:run.stop]) + setup for run in session.groups(weights, count) if run)
 
-    return heaviest(recorded) > session.KEPT * target and heaviest(ran) < heaviest(recorded)
+    return heaviest(recorded) > _keep_limit(session, target) and heaviest(ran) < heaviest(recorded)

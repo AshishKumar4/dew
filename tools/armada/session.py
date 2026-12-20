@@ -75,24 +75,24 @@ def cost(held: Entry) -> float:
     return warm if cold is None else max(warm, cold)
 
 
-def costs_and_cold(path: Path) -> tuple[dict[str, float], frozenset[str]]:
-    """The durations record at `path` (`DURATIONS`, or a GPU tier's own): each test's cost (`cost`) and the
-    node ids whose entry carries a recorded cold time."""
-    if not path.is_file():
-        return {}, frozenset()
-    timed: dict[str, float] = {}
-    cold: set[str] = set()
-    for node, held in json.loads(path.read_text()).items():
-        warm, cold_s = warm_cold(held)
-        timed[node] = warm if cold_s is None else max(warm, cold_s)
-        if cold_s is not None:
-            cold.add(node)
-    return timed, frozenset(cold)
+def _raw_durations(path: Path) -> dict[str, Entry]:
+    """The decoded durations JSON at `path`, or empty when absent."""
+    return json.loads(path.read_text()) if path.is_file() else {}
 
 
 def costs(path: Path) -> dict[str, float]:
     """The durations record at `path` (`DURATIONS`, or a GPU tier's own), each test's cost (`cost`)."""
-    return costs_and_cold(path)[0]
+    return {node: cost(held) for node, held in _raw_durations(path).items()}
+
+
+def costs_and_cold(path: Path) -> tuple[dict[str, float], frozenset[str]]:
+    """The durations record at `path` (`DURATIONS`, or a GPU tier's own): each test's cost (`cost`) and the
+    node ids whose entry carries a recorded cold time."""
+    raw = _raw_durations(path)
+    return (
+        {node: cost(held) for node, held in raw.items()},
+        frozenset(node for node, held in raw.items() if warm_cold(held)[1] is not None),
+    )
 DEADLINE = 1680.0
 """Seconds a task's tests run before they are interrupted and the files they hold are red: below armada's own
 task timeout (.armada.json's), so the verdict is written."""

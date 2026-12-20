@@ -397,6 +397,21 @@ def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(
         (f"{group}/3", 120.0) for group in range(1, 4)
     ]
 
+    # Even at the 675 s wall budget (where KEPT * target = 1,012.5 s > 900 s WALL_CAP), an old 2-group warm
+    # cut whose cold groups would weigh 960 s each must recut within the wall budget.
+    written(tmp_path, {
+        "test_wide_cold.py": "".join(f"def test_{index}():\n    pass\n" for index in range(24)),
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
+        {f"tests/test_wide_cold.py::test_{index}": [10.0, 80.0, 0] for index in range(24)}))
+    wide_cut = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {"rows": {"3.12:tests/test_wide_cold.py#1/2": 120.0,
+                                          "3.12:tests/test_wide_cold.py#2/2": 120.0}})
+        if e["python"] == "3.12" and e["tests"] == "tests/test_wide_cold.py"
+    ]
+    assert wide_cut == [(f"{group}/3", 640.0) for group in range(1, 4)]
+
 
 def test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates(ci):
     """Units are priced at the slower of their span's rate, one run's, and the site's (`Cost.unit_at`): a cut
