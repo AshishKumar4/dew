@@ -412,6 +412,11 @@ def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(
     ]
     assert wide_cut == [(f"{group}/3", 640.0) for group in range(1, 4)]
 
+    # Replacement cuts must also respect WALL_CAP when setup is high: 650 s setup + 8 x 80 s tests at
+    # target=675 s recuts into 3 groups (<= 890 s) instead of emitting two 970 s groups via target/2.
+    setup_heavy = ci.cuts.split(ci.session, [80.0] * 8, 640.0 + 2 * 650.0, 675.0, cut=2)
+    assert len(setup_heavy) == 3 and max(setup_heavy) <= ci.session.WALL_CAP
+
 
 def test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates(ci):
     """Units are priced at the slower of their span's rate, one run's, and the site's (`Cost.unit_at`): a cut
