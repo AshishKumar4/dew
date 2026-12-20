@@ -198,8 +198,8 @@ class PassReports:
     """What a validation scored of each pass of a looped model, its passes in order, beside the run's own
     report of its last pass (`Objective._validation_scores`, `Objective.evaluate`): each pass's loss
     statistics, the run's loss had it weighed that pass alone (None where no loss was asked), and the
-    artifacts its metrics read. A validation that scores metrics reports each of them, and of each pass
-    under `<split>/pass_<k>/` beside the loss of each pass where it scores the loss
-    (`dew.training.evaluation`); one of the loss alone reports the run's."""
+    artifacts its metrics read. `depths` names each reported pass count explicitly when non-contiguous
+    (e.g. `(1, 2, 4, 8)`), defaulting to `1..len(passes)`."""
 
     passes: tuple[tuple[Ratio | Weighted | None, Artifacts], ...]
+    depths: tuple[int, ...] | None = struct.field(pytree_node=False, default=None)

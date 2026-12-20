@@ -109,17 +109,43 @@ def _leaf_map(index: Index, start: int, claimed: set[int], lowered: Collection) 
                     or any(reader not in found for reader in index.readers.get(var, ())))
     if (len(places) < 2 or not outputs or not any(shape_of(var) for var in inputs)
             or any(is_bits(var) for var in (*inputs, *outputs) if shape_of(var))
-            or any(_barred(producer(var)) for var in inputs if shape_of(var))):
+            or any(_barred(var, producer) for var in inputs if shape_of(var))):
         return None
     key = (_alike(equations, inputs, outputs),
            tuple((bool(shape_of(var)), str(forms.aval(var).dtype)) for var in inputs))
     return _LeafMap(places, inputs, outputs, key)
 
 
-def _barred(equation: jcore.JaxprEqn | None) -> bool:
-    """Whether `equation` is an optimization barrier (`jax.lax.optimization_barrier`), whose results are its
-    operands' buffers where it pins them."""
-    return equation is not None and equation.primitive is jax.lax.optimization_barrier_p
+def _barred(var: jcore.Var, producer: Callable[[jcore.Var], jcore.JaxprEqn | None]) -> bool:
+    """Whether `var` comes from an optimization barrier (`jax.lax.optimization_barrier`), or from an inlined
+    call (`programs.called`, including `marked_call_p` such as `copies.compute_read`'s transpose) whose
+    matching output traces back through widening/reshape to a barrier, without barring unrelated outputs."""
+    from dew.nn import programs
+
+    equation = producer(var)
+    if equation is None:
+        return False
+    if equation.primitive is jax.lax.optimization_barrier_p:
+        return True
+    if (body := programs.called(equation)) is None:
+        return False
+    within = {out: inner for inner in body.eqns for out in inner.outvars}
+    target = body.outvars[equation.outvars.index(var)]
+    seen: set[jcore.Var] = set()
+    while isinstance(target, jcore.Var) and target not in seen:
+        seen.add(target)
+        inner = within.get(target)
+        if inner is None:
+            return False
+        if inner.primitive is jax.lax.optimization_barrier_p:
+            return True
+        if programs.called(inner) is not None:
+            return _barred(target, within.get)
+        if inner.primitive in (jax.lax.convert_element_type_p, jax.lax.reshape_p):
+            target = inner.invars[0]
+        else:
+            return False
+    return False
 
 
 def _member(equation: jcore.JaxprEqn, shape: tuple[int, ...], lowered: Collection,

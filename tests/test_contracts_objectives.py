@@ -134,6 +134,7 @@ def test_the_supported_likelihoods_hold_every_order():
                  marks=pytest.mark.check1_shards(seeds=512, per_task=256)),
     pytest.param("normal", "fused apart", id="normal-fused-apart",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=256)),
+    pytest.param("normal", "distillation", id="normal-distillation"),
     pytest.param("near the largest", "whole", id="near the largest-whole"),
     pytest.param("near the largest", "tiled", id="near the largest-tiled"),
     pytest.param("near the largest", "fused", id="near the largest-fused"),
@@ -162,6 +163,14 @@ def test_the_lm_heads_hold_every_order_of_their_gradient(head, edge, request):
 
     def heads(hidden, table):
         head_table = OutputTable(table, vocab_major=True, precision=jax.lax.Precision.HIGHEST)
+        if head == "distillation":
+            ref_h = jnp.sin(jnp.arange(hidden.size, dtype=hidden.dtype)).reshape(hidden.shape) * 0.5
+            ref_w = jnp.cos(jnp.arange(table.size, dtype=table.dtype)).reshape(table.shape) * 0.5
+            ref_table = OutputTable(ref_w, vocab_major=True, precision=jax.lax.Precision.HIGHEST)
+            (losses, _, log_z), distilled = chunked.head_distillation(
+                hidden, head_table, targets, weights, ref_h, ref_table,
+                jnp.ones(targets.shape, bool), 1.0, tile=(4, 4), predict=False, gate="entropy_top20")
+            return jnp.stack([losses, log_z, distilled.divergence])
         if head.startswith("fused"):
             total, (_, _, log_z) = chunked.fused_head_loss(
                 hidden, head_table, targets, shared, z_loss=z_loss, z_weights=weights if apart else None,
@@ -176,6 +185,14 @@ def test_the_lm_heads_hold_every_order_of_their_gradient(head, edge, request):
         scored = jax.nn.log_softmax(logits, axis=-1)
         losses = -jnp.take_along_axis(scored, targets[..., None], axis=-1)[..., 0]
         log_z = jax.nn.logsumexp(logits, axis=-1)
+        if head == "distillation":
+            from dew.nn import categorical
+
+            ref_h = jnp.sin(jnp.arange(hidden.size, dtype=hidden.dtype)).reshape(hidden.shape) * 0.5
+            ref_w = jnp.cos(jnp.arange(table.size, dtype=table.dtype)).reshape(table.shape) * 0.5
+            ref_logits = jnp.einsum("btf,vf->btv", ref_h, ref_w, precision=jax.lax.Precision.HIGHEST)
+            kl = categorical.kl_divergence(logits, ref_logits)
+            return jnp.stack([losses, log_z, kl])
         if head.startswith("fused"):
             total = jnp.sum(losses * shared) + z_loss * jnp.sum(jnp.square(log_z) * weights)
             return jnp.concatenate([total[None], log_z.ravel()])

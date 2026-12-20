@@ -50,6 +50,7 @@ from dew.batch import (
     COORDINATES_FIELD,
     DOCUMENTS_FIELD,
     FROZEN,
+    LOOP_PASSES,
     TEXT_KEY,
     VALID_ROWS,
     Batch,
@@ -1731,8 +1732,8 @@ class LMObjective(TokenScorer):
     takes no `samples`, refuses `policy` and records no task.
     """
 
-    resumable: ClassVar[tuple[str, ...]] = ("token_accuracy",)
-    """Whether it reports its token accuracy, which no loss reads."""
+    resumable: ClassVar[tuple[str, ...]] = ("token_accuracy", "val_passes", "val_primary_pass")
+    """Validation-only and reporting settings that no training step reads."""
 
     untraced: ClassVar[Mapping[str, str]] = {
         "phase": "the parameters its draw freezes (`_phase_filter`), a function of its indexer, its model "
@@ -1795,6 +1796,8 @@ class LMObjective(TokenScorer):
         adaptation: ChunkAdaptation | None = None,
         refinement: RefinementLoss | None = None,
         token_weights: ProbabilityWeights | None = None,
+        val_passes: Sequence[int] = (),
+        val_primary_pass: int | None = None,
     ):
         """Build the objective; the class docstring describes each argument."""
         super().__init__(model, seq_len, head_chunks=head_chunks, head_tile=head_tile, samples=samples,
@@ -1847,6 +1850,25 @@ class LMObjective(TokenScorer):
         self.z_loss = z_loss
         self.token_weights = token_weights
         self.indexer = indexer
+        self.val_passes = tuple(val_passes)
+        self.val_primary_pass = val_primary_pass
+        if self.val_passes or self.val_primary_pass is not None:
+            loop = self.model.loop if isinstance(self.model, Looped) else None
+            if loop is None:
+                raise ValueError("val_passes and val_primary_pass require a looped model")
+            if self.val_passes and (
+                len(set(self.val_passes)) != len(self.val_passes)
+                or any(isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= loop.steps
+                       for k in self.val_passes)
+            ):
+                raise ValueError(
+                    f"val_passes must be unique ints in [1, {loop.steps}], got {self.val_passes}")
+            if self.val_primary_pass is not None and (
+                isinstance(self.val_primary_pass, bool) or not isinstance(self.val_primary_pass, int)
+                or not 1 <= self.val_primary_pass <= loop.steps
+            ):
+                raise ValueError(
+                    f"val_primary_pass must be an int in [1, {loop.steps}], got {self.val_primary_pass}")
         self.phase = _phase_filter(self.model, indexer, {
             "balance": balance, "mtp_weight": mtp_weight, "loss_role": loss_role,
             "z_loss": z_loss or None, "exit_entropy": exit_entropy, "pass_weights": pass_weights,
@@ -2288,12 +2310,50 @@ class LMObjective(TokenScorer):
         prepared = {TEXT_KEY: self._text(batch), ROLES_KEY: self._batch_roles(batch)}
         return super().evaluate(params, prepared, step)
 
+    def _primary_val_depth(self) -> int | None:
+        if self.val_primary_pass is not None:
+            return self.val_primary_pass
+        return self.val_passes[-1] if self.val_passes else None
+
+    def _with_primary_pass(self, batch: Batch) -> Batch:
+        primary = self._primary_val_depth()
+        if primary is not None and LOOP_PASSES not in batch:
+            return {**batch, LOOP_PASSES: jnp.asarray(primary, jnp.int32)}
+        return batch
+
+    def _map_val_passes(self, score_depth):
+        depths = self.val_passes
+        primary = self._primary_val_depth()
+        scored_depths = depths if primary is None or primary in depths else (*depths, primary)
+        stacked = jax.lax.map(score_depth, jnp.asarray(scored_depths, jnp.int32))
+        by_depth = {
+            depth: jax.tree.map(lambda leaf, slot=slot: leaf[slot], stacked)
+            for slot, depth in enumerate(scored_depths)
+        }
+        return by_depth[depths[-1] if primary is None else primary], by_depth, depths
+
+    def validation_loss(self, variables: Variables, batch: Batch, step: Step):
+        return super().validation_loss(variables, self._with_primary_pass(batch), step)
+
     def _evaluation_scores(self, params, batch, step) -> TokenScores | tuple[TokenScores, PassReports]:
         """The batch's token scores, each pass's beside them where the loss weighs a looped decoder's
-        passes (`_reported`), no loss asked: a validation of metrics alone reports each pass's."""
+        passes (`_reported`) or `val_passes` names explicit evaluation depths."""
+        if self.val_passes:
+            def score_depth(depth: jax.Array) -> TokenScores:
+                sc = self.token_scores(params, batch[TEXT_KEY], roles=self._batch_roles(batch), predict=True,
+                                       loop_passes=depth)
+                assert sc.correct is not None
+                return TokenScores(sc.losses, sc.weights, sc.correct)
+
+            main, by_depth, depths = self._map_val_passes(score_depth)
+            return main, PassReports(tuple((None, by_depth[depth]) for depth in depths), depths=depths)
+        primary = self._primary_val_depth()
+        depth_arg = (None if primary is None else jnp.asarray(primary, jnp.int32))
+        if LOOP_PASSES in batch:
+            depth_arg = batch[LOOP_PASSES]
         weighed = self.pass_weights is not None and self._reads_exits(self.model)
         scores = self.token_scores(params, batch[TEXT_KEY], roles=batch[ROLES_KEY], predict=True,
-                                   exits=weighed)
+                                   exits=weighed, loop_passes=depth_arg)
         return self._reported(scores, batch, losses=False)
 
     def _reported(self, scores, batch, *, losses: bool) -> TokenScores | tuple[TokenScores, PassReports]:
@@ -2321,16 +2381,26 @@ class LMObjective(TokenScorer):
             Ratio | RoutedStatistics, TokenScores | tuple[TokenScores, PassReports]]:
         """The validation loss and the batch's scores, from one scoring of it:
         the loss's, or in the warm-up, whose loss is the indexer's KL alone
-        (`_warmup_loss`), the tokens' with the KL the trunk sows. Where the loss weighs a looped decoder's
-        passes (`pass_weights`), each pass's scores beside them (`PassReports`): its cross entropy over the
-        counted targets, as `ce` is the last pass's, and its tokens' scores."""
+        (`_warmup_loss`), the tokens' with the KL the trunk sows. Where `val_passes` names explicit depths
+        (e.g. `(1, 2, 4, 8)`), scores each depth once via a single compiled `lax.map` over `LOOP_PASSES` and
+        labels each pass explicitly in `PassReports.depths`."""
         if self._warmup:
             prepared = self._text(batch)
             scores = self.token_scores(params, prepared, roles=self._batch_roles(batch), indexer=True,
                                        predict=True)
             statistics, _ = self._warmup_statistics(scores.indexer, prepared, batch)
-        else:
-            statistics, _, scores, _ = self._scored_loss(params, batch, step, train=False, predict=True)
+            return statistics, self._reported(scores, batch, losses=True)
+        if self.val_passes:
+            def score_depth(depth: jax.Array):
+                stats, _, sc, _ = self._scored_loss(params, {**batch, LOOP_PASSES: depth}, step,
+                                                    train=False, predict=True)
+                assert sc.correct is not None
+                return stats, TokenScores(sc.losses, sc.weights, sc.correct)
+
+            (main_stats, main_scores), by_depth, depths = self._map_val_passes(score_depth)
+            return main_stats, (main_scores, PassReports(tuple(by_depth[d] for d in depths), depths=depths))
+        statistics, _, scores, _ = self._scored_loss(params, self._with_primary_pass(batch), step,
+                                                     train=False, predict=True)
         return statistics, self._reported(scores, batch, losses=True)
 
 

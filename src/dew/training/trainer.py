@@ -2353,7 +2353,8 @@ class Trainer(Generic[Loss, Effects]):
     def _evaluator(self) -> Evaluator:
         """The run's evaluations (`Evaluator`), over what this trainer states of them."""
         return Evaluator(self.objective, self.layout, self.device_mesh, self.state_mesh, self.microbatches,
-                         self.accumulation, self._display, self.tracker, self.checkpoints is not None,
+                         self.accumulation, self._display, self.tracker,
+                         self.checkpoints is not None and self.checkpoints.keep.ranked,
                          self._shape.microbatch, self.survives)
 
     def _consumed(self, *intervals: Interval) -> int | None:
@@ -2392,7 +2393,8 @@ class Trainer(Generic[Loss, Effects]):
             if loss and not episodic(suite.data) and all(metric.name != 'loss' for metric in suite.metrics):
                 self.objective._check_validation_loss()
             if (stop is None or not isinstance(stop.metric, TrainingScalar)) and suite.every:
-                read = self.objective.defines_validation_loss or self.checkpoints is not None or loss
+                read = (self.objective.defines_validation_loss or loss
+                        or (self.checkpoints is not None and self.checkpoints.keep.ranked))
                 validation_read(name, suite, read=read, previewed=previewed)
         if self.device_mesh.shape.get(STAGE_AXIS, 1) > 1 and self.rollout is None:
             check_batch(dataset.batch, self.device_mesh, self.microbatches)

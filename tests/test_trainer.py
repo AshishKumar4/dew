@@ -957,3 +957,34 @@ class PoisonedThird(Counting):
         if batch["index"][0] == 2:
             batch = {**batch, "x": np.full_like(batch["x"], np.nan)}
         return batch
+
+
+def test_keep_unranked_and_checkpoint_linked_eval(tmp_path):
+    """`Keep(latest=1, ranked=False)` drops implicit/historical best retention and `eval_every='checkpoint'`
+    evaluates strictly on the agreed checkpoint cadence (plus final)."""
+    from recording import RecordingTracker
+
+    from dew.checkpoints import Keep
+    from dew.training.selection import Best
+
+    with pytest.raises(ValueError):
+        make_trainer(tmp_path / "bad", keep=Keep(latest=1, ranked=False)).fit(
+            dataset(val=val_batches(3)), steps=4, log_every=2, eval_every="checkpoint", checkpoint_every=2,
+            best=Best("val/loss"))
+
+    # Phase 1: train 4 steps with default ranked retention so an earlier step is ranked best.
+    t1 = make_trainer(tmp_path, keep=Keep(latest=2, ranked=True))
+    t1.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=2, checkpoint_every=2)
+    t1.checkpoints.close()
+
+    # Phase 2: resume 4 -> 7 with Keep(latest=1, ranked=False), eval_every='checkpoint', checkpoint_every=2.
+    # Validation fires at mid-run checkpoint step 6 AND final step 7 (never step 5), and only step 7 stays.
+    tracker = RecordingTracker()
+    t2 = make_trainer(tmp_path, keep=Keep(latest=1, ranked=False), tracker=tracker)
+    t2.fit(dataset(val=val_batches(3)), steps=7, log_every=1, eval_every="checkpoint", checkpoint_every=2)
+    kept = t2.checkpoints.committed()
+    lat = t2.checkpoints.latest
+    t2.checkpoints.close()
+    eval_steps = [step for step, scalars in tracker.scalars if any(k.startswith("val/") for k in scalars)]
+    assert eval_steps == [6, 7], eval_steps
+    assert lat == 7 and kept == [7], (lat, kept)
