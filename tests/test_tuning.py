@@ -1628,13 +1628,13 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.templates import attention_algebra, merged
 
-    gh200 = generation.gpu_target("NVIDIA GH200 480GB")
-    gh200_dev = compile_only_gpus("sm90", 1)[0]
-    gh200_sh = jax.sharding.NamedSharding(
-        jax.sharding.Mesh(np.asarray([gh200_dev]), ("x",)), jax.sharding.PartitionSpec())
-    x_s = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16, sharding=gh200_sh)
-    scale_s = jax.ShapeDtypeStruct((2048,), jnp.bfloat16, sharding=gh200_sh)
-    with generation.assumed(gh200):
+    b200 = generation.gpu_target("NVIDIA B200")
+    b200_dev = compile_only_gpus("sm100", 1)[0]
+    b200_sh = jax.sharding.NamedSharding(
+        jax.sharding.Mesh(np.asarray([b200_dev]), ("x",)), jax.sharding.PartitionSpec())
+    x_s = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16, sharding=b200_sh)
+    scale_s = jax.ShapeDtypeStruct((2048,), jnp.bfloat16, sharding=b200_sh)
+    with generation.assumed(b200):
         with tuning.seen() as seen_rows:
             jax.eval_shape(
                 lambda x, s: norm_swiglu.rms_norm(
@@ -1651,11 +1651,11 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
         rows_timed = tuning_run._timed(rows_op, rows_fill, rows_ba.heuristics_config, None)
         p_rows = tuning_run._priced(rows_timed, rows_specs)
     assert p_rows is not None and p_rows.features is not None
-    rows_est = tuning_run._estimate_priced(shipped, p_rows, "gh200", rows_op.resolved_calibration_family)
+    rows_est = tuning_run._estimate_priced(shipped, p_rows, "b200", rows_op.resolved_calibration_family)
     assert rows_est.mu_seconds > 0.0 and rows_est.mu_seconds != p_rows.seconds
     m_spec = attention_algebra.finished_form(
         attention_algebra.Forward("full", 128, ids=False, scale=1.0))
     m_launch = merged.merge_launch(
         m_spec, jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32),
         jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32), queries=4, width=128)
-    assert (merged.priced_launch(m_launch, gh200) or 0.0) > 0.0
+    assert (merged.priced_launch(m_launch, b200) or 0.0) > 0.0
