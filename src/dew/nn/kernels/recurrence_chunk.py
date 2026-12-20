@@ -1344,20 +1344,17 @@ def _rows_local(walk, like):
         return walk
     row_axes = frozenset(mesh_axes(row_axis))
     like_sharding = rows_sharding(like, like, ndim=1)
-    out_spec = P(row_axis) if like_sharding is None else mapped_part(like_sharding.spec, row_axes)
+    assert like_sharding is not None
+    out_spec = mapped_part(like_sharding.spec, row_axes)
 
     def local(operands, walked):
-        def leaf_spec(x):
-            if not isinstance(x, jax.Array):
-                return P()
-            sharding = rows_sharding(x, like)
-            return P() if sharding is None else mapped_part(sharding.spec, row_axes)
-
-        in_specs = jax.tree.map(leaf_spec, (operands, walked))
+        tree = (operands, walked)
+        shardings = jax.tree.map(lambda x: rows_sharding(x, like) if isinstance(x, jax.Array) else None, tree)
+        in_specs = jax.tree.map(lambda s: P() if s is None else mapped_part(s.spec, row_axes), shardings)
         mapped = jax.shard_map(walk, mesh=placed.mesh, in_specs=in_specs, out_specs=out_spec,
                                axis_names=row_axes)
         return mapped(*jax.tree.map(
-            lambda x: rows_like(x, like) if isinstance(x, jax.Array) else x, (operands, walked)))
+            lambda x, s: x if s is None else jax.sharding.reshard(x, s), tree, shardings))
 
     return local
 
