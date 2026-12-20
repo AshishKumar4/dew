@@ -257,7 +257,7 @@ def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype
         return narrow
     cast = {path: dtype for path, dtype in copies.items() if path in paths}
     params = merge(variables["params"], narrowed(variables, cast)["params"]) if cast else variables["params"]
-    block = handed_copies(params, handed.axes, handed.mesh, lambda path, _: path in paths)
+    block = handed_copies(params, handed.axes, handed.mesh, lambda path, _: path in paths, scope=("params",))
     return {**narrow, GATHERED_COPY: block}
 
 

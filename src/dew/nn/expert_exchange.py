@@ -6,10 +6,11 @@ the shards they reach (`_token_pairs`), and, under a recipe quantizing each row 
 takes no derivative of moved as their codes and scales (`Wired`); `dew.nn.moe`'s exchange dispatch runs
 them."""
 
-import contextlib
 import functools
+import gc
 import math
-from collections.abc import Callable, Mapping
+import types
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -379,10 +380,10 @@ def round_exchange(projected: Callable, send: jax.Array, leaves: list, wide: lis
 
 
 def _closes_over_tracer(projected: Callable) -> bool:
-    """Read-only check whether `projected` references any live JAX tracer without cloning or rebuilding
-    Python objects, safe on uninitialized `__slots__`, container subclasses, and cycles (row 18922)."""
-    import types
-
+    """Whether `projected` holds any live JAX `Tracer` anywhere in its Python reference graph
+    (`gc.get_referents`: closures, function defaults/kwdefaults, callable-class methods, initialized
+    `__slots__`, container subclasses, partials, and cycles) without cloning or touching descriptors
+    (rows 18808, 18922)."""
     from jax._src import core as jax_core
 
     stack: list = [projected]
@@ -391,34 +392,19 @@ def _closes_over_tracer(projected: Callable) -> bool:
         node = stack.pop()
         if isinstance(node, jax_core.Tracer):
             return True
-        if node is None or isinstance(node, bool | int | float | str | bytes | type | jax.Array | np.ndarray):
+        if (node is None
+                or isinstance(node, bool | int | float | str | bytes | jax.Array | np.ndarray
+                              | types.ModuleType | types.CodeType)
+                or (isinstance(node, type) and node.__module__ == "builtins")):
             continue
         node_id = id(node)
         if node_id in seen:
             continue
         seen.add(node_id)
-        if isinstance(node, functools.partial):
-            stack.extend((node.func, node.args, node.keywords))
-        elif isinstance(node, Mapping):
-            stack.extend(node.values())
-        elif isinstance(node, tuple | list | set | frozenset):
-            stack.extend(node)
-        else:
-            if isinstance(node, types.FunctionType) and node.__closure__:
-                for cell in node.__closure__:
-                    with contextlib.suppress(ValueError):
-                        stack.append(cell.cell_contents)
-            if isinstance(node, types.MethodType):
-                stack.extend((node.__func__, node.__self__))
-            with contextlib.suppress(TypeError):
-                stack.extend(vars(node).values())
-            for cls in type(node).__mro__:
-                slots = cls.__dict__.get("__slots__", ())
-                for slot in (slots,) if isinstance(slots, str) else slots:
-                    descriptor = cls.__dict__.get(slot)
-                    if descriptor is not None:
-                        with contextlib.suppress(AttributeError):
-                            stack.append(descriptor.__get__(node, type(node)))
+        excluded = node.__globals__ if isinstance(node, types.FunctionType) else None
+        for ref in gc.get_referents(node):
+            if ref is not excluded:
+                stack.append(ref)
     return False
 
 

@@ -1388,10 +1388,11 @@ class Trainer(Generic[Loss, Effects]):
             loader, held, metrics, steps, tokens, self.accumulation,
             (log_every, eval_every, checkpoint_every), self.checkpoints, self._shape.examples)
         declared = declarations(suites, metrics, summaries, loss=self.objective.defines_validation_loss)
-        selection, plateau, pause = fit_policies(self.objective, best, stop, declared, saved, steps=steps,
-                                                 tokens=tokens, accumulation=self.accumulation,
-                                                 checkpointed=self.checkpoints is not None,
-                                                 examples=self._shape.examples)
+        selection, plateau, pause = fit_policies(
+            self.objective, best, stop, declared, saved, steps=steps, tokens=tokens,
+            accumulation=self.accumulation, checkpointed=self.checkpoints is not None,
+            ranked=self.checkpoints is None or self.checkpoints.keep.ranked, restore_best=restore_best,
+            examples=self._shape.examples)
         # Every rank compiles and runs the programs root needs for its tracker and artifact files.
         previewed, keep_scores = broadcast_from_process_zero(
             (preview and self.tracker is not None, scored_to is not None))
@@ -2143,6 +2144,8 @@ class Trainer(Generic[Loss, Effects]):
         run held (`HeldBest`)."""
         checkpoints = self.checkpoints
         if checkpoints is None:
+            if run.checkpoint_due and isinstance(plan.checkpoint_every, datetime.timedelta):
+                run.last_checkpoint = time.perf_counter()
             return run.best.state(final)
         checkpoints.wait()  # the best may be the last step's save, still in flight
         template = {name: jax.tree.map(
@@ -2233,6 +2236,8 @@ class Trainer(Generic[Loss, Effects]):
                 return
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
+            if run.checkpoint_due and isinstance(plan.checkpoint_every, datetime.timedelta):
+                run.last_checkpoint = time.perf_counter()
             return
         # A step's save a full disk skipped (`Checkpoints.written`) is not written again mid-run (row 17774: a
         # live evaluation's save wrote it again at once). Once its stream has closed, a save of it that
@@ -2266,6 +2271,8 @@ class Trainer(Generic[Loss, Effects]):
                 and all(rank.weights_only for rank in winners) and not run.ends_here(interval))
         if persistent:
             run.last_checkpoint, run.saved = time.perf_counter(), (current, frozenset(scores))
+        elif run.checkpoint_due and isinstance(plan.checkpoint_every, datetime.timedelta):
+            run.last_checkpoint = time.perf_counter()
 
     def _wind_down(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                    shardings: Placement[TrainState], position, profiler: Profiler | None) -> TrainState:

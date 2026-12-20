@@ -48,7 +48,7 @@ from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import (
     Link,
     Schedule,
-    handed_compatible,
+    handed_aligned_spec,
     spread_axes,
     spread_over,
     stacked_axes,
@@ -773,9 +773,6 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
         paths = tuple(
             root + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
             if decoder.summed_reads(keys := dict_keys(path), leaf.ndim)
-            and handed_compatible(
-                leaf.sharding.spec if isinstance(getattr(leaf, "sharding", None), NamedSharding) else None,
-                axes)
         )
     return HandedCopies(paths, axes, mesh) if paths else None
 

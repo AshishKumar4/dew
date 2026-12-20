@@ -2156,14 +2156,6 @@ def _projected_result(loss, agree, active, projected) -> tuple[jax.Array, dict[s
     return loss, {"oprd/agree_frac": agree.astype(loss.dtype) / moved, "oprd/proj_mean": projected / moved}
 
 
-def _flat_axis_index(axes: tuple[str, ...], mesh) -> jax.Array:
-    """Linear shard offset across `axes` in row-major order inside a `shard_map`."""
-    offset = jnp.int32(0)
-    for axis in axes:
-        offset = offset * mesh.shape[axis] + jax.lax.axis_index(axis)
-    return offset
-
-
 def _paired_logits_gather(logits: jax.Array, support_columns: jax.Array,
                           support_ids: jax.Array) -> jax.Array:
     """Gather the `[B, C]` scalar `(column, vocab)` entries from `logits` `[B, S, V]` without materializing
@@ -2190,8 +2182,8 @@ def _paired_logits_gather(logits: jax.Array, support_columns: jax.Array,
 
             def local_gather(lg, cols, ids):
                 b_local, s_local, v_local = lg.shape
-                s_off = _flat_axis_index(s_axes, mesh) * s_local if s_axes else jnp.int32(0)
-                v_off = _flat_axis_index(v_axes, mesh) * v_local if v_axes else jnp.int32(0)
+                s_off = jax.lax.axis_index(s_axes) * s_local if s_axes else jnp.int32(0)
+                v_off = jax.lax.axis_index(v_axes) * v_local if v_axes else jnp.int32(0)
                 mine = ((cols >= s_off) & (cols < s_off + s_local)
                         & (ids >= v_off) & (ids < v_off + v_local))
                 ls = jnp.clip(cols - s_off, 0, s_local - 1)

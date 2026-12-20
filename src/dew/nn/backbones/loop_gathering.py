@@ -38,14 +38,16 @@ from ..sharding import (
     constrained,
     explicit_over,
     gathered_over,
-    handed_compatible,
+    handed_aligned_spec,
     handed_over,
     handed_spec,
     manual_map,
     parameter_path,
     placed_layout,
+    reordered_placement,
     stacked_axes,
     stored_at,
+    stored_on,
     typed_on,
 )
 from .decoder_stack import Loop, banked_collections
@@ -241,18 +243,24 @@ def handed_copy(leaf: jax.Array, axes: Collection[str],
                  else leaf_sharding.spec if isinstance(leaf_sharding, jax.sharding.NamedSharding) else None)
     placement = handed_spec(leaf_spec, leaf.ndim, stacked)
     if spec is not None:
-        # A query differentiates the gather over `stacked` alone, retaining non-`stacked` shards in place.
-        gather_spec = kept_axes(spec, set(stacked).__contains__)
+        # Rearrange any dimension mixing stacked before retained axes once at handoff, then gather over
+        # `stacked` alone so non-`stacked` shards stay in place (row 17651).
+        aligned = handed_aligned_spec(spec, stacked)
+        assert aligned is not None
+        gather_spec = kept_axes(aligned, set(stacked).__contains__)
+        moved = reordered_placement(leaf, spec, aligned)
         return manual_map(lambda local: _all_gathered(local, gather_spec)[None],
-                          in_specs=spec, out_specs=placement)(leaf)
+                          in_specs=aligned, out_specs=placement)(moved)
     count = math.prod(mesh.shape[name] for name in stacked)
     copied = jnp.broadcast_to(leaf[None], (count, *leaf.shape))
     explicit = set(mesh.explicit_axes)
     if explicit:
         copied = jax.sharding.reshard(copied, jax.sharding.NamedSharding(
             mesh, kept_axes(placement, explicit.__contains__)))
-    return jax.lax.with_sharding_constraint(
-        copied, jax.sharding.NamedSharding(mesh, auto_part(placement, mesh)))
+    if leaf_spec is not None and (not mesh.auto_axes or isinstance(leaf, jax.ShapeDtypeStruct)):
+        return jax.lax.with_sharding_constraint(
+            copied, jax.sharding.NamedSharding(mesh, auto_part(placement, mesh)))
+    return copied
 
 
 def gatherable(variables: Mapping[str, Mapping], span: tuple[int, int], fsdp: int) -> bool:
@@ -294,12 +302,12 @@ def _named_leaves(tree):
 def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], bool], *, scope=()) -> dict:
     """Stack the selected matrices at their paths beneath params."""
     layout, copies = placed_layout() if scope else None, {}
+    stored = None if layout is None else stored_on(mesh)
     for path, leaf in _named_leaves(unboxed(params)):
         if keep(path, leaf.ndim):
             keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))
-            spec = None if layout is None else layout.leaf_spec(mesh, keys, leaf)
-            if handed_compatible(spec, axes):
-                copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
+            spec = None if layout is None else layout.leaf_spec(stored, keys, leaf)
+            copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
     return unflatten_dict(copies)
 
 
@@ -436,9 +444,10 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             return jax.sharding.reshard(raw, layout.leaf_spec(mesh, keys, raw))
         summed = summed_reads(loop, span, path, raw.ndim)
         if path in handed and summed:
+            spec = layout.leaf_spec(stored_on(mesh), keys, raw)
             if path in copies:
-                copies[path] = handed_over(unboxed(copies[path]), axes)
-            return handed_over(handed.pop(path), axes)
+                copies[path] = handed_over(unboxed(copies[path]), axes, spec=spec)
+            return handed_over(handed.pop(path), axes, spec=spec)
         replicated = GATHERED_COPY in variables and _read_leaf(loop, path[0])
         if not (replicated or gathered_reads(loop, span, path)):
             return raw

@@ -346,6 +346,21 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
         Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0)).fit(
             dataset(train=Training), steps=3, checkpoint_every=None, eval_every="checkpoint",
             log_every=1, validation=two_suites())
+    # Timed `eval_every="checkpoint"` without `Checkpoints`, and `Keep(ranked=False)` with `best` or
+    # `restore_best`, are rejected up front before stepping.
+    import datetime
+
+    with pytest.raises(ValueError):
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0)).fit(
+            dataset(train=Training), steps=3, checkpoint_every=datetime.timedelta(seconds=1),
+            eval_every="checkpoint", log_every=1, validation=two_suites())
+    for bad_kw in ({"best": Best("near/loss", mode="min")}, {"restore_best": True}):
+        with pytest.raises(ValueError):
+            Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+                    checkpoints=Checkpoints(str(tmp_path / "bad_unranked"),
+                                            keep=Keep(latest=1, ranked=False))).fit(
+                dataset(train=Training), steps=3, checkpoint_every=1, eval_every=1, log_every=1,
+                validation=two_suites(), **bad_kw)
 
 
 def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp_path):

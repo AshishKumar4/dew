@@ -314,8 +314,8 @@ class FitPlan:
 
         def eval_cadence(value, name: str, saved_cadence) -> Cadence | str:
             if value == EVAL_AT_CHECKPOINT:
-                if not saved_cadence:
-                    raise ValueError(f"{name}='checkpoint' requires checkpoint_every")
+                if checkpoints is None or not saved_cadence:
+                    raise ValueError(f"{name}='checkpoint' requires Checkpoints and checkpoint_every")
                 return EVAL_AT_CHECKPOINT
             return cadence(value, name)
 
@@ -1207,7 +1207,8 @@ def closes_window(batch: Batch, examples: int | None, *, last: bool = False) -> 
 
 def fit_policies[LossT, EffectsT](objective: Objective[LossT, EffectsT], best, stop, scored,
                                  checkpoint_every, *, steps: int | None, tokens: int | None,
-                                 accumulation: int, checkpointed: bool, examples: int | None = None):
+                                 accumulation: int, checkpointed: bool, ranked: bool = True,
+                                 restore_best: bool = False, examples: int | None = None):
     """A fit's best selection and its stop policy over `objective`: a `Plateau` with its metric bound
     to the objective, or the step, tokens and examples a `Pause` of a run of `steps` and `tokens`, or
     bounded to `examples` no pass counts steps ahead of, updates of `accumulation`, ends it at
@@ -1256,6 +1257,8 @@ def fit_policies[LossT, EffectsT](objective: Objective[LossT, EffectsT], best, s
               if choice.score is None and choice.split != Summary.SPLIT]
     if len(labels) != len(set(labels)):
         raise ValueError("select each metric once; one Best.top already keeps all its winners")
+    if checkpointed and not ranked and (selection or restore_best):
+        raise ValueError("best and restore_best with Checkpoints require Keep(ranked=True)")
     if plateau is not None:
         # A name binds as a Best of it does, to the metric fit scores under it, its split and direction.
         metric = plateau.metric if isinstance(plateau.metric, str) else owned(plateau.metric)
