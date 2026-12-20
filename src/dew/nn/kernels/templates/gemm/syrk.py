@@ -31,7 +31,7 @@ from dew.nn.kernels import generation, grouped_launch, targets, tuning
 from dew.nn.kernels.templates import bundles, mosaic, outputs, resources, rings, stores, swizzling
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
-from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams
+from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams, side_staging
 from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
@@ -108,10 +108,9 @@ def syrk_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, out_dtype, t
     part = (tiles.share, columns)
     blocks = ({'rows': ((block_k, block_m), dtype), 'matrix': ((block_k, block_n), dtype)} if transpose
               else {'rows': ((block_m, block_k), dtype), 'matrix': ((block_n, block_k), dtype)})
-    side_smems = [family.staged_memory((consumers, *part), dtype)] if polynomial else []
-    side_barriers = [family.load_barriers(consumers)] if polynomial else []
+    sides = side_staging(tiles, family, part, (('rows', 'columns'),), (dtype,)) if polynomial else ([], [])
     custom_staging = _mirror_staging(part, out_dtype, consumers, family, interpret=interpret)
-    staged = (side_smems, side_barriers, custom_staging)
+    staged = (*sides, custom_staging)
     # Report normal output staging in `outputs` when persist allocates it or for resource planning on CpAsync.
     persist_outputs = () if _uses_custom_staging(family, interpret) else ((part, out_dtype),)
     return Allocations(blocks=blocks, staged=staged, outputs=persist_outputs,
@@ -350,7 +349,7 @@ def _syrk_finish_tile(wg, tile, accs, store, *, x_gmem, o_gmem, coeffs_smem, sid
     poly = None
     if coeffs_smem is not None:
         src = x_gmem.at[batch, pl.ds(part_row, tiles.share), pl.ds(col_tile, columns)]
-        barrier = side_barriers[0].at[wg] if side_barriers else None
+        barrier = family.completion(side_barriers[0], wg)
         family.loaded([(src, side_smems[0].at[wg], barrier)], axes=(('rows', 'columns'),))
         poly = (coeffs_smem[0], coeffs_smem[1], coeffs_smem[2])
     for start, (chunk,) in family.chunks(accs):

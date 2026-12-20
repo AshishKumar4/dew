@@ -1084,7 +1084,7 @@ def _interpolation_pulled(fn, sides: tuple, cotangent) -> tuple:
     return out, pull(cotangent)
 
 
-@pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
+@pytest.mark.parametrize("generation_name", generations("sm80", "sm90", "sm100"))
 def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate_as_their_slices(
         generation_name):
     """A product's epilogue reading an interpolation's packed tables (`[knots * sources, columns]` on
@@ -1133,7 +1133,7 @@ def test_a_hook_reading_a_whole_side_and_its_whole_row_runs_on_every_route(name,
     call names XLA's program or Mosaic's launch, and an A100's naming Mosaic's: its binding traces the
     side's entries through its whole program's restriction (`locality.bound`, `_entries_regrouped`), which
     no fragment computes, so the hook is handed off whole after the launch's unfused product, the launch
-    bound and qualified as the bare product (an A100's stages no side held whole); exactly the plain
+    bound and qualified as the bare product, with exactly the plain
     program's output, where binding the launch refused the hook before either route was chosen, and an
     A100 refused every tile of the side it no longer reads (row 18021)."""
     from dew.nn.kernels.templates.gemm import hooks, quantized
@@ -1168,6 +1168,46 @@ def test_a_hook_reading_a_whole_side_and_its_whole_row_runs_on_every_route(name,
         return jnp.sum(terms.sum(-1) * weights[:, order].T)
 
     np.testing.assert_array_equal(dx, jax.grad(reference)(x))
+
+
+@pytest.mark.parametrize(("chip", "n"), [("sm80", 2), ("sm103", 257)])
+def test_a_whole_column_side_crosses_the_copy_boundary_in_one_launch(chip, n):
+    """Each table is read at its own entry, including the first after a full TMA box."""
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    def add(acc, entries):
+        return acc + entries[0] + entries[-1]
+
+    x = jnp.ones((256, 128), jnp.bfloat16)
+    w = jnp.ones((128, 64), jnp.bfloat16)
+    table = jnp.arange(n * 64, dtype=jnp.float32).reshape(n, 64)
+    hook = Hook(ColumnLocal(add, rows_local=True), (Side(table, ("whole", "columns")),))
+    with generation.assumed(chip), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+        y = gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm)
+               and each.arguments.arguments["hooks"].epilogue is not None for each in seen)
+    np.testing.assert_array_equal(y, jnp.broadcast_to(128 + table[0] + table[-1], y.shape))
+
+    from dew.nn.kernels.templates import axes
+    from dew.nn.kernels.templates.gemm import allocations, linear_ce, pricing, syrk
+
+    [call] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    tile = call.config
+    family = pricing.family_of(tile, x.dtype, generation.gpu_target(chip))
+    plan = allocations.gmm_allocations(
+        tile, family, dtype=x.dtype, rhs_dtype=w.dtype, transpose_rhs=False,
+        prologue_axes=(), prologue_dtypes=(), epilogue_axes=((axes.whole_axis(n), 'columns'),),
+        epilogue_dtypes=(table.dtype,), dtypes=(y.dtype,))
+    gradient = allocations.tgmm_allocations(
+        tile, family, lhs_dtype=x.dtype, rhs_dtype=w.dtype, out_dtype=y.dtype,
+        prologue_axes=(('depth',),), prologue_dtypes=(table.dtype,),
+        epilogue_axes=(('columns',),), epilogue_dtypes=(table.dtype,))
+    loss = linear_ce.linear_ce_allocations(tile, family, dtype=x.dtype, transpose_rhs=True, has_bias=True)
+    gram = syrk.syrk_allocations(tile, family, dtype=x.dtype, out_dtype=y.dtype,
+                                 transpose=False, polynomial=True)
+    signals = [*plan.staged[1], *gradient.staged[1], *gradient.staged[3], *loss.staged[1], *gram.staged[1]]
+    assert len(signals) == 6 and all((value is None) == (chip == "sm80") for value in signals)
 
 
 @pytest.mark.mesh(devices=2)

@@ -49,7 +49,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
 from jax.extend import core
 
-from dew.mesh import explicit_placement, logical_spec, mesh_axes
+from dew.mesh import explicit_placement, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
@@ -71,7 +71,7 @@ from ..sharding import (
     explicit_spec,
     manual_map,
     on_shards,
-    ordered_axes,
+    placed_on_mesh,
     reduced_by,
     spec_partitions,
     summed_to,
@@ -361,7 +361,7 @@ def shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
                for name in split):
             return jax.typeof(first).sharding.spec
         if axes is not None:
-            return logical_spec(axes, first.shape)
+            return placed_on_mesh(first, axes)
         typed = explicit_placement(jax.typeof(first))
         return None if typed is None else typed.spec
 
@@ -380,10 +380,10 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     placed = explicit_spec(gate_up)
     if placed is not None and spec_partitions(placed.spec, gate_up.ndim)[-2] is not None:
         return None
-    packed_axes = _parted_axes(axes)
-    if shard_spec(packed_axes, gate_up) is None:
+    spec = shard_spec(_parted_axes(axes), gate_up)
+    if spec is None:
         return None
-    _, entries, _ = whole_rows(gate_up, packed_axes, 0)
+    entries = spec_partitions(spec, gate_up.ndim)
     place = functools.partial(jax.sharding.PartitionSpec, reduced=reduced_by(gate_up))
     return place(*entries), place(*entries[:-2], entries[-1])
 
@@ -393,41 +393,30 @@ def whole_rows(first, axes, whole: int) -> tuple:
     features its mean square reads, a token's streams, a matrix of Sinkhorn's), the spec entries of its
     leading ones (its rows) each shard of a map holds, and its own Explicit placement (None where no Explicit
     axis splits it). An Explicit split of a whole dimension moves, the last first, onto the last leading
-    dimension it divides together with the axes already splitting it (the Auto ones `axes` name among them),
-    else gathers (`whole_along`); each leading dimension is then split by its Explicit axes and, where
-    together they divide it, its Auto ones too (row 17036: each device its own rows), in its layout's order
-    where that keeps its Explicit ones' (`sharding.ordered_axes`, row 17940). With no `axes` beside an Auto
+    dimension it divides beside the Explicit axes already splitting it, else gathers (`whole_along`).
+    Auto axes then take the remaining space in logical order, one axis at a time
+    (`sharding.placed_on_mesh`, rows 17036 and 17940). With no `axes` beside an Auto
     axis, its rows as its type places them, each Auto axis whole in a map (`shard_spec`, row 17873); refused
     (ValueError) where neither places it (an Auto mesh's, no axes named)."""
-    lead, placed, spec = first.ndim - whole, explicit_spec(first), shard_spec(axes, first)
+    lead, placed = first.ndim - whole, explicit_spec(first)
+    if placed is not None:
+        for axis in reversed(range(lead, first.ndim)):
+            now = spec_partitions(jax.typeof(first).sharding.spec, first.ndim)
+            moving = mesh_axes(now[axis])
+            if moving:
+                # Prefer a destination preserving every split in the current
+                # layout before making room for the Explicit axes alone.
+                layout = shard_spec(axes, first)
+                held = spec_partitions(layout, first.ndim) if layout is not None else now
+                onto = next((dim for spec in (held, now) for dim in reversed(range(lead))
+                             if first.shape[dim] % math.prod(placed.mesh.shape[name]
+                                 for name in (*mesh_axes(spec[dim]), *moving)) == 0), None)
+                first = whole_along(first, axis, onto=onto)
+    spec = shard_spec(axes, first)
     if spec is None:
         raise ValueError(f"a mesh splits a row kernel's operand {first.shape} that no named logical axes or "
                          f"explicit placement states")
-    entries = spec_partitions(spec, first.ndim)[:lead]
-    if placed is None:
-        return first, entries, None
-    mesh, explicit = placed.mesh, set(placed.mesh.explicit_axes)
-    auto = [tuple(axis for axis in mesh_axes(entry) if axis not in explicit) for entry in entries]
-
-    def divides(dim: int, named) -> bool:
-        return first.shape[dim] % math.prod(mesh.shape[axis] for axis in named) == 0
-
-    def held() -> list[tuple[str, ...]]:
-        now = spec_partitions(jax.typeof(first).sharding.spec, first.ndim)
-        return [mesh_axes(entry) for entry in now[:first.ndim]]
-
-    # Each whole dimension's split, the last first, to its own destination as the axes there leave room.
-    for axis in reversed(range(lead, first.ndim)):
-        now = held()
-        onto = next((dim for dim in reversed(range(lead))
-                     if divides(dim, (*auto[dim], *now[dim], *now[axis]))), None)
-        first = whole_along(first, axis, onto=onto)
-    now = held()
-    joined = [ordered_axes(now[dim], mesh_axes(entries[dim]),
-                           auto[dim] if divides(dim, (*auto[dim], *now[dim])) else ())
-              for dim in range(lead)]
-    entries = tuple(None if not named else named[0] if len(named) == 1 else named for named in joined)
-    return first, entries, placed
+    return first, spec_partitions(spec, first.ndim)[:lead], placed
 
 
 @overload
@@ -708,7 +697,10 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
     """Resolve the SiLU product of one packed projection's `[..., 2, H]` output (`packed_swiglu`),
     through the SwiGLU selector (`SWIGLU`), whose kernel reads the halves where the projection wrote them.
     `axes` are the product's logical axes, `[..., H]`'s."""
-    specs = _packed_specs(axes, gate_up)
+    return _packed_choice(implementation, gate_up, _packed_specs(axes, gate_up))
+
+
+def _packed_choice(implementation, gate_up, specs) -> str:
     case = SwigluCase(dtypes=(jnp.dtype(gate_up.dtype),), promotes=jnp.dtype(gate_up.dtype),
                       shape_fits=gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0,
                       placed=_placed((gate_up,), None if specs is None else specs[0]))
@@ -1938,9 +1930,11 @@ _SWIGLU_FORWARD = SwigluForward()
 _SWIGLU_BACKWARD = SwigluBackward()
 
 
-def swiglu(gate, up, portable, *, axes=None):
+def swiglu(gate, up, portable, *, axes=None, implementation=None):
     """The fused SiLU product, `portable(gate, up)` its arithmetic in XLA, interpreted or lowered,
     placed on a mesh and differentiated as `stream_rms_norm` is."""
+    if implementation is not None and swiglu_kernel(implementation, gate, up, axes=axes) != 'pallas':
+        return portable(gate, up)
     interpret = not generation.triton_runs()
 
     def forward(gate, up):
@@ -1956,11 +1950,14 @@ def swiglu(gate, up, portable, *, axes=None):
     return _per_shard(local, axes, (gate, up), (False, False))
 
 
-def packed_swiglu(gate_up, portable, *, axes=None):
+def packed_swiglu(gate_up, portable, *, axes=None, implementation=None):
     """`swiglu` of one packed projection's `[..., 2, H]` output, gate then up, read in place, its
     gradient written in the same layout. `axes` are the product's own logical axes, `[..., H]`'s;
     the pair axis is never split; `portable(gate_up)` is its arithmetic in XLA, which differentiates it
     as `stream_rms_norm`'s does."""
+    specs = _packed_specs(axes, gate_up)
+    if implementation is not None and _packed_choice(implementation, gate_up, specs) != 'pallas':
+        return portable(gate_up)
     interpret = not generation.triton_runs()
 
     def rows(gate_up):  # each shard's `[..., 2, H]` as the launches' `[rows, 2 * H]`
@@ -1980,7 +1977,6 @@ def packed_swiglu(gate_up, portable, *, axes=None):
     with typed_mesh(gate_up):
         if not automatic_axes():
             return local(gate_up)
-        specs = _packed_specs(axes, gate_up)
         if specs is None:
             raise ValueError("a mesh splits the packed SwiGLU's operands without named logical axes or an "
                              "explicit placement leaving the pair axis whole")

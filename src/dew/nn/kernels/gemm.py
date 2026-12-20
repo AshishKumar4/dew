@@ -112,7 +112,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
 from dew.nn.precision import at_least_fp32, stated_algorithm, twice_scaled
-from dew.nn.programs import read_by
+from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import varying_like
 
 if TYPE_CHECKING:
@@ -135,7 +135,7 @@ def unbuilt():
     launch binds it (`fused_gemm._fuse`'s fusible, called afresh with its fusions)."""
     token = _UNBUILT.set(True)
     try:
-        with _cache.KERNEL_BOUND(None):
+        with _cache.trial():
             yield
     finally:
         _UNBUILT.reset(token)
@@ -616,7 +616,7 @@ def _prologue_rows(fn: Callable, dtype, lhs, sides: tuple, applied) -> jax.Array
     `_FORMED_ROWS` differentiates it, as a portable product's prologue reads its rows
     (`gemm_xla.xla_mainloop`)."""
     del applied
-    [rows] = _tupled(fn, lhs.astype(dtype), *sides)
+    [rows] = as_tuple(fn(lhs.astype(dtype), *sides))
     return rows.astype(dtype)
 
 
@@ -666,7 +666,7 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
     if epilogue.fn is not None:
         arrays, axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
         sizes = jnp.asarray([summed.shape[0]], jnp.int32) if group_sizes is None else group_sizes
-        [summed] = _tupled(epilogue.fn, summed, *hook_sides.rows(arrays, axes, sizes, summed.shape[0]))
+        [summed] = as_tuple(epilogue.fn(summed, *hook_sides.rows(arrays, axes, sizes, summed.shape[0])))
     return scattered(summed.astype(out_dtype), scatter)
 
 
@@ -821,10 +821,10 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
                    epilogue_sides=hook_sides.gradient_sides(sides))
 
 
-def _summed_dtype(epilogue: Callable | None, dtype, sides: tuple = (), axes_of: tuple = ()):
-    """The dtype a kernel gradient's sums are stored as: its epilogue's result's (a rounding's, which its sums
-    follow as a narrow output's do: `grouped_matmul._summed`), at a tile of whole units of it and each of
-    its `sides`' tiles on its axes as every route hands them (`sides.gradient_probe`), else `dtype`."""
+def _summed_dtype(epilogue: Callable | None, dtype, lhs, rhs, sides: tuple = (), axes_of: tuple = (),
+                  parts: int = 1):
+    """Type the epilogue at the gradient's own shape. Tile locality is a
+    separate question and a call naming XLA needs no tile at all."""
     if epilogue is None:
         return dtype
     # A fused consumer sees the matrix gradient *after* its rounding. Widening that value for
@@ -832,7 +832,13 @@ def _summed_dtype(epilogue: Callable | None, dtype, sides: tuple = (), axes_of: 
     source = epilogue.hook if isinstance(epilogue, ColumnLocal) else epilogue
     if isinstance(source, MatrixCotangent):
         return jnp.dtype(source.dtype)
-    return jax.eval_shape(epilogue, *hook_sides.gradient_probe(epilogue, sides, axes_of)).dtype
+    shape = (lhs.shape[1] // parts, rhs.shape[1])
+    specs = (jax.ShapeDtypeStruct(hook_sides.gradient_tile(axes, shape), side.dtype)
+             for side, axes in zip(sides, axes_of, strict=True))
+    acc = jax.ShapeDtypeStruct(shape, jnp.float32)
+    graph, stored = jax.make_jaxpr(epilogue, return_shape=True)(acc, *specs)
+    [rounded] = narrow_reads(graph.jaxpr, graph.jaxpr.invars[:1])
+    return rounded or stored.dtype
 
 
 def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes,
@@ -870,8 +876,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     if (mapped := cells_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
             interpret_on_cpu=interpret_on_cpu), lhs, rhs, group_sizes,
-            (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides, out_dtype=out_dtype,
-            precision=precision)) is not None:
+            (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides,
+            out_dtype=out_dtype)) is not None:
         return mapped
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
@@ -888,7 +894,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         hooks, sides, (fn, axes, broadcast, parts) = transposed_hooks(
             prologue, lhs, prologue_arrays, prologue_axes, epilogue, epilogue_axes, compute)
         # Promoted and summed as a rounding epilogue stores.
-        summed = summed_as or _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
+        summed = summed_as or _summed_dtype(epilogue, out_dtype, lhs, rhs, epilogue_arrays, epilogue_axes,
+                                            parts)
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
                                    gather=tables if tabled else None, interpret=interpret, dense=dense,
                                    epilogue_operands=epilogue_arrays)
@@ -2016,7 +2023,7 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     def kept(*args):
         # Each output as its launch stores it (`quantized.stored`: a summed one's blocks' row sums), so a
         # cotangent of its stored shape pulls back through its store.
-        outs = _tupled(epilogue, *args)
+        outs = as_tuple(epilogue(*args))
         return tuple(quantized.stored(outs[at], forms[at]) for at in reached)
 
     rows = functools.partial(hook_sides.rows, axes_of=epilogue_axes, group_sizes=group_sizes,
@@ -2039,18 +2046,19 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     acc = jax.eval_shape(zero)
     # The epilogue's VJP, traced once, its accumulators' reads and pass-through cotangents read from it.
     vjp = _epilogue_vjp(kept, count, acc, sides)
-    rounded = _rounded_accumulators(saved or {}, count, epilogue, acc, sides, dtypes=dtypes, vjp=vjp)
-    if rounded is not None and _reads_accumulators(vjp, count):
+    backward = vjp[0].jaxpr
+    if set(backward.invars[:count]).isdisjoint(read_by(backward, backward.outvars)):
+        accs = (zero(),) * count
+    elif (rounded := _rounded_accumulators(saved or {}, count, epilogue, acc, sides,
+                                           dtypes=dtypes, vjp=vjp)) is not None:
         # The epilogue reads its accumulators through their roundings alone, which the forward kept under
         # their names: its VJP at them widened is its VJP at the accumulators (`_rounded_accumulators`).
         accs = tuple(each.astype(acc.dtype) for each in rounded)
-    elif _reads_accumulators(vjp, count):
+    else:
         accs = as_tuple(_gemm(lhs, matrices[0], group_sizes, prologue, prologue_arrays, prologue_axes, None,
                                (), (), (acc.dtype,) * count, several=count > 1,
                                paired=matrices[1] if count > 1 else None, summed_as=(acc.dtype,) * count,
                                **plain))
-    else:
-        accs = (zero(),) * count
     # Each typed as the stand-in is, whatever its own operands vary over: a recomputed product reads its rows
     # in the product's order, no scatter table among its operands, though its cotangent is the scattered
     # one's, read back through it.
@@ -2310,7 +2318,7 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
         gather = options.get('gather')
         rows = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
         sides = hook_sides.rows(epilogue_arrays, epilogue_axes, group_sizes, rows)
-        products = _tupled(epilogue, *products, *sides)
+        products = as_tuple(epilogue(*products, *sides))
     return stored_products(products, dtypes, epilogue, several=several, scatter=scatter)
 
 
@@ -2413,7 +2421,7 @@ def _rounded_accumulators(kept: dict, count: int, epilogue, acc, sides, *, dtype
     backward reads them, the pair not recomputed, row 1376)."""
     if not kept:
         return None
-    jaxpr = jax.make_jaxpr(lambda *values: _tupled(epilogue, *values))(*(acc,) * count, *sides).jaxpr
+    jaxpr = jax.make_jaxpr(epilogue)(*(acc,) * count, *sides).jaxpr
     differentiated = vjp[0].jaxpr
 
     def stored(value, width):
@@ -2439,31 +2447,17 @@ def _rounded_accumulators(kept: dict, count: int, epilogue, acc, sides, *, dtype
     return None if any(value is None for value in found) else tuple(found)
 
 
-def _reads_accumulators(vjp: tuple, count: int) -> bool:
-    """Whether the epilogue's VJP (`_epilogue_vjp`'s program) reads any of its `count` accumulators: a bias's
-    does not, a product with a side operand's does. Read from the VJP's own program, shapes alone."""
-    closed, _ = vjp
-    return bool(set(closed.jaxpr.invars[:count]) & read_by(closed.jaxpr, closed.jaxpr.outvars))
-
-
 def _epilogue_vjp(epilogue, count: int, acc: jax.ShapeDtypeStruct, sides: tuple):
     """The epilogue's VJP as a program of its `count` accumulators (each `acc`), its side operands (a side
     held whole the tuple of its entries, `axes.entries`: as many variables) and its outputs' cotangents, and
     the cotangents' variables in it."""
-    tupled = functools.partial(_tupled, epilogue)
-
     def pulled(accs, sides, cotangents):
-        return jax.vjp(tupled, *accs, *sides)[1](cotangents)
+        return jax.vjp(epilogue, *accs, *sides)[1](cotangents)
 
     accs = (acc,) * count
-    outs = jax.eval_shape(tupled, *accs, *sides)
+    outs = jax.eval_shape(epilogue, *accs, *sides)
     closed = jax.make_jaxpr(pulled)(accs, sides, outs)
     return closed, list(closed.jaxpr.invars[count + len(jax.tree.leaves(sides)):])
-
-
-def _tupled(hook, *args) -> tuple:
-    """`hook`'s outputs as a tuple, one or several."""
-    return as_tuple(hook(*args))
 
 
 def _grouped(lhs, rhs, paired, group_sizes, layer=None, *, groups_read: bool = True) -> tuple:

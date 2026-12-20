@@ -133,7 +133,7 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, i
     return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)
 
 
-def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept: bool = False
+def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept: bool = False, codec=None
           ) -> tuple[jax.Array, ...] | None:
     """The MXFP8 codes and E8M0 scales of `activation(gate, up)` of a joined product `[..., rows, 2 *
     width]` (its gate's columns, then its up's) from one launch where the quantization's selector takes the
@@ -146,11 +146,11 @@ def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept
     if width % MXFP8.depth or not launched(QUANTIZE, hidden, transpose=False, whole=launched_whole(joined)):
         return None
     return gated_launch(jax.lax.stop_gradient(joined), activation, out_dtype=out_dtype,
-                        interpret=interpreted(), tiled=tiled, kept=kept)
+                        interpret=interpreted(), tiled=tiled, kept=kept, codec=codec)
 
 
 def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, tiled: bool = False,
-                 tile: tuple[int, int] | None = None, warps: int | None = None, kept: bool = False
+                 tile: tuple[int, int] | None = None, warps: int | None = None, kept: bool = False, codec=None
                  ) -> tuple[jax.Array, ...]:
     """`launch`'s quantization of `activation(gate, up)`, each value the activation of the joined product's
     gate and up columns (`joined`, `[..., rows, 2 * width]`) in `out_dtype` (a gated MLP's hidden activation
@@ -158,14 +158,16 @@ def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, t
     (`rows.map_blocks`' `parts`), the activation never stored but where `kept`. Codes `[..., rows, width]`,
     scales `[..., rows, width / 32]` or, `tiled`, in their block-scale tiles; where `kept`, the activation
     `[..., rows, width]` in `out_dtype` too, stored by the same launch (`map_blocks`' `kept`: a gated MLP's
-    hidden activation a remat policy names, row 17029)."""
+    hidden activation a remat policy names, row 17029). A recipe can supply its own `codec` returning
+    these same E4M3 codes and E8M0 scale bytes, as the blockwise recipe does for a grouped down product."""
     from dew.nn.kernels.templates import rows
 
     dtype = jnp.dtype(out_dtype)
+    encode = _coded if codec is None else codec
 
     def coded(gate, up):
         hidden = activation(gate.astype(dtype), up.astype(dtype)).astype(dtype)
-        return (*_coded(hidden.astype(jnp.float32)), *((hidden,) if kept else ()))
+        return (*encode(hidden.astype(jnp.float32)), *((hidden,) if kept else ()))
 
     codes, scales, *hidden = rows.map_blocks(joined, coded, block=MXFP8.depth, name="mx_gated_quantize",
                                              transpose=False, interpret=interpret,

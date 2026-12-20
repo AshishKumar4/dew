@@ -109,12 +109,16 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     # A direct call, like gemm's full route, reuses hook analyses between legality and emission.
     __call__ = tuning.one_call(base.Template.__call__)
 
+    def bind_hooks(self, *args, **kwargs):
+        """Bind the logical operands and restrict their hooks before selecting a local summation mode."""
+        return self._hooks_stated(super().bind(*args, **kwargs))
+
     def bind(self, *args, **kwargs):
         """tokamax's binding, its hooks stating the dtypes a kernel traces them at (`_hooks_stated`), a kernel
         gradient's empty pair of tables none (`tgmm_gather`), and the sums a call leaves to its launch
         (`exact_sums` None, `grouped_matmul.gmm_call`) its launch's (`sums_exactly`), so every bound launch
         keys, derives and runs one statement of them."""
-        ba = self._hooks_stated(super().bind(*args, **kwargs))
+        ba = self.bind_hooks(*args, **kwargs)
         if isinstance(ba.arguments.get('gather'), tuple) and tgmm_gather(ba.arguments['gather']) is None:
             ba = type(ba)(ba.op, {**ba.arguments, 'gather': None})
         if 'exact_sums' in ba.arguments and ba.arguments['exact_sums'] is None:

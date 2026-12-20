@@ -414,9 +414,10 @@ def test_norms_share_rows_within_warps_or_stage_their_partials(chip, width, gate
         return y, *pull(dy)
 
     rng = np.random.default_rng(width)
-    x, gate, dy = (jnp.asarray(rng.choice([-1, 1], (32, width)), jnp.bfloat16) for _ in range(3))
+    count = 33 if gated else 32
+    x, gate, dy = (jnp.asarray(rng.choice([-1, 1], (count, width)), jnp.bfloat16) for _ in range(3))
     # Vary each row's statistic and each column's scale independently.
-    x = x * jnp.asarray(rng.choice([1, 2, 4], (32, 1)), x.dtype)
+    x = x * jnp.asarray(rng.choice([1, 2, 4], (count, 1)), x.dtype)
     args = (x, jnp.asarray(rng.choice([-1, 1], width), jnp.float32), gate, dy)
     with generation.assumed(chip, interpreted=True):
         got = step(*args)
@@ -435,7 +436,12 @@ def test_norms_share_rows_within_warps_or_stage_their_partials(chip, width, gate
         def lower():
             return lowered_for(step, tuning.shapes(args), chip)
 
-        lowered = lower()
+        with tuning.seen() as calls:
+            lowered = lower()
+        if gated:
+            blocks = [each.config.rows for each in calls if isinstance(
+                each.config, (norm_swiglu.RowsConfig, norm_swiglu.ReverseConfig))]
+            assert blocks and all(height > 1 for height in blocks)
         assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"] * 2
         binaries = assembled.binaries(compiling.compiled(lowered, relower=lower))
         assert len(binaries) == 2 and all(not b.spills for b in binaries) and not refusals.misses()

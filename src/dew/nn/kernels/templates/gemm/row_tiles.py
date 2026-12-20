@@ -237,11 +237,11 @@ def unread_fraction(held: int, reached: int) -> float:
     return max(held - reached, 0) / held if held else 0.0
 
 
-def gradient_reads(steps, starts, block_k: int, limit: int) -> tuple[int, int]:
+def gradient_reads(steps, starts, block_k: int, limit: int) -> tuple[tuple[int, ...], int]:
     """Rows a stated gradient reads, including overlapping boundary windows, and
     rows reached at least once. Bounded loads beyond the padded limit read zeros."""
     ends = np.minimum(np.asarray(starts, np.int64) + np.asarray(steps) * block_k, limit)
-    return int((ends - starts).sum()), int(ends.max(initial=0))
+    return tuple(map(int, ends - starts)), int(ends.max(initial=0))
 
 
 def census(sizes, rows: int, tile: int, unit: int, matrices: int, share: int, first=None, *, table=None,
