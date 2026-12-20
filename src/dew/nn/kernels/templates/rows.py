@@ -1601,9 +1601,7 @@ class TableMix:
 
     weights_ref: Any
     tables: tuple
-    scalars: tuple
     weight_row: Any
-    row: Any
     count: int
     width: int
     at: "_Columns"
@@ -1611,9 +1609,6 @@ class TableMix:
 
     def read(self, table: int, index, part: int = 0) -> jax.Array:
         return self.at.row(self.tables[table], index, part * self.width)
-
-    def scalar(self, which: int, index) -> jax.Array:
-        return self.scalars[which][self.row, index].astype(jnp.float32)
 
     def fold[T](self, initial: T, body: Callable) -> T:
         """Accumulate `body(k, w, acc)` over active weight indices `k` with nonzero `w`."""
@@ -1636,14 +1631,14 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
              width: int, name: str, interpret, keeping: tuple[int, Callable] | None = None,
              noting: tuple[int, Callable] | None = None, per_row: Callable | None = None,
              mosaic: bool = True,
-             weighted: tuple[jax.Array, tuple[jax.Array, ...], tuple[jax.Array, ...]] | None = None
+             weighted: tuple[jax.Array, tuple[jax.Array, ...]] | None = None
              ) -> RowWalked:
     """One-launch warpgroup row reduction and/or map (`RowWalked`): each program walks a contiguous share of
     whole rows over column tiles (keeping document-local compact tables L1-hot). When `walk.sums > 0`,
     `summed(rows, scalars, tables)` yields `walk.sums` summand tiles exchanged once a row; when `walk.sums ==
     0`, runs a single-pass map with no barriers. `finished(totals, rows, scalars, tables)` emits output tiles
-    and `walk.accumulated` partial table contributions. `weighted` holds `(weights, given_tables,
-    extra_scalars)` providing a `TableMix` skipping zero weights uniformly."""
+    and `walk.accumulated` partial table contributions. `weighted` holds `(weights, given_tables)` providing
+    a `TableMix` skipping zero weights uniformly."""
     kept = 0 if keeping is None else keeping[0]
     noted, note = (0, None) if noting is None else noting
     plan = _row_plan(width, walk, kept=kept, mosaic=mosaic)
@@ -1656,11 +1651,11 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
     rpers = tuple(size // array.shape[0] for array in rowed)
     pers = tuple(size // array.shape[0] for array in scalars)
     if weighted is None:
-        weight_args, wper, wcount, n_wtables = (), 0, 0, 0
+        weight_args, wper, wcount = (), 0, 0
     else:
-        w_arr, w_tbls, w_scals = weighted
-        weight_args = (w_arr, *w_tbls, *w_scals)
-        wper, wcount, n_wtables = size // w_arr.shape[0], w_arr.shape[1], len(w_tbls)
+        w_arr, w_tbls = weighted
+        weight_args = (w_arr, *w_tbls)
+        wper, wcount = size // w_arr.shape[0], w_arr.shape[1]
     counts = (len(rowed), len(scalars), len(weight_args))
 
     def tiled(c) -> _Columns:
@@ -1686,8 +1681,7 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
                 if not r.weighted:
                     return None
                 w_row = row if wper == 1 else row // wper
-                return TableMix(r.weighted[0], r.weighted[1:1 + n_wtables], r.weighted[1 + n_wtables:],
-                                w_row, row, wcount, width, at, zero)
+                return TableMix(r.weighted[0], r.weighted[1:], w_row, wcount, width, at, zero)
 
             def read(c) -> tuple:
                 at = tiled(c)
