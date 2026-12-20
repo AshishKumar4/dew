@@ -333,14 +333,10 @@ class _BlockCandidate(NamedTuple):
     seconds: float
 
 
-def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
-                         epilogue: str | None, *, calibrated: bool, warps: float) -> _BlockCandidate:
-    """Expand emitted roles over the grid, returning valid loads/stores and launch seconds.
-    When Layer 2 calibration is active for `(target, "rows")`, quotes via `emission.quote_emitted` with
-    emitted per-role live registers and warp count; otherwise preserves the uncalibrated analytical baseline
-    with zero grid/block drift (rows 18914, 18917).
-    Mosaic masks at the logical width. Triton reads to the physical extent of its BlockSpec.
-    """
+def _block_work(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
+                epilogue: str | None) -> tuple[cost.Work, int, tuple[emitted.Role, ...]]:
+    """Expand emitted roles over the grid without ranking/pricing (row 18986), returning `(work, programs,
+    roles)`. Mosaic masks at the logical width; Triton reads to the physical extent of its BlockSpec."""
     call, padded, stacked, extra_s, output_specs = launch
     queries, width = call.queries, call.width
     out_dtype, output_kinds = call.out_dtype, call.output_kinds
@@ -353,7 +349,7 @@ def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTar
     rows = batch * queries * heads
     launched = rows * blocks
     if launched == 0:
-        return _BlockCandidate(block, cost.Work(), 0, 0.0)
+        return cost.Work(), 0, ()
     block_roles = _merge_block_roles(launch, block, target, family, epilogue)
 
     pass_count = 2 if chunks > 1 else 1
@@ -407,6 +403,16 @@ def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTar
             total_device_bytes = values + stats + initial_bytes + side_bytes + written
     total = emitted_total.replace(device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
                                   span=float(passes), chains=(*emitted_total.chains, waited, *slots))
+    return total, launched, block_roles
+
+
+def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
+                         epilogue: str | None, *, calibrated: bool, warps: float) -> _BlockCandidate:
+    """Price `_block_work` for `block` on `target`, quoting via `emission.quote_emitted` when Layer 2
+    calibration is active for `(target, "rows")` and preserving the analytical baseline otherwise."""
+    total, launched, block_roles = _block_work(launch, block, target, family, epilogue)
+    if launched == 0:
+        return _BlockCandidate(block, total, 0, 0.0)
     if calibrated:
         emitted_launch = cost.EmittedLaunch(
             "merge", total, launched, 1, warps, tuple(role.live for role in block_roles)
@@ -415,13 +421,6 @@ def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTar
     else:
         seconds = cost.launch_seconds(total, launched, target)
     return _BlockCandidate(block, total, launched, seconds)
-
-
-def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
-                      epilogue: str | None) -> tuple[cost.Work, int]:
-    """Expand the emitted roles over the grid, returning `(work, programs)`."""
-    candidate = _candidate_for_block(launch, block, target, family, epilogue, calibrated=False, warps=0.0)
-    return candidate.work, candidate.programs
 
 
 TRITON_THREADS = emission.TRITON_WARPS * mgpu_utils.WARP_SIZE
@@ -489,13 +488,6 @@ def _planned_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge:
     return _cache.holding(_PLANNED, key, compute, PLANNED_HELD)
 
 
-def _planned_block(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
-                   ) -> tuple[int, cost.Work, int]:
-    """Choose the fastest channel block, returning `(block, work, programs)`."""
-    chosen = _planned_candidate(launch, target, merge=merge)
-    return chosen.block, chosen.work, chosen.programs
-
-
 def _hook_program(hook, kinds: tuple[Kind, ...], sides: tuple, rows: int, width: int) -> str | None:
     """A merge hook at the backend's actual fragment, with floating sides read as fp32."""
     if hook is None or isinstance(hook, str):
@@ -509,7 +501,7 @@ def _hook_program(hook, kinds: tuple[Kind, ...], sides: tuple, rows: int, width:
 _PLANNED: collections.OrderedDict = collections.OrderedDict()
 _MERGE_ROLES: collections.OrderedDict = collections.OrderedDict()
 PLANNED_HELD = 256
-"""The merge blocks `_planned_block` and emitted role tuples `_launch_for_block` hold, LRU-evicted."""
+"""The merge blocks `_planned_candidate` and emitted role tuples `_block_work` hold, LRU-evicted."""
 
 
 def launch_work(equation, target: targets.GpuTarget) -> cost.Work | None:
@@ -517,7 +509,7 @@ def launch_work(equation, target: targets.GpuTarget) -> cost.Work | None:
     params = dict(equation.params)
     backend = params.pop("merge")
     launch = _Merge(**params).typed(*(arg.aval for arg in equation.invars))
-    return _planned_block(launch, target, merge=backend)[1] if launch.native else None
+    return _planned_candidate(launch, target, merge=backend).work if launch.native else None
 
 
 MOSAIC_SLOWER = frozenset({"sm80", "sm90", "sm120"})
@@ -581,7 +573,7 @@ class MergedPadded(tuning.KernelOp):
     def _planned(self, ba, target) -> tuple[MergeLaunch, MergeConfig]:
         launch = self._call().typed(ba.arguments["padded"], ba.arguments["stacked"],
                                     *ba.arguments.get("extra", ()))
-        return launch, MergeConfig(_planned_block(launch, target, merge="mosaic")[0])
+        return launch, MergeConfig(_planned_candidate(launch, target, merge="mosaic").block)
 
     def _get_heuristics_config(self, ba) -> MergeConfig:
         return self._planned(ba, generation.gpu_target())[1]
@@ -733,7 +725,7 @@ def _on_cuda(padded, stacked, *extra, merge=None, **params):
         return MergedPadded(**params, family=targets.family(target.generation) or "mma.sync",
                             output_dtypes=tuple(kept_dtype(side.dtype) for side in launch.sides))(
                                 padded, stacked, tuple(extra))
-    block = _planned_block(launch, target, merge=merge)[0]
+    block = _planned_candidate(launch, target, merge=merge).block
     return _launch(padded, stacked, *extra, **params, block=block)
 
 

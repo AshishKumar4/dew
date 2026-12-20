@@ -329,6 +329,12 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
         bounds = None if runs is None else jnp.asarray(runs)
         got = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), bounds, held, interpret=True)
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
+    # Disjoint document IDs across query tiles and word blocks must short-circuit to exact zeros (row 19032).
+    disjoint_q = np.full((rows, queries), 5, np.int32)
+    disjoint_k = np.full((rows, keys), 2, np.int32)
+    got_empty = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own),
+                            (jnp.asarray(disjoint_q), jnp.asarray(disjoint_k)), interpret=True)
+    np.testing.assert_array_equal(np.asarray(got_empty), np.zeros_like(np.asarray(got_empty)))
 
 
 def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int], list]:

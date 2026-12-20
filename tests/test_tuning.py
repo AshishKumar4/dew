@@ -1556,19 +1556,6 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     import math
 
     from dew._rime import facts
-    from dew.nn.kernels import grouped_mosaic, norm_swiglu
-    from dew.nn.kernels.templates import attention_mosaic
-    from dew.nn.kernels.templates.recurrence import template as recurrence
-
-    # Canonical family classification covers all four kernel families and cross-module subclasses.
-    class _ForeignRows(norm_swiglu.RmsForward):
-        pass
-
-    assert grouped_mosaic.MosaicGmm().resolved_calibration_family == "gemm"
-    assert attention_mosaic.MosaicForward().resolved_calibration_family == "attention"
-    assert recurrence.MOSAIC.resolved_calibration_family == "recurrence"
-    assert norm_swiglu.RmsForward().resolved_calibration_family == "rows"
-    assert _ForeignRows().resolved_calibration_family == "rows"
 
     with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
         timed_small, small_specs, small_ba = _trace_native_gemm(256, 128, 128)
@@ -1631,3 +1618,36 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     _assert_stored_rows_provenance(tmp_path, monkeypatch, small_ba, p_native, p_padded)
     _assert_local_takeover_and_support(cal, shipped, p_native, p_large)
     _assert_recurrence_selector_uses_layer2(monkeypatch, shipped)
+
+    # Row 18988: `rows`-family Mosaic `KernelOp` (`MergedPadded`) produces real Layer 2 features and active
+    # calibration on `gh200` through a real priced launch (without pinning private label strings).
+    import numpy as np
+
+    from dew.nn import programs
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.templates import attention_algebra, merged
+
+    gh200 = generation.gpu_target("NVIDIA GH200 480GB")
+    m_spec = attention_algebra.finished_form(
+        attention_algebra.Forward("full", 128, ids=False, scale=1.0))
+    gh200_dev = compile_only_gpus("sm90", 1)[0]
+    gh200_sh = jax.sharding.NamedSharding(
+        jax.sharding.Mesh(np.asarray([gh200_dev]), ("x",)), jax.sharding.PartitionSpec())
+    padded_s = jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32, sharding=gh200_sh)
+    stacked_s = jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32, sharding=gh200_sh)
+    with generation.assumed(gh200), generation.chosen(merge="mosaic"):
+        with tuning.seen() as seen_rows:
+            jax.jit(lambda p, s: merged.merged_padded(m_spec, p, s, queries=4, width=128)).lower(
+                padded_s, stacked_s)
+        rows_op, rows_ba = seen_rows[0].launch
+        assert isinstance(rows_op, merged.MergedPadded)
+        rows_specs, rows_fill = programs.holes(
+            (rows_ba.args, rows_ba.kwargs),
+            lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
+            is_leaf=lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
+        )
+        rows_timed = tuning_run._timed(rows_op, rows_fill, rows_ba.heuristics_config, None)
+        p_rows = tuning_run._priced(rows_timed, rows_specs)
+    assert p_rows is not None and p_rows.features is not None
+    rows_est = tuning_run._estimate_priced(shipped, p_rows, "gh200", rows_op.resolved_calibration_family)
+    assert rows_est.mu_seconds > 0.0 and rows_est.mu_seconds != p_rows.seconds

@@ -212,7 +212,10 @@ def dew_points(args):
 
     began = time.perf_counter()
     mesh = None if args.mesh is None else MeshSpec(**args.mesh)
-    task = dew.pipeline(args.model, mesh=mesh, dtype="bfloat16", param_dtype="bfloat16")
+    load_kwargs = {"mesh": mesh, "dtype": "bfloat16", "param_dtype": "bfloat16"}
+    if args.text_only:
+        load_kwargs["text_only"] = True
+    task = dew.pipeline(args.model, **load_kwargs)
     if not isinstance(task, TextGeneration):
         raise ValueError(f"{args.model} loads a {type(task).__name__}, not a text generation it serves")
     task = dataclasses.replace(task, sampling=Sampling(temperature=0, eos_token_ids=None))
@@ -262,6 +265,10 @@ def dew_points(args):
                  "prompt_sha256": hashlib.sha256(prompts.tobytes()).hexdigest(),
                  "measured_recompiles": compiles.count}
         compiles.__exit__()
+        if args.in_process_peak:
+            peaks_in_proc = [stats["peak_bytes_in_use"] for dev in jax.local_devices()
+                             if (stats := dev.memory_stats()) and "peak_bytes_in_use" in stats]
+            point["peak_device_bytes"] = max(peaks_in_proc) if peaks_in_proc else None
         if args.rate:
             opened = prompts_for(slots, args.requests or 6 * slots, args.prompt, args.vocab_limit)
             point["open_loop"] = [dew_open(server, opened, args.output, rate) for rate in args.rate]
@@ -438,6 +445,11 @@ def main():
     parser.add_argument("--peak-run", type=int,
                         help="Dew: run slot count N of --slots alone, for its measured peak "
                              "(tools/peak_memory.py), writing nothing")
+    parser.add_argument("--text-only", action="store_true",
+                        help="Dew: load only the text backbone when benchmarking a multimodal checkpoint")
+    parser.add_argument("--in-process-peak", action="store_true",
+                        help="Dew: read device peak_bytes_in_use in-process instead of spawning a separate "
+                             "peak subprocess per --slots entry")
     args = parser.parse_args()
     args.slots = [int(value) for value in args.slots.split(",")]
     args.rate = [float(value) for value in args.rate.split(",") if value]
@@ -473,10 +485,11 @@ def main():
     # measuring only None.
     peaks = ([peak_memory.measured([os.path.abspath(__file__), *sys.argv[1:], "--peak-run", str(index)])
               for index in range(len(args.slots))]
-             if args.backend == "dew" and peak_memory.keeps_high_water() else None)
+             if args.backend == "dew" and not args.in_process_peak and peak_memory.keeps_high_water()
+             else None)
     hardware, points = (dew_points(args) if args.backend == "dew"
                         else asyncio.run(engine_of(args.backend)(args)))
-    if args.backend == "dew":
+    if args.backend == "dew" and not args.in_process_peak:
         for point, peak in zip(points, peaks or [[None]] * len(points), strict=True):
             kept = [held for held in peak if held is not None]
             point["peak_device_bytes"] = max(kept) if kept and len(kept) == len(peak) else None

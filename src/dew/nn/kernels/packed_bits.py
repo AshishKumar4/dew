@@ -6,6 +6,7 @@ gathers down the selection's columns, a query's row apart from its neighbour's (
 QSA step at 32768 queries, beside its top-k mask's 5.78 ms and its attention's 3.16 ms). A program here
 takes a block of queries and of words: a word's 32 keys' entries read once, each bit's choices gathered along
 its queries' rows of the selection (a word's keys' entries adjacent), its words written along the queries."""
+import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton
@@ -40,19 +41,45 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
         run = None if own_ref is None else tuple(
             triton.load(own_ref.at[row, query, end], mask=held, other=0)[:, None] for end in (0, 1))
         own_id = triton.load(ids[0].at[row, query], mask=held, other=0)[:, None] if ids else None
-        packed = jnp.zeros((QUERIES, WORDS), jnp.int32)
-        for bit in range(32):
-            key = word * 32 + bit
-            at = triton.load(entry_ref.at[row, key], mask=within, other=-1)
-            named = (at >= 0) & (at < entries)
-            seen = triton.load(chosen_ref.at[row, query[:, None], jnp.clip(at, 0, entries - 1)[None, :]],
-                               mask=held[:, None] & named[None, :], other=0) != 0
-            if run is not None:
-                seen = seen | ((key[None, :] >= run[0]) & (key[None, :] < run[1]))
-            if ids:
-                key_id = triton.load(ids[1].at[row, key], mask=within, other=0)[None, :]
-                seen = seen & (key_id == own_id) & (key_id != 0)
-            packed = packed | jnp.where(seen, jnp.left_shift(jnp.int32(1), bit), 0)
+
+        def pack_active():
+            packed = jnp.zeros((QUERIES, WORDS), jnp.int32)
+            for bit in range(32):
+                key = word * 32 + bit
+                at = triton.load(entry_ref.at[row, key], mask=within, other=-1)
+                named = (at >= 0) & (at < entries)
+                if ids:
+                    key_id = triton.load(ids[1].at[row, key], mask=within, other=0)[None, :]
+                    same_doc = (key_id == own_id) & (key_id != 0)
+                    load_mask = held[:, None] & named[None, :] & same_doc
+                else:
+                    same_doc = None
+                    load_mask = held[:, None] & named[None, :]
+                seen = triton.load(chosen_ref.at[row, query[:, None], jnp.clip(at, 0, entries - 1)[None, :]],
+                                   mask=load_mask, other=0) != 0
+                if run is not None:
+                    seen = seen | ((key[None, :] >= run[0]) & (key[None, :] < run[1]))
+                if same_doc is not None:
+                    seen = seen & same_doc
+                packed = packed | jnp.where(seen, jnp.left_shift(jnp.int32(1), bit), 0)
+            return packed
+
+        if ids:
+            # Skip the 32-bit gather loop whenever this query tile's nonzero document IDs have an empty
+            # interval overlap with this word block's nonzero document IDs (sound for arbitrary ID ordering).
+            block_keys = block * (WORDS * 32) + jnp.arange(WORDS * 32)
+            k_within = block_keys < words * 32
+            k_ids = triton.load(ids[1].at[row, block_keys], mask=k_within, other=0)
+            q_vec = own_id[:, 0]
+            q_live, k_live = held & (q_vec != 0), k_within & (k_ids != 0)
+            hi = jnp.int32(jnp.iinfo(jnp.int32).max)
+            lo = jnp.int32(jnp.iinfo(jnp.int32).min)
+            q_min, q_max = jnp.min(jnp.where(q_live, q_vec, hi)), jnp.max(jnp.where(q_live, q_vec, lo))
+            k_min, k_max = jnp.min(jnp.where(k_live, k_ids, hi)), jnp.max(jnp.where(k_live, k_ids, lo))
+            overlap = jnp.any(q_live) & jnp.any(k_live) & (q_min <= k_max) & (k_min <= q_max)
+            packed = jax.lax.cond(overlap, pack_active, lambda: jnp.zeros((QUERIES, WORDS), jnp.int32))
+        else:
+            packed = pack_active()
         triton.store(out_ref.at[row, word[:, None], query[None, :]], packed.T,
                      mask=within[:, None] & held[None, :])
 
