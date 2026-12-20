@@ -392,23 +392,27 @@ class _ConcatenatedPair(nn.Module):
     joined: bool = True
     dtype: jnp.dtype = jnp.bfloat16
     widths: tuple[int, int] = (128, 128)
+    beside: bool = False
 
     @nn.compact
     def __call__(self, x):
-        from dew.nn.joined import concatenated_dense, concatenates
+        from dew.nn.joined import concatenated_dense, concatenates, side_by_side
         from dew.nn.precision import float32_dot_general
 
         down, inject = (Dense(width, use_bias=False, dtype=self.dtype, dot_general=float32_dot_general,
                               name=name)
                         for name, width in zip(("down", "inject"), self.widths, strict=True))
         if self.joined and concatenates((down, inject), x):
+            if self.beside:
+                plan = side_by_side((down, inject), x)
+                assert plan is not None
+                return plan()
             return concatenated_dense(x, (down, inject))
         return down(x), inject(x)
 
 
-@pytest.mark.parametrize("widths", [(128, 128), (320, 4)],
-                         ids=["whole tiles", "a site's rank and its inject"])
-def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(widths):
+@pytest.mark.parametrize(("widths", "beside"), [((128, 128), True), ((320, 4), True), ((320, 4), False)])
+def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(widths, beside):
     """Projections `joined.concatenated_dense` joins (a hyper-connection's down and inject: a Qwen4-Exp
     site's low rank 320 and its four streams' inject, neither whole column tiles) side by side, interpreted
     on an assumed H100 with the template named, are one launch over both kernels' columns, each its own
@@ -438,9 +442,12 @@ def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(
                               for key, width in zip(keys, (shape[-1], *widths), strict=True))
             return params, x, tuple(cotangents)
 
-        assert_as_exact(with_gradients(pair().apply), with_gradients(pair(joined=False).apply), draw,
-                        "a concatenated pair side by side", seeds=8, truth_fn=truth)
-    assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
+        assert_as_exact(with_gradients(pair(beside=beside).apply), with_gradients(pair(joined=False).apply),
+                        draw, "a concatenated pair", seeds=8, truth_fn=truth)
+    forwards = [args for each in launches if "kernel" in (args := each.arguments.arguments)
+                and not args.get("trans_rhs")]
+    assert any(bool(args.get("beside")) == beside and args["kernel"].shape[-1] == (
+        widths[0] if beside else sum(widths)) for args in forwards), forwards
 
 
 @pytest.mark.parametrize(("rows", "widths", "beside"), [

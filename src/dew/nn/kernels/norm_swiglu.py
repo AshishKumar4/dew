@@ -1156,7 +1156,7 @@ def _norm_walk(ba, *, reverse: bool):
     if (lowers and args.get('collapse') is None and args.get('inject') is None
             and args.get('cotangent') is None
             and (branch is None or (not reverse and branch.shape == x.shape))):
-        height = rows.grouped_height(target, size, width, period, x.dtype, mosaic=True)
+        height = rows.grouped_height(size, width, period, x.dtype, mosaic=True)
         if height is not None:
             return height, True, period, target
     block = _row_block(width)
