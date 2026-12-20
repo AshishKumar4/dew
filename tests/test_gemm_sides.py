@@ -533,7 +533,7 @@ def _check_reduced_spec_consumers(f32, mesh2x2, uk_max) -> None:
     `reduced`/`unreduced` via `spec_partitions`/`with_partitions` without crashing or dropping reduction
     metadata on unrelated axes (row 17983)."""
     from dew.algebra import fusion, leaves
-    from dew.nn import attention_masks, scatter
+    from dew.nn import attention_masks, scatter, sharding
     from dew.nn.kernels import recurrence_chunk, recurrence_inner
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.mixers import mamba
@@ -574,10 +574,13 @@ def _check_reduced_spec_consumers(f32, mesh2x2, uk_max) -> None:
         whole_k = jax.eval_shape(lambda q, k: attention_masks.whole_beside(q, k), q_arr, k_arr)
         assert whole_k.sharding.spec == P(None, None, None, None, reduced={"data"}), whole_k
 
-        # 3. recurrence_chunk._mapped_alike and _rows_local preserve reduced metadata without spec indexing.
+        # 3. sharding.rows_like, recurrence_chunk._mapped_alike, and _rows_local preserve reduced metadata.
         rec_spec = P("seq", None, None, None, reduced={"data"})
         rec_arr = jax.ShapeDtypeStruct((2, 2, 2, 4), f32, sharding=NS(mesh2x2, rec_spec))
         rep_arr = jax.ShapeDtypeStruct((2, 2, 2, 4), f32, sharding=NS(mesh2x2, P()))
+        red_rep = jax.ShapeDtypeStruct((2, 2, 2, 4), f32, sharding=NS(mesh2x2, P(reduced={"data"})))
+        rows_out = jax.eval_shape(lambda x, like: sharding.rows_like(x, like), red_rep, rec_arr)
+        assert rows_out.sharding.spec == rec_spec, rows_out
         mapped_red, mapped_rep = jax.eval_shape(
             lambda a, b: recurrence_chunk._mapped_alike((a, b)), rec_arr, rep_arr)
         assert mapped_red.sharding.spec == rec_spec, mapped_red
