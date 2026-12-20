@@ -702,7 +702,7 @@ def _check_pretrace_resource_refusal_and_restore(
 
     live_link = Link(4.56e11, 2.0e15)
     tp_cpu_mesh = MeshSpec(tensor=2).build(jax.devices("cpu")[:2])
-    tp_base = fine_tune(tp_cpu_mesh, dtype="float32", links={"tensor": live_link})
+    tp_base = fine_tune(tp_cpu_mesh, dtype="float32", links={"tensor": artifact_link})
     with tp_base._compiler.recording_pretrace():
         tp_base.fit(batch, steps=1, log_every=1)
     assert tp_base.executable is not None and tp_base._compiler._last_pretrace is not None
