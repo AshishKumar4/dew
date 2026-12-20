@@ -973,7 +973,8 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     threads = _warps() if warps is None else warps
     if (grouped and height > 1 and threads == _warps() and not along and formed is None and parts == 1
             and all(entry == (1, False, False) for entry in spread)
-            and height == grouped_height(size, width, period, x.dtype, mosaic=mosaic)):
+            and height == grouped_height(target, size, width, period, x.dtype, mosaic=mosaic,
+                                         interpret=interpret)):
         return _grouped_reduce_rows(
             arrays, weight, statistics, terms, finish, name=name, dtypes=dtypes, interpret=interpret,
             size=size, width=width, height=height, live=live, asked=programs if reverse else None)
@@ -1052,12 +1053,15 @@ def _reduction_scratch(target, rowed, width, columns, *, partial: bool, pair: bo
     return scratch, len(scratch), False, False
 
 
-def grouped_height(size: int, width: int, period: int, dtype, *, mosaic: bool) -> int | None:
+def grouped_height(target, size: int, width: int, period: int, dtype, *, mosaic: bool,
+                   interpret: bool) -> int | None:
     """Rows reduced together with warp shuffles. Each lane loads up to a 128-bit vector, and
     each row must fit within a warp. The rows of a block share one weight vector."""
-    # Use the placed or explicitly assumed device. A host-only call needs the serializable
-    # masked interpreter, not the GPU simulator's Python callbacks or its tuning grid.
-    target = generation.gpu_target()
+    # Interpreted executables are serializable only on the masked interpreter. Use the GPU
+    # simulator's callbacks for an explicitly requested GPU interpretation. A later mesh
+    # context looking up a stored host key cannot change the interpreter of that call.
+    if interpret and generation.assumption() is None:
+        return None
     if period != 1 or not size or not width or width & (width - 1) or not warpgroups(target, mosaic):
         return None
     packed = scan.THREADS * copies.ROW_BYTES // jnp.dtype(dtype).itemsize
