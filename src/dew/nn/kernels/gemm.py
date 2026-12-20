@@ -1686,7 +1686,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
             summed = xla_products.xla_ragged_dot(values, jnp.swapaxes(mat_val, 1, 2), sizes,
                                                  precision=jax.lax.Precision.DEFAULT,
                                                  preferred_element_type=jnp.float32)
-            return _finished(summed, side_args, hooks.after(), dtypes, hooks.out_forms)
+            return _finished(summed, side_args, finish, dtypes, hooks.out_forms)
 
         def mosaic(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest, interpret):
             gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
@@ -1695,7 +1695,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
             out = launch(lhs_codes, mat_codes, sizes, (), side_args, None, None, *gather_arg,
                          out_dtype=dtypes[0].name, trans_rhs=True, interpret=interpret, scales=scales,
                          hooks=hooks, dense=dense)
-            return (out,) if hooks.epilogue is None else tuple(out)
+            return (out,) if finish is None else tuple(out)
 
         # Protect the decoded dot so fusion cannot reroute it to the declined template.
         kept = marked(Protected(), portable)
