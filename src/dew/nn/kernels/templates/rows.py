@@ -153,27 +153,14 @@ class Row:
         return scan.summed(values.astype(jnp.float32), self.held, interpret=self.interpret)
 
     def radix_top_k(self, held, top_k: int, *, mask_least: bool = False):
-        """Top-`k` `int8` selection mask of signed 32-bit order keys `held` via four 8-bit SMEM histogram
-        passes and one integer tie-prefix pass (`scan.radix_top_k`)."""
+        """Top-`k` `int8` selection mask of signed 32-bit order keys `held` via the shared radix pass
+        scheduler (`scan.radix_top_k`)."""
         return scan.radix_top_k(held, top_k, self.exchanged, mask_least=mask_least, interpret=self.interpret)
 
-    def radix_zero(self) -> None:
-        """Clear the shared 256-bin radix histogram (`scan.radix_zero`)."""
-        scan.radix_zero(self.exchanged, interpret=self.interpret)
-
-    def radix_count(self, held, prefix, shift: int) -> None:
-        """Accumulate a tile's byte-`shift` digits into the shared radix histogram (`scan.radix_count`)."""
-        scan.radix_count(held, prefix, shift, self.exchanged, interpret=self.interpret)
-
-    def radix_pick(self, prefix, rem, shift: int, *, zero_next: bool):
-        """Pick the next byte of the k-th threshold from the shared radix histogram (`scan.radix_pick`)."""
-        return scan.radix_pick(prefix, rem, shift, self.exchanged, zero_next=zero_next,
-                               interpret=self.interpret)
-
-    def radix_tie_mask(self, held, prefix, room, before, *, mask_least: bool = False):
-        """Emit a tile's `int8` top-`k` mask and updated tie count (`scan.radix_tie_mask`)."""
-        return scan.radix_tie_mask(held, prefix, room, before, self.exchanged, mask_least=mask_least,
-                                   interpret=self.interpret)
+    def radix_select_tiles(self, tiles, top_k: int, *, mask_least: bool = False) -> None:
+        """Select top-`k` across multi-tile row `tiles` via the shared radix pass scheduler
+        (`scan.radix_select_tiles`)."""
+        scan.radix_select_tiles(tiles, top_k, self.exchanged, mask_least=mask_least, interpret=self.interpret)
 
 
 def _padded_row(array, width: int, fill):
@@ -305,6 +292,29 @@ def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pa
     (out,) = _warpgroup(entry, given, declared, name=name, grid=(rows,), width=tile, vectors=held,
                         interpret=interpret, scratch=all_scratch, scalars=scalars)
     return out[:, :size]
+
+
+def radix_top_k(values, top_k: int, *, tile: int, pad, name: str = "top_k_mask", beside: tuple = (),
+                form: Callable | None = None, mask_least: bool = False, stage_dtype=jnp.int32,
+                held: int = 2, scalars: int = 24):
+    """One toolkit radix top-`k` walk over rows `[R, T]` (row 17946): single-tile rows (`<= tile`) take the
+    register-resident `map_rows` specialization (`Row.radix_top_k`), while wider rows walk `tile`-entry tiles
+    via `map_row_tiles` (`Row.radix_select_tiles`, auto-staging in SMEM when `_row_tiles_scratch` fits)."""
+    if values.shape[1] <= tile:
+        def choose_single(row, loaded, *extra):
+            keys = form(loaded, *extra) if form is not None else loaded
+            return (row.radix_top_k(keys, top_k, mask_least=mask_least),)
+
+        def out_type(padded_x):
+            return (outputs.output(jnp.int8, outputs.axis(padded_x, 0), outputs.axis(padded_x, 1)),)
+
+        (chosen,) = map_rows(values, choose_single, out_type=out_type, name=name, pad=pad, radix=True,
+                             beside=beside, held=held, scalars=scalars)
+        return chosen[:, :values.shape[1]]
+    return map_row_tiles(
+        values, lambda row, tiles: row.radix_select_tiles(tiles, top_k, mask_least=mask_least),
+        tile=tile, out_dtype=jnp.int8, name=name, pad=pad, radix=True, beside=beside, form=form,
+        stage_dtype=stage_dtype, held=held, scalars=scalars)
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
@@ -1591,9 +1601,7 @@ class TableMix:
 
     weights_ref: Any
     tables: tuple
-    scalars: tuple
     weight_row: Any
-    row: Any
     count: int
     width: int
     at: "_Columns"
@@ -1601,9 +1609,6 @@ class TableMix:
 
     def read(self, table: int, index, part: int = 0) -> jax.Array:
         return self.at.row(self.tables[table], index, part * self.width)
-
-    def scalar(self, which: int, index) -> jax.Array:
-        return self.scalars[which][self.row, index].astype(jnp.float32)
 
     def fold[T](self, initial: T, body: Callable) -> T:
         """Accumulate `body(k, w, acc)` over active weight indices `k` with nonzero `w`."""
@@ -1626,14 +1631,14 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
              width: int, name: str, interpret, keeping: tuple[int, Callable] | None = None,
              noting: tuple[int, Callable] | None = None, per_row: Callable | None = None,
              mosaic: bool = True,
-             weighted: tuple[jax.Array, tuple[jax.Array, ...], tuple[jax.Array, ...]] | None = None
+             weighted: tuple[jax.Array, tuple[jax.Array, ...]] | None = None
              ) -> RowWalked:
     """One-launch warpgroup row reduction and/or map (`RowWalked`): each program walks a contiguous share of
     whole rows over column tiles (keeping document-local compact tables L1-hot). When `walk.sums > 0`,
     `summed(rows, scalars, tables)` yields `walk.sums` summand tiles exchanged once a row; when `walk.sums ==
     0`, runs a single-pass map with no barriers. `finished(totals, rows, scalars, tables)` emits output tiles
-    and `walk.accumulated` partial table contributions. `weighted` holds `(weights, given_tables,
-    extra_scalars)` providing a `TableMix` skipping zero weights uniformly."""
+    and `walk.accumulated` partial table contributions. `weighted` holds `(weights, given_tables)` providing
+    a `TableMix` skipping zero weights uniformly."""
     kept = 0 if keeping is None else keeping[0]
     noted, note = (0, None) if noting is None else noting
     plan = _row_plan(width, walk, kept=kept, mosaic=mosaic)
@@ -1646,11 +1651,11 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
     rpers = tuple(size // array.shape[0] for array in rowed)
     pers = tuple(size // array.shape[0] for array in scalars)
     if weighted is None:
-        weight_args, wper, wcount, n_wtables = (), 0, 0, 0
+        weight_args, wper, wcount = (), 0, 0
     else:
-        w_arr, w_tbls, w_scals = weighted
-        weight_args = (w_arr, *w_tbls, *w_scals)
-        wper, wcount, n_wtables = size // w_arr.shape[0], w_arr.shape[1], len(w_tbls)
+        w_arr, w_tbls = weighted
+        weight_args = (w_arr, *w_tbls)
+        wper, wcount = size // w_arr.shape[0], w_arr.shape[1]
     counts = (len(rowed), len(scalars), len(weight_args))
 
     def tiled(c) -> _Columns:
@@ -1676,8 +1681,7 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
                 if not r.weighted:
                     return None
                 w_row = row if wper == 1 else row // wper
-                return TableMix(r.weighted[0], r.weighted[1:1 + n_wtables], r.weighted[1 + n_wtables:],
-                                w_row, row, wcount, width, at, zero)
+                return TableMix(r.weighted[0], r.weighted[1:], w_row, wcount, width, at, zero)
 
             def read(c) -> tuple:
                 at = tiled(c)

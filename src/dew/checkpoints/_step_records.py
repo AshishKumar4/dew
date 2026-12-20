@@ -10,7 +10,7 @@ import copy
 import dataclasses
 import json
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import jax
@@ -308,15 +308,17 @@ def _commit_origin(checkpoints: Checkpoints, step: int, *, local: bool) -> tuple
     return commit, (r0_commit if isinstance(r0_commit, int) else None)
 
 
-def step_provenance(checkpoints: Checkpoints, step: int, *,
+def step_provenance(checkpoints: Checkpoints, step: int,
                     snapshot: _StepFacts | None = None,
                     local: bool | None = None) -> StepProvenance:
     """Generation-bound provenance for `step`, reusing in-memory `snapshot` and `Selected` metadata."""
+    from dew.checkpoints._payloads import RESUME
+
     local_latest = checkpoints._local_latest()
     from_local = (step == local_latest) if local is None else local
     held = checkpoints._custom_of(step) if snapshot is None else (snapshot.custom_metadata or {})
     raw_save = held.get("save")
-    newest = checkpoints._newest(None, local_latest)
+    newest = checkpoints._newest(RESUME, local_latest)
     commit_ns, attestation_ns = _commit_origin(checkpoints, step, local=from_local)
     return StepProvenance(
         run_directory=checkpoints.directory,
@@ -341,47 +343,70 @@ def _recorded_local_dir(raw: Mapping[str, object] | None) -> str | None:
     return os.path.join(local_root, name) if isinstance(local_root, str) and isinstance(name, str) else None
 
 
-def _committed_steps(directory: epath.Path) -> list[tuple[int, epath.Path]]:
-    with contextlib.suppress(OSError):
-        return [
-            (int(entry.name), entry) for entry in directory.iterdir()
-            if entry.name.isdigit() and (entry / "_CHECKPOINT_METADATA").exists()
-        ]
-    return []
+def newest_committed_step(
+    directory: str | epath.Path,
+    role: str | None = None,
+    *,
+    steps: Sequence[int] | None = None,
+    complete: Callable[[int], bool] | None = None,
+    roles_of: Callable[[int], frozenset[str]] | None = None,
+) -> int | None:
+    """Newest finalized step in `directory` holding `role` (or any finalized step when `role` is None),
+    shared by `Checkpoints._newest` and legacy ramp preservation without opening array stores."""
+    from dew.checkpoints._payloads import _held_payloads, roles_held
+
+    root = epath.Path(directory)
+    if steps is None:
+        if not root.exists():
+            return None
+        steps = [found.step for found in ocp.step.standard_name_format().find_all(str(root))]
+    for step in sorted(steps, reverse=True):
+        step_path = root / str(step)
+        is_complete = (complete(step) if complete is not None
+                       else step_path.exists() and ocp.utils.is_checkpoint_finalized(step_path))
+        if not is_complete:
+            continue
+        if role is None:
+            return step
+        held = (roles_of(step) if roles_of is not None else roles_held(
+            _held_payloads(str(step_path)),
+            lambda p=step_path: {} if (h := step_header(p)) is None else (h.custom_metadata or {}),
+        ))
+        if role in held:
+            return step
+    return None
+
+
+def _directory_step_header(directory: epath.Path) -> tuple[int, ocp.metadata.StepMetadata] | None:
+    """Newest finalized resumable step and its header in `directory`, using the shared step selector."""
+    from dew.checkpoints._payloads import RESUME
+
+    step = newest_committed_step(directory, RESUME)
+    if step is None:
+        return None
+    header = step_header(directory / str(step))
+    return None if header is None else (step, header)
 
 
 def _latest_directory_provenances(run_directory: str) -> list[StepProvenance]:
-    """Provenances for every committed generation at the newest step across `run_directory` and the
-    outgoing `run.json`'s own rank-0 local tier, ordered local-first."""
+    """Provenances for every eligible outgoing resume generation across `run_directory` (its newest
+    resumable durable step) and the outgoing `run.json`'s own rank-0 local tier (its newest resumable local
+    step when at least as new as the durable step), ordered local-first."""
     root = epath.Path(run_directory)
-    candidates: list[tuple[int, bool, epath.Path]] = [
-        (step, False, step_path) for step, step_path in _committed_steps(root)
-    ]
+    durable = _directory_step_header(root)
     local_root = _recorded_local_dir(_read_json_mapping(root / "run.json"))
-    if local_root is not None:
-        rank0 = epath.Path(local_root) / "process0"
-        candidates.extend((step, True, step_path) for step, step_path in _committed_steps(rank0))
-    if not candidates:
-        return []
-    newest = max(step for step, _, _ in candidates)
-    at_newest = sorted((pair for pair in candidates if pair[0] == newest),
-                       key=lambda entry: (not entry[1], str(entry[2])))
+    local = _directory_step_header(epath.Path(local_root) / "process0") if local_root is not None else None
+    selected: list[tuple[int, ocp.metadata.StepMetadata]] = []
+    if local is not None and (durable is None or local[0] >= durable[0]):
+        selected.append(local)
+    if durable is not None:
+        selected.append(durable)
     found: list[StepProvenance] = []
-    seen: set[tuple[str | None, int | None]] = set()
-    for step, _, step_path in at_newest:
-        header = None
-        with contextlib.suppress(ValueError):
-            header = step_header(step_path)
-        if header is None:
-            continue
+    for step, header in selected:
         raw_save = (header.custom_metadata or {}).get("save")
         save = raw_save if isinstance(raw_save, str) else None
         commit = header.commit_timestamp_nsecs
         commit_ns = commit if isinstance(commit, int) else None
-        identity = (save, None if save is not None else commit_ns)
-        if identity in seen:
-            continue
-        seen.add(identity)
         found.append(StepProvenance(
             run_directory=run_directory, step=step, save=save, commit_ns=commit_ns, is_latest=True,
             attestation_ns=commit_ns))
@@ -424,33 +449,46 @@ def _step_ramp_record(provenance: StepProvenance) -> Mapping[str, object] | None
     return _read_local_attested_json(root / "run.json", provenance.attestation_ns, provenance.run_directory)
 
 
-def preserve_legacy_ramp(provenance: StepProvenance | None, run_directory: str) -> None:
-    """Freeze legacy ramp provenance once before an existing `run.json` is overwritten, so an interrupted
-    relaxed resume or direct `RunConfig.save` preserves attested generation provenance across the outgoing
-    run's persistent and local tiers and never attributes the new `run.json`'s ramp to an older cursor."""
+def preserve_legacy_ramp(run_directory: str, extra: Sequence[StepProvenance] = ()) -> None:
+    """Freeze all attested outgoing legacy generations across `run_directory`, its outgoing `run.json`'s
+    rank-0 local tier, and any already-admitted generation in `extra` once before `run.json` is overwritten,
+    so an interrupted relaxed resume, moved local tier, local-tier loss, or direct `RunConfig.save` keeps
+    every attested generation's ramp and never attributes the new `run.json`'s ramp to an older cursor."""
     from dew.data.ramp import recorded_ramp_record
 
     root = epath.Path(run_directory)
     legacy_file = root / LEGACY_RAMP_FILE
     if legacy_file.exists() or not (root / "run.json").exists():
         return
-    resolved = _latest_directory_provenances(run_directory) if provenance is None else [provenance]
-    if not resolved:
+    same_dir = str(root)
+    scoped_extra = tuple(entry for entry in extra if str(epath.Path(entry.run_directory)) == same_dir)
+    candidates = (*_latest_directory_provenances(run_directory), *scoped_extra)
+    if not candidates:
         return
     steps: dict[str, list[dict[str, object]]] = {}
-    for candidate in resolved:
+    seen: set[tuple[int, str | None, int | None]] = set()
+    for candidate in candidates:
         raw = _step_ramp_record(candidate)
         attested = None if raw is None else recorded_ramp_record(raw)
-        if attested is not None:
-            steps.setdefault(str(candidate.step), []).append({
-                "save": candidate.save,
-                **({} if candidate.save is not None else {"commit": candidate.commit_ns}),
-                "record": attested,
-            })
+        if attested is None:
+            continue
+        identity = (candidate.step, candidate.save,
+                    None if candidate.save is not None else candidate.commit_ns)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        steps.setdefault(str(candidate.step), []).append({
+            "save": candidate.save,
+            **({} if candidate.save is not None else {"commit": candidate.commit_ns}),
+            "record": attested,
+        })
     write_atomically(legacy_file, json.dumps({"steps": steps}, indent=2, sort_keys=True))
 
 
-def _with_run_ramp(saved: bytes, provenance: StepProvenance | None) -> bytes:
+type ProvenanceSource = StepProvenance | Callable[[], StepProvenance | None] | None
+
+
+def _with_run_ramp(saved: bytes, provenance: ProvenanceSource) -> bytes:
     """Backfill legacy `ramp_steps` from attested generation provenance when a pre-train cursor lacks it."""
     if provenance is None:
         return saved
@@ -458,12 +496,15 @@ def _with_run_ramp(saved: bytes, provenance: StepProvenance | None) -> bytes:
 
     if not needs_ramp_steps(saved):
         return saved
-    raw = _step_ramp_record(provenance)
+    resolved = provenance() if callable(provenance) else provenance
+    if resolved is None:
+        return saved
+    raw = _step_ramp_record(resolved)
     return saved if raw is None else ramp_held(saved, raw)
 
 
 def read_position(table: dict, where: str, share: DataPartition, *,
-                  provenance: StepProvenance | None = None) -> bytes:
+                  provenance: ProvenanceSource = None) -> bytes:
     """Translate a global cursor by record count, ignoring mount paths. A share-local cursor
     belongs only to readers of that same share. In both cases replicas must agree."""
     written = len(table['lengths'])

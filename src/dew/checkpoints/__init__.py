@@ -111,6 +111,7 @@ from dew.checkpoints._payloads import (
     _refuse_profiles_alone,
     _refuse_whole_item,
     _StepFacts,
+    roles_held,
 )
 from dew.checkpoints._published import (
     Retained,
@@ -158,6 +159,7 @@ from dew.checkpoints._step_records import (
     Selected,
     counted_processes,
     gather_positions,
+    newest_committed_step,
     read_position,
     saved_under,
     step_header,
@@ -1012,16 +1014,8 @@ class Checkpoints:
         return held.payloads if held else _held_payloads(self.path(step))
 
     def _roles_held(self, step: int) -> frozenset[str]:
-        """The readers `step`'s items serve (`ROLES`): its items, or for a step of one item (`ONE_ITEM`),
-        every reader of its whole state but where it was saved as its model alone, and its profiles where
-        it records them; a step another writer is saving, whose items Dew has not read, as a whole one."""
-        payloads = self._payloads(step)
-        if payloads and ONE_ITEM not in payloads:
-            return frozenset(payloads)
-        custom = self._custom(step) if payloads else {}
-        if custom.get('weights_only'):
-            return frozenset({MODEL})
-        return frozenset({MODEL, RESUME, *((PROFILES,) if custom.get('profiles') is not None else ())})
+        """The readers `step`'s items serve (`roles_held`), without reading metadata for split payloads."""
+        return roles_held(self._payloads(step), lambda: self._custom(step))
 
     def committed(self) -> list[int]:
         """The steps whose checkpoints have committed, oldest first, read from the store at each call
@@ -1328,11 +1322,12 @@ class Checkpoints:
 
     def _newest(self, reads: str | None, local: int | None) -> int | None:
         """Newest step holding `reads` among committed persistent saves and the local whole state."""
-        steps = (self._manager.all_steps() if self._manager is not None
-                 else [found.step for found in ocp.step.standard_name_format().find_all(self.directory)])
-        found = (step for step in sorted(steps, reverse=True)
-                 if self._complete(step) and (reads is None or reads in self._roles_held(step)))
-        persistent = next(found, None)
+        persistent = newest_committed_step(
+            self.directory, reads,
+            steps=None if self._manager is None else self._manager.all_steps(),
+            complete=self._complete,
+            roles_of=self._roles_held,
+        )
         return max((s for s in (persistent, local) if s is not None), default=None)
 
     def resumed(self, resume: Resume = "auto") -> int | None:
@@ -2137,7 +2132,7 @@ class Checkpoints:
         table = (read() if recovery is None else _from_table_record(self._from_holder(
             recovery.holders, lambda: _table_record(read()))))
         return read_position(table, self._local_source(step) if local else self.directory, share,
-                             provenance=step_provenance(self, step, snapshot=snapshot, local=local))
+                             provenance=lambda: step_provenance(self, step, snapshot, local))
 
     def rollout_state(self, step: int, template: Mapping[str, object]) -> dict | None:
         """Restore the rollout alone at the template's placement when the step saved one."""
@@ -2275,7 +2270,7 @@ class Checkpoints:
                                    _fields_of(placed, restored))
         table = None if mapping else restored.pop('position', None)
         saved = (None if table is None or share is None else read_position(
-            table, where, share, provenance=step_provenance(self, step, snapshot=snapshot, local=from_local)))
+            table, where, share, provenance=lambda: step_provenance(self, step, snapshot, from_local)))
         if typed is not None:
             named = typed if isinstance(typed, Mapping) else {name: getattr(typed, name) for name in restored}
             restored = _unstored(restored, {name: named[name] for name in restored})

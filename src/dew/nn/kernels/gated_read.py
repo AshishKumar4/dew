@@ -24,7 +24,7 @@ from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import outputs
 from dew.nn.kernels.templates.gemm import wide
 from dew.nn.precision import logistic_and_slope
-from dew.nn.sharding import automatic_axes, manual_map, typed_mesh
+from dew.nn.sharding import automatic_axes, manual_map, sums_first, typed_mesh
 
 ROWS = 8
 """The rows a program reads."""
@@ -38,6 +38,7 @@ def native_supported() -> bool:
     return generation.backend() == "gpu" and generation.triton_runs()
 
 
+@sums_first
 def read_reverse(up: jax.Array, streams: jax.Array, d_read: jax.Array, other: jax.Array | None = None, *,
                  axes=None, interpret: bool | None = None) -> tuple[jax.Array, jax.Array]:
     """`(d_up, d_streams)`, the cotangents of `_gated_read(ways, up, streams)`'s operands given its read's

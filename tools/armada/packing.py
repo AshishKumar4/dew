@@ -87,8 +87,9 @@ PLACED = ("src/", "tests/", "tools/", "examples/", "recipes/", "docs/", "tutoria
 or a workflow it read (followed.py's `HIDDEN_INPUTS`), a fixture its openers read. A native kernel package's
 sources (kernels/), which the environment installs as a built wheel, never as these files, a type stub, a
 license, an image and thresh's annotations are placed alike: each is the input of the files whose runs read
-it, of none where none does. rust/ is placed by its extension (digests.py's `NATIVE_BUILD`): what it is built
-from keys the rows whose runs read it (`native_build`), and no other. A change elsewhere is placed by none,
+it, of none where none does. rust/ is placed by its extension (digests.py's `NATIVE_BUILD`, owned by
+tools/rust_inputs.py): Cargo sources and licenses/highs-LICENSE key rows whose runs read `_rime.abi3.so`
+(`native_build`), while rust/lean/ is placed without re-keying normal CI rows or rebuilding Cargo. A change elsewhere is placed by none,
 and runs the whole suite (`policy`): a workflow change reran every file while no record placed it (5 of 10
 trains ran with the cache off, 0.75% of rows reused), a change to a kernel package's wrapper ran a train's
 whole suite on both Pythons, and a Rust head ran every train holding one cold."""

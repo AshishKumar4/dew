@@ -11,7 +11,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew.nn.sharding import explicit_spec, whole_along
+from dew.mesh import explicit_placement
+from dew.nn.sharding import explicit_spec, spec_partitions, whole_along
 
 WHOLE = slice(None)
 """An axis taken whole (a view's slice along an axis it does not cut)."""
@@ -31,6 +32,66 @@ column axis (`run_axis`), its tile `[rows, columns / runs]` of the accumulator's
 (`run_origins`), its hook taking each run's tile in their order where the operand's was; XLA's program reads
 each run's slice (`templates.gemm.sides.rows`): a hyper-connection's streams read beside the product whose
 columns gate them, none copied out of the streams' layout."""
+
+
+WHOLE_AXIS = 'whole'
+"""An epilogue side operand's axis its launch holds whole beside its launch axes: a leading or trailing index
+of a few entries (a knot's, a source's: an interpolation's packed tables `[knots * sources, columns]`, each
+row's weights `[rows, knots]`), staged entire with the side's tile, which its hook takes entry by entry
+(`entries`: a tuple of the side's tiles along its other axes), XLA's program and its derivatives alike, so a
+side of many small tables is one copy and one operand. A launch names it with its extent (`whole_axis`)."""
+
+
+def whole_axis(extent: int) -> str:
+    """A `WHOLE_AXIS` of `extent` entries as its launch names it (`gemm.sides.launchable`): every reader of
+    its tile's shape reads its extent there (`whole_of`)."""
+    return f'{WHOLE_AXIS} {extent}'
+
+
+def whole_of(axis) -> int | None:
+    """The extent of a launch's `whole_axis`, None for any other axis (a call's own `WHOLE_AXIS` too)."""
+    if not isinstance(axis, str) or not axis.startswith(f'{WHOLE_AXIS} '):
+        return None
+    return int(axis[len(WHOLE_AXIS) + 1:])
+
+
+def whole_extents(axes: Sequence[str]) -> dict:
+    """Each `whole_axis` of a launch's side on `axes` and its extent, to join the extents a launch states by
+    its own axes (`named`): an allocation's, a traced tile's."""
+    return {axis: extent for axis in axes if (extent := whole_of(axis)) is not None}
+
+
+def whole_origins(axes: Sequence[str]) -> dict:
+    """Where a launch's copy of a side on `axes` reads along each `whole_axis`: all of it."""
+    return dict.fromkeys(whole_extents(axes), WHOLE)
+
+
+def is_whole(axis) -> bool:
+    """Whether `axis` is a side's `WHOLE_AXIS`, as a call or a launch names it."""
+    return axis == WHOLE_AXIS or whole_of(axis) is not None
+
+
+def entries(value, axes: Sequence[str]):
+    """A side value (an array, a staged tile, or a stand-in's `jax.ShapeDtypeStruct`) on `axes` as its hook
+    takes it: along a `WHOLE_AXIS`, the tuple of its entries in order, each the side along its other axes;
+    any other side as it is."""
+    at = next((at for at, axis in enumerate(axes) if is_whole(axis)), None)
+    if at is None:
+        return value
+    if isinstance(value, jax.ShapeDtypeStruct):
+        entry = jax.ShapeDtypeStruct(value.shape[:at] + value.shape[at + 1:], value.dtype)
+        return (entry,) * value.shape[at]
+    from dew.nn.sharding import whole_along
+
+    # The axis whole on every device first (an Explicit split of it gathered once, its other dimensions
+    # placed as they were), each entry then its own slice.
+    whole = whole_along(value, at)
+    return tuple(jax.lax.index_in_dim(whole, index, at, keepdims=False) for index in range(value.shape[at]))
+
+
+def entry_axes(axes: Sequence[str]) -> tuple[str, ...]:
+    """The axes of each of a side's `entries`: its own but its `WHOLE_AXIS`."""
+    return tuple(axis for axis in axes if not is_whole(axis))
 
 
 def run_axis(run: int, runs: int) -> str:
@@ -174,10 +235,11 @@ def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows:
 
     axis = list(axes).index(GROUPS)
     groups = _rows_groups(whole_along(group_sizes.astype(jnp.int32), 0), rows)
-    placed = explicit_spec(array)
-    whole = None if placed is None else jax.sharding.NamedSharding(
-        placed.mesh, jax.sharding.PartitionSpec(*(None if at == axis else entry
-                                                  for at, entry in enumerate(placed.spec))))
+    # Its type's own spec, its sums to take kept (`explicit_placement`), where an Explicit axis splits it.
+    placed = explicit_placement(jax.typeof(array)) if explicit_spec(array) is not None else None
+    whole = None if placed is None else jax.sharding.NamedSharding(placed.mesh, placed.spec.update(
+        partitions=tuple(None if at == axis else entry
+                         for at, entry in enumerate(spec_partitions(placed.spec, array.ndim)))))
     stated = [["rows" if at == axis else [[0, at]] for at in range(array.ndim)]]
     with set_xla_metadata(**{OUTPUT_DIMS: json.dumps(stated)}):
         return array.at[(WHOLE,) * axis + (groups,)].get(

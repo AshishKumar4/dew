@@ -2,7 +2,10 @@
 # their fixtures and support modules live, so none ship in it.
 prune tests
 # Rime, the wheel's native module's source (setup.py builds it through tools/build_rust.sh), without a build of it.
+# BEGIN rust_inputs.EXTENSION_BUILD (sync via: python3 tools/rust_inputs.py sync-manifest)
 graft rust
 prune rust/target
-include rust-toolchain.toml tools/build_rust.sh tools/rust_toolchain.sh tools/sync_tree.py
+prune rust/lean
+include rust-toolchain.toml licenses/highs-LICENSE tools/build_rust.sh tools/sync_tree.py tools/rust_toolchain.sh tools/rust_inputs.py
+# END rust_inputs.EXTENSION_BUILD
 exclude src/_rime*.so

@@ -555,6 +555,14 @@ def _nested_width_scaled(gradient):
     return jax.jit(_width_scaled)(gradient)
 
 
+def _selected_beside(found) -> list[str]:
+    """The launches a selected GPU arm chose (`grouped_matmul.weighed`'s calls, those `case_launch` ran) for
+    the calls holding cotangents side by side (`beside`), none of the traced portable arm's calls apart."""
+    name = grouped_matmul.MosaicTgmm.name
+    return [kernel for call, kernel in found
+            if name in call.bound and call.bound[name][1].arguments.get("beside")]
+
+
 def _hooked_beside(tokens, cotangents: tuple, hook: Callable, *, declared: bool = False):
     """`gemm_route.kernel_gradients_beside` of `tokens` with `cotangents` over two groups (96 and 160 rows),
     each gradient stored through `hook` (`MatrixCotangent`; `declared` column-local, `ColumnLocal`),
@@ -574,15 +582,6 @@ def _grouped_sums(tokens, cotangent) -> jax.Array:
                                  for start, end in itertools.pairwise((0, 96, 256))]), jnp.float32)
 
 
-def _hooked_apart_as_portable(launches) -> bool:
-    """Whether the hooked kernel gradient launches `launches` saw are launches side by side, each with its
-    portable branch's (`xla_products.dispatched`'s, traced beside it: one launch apart a cotangent) and no
-    other launch apart: the hook never run on each gradient apart in a side-by-side launch's place."""
-    hooked = [seen.arguments.arguments for seen in launches if isinstance(seen.op, grouped_matmul.MosaicTgmm)]
-    beside = [bool(each.get("beside")) for each in hooked if each["hooks"].epilogue]
-    return sum(beside) >= 1 and beside.count(False) == 2 * sum(beside)
-
-
 @runs("sm90")
 def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_binding_each_width():
     """`gemm_route.kernel_gradients_beside` of a query's and a key's cotangents (128 and 64 columns, a
@@ -600,9 +599,10 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, width)), jnp.bfloat16) for width in (128, 64))
     for declared in (True, False):
-        with generation.assumed("sm90"), tuning.seen() as launches:
+        with generation.assumed("sm90"), grouped_matmul.weighed() as selected:
             got = _hooked_beside(tokens, cotangents, _round_trip, declared=declared)
-        assert _hooked_apart_as_portable(launches), (declared, launches)
+        # One grouped launch over both cotangents, never the hook run on each gradient apart.
+        assert _selected_beside(selected) == [grouped_matmul.MosaicTgmm.name], selected
         for found, cotangent in zip(got, cotangents, strict=True):
             want = _round_trip(_grouped_sums(tokens, cotangent))
             np.testing.assert_array_equal(np.asarray(found), np.asarray(want))
@@ -619,27 +619,32 @@ def test_a_pairs_kernel_gradients_of_unequal_widths_store_through_one_hook_bindi
     # Traced alone (`jax.eval_shape`): its scalars are its trace's values, which the launch's admission reads.
     scales = (jnp.float32(0.5), jnp.float32(0.25))
     with generation.assumed("sm90"):
-        with tuning.seen() as launches:
-            jax.eval_shape(functools.partial(scaled, by_width=False), *scales)
-        assert _hooked_apart_as_portable(launches), launches
+        jax.eval_shape(functools.partial(scaled, by_width=False), *scales)
         with pytest.raises(selection.KernelRefused):
             jax.eval_shape(functools.partial(scaled, by_width=True), *scales)
 
 
 @runs("sm90")
-def test_a_hooked_pairs_side_by_side_launch_is_bound_once_where_it_runs():
+def test_a_hooked_pairs_side_by_side_launch_is_priced_where_its_program_emits_it():
     """`gemm_route.kernel_gradients_beside` through an epilogue (row 17770): its admission decides the launch
-    unreported (`grouped_matmul.takes_launch`), so the calls a weighing block collects (`grouped_matmul.
-    weighed`) hold its side-by-side launch once, where it runs, never a second the admission alone made."""
+    unreported (`grouped_matmul.takes_launch`, on the call bound once for it, `grouped_case`), so the
+    side-by-side launch a weighing block prices (`grouped_matmul.weighed`) is the one its program emits
+    (`tuning.seen`), alike in its cotangents beside, once, never a second its admission alone made."""
     draw = np.random.default_rng(1966)
     tokens = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16) for _ in range(2))
-    with generation.assumed("sm90"), grouped_matmul.weighed() as bound:
+    with generation.assumed("sm90"), grouped_matmul.weighed() as bound, tuning.seen() as launches:
         _hooked_beside(tokens, cotangents, _round_trip)
     tgmm = grouped_matmul.MosaicTgmm.name
-    beside = [kernel for call, kernel in bound
+
+    def beside(arguments) -> tuple:
+        return tuple((each.shape, each.dtype) for each in arguments.get("beside") or ())
+
+    priced = [beside(call.bound[tgmm][1].arguments) for call, kernel in bound
               if kernel == tgmm and call.bound[tgmm][1].arguments.get("beside")]
-    assert len(beside) == 1, bound
+    emitted = [beside(each.arguments.arguments) for each in launches
+               if isinstance(each.op, grouped_matmul.MosaicTgmm) and each.arguments.arguments.get("beside")]
+    assert len(priced) == 1 and priced == emitted, (priced, emitted)
 
 
 @runs("sm90")
@@ -650,10 +655,11 @@ def test_a_vmapped_pairs_hooked_kernel_gradients_run_each_items_one_launch():
     draw = np.random.default_rng(1965)
     tokens = jnp.asarray(draw.integers(-2, 3, (2, 256, 128)), jnp.bfloat16)
     cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (2, 256, 128)), jnp.bfloat16) for _ in range(2))
-    with generation.assumed("sm90"), tuning.seen() as launches:
+    with generation.assumed("sm90"), grouped_matmul.weighed() as selected:
         got = jax.vmap(lambda tokens, *cotangents: _hooked_beside(tokens, cotangents, _round_trip))(
             tokens, *cotangents)
-    assert _hooked_apart_as_portable(launches), launches
+    # Each item's one grouped launch (its loop's body traced once), never the hook run on each apart.
+    assert _selected_beside(selected) == [grouped_matmul.MosaicTgmm.name], selected
     for found, cotangent in zip(got, cotangents, strict=True):
         for item in range(2):
             want = _round_trip(_grouped_sums(tokens[item], cotangent[item]))

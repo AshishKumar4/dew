@@ -22,7 +22,7 @@ def checkout_of(
     (checkout / "rust").mkdir(parents=True)
     (checkout / "rust/Cargo.toml").write_text("[workspace]\n")
     (checkout / "tools").mkdir()
-    for name in ("build_rust.sh", "sync_tree.py"):
+    for name in ("build_rust.sh", "sync_tree.py", "rust_inputs.py"):
         shutil.copy(TOOLS / name, checkout / "tools" / name)
     (checkout / "tools/rust_toolchain.sh").write_text(
         'echo "cargo ran" >> "$SEEN"\n'
@@ -66,15 +66,21 @@ def test_local_mirror_publishes_and_serves_cold_checkouts_without_shared_mount_c
     assert not Path(first_env["SHARED"]).exists()
 
     # Second cold checkout consumes the mirrored entry with zero cargo builds, populates DEW_RUST_PREBUILT,
-    # and reaps abandoned `.tmp/*.part` leftovers even on a warm mirror hit.
+    # and reaps both abandoned mirror `.tmp/*.part` files and abandoned staged generations on a warm hit
+    # (rows 17910, 17933).
     dead_warm = pub_tmp / "dead-warm.000003.part"
     dead_warm.write_text("abandoned-after-warm")
     prebuilt = tmp_path / "gang-prebuilt"
     second, second_env = checkout_of(tmp_path / "second", kept=kept, prebuilt=prebuilt)
+    abandoned_gen = Path(second_env["DEW_RUST_HOME"]) / "staged" / "abandoned-waiter.gen"
+    abandoned_gen.mkdir(parents=True)
+    (abandoned_gen / "artifact").write_text("orphaned-generation")
+    (abandoned_gen / "owner.lock").write_text("")
     subprocess.run(["sh", "tools/build_rust.sh"], cwd=second, env=second_env, check=True)
     assert (second / "src/_rime.abi3.so").read_text() == "built\n"
     assert not Path(second_env["SEEN"]).exists()
     assert not dead_warm.exists()
+    assert not abandoned_gen.exists()
 
     # A warm mirror hit whose required DEW_RUST_PREBUILT write fails must exit nonzero with the
     # destination error on stderr and NEVER fall through to Cargo.
@@ -406,3 +412,48 @@ def test_descheduled_builder_reuses_peers_preserved_generation(tmp_path):
     assert (queued / "src/_rime.abi3.so").read_text() == "built\n"
     assert not Path(q_env["SEEN"]).exists()
     assert list((q_home / "staged").iterdir()) == []
+
+
+def test_session_rust_built_uses_verified_attempt_local_extension_when_ready(tmp_path, monkeypatch):
+    """When connected gang preparation already installed `_rime.abi3.so` into the bind-mounted attempt
+    checkout (`DEW_RUST_READY=1`), `tools/armada/session.py::rust_built` accepts that file directly without
+    invoking `build_rust.sh` again offline (even after `DEW_RUST_KEPT` eviction), fails closed if the
+    prepared file is missing/empty, and still runs `build_rust.sh` normally when `DEW_RUST_READY` is unset."""
+    import importlib.util
+    import json
+
+    import pytest
+
+    caps = json.loads((TOOLS / "armada" / "capabilities.json").read_text())
+    assert caps.get("gang_rust_ready") == 1 and not isinstance(caps.get("gang_rust_ready"), bool)
+    spec = importlib.util.spec_from_file_location("armada_session_17963", TOOLS / "armada" / "session.py")
+    assert spec is not None and spec.loader is not None
+    armada_session = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(armada_session)
+
+    kept = tmp_path / "kept"
+    checkout, env = checkout_of(tmp_path / "attempt", kept=kept)
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=checkout, env=env, check=True)
+    shutil.rmtree(kept)
+    # Replace build_rust.sh with a trap that must NEVER be invoked when DEW_RUST_READY=1 is active.
+    (checkout / "tools/build_rust.sh").write_text("#!/bin/sh\necho unexpected-rebuild >&2\nexit 99\n")
+
+    monkeypatch.chdir(checkout)
+    monkeypatch.setenv("DEW_RUST_READY", "1")
+    monkeypatch.delenv("DEW_RUST_DESTINATION", raising=False)
+    assert armada_session.rust_built(30.0) >= 0.0
+    assert (checkout / "src/_rime.abi3.so").read_text() == "built\n"
+
+    # Missing or empty prepared extension fails closed rather than silently invoking build_rust.sh offline.
+    (checkout / "src/_rime.abi3.so").unlink()
+    with pytest.raises(RuntimeError):
+        armada_session.rust_built(30.0)
+    (checkout / "src/_rime.abi3.so").write_bytes(b"")
+    with pytest.raises(RuntimeError):
+        armada_session.rust_built(30.0)
+
+    # Non-gang path (`DEW_RUST_READY` unset) invokes `tools/build_rust.sh` normally.
+    monkeypatch.delenv("DEW_RUST_READY")
+    with pytest.raises(subprocess.CalledProcessError) as exc_info:
+        armada_session.rust_built(30.0)
+    assert exc_info.value.returncode == 99

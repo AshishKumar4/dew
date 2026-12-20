@@ -929,6 +929,108 @@ def _check_custom_resumed_handoff(tmp_path) -> None:
     loss_a = float(receiver.compile(states["a"], batch)(states["a"], batch)[1])
     loss_b = float(receiver.compile(states["b"], batch)(states["b"], batch)[1])
     assert loss_a == 2.0 * fresh_loss and loss_b == 4.0 * fresh_loss, (fresh_loss, loss_a, loss_b)
+    _check_resumed_student_handoff(tmp_path, tiny, batch)
+
+
+_PROGRESS_ACTIVE = [False]
+
+
+class _ProgressCausalTransformer(CausalTransformer):
+    """Module-level `CausalTransformer` subclass whose `reads_progress` toggles for resume handoff tests."""
+
+    def reads_progress(self) -> bool:
+        return _PROGRESS_ACTIVE[0]
+
+
+class _ResumedStudent(LMObjective):
+    """Module-level objective subclass whose `resumed` hook scales loss, enables `passes_progress`, and
+    updates `ema`."""
+
+    def __init__(self, model, token_count, *, student_mode: str = "fresh", **kw):
+        super().__init__(model, token_count, **kw)
+        self.student_mode = student_mode
+        self._student_scale = 1.0
+        self.passes_progress = False
+
+    def resumed(self, training):
+        import copy
+
+        from dew.objectives.base import EMASpec
+
+        if not isinstance(training, dict) or training.get("student_mode") != "legacy":
+            return self
+        variant = copy.copy(self)
+        variant.student_mode = "legacy"
+        variant._student_scale = float(training.get("student_scale", 1.0))
+        variant.passes_progress = True
+        variant.ema = EMASpec(optax.constant_schedule(0.99), select=lambda path: path[-1] != "bias")
+        return variant
+
+    def resumed_training(self, training):
+        assert isinstance(training, dict) and isinstance(training.get("numerics"), dict), training
+        return {"student_mode": "legacy", "student_scale": training["student_scale"]}
+
+    def predict(self, variables, batch, step, *, train, layers=(), logits=False):
+        import dataclasses
+
+        from dew.objectives.base import Ratio
+
+        stats, aux, pred = super().predict(variables, batch, step, train=train, layers=layers,
+                                           logits=logits)
+        assert isinstance(stats, Ratio)
+        return dataclasses.replace(stats, total=stats.total * self._student_scale), aux, pred
+
+
+def _check_resumed_student_handoff(tmp_path, tiny: CausalTransformer, batch: dict) -> None:
+    """A student whose own `resumed` hook changes its loss, enables `passes_progress`, and updates `ema`
+    has every wrapper capability rebound by plain `DistillationObjective` on producing and receiving
+    trainers."""
+    from dew.training.phase_passes import PhasePasses
+
+    written = PhasePasses.training_record
+    _PROGRESS_ACTIVE[0] = False
+    progress_tiny = _ProgressCausalTransformer(vocab_size=32, emb_features=16, num_layers=1, num_heads=1,
+                                               mlp_features=32, max_seq_len=16, dtype=jnp.float32)
+    wrapped = DistillationObjective(_ResumedStudent(progress_tiny, 8, ema_decay=0.9),
+                                    LMObjective(tiny.clone(), 8, ema_decay=None), alpha=0.0)
+    assert wrapped.passes_progress is False and wrapped.ema is not None
+    assert wrapped.ema.follows(("params", "bias"))
+    wrapped_dir = tmp_path / "wrapped_student"
+    with pytest.MonkeyPatch.context() as patched:
+        def legacy_student(self, objective, **trained):
+            record = written(self, objective, **trained)
+            student_rec = record["student"]
+            assert isinstance(student_rec, dict)
+            return {
+                **record, "passes_progress": True,
+                "student": {**student_rec, "passes_progress": True,
+                            "student_mode": "legacy", "student_scale": 4.0},
+            }
+
+        patched.setattr(PhasePasses, "training_record", legacy_student)
+        Trainer(wrapped, optax.sgd(0.0), key=jax.random.key(0),
+                checkpoints=Checkpoints(str(wrapped_dir))).fit(fixed(batch), steps=1, checkpoint_every=1,
+                                                               log_every=100)
+    producer_wrapped = Trainer(wrapped, optax.sgd(0.0), key=jax.random.key(0),
+                               checkpoints=Checkpoints(str(wrapped_dir)))
+    wrapped_state_prod, _, _ = producer_wrapped.place()
+    wrapped_state_cold, _, _ = producer_wrapped.place()
+    assert producer_wrapped.objective.passes_progress is True
+    assert producer_wrapped.objective.ema is not None
+    assert not producer_wrapped.objective.ema.follows((TEACHER, "kernel"))
+    assert not producer_wrapped.objective.ema.follows(("params", "bias"))
+    assert producer_wrapped.objective.ema.follows(("params", "kernel"))
+    cold_wrapped = Trainer(wrapped, optax.sgd(0.0), key=jax.random.key(0))
+    fresh_wrapped, _, _ = cold_wrapped.place()
+    fresh_w_loss = float(cold_wrapped.compile(fresh_wrapped, batch)(fresh_wrapped, batch)[1])
+    _PROGRESS_ACTIVE[0] = True
+    try:
+        prod_w_loss = float(producer_wrapped.compile(wrapped_state_prod, batch)(wrapped_state_prod, batch)[1])
+        cold_w_loss = float(cold_wrapped.compile(wrapped_state_cold, batch)(wrapped_state_cold, batch)[1])
+    finally:
+        _PROGRESS_ACTIVE[0] = False
+    assert prod_w_loss == 4.0 * fresh_w_loss and cold_w_loss == 4.0 * fresh_w_loss, (
+        fresh_w_loss, prod_w_loss, cold_w_loss)
 
 
 def _check_looped_resumed_ahead(tmp_path, numerics, tokens, one_row, unnamed) -> None:

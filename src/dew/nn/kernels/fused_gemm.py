@@ -282,6 +282,9 @@ class Region:
     launches: tuple[float | None, float | None] = (None, None)
     """Its fused and its unfused arm's launch seconds at the tile each derives (`launch_seconds`), each arm's
     launch priced no faster than its walk there; None for an arm whose walk is unpriced."""
+    extra_passes: tuple[float, ...] = ()
+    """Additional XLA device-memory copy passes (each in bytes) the fused arm runs outside its launch, such
+    as alignment pad and slice copies around a padded kernel-gradient walk."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -357,7 +360,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     launch_unfused = product + cost.Work(device_bytes=operands + written)
     walked_fused, walked_unfused = region.launches
     fused_seconds = sides + max(cost.seconds(launch_fused, target), walked_fused or 0.0)
-    for apart in (region.permuted_bytes, region.finished_bytes):
+    for apart in (region.permuted_bytes, region.finished_bytes, *region.extra_passes):
         if apart:
             passed = cost.Work(device_bytes=apart, kernels=1.0)
             fused_seconds += xla(passed)

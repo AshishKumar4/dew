@@ -60,6 +60,7 @@ from dew.nn.sharding import (
     placed_layout,
     rows_on_mesh,
     shard_shapes,
+    spec_partitions,
     spread_apart,
     stacked_axes,
     stored_path,
@@ -1498,7 +1499,7 @@ def rows_split(lhs: jax.Array | jax.ShapeDtypeStruct) -> jax.sharding.PartitionS
         spec = placed.spec
         if spec.reduced or spec.unreduced or (len(spec) == lhs.ndim and spec[-1] is not None):
             return None
-        rows += (*spec, *(None,) * lhs.ndim)[len(rows):lhs.ndim - 1]
+        rows += spec_partitions(spec, lhs.ndim)[len(rows):lhs.ndim - 1]
     split = jax.sharding.PartitionSpec(*rows)
     return split if active == set(stacked_axes(mesh, spec_axes(split))) else None
 

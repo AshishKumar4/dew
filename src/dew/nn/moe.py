@@ -118,6 +118,7 @@ from .sharding import (
     mapped_part,
     on_shards,
     placed_for_map,
+    typed_mesh,
     whole_along,
 )
 
@@ -773,8 +774,9 @@ class Router(nn.Module):
             kept = jnp.zeros((length + 1, count), bool).at[jnp.arange(length + 1)[:, None], allowed].set(True)
             return kept[ids]
 
-        flat = jax.vmap(row)(selection.reshape(-1, length, count),
-                             jnp.broadcast_to(blocks, (*rows, length)).reshape(-1, length))
+        with typed_mesh(selection):
+            flat = jax.vmap(row)(selection.reshape(-1, length, count),
+                                 jnp.broadcast_to(blocks, (*rows, length)).reshape(-1, length))
         return flat.reshape(selection.shape)
 
 
@@ -1448,43 +1450,44 @@ def expert_dispatch[Parameters](
     if initial is not None and (not combined or initial.shape[:-1] != x.shape[:-1]):
         raise ValueError(f"an initial term {initial.shape} starts a combined dispatch's sum of each of the "
                          f"tokens {x.shape} (`combined`)")
-    mesh = jax.sharding.get_abstract_mesh()
-    shards = mesh.shape.get(EXPERT_AXIS, 1)
-    dispatch = resolved_dispatch(dispatch, num_experts, shards)
-    if dispatch == 'exchange' and not initializing and not exchanges(num_experts, shards):
-        raise LayoutRefused("exchange dispatch needs an expert mesh axis greater than one "
-                         "that divides num_experts")
-    if (wire is None and dispatch == 'exchange' and not initializing and bool(_cache.EXPERT_WIRE.value)
-            and parameter_axes and expert_bank(parameter_axes[0])
-            and isinstance(parameters, tuple) and parameters
-            and isinstance(parameters[0], (jax.Array, Layered, formats.NvFp4))
-            and (wire_dtype is not None or jnp.dtype(x.dtype) == jnp.dtype(output_dtype))):
-        wire = rows_wire(parameters[0], output_dtype if wire_dtype is None else wire_dtype, x.dtype)
-    capacity = None
-    # A dispatch of no slot queues none (`capacity_positions` reads a sequence's slots).
-    if capacity_factor is not None and indices.size:
-        positions, capacity = capacity_positions(indices, num_experts, capacity_factor)
-        # A dropped slot takes the sentinel id past the last expert, which
-        # no group counts and no bucket sends.
-        indices = jnp.where(positions < capacity, indices, num_experts)
-        # Its dropped slots are counted by no group: the routing's counts no longer its slots'.
-        sizes = None
-    if capacity == 0 or not indices.size:
-        return _admitted_none(project, x, indices, parameters, num_experts=num_experts,
-                              output_dtype=output_dtype, combined=combined, initial=initial)
-    # The slots and their counts where given, as one argument the dispatch's rule holds undifferentiated.
-    routing = indices if sizes is None else (indices, sizes)
-    run = functools.partial(
-        _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts,
-        dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
-        capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire,
-        wire_dtype=wire_dtype)
-    if mesh.shape.get(STAGE_AXIS, 1) > 1:
-        # A pipeline's stages trace the dispatch inside their own manual
-        # axes, which a jvp rule traced outside them cannot hold.
-        return run(x, routing, parameters, input_weights, initial)
-    at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value)
-    return _stored_primal(at_rung, x, routing, parameters, input_weights, initial)
+    with typed_mesh(x):
+        mesh = jax.sharding.get_abstract_mesh()
+        shards = mesh.shape.get(EXPERT_AXIS, 1)
+        dispatch = resolved_dispatch(dispatch, num_experts, shards)
+        if dispatch == 'exchange' and not initializing and not exchanges(num_experts, shards):
+            raise LayoutRefused("exchange dispatch needs an expert mesh axis greater than one "
+                             "that divides num_experts")
+        if (wire is None and dispatch == 'exchange' and not initializing and bool(_cache.EXPERT_WIRE.value)
+                and parameter_axes and expert_bank(parameter_axes[0])
+                and isinstance(parameters, tuple) and parameters
+                and isinstance(parameters[0], (jax.Array, Layered, formats.NvFp4))
+                and (wire_dtype is not None or jnp.dtype(x.dtype) == jnp.dtype(output_dtype))):
+            wire = rows_wire(parameters[0], output_dtype if wire_dtype is None else wire_dtype, x.dtype)
+        capacity = None
+        # A dispatch of no slot queues none (`capacity_positions` reads a sequence's slots).
+        if capacity_factor is not None and indices.size:
+            positions, capacity = capacity_positions(indices, num_experts, capacity_factor)
+            # A dropped slot takes the sentinel id past the last expert, which
+            # no group counts and no bucket sends.
+            indices = jnp.where(positions < capacity, indices, num_experts)
+            # Its dropped slots are counted by no group: the routing's counts no longer its slots'.
+            sizes = None
+        if capacity == 0 or not indices.size:
+            return _admitted_none(project, x, indices, parameters, num_experts=num_experts,
+                                  output_dtype=output_dtype, combined=combined, initial=initial)
+        # The slots and their counts where given, as one argument the dispatch's rule holds undifferentiated.
+        routing = indices if sizes is None else (indices, sizes)
+        run = functools.partial(
+            _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts,
+            dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
+            capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire,
+            wire_dtype=wire_dtype)
+        if mesh.shape.get(STAGE_AXIS, 1) > 1:
+            # A pipeline's stages trace the dispatch inside their own manual
+            # axes, which a jvp rule traced outside them cannot hold.
+            return run(x, routing, parameters, input_weights, initial)
+        at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value)
+        return _stored_primal(at_rung, x, routing, parameters, input_weights, initial)
 
 
 def _admitted_none(project: Callable, x: jax.Array, indices: jax.Array, parameters, *, num_experts: int,
@@ -1595,6 +1598,20 @@ def _dispatched[Parameters](
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
     if not exchanging and (initializing or mesh.empty):
+        placed = None if mesh.empty or not mesh.explicit_axes else explicit_placement(jax.typeof(x))
+        if placed is not None:
+            lead = (*placed.spec.partitions, *(None,) * x.ndim)[:x.ndim - 1]
+            out_spec = P(*lead, None) if combined else P(*lead, None, None)
+
+            def init_local(rows_in, routed_indices, params_in, weights_in, initial_in, sizes_in):
+                return _sorted_locally(
+                    project, rows_in, routed_indices, params_in, weights_in, num_experts=num_experts,
+                    gathered_project=gathered_project, sizes=sizes_in, combined=combined,
+                    dropped=capacity is not None, initial=initial_in)
+
+            return jax.sharding.auto_axes(
+                axes=mesh.explicit_axes, out_sharding=(out_spec, P()),
+            )(init_local)(x, indices, parameters, input_weights, initial, sizes)
         return _sorted_locally(project, x, indices, parameters, input_weights, num_experts=num_experts,
                                gathered_project=gathered_project, sizes=sizes, combined=combined,
                                dropped=capacity is not None, initial=initial)
