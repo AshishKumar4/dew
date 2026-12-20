@@ -196,7 +196,7 @@ class Walk:
                partial_bytes: float | None = None, serial: float = 0.0,
                tail: tail_of.Quote | None = None, finishing: float = 0.0, loaded: float = 0.0,
                awaited: "Awaits | None" = None, copied: float = 0.0,
-               partial_load: float = 0.0) -> "SplitWalk | None":
+               partial_load: float = 0.0, transpose_seconds: float = 0.0) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -232,7 +232,8 @@ class Walk:
                          awaited_tiles=awaits.tiles, awaited_early=awaits.early,
                          awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=stores,
                          copied=held * width * copied / bandwidth / step_seconds,
-                         partial_load=partial_load / step_seconds, group_steps=self.group_steps)
+                         partial_load=partial_load / step_seconds, group_steps=self.group_steps,
+                         transpose_seconds=transpose_seconds)
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -349,6 +350,7 @@ class Piece(NamedTuple):
 
     moved: float
     columns: int
+    copies: int
 
 
 class Awaits(NamedTuple):
@@ -400,15 +402,21 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
     fixed, per_byte = target.copy_latency
     sized = [math.prod(shape) * jnp.dtype(dtype).itemsize
              for shape, (_, dtype) in zip(shapes, sides, strict=True)]
+    # Independent sides load together. A side longer than its transport's
+    # box issues several copies into distinct slices of its staging.
+    first_copies = max(plan.copies)
     if not plan.whole:
         # Each piece's chunked bytes at its own columns, as its launch copies them (`SidePlan.pieces`: a
         # ragged width's last piece narrower).
         chunks = sum(size for size, chunked in zip(sized, plan.chunked, strict=True) if chunked)
         once = sum(sized) - chunks
-        pieces = tuple(Piece(chunks * span // plan.staged + (once if first == 0 else 0), span)
+        repeated = max(n for n, chunked in zip(plan.copies, plan.chunked, strict=True) if chunked)
+        pieces = tuple(Piece(chunks * span // plan.staged + (once if first == 0 else 0),
+                             span, repeated if first else first_copies)
                        for first, span in plan.pieces(part[1]))
-        return Awaits(len(pieces) * fixed, pieces=pieces if slots > 1 else (),
+        return Awaits(sum(piece.copies for piece in pieces) * fixed, pieces=pieces if slots > 1 else (),
                       moved=sum(piece.moved for piece in pieces))
+    fixed *= first_copies
     if turns > 1 or not allocations.copied_early(family, whole=True):
         return Awaits(fixed, moved=sum(sized))
     seconds = fixed + per_byte * sum(sized)
@@ -1210,6 +1218,8 @@ class SplitWalk:
     partial_load: float = 0.0
     """A split's bare fp32 accumulator read and store fences, in steps per consumer tile."""
     group_steps: tuple[int, ...] = ()
+    transpose_seconds: float = 0.0
+    """Time to restore output layout after a kernel gradient walked in swapped orientation."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1300,7 +1310,8 @@ class SplitWalk:
             pieces = self.awaited_pieces
             moved, columns = sum(piece.moved for piece in pieces), sum(piece.columns for piece in pieces)
             work = finish * resident / tiles / columns
-            waits = [self.awaited / len(pieces)
+            fixed = self.awaited / sum(piece.copies for piece in pieces)
+            waits = [fixed * piece.copies
                      + (copied * piece.moved / moved if moved else copied / len(pieces)) for piece in pieces]
             awaited = waits[0] + sum(max(0.0, wait - work * before.columns)
                                      for wait, before in zip(waits[1:], pieces, strict=False))
@@ -1369,7 +1380,8 @@ class SplitWalk:
             finished = self.finished()
         overlapped = self.turns >= 2 or self.wave >= 2 * self.multiprocessors
         if not overlapped or waves < 2 or splits > 1:
-            return (self.walk(splits) + finished + waited + self.stored + added) * self.step_seconds - saved
+            seconds = (self.walk(splits) + finished + waited + self.stored + added) * self.step_seconds
+            return seconds - saved + self.transpose_seconds
         products, stream = self._walked(splits)
         drained = self.stored * (walked - (waves - 1) * self.wave) / walked
         consumed = max(products + finished / waves, finished + products / waves)
@@ -1377,7 +1389,7 @@ class SplitWalk:
         latency = self.finished(copies=False)
         walked = max(consumed + drained,
                      max(stream, self.first_steps) + latency / waves + self.stored + self.copied)
-        return (walked + waited) * self.step_seconds - saved
+        return (walked + waited) * self.step_seconds - saved + self.transpose_seconds
 
     def idles(self, splits: int) -> bool:
         """Whether a multiprocessor idles while the busiest runs the walk at `splits` slices a tile: its

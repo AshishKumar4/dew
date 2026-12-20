@@ -91,6 +91,7 @@ from dew.nn.kernels.templates.gemm.allocations import (
     multicast,
     operand_streams,
     parts_staged,
+    side_boxes,
     side_plan,
     stepped_sides,
     stores_whole,
@@ -533,7 +534,7 @@ class _SideAwaits:
         issued now where `early`, the role walking it (`walk`, a `persistent.PersistentWalk`) finishes it,
         and its program owns it (`owned`)."""
         if active and self.early and walk.finishing:
-            copies, held = _side_copies(self.sides, *self.at(tile, wg), wg)
+            copies, held = _side_copies(self.family, self.sides, *self.at(tile, wg), wg)
             owned, shared = self.owned(tile)
             self.waits.append((self.family.loading(copies, **held, issued=owned), owned, shared))
 
@@ -1135,21 +1136,24 @@ def _fixed_loaded(family: mosaic.Family, prologue_gmems, prologue_axes: tuple, f
                   axes=tuple(axes.held(prologue_axes[i]) for i in fixed))
 
 
-def _side_copies(sides: tuple, origins: dict, group, wg, slot: jax.Array | int | None = None,
+def _side_copies(family, sides: tuple, origins: dict, group, wg, slot: jax.Array | int | None = None,
                  columns: int | None = None) -> tuple[list, dict]:
-    """Dew: a consumer's side tiles' copies (`Family.loaded`'s and `loading`'s): each side's global ref at
-    `origins`, a side operand by group at the tile's `group`, a run's at its narrowed output's columns of its
-    run (`axes.run_origins`), one held whole all of that axis (`axes.whole_origins`), into its staging and
-    barrier at `wg`, at its `slot` of them where it holds several (`Tiles.side_slots`: a consumer's barriers
-    its slots' in a row), its first `columns` where a chunk reads fewer than it stages (a ragged width's
-    last, `allocations.SidePlan.pieces`), and the axes its tile holds."""
-    return ([(gmem.at[axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
-                                 | axes.at_group(side_axes, gmem.shape, group)
-                                 | axes.whole_origins(side_axes))],
-              _side_staging(smem, wg, slot, side_axes, columns),
-              barrier.at[wg] if slot is None else barrier.at[wg * smem.shape[1] + slot])
-             for gmem, side_axes, smem, barrier in sides],
-            {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
+    """Copy each side from its tile origin into the consumer's staging slot,
+    a barrier per box. A partial final chunk reads only its own columns."""
+    copies, held = [], []
+    for gmem, side_axes, smem, barrier in sides:
+        indices = axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
+                             | axes.at_group(side_axes, gmem.shape, group) | axes.whole_origins(side_axes))
+        stage = _side_staging(smem, wg, slot, side_axes, columns)
+        boxes = side_boxes(family, side_axes)
+        first = wg if slot is None else wg * smem.shape[1] + slot
+        for i, box in enumerate(boxes):
+            at = indices if box is None else (box, *indices[1:])
+            ref = stage if box is None else stage.at[box]
+            done = first if len(boxes) == 1 else first * len(boxes) + i
+            copies.append((gmem.at[at], ref, barrier.at[done]))
+            held.append(axes.held(axes.entry_axes(side_axes) if isinstance(box, int) else side_axes))
+    return copies, {'axes': tuple(held)}
 
 
 def _staged_slots(side: tuple) -> int:
@@ -1199,7 +1203,7 @@ class _StagedSides:
         them, `_SideAwaits.awaited`); else its whole sides' copies issued, and, in two slots, its first
         chunk's."""
         def late() -> None:
-            copies, held = _side_copies(self.sides, self.origins, self.group, self.wg)
+            copies, held = _side_copies(self.family, self.sides, self.origins, self.group, self.wg)
             self.family.loaded(copies, **held)
 
         if not self.chunked:
@@ -1212,7 +1216,7 @@ class _StagedSides:
             return
         assert awaited is None, "a side tile staged in chunks is copied as its finish reads it"
         if self.whole:
-            copies, held = _side_copies(self.whole, self.origins, self.group, self.wg)
+            copies, held = _side_copies(self.family, self.whole, self.origins, self.group, self.wg)
             self.first = self.family.loading(copies, **held, issued=True)
         if self.slots > 1:
             self._copies(0, issued=True)
@@ -1221,8 +1225,9 @@ class _StagedSides:
         # The chunked sides' copies of the chunk from column `start` into its slot, its own columns, issued
         # where `issued`.
         span = self.pieces[start] if isinstance(start, int) else self.plan.staged
-        copies, held = _side_copies(self.chunked, {**self.origins, 'columns': pl.ds(
-            self.origins['columns'].start + start, span)}, self.group, self.wg, self._slot(start), span)
+        origins = {**self.origins, 'columns': pl.ds(self.origins['columns'].start + start, span)}
+        copies, held = _side_copies(self.family, self.chunked, origins, self.group, self.wg,
+                                    self._slot(start), span)
         return self.family.loading(copies, **held, issued=issued)
 
     def _slot(self, start) -> jax.Array | int | None:

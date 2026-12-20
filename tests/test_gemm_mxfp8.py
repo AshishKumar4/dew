@@ -22,6 +22,20 @@ from dew.nn.numerics import DTYPE_PRESETS, FP8, MXFP8, NVFP4, LowPrecision, Nume
 def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
     """The recipe's dense entry, its padding and per-device row count deciding its tiles: each product the
     template plans, every row count's, the template's unnamed, and a gated MLP's chain's alike."""
+    from dew.nn.mlp import GatedMLP
+
+    # An ungated layer's blockwise recipe takes the quantizing launch from the
+    # operand shapes alone. Trace both parameter creation and application.
+    mlp = GatedMLP(hidden_features=256, out_features=128, activation="gelu", dtype=jnp.bfloat16)
+    inputs = jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
+    params = jax.eval_shape(mlp.init, jax.random.key(0), inputs)
+    with (generation.assumed("sm103"), generation.run_precision(FP8), projection_role("mlp"),
+          tuning.seen() as seen):
+        result = jax.eval_shape(mlp.apply, params, inputs)
+    assert result.shape == inputs.shape
+    assert any(isinstance(each.op, grouped_quantized.MosaicMxGmm)
+               and each.arguments.arguments["hooks"].out_forms for each in seen)
+
     def train(x, w, g):
         y, pull = jax.vjp(lambda x, w: projections.recipe_projection(x, w, out_dtype=x.dtype), x, w)
         return y, pull(g)

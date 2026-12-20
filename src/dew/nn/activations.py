@@ -393,9 +393,7 @@ def gated_product(activation: GatedActivation, *, implementation: str = 'auto',
     if isinstance(activation, Situ):
         return activation
     portable = _portable(_gate_function(activation, implementation), lambda gate, up: (gate, up))
-    return _dispatched(activation, portable,
-                       lambda gate, up: norm_swiglu.swiglu_kernel(implementation, gate, up, axes=axes),
-                       lambda gate, up, portable: norm_swiglu.swiglu(gate, up, portable, axes=axes))
+    return _dispatched(activation, portable, norm_swiglu.swiglu, implementation, axes)
 
 
 def packed_gated_product(activation: str, *, implementation: str = 'auto',
@@ -410,10 +408,7 @@ def packed_gated_product(activation: str, *, implementation: str = 'auto',
 
     portable = _portable(_gate_function(activation, implementation),
                          lambda gate_up: (gate_up[..., 0, :], gate_up[..., 1, :]))
-    product = _dispatched(
-        activation, portable,
-        lambda gate_up: norm_swiglu.packed_swiglu_kernel(implementation, gate_up, axes=axes),
-        lambda gate_up, portable: norm_swiglu.packed_swiglu(gate_up, portable, axes=axes))
+    product = _dispatched(activation, portable, norm_swiglu.packed_swiglu, implementation, axes)
     # The pair whole on each device before either product reads it (`whole_along`, row 12224), its mesh axis
     # moved onto the hidden width where it divides it, so each device computes its share (row 12225).
     return lambda gate_up: product(whole_along(gate_up, -2, onto=-1))
@@ -433,9 +428,9 @@ def _portable(activate, halves):
     return portable
 
 
-def _dispatched(activation, portable, kernel_choice, kernel):
-    """The product over the operands: SwiGLU's Pallas `kernel(*operands, portable)` where
-    `kernel_choice(*operands)` chooses it (every order of its derivative is the portable product's;
+def _dispatched(activation, portable, kernel, implementation, axes):
+    """The product over the operands: SwiGLU's kernel chooses and runs one placement
+    for its call (every order of its derivative is the portable product's;
     every level runs the kernels), else `portable`, which every other activation runs, on the operands'
     sums where they hold partial ones (`sharding.sums_first`, row 17929). Whichever runs is
     one region of `activation`'s gated product over the operands (`derivative_kinds.Activation`), the seam a
@@ -445,7 +440,8 @@ def _dispatched(activation, portable, kernel_choice, kernel):
 
     @sums_first
     def product(*operands: jax.Array) -> jax.Array:
-        chosen = 'xla' if activation != 'swiglu' else kernel_choice(*operands)
-        return kernel(*operands, portable) if chosen == 'pallas' else portable(*operands)
+        if activation == 'swiglu':
+            return kernel(*operands, portable, axes=axes, implementation=implementation)
+        return portable(*operands)
 
     return marked(derivative_kinds.Activation(activation, gated=True), product)
