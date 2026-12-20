@@ -911,10 +911,22 @@ def _check_multiproc_local_adaptation_provenance(tmp_path, pers_dir, local_dir, 
 
     # Case 2 (row 19020): delete rank 0's local copy WITHOUT rebinding; surviving ranks `{1, 2}`
     # recover via rank 1's timestamp (`+777`), which was bound alongside rank 0 at migration time.
+    _check_multiproc_local_holder_recovery(mp_pers, mp_local, timestamps, weighted_key)
+
+
+def _check_multiproc_local_holder_recovery(mp_pers, mp_local, timestamps, weighted_key: str) -> None:
+    """Row 19020: deleting rank 0's local copy preserves provenance via surviving bound holders, while an
+    unbound replacement generation is still refused."""
+    import json
+    import shutil
+    from types import SimpleNamespace
+
+    from dew.checkpoints import Checkpoints, _step_records as sr
+
+    r0_ns, r1_ns = timestamps[0], timestamps[1]
     shutil.rmtree(mp_local / "process0")
     r1_meta = json.loads((mp_local / "process1" / "2" / "_CHECKPOINT_METADATA").read_text())
     r1_custom = r1_meta["custom_metadata"]
-    r1_ns = timestamps[1]
 
     def fake_from_holder(self, holders, read):
         assert min(holders) == 1

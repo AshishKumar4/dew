@@ -1176,8 +1176,8 @@ class Trainer(Generic[Loss, Effects]):
         from is released with its plan (`Planned.released`)."""
         return None if self._compiled is None else self._compiled.executable
 
-    def _stepped(self, train_step: CompiledStep, state: TrainState, device: Batch, step: int, *,
-                 sampled: bool):
+    def _run_step(self, train_step: CompiledStep, state: TrainState, device: Batch, step: int, *,
+                  sampled: bool):
         """Run `train_step` under `host_admitted`, surfacing first-run runtime failures."""
         try:
             with _compiler.host_admitted():
@@ -1505,7 +1505,7 @@ class Trainer(Generic[Loss, Effects]):
                     interval.compiling = before + time.perf_counter() - began
                 with (region("train.step"),
                       run.startup.phase("dispatch", "dispatching the first step", when=not seen)):
-                    state, loss, aux, finite, accepted, committed = self._stepped(
+                    state, loss, aux, finite, accepted, committed = self._run_step(
                         train_step, state, device, run.current, sampled=self.inspection is not None
                         and self.inspection.samples(run.current + 1, self.accumulation))
                 if not seen and self.phase_passes.phased:

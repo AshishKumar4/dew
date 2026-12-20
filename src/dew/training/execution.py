@@ -57,6 +57,7 @@ from dew.training.memory import compiled_if_it_fits, step_options
 from dew.training.transaction import Realization, discovered_probes, placed_as_rows, refuse_unread_probes
 
 if TYPE_CHECKING:
+    from dew.batch import Batch
     from dew.data.pipeline import DeviceStep
     from dew.distributed.placement import Placement
     from dew.state import TrainState

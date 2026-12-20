@@ -102,7 +102,7 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
                 step, _, cooled = trainer._compiled_for(run.compiled, cooled, device, branched, counted,
                                                      reported=run.current)
                 factor = decay(shape, done // trainer.accumulation, steps // trainer.accumulation)
-                cooled, loss, aux, finite, _, committed = trainer._stepped(
+                cooled, loss, aux, finite, _, committed = trainer._run_step(
                     step, rates_set(cooled, functools.partial(scaled_rates, held=held, factor=factor)),
                     device, branched.current, sampled=False)
                 counted_step(counted, branched, trainer.objective.row_tokens, batch, device, None, loss,

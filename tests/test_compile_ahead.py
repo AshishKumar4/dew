@@ -813,8 +813,27 @@ def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, 
             "pool_bytes": ok_limit, "largest_free_block_bytes": ok_limit - state_bytes,
         })
         assert planned.fits(one_mesh, planned.candidate.held, placed=True).fit
+    _check_prepare_code_pretrace_and_streaming(
+        make_model, one_mesh, toks, st, abs_st, planned, ahead_split, synth_tight)
 
-    # Row 19023: `FitRun.hold_step` charges `prepare`'s generated code alongside `step` via `inventory()`.
+
+def _check_prepare_code_pretrace_and_streaming(
+    make_model, one_mesh, toks, st, abs_st, planned, ahead_split, synth_tight,
+) -> None:
+    """Rows 19022-19024, 19026: `prepare` code budget, pretrace companion identity, pricing, and
+    streamed host-master `split` preparation."""
+    from dew.distributed.batches import placed_abstract
+    from dew.nn.kernels import generation
+    from dew.telemetry.instrumentation import StepFlops
+    from dew.training import (
+        Layout,
+        Trainer,
+        TrainerAdvanced,
+        compiler as compiler_mod,
+        memory as memory_mod,
+        planning as planning_mod,
+        streaming as streaming_mod,
+    )
     from dew.training._fit import FitRun
     from dew.training.memory import CodeBounded, code_bytes
     from dew.training.startup import Startup
@@ -823,13 +842,10 @@ def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, 
         mp.setattr(memory_mod, "compiled_memory", synth_tight)
         expected_code = code_bytes(*(exe for _, exe in planned.inventory()))
         without_prepare = code_bytes(*(exe for role, exe in planned.inventory() if role != "prepare"))
-        assert expected_code == without_prepare + 128
+        assert expected_code == without_prepare + 256
         run = FitRun(0.0, Startup(), compiled=CodeBounded(1024))
         run.hold_step("sig", (lambda *_: None, None), planned.executable, planned, "prog")
         assert run.compiled.bytes == expected_code, (run.compiled.bytes, expected_code)
-
-    # Row 19024: `pretrace_admit` agrees on the `prepare` companion identity just like `_try_pretrace_ahead`.
-    from dew.training import compiler as compiler_mod
 
     adm_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
                      split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead_split))
@@ -840,12 +856,6 @@ def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, 
         assert adm_tr._compiler.pretrace_admit(adm_tr._stepping(), abs_st, toks, st.variables) is None
         assert adm_tr._compiler.ahead is None
 
-    # Rows 19022 & 19026: `update_seconds` and `streaming.priced` include `prepare` once per logical step,
-    # and `streaming.streamed` passes `split` to `HostExecution` and admits the `prepare` executable.
-    from dew.nn.kernels import generation
-    from dew.telemetry.instrumentation import StepFlops
-    from dew.training import planning as planning_mod, streaming as streaming_mod
-
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     prep_lowered = planned.prepare.lowered
     assert planned.candidate.program is not None and prep_lowered is not None
@@ -853,7 +863,7 @@ def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, 
         mp.setattr(planning_mod, "roofline",
                    lambda lowered, _t, _s: 0.25 if lowered is prep_lowered else 1.0)
         cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered)
-        assert planning_mod.update_seconds(cand_with_prep, 2, h100) == pytest.approx(2.25)
+        assert planning_mod.update_seconds(cand_with_prep, 2, h100) == 2.25
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
                    else StepFlops(100.0, 100.0))
@@ -867,8 +877,6 @@ def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, 
     stream_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=gpu_mesh, key=jax.random.key(0),
                         split=2, advanced=TrainerAdvanced(layout=Layout(host=streaming_mod.STREAMED)))
     stream_start = stream_tr._started("never")
-    from dew.distributed.batches import placed_abstract
-
     abs_gpu_batch = placed_abstract(gpu_mesh, {"text": np.zeros((2, 8), np.int32)})
     prep_compiled = 0
     real_compiled_prepare = streaming_mod.HostExecution.compiled_prepare

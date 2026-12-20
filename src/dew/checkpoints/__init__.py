@@ -1111,7 +1111,7 @@ class Checkpoints:
         return with_record_memory_timing(held, self.memory_timing(pinned))
 
     def bind_adaptation_weighted(self, step: int | str | None = None, *, weighted: bool) -> None:
-        """Bind `ADAPTATION_WEIGHTED` provenance to every verified holder generation of `step` (18849, 19020)."""
+        """Bind `ADAPTATION_WEIGHTED` provenance to verified holder generations of `step` (18849, 19020)."""
         pinned = self.pinned(step)
         custom, commits = selected_generations(self, pinned)
         if jax.process_index() == 0:
@@ -1121,14 +1121,12 @@ class Checkpoints:
     def training(self, step: int) -> JSON:
         """Return `step`'s training record, resolving `ADAPTATION_WEIGHTED` on markerless saves."""
         from dew.objectives.lm.objective import needs_adaptation_provenance, with_adaptation_provenance
-
         held = saved_under(self, step, "training")
         if not needs_adaptation_provenance(held):
             return held
         custom, commit_ns = selected_generation(self, step)
-        gen = adaptation_generation_id(custom, commit_ns)
-        return with_adaptation_provenance(held, saved_under(self, step, "artifact"),
-                                          weighted=bound_adaptation_weighted(self.directory, step, gen),
+        weighted = bound_adaptation_weighted(self.directory, step, adaptation_generation_id(custom, commit_ns))
+        return with_adaptation_provenance(held, saved_under(self, step, "artifact"), weighted=weighted,
                                           clean_revision=adaptation_clean_revision(custom))
 
     def control(self, step: int) -> dict:

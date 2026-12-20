@@ -639,11 +639,8 @@ def _changed(rung: Rung, undone: Callable[[Rung], Rung]) -> tuple[tuple[str, JSO
 
 @dataclasses.dataclass(frozen=True)
 class Planned:
-    """A plan `FitSearch` found: the step reading its batch in `split` microbatches, its executable and the
-    options it compiled under, and the rung it compiled at, as a record (`rung`) and as the place on the
-    ladder the objective and its compiler stand at (`at`: its modules, head tile and fusion, XLA's default
-    options or not, narrow copies or not). `profiled` is the runs and the bytes of the profile that guided its
-    executable (`guided`), None where none did."""
+    """A plan `FitSearch` found: `split`, `candidate`, `executable`, `options`, `rung`, `at`, optional
+    AutoPGLE `profiled`, and companion executables (`sampled`, `commit`, `prepare`)."""
     split: int
     candidate: Candidate
     executable: jax.stages.Compiled
@@ -652,8 +649,6 @@ class Planned:
     at: Rung
     profiled: tuple[int, int] | None = None
     sampled: Companion | None = None
-    """The step that also summarizes what the run inspects (`Candidate.sampled`), compiled under the plan's
-    options and admitted with it (`FitSearch.measured`); None in a run that inspects nothing."""
     commit: Companion | None = None
     prepare: Companion | None = None
 
@@ -671,14 +666,12 @@ class Planned:
 
     def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True,
              placed: bool = True) -> Room:
-        """`step_fits` over the shared role inventory (`inventory`/`role_memory`, rows 18939, 18942, 19021)."""
-        headroom = None
-        simulated = is_simulated_pool(mesh)
+        """`step_fits` over the shared role inventory (`inventory`/`role_memory`, 18939/18942/19021)."""
+        headroom, simulated = None, is_simulated_pool(mesh)
         for role, executable in self.inventory(sampled=sampled):
             role_held, role_built = role_memory(
-                role, held, built, self.candidate.prepared_live,
-                state_resident=self.candidate.state_resident, prepared_arg=self.candidate.prepared_arg,
-                simulated=simulated, placed=placed)
+                role, held, built, self.candidate.prepared_live, state_resident=self.candidate.state_resident,
+                prepared_arg=self.candidate.prepared_arg, simulated=simulated, placed=placed)
             fit, room = step_fits(executable, mesh, role_held, role_built, placed=placed)
             if role == "commit":
                 return Room(fit, headroom, room)
@@ -703,6 +696,8 @@ class Planned:
                  count: WindowCount | None, *, sampled: bool = False,
                  outputs: list[tuple] | None = None) -> TrainState:
         """Run a step's microbatches. AutoPGLE records these same calls without the metrics reduction."""
+        from dew.training.transaction import Committed
+
         executable = self.judged if sampled else self.executable
         prepared_slots: list[Batch | None] | None = None
         step_admitted = None
@@ -711,12 +706,9 @@ class Planned:
                 self.prepare.executable, functools.partial(self.prepare.executable, batch))
             prepared_slots = list(prepared_tuple)
             del prepared_tuple
-        from dew.training.transaction import Committed
-
         out_last = self.executable.output_shardings[5]
         device_gated = self.commit is not None and (
-            step_admitted is not None
-            or (isinstance(out_last, Committed) and out_last.admitted is not None))
+            step_admitted is not None or (isinstance(out_last, Committed) and out_last.admitted is not None))
         if count is not None and not device_gated:
             count.read(moving.accumulation)
         for index, part in enumerate(parts):
@@ -736,8 +728,8 @@ class Planned:
                 moving, loss, finite, committed = communicators.called(
                     commit, functools.partial(commit, moving, frozen, loss, finite, admitted))
                 if outputs is not None:
-                    last = (committed if last is None else dataclasses.replace(
-                        committed, own=last.own, unfinite_layer=last.unfinite_layer, admitted=admitted))
+                    last = committed if last is None else dataclasses.replace(
+                        committed, own=last.own, unfinite_layer=last.unfinite_layer, admitted=admitted)
             if outputs is not None:
                 outputs.append((loss, metrics, finite, accepted, last))
         if count is not None and not device_gated:
@@ -767,16 +759,12 @@ class Planned:
                                    profiled=(runs, len(profile)))
 
     def released(self) -> Planned:
-        """This plan as the run keeps it once admitted: its executables without the programs they were lowered
-        from. JAX keeps each executable compiled from a lowering while the lowering lives (its in-memory
-        compilation cache), so releasing them lets go every executable but those the run steps; the
-        candidate's commit too, which a priced candidate holds lowered (`FitSearch.cheaper`)."""
+        """Drop lowered programs so JAX releases unchosen cached executables."""
         sampled = None if self.sampled is None else self.sampled._replace(lowered=None)
         commit = None if self.commit is None else self.commit._replace(lowered=None)
         prepare = None if self.prepare is None else self.prepare._replace(lowered=None)
         candidate = dataclasses.replace(self.candidate, program=None, commit=None, prepare=None)
-        return dataclasses.replace(self, candidate=candidate, sampled=sampled, commit=commit,
-                                   prepare=prepare)
+        return dataclasses.replace(self, candidate=candidate, sampled=sampled, commit=commit, prepare=prepare)
 
 
 HeldExecutables = CodeBounded[ExecutableKey, jax.stages.Compiled]
@@ -1302,8 +1290,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     split, candidate, candidate.prepare(), options, kind="prepare")
             if not prep_fit:
                 fit, self.prepare = False, None
-                headroom = (prep_room if headroom is None else headroom if prep_room is None
-                            else min(headroom, prep_room))
+                headroom = prep_room if headroom is None else (
+                    headroom if prep_room is None else min(headroom, prep_room))
         self.commit, commit_room = None, None
         if fit and candidate.commit is not None:
             self.commit, (committed, commit_room, _) = self._companion(
