@@ -390,7 +390,8 @@ def test_split_forward_pricing_traces_once():
         assert tile is not None
         priced = forward_price_work(*op._price_inputs(ba), tile, sm80)
         actual = _trace_forward_direct(op, ba, tuning.shapes(ba.args), template.Kept.OUTPUT, tile, sm80)
-        assert actual and priced and actual[0][0].device_bytes == priced[0][0].device_bytes
+        assert (actual and priced
+                and actual[0].emitted.work.device_bytes == priced[0].emitted.work.device_bytes)
     with generation.assumed("sm100"):
         sm100 = generation.gpu_target()
         qb, kb = jnp.zeros((1, 64, 64, 128), jnp.bfloat16), _sd(1, 2048, 8, 128)

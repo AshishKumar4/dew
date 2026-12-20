@@ -729,8 +729,6 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
             parts.append(whole)
         elif nodes and all(prefix + n in work for n in nodes):
             parts.append(sum(work[prefix + n] for n in nodes))
-        elif whole is not None:
-            parts.append(whole / (int(group.split("/")[1]) if group else 1))
         else:
             parts.append(None)
     if complete and members:
@@ -740,54 +738,49 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
     return sum(v for v in parts if v is not None) if parts and None not in parts else None
 
 
-def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None,
-         key_impact: dict | None = None) -> list[dict]:
-    """The matrix's entries: about `target` seconds of files each, for each Python. A file no run timed whole
-    or at a whole cut is weighed by an estimate (`estimated`: the groups of a cut its runs did time, the rest
-    imputed, else its tests' record), never run whole for want of one; a file of neither runs alone, so
-    however long it takes it holds up no other file, and its time is known from then on. Files
-    marked `torchax` (`APART`) share tasks only with one another. Each entry carries the test cache's policy,
-    DEW_TEST_CACHE here (`policy`), to its task. Under the policy "on", the files whose rows the cache holds
-    for exactly these inputs (`reusable`) share tasks of the target's lookups each, which look each up again
-    in their containers, so the verdict names every file and containers scale with the change. Every weight
-    is what the fleet measured the file's rows take (`weights`), cold where its runs ran cold, with no flat
-    charge per task. A site marked one of `invocation.SHARDS` runs as armada's
-    map and judge, apart from its file's tasks (`site_entries`). The `census` (check 1's CENSUS) is the whole
-    suite with the cache off, whatever this environment says, each entry carrying it to its task."""
-    cache = "off" if census else os.environ.get("DEW_TEST_CACHE") or "on"
-    # What every entry carries to its task (.armada.json's command): the cache's policy, the census, and
-    # main's commit, which a task's checkout cannot find (`mainline`).
-    stamped = {"cache": cache, "census": "1" if census else "0", "main": ci.mainline() or ""}
-    # The GPU tier's dry prepares collect their files in a pytest of their own, a minute or more of a plan's
-    # one core: begun first, beside the rest of the plan (`prepares.collecting`), not after it.
-    preparing = (ci.prepares.collecting(ci, ci.PYTHONS[0])
-                 if not census and os.environ.get("DEW_PLAN_TEST_ROWS_ONLY") != "1" else None)
-    budget = wall_budget()
+def _plan_scope(census: bool, selected: tuple[str, Sequence[str]] | None
+                ) -> tuple[list[str], tuple[str, ...], dict[str, list[tuple[str, str]]]]:
+    """Resolve `(every_files, pythons, emulated_rows)` before mark validation and packing."""
     every = ci.test_files()
-    # The files a train runs on emulated GPUs alone (`EMULATED_LIST`), by their rows there.
-    on_emulated = emulated_rows(ci.PYTHONS[0], emulated_files()) if not census else {}
-    # Each file's check-1 sites, refused where one's map tasks pass one judges' job (`refused_sites`).
+    if selected is not None:
+        sel_python, sel_files = selected
+        wanted = set(sel_files)
+        every = [name for name in every if name in wanted]
+        emulated = emulated_rows(sel_python, [f for f in emulated_files() if f in wanted]) if not census else {}
+        return every, (sel_python,), emulated
+    emulated = emulated_rows(ci.PYTHONS[0], emulated_files()) if not census else {}
+    return every, ci.PYTHONS, emulated
+
+
+def plan(target: float, timings: dict, census: bool = False, reach: dict | None = None,
+         key_impact: dict | None = None,
+         selected: tuple[str, Sequence[str]] | None = None) -> list[dict]:
+    """The matrix's entries: about `target` seconds of files each, for each Python (or strictly `selected`
+    `(python, files)` before mark validation and packing so unrelated files never block a scoped query)."""
+    cache = "off" if census else os.environ.get("DEW_TEST_CACHE") or "on"
+    stamped = {"cache": cache, "census": "1" if census else "0", "main": ci.mainline() or ""}
+    preparing = (ci.prepares.collecting(ci, ci.PYTHONS[0])
+                 if selected is None and not census and os.environ.get("DEW_PLAN_TEST_ROWS_ONLY") != "1"
+                 else None)
+    budget = wall_budget()
+    every, pythons, on_emulated = _plan_scope(census, selected)
     shards = {name: held for name in every if (held := ci.run_keys.sites(name))}
     if (refusal := ci.costs.refused_sites(shards)) is not None:
         raise ci.session.Unplannable(refusal)
-    # Every file's shared setups, read so a mark the plan cannot read refuses its file now
-    # (`session.shared_setups`), not where a cut first reads it.
     for name in every:
         ci.session.shared_setups(name)
-    recorded = ci.recorded_plan()
+    recorded = ci.recorded_plan(set(every) if selected is not None else None)
     reading = ci.run_keys.Reading()
     heavy = ci.session.heavy_files()
     entries = []
-    for python in ci.PYTHONS:
-        # Every file on the floor, and on the census every file on every Python; on a pushed run, its cache's
-        # policy on or off, the newest takes `NEWEST_FILES` whole.
-        files = ([name for name in every if name not in on_emulated] if python == ci.PYTHONS[0] or census
+    for python in pythons:
+        files = ([name for name in every if name not in on_emulated]
+                 if selected is not None or python == ci.PYTHONS[0] or census
                  else [name for name in every if name in ci.NEWEST_FILES])
         timings = ci.borrowed(timings, python)
-        timed, guessed = file_weights(files, timings, python, recorded)
-        # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
-        # its own; a file one group holds runs whole, alone, under its own row.
-        groups = file_groups(timed, min(target, budget), recorded, timings, python, guessed)
+        planned_files = file_weights(files, timings, python, recorded)
+        timed = {name: item.seconds for name, item in planned_files.items()}
+        groups = file_groups(planned_files, min(target, budget), recorded)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
         marked = {name: shards[name] for name in files if name in shards}
         rows_of = [(name, "") for name in timed if name not in groups] + [
@@ -855,87 +848,145 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         if python == ci.PYTHONS[0] and not census:
             entries += emulated_entries(python, on_emulated, timings, stamped)
     # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
-    rest = [] if census else [name for name in every if name not in ci.NEWEST_FILES]
+    rest = [] if census or selected is not None else [name for name in every if name not in ci.NEWEST_FILES]
     collecting = ci.collect_entries(rest, timings, target)
     planned = entries + [{**entry, **stamped} for entry in collecting]
     told_over_cap(planned)
     return ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
 
 
-def _measured_basis(timings: dict, python: str, name: str, cut: int,
-                    warm_totals: Mapping[str, float] | None) -> float | None:
+def _measured_basis(
+    timings: dict, python: str, name: str, cut: int, recorded, *, source: str = "rows",
+) -> float | None:
     """The recorded test-work sum on the same warm/cold basis as `name`'s prior measured `cut` rows:
-    None when `timings` marks those rows as already measured cold (or the file has no cold/warm gap),
-    else the file's recorded warm test sum."""
-    if not warm_totals or name not in warm_totals:
+    None when every prior row of the cut is marked cold in its own provenance table (`'cold_files'`
+    when `source == 'files'`, else `'cold_rows'`), else the sum over each group's cold or warm unit
+    weights matching its own tag."""
+    if name not in recorded.warm_units:
         return None
-    cold_rows = timings.get("cold_rows")
-    if cold_rows:
-        prior = ({ci.row(python, name, f"{group}/{cut}") for group in range(1, cut + 1)}
-                 if cut > 1 else {ci.row(python, name, "")})
-        if prior.issubset(cold_rows):
-            return None
-    return warm_totals[name]
+    cold_rows = set(timings.get("cold_rows", ()))
+    warm = recorded.warm_units[name]
+    if cut <= 1:
+        key = ci.row(python, name, "")
+        cold_whole = set(timings.get("cold_files", ())) if source == "files" else cold_rows
+        return None if key in cold_whole else sum(warm)
+    cold = recorded.units[name]
+    groups = [run for run in ci.session.groups(cold, cut) if run]
+    if len(groups) != cut:
+        prior = {ci.row(python, name, f"{group}/{cut}") for group in range(1, cut + 1)}
+        return None if prior.issubset(cold_rows) else sum(warm)
+    all_cold = True
+    basis = 0.0
+    for index, run in enumerate(groups, start=1):
+        if ci.row(python, name, f"{index}/{cut}") in cold_rows:
+            basis += sum(cold[run.start:run.stop])
+        else:
+            all_cold = False
+            basis += sum(warm[run.start:run.stop])
+    return None if all_cold else basis
+
+
+class ResolvedCut(NamedTuple):
+    """Final split-pricing record consumed directly by `file_groups`."""
+
+    seconds: float
+    shards: int
+    basis: float | None
+
+
+class PlannedFile(NamedTuple):
+    """Single resolved planning record: whole-file projection and optional resolved cut."""
+
+    seconds: float | None
+    cut: ResolvedCut | None
+
+
+def _resolved_cut(seconds: float, shards: int, basis: float | None,
+                  cold_floor: float | None) -> ResolvedCut | None:
+    """Build one cold-floored `ResolvedCut` for a multi-shard cut, or None for single-task histories."""
+    if shards <= 1:
+        return None
+    floored = max(seconds, cold_floor) if basis is None and cold_floor is not None else seconds
+    return ResolvedCut(floored, shards, basis)
+
+
+def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
+                   basis: float | None, heaviest: float | None, cold_floor: float | None) -> float:
+    """Project a `cut`-shard total onto one whole-file run, lower-bounded by `heaviest` observed shard
+    and any applicable cold floor."""
+    if cut > 1 and units:
+        setup = ci.cuts.cut_setup(units, seconds, cut, measured_tests=basis)
+        whole = max(seconds - (cut - 1) * setup, heaviest or 0.0)
+        if cold_floor is not None:
+            return max(whole, cold_floor + (setup if basis is not None else 0.0))
+        return whole
+    if cold_floor is not None:
+        extra = ci.cuts.cut_setup(units, seconds, 1, measured_tests=basis) if basis is not None and units else 0.0
+        return max(seconds, cold_floor + extra)
+    return seconds
 
 
 def file_weights(files: list[str], timings: dict, python: str, recorded
-                 ) -> tuple[dict[str, float | None], dict[str, "Imputed"]]:
-    """Each of `files`' seconds under `python`, as the fleet measured it (`weights`), else as estimated
-    (`estimated`), floored at its recorded cold total plus any warm-measured setup where standing non-site
-    tests carry cold entries (`recorded.cold_floors`, `recorded.warm_totals`), None where neither; and those
-    estimated, each named on stderr as an estimate with its cut and how many of its groups were imputed, never
-    taken for a measure."""
-    timed = ci.weights(files, timings, python)
-    guessed = ci.estimated([name for name, seconds in timed.items() if seconds is None], timings, python,
-                           recorded.units)
+                 ) -> dict[str, PlannedFile]:
+    """Resolve each of `files` once under `python` from one grouped timing index into one whole-file
+    projection and one optional `ResolvedCut` so `file_groups` needs no second lookup."""
+    grouped = ci.grouped_rows(timings.get("rows", {}))
+    timed = ci.measured_weights(files, timings, python, grouped=grouped)
+    misses = [name for name, item in timed.items() if item is None]
+    guessed = ci.estimated(misses, timings, python, recorded.units, grouped=grouped) if misses else {}
     if guessed:
         print(f"plan: {python}: {len(guessed)} files weighed by estimate, no measure of theirs whole: "
               + json.dumps({name: [round(each.seconds), each.cut, each.imputed]
                             for name, each in sorted(guessed.items())}), file=sys.stderr)
-    merged = {**timed, **{name: each.seconds for name, each in guessed.items()}}
-    if recorded.cold_floors:
-        floored: dict[str, float | None] = {}
-        for name, seconds in merged.items():
-            if seconds is not None and name in recorded.cold_floors:
-                if timed.get(name) is not None:
-                    measured = ci.measured_cut(timings, python, name)
-                    cut = measured[1] if measured is not None else 1
-                    basis = _measured_basis(timings, python, name, cut, recorded.warm_totals)
-                    extra = max(seconds - basis, 0.0) if basis is not None else 0.0
-                    floored[name] = max(seconds, recorded.cold_floors[name] + extra)
-                else:
-                    floored[name] = max(seconds, recorded.cold_floors[name])
-            else:
-                floored[name] = seconds
-        merged = floored
-    return merged, guessed
+    resolved: dict[str, PlannedFile] = {}
+    for name in files:
+        measured_item = timed.get(name)
+        units = recorded.units.get(name)
+        cold_floor = recorded.cold_floors.get(name)
+        if measured_item is None:
+            guess = guessed.get(name)
+            if guess is None:
+                resolved[name] = PlannedFile(None, None)
+                continue
+            cut_n = guess.cut or 1
+            whole = _project_whole(guess.seconds, cut_n, units, basis=None,
+                                   heaviest=guess.heaviest, cold_floor=cold_floor)
+            resolved[name] = PlannedFile(whole, _resolved_cut(guess.seconds, cut_n, None, cold_floor))
+            continue
+        basis = (
+            _measured_basis(timings, python, name, measured_item.cut, recorded, source=measured_item.source)
+            if cold_floor is not None else None
+        )
+        whole = _project_whole(measured_item.seconds, measured_item.cut, units, basis=basis,
+                               heaviest=measured_item.heaviest, cold_floor=cold_floor)
+        if measured_item.row_cut is None:
+            cut_rec = None
+        else:
+            row_sec, row_shards = measured_item.row_cut
+            row_basis = (
+                basis if measured_item.source == "rows"
+                else (_measured_basis(timings, python, name, row_shards, recorded)
+                      if cold_floor is not None else None)
+            )
+            cut_rec = _resolved_cut(row_sec, row_shards, row_basis, cold_floor)
+        resolved[name] = PlannedFile(whole, cut_rec)
+    return resolved
 
 
-def file_groups(timed: Mapping[str, float | None], held: float, recorded,
-                timings: dict, python: str, guessed: Mapping[str, "Imputed"]
+def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
                 ) -> dict[str, list[tuple[str, float]]]:
-    """Each file of `timed` heavier than `held` seconds by the groups it is cut into (`cuts.weighed`), each
-    a row of its own: its group's name (`G/N`, none where one group holds it) and weight, from the cut its
-    rows measured (deriving setup on the warm basis when prior rows ran warm before adding cold test
-    weights), else the cut its estimate imputed the rest of (`guessed`, `estimated`), which it keeps where
-    its groups still fit, so the groups that ran keep their rows. A file one group holds runs whole, alone,
-    under its own row, and is not here."""
+    """Cut each file of `planned` heavier than `held` seconds using its pre-resolved `ResolvedCut`."""
     groups = {}
-    for name, seconds in timed.items():
-        if seconds is not None and seconds > held:
-            measured = ci.measured_cut(timings, python, name)
-            basis = (_measured_basis(timings, python, name, measured[1], recorded.warm_totals)
-                     if measured is not None and measured[1] > 1 else None)
-            if measured is None and (guess := guessed.get(name)) is not None and guess.cut is not None:
-                measured = (guess.seconds, guess.cut)
-            elif measured is not None and measured[1] == 1:
-                measured = None
-            if measured is not None and basis is None and name in recorded.cold_floors:
-                measured = (max(measured[0], recorded.cold_floors[name]), measured[1])
-            cut = ci.cuts.weighed(ci.session, recorded.units.get(name, []), seconds, held, measured,
+    for name, item in planned.items():
+        if item.seconds is not None and item.seconds > held:
+            measured = None if item.cut is None else (item.cut.seconds, item.cut.shards)
+            basis = None if item.cut is None else item.cut.basis
+            cut = ci.cuts.weighed(ci.session, recorded.units.get(name, []), item.seconds, held, measured,
                                   measured_tests=basis)
-            groups[name] = [(f"{group}/{len(cut)}" if len(cut) > 1 else "", weight)
-                            for group, weight in enumerate(cut, start=1)]
+            if len(cut) == 1:
+                groups[name] = [("", max(cut[0], item.seconds))]
+            else:
+                groups[name] = [(f"{group}/{len(cut)}", weight) for group, weight in enumerate(cut, start=1)]
     return groups
 
 
@@ -1018,15 +1069,28 @@ def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], tim
     (`gpu`), one such task a GPU. Its rows are the lane's of the file, which no other task of the plan
     names."""
     files = list(rows)
-    weights = ci.weights(files, timings, python)
+    row_times = timings.get("rows", {})
+    measured = ci.measured_weights(files, timings, python)
     command = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
                "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
                "--cache={cache}", "--processes=1"]
-    return [{"name": f"{python}-emulated-{index}", "python": python, "tests": name, "split": "",
-             "rows": [ci.row(python, *row) for row in rows[name]],
-             "weight": weights.get(name) or EMULATED_SECONDS,
-             "gpu": 1, "size": EMULATED_SIZE, "command": command, **stamped}
-            for index, name in enumerate(files, start=1)]
+    entries = []
+    for index, name in enumerate(files, start=1):
+        component_rows = [ci.row(python, *row) for row in rows[name]]
+        base_key = ci.row(python, name, "")
+        item = measured.get(name)
+        weight = 0.0
+        for key in component_rows:
+            if (found := row_times.get(key)) is not None:
+                weight += float(found)
+            elif key == base_key and item is not None:
+                weight += item.seconds
+            else:
+                weight += EMULATED_SECONDS
+        entries.append({"name": f"{python}-emulated-{index}", "python": python, "tests": name, "split": "",
+                        "rows": component_rows, "weight": weight or EMULATED_SECONDS,
+                        "gpu": 1, "size": EMULATED_SIZE, "command": command, **stamped})
+    return entries
 """The cache policies whose tasks run alike what they run (`keyed`): a cold plan's rows are looked up as
 under 'on' and none is kept, so each task runs the rows 'on' would run had it kept none."""
 

@@ -42,6 +42,7 @@ from ..protocols import EXIT_PASSES, ReadsRows
 from ..sharding import (
     placed_for_map,
     placed_zeros,
+    prefix_whole,
     resharded_as,
     rows_on_mesh,
     spec_partitions,
@@ -342,8 +343,7 @@ def _unread_logits(logit: jax.Array, steps: int) -> jax.Array:
     """Every exit before a loop's last of `steps` unread (`NEVER_EXITS`), `[steps - 1, *logit.shape]`, placed
     as an exit's gate logit `logit` is."""
     placed = explicit_placement(jax.typeof(logit))
-    out = None if placed is None else NamedSharding(
-        placed.mesh, placed.spec.update(partitions=(None, *placed.spec.partitions)))
+    out = None if placed is None else prefix_whole(placed)
     return placed_zeros((steps - 1, *logit.shape), logit.dtype, out, logit) + jnp.asarray(
         NEVER_EXITS, logit.dtype)
 

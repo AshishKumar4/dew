@@ -476,7 +476,332 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
     b300_l2 = facts.sku_roofline_bound("b300", "l2-tile", l2_bytes=64 * 1024 * 1024)
     assert b300_l2["binding"] == "L2 slices"
     assert b300_l2["cycles"] > 0 and b300_l2["seconds"] > 0.0
+    _assert_selector_layer2_calibration()
     return cal
+
+
+def _assert_selector_layer2_calibration() -> None:
+    """Rows 18776, 18913-18917 (CM02): `Selective`, `merged`, and `MosaicForward`/`MosaicBackward`
+    route active cells through `facts.quote_emitted` / `facts.calibrated_seconds` while keeping
+    uncalibrated cells on their exact analytical baseline with zero wasted quoting work."""
+    from dew.nn.kernels.templates import base
+    from dew.nn.kernels.templates.recurrence import selective
+
+    # 1. Row 18915: active `b200/recurrence` backward reaches calibration through the real `derived`
+    #    selector on a `training=True` call (16 tokens fits `walked_back_registers`), and natively
+    #    qualified `h100` (`sm90`) forward reaches calibration through `derived` (`_split` ->
+    #    `_forward_seconds`) and flips `Tiles.blocked` when calibrated scores reverse.
+    b200 = generation.gpu_target("NVIDIA B200")
+    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
+
+    def mamba_ops(tokens: int):
+        return (
+            jax.ShapeDtypeStruct((1, tokens, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1, tokens, 256), jnp.bfloat16),
+            jax.ShapeDtypeStruct((256, 16), jnp.float32),
+            jax.ShapeDtypeStruct((1, tokens, 16), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1, tokens, 16), jnp.bfloat16),
+            jax.ShapeDtypeStruct((256,), jnp.float32),
+        )
+
+    real_cal = facts.calibrated_seconds
+    bwd_bound = selective.SELECTIVE.bind(*mamba_ops(16), training=True, interpret=True)
+    bwd_calls: list[tuple[float, float]] = []
+
+    def _spy_bwd_cal(target, family, launches, physics_seconds, **kwargs):
+        calibrated = real_cal(target, family, launches, physics_seconds, **kwargs)
+        if family == "recurrence":
+            bwd_calls.append((physics_seconds, calibrated))
+        return calibrated
+
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(b200):
+        mp.setattr(facts, "calibrated_seconds", _spy_bwd_cal)
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+        base._DERIVED.clear()
+        bwd_tiles = selective.SELECTIVE.derived(bwd_bound, b200)
+    assert bwd_tiles is not None and len(bwd_calls) >= 2, (bwd_tiles, bwd_calls)
+    assert all(cal != raw and cal > 0.0 for raw, cal in bwd_calls), bwd_calls
+
+    fwd_bound = selective.SELECTIVE.bind(*mamba_ops(512), training=False, interpret=True)
+    # Inactive `h100/recurrence` must skip residual feature/quote construction entirely.
+    assert not facts.calibration_active(h100, "recurrence")
+    inactive_quotes, inactive_cals = 0, 0
+    real_quote_launches = selective.emission.quote_launches
+
+    def _forbid_sel_quote(found, target, **kwargs):
+        nonlocal inactive_quotes
+        inactive_quotes += 1
+        return real_quote_launches(found, target, **kwargs)
+
+    def _forbid_sel_cal(target, family, launches, physics_seconds, **kwargs):
+        nonlocal inactive_cals
+        inactive_cals += 1
+        return real_cal(target, family, launches, physics_seconds, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        mp.setattr(selective.emission, "quote_launches", _forbid_sel_quote)
+        mp.setattr(facts, "calibrated_seconds", _forbid_sel_cal)
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+        base._DERIVED.clear()
+        inactive_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
+    assert inactive_fwd_tiles is not None and inactive_quotes == 0 and inactive_cals == 0, (
+        inactive_fwd_tiles, inactive_quotes, inactive_cals)
+
+    # Explicitly activating `h100/recurrence` routes through `quote_launches` and flips `Tiles.blocked`.
+    fwd_seen: list[int] = []
+
+    def _spy_fwd_cal(target, family, launches, physics_seconds, **kwargs):
+        if family == "recurrence":
+            fwd_seen.append(launches[0]["programs"])
+        return physics_seconds
+
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        mp.setattr(facts, "calibration_active", lambda _t, fam: fam == "recurrence")
+        mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+        base._DERIVED.clear()
+        raw_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
+    assert raw_fwd_tiles is not None and len(fwd_seen) == 2, (raw_fwd_tiles, fwd_seen)
+    walk_progs, split_progs = fwd_seen
+    assert walk_progs != split_progs, fwd_seen
+    target_progs = walk_progs if raw_fwd_tiles.blocked else split_progs
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        mp.setattr(facts, "calibration_active", lambda _t, fam: fam == "recurrence")
+        mp.setattr(
+            facts, "calibrated_seconds",
+            lambda _t, fam, ls, s, **_kw: (
+                s * (1e-6 if ls[0]["programs"] == target_progs else 1e4)
+                if fam == "recurrence" else s),
+        )
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+        base._DERIVED.clear()
+        flipped_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
+    assert flipped_fwd_tiles is not None and flipped_fwd_tiles.blocked != raw_fwd_tiles.blocked, (
+        raw_fwd_tiles, flipped_fwd_tiles)
+    _assert_merged_layer2_calibration(b200)
+
+
+def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
+    """Rows 18914 & 18917: merged rows gate warp-aware `emission.quote_emitted` on active `(sku, rows)`,
+    preserving uncalibrated `b300` (`sm103`) analytical baseline while calibrating active `gh200/rows`."""
+    from dew.nn.kernels.templates import attention_algebra, merged
+
+    real_cal = facts.calibrated_seconds
+    b300 = generation.gpu_target("NVIDIA B300 SXM6 AC")
+    gh200 = generation.gpu_target("NVIDIA GH200 480GB")
+    m_spec = attention_algebra.finished_form(
+        attention_algebra.Forward("full", 128, ids=False, scale=1.0))
+    m_launch = merged.merge_launch(
+        m_spec,
+        jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32),
+        jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32),
+        queries=4, width=128,
+    )
+    assert not facts.calibration_active(b300, "rows")
+    quote_calls = 0
+    real_quote_emitted = facts.quote_emitted
+
+    def _forbid_quote(launches, target):
+        nonlocal quote_calls
+        quote_calls += 1
+        return real_quote_emitted(launches, target)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(facts, "quote_emitted", _forbid_quote)
+        merged._PLANNED.clear()
+        _, b300_work, b300_grid = merged._planned_block(m_launch, b300, merge=None)
+        b300_price = merged.priced_launch(m_launch, b300)
+    assert quote_calls == 0, quote_calls
+    assert b300_price == facts.launch_seconds(b300_work, b300_grid, b300)
+
+    assert facts.calibration_active(gh200, "rows")
+    # Exercise both the default sm90 merge backend (`merge=None` -> Triton) and forced Mosaic
+    # (`merge="mosaic"`), deriving legal candidate blocks for each backend's actual lowering.
+    import contextlib
+
+    for merge_mode, uses_mosaic in ((None, merged._uses_mosaic(gh200, None)), ("mosaic", True)):
+        legal_blocks = merged._candidate_blocks(m_launch.call.width, m_launch.slices, mosaic=uses_mosaic)
+        assert len(legal_blocks) >= 2, (merge_mode, legal_blocks)
+        merge_seen: list[tuple[int, float, float, float]] = []
+
+        def _record_merge(target, family, launches, physics_seconds, *, _seen=merge_seen, **kwargs):
+            if family == "rows":
+                _seen.extend(
+                    (int(feat["programs"]), feat["live_regs"], feat["warps"], physics_seconds)
+                    for feat in launches)
+            return real_cal(target, family, launches, physics_seconds, **kwargs)
+
+        def scope(_mode=merge_mode):
+            return contextlib.nullcontext() if _mode is None else generation.chosen(merge=_mode)
+
+        with pytest.MonkeyPatch.context() as mp, scope():
+            mp.setattr(facts, "calibrated_seconds", _record_merge)
+            merged._PLANNED.clear()
+            _, m_work, m_grid = merged._planned_block(m_launch, gh200, merge=merge_mode)
+            cal_merge = merged.priced_launch(m_launch, gh200)
+        assert merge_seen and all(reg > 0.0 and w > 0.0 for _, reg, w, _ in merge_seen), (
+            merge_mode, merge_seen)
+        chosen_seen = next((entry for entry in merge_seen if entry[0] == m_grid), None)
+        assert chosen_seen is not None, (merge_mode, m_grid, merge_seen)
+        raw_merge = facts.launch_seconds(m_work, m_grid, gh200, resident=1, warps=chosen_seen[2])
+        assert chosen_seen[3] == raw_merge, (merge_mode, chosen_seen, raw_merge)
+        assert cal_merge is not None and cal_merge > 0.0 and cal_merge != raw_merge, (
+            merge_mode, cal_merge, raw_merge)
+        with pytest.MonkeyPatch.context() as mp, scope():
+            mp.setattr(facts, "calibrated_seconds", lambda _t, _f, _l, s, **_kw: s)
+            merged._PLANNED.clear()
+            raw_block, _, raw_programs = merged._planned_block(m_launch, gh200, merge=merge_mode)
+        with pytest.MonkeyPatch.context() as mp, scope():
+            mp.setattr(
+                facts, "calibrated_seconds",
+                lambda _t, _f, ls, s, _rp=raw_programs, **_kw: s * (
+                    4.0 if ls[0]["programs"] == _rp else 0.25),
+            )
+            merged._PLANNED.clear()
+            flipped_block, _, _ = merged._planned_block(m_launch, gh200, merge=merge_mode)
+        assert raw_block in legal_blocks and flipped_block in legal_blocks and flipped_block != raw_block, (
+            merge_mode, flipped_block, raw_block, legal_blocks)
+    _assert_attention_layer2_calibration(b200, b300, gh200)
+
+
+def _assert_attention_layer2_calibration(
+    b200: targets.GpuTarget, b300: targets.GpuTarget, gh200: targets.GpuTarget,
+) -> None:
+    """Rows 18776, 18913, 18914, 18916 (CM02): attention skips quoting on uncalibrated cells (`b300`), and
+    when active passes `emission.quote_emitted` features matching independently traced
+    `emission.quote_launches` (including `live_regs > 0` and compiled residency) into feature-dependent
+    calibration on sm100, serial sm90, and sm80."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import (
+        attention as attn_tpl,
+        attention_mosaic,
+        attention_mosaic_derivation as deriv,
+        emission,
+    )
+
+    q = jax.ShapeDtypeStruct((1, 512, 4, 64), jnp.bfloat16)
+    spans = attn_tpl.spans(512, 512, 1, causal=True)
+    stats = jax.ShapeDtypeStruct((1, 4, 512), jnp.float32)
+    bwd_res = (
+        stats, stats, jax.ShapeDtypeStruct((1, 4, 512), jnp.int32),
+        attn_tpl.Split(jax.ShapeDtypeStruct((1, 4, 512, 64), jnp.float32), stats, stats, stats),
+    )
+
+    # Row 18913: uncalibrated `b300/attention` (`4 < 8` rows) skips `quote_emitted` and `calibrated_seconds`.
+    assert not facts.calibration_active(b300, "attention")
+    uncal_quotes = 0
+    real_quote_emitted = facts.quote_emitted
+
+    def _spy_quote(launches, target):
+        nonlocal uncal_quotes
+        uncal_quotes += 1
+        return real_quote_emitted(launches, target)
+
+    with generation.assumed(b300), pytest.MonkeyPatch.context() as mp:
+        f_b300, f_b300_ba = attention_mosaic.bind_forward(
+            q, q, q, spans, None, residuals=attn_tpl.Kept.NONE, in_key=False, scale=None, natural=False)
+        b_b300, b_b300_ba = attention_mosaic.bind_backward(
+            q, q, q, spans, None, q, residuals=bwd_res, scale=None, natural=False, accurate=False)
+        f_b300_t = f_b300.derived(f_b300_ba, b300)
+        b_b300_t = b_b300.derived(b_b300_ba, b300)
+        assert f_b300_t is not None and b_b300_t is not None
+        mp.setattr(facts, "quote_emitted", _spy_quote)
+        assert f_b300.price_config(f_b300_ba, f_b300_t, b300) is not None
+        assert b_b300.launches_priced(b_b300_ba, b_b300_t, b300) is not None
+    assert uncal_quotes == 0, uncal_quotes
+
+    # Row 18916: compare selector features directly against independently traced `emission.quote_launches`
+    # and use a feature-dependent multiplier that reads `live_regs` (dropping `metric.live` fails).
+    seen: list[tuple[tuple, tuple[float, ...], float]] = []
+    real_cal = facts.calibrated_seconds
+
+    def _feature_scaled(target, family, launches, physics_seconds, **kwargs):
+        if family == "attention":
+            feats = facts.extract_quote_features(target, launches, physics_seconds)
+            assert feats is not None and len(feats) == len(facts.RESIDUAL_FEATURE_NAMES)
+            live_regs = launches[0]["live_regs"]
+            assert live_regs > 0.0, launches
+            seen.append((tuple(launches), feats, physics_seconds))
+            return physics_seconds * (1.0 + 0.01 * live_regs)
+        return real_cal(target, family, launches, physics_seconds, **kwargs)
+
+    def _independent_fwd_quote(op, ba, tile, target):
+        hookless, plain, operands, residuals = op._price_inputs(ba)
+        proxy = dataclasses.replace(tile, mode=None) if tile.mode is not None else tile
+        found = deriv._trace_priced(hookless, plain, operands, proxy, target, residuals)
+        assert found
+        return emission.quote_launches(found, target)
+
+    def _independent_bwd_quote(op, ba, tile, target):
+        hookless = op._hookless(score_slopes=(0, 0), score_reads=(False, False))
+        found = deriv._trace_priced(hookless, ba, tuning.shapes(ba.args), tile, target)
+        assert found
+        return emission.quote_launches(found, target)
+
+    with generation.assumed(b200):
+        f_op, f_ba = attention_mosaic.bind_forward(
+            q, q, q, spans, None, residuals=attn_tpl.Kept.NONE, in_key=False, scale=None, natural=False)
+        f_tile = f_op.derived(f_ba, b200)
+        b_op, b_ba = attention_mosaic.bind_backward(
+            q, q, q, spans, None, q, residuals=bwd_res, scale=None, natural=False, accurate=False)
+        b_tile = b_op.derived(b_ba, b200)
+        assert f_tile is not None and b_tile is not None
+        ind_fwd = _independent_fwd_quote(f_op, f_ba, f_tile, b200)
+        ind_bwd = _independent_bwd_quote(b_op, b_ba, b_tile, b200)
+        raw_af = f_op.price_config(f_ba, f_tile, b200)
+        raw_ab = b_op.launches_priced(b_ba, b_tile, b200)
+        assert raw_af is not None and raw_ab is not None
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(facts, "calibration_active", lambda _t, fam, **_kw: fam == "attention")
+            mp.setattr(facts, "calibrated_seconds", _feature_scaled)
+            cal_af = f_op.price_config(f_ba, f_tile, b200)
+            cal_ab = b_op.launches_priced(b_ba, b_tile, b200)
+    assert cal_af is not None and cal_ab is not None and len(seen) == 2
+    assert seen[0][0] == ind_fwd.launches and seen[0][2] == ind_fwd.seconds
+    assert seen[1][0] == ind_bwd.launches and seen[1][2] == ind_bwd.seconds
+    assert seen[0][1] == facts.extract_quote_features(b200, ind_fwd.launches, ind_fwd.seconds)
+    assert seen[1][1] == facts.extract_quote_features(b200, ind_bwd.launches, ind_bwd.seconds)
+    fwd_mult = 1.0 + 0.01 * ind_fwd.launches[0]["live_regs"]
+    bwd_mult = 1.0 + 0.01 * ind_bwd.launches[0]["live_regs"]
+    assert round(cal_af / raw_af, 9) == round(fwd_mult, 9)
+    assert round(cal_ab[1] / raw_ab[1], 9) == round(bwd_mult, 9)
+    _assert_attention_serial_and_residency(q, spans, gh200, _independent_fwd_quote, _feature_scaled, seen)
+
+
+def _assert_attention_serial_and_residency(q, spans, gh200, independent_fwd_quote, feature_scaled,
+                                           seen) -> None:
+    """Serial sm90 (`gh200`) and compiled-residency sm80 (`a100`) match independent `quote_launches`."""
+    from dew.nn.kernels.templates import attention as attn_tpl, attention_mosaic
+
+    seen.clear()
+    with generation.assumed(gh200):
+        gh_op, gh_ba = attention_mosaic.bind_forward(
+            q, q, q, spans, None, residuals=attn_tpl.Kept.NONE, in_key=False, scale=None, natural=False)
+        gh_tile = gh_op.derived(gh_ba, gh200)
+        assert gh_tile is not None
+        ind_gh = independent_fwd_quote(gh_op, gh_ba, gh_tile, gh200)
+        gh_sched = gh_op.price_config(gh_ba, gh_tile, gh200)
+        assert gh_sched is not None and gh_sched != ind_gh.seconds
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(facts, "calibration_active", lambda _t, fam, **_kw: fam == "attention")
+            mp.setattr(facts, "calibrated_seconds", feature_scaled)
+            cal_gh = gh_op.price_config(gh_ba, gh_tile, gh200)
+    assert cal_gh is not None and seen and seen[0][0] == ind_gh.launches and seen[0][2] == ind_gh.seconds
+    assert round(cal_gh / gh_sched, 9) == round(1.0 + 0.01 * ind_gh.launches[0]["live_regs"], 9)
+
+    a100 = generation.gpu_target("NVIDIA A100-SXM4-80GB")
+    seen.clear()
+    with generation.assumed(a100):
+        a_op, a_ba = attention_mosaic.bind_forward(
+            q, q, q, spans, None, residuals=attn_tpl.Kept.NONE, in_key=False, scale=None, natural=False)
+        a_tile = attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync")
+        ind_a100 = independent_fwd_quote(a_op, a_ba, a_tile, a100)
+        sched_res = a_op.resident(a_ba, a_tile, a100)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(facts, "calibration_active", lambda _t, fam, **_kw: fam == "attention")
+            mp.setattr(facts, "calibrated_seconds", feature_scaled)
+            assert a_op.price_config(a_ba, a_tile, a100) is not None
+    assert seen and seen[0][0] == ind_a100.launches and sched_res > ind_a100.launches[0]["resident"] == 1
 
 
 def test_native_work_pricing_schedules_and_persistence_seams() -> None:

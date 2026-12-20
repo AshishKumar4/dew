@@ -6,7 +6,7 @@ are read through it, so one replaced there is replaced for every caller."""
 import heapq
 import re
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -19,23 +19,26 @@ loader state as it loads it (`ci._sibling`)."""
 
 
 class RecordedPlan(NamedTuple):
-    """Standing non-site tests' recorded unit weights, cold-time floors, and warm-basis totals by file."""
+    """Standing non-site tests' recorded unit weights, cold-time floors, and warm-basis unit weights by file."""
 
     units: dict[str, list[float]]
     cold_floors: dict[str, float]
-    warm_totals: dict[str, float]
+    warm_units: dict[str, list[float]]
 
 
-def recorded_plan() -> RecordedPlan:
+def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
     """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units`) and, for
     each file with at least one standing cold entry, its cold-time floor (sum of `max(warm, cold)` unit
-    weights) and its warm-basis test total (sum of recorded warm unit weights) so setup inferred from prior
-    warm fleet cuts is measured on the warm basis before adding cold test weights."""
+    weights) and its warm-basis per-unit weights so setup inferred from prior warm or mixed fleet cuts is
+    measured on each prior row's actual warm/cold basis before adding cold test weights. When `only` is
+    given, unrelated files in the duration record are skipped before reading marks or shared setups."""
     parted, warmed, cold = ci.run_keys.parted_record_with_cold()
     recorded: dict[str, list[float]] = {}
     cold_floors: dict[str, float] = {}
-    warm_totals: dict[str, float] = {}
+    warm_units: dict[str, list[float]] = {}
     for name, tests in parted.items():
+        if only is not None and name not in only:
+            continue
         if not (own := ci.run_keys.own_tests(name, tests)):
             continue
         nodes = list(own)
@@ -44,8 +47,8 @@ def recorded_plan() -> RecordedPlan:
         if any(node in cold for node in own):
             cold_floors[name] = sum(units)
             warm_map = warmed[name]
-            warm_totals[name] = sum(ci.session.unit_seconds(nodes, [warm_map[node] for node in nodes]))
-    return RecordedPlan(recorded, cold_floors, warm_totals)
+            warm_units[name] = ci.session.unit_seconds(nodes, [warm_map[node] for node in nodes])
+    return RecordedPlan(recorded, cold_floors, warm_units)
 
 
 def recorded_tests() -> dict[str, list[float]]:
@@ -53,20 +56,40 @@ def recorded_tests() -> dict[str, list[float]]:
     return recorded_plan().units
 
 
-def weights(files: list[str], timings: dict, python: str = ci.PYTHONS[0]) -> dict[str, float | None]:
-    """Each file's seconds on the fleet under `python`, as its runs measured them: armada's estimate of its
-    whole runs, or its rows' sum at the cut they name where the timings hold none (`measured_cut`: the fleet
-    keeps a plan's rows from run to run, and drops the file timings a run did not itself measure, ledger
-    5579); None for a file the fleet has not timed whole or at every group of a cut, which the plan estimates
-    (`estimated`). No record's seconds weigh it as measured: the durations record times tests on the hosts
-    and caches of the runs it folded, and the fleet measured what its tasks take
-    (829caf4ff's cold suite: groups weighed by the record and a flat cold charge ran a median 13% of their
-    weight)."""
-    measured: dict[str, float | None] = {}
+class MeasuredWeight(NamedTuple):
+    """A file's measured fleet duration paired with its winning source table (`'files'` or `'rows'`),
+    cut count, heaviest individual shard duration, and optional complete multi-shard row cut."""
+
+    seconds: float
+    source: str
+    cut: int
+    heaviest: float | None = None
+    row_cut: tuple[float, int] | None = None
+
+
+def measured_weights(
+    files: list[str], timings: dict, python: str = ci.PYTHONS[0],
+    grouped: Mapping[tuple[str, str], Mapping[int, Mapping[int, float]]] | None = None,
+) -> dict[str, MeasuredWeight | None]:
+    """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`),
+    cut count, heaviest observed shard, and any complete multi-shard row cut from one grouped index: armada's
+    estimate of its whole runs, or its rows' sum at the cut they name where the timings hold none
+    (`measured_cut`: the fleet keeps a plan's rows from run to run, and drops the file timings a run did not
+    itself measure, ledger 5579); None for a file the fleet has not timed whole or at every group of a cut,
+    which the plan estimates (`estimated`)."""
+    measured: dict[str, MeasuredWeight | None] = {}
+    whole_files = timings.get("files", {})
+    by_row = ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
     for name in files:
-        held = timings.get("files", {}).get(ci.row(python, name, ""))
-        cut = ci.measured_cut(timings, python, name) if held is None else None
-        measured[name] = held if held is not None else cut[0] if cut is not None else None
+        rows = ci.cuts.measured_rows(by_row.get((python, name), {}))
+        row_cut = (sum(rows), len(rows)) if rows is not None and len(rows) > 1 else None
+        held = whole_files.get(ci.row(python, name, ""))
+        if held is not None:
+            measured[name] = MeasuredWeight(held, "files", 1, held, row_cut)
+        else:
+            measured[name] = (
+                None if rows is None else MeasuredWeight(sum(rows), "rows", len(rows), max(rows), row_cut)
+            )
     return measured
 
 
@@ -77,16 +100,18 @@ def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | N
 
 
 def estimated(files: list[str], timings: dict, python: str,
-              recorded: Mapping[str, list[float]]) -> dict[str, "Imputed"]:
+              recorded: Mapping[str, list[float]],
+              grouped: Mapping[tuple[str, str], Mapping[int, Mapping[int, float]]] | None = None,
+              ) -> dict[str, "Imputed"]:
     """For each of `files`, which no run measured whole or at every group of one cut (`weights` gives None),
     an estimate of its seconds under `python`, never taken for a measure: the cut some of whose groups its
     rows in `timings` measured, its other groups imputed (`cuts.imputed_cut`, from its tests' times
     `recorded`), else its tests' times recorded summed. A file of neither is absent, and runs alone."""
-    grouped = ci.grouped_rows(timings.get("rows", {}))
+    by_row = ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
     found = {}
     for name in files:
         tests = recorded.get(name, [])
-        if (cut := ci.cuts.imputed_cut(ci.session, grouped.get((python, name), {}), tests)) is not None:
+        if (cut := ci.cuts.imputed_cut(ci.session, by_row.get((python, name), {}), tests)) is not None:
             found[name] = cut
         elif sum(tests) > 0:
             found[name] = ci.cuts.Imputed(sum(tests), None, 0)
@@ -117,8 +142,8 @@ sources (kernels/), which the environment installs as a built wheel, never as th
 license, an image and thresh's annotations are placed alike: each is the input of the files whose runs read
 it, of none where none does. rust/ is placed by its extension (digests.py's `NATIVE_BUILD`, owned by
 tools/rust_inputs.py): Cargo sources and licenses/highs-LICENSE key rows whose runs read `_rime.abi3.so`
-(`native_build`), while rust/lean/ is placed without re-keying normal CI rows or rebuilding Cargo. A change elsewhere is placed by none,
-and runs the whole suite (`policy`): a workflow change reran every file while no record placed it (5 of 10
+(`native_build`), while rust/lean/ is placed without re-keying normal CI rows or rebuilding Cargo. A change
+elsewhere is placed by none, and runs the whole suite (`policy`): a workflow change reran every file while no
 trains ran with the cache off, 0.75% of rows reused), a change to a kernel package's wrapper ran a train's
 whole suite on both Pythons, and a Rust head ran every train holding one cold."""
 
@@ -180,19 +205,35 @@ def at_commit(commit: str, name: str) -> bytes | None:
 
 def borrowed(timings: dict, python: str) -> dict:
     """`timings` with each file's and row's time `python` has none of taken from another Python's
-    (the most of theirs): 3.14 runs every file only on the census, and a file weighed by its
-    tests' least recorded times instead is dispatched late by armada's longest-first order (train
-    143: 3.14 tasks of 500-800 s started 550-760 s into the run)."""
-    def filled(times: dict) -> dict:
-        others: dict[str, float] = {}
+    (the most of theirs), carrying `cold_rows`/`cold_files` provenance separately from the winning donor
+    key: secondary Pythons run every file only on the census, and a file weighed by its tests' least
+    recorded times instead is dispatched late by armada's longest-first order."""
+    def filled(times: dict, cold_key: str) -> tuple[dict, list[str]]:
+        cold_source = set(timings.get(cold_key, ()))
+        borrowed_cold = set(cold_source)
+        others: dict[str, tuple[float, str]] = {}
         # A map task's seconds are its own Python's, under its task's name (`site_task`).
         for name, seconds in times.items():
             if ":" not in name:
                 continue
             other, rest = name.split(":", 1)
-            if other != python and f"{python}:{rest}" not in times:
-                others[f"{python}:{rest}"] = max(seconds, others.get(f"{python}:{rest}", 0.0))
-        return {**times, **others}
-    return {**timings, **{key: filled(timings.get(key, {})) for key in ("files", "rows")}}
+            target = f"{python}:{rest}"
+            if other != python and target not in times:
+                prev = others.get(target)
+                if prev is None or seconds > prev[0]:
+                    others[target] = (seconds, name)
+        for target, (_, donor) in others.items():
+            if donor in cold_source:
+                borrowed_cold.add(target)
+        return {**times, **{target: seconds for target, (seconds, _) in others.items()}}, sorted(borrowed_cold)
+
+    files, cold_files = filled(timings.get("files", {}), "cold_files")
+    rows, cold_rows = filled(timings.get("rows", {}), "cold_rows")
+    updated = {**timings, "files": files, "rows": rows}
+    if cold_files:
+        updated["cold_files"] = cold_files
+    if cold_rows:
+        updated["cold_rows"] = cold_rows
+    return updated
 
 

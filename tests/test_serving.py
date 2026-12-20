@@ -225,17 +225,17 @@ pages."""
 
 
 def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_each_wait():
-    """A server's decode step compiled for an H100 (sm90, compile-only), its weights its entry parameters
-    stated settled (`serving_kernel.settled_executable`, `bodies.settled`): its projections' launches read
-    their matrices ahead of their waits (`compiling.SETTLED`, programmatic dependent launch: a launch's weight
-    stream beside the one before it), and the compiled step writes none of them first
-    (`compiling.settled_reads`); compiled stating none, none reads ahead (row 17550: the engine stated none,
-    so no launch read ahead)."""
+    """A server's decode step compiled for an H100 (sm90, compile-only) through the real serving compilation
+    path (`resident_formats` -> `decode_programs` with real layouts/donation -> `settled_executable`, rows
+    17550, 17779): its projections' launches read their matrices ahead of their waits (`compiling.SETTLED`),
+    the compiled step writes none of them first (`compiling.settled_reads`), and compiling the same program
+    unstated emits zero settled reads."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
 
     from dew.inference import serving_kernel
     from dew.nn.kernels import generation
+    from dew.nn.kernels.options import compiler_options
     from dew.nn.kernels.templates import compiling
     from dew.telemetry import hlo
 
@@ -250,26 +250,37 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
     on_gpu = NamedSharding(mesh, PartitionSpec())
 
     def placed(tree):
-        return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=on_gpu), tree)
+        return jax.tree.map(
+            lambda leaf: None if leaf is None else jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
+                                                                        sharding=on_gpu),
+            tree, is_leaf=lambda leaf: leaf is None)
 
-    arguments = (server.model, placed(server.variables), server.pad_id, server.rows.placement, 1,
-                 placed(server._resident), placed(server._carried), None, server.transforms, server.stopping,
-                 server.grammar, server.progress, server.sampling.head)
-    step = jax.jit(serving_kernel._stepped, static_argnums=(0, 2, 3, 4, 12, 13))
-
-    def settled_reads(*, settled: bool) -> int:
-        # The launches the compiled step declares reading an operand ahead of their waits, each checked, its
-        # kernels lowered as on the compile-only GPU (`compiling_for`).
-        with compiling_for("sm90", mesh):
-            compiled = step.trace(*arguments, settled).lower().compile()
+    def settled_count(compiled) -> int:
         compiling.settled_reads(compiled)
         (module,) = hlo.compiled_modules(compiled)
         return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))
                    for computation in hlo.walk(module).computations for each in computation.instructions
                    if each.opcode == "custom-call")
 
-    assert settled_reads(settled=True) > 0
-    assert settled_reads(settled=False) == 0
+    variables = placed(server.variables)
+    resident, carried = placed(server._resident), placed(server._carried)
+    shapes = serving_kernel.joined(resident, carried)
+    shardings = serving_kernel.state_shardings(mesh, shapes)
+    arguments = (server.model, variables, server.pad_id, server.rows.placement, 1, resident, carried, None,
+                 server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head)
+
+    with compiling_for("sm90", mesh):
+        formats, _ = serving_kernel.resident_formats(
+            server.model, variables, server.pad_id, server.rows.placement, 1, shapes, shardings, None,
+            server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head)
+        decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
+        compiled, settled = serving_kernel.settled_executable(decode_program.executable, arguments)
+        unstated_args = (*arguments, False)
+        unstated = decode_program.executable(*unstated_args)
+
+    assert settled is True
+    assert settled_count(compiled) > 0
+    assert settled_count(unstated) == 0
 
 
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:

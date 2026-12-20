@@ -22,6 +22,14 @@ def _keep_limit(session, target: float) -> float:
     return min(session.KEPT * target, session.WALL_CAP * session.WALL_FILL)
 
 
+def cut_setup(tests: list[float], seconds: float, cut: int, *,
+              measured_tests: float | None = None) -> float:
+    """Per-group setup seconds beyond recorded test work (`measured_tests`, else `sum(tests)`) for a file
+    that took `seconds` across `cut` groups."""
+    basis = sum(tests) if measured_tests is None else measured_tests
+    return max(seconds - basis, 0.0) / cut
+
+
 def split(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
           measured_tests: float | None = None) -> list[float]:
     """The weights of the groups a file that took `seconds` as `cut` groups runs as. Of those
@@ -42,7 +50,7 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
         count = math.ceil(seconds / target)
         return [seconds / count] * count
     basis = test_total if measured_tests is None else measured_tests
-    setup = max(seconds - basis, 0.0) / cut
+    setup = cut_setup(tests, seconds, cut, measured_tests=basis)
     total = max(seconds, test_total + cut * setup) if measured_tests is not None and basis < test_total else seconds
     # The groups its measured seconds need, each planned within the target by `KEPT`: a group runs its
     # tests at the fleet's pace, not the record's, which splits them (tests/test_step_memory.py, measured
@@ -93,12 +101,13 @@ def measured_cut(groups: Mapping[str, float]) -> tuple[float, int] | None:
 
 class Imputed(NamedTuple):
     """A file's estimated seconds where no run measured every group of one cut of it (`imputed_cut`, ci.py's
-    `estimated`): the cut its estimate is of (None where it is its tests' record alone), and how many of that
-    cut's groups no run measured, each imputed."""
+    `estimated`): the cut its estimate is of (None where it is its tests' record alone), how many of that
+    cut's groups no run measured (each imputed), and the heaviest measured group's seconds if any."""
 
     seconds: float
     cut: int | None
     imputed: int
+    heaviest: float | None = None
 
 
 def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imputed | None:
@@ -124,7 +133,7 @@ def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imp
     middle = statistics.median(held.values())
     missing = [index for index in range(1, count + 1) if index not in held]
     imputed = [recorded[index - 1] * pace if pace is not None else middle for index in missing]
-    return Imputed(sum(held.values()) + sum(imputed), count, len(missing))
+    return Imputed(sum(held.values()) + sum(imputed), count, len(missing), max(held.values()))
 
 
 def weighed(session, tests: list[float], seconds: float, target: float,
@@ -196,7 +205,7 @@ def stale(session, own: dict[str, float], observed: dict[str, float], seconds: f
     nodes = sorted(own)
     recorded = session.unit_seconds(nodes, [own[node] for node in nodes])
     ran = session.unit_seconds(nodes, [observed[node] for node in nodes])
-    setup = max(seconds - sum(ran), 0.0) / cut
+    setup = cut_setup(ran, seconds, cut)
 
     def heaviest(weights: list[float]) -> float:
         count = len(split(session, weights, seconds, target, cut))

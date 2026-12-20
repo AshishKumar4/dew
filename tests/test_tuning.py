@@ -1277,7 +1277,11 @@ if build_arg:
     xla_bridge.register_plugin("tpu", library_path=tpu_so, build=build_arg)
 else:
     xla_client.load_pjrt_plugin_dynamically("tpu", tpu_so)
+# Compile-only CPU hosts load the TPU plugin without attaching a live client in _backends; the stamp
+# must match an attached TPU host reporting platform_version for the same loaded binary.
+compile_only_ident = _builds.tpu_compiler_identity()
 xla_bridge._backends["tpu"] = types.SimpleNamespace(platform_version="PJRT C API\\nlibtpu version 0.1.same")
+assert _builds.tpu_compiler_identity() == compile_only_ident
 jax.default_backend = lambda: "tpu"
 _cache.keeps_picks = lambda: True
 _cache.kernel_picks_path = lambda _kind: picks_path
@@ -1388,6 +1392,24 @@ def _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native) -> None
     assert res_b["rows"] == 0 and res_b["picks"] == 1
     assert "build=custom-build-2" in str(res_reg["ident"])
     assert res_reg["code"] != res_a["code"] and res_reg["rows"] == 0 and res_reg["picks"] == 1
+
+    # Shared ELF note decoder agrees with tools/armada/natives.build_id and respects 8-byte alignment.
+    import importlib.util
+    import struct
+
+    from dew import _builds
+
+    natives_path = os.path.join(os.path.dirname(tests_dir), "tools", "armada", "natives.py")
+    spec = importlib.util.spec_from_file_location("armada_natives_probe", natives_path)
+    assert spec is not None and spec.loader is not None
+    natives_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(natives_mod)
+    assert f"elf={natives_mod.build_id(tpu_b)}" in str(res_b["ident"])
+    # ELF gABI 7.6 8-byte alignment: preceding 5-byte name note (12+5 -> pad to 24, desc 3 -> pad to 32)
+    # followed by GNU\0 note (offset 32: 12+4=16 already 8-byte aligned -> descriptor directly at +16).
+    other_note = struct.pack("<III", 5, 3, 1) + b"TEST\x00" + b"\x00" * 7 + b"abc" + b"\x00" * 5
+    gnu_note = struct.pack("<III", 4, 4, 3) + b"GNU\x00" + b"\xde\xad\xbe\xef" + b"\x00" * 4
+    assert _builds.gnu_build_id_from_notes(other_note + gnu_note, align=8) == "deadbeef"
 
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:

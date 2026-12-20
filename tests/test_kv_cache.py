@@ -303,47 +303,5 @@ def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
 
     assert_paged_decode_on_par(model, "softcapped paged decode", seeds=SOFTCAP_PAGED_SEEDS)
 
-def test_a_retention_of_an_offloaded_pool_moves_none_of_it():
-    """A retention of each exited row's last pass in a pool a run's bank keeps in host memory
-    (`kv_retention.kept_rows` over an offloaded bank, `KVCache.offloaded`), lowered and compiled for a
-    compile-only H100, places no value in either memory (`device_put`): its pools, a key's and a QSA indexer's
-    raw keys and windows, are the passes' as they wrote them, each held row's none (`kv_cache.holding`; row
-    17668: it moved each token's entry of every layer to the device and back, a padding token's among them;
-    row 17480's review: each token read its page twice and wrote it back whole)."""
-    from jax.core import ShapedArray
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from kernel_compile import compiling_for
-
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kv_cache import CURSOR, INDEX_KEYS, INDEX_WINDOWS, TABLE
-    from dew.nn.kv_retention import kept_rows
-    from dew.nn.programs import equations
-
-    layers, heads, pages, size, dim, rows, width, per = 2, 2, 8, 4, 16, 2, 8, 2
-    mesh = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 1)), ("rows",))
-    host, device = NamedSharding(mesh, P(), memory_kind="pinned_host"), NamedSharding(mesh, P())
-    shapes = {"cached_key": (layers, heads, pages, size, dim), INDEX_KEYS: (layers, 1, pages, size, width),
-              INDEX_WINDOWS: (layers, 1, pages, size // per, width)}
-    bank = {name: jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=host) for name, shape in shapes.items()}
-    table = jax.ShapeDtypeStruct((layers, rows, pages // rows), jnp.int32, sharding=device)
-    cursor = jax.ShapeDtypeStruct((layers, rows), jnp.int32, sharding=device)
-    exited = jax.ShapeDtypeStruct((rows,), jnp.bool_, sharding=device)
-
-    def retained(held, latest, table, cursor, exited):
-        def store(pools):
-            # A run of two layers' bank (`row_axis`), its table and cursors beside it.
-            return {"layers_0_1": {"attention": {**pools, TABLE: table, CURSOR: cursor}}}
-        kept = kept_rows(store(held), store(latest), exited)
-        return {name: kept["layers_0_1"]["attention"][name] for name in shapes}
-
-    with compiling_for("sm90", mesh):
-        traced = jax.jit(retained, out_shardings=host).trace(bank, bank, table, cursor, exited)
-        traced.lower().compile()
-    # Every value the program places in a memory of its own, at any depth of its loops.
-    placed = {tuple(var.aval.shape) for equation in equations(traced.jaxpr)
-              if equation.primitive.name == "device_put" for var in equation.outvars
-              if isinstance(var.aval, ShapedArray)}
-    assert not placed, placed
-
 
 

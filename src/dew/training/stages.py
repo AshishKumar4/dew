@@ -53,7 +53,7 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import optax
-from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from jax.sharding import Mesh, NamedSharding
 
 from dew.algebra.terms import parameter_key, parameters_key
 from dew.mesh import STAGE_AXIS, LayoutRefused
@@ -127,21 +127,8 @@ def _stacked_rows(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Arra
 
 
 def _sharded(sharding: NamedSharding, mesh: Mesh, spec: Sequence) -> NamedSharding:
-    base = with_partitions(sharding.spec, tuple(spec))
-    axes = frozenset(mesh.axis_names)
-    reduced = base.reduced & axes
-    unreduced = base.unreduced & axes
-    updated = (
-        base
-        if reduced == base.reduced and unreduced == base.unreduced
-        else PartitionSpec(
-            *base.partitions,
-            reduced=reduced,
-            unreduced=unreduced,
-            **({"unreduced_kind": base.unreduced_kind} if unreduced else {}),
-        )
-    )
-    return NamedSharding(mesh, updated, memory_kind=sharding.memory_kind)
+    return NamedSharding(mesh, with_partitions(sharding.spec, tuple(spec), over=mesh.axis_names),
+                         memory_kind=sharding.memory_kind)
 
 
 @dataclasses.dataclass(frozen=True)

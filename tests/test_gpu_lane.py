@@ -424,6 +424,9 @@ def test_plan_prices_actual_work_across_recuts_and_uses_a_measured_whole_file(ci
     assert ci.planning.execution_seconds("3.12", "0", [(file, "1/3")], work, reading) == 200
     assert ci.planning.execution_seconds("3.12", "0", [(file, "")], work, reading) == 940
     assert ci.planning.execution_seconds("3.12", "0", [(file, "")], {}, reading) is None
+    # A split group lacking node-level pytest_work leaves work_seconds unset rather than dividing whole / N.
+    whole_only = {"files": {"3.12:" + file: 940}}
+    assert ci.planning.execution_seconds("3.12", "0", [(file, "1/3")], whole_only, reading) is None
 
 
 def test_gpu_sizing_enumerates_classes_but_reads_only_the_selected_file(ci, cache_worker, monkeypatch):

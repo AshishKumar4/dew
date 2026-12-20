@@ -713,14 +713,16 @@ def written_part(sampling: Sampling) -> Sampling:
     a saved run states as its generation config (`Pretrained.from_saved`), its task loading the run's whole
     policy from its settings; writing its release refuses the rest (`dew.interop.releases.bundle_plan`),
     as transformers' reader of it would run another policy."""
+    cleared = replace(sampling, logits=None, stopping=(), presence_penalty=0.0, frequency_penalty=0.0,
+                      head=0)
     strategy = sampling.strategy
-    kept = strategy if isinstance(strategy, Sample) and strategy.grammar is None else None
     if isinstance(strategy, Beam):
-        searched = replace(sampling, logits=None, stopping=(), presence_penalty=0.0, frequency_penalty=0.0,
-                           head=0)
-        kept = strategy if not unconfigured(searched) else None
-    return replace(sampling, logits=None, stopping=(), strategy=kept, presence_penalty=0.0,
-                   frequency_penalty=0.0, head=0)
+        kept = strategy if not unconfigured(cleared) else None
+    elif isinstance(strategy, Sample) and strategy.grammar is None:
+        kept = strategy
+    else:
+        kept = None
+    return cleared if kept is strategy else replace(cleared, strategy=kept)
 
 
 def masked_generation_config(max_new_tokens: int | None = None, pad_token_id: int | None = None,

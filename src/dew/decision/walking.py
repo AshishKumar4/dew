@@ -33,7 +33,7 @@ from dew.nn.inputs import ModelInputs, RowPlan, mesh_of, request_axes
 from dew.nn.kernels.options import calls_staged, compiling_together, program
 from dew.nn.pass_rules import residual_reads
 from dew.nn.protocols import Looped, WalksInPieces
-from dew.nn.sharding import spec_partitions
+from dew.nn.sharding import prefix_whole
 
 if TYPE_CHECKING:
     from dew._records import JSON
@@ -621,9 +621,7 @@ def _placing(sharding: jax.sharding.NamedSharding | None):
     so typed, as it is, without a mesh."""
     if sharding is None:
         return (lambda leaf: leaf), (lambda leaf: leaf)
-    after = jax.sharding.NamedSharding(
-        sharding.mesh, sharding.spec.update(partitions=(None, *spec_partitions(sharding.spec)))
-    )
+    after = prefix_whole(sharding, keep_memory=False)
 
     def placed(to):
         def put(leaf):
