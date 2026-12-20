@@ -14,7 +14,7 @@ from fla_gdn_support import KernelCase
 from generation_support import lowers
 from jax.extend import core as jcore
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
-from reference_error import as_given, assert_as_exact, with_gradients
+from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, with_gradients
 
 from dew.nn.kernels import generation, grouped_matmul, selection, targets, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
@@ -149,9 +149,11 @@ def test_a_heads_walk_reads_its_targets_and_each_bias_tile():
             quote = functools.partial(linear_ce._walk_seconds, tile, shape=(tile.share, width, 256),
                                       dtype=jnp.bfloat16, logits=False)
             plain = quote(target=staged)
-            assert plain - quote(target=streamed) == pytest.approx(waves * fixed)
-            assert quote(target=staged, has_bias=True) - plain == pytest.approx(
-                width * jnp.dtype(jnp.float32).itemsize / target.memory_rate)
+            waited = quote(target=streamed) + waves * fixed
+            biased = waited + width * jnp.dtype(jnp.float32).itemsize / target.memory_rate
+            assert_computes_the_oracle(np.float64(plain), np.float64(waited), "target copies", roundings=8)
+            assert_computes_the_oracle(np.float64(quote(target=staged, has_bias=True)),
+                                       np.float64(biased), "target and bias copies", roundings=10)
 
 
 @lowers("sm90")

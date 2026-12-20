@@ -1830,7 +1830,7 @@ def _paired_block_gradient(recipe: str):
     orders = ((0, 0, 1), (0, 1, 0)) if recipe == "nvfp4_sliced" else ((), ())
     counts = blocks * (len(orders[0]) or 1)
 
-    def operands(x, dy, tiled):
+    def operands(x, dy, *, tiled):
         for value, order in zip((x, dy), orders, strict=True):
             options = {"slices": order} if order else {}
             yield fmt.quantized(value, transpose=True, tiled=tiled, **options)
@@ -1838,11 +1838,11 @@ def _paired_block_gradient(recipe: str):
     def product(x, dy):
         pin = {grouped_quantized.MosaicMxTgmm: tile}
         with generation.chosen(**{op.choice: "mosaic"}), tuning.pinned(pin):
-            return gemm.block_scaled_gradient(*operands(x, dy, True), counts, op)
+            return gemm.block_scaled_gradient(*operands(x, dy, tiled=True), counts, op)
 
     def reference(x, dy, wide=jnp.float32):
         with generation.chosen(mx_quantize="xla", nvfp4_quantize="xla"):
-            left, right = (v.decoded(wide) for v in operands(x, dy, False))
+            left, right = (v.decoded(wide) for v in operands(x, dy, tiled=False))
         edges = np.cumsum(counts) * 128
         return jnp.stack([jnp.dot(left[:, start:end], right[:, start:end].T, precision="highest")
                           for start, end in zip((0, *edges[:-1]), edges, strict=True)])

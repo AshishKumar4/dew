@@ -1276,7 +1276,8 @@ def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, in
     rows = left(x, tensor_scale)
     x_scale = rows.scale if tensor_scale is None else None
     if spans is not None:
-        value, scales = _nvfp4_spanned(rows, as_groups(w), group_blocks, spans, out_dtype, interpret, order[1])
+        value, scales = _nvfp4_spanned(rows, as_groups(w), group_blocks, spans, out_dtype, interpret,
+                                        order[1])
         return value, (x, w, group_blocks, (x_scale, scales))
     matrices = right(as_groups(w), weight_scale, transpose=True)
     value = nvfp4_block_product(rows, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
