@@ -22,6 +22,14 @@ def _keep_limit(session, target: float) -> float:
     return min(session.KEPT * target, session.WALL_CAP * session.WALL_FILL)
 
 
+def cut_setup(tests: list[float], seconds: float, cut: int, *,
+              measured_tests: float | None = None) -> float:
+    """Per-group setup seconds beyond recorded test work (`measured_tests`, else `sum(tests)`) for a file
+    that took `seconds` across `cut` groups."""
+    basis = sum(tests) if measured_tests is None else measured_tests
+    return max(seconds - basis, 0.0) / cut
+
+
 def split(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
           measured_tests: float | None = None) -> list[float]:
     """The weights of the groups a file that took `seconds` as `cut` groups runs as. Of those
@@ -42,7 +50,7 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
         count = math.ceil(seconds / target)
         return [seconds / count] * count
     basis = test_total if measured_tests is None else measured_tests
-    setup = max(seconds - basis, 0.0) / cut
+    setup = cut_setup(tests, seconds, cut, measured_tests=basis)
     total = max(seconds, test_total + cut * setup) if measured_tests is not None and basis < test_total else seconds
     # The groups its measured seconds need, each planned within the target by `KEPT`: a group runs its
     # tests at the fleet's pace, not the record's, which splits them (tests/test_step_memory.py, measured
