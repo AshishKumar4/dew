@@ -827,6 +827,11 @@ def _summed_dtype(epilogue: Callable | None, dtype, lhs, rhs, sides: tuple = (),
     separate question and a call naming XLA needs no tile at all."""
     if epilogue is None:
         return dtype
+    # A fused consumer sees the matrix gradient *after* its rounding. Widening that value for
+    # a reduction (or narrowing it for a store) must not change how the product was summed.
+    source = epilogue.hook if isinstance(epilogue, ColumnLocal) else epilogue
+    if isinstance(source, MatrixCotangent):
+        return jnp.dtype(source.dtype)
     shape = (lhs.shape[1] // parts, rhs.shape[1])
     specs = (jax.ShapeDtypeStruct(hook_sides.gradient_tile(axes, shape), side.dtype)
              for side, axes in zip(sides, axes_of, strict=True))
@@ -886,7 +891,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         hooks, sides, (fn, axes, broadcast, parts) = transposed_hooks(
             prologue, lhs, prologue_arrays, prologue_axes, epilogue, epilogue_axes, compute)
         # Promoted and summed as a rounding epilogue stores.
-        summed = _summed_dtype(epilogue, out_dtype, lhs, rhs, epilogue_arrays, epilogue_axes, parts)
+        summed = summed_as or _summed_dtype(epilogue, out_dtype, lhs, rhs, epilogue_arrays, epilogue_axes,
+                                            parts)
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
                                    gather=tables if tabled else None, interpret=interpret, dense=dense,
                                    epilogue_operands=epilogue_arrays)
