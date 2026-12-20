@@ -193,11 +193,12 @@ def _reader(name: str, args: tuple) -> Callable | None:
     choices a weighing reads (`generation.kernel_named`, a choice by its name); an unknown reader remains
     process-local."""
     from dew.nn import precision
-    from dew.nn.kernels.templates import base
+    from dew.nn.kernels.templates import base, report
 
     for reader, kinds in ((refusals.refusals_of, (str,)), (generation.kernel_named, (str,)),
                           (precision.wide_cpu_arithmetic, ()), (generation.cutlass_architecture, (int, int)),
-                          (generation.gpu_placed, ()), *((setting, ()) for setting in base.SETTINGS)):
+                          (generation.gpu_placed, ()), (report.certifying_kind, ()),
+                          *((setting, ()) for setting in base.SETTINGS)):
         typed = len(args) == len(kinds) and all(map(isinstance, args, kinds))
         if name == f"{reader.__module__}.{reader.__qualname__}" and typed:
             return reader

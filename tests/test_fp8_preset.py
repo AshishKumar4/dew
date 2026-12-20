@@ -1023,10 +1023,9 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
     def retained(variables, x):
-        # A policy keeping the gated product: MXFP8's gated chain keeps its hidden activation as its residual
-        # (row 17029), any other recipe's declines and runs the projections apart, not joined, the ones
-        # `apart` writes out (a join's input gradient rounds once, `test_joined`).
-        with recomputing((), retained=(Residual.GATED_PRODUCT,)), generation.chosen(gate_up="apart"):
+        # Both FP8 chains can retain the activation. An explicit gate/up selection owns the
+        # projections instead and is checked against the same reference below.
+        with recomputing((), retained=(Residual.GATED_PRODUCT,)):
             return mlp.apply(variables, x)
 
     def regions(graph):
@@ -1045,8 +1044,10 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         if gated:
             name = Residual.GATED_PRODUCT
             # One chain's region, where its projections apart are each their own.
-            assert (len(regions(jax.make_jaxpr(retained)(variables, x))) == 1) == (
-                recipe in ("mxfp8", "blockwise_fp8"))
+            assert len(regions(jax.make_jaxpr(retained)(variables, x))) == 1
+            with generation.chosen(gate_up="apart"):
+                assert len(regions(jax.make_jaxpr(retained)(variables, x))) == 3
+                separate = jax.jit(with_gradients(retained))(variables, x, cotangent)
             pinned = jax.checkpoint(retained, policy=jax.checkpoint_policies.save_only_these_names(name))
             held = saved_residuals(pinned, variables, x)
             shapes = [aval.shape for aval, source in held
@@ -1054,8 +1055,10 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
             # One hidden activation saved, its rows the chain's flattened or the projections' own.
             assert len(shapes) == 1 and shapes[0][-1] == 256, shapes
             kept = jax.jit(with_gradients(pinned))(variables, x, cotangent)
-            for actual, expected in zip(jax.tree.leaves(kept), jax.tree.leaves(ran[1]), strict=True):
+            leaves = map(jax.tree.leaves, (kept, separate, ran[1]))
+            for actual, explicit, expected in zip(*leaves, strict=True):
                 np.testing.assert_array_equal(_bits(actual), _bits(expected))
+                np.testing.assert_array_equal(_bits(explicit), _bits(expected))
     for mine, theirs in zip(*(jax.tree.leaves(each) for each in ran), strict=True):
         np.testing.assert_array_equal(_bits(mine), _bits(theirs))
 
