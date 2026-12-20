@@ -45,7 +45,7 @@ import jax
 import jax.numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
-from jax.sharding import PartitionSpec as P
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from dew import _cache
 from dew._records import JSON
@@ -102,6 +102,7 @@ from dew.nn.sharding import (
     narrowly,
     pack_axes,
     spec_partitions,
+    sums_taken,
     whole_along,
 )
 from dew.objectives.lm.selected import drop_pull, selected_block_step, selected_scoring, wide_zeros_like
@@ -613,39 +614,73 @@ def _head_backward(pullback, cotangent, product_matrix, states, precision: jax.l
     return d_states, d_matrix, d_cap, d_terms
 
 
+class _NarrowGather(NamedTuple):
+    """Gather a stored head shard in `narrow` dtype (avoiding full-table FP32 widening via
+    `wrapped_convert`) while accumulating `d_table` in the stored master dtype (FP32) and reduce-scattering
+    back to the shard (row 18904)."""
+
+    group: tuple[str, ...]
+    widths: tuple[str, ...]
+    narrow: jnp.dtype
+    group_size: int
+    widths_size: int
+
+    def full_shape(self, shard: jax.Array) -> tuple[int, int]:
+        return shard.shape[0] * self.group_size, shard.shape[1] * self.widths_size
+
+    def gather(self, shard: jax.Array) -> jax.Array:
+        table = shard.astype(self.narrow)
+        if self.widths:
+            table = jax.lax.all_gather(table, self.widths, axis=1, tiled=True)
+        if self.group:
+            table = jax.lax.all_gather(table, self.group, axis=0, tiled=True)
+        return table
+
+    def scatter(self, grad: jax.Array) -> jax.Array:
+        if self.group:
+            grad = jax.lax.psum_scatter(grad, self.group, scatter_dimension=0, tiled=True)
+        if self.widths:
+            grad = jax.lax.psum_scatter(grad, self.widths, scatter_dimension=1, tiled=True)
+        return grad
+
+
 def _bounded_head(hidden, table, targets, excluded, chunks: int, tile: tuple[int, int], softcap,
                   precision: jax.lax.PrecisionLike, predict: bool, temperature: float, columns: _Columns,
-                  picked: bool, group: tuple[str, ...]):
+                  picked: bool, group: tuple[str, ...], gather: _NarrowGather | None = None):
     """`_forward`'s outputs behind a backward that recomputes its logits a tile at a time
     (`_bounded_head_bwd`), a launch of the tiled forward itself (`bind`), whose forward mode and higher orders
     are JAX's of it."""
-    statics = (chunks, tile, precision, predict, temperature, picked, group)
-    tiled = functools.partial(_bounded_head_impl, *statics)
-    return bind(Statement("test_the_lm_heads_hold_every_order_of_their_gradient", meaning=tiled),
-                Realization(tiled, launch=True, primal=tiled,
+    statics = (chunks, tile, precision, predict, temperature, picked, group, gather)
+    primal = functools.partial(_bounded_head_impl, *statics)
+    return bind(Statement("test_the_lm_heads_hold_every_order_of_their_gradient", meaning=primal),
+                Realization(primal, launch=True, primal=primal,
                             forward=functools.partial(_bounded_head_fwd, *statics),
                             pulled=functools.partial(_bounded_head_bwd, *statics)))(
         hidden, table, targets, excluded, softcap, columns)
 
 
 def _bounded_head_impl(chunks: int, tile: tuple[int, int], precision: jax.lax.PrecisionLike, predict: bool,
-                       temperature: float, picked: bool, group: tuple[str, ...], hidden, table, targets,
-                       excluded, softcap, columns: _Columns):
+                       temperature: float, picked: bool, group: tuple[str, ...],
+                       gather: _NarrowGather | None, hidden, table, targets, excluded, softcap,
+                       columns: _Columns):
     """`_forward`'s outputs, each row's partition the whole row's over `group` (`_shared_partition`)."""
-    return _bounded_head_fwd(chunks, tile, precision, predict, temperature, picked, group, hidden, table,
-                             targets, excluded, softcap, columns)[0]
+    return _bounded_head_fwd(chunks, tile, precision, predict, temperature, picked, group, gather,
+                             hidden, table, targets, excluded, softcap, columns)[0]
 
 
-def _bounded_head_fwd(chunks, tile, precision, predict, temperature, picked, group, hidden, table, targets,
-                      excluded, softcap, columns):
-    # What the backward reads beyond the operands is two numbers per token and a row's rest. Everything
-    # else it needs is a recomputed tile.
-    return _shared_partition(*_forward(hidden, table, targets, excluded, chunks, tile, softcap, precision,
-                                       predict, temperature, columns, picked), group)
+def _bounded_head_fwd(chunks, tile, precision, predict, temperature, picked, group,
+                      gather: _NarrowGather | None, hidden, table, targets, excluded, softcap, columns):
+    # What the backward reads beyond the operands is two numbers per token and a row's rest (plus the narrow
+    # gathered table when `gather` streams BF16 directly without widening to FP32).
+    active = table if gather is None else gather.gather(table)
+    outputs, normalizer = _shared_partition(
+        *_forward(hidden, active, targets, excluded, chunks, tile, softcap, precision, predict, temperature,
+                  columns, picked), group)
+    return outputs, (normalizer if gather is None else (normalizer, active))
 
 
-def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, group, normalizer, operands,
-                      cotangents, live):
+def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, group,
+                      gather: _NarrowGather | None, saved, operands, cotangents, live):
     """Pull the cotangents back through logits recomputed one tile at a time.
 
     The outer loop walks vocabulary tiles carrying `(d_states, d_table,
@@ -658,26 +693,31 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
     """
     del predict  # Argmax has no gradient.
     hidden, table, targets, excluded, softcap, columns = operands
+    stored_dtype = table.dtype
+    if gather is None:
+        normalizer, active = saved, table
+    else:
+        normalizer, active = saved
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
     loss_cotangent, _, partition_cotangent = _shared_cotangents(cotangents, group)
     # The logits are recomputed from operands that hold the forward's values,
     # in the forward's column tiles, so they are the logits its normalizer
     # summed: XLA rounds a product of another width otherwise.
-    token_tile, vocab_tile = tile[0], tile_columns(table.shape[0], chunks, tile[1])
-    features = table.shape[1]
+    token_tile, vocab_tile = tile[0], tile_columns(active.shape[0], chunks, tile[1])
+    features = active.shape[1]
     flat = hidden.reshape(-1, features)
     labels = targets.reshape(-1)
     peaks, masses, rests = (value.reshape(-1) for value in normalizer)
     d_loss = loss_cotangent.reshape(-1)
     d_partition = partition_cotangent.reshape(-1)
     count = labels.shape[0]
-    fused = _fused_gradients(flat, table, labels, operands, excluded, softcap, columns, precision,
+    fused = _fused_gradients(flat, active, labels, operands, excluded, softcap, columns, precision,
                              temperature, picked, group)
 
     def vocabulary(first, gradients, width):
         d_states, d_table, d_cap, d_columns = gradients
-        stored = jax.lax.dynamic_slice_in_dim(table, first, width, axis=0)
+        stored = jax.lax.dynamic_slice_in_dim(active, first, width, axis=0)
         matrix = rounded_operand(stored.astype(work), operands)
         # The state gradient's operand, cast to bf16 once per vocabulary tile
         # rather than once per token tile: the same values, as `matrix` is
@@ -732,7 +772,7 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
         # fp32 until every token tile is in, so a bf16 head does not round
         # once per tile.
         d_table = jax.lax.dynamic_update_slice_in_dim(
-            d_table, running_total(d_matrix).astype(table.dtype), first, axis=0)
+            d_table, running_total(d_matrix).astype(stored_dtype), first, axis=0)
         d_columns = jax.tree.map(
             lambda whole, part: jax.lax.dynamic_update_slice_in_dim(whole, running_total(part), first, 0),
             d_columns, d_tile)
@@ -741,16 +781,18 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
     d_states, d_table, d_cap, d_columns = _over_tiles(
         # The state gradient over the vocabulary tiles, as few additions as each product sums columns
         # unpaired (`_token_sum`), its forms carried apart.
-        (tuple(_token_sum(flat.shape, work, table.shape[0], vocab_tile)),
-         jnp.zeros(table.shape, table.dtype),
+        (tuple(_token_sum(flat.shape, work, active.shape[0], vocab_tile)),
+         jnp.zeros(active.shape, stored_dtype),
          None if softcap is None else running_sum(jnp.shape(softcap), work),
          jax.tree.map(lambda terms: jnp.zeros(terms.shape, work), columns)),
-        table.shape[0], vocab_tile, vocabulary)
+        active.shape[0], vocab_tile, vocabulary)
     d_columns = jax.tree.map(lambda gradient, terms: gradient.astype(terms.dtype), d_columns, columns)
     d_states = running_total(d_states)
     d_cap = None if d_cap is None else running_total(d_cap).astype(jnp.asarray(softcap).dtype)
     d_states, (d_table, d_cap, d_columns) = with_gradients_formed(
         d_states.reshape(hidden.shape).astype(hidden.dtype), (d_table, d_cap, d_columns))
+    if gather is not None:
+        d_table = gather.scatter(d_table)
     return _live((d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns),
                  live)
 
@@ -880,65 +922,74 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
 
 
 def _whole_head(hidden, table, targets, excluded, softcap, chunks: int, precision: jax.lax.PrecisionLike,
-                predict: bool, temperature: float, columns: _Columns, picked: bool, group: tuple[str, ...]):
+                predict: bool, temperature: float, columns: _Columns, picked: bool, group: tuple[str, ...],
+                gather: _NarrowGather | None = None):
     """The whole head's outputs behind a backward that keeps its logits (`_whole_head_bwd`; a bf16 head's as
     bf16, `_whole_logits`), which a derivative's own forward forms whole; with nothing to differentiate, the
-    tiled forward over one
-    vocabulary tile, a token tile's logits at a time, so an evaluation or a scoring pass holds no whole
-    logits, and a tangent is that tiled forward's (`linear_tangent`)."""
-    statics = (chunks, precision, predict, temperature, picked, group)
-    tiled = functools.partial(_whole_head_impl, *statics)
+    tiled forward over one vocabulary tile, a token tile's logits at a time, so an evaluation or a scoring
+    pass holds no whole logits, and a tangent is that tiled forward's (`linear_tangent`)."""
+    statics = (chunks, precision, predict, temperature, picked, group, gather)
+    primal = functools.partial(_whole_head_impl, *statics)
     # A rule of its own, not a launch (`bind`): a launch's span is kernel glue, which the algebra pass
     # rewrites as any math, where the whole head's backward keeps its bf16 logits' arithmetic as written
     # (`Protected`, `_whole_logits`).
     return contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(
         linear_tangent(functools.partial(_whole_head_fwd, *statics),
-                       functools.partial(_whole_head_bwd, *statics), tiled, primal=tiled,
+                       functools.partial(_whole_head_bwd, *statics), primal, primal=primal,
                        kind=Protected()))(hidden, table, targets, excluded, softcap, columns)
 
 
-def _whole_head_impl(chunks, precision, predict, temperature, picked, group, hidden, table, targets, excluded,
-                     softcap, columns):
+def _whole_head_impl(chunks, precision, predict, temperature, picked, group,
+                     gather: _NarrowGather | None, hidden, table, targets, excluded, softcap, columns):
     """The tiled forward over one vocabulary tile (`_bounded_head_impl`)."""
-    return _bounded_head_impl(chunks, (1024, table.shape[0]), precision, predict, temperature, picked, group,
-                              hidden, table, targets, excluded, softcap, columns)
+    active = table if gather is None else gather.gather(table)
+    return _bounded_head_impl(chunks, (1024, active.shape[0]), precision, predict, temperature, picked,
+                              group, None, hidden, active, targets, excluded, softcap, columns)
 
 
-def _whole_head_fwd(chunks, precision, predict, temperature, picked, group, hidden, table, targets, excluded,
-                    softcap, columns):
+def _whole_head_fwd(chunks, precision, predict, temperature, picked, group,
+                    gather: _NarrowGather | None, hidden, table, targets, excluded, softcap, columns):
     del chunks
-    raw, normalizer, outputs = _whole_head_terms(hidden, table, targets, excluded, softcap, precision,
+    active = table if gather is None else gather.gather(table)
+    raw, normalizer, outputs = _whole_head_terms(hidden, active, targets, excluded, softcap, precision,
                                                  predict, temperature, columns, picked, group)
     outputs, normalizer = _shared_partition(outputs, normalizer, group)
     # The product before the per-column terms and the cap is kept (a bf16 head's as bf16, `_whole_logits`),
     # so the backward multiplies nothing it did not have to: the state and head products alone.
-    return outputs, (raw, normalizer)
+    return outputs, ((raw, normalizer) if gather is None else (raw, normalizer, active))
 
 
-def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, saved, operands, cotangents):
+def _whole_head_bwd(chunks, precision, predict, temperature, picked, group,
+                    gather: _NarrowGather | None, saved, operands, cotangents):
     """The same gradient `_bounded_head_bwd` takes tile by tile, from the kept
     logits: the logits' cotangent as `_logits_cotangent` gives it to both
     products, the head's gradient accumulated in fp32 once, and an fp32 head's
     state gradient over the tiled head's column tiles (`_state_product`); the
     logits and their cotangent under the whole head's name (`HEAD_SCOPE`)."""
     del predict
-    raw, (peaks, masses, rests) = saved
     hidden, table, targets, excluded, softcap, columns = operands
+    if gather is None:
+        (raw, (peaks, masses, rests)), active = saved, table
+    else:
+        raw, (peaks, masses, rests), active = saved
     loss_cotangent, _, partition_cotangent = _shared_cotangents(cotangents, group)
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
-    features = table.shape[1]
+    features = active.shape[1]
     flat, labels = hidden.reshape(-1, features), targets.reshape(-1)
     with jax.named_scope(HEAD_SCOPE):
         logits, pullback = _capped(_widened(raw), softcap, columns, temperature)
         d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, labels,
                                       loss_cotangent.reshape(-1), partition_cotangent.reshape(-1), picked)
-    width = None if precision is BF16 else tile_columns(table.shape[0], chunks, chunked_tile()[1])
+    width = None if precision is BF16 else tile_columns(active.shape[0], chunks, chunked_tile()[1])
     d_states, d_table, d_cap, d_columns = _head_backward(
-        pullback, d_logits, table.astype(operands), flat.astype(operands), precision, work, width)
-    d_states, (d_table, d_cap, d_columns) = with_gradients_formed(
-        d_states.reshape(hidden.shape).astype(hidden.dtype), (d_table.astype(table.dtype), d_cap, d_columns))
-    return d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns
+        pullback, d_logits, active.astype(operands), flat.astype(operands), precision, work, width)
+    grad_table = d_table.astype(table.dtype)
+    d_states, (grad_table, d_cap, d_columns) = with_gradients_formed(
+        d_states.reshape(hidden.shape).astype(hidden.dtype), (grad_table, d_cap, d_columns))
+    if gather is not None:
+        grad_table = gather.scatter(grad_table)
+    return d_states, grad_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns
 
 
 def _state_product(d_raw, table, precision, work, width: int | None) -> jax.Array:
@@ -1081,14 +1132,15 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     product = _observed(_head_product(head, hidden))
 
     def scored(hidden, table, targets, excluded, cap, columns, *, picked: bool = False,
-               group: tuple[str, ...] = ()):
+               group: tuple[str, ...] = (), gather: _NarrowGather | None = None):
         if tile is None:
-            _noted_template(hidden, table, targets, excluded, cap, columns, product, float(temperature),
+            noted = table if gather is None else jax.ShapeDtypeStruct(gather.full_shape(table), gather.narrow)
+            _noted_template(hidden, noted, targets, excluded, cap, columns, product, float(temperature),
                             picked, group)
             return _whole_head(hidden, table, targets, excluded, cap, chunks, product, predict,
-                               float(temperature), columns, picked, group)
+                               float(temperature), columns, picked, group, gather=gather)
         return _bounded_head(hidden, table, targets, excluded, chunks, tile, cap, product,
-                             predict, float(temperature), columns, picked, group)
+                             predict, float(temperature), columns, picked, group, gather=gather)
 
     def column_logits(states, rows, cap, columns):
         """The capped logit of each state against its own row of the head,
@@ -1255,12 +1307,12 @@ def _fused_total(losses, log_z, weights: tuple[jax.Array, ...], z_loss: float,
 
 def _fused(hidden, table, labels, weights, columns, z_loss: float, cap, chunk: int,
            precision: jax.lax.PrecisionLike, predict: bool, temperature: float, excluded: int | None,
-           probability: ProbabilityWeights | None):
+           probability: ProbabilityWeights | None, gather: _NarrowGather | None = None):
     """The weighted sum and each token's terms (`_fused_terms`), the sum's gradients taken in the forward
     and scaled by its cotangent in reverse (`_fused_bwd`), a launch (`bind`) whose forward mode and higher
     orders are JAX's of the sum with the weights and the per-token terms carrying no derivative, as in
     reverse (`_fused_moved`)."""
-    statics = (z_loss, cap, chunk, precision, predict, temperature, excluded, probability)
+    statics = (z_loss, cap, chunk, precision, predict, temperature, excluded, probability, gather)
     fused = functools.partial(_fused_impl, *statics)
     return bind(Statement("test_the_lm_heads_hold_every_order_of_their_gradient",
                           meaning=functools.partial(_fused_moved, *statics)),
@@ -1269,45 +1321,51 @@ def _fused(hidden, table, labels, weights, columns, z_loss: float, cap, chunk: i
         hidden, table, labels, weights, columns)
 
 
-def _fused_impl(z_loss, cap, chunk, precision, predict, temperature, excluded, probability, hidden, table,
-                labels, weights, columns):
+def _fused_impl(z_loss, cap, chunk, precision, predict, temperature, excluded, probability,
+                gather: _NarrowGather | None, hidden, table, labels, weights, columns):
+    active = table if gather is None else gather.gather(table)
     (losses, log_z, *predicted), _, _ = _fused_terms(
-        hidden, table, labels, weights, z_loss, cap, columns, chunk, precision, predict, temperature,
+        hidden, active, labels, weights, z_loss, cap, columns, chunk, precision, predict, temperature,
         excluded, gradients=False)
     return (_fused_total(losses, log_z, weights, z_loss, probability),
             (losses, predicted[0] if predict else None, log_z))
 
 
-def _fused_moved(z_loss, cap, chunk, precision, predict, temperature, excluded, probability, hidden, table,
-                 labels, weights, columns):
+def _fused_moved(z_loss, cap, chunk, precision, predict, temperature, excluded, probability,
+                 gather: _NarrowGather | None, hidden, table, labels, weights, columns):
     """`_fused_impl` with what its backward gives no gradient held still: the weights, and each token's
     terms beside the sum."""
+    full = table if gather is None else gather.gather(table)
     total, terms = _fused_impl(z_loss, cap, chunk, precision, predict, temperature, excluded, probability,
-                               hidden, table, labels, jax.lax.stop_gradient(weights), columns)
+                               None, hidden, full, labels, jax.lax.stop_gradient(weights), columns)
     return total, jax.lax.stop_gradient(terms)
 
 
-def _fused_fwd(z_loss, cap, chunk, precision, predict, temperature, excluded, probability, hidden, table,
-               labels, weights, columns):
+def _fused_fwd(z_loss, cap, chunk, precision, predict, temperature, excluded, probability,
+               gather: _NarrowGather | None, hidden, table, labels, weights, columns):
+    active = table if gather is None else gather.gather(table)
     (losses, log_z, *rest), d_table, d_columns = _fused_terms(
-        hidden, table, labels, weights, z_loss, cap, columns, chunk, precision, predict, temperature,
+        hidden, active, labels, weights, z_loss, cap, columns, chunk, precision, predict, temperature,
         excluded, gradients=True, probability=probability)
     predicted, d_states = (rest[0], rest[1]) if predict else (None, rest[0])
     total = _fused_total(losses, log_z, weights, z_loss, probability)
     return (total, (losses, predicted, log_z)), (d_states, d_table, d_columns)
 
 
-def _fused_bwd(z_loss, cap, chunk, precision, predict, temperature, excluded, probability, saved, operands,
-               cotangents, live):
+def _fused_bwd(z_loss, cap, chunk, precision, predict, temperature, excluded, probability,
+               gather: _NarrowGather | None, saved, operands, cotangents, live):
     """The gradients the forward took, times the total's cotangent; the
     per-token outputs carry none."""
     d_states, d_table, d_columns = saved
     hidden, table, labels, weights, _ = operands
     scale = cotangents[0]
-    d_states, (d_table, d_columns) = with_gradients_formed(
+    grad_table = (scale * d_table).astype(table.dtype)
+    d_states, (grad_table, d_columns) = with_gradients_formed(
         (scale * d_states).astype(hidden.dtype),
-        ((scale * d_table).astype(table.dtype), jax.tree.map(lambda gradient: scale * gradient, d_columns)))
-    return _live((d_states, d_table, zero_from_primal(labels), zero_from_primal(weights), d_columns), live)
+        (grad_table, jax.tree.map(lambda gradient: scale * gradient, d_columns)))
+    if gather is not None:
+        grad_table = gather.scatter(grad_table)
+    return _live((d_states, grad_table, zero_from_primal(labels), zero_from_primal(weights), d_columns), live)
 
 
 FUSED_LOGIT_BYTES = 2 << 30
@@ -1371,15 +1429,16 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
     columns = _Columns.of(head, at_least_fp32(states.dtype))
     statics = (float(z_loss), head.softcap)
 
-    def summed(hidden, table, targets, excluded, cap, columns):
+    def summed(hidden, table, targets, excluded, cap, columns, *, gather: _NarrowGather | None = None):
         del excluded, cap  # Static here, closed over below.
         labels, *weighed = targets
-        chunk = fused_tokens(labels.size, table.shape[0], tile)
+        vocab_rows = table.shape[0] if gather is None else gather.full_shape(table)[0]
+        chunk = fused_tokens(labels.size, vocab_rows, tile)
         total, (losses, predicted, log_z) = _fused(
             hidden.reshape(-1, hidden.shape[-1]), table, labels.reshape(-1),
             tuple(jax.lax.stop_gradient(each.reshape(-1)) for each in weighed), columns, *statics, chunk,
             precision, predict, float(temperature), None if excluded_column is None else int(excluded_column),
-            probability)
+            probability, gather=gather)
         shaped = None if predicted is None else predicted.reshape(labels.shape)
         return total, (losses.reshape(labels.shape), shaped, log_z.reshape(labels.shape))
 
@@ -1664,55 +1723,46 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
     split = not sums and reference is None and bool(group) and (hidden.size // math.prod(
         mesh.shape[axis] for axis in axes) * size * hidden.dtype.itemsize
         < table.size * table.dtype.itemsize)
-    # A table its map moves is gathered from its stored shards, its read's bits moved (`narrowly`); one it
-    # moves not (its vocabulary split over the rows, its features whole; or whole on every device) is read
-    # as its products read it, through the step's copy (row 17397's review).
     moved = widths if split else (*widths, *group)
+    table, narrow = (held.stored, held.narrow) if moved else (table, None)
     if moved:
-        table, narrow = held.stored, held.narrow
         operands = (hidden, table, *operands[2:])
-    else:
-        narrow = None
+    narrow_gather = (
+        _NarrowGather(group, widths, jnp.dtype(narrow), size, math.prod(mesh.shape[a] for a in widths))
+        if (not split and reference is None and narrow is not None
+            and narrower(jnp.dtype(narrow), table.dtype) and (group or widths))
+        else None)
 
     def local(hidden, table, targets, excluded, cap, columns, *gathered):
         if split:
             return _vocabulary_split(hidden, whole(table, None, ((), widths), narrow)[0], targets, excluded,
                                      cap, columns, group, head, column_logits)
+        if narrow_gather is not None:
+            if group:
+                columns = jax.tree.map(lambda t: jax.lax.all_gather(t, group, axis=0, tiled=True), columns)
+            got = head(hidden, table, targets, excluded, cap, columns, gather=narrow_gather)
+            return (got[0].reshape(1), got[1]) if sums else got
         table, columns = whole(table, columns, (group, widths), narrow)
         if other is not None:
             (reference_table, reference_columns), = gathered
             return head(hidden, table, targets, excluded, cap, columns,
                         whole(reference_table, reference_columns, other))
-        if sums:
-            total, outputs = head(hidden, table, targets, excluded, cap, columns)
-            return total.reshape(1), outputs
-        return head(hidden, table, targets, excluded, cap, columns)
+        got = head(hidden, table, targets, excluded, cap, columns)
+        return (got[0].reshape(1), got[1]) if sums else got
 
-    # The map holds every axis manual, those that split no token too: in a map
-    # that leaves axes automatic, JAX lowers a collective's reducer with its
-    # add wrapped in a sharding constraint, and XLA's CPU compiler, which
-    # widens a bf16 reduction to fp32 (AllReducePromotion), aborts on a
-    # reducer whose root is not the add. Under a bf16 policy the split head's
-    # states come back through such a reduction. The states and the head name
-    # the axes of one device on their first dimension, where they split
-    # nothing, so the transpose sums neither over them. An axis whose shards
-    # do not divide the tokens leaves both whole over it, as the tile loops
-    # compute them anyway, and the transpose sums the copies' shares.
+    # Hold every axis manual (CPU AllReducePromotion aborts on sharding-constrained reducers).
     alone = tuple(axis for axis in mesh.axis_names if mesh.shape[axis] == 1 and axis not in mesh.manual_axes)
 
     def naming(entry):
         return (*mesh_axes(entry), *alone) or None
 
     def placed(table, columns):
-        """A table's and its per-column terms' specs: each split as it arrives over the token axes."""
         vocabulary, features = (entry or None for entry in split_by(table))
-        return P(naming(vocabulary), features), jax.tree.map(lambda terms: P(naming(vocabulary)), columns)
+        return P(naming(vocabulary), features), jax.tree.map(lambda _: P(naming(vocabulary)), columns)
 
     outputs = (spec, spec if predict else None, spec, *((spec,) * 3 if reference is not None else ()))
     inputs = (P(naming(spec[0]), *spec[1:], None), placed(table, columns)[0], read, P(), P(),
               placed(table, columns)[1], *(() if reference is None else (placed(*reference),)))
-    # Each operand placed as its spec reads it where an axis is Explicit (`manual_map`): a replicated one
-    # the tokens split is resharded first, never refused as placed otherwise (row 17396).
     returned = (P(tuple(sorted(axes)) + alone), outputs) if sums else outputs
     return manual_map(local, inputs, returned)(*operands)
 
@@ -2106,17 +2156,68 @@ def _projected_result(loss, agree, active, projected) -> tuple[jax.Array, dict[s
     return loss, {"oprd/agree_frac": agree.astype(loss.dtype) / moved, "oprd/proj_mean": projected / moved}
 
 
+def _flat_axis_index(axes: tuple[str, ...], mesh) -> jax.Array:
+    """Linear shard offset across `axes` in row-major order inside a `shard_map`."""
+    offset = jnp.int32(0)
+    for axis in axes:
+        offset = offset * mesh.shape[axis] + jax.lax.axis_index(axis)
+    return offset
+
+
+def _paired_logits_gather(logits: jax.Array, support_columns: jax.Array,
+                          support_ids: jax.Array) -> jax.Array:
+    """Gather the `[B, C]` scalar `(column, vocab)` entries from `logits` `[B, S, V]` without materializing
+    `[B, C, V]` or all-gathering the vocabulary dimension (row 18925)."""
+    logits = sums_taken(logits)
+    wide = at_least_fp32(logits.dtype)
+    placed = explicit_placement(jax.typeof(logits))
+    if placed is not None:
+        explicit = set(placed.mesh.explicit_axes)
+        b_axes, s_axes, v_axes = (
+            tuple(a for a in mesh_axes(entry) if a in explicit)
+            for entry in spec_partitions(placed.spec, 3)
+        )
+        if b_axes or s_axes or v_axes:
+            mesh = placed.mesh
+            support_columns = whole_along(support_columns, 1)
+            support_ids = whole_along(support_ids, 1)
+            row_spec = P(pack_axes(b_axes), None)
+            row_sharding = NamedSharding(mesh, row_spec)
+            support_columns = jax.sharding.reshard(support_columns, row_sharding)
+            support_ids = jax.sharding.reshard(support_ids, row_sharding)
+            reduce_axes = s_axes + v_axes
+            in_spec = P(pack_axes(b_axes), pack_axes(s_axes), pack_axes(v_axes))
+
+            def local_gather(lg, cols, ids):
+                b_local, s_local, v_local = lg.shape
+                s_off = _flat_axis_index(s_axes, mesh) * s_local if s_axes else jnp.int32(0)
+                v_off = _flat_axis_index(v_axes, mesh) * v_local if v_axes else jnp.int32(0)
+                mine = ((cols >= s_off) & (cols < s_off + s_local)
+                        & (ids >= v_off) & (ids < v_off + v_local))
+                ls = jnp.clip(cols - s_off, 0, s_local - 1)
+                lv = jnp.clip(ids - v_off, 0, v_local - 1)
+                picked = jnp.where(mine, lg[jnp.arange(b_local)[:, None], ls, lv].astype(wide),
+                                   jnp.zeros((), wide))
+                return jax.lax.psum(picked, axis_name=reduce_axes) if reduce_axes else picked
+
+            return jax.shard_map(
+                local_gather, mesh=mesh, axis_names=frozenset(b_axes + reduce_axes),
+                in_specs=(in_spec, row_spec, row_spec), out_specs=row_spec, check_vma=False,
+            )(logits, support_columns, support_ids)
+    safe_cols = jnp.clip(support_columns, 0, logits.shape[1] - 1)
+    safe_ids = jnp.clip(support_ids, 0, logits.shape[2] - 1)
+    valid = (support_columns >= 0) & (support_ids >= 0)
+    picked = logits[jnp.arange(logits.shape[0])[:, None], safe_cols, safe_ids].astype(wide)
+    return jnp.where(valid, picked, jnp.zeros((), wide))
+
+
 def logits_support_log_probs(logits, targets, support_ids, support_columns, *, temperature: float = 1.0):
     """`support_log_probs` over a head no matrix gives: `[B, S, vocab]`
     logits, the model's exact head's (`LogitsFromHidden`) or its own
     (`Logits`), whose recorded support entries are read and renormalized in at
     least float32 (`at_least_fp32`), a float64 head's in float64."""
-    support_ids = whole_along(support_ids, 1)
-    support_columns = whole_along(support_columns, 1)
-    row_logits = whole_along(gather_positions(logits, jnp.maximum(support_columns, 0)), 2)
-    kept = jnp.take_along_axis(row_logits, jnp.maximum(support_ids, 0)[..., None], axis=-1)[..., 0]
-    return _over_supports(kept.astype(at_least_fp32(kept.dtype)) / temperature, support_ids, support_columns,
-                          targets)
+    kept = _paired_logits_gather(logits, support_columns, support_ids)
+    return _over_supports(kept / temperature, support_ids, support_columns, targets)
 
 
 def _over_supports(logits, ids, columns, targets):

@@ -155,6 +155,10 @@ def declarations(suites: Mapping[str, EvalSuite], metrics: Sequence[Metric],
     return declared
 
 
+EVAL_AT_CHECKPOINT = "checkpoint"
+"""Sentinel `eval_every='checkpoint'` coupling evaluation directly to `run.checkpoint_due` (row 18907)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class FitPlan:
     """What one `Trainer.fit` call was asked for."""
@@ -162,7 +166,7 @@ class FitPlan:
     dataset: Loader
     steps: int | None
     log_every: int | Counted
-    eval_every: Cadence
+    eval_every: Cadence | str
     tokens: int | None
     checkpoint_every: Cadence | datetime.timedelta
     checkpoint_final: bool
@@ -276,6 +280,8 @@ class FitPlan:
 
     def _before_end(self, every: Cadence | str | datetime.timedelta | None) -> bool:
         """Whether the cadence `every` falls before the run's end."""
+        if every == EVAL_AT_CHECKPOINT:
+            return self._before_end(self.checkpoint_every)
         if isinstance(every, Counted):
             length = {"tokens": self.tokens, "examples": self.dataset.examples}[every.clock]
             return length is None or every.every < length
@@ -283,10 +289,12 @@ class FitPlan:
 
     @staticmethod
     def falls(every: Cadence | str | datetime.timedelta, step: int,
-              counts: Mapping[str, tuple[int, int]] | None = None) -> bool:
-        """Whether a cadence of steps (`int`) or of a counted clock (`Counted`, the step having brought
-        each clock's count from the second of its `counts` to the first) falls on `step`; a duration or
-        none never does here."""
+              counts: Mapping[str, tuple[int, int]] | None = None, *,
+              checkpoint_due: bool = False) -> bool:
+        """Whether a cadence of steps (`int`), a counted clock (`Counted`), or `eval_every='checkpoint'`
+        falls on `step`; a duration or none never does here."""
+        if every == EVAL_AT_CHECKPOINT:
+            return checkpoint_due
         if isinstance(every, Counted):
             return every.due(counts or {})
         return isinstance(every, int) and bool(every) and step % every == 0
@@ -296,29 +304,32 @@ class FitPlan:
                  metrics: Sequence[Metric], steps: int | None, tokens: int | None, accumulation: int,
                  written: tuple[Cadence | str, Cadence | str, Cadence | str | datetime.timedelta],
                  checkpoints: Checkpoints | None = None, examples: int | None = None) -> tuple[
-                     int | Counted, Cadence, Cadence | datetime.timedelta, Cadence,
+                     int | Counted, Cadence | str, Cadence | datetime.timedelta, Cadence,
                      dict[str, EvalSuite]]:
         """`fit`'s log, validation and checkpoint cadences, its `checkpoints`' local one
         (`Checkpoints.local_every`), and its suites' (`validation_suites`), each
-        written as steps, a duration or a share of the run such as "5%", resolved once against its planned
-        length: the whole updates nearest that share of its `steps` microsteps, `accumulation` an update,
-        at least one; of a budget of `tokens` alone, each time the committed tokens pass a multiple of that
-        share of them, and of a run bounded to `examples` no pass counts steps ahead of, each time its
-        consumed examples pass a multiple of that share (`dew.training.budget.every_step`). A schedule's
-        warmup may be a share too
-        (`dew.optim.Cosine.warmup_steps`), and the start records what each resolved to
-        (`recorded`)."""
+        written as steps, a duration, `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
         def cadence(value, name: str) -> Cadence:
             return every_step(value, steps, tokens, accumulation, name=name, examples=examples)
 
+        def eval_cadence(value, name: str, saved_cadence) -> Cadence | str:
+            if value == EVAL_AT_CHECKPOINT:
+                if not saved_cadence:
+                    raise ValueError(f"{name}='checkpoint' requires checkpoint_every")
+                return EVAL_AT_CHECKPOINT
+            return cadence(value, name)
+
         log_every, eval_every, checkpoint_every = written
-        logged, evaluated = cadence(log_every, "log_every"), cadence(eval_every, "eval_every")
+        logged = cadence(log_every, "log_every")
         if not logged:
             raise ValueError(f"log_every must be a positive cadence, got {log_every!r}")
         saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else cadence(
             checkpoint_every, "checkpoint_every")
-        suites = {name: dataclasses.replace(suite, every=cadence(suite.every, f"{name}'s every"))
-                  for name, suite in validation_suites(loader, validation, metrics, evaluated).items()}
+        evaluated = eval_cadence(eval_every, "eval_every", saved)
+        suites = {
+            name: dataclasses.replace(suite, every=eval_cadence(suite.every, f"{name}'s every", saved))
+            for name, suite in validation_suites(loader, validation, metrics, evaluated).items()
+        }
         local = None if checkpoints is None else cadence(checkpoints.local_every, "local_every")
         return logged, evaluated, saved, local, suites
 
@@ -377,18 +388,20 @@ class FitPlan:
                                  'step': run.current, 'rule': rule}
         return stopping.should_stop
 
-    def due(self, step: int, counts: Mapping[str, tuple[int, int]] | None = None) -> tuple[str, ...]:
-        """The suites whose own cadence falls on `step`, which brought each counted clock's count as
-        `counts` says (`falls`)."""
-        return tuple(name for name, suite in self.suites.items() if self.falls(suite.every, step, counts))
+    def due(self, step: int, counts: Mapping[str, tuple[int, int]] | None = None, *,
+            checkpoint_due: bool = False) -> tuple[str, ...]:
+        """The suites whose own cadence falls on `step`, sharing `checkpoint_due` when tied to saves."""
+        return tuple(name for name, suite in self.suites.items()
+                     if self.falls(suite.every, step, counts, checkpoint_due=checkpoint_due))
 
     def scores_at_save(self, *, paused: bool) -> bool:
-        """Whether a checkpoint written between evaluations is scored, whatever suites it scores
-        (`saved_suites`; rows 15980, 15993): a cadence save's where a `best` or a `stop` ranks the run's
-        steps, by a suite or by a training scalar the step's evaluation carries, so a recovery save of a run
-        that ranks by neither waits on no evaluation; a deliberate pause's wherever the run validates too,
-        whether or not this fit restores its best, as a resume of it may."""
-        return bool(self.best or self.stop or (paused and self.validation))
+        """Whether a checkpoint written between evaluations is scored (`saved_suites`; rows 15980, 15993,
+        18907): a deliberate pause scores wherever the run validates; a periodic cadence save scores only
+        when a `best` or `stop` ranks the run and no separate `eval_every` cadence already owns evaluation
+        (pass `eval_every='checkpoint'` to evaluate on every checkpoint save)."""
+        if paused:
+            return bool(self.best or self.stop or self.validation)
+        return not self.cadenced and bool(self.best or self.stop)
 
     def saved_suites(self, *, paused: bool) -> tuple[str, ...] | None:
         """The suites a checkpoint written between evaluations scores where it is scored (`scores_at_save`):

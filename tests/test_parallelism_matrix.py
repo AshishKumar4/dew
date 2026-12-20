@@ -43,16 +43,22 @@ def accumulated_layouts():
     from dew.data.preferences import windows
     from dew.distributed.batches import shard_batch
     from dew.mesh import bound_rules
+    from dew.nn.backbones import loop_gathering
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.protocols import GATHERED_COPY
+    from dew.nn.sharding import placing
     from dew.objectives.lm import LMObjective
     from dew.objectives.rl import DPOObjective
     from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training.narrow import handed_in
 
     model = tiny(num_layers=3, loop=Loop(2, layers=(0, 2), gathered=True))
 
-    def run(objective, rows, sequence, axes):
-        mesh = MeshSpec(fsdp=2, sequence=sequence).build(jax.devices()[:4])
+    def run(objective, rows, sequence, axes, *, data: int = 1, tensor: int = 1,
+            explicit: tuple[str, ...] = ()):
+        devices = max(4, data * 2 * tensor * sequence)
+        mesh = MeshSpec(fsdp=2, tensor=tensor, sequence=sequence, explicit=explicit).build(
+            jax.devices()[:devices])
         layout = Layout(min_shard=1, data_axes=axes)
         trainer = Trainer(objective, optax.sgd(.01), key=0, accumulation=2, split=1,
                           mesh=mesh, advanced=TrainerAdvanced(layout=layout))
@@ -61,12 +67,38 @@ def accumulated_layouts():
             batch = shard_batch(mesh, rows)
         step = trainer.compile(state, batch)
         pending = step(state, batch)[0]
-        held = GATHERED_COPY in (pending.compute or {})
+        handed = handed_in(jax.tree.map(lambda a: a.sharding, pending.compute)) if pending.compute else None
         assert int(pending.updates) == 0 and int(step(pending, batch)[0].updates) == 1
-        return held
+        return handed, pending.compute
 
-    assert not run(LMObjective(model, 15), next(repeated_token_batch(VOCAB, 8, 16)), 1, ("fsdp",))
-    assert run(DPOObjective(model, 16), windows([PAIR] * 4, 17, inputs=32), 2, ())
+    # Only active token axes hold partial sums (bypassed `data` is excluded; stacked on `fsdp` alone).
+    lm_rows = next(repeated_token_batch(VOCAB, 8, 16))
+    handed_lm, _ = run(LMObjective(model, 15), lm_rows, 1, ("fsdp",))
+    assert handed_lm is not None and handed_lm.axes == ("fsdp",), handed_lm
+    handed_dpo, _ = run(DPOObjective(model, 16), windows([PAIR] * 4, 17, inputs=32), 2, ())
+    assert handed_dpo is not None and set(handed_dpo.axes) == {"fsdp", "sequence"}, handed_dpo
+
+    # Row 17651: FSDP x TP retains tensor shards inside handed copies for accumulation windows and queries.
+    for data, explicit, axes, expected in (
+        (1, (), ("fsdp",), ("fsdp",)),
+        (2, ("data",), (), ("data", "fsdp")),
+    ):
+        handed_tp, compute_tp = run(LMObjective(model, 15), lm_rows, 1, axes,
+                                    data=data, tensor=2, explicit=explicit)
+        assert handed_tp is not None and set(handed_tp.axes) == set(expected), (explicit, handed_tp)
+        tp_leaves = jax.tree.leaves((compute_tp or {}).get(GATHERED_COPY, {}))
+        assert any("tensor" in str(leaf.sharding.spec) for leaf in tp_leaves), (explicit, tp_leaves)
+    tp_mesh = MeshSpec(fsdp=2, tensor=2).build(jax.devices()[:4])
+    tp_layout = Layout(min_shard=1, data_axes=("fsdp",))
+    tp_vars = jax.device_put(model.init(jax.random.key(0), lm_rows["text"][:, :-1]),
+                             tp_layout.shardings(tp_mesh, jax.eval_shape(
+                                 model.init, jax.random.key(0), lm_rows["text"][:, :-1])))
+    with jax.set_mesh(tp_mesh), bound_rules(tp_layout.axis_rules), placing(tp_layout):
+        queried = jax.eval_shape(
+            lambda v: loop_gathering.query_weights(model, v, (8, 15)), tp_vars)
+    assert GATHERED_COPY in queried, queried.keys()
+    q_leaves = jax.tree.leaves(queried[GATHERED_COPY])
+    assert any("tensor" in str(leaf.sharding.spec) for leaf in q_leaves), q_leaves
 
 
 def test_a_layouts_step_read_back_from_the_compilation_cache_runs_as_compiled(tmp_path):

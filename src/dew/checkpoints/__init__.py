@@ -240,20 +240,14 @@ def _grids_recorded(written: Mapping[str, JSON]) -> JSON:
 
 @dataclasses.dataclass(frozen=True)
 class Keep:
-    """Keeps the union of the latest steps, periodic steps, wall-time-spaced steps and a predicate's steps.
-
-    `interval` keeps checkpoints at least this much wall time apart; it does
-    not keep every old checkpoint. `where` receives a retained-step record
-    with its metrics. `weights_only` keeps the steps `every`, `interval` and
-    `where` keep, beyond the latest, as their model alone (`ROLES`): the newest
-    steps stay whole for a resume, and an archive of a long run holds no
-    optimizer state it never resumes.
-    """
+    """Keep latest, periodic, wall-time-spaced, predicate, and (when `ranked`) best-ranked steps.
+    `weights_only` keeps archive steps beyond `latest` as model weights alone (`ROLES`)."""
     latest: int = 2
     every: int | None = None
     interval: datetime.timedelta | str | None = None
     where: Callable[[Kept], bool] | None = dataclasses.field(default=None, metadata={'record': False})
     weights_only: bool = False
+    ranked: bool = True
 
     def __post_init__(self):
         if self.latest < 0 or (self.every is not None and self.every < 1):
@@ -806,8 +800,8 @@ class _RankedSteps(preservation.PreservationPolicy):
                 chosen(held_by, preservation.LatestN(n=keep.latest), role)
         if keep.every:
             chosen(ordered, preservation.EveryNSteps(interval_steps=keep.every), kept_whole)
-        ranks = {key for checkpoint in checkpoints for key in checkpoint.metrics or {}
-                 if key.startswith('checkpoint/rank/')}
+        ranks = ({key for checkpoint in checkpoints for key in checkpoint.metrics or {}
+                  if key.startswith('checkpoint/rank/')} if keep.ranked else set())
         for rank in ranks:
             name = rank.removeprefix('checkpoint/rank/')
             # Orbax's BestN over the steps a ranking scored, its scores lower-is-better (`reverse`) and the

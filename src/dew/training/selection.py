@@ -115,19 +115,20 @@ def _declared_shown(metric: Declared | TrainingScalar) -> Shown | None:
 
 
 def rankings(best: Sequence[Best], scores: Mapping[str, float], *, validation: str | None,
-             declared: Mapping[str, Sequence[Declared]], objective) -> tuple[Ranking, ...]:
+             declared: Mapping[str, Sequence[Declared]], objective,
+             implicit: bool = True) -> tuple[Ranking, ...]:
     """How an evaluation's `scores` rank its state: by each `best` policy, a threshold it misses
-    ranking nothing (a NaN), or without one by the `validation` split's loss, else the training
-    loss, its best step kept as its model alone (`weights_only`): a resume reads the latest whole
-    states, so the implicit best keeps no second optimizer state beside them. A step no evaluation
-    scored ranks nothing, and asks no aggregate. `declared` (each split's metrics) and `objective`
-    read an aggregate's scores (`MetricScores`)."""
+    ranking nothing (a NaN), or without one (when `implicit`) by the `validation` split's loss, else the
+    training loss, its best step kept as its model alone (`weights_only`). Set `Keep(ranked=False)` to opt
+    out of implicit ranking and ranked retention (row 18907)."""
     from dew.checkpoints import Ranking
     from dew.training.evaluation import MetricScores
 
     if not scores:
         return ()
     if not best:
+        if not implicit:
+            return ()
         name = f"{validation}/loss" if validation is not None else "train/loss"
         return (Ranking(name, scores[name], weights_only=True),) if name in scores else ()
     ranks = []

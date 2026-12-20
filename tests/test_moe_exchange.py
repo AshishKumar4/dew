@@ -712,20 +712,40 @@ def _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng) -> None:
         return jnp.sum(out.astype(jnp.float32) * cot_mx.astype(jnp.float32))
 
     def piped_mxfp8_loss(x_in, bank_in, gain_in, idx_in, cot_in):
+        class _MetaDict(dict):
+            pass
+
+        class _MetaList(list):
+            pass
+
+        # Row 18922: callable with uninitialized `__slots__`, container subclasses, and self-referential
+        # closure must stage cleanly via JAX without cloning Python objects.
         class MxAwareProject:
+            __slots__ = ("gain", "helper", "items", "meta", "uninitialized_opt")
             accepts_mxfp8 = True
 
+            def __init__(self, gain):
+                self.gain = gain
+                self.meta = _MetaDict(scale=1.0)
+                self.items = _MetaList([1])
+
+                def scale_fn(v, depth=0):
+                    return v * self.gain if depth == 0 else scale_fn(v, depth - 1)
+
+                self.helper = scale_fn
+
             def __call__(self, rows, _sizes, expert_ids, params):
+                assert isinstance(self.meta, _MetaDict) and isinstance(self.items, _MetaList)
                 (cur_bank,) = params
                 local_ids = jnp.clip(expert_ids % cur_bank.shape[0], 0, cur_bank.shape[0] - 1)
                 if isinstance(rows, formats.MxFp8):
                     return jnp.einsum("nd,nde->ne", rows.decoded(jnp.bfloat16),
                                       cur_bank[local_ids]).astype(jnp.bfloat16), ()
-                return (jnp.einsum("nd,nde->ne", rows, cur_bank[local_ids]).astype(jnp.float32)
-                        * gain_in).astype(jnp.bfloat16), ()
+                raw = jnp.einsum("nd,nde->ne", rows, cur_bank[local_ids]).astype(jnp.float32)
+                return self.helper(raw).astype(jnp.bfloat16), ()
 
         out, _ = expert_dispatch(
-            MxAwareProject(), x_in, idx_in, (bank_in,), (("exp", "embed", "mlp"),),
+            MxAwareProject(gain_in), x_in, idx_in, (bank_in,), (("exp", "embed", "mlp"),),
             num_experts=4, dispatch="exchange", output_dtype=jnp.bfloat16, wire="mxfp8")
         return jnp.sum(out.astype(jnp.float32) * cot_in.astype(jnp.float32))
 

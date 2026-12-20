@@ -24,7 +24,7 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _cache
 from dew.batch import FROZEN, merge, part, thaw, unboxed
-from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
+from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, kept_axes, logical_spec, mesh_axes, spec_axes
 
 from .. import programs
 from ..cross_pass import MERGE_PREFIX
@@ -33,14 +33,17 @@ from ..pass_rules import residual_reads
 from ..protocols import COPIES, GATHERED_COPY, Looped, LoopGathering
 from ..sharding import (
     RESIDUAL,
+    _all_gathered,
+    auto_part,
     constrained,
     explicit_over,
     gathered_over,
+    handed_compatible,
     handed_over,
-    on_shards,
+    handed_spec,
+    manual_map,
     parameter_path,
     placed_layout,
-    splits_beside,
     stacked_axes,
     stored_at,
     typed_on,
@@ -228,16 +231,28 @@ def _one_pass(module, x, *, span: tuple[int, int], train: bool, inputs: Mapping,
 
 def handed_copy(leaf: jax.Array, axes: Collection[str],
                 mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh, *, spec=None) -> jax.Array:
-    """Hand each shard its own whole matrix. The leading axis partitions the copies
-    and their partial gradients, which the caller reduces once after the last read."""
+    """Hand each shard of `axes` its own copy of `leaf` while retaining any non-`axes` placement (such as
+    tensor parallelism; row 17651). The leading axis partitions the copies and their partial gradients,
+    which the caller reduces once after the last read."""
     stacked = stacked_axes(mesh, axes)
-    placement = jax.sharding.PartitionSpec(stacked)
+    leaf_sharding = leaf.sharding if isinstance(leaf, jax.ShapeDtypeStruct) else (
+        jax.typeof(leaf).sharding if isinstance(leaf, jax.Array) else None)
+    leaf_spec = (spec if spec is not None
+                 else leaf_sharding.spec if isinstance(leaf_sharding, jax.sharding.NamedSharding) else None)
+    placement = handed_spec(leaf_spec, leaf.ndim, stacked)
     if spec is not None:
-        # A query differentiates the gather, whose transpose scatters partial sums; a window folds its own.
-        return on_shards(lambda local: local[None], placement, (leaf,), gathered={0: spec})
+        # A query differentiates the gather over `stacked` alone, retaining non-`stacked` shards in place.
+        gather_spec = kept_axes(spec, set(stacked).__contains__)
+        return manual_map(lambda local: _all_gathered(local, gather_spec)[None],
+                          in_specs=spec, out_specs=placement)(leaf)
     count = math.prod(mesh.shape[name] for name in stacked)
-    stacked_spec = jax.sharding.NamedSharding(mesh, placement)
-    return jax.lax.with_sharding_constraint(jnp.broadcast_to(leaf[None], (count, *leaf.shape)), stacked_spec)
+    copied = jnp.broadcast_to(leaf[None], (count, *leaf.shape))
+    explicit = set(mesh.explicit_axes)
+    if explicit:
+        copied = jax.sharding.reshard(copied, jax.sharding.NamedSharding(
+            mesh, kept_axes(placement, explicit.__contains__)))
+    return jax.lax.with_sharding_constraint(
+        copied, jax.sharding.NamedSharding(mesh, auto_part(placement, mesh)))
 
 
 def gatherable(variables: Mapping[str, Mapping], span: tuple[int, int], fsdp: int) -> bool:
@@ -283,7 +298,8 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
         if keep(path, leaf.ndim):
             keys = tuple(map(jax.tree_util.DictKey, (*scope, *path)))
             spec = None if layout is None else layout.leaf_spec(mesh, keys, leaf)
-            copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
+            if handed_compatible(spec, axes):
+                copies[path] = handed_copy(leaf, axes, mesh, spec=spec)
     return unflatten_dict(copies)
 
 
@@ -299,7 +315,7 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
     if gathered_passes(model, source, mesh) is None:
         return variables
     axes = gathered_axes(stream_axes(axis_rules(), token_shape=token_shape, mesh=mesh))
-    if splits_beside(mesh, axes):
+    if not stacked_axes(mesh, axes):
         return variables
 
     def reads(path, rank):

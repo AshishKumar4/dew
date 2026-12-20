@@ -45,6 +45,7 @@ run that measures them costing more than they save (docs/performance.md).
 A TPU fuses the cast into the matmul, so the copy there only adds writes.
 """
 
+import math
 from typing import NamedTuple, Self
 
 import jax
@@ -167,6 +168,60 @@ def stored_root(variables: Variables, within: Variables) -> tuple[str, ...] | No
     roots = [dict_keys(path) for path, tree in jax.tree_util.tree_leaves_with_path(
         variables.get(collection, {}), is_leaf=lambda tree: tree is part) if tree is part]
     return roots[0] if len(roots) == 1 else None
+
+
+def handed_shardings(mesh: jax.sharding.Mesh, handed: Variables | None, param_shardings: Variables,
+                     rules) -> tuple[Variables | None, tuple[str, ...]]:
+    """Placements for `compute[GATHERED_COPY]` and its exact stacking axes, retaining every non-stacked
+    parameter axis (such as `tensor`) and respecting active token axes (row 17651)."""
+    from dew.mesh import FSDP_AXIS, mesh_axes
+    from dew.nn.backbones.loop_gathering import gathered_axes, stream_axes
+    from dew.nn.sharding import handed_spec, stacked_axes
+
+    axes = stacked_axes(mesh, gathered_axes(stream_axes(rules)))
+    if handed is not None:
+        first_leaf = next(iter(jax.tree.leaves(handed)), None)
+        if first_leaf is not None:
+            existing = getattr(first_leaf, "sharding", None)
+            if isinstance(existing, jax.sharding.NamedSharding) and existing.mesh == mesh:
+                parts = spec_partitions(existing.spec)
+                if parts and parts[0] is not None:
+                    cand = mesh_axes(parts[0])
+                    if math.prod(mesh.shape[a] for a in cand) == first_leaf.shape[0]:
+                        axes = cand
+            if math.prod(mesh.shape[a] for a in axes) != first_leaf.shape[0]:
+                fsdp = stacked_axes(mesh, (FSDP_AXIS,))
+                if math.prod(mesh.shape[a] for a in fsdp) == first_leaf.shape[0]:
+                    axes = fsdp
+        by_path = {dict_keys(path): sh for path, sh in jax.tree_util.tree_leaves_with_path(param_shardings)}
+        copies = jax.tree_util.tree_map_with_path(
+            lambda path, leaf: jax.sharding.NamedSharding(
+                mesh,
+                handed_spec(by_path[dict_keys(path)].spec, leaf.ndim - 1, axes)
+                if dict_keys(path) in by_path else jax.sharding.PartitionSpec(axes),
+                memory_kind=(by_path[dict_keys(path)].memory_kind if dict_keys(path) in by_path else None),
+            ),
+            handed,
+        )
+        return copies, axes
+    return None, axes
+
+
+def handed_gradient_shardings(mesh: jax.sharding.Mesh, param_shardings, gradient, params,
+                              axes: tuple[str, ...]):
+    """Placements for accumulated gradients, stacking handed-copy partials over `axes` while retaining every
+    non-stacked parameter axis (row 17651)."""
+    from dew.nn.sharding import handed_spec
+
+    if gradient is None:
+        return None
+    return jax.tree.map(
+        lambda spec, held, param: (
+            jax.sharding.NamedSharding(mesh, handed_spec(spec.spec, param.ndim, axes),
+                                       memory_kind=spec.memory_kind)
+            if held.ndim == param.ndim + 1 else spec),
+        param_shardings, gradient, params,
+    )
 
 
 def handed_in(placement: Variables | None) -> HandedCopies | None:

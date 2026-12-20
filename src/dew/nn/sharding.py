@@ -962,34 +962,54 @@ def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Coll
 def splits_beside(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
                   ) -> tuple[str, ...]:
     """The axes of `mesh` of more than one device beside those a copy handed whole on each device of `axes`
-    is stacked over (`stacked_axes`): where any is, it may split the matrix, and no copy is handed
-    (`handed_over`)."""
+    is stacked over (`stacked_axes`)."""
     stacked = stacked_axes(mesh, axes)
     return tuple(name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1)
 
 
+def handed_spec(spec: jax.sharding.PartitionSpec | None, ndim: int,
+                stacked: tuple[str, ...]) -> jax.sharding.PartitionSpec:
+    """Placement of a handed copy `[|stacked|, *leaf]` retaining every non-`stacked` axis (row 17651)."""
+    if spec is None:
+        return jax.sharding.PartitionSpec(stacked)
+    kept = kept_axes(spec, lambda axis: axis not in set(stacked))
+    return jax.sharding.PartitionSpec(stacked, *spec_partitions(kept, ndim))
+
+
+def handed_compatible(spec: jax.sharding.PartitionSpec | None, axes: Collection[str]) -> bool:
+    """Whether a leaf placed at `spec` can be stacked over `axes` without mixing `axes` and non-`axes` on
+    the same tensor dimension (row 17651)."""
+    if spec is None:
+        return True
+    stacked = set(axes)
+    for entry in spec_partitions(spec):
+        names = set(mesh_axes(entry))
+        if (names & stacked) and not (names <= stacked):
+            return False
+    return True
+
+
 def handed_over(copy: jax.Array, axes: Collection[str]) -> jax.Array:
-    """A matrix's copy a caller hands whole on each device of `axes` (Explicit axes of the mesh in context),
-    stacked `[n, *leaf]` with its axis 0 over them (`stacked_axes`, `n` their devices), read as
-    `gathered_over` reads a matrix gathered: each device's own copy, reduced over `axes`, no move made. Its
-    gradient is each device's partial sum, stacked as the copy is, no sum taken: what a caller adds up over
-    several steps and reduces once (a reduce-scatter of axis 0's sum to where the parameter lies). It is
-    read where `loop_gathering.handed_copy` places it, whose placement makes it so; its trace holds its shape
-    alone, so a copy of another count than the axes' devices is refused, as is a mesh another axis of which
-    may split the matrix (a tensor or an expert axis, `splits_beside`), the copy being whole."""
+    """A matrix's copy a caller hands on each device of `axes` (Explicit axes of the mesh in context),
+    stacked `[n, *leaf]` with its axis 0 over them (`stacked_axes`, `n` their devices) and retaining any
+    non-`axes` placement (such as tensor parallelism; row 17651), read as `gathered_over` reads a matrix
+    gathered: each device's own copy, reduced over `axes`, no move made. Its gradient is each device's
+    partial sum, stacked as the copy is, no sum taken: what a caller adds up over several steps and reduces
+    once (a reduce-scatter of axis 0's sum to where the parameter lies)."""
     mesh = jax.sharding.get_abstract_mesh()
     stacked = stacked_axes(mesh, axes)
     count = math.prod(mesh.shape[name] for name in stacked)
-    if split := splits_beside(mesh, axes):
-        raise ValueError(f"a copy handed whole on each device is read where no other axis splits the "
-                         f"matrix, and this mesh splits {split}")
     if copy.ndim < 3 or copy.shape[0] != count:
         raise ValueError(f"a handed copy of a matrix is stacked over the {count} devices of {stacked} "
                          f"({count}, *leaf), got {copy.shape}")
+    placed = explicit_placement(jax.typeof(copy))
+    retained = (() if placed is None else spec_partitions(
+        kept_axes(placed.spec, lambda axis: axis not in set(stacked)), copy.ndim)[1:])
+    copy_spec = jax.sharding.PartitionSpec(stacked, *retained)
     whole = jax.sharding.PartitionSpec(*(None,) * (copy.ndim - 1), reduced=frozenset(stacked))
     own = jax.shard_map(lambda held: held[0], in_specs=jax.sharding.PartitionSpec(stacked), out_specs=whole,
                         axis_names=set(stacked), check_vma=False)
-    return own(jax.sharding.reshard(copy, jax.sharding.PartitionSpec(stacked)))
+    return own(jax.sharding.reshard(copy, copy_spec))
 
 
 def explicit_over[T](fn: Callable[[jax.Array], T], x: jax.Array) -> T:

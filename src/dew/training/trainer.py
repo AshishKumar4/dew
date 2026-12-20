@@ -83,7 +83,6 @@ from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, d
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
 from dew.mesh import STAGE_AXIS, LayoutRefused, LogicalAxes
-from dew.nn.backbones.loop_gathering import gathered_axes, stream_axes
 from dew.nn.dense import NVFP4_HISTORY, NVFP4_PENDING, pending_amax
 from dew.nn.finite import checked
 from dew.nn.flops import MissingFlopsCount
@@ -92,7 +91,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import refusals
 from dew.nn.numerics import Numerics
 from dew.nn.protocols import GATHERED_COPY
-from dew.nn.sharding import Link, Schedule, boxed, prefix_whole, stacked_axes, tracing
+from dew.nn.sharding import Link, Schedule, boxed, prefix_whole, tracing
 from dew.objectives.base import (
     Aux,
     Initializer,
@@ -187,6 +186,7 @@ from dew.training.memory import (
     split_share,
 )
 from dew.training.model_flops import model_shapes, prepare_counts, uncounted
+from dew.training.narrow import handed_gradient_shardings, handed_shardings
 from dew.training.observe import Observe
 from dew.training.phase_passes import DrawBindings, PhasePasses, SampledPasses, key_words, recorded_words
 from dew.training.planning import Planned, read_whole, splits
@@ -730,12 +730,8 @@ class Trainer(Generic[Loss, Effects]):
         placed = self.layout.shardings(mesh, dataclasses.replace(state, variables=params, accumulation=None,
                                                                  compute=compute))
         placed = placed if self.host_master else self.layout.hosted(placed, state)
-        stacked = NamedSharding(mesh, P(stacked_axes(
-            mesh, gathered_axes(stream_axes(self.layout.axis_rules)))))
-        if handed is not None:
-            # A window's handed copies of its looped block, stacked over the gathered axes' devices
-            # (`loop_gathering.handed_copy`).
-            copies = jax.tree.map(lambda _: stacked, handed)
+        copies, axes = handed_shardings(mesh, handed, placed.variables["params"], self.layout.axis_rules)
+        if copies is not None:
             placed = dataclasses.replace(placed, compute={**(placed.compute or {}), GATHERED_COPY: copies})
         for path, tree, sites in frozen:
             placed = dataclasses.replace(placed, variables=placed_at(
@@ -751,11 +747,9 @@ class Trainer(Generic[Loss, Effects]):
             sample = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape[1:], x.dtype), tree)
             layout = batch_shardings(mesh, sample) if batches else self.layout.shardings(mesh, sample)
             return jax.tree.map(lambda s: prefix_whole(s, keep_memory=False), layout)
-        # A handed copy's partial sum (a leaf of one more axis than its parameter) stacked as the copy is.
         pending = dataclasses.replace(pending,
-            gradient=None if accumulation.gradient is None else jax.tree.map(
-                lambda spec, held, param: stacked if held.ndim == param.ndim + 1 else spec,
-                placed.variables["params"], accumulation.gradient, state.variables["params"]),
+            gradient=handed_gradient_shardings(mesh, placed.variables["params"], accumulation.gradient,
+                                               state.variables["params"], axes),
             batches=buffered_shardings(accumulation.batches, batches=True),
             variables=buffered_shardings(accumulation.variables, batches=False))
         if pending.started is not None and accumulation.started is not None and accumulation.started.mutable:
@@ -1403,9 +1397,10 @@ class Trainer(Generic[Loss, Effects]):
             (preview and self.tracker is not None, scored_to is not None))
         # Its refusals each rank's own checks make (an objective's preview refusal, its run tokenizer),
         # agreed: a rank refusing alone leaves its peers at the next collective (train 1421's F1).
+        has_ranked = self.checkpoints is not None and self.checkpoints.keep.ranked
         agreed("fit preflight", functools.partial(
             self._preflight, loader, plateau, suites, previewed=previewed, stated=dataset,
-            loss=(self.checkpoints is not None or restore_best) and not selection))
+            loss=(has_ranked or restore_best) and not selection))
         return FitPlan(
             dataset=loader, steps=steps, log_every=logged, eval_every=evaluated, tokens=tokens,
             checkpoint_every=saved, checkpoint_final=checkpoint_final, local_every=local,
@@ -2081,9 +2076,9 @@ class Trainer(Generic[Loss, Effects]):
         else:
             run.checkpoint_due = plan.falls(plan.checkpoint_every, current, counts)
         run.local_due = plan.falls(plan.local_every, current, counts)
-        due = plan.due(current, counts)
-        evaluation_due = bool(due) or plan.falls(plan.eval_every, current, counts)
-        # A run's last step, read ahead where it evaluates or pauses (`FitRun.ends_here`), saves once.
+        due = plan.due(current, counts, checkpoint_due=run.checkpoint_due)
+        evaluation_due = bool(due) or plan.falls(plan.eval_every, current, counts,
+                                                 checkpoint_due=run.checkpoint_due)
         pausing = plan.paused(current, real, interval.consumed)
         ending = plan.finished(current, real, interval.consumed) or (
             (evaluation_due or pausing) and run.ends_here(interval))
@@ -2134,7 +2129,7 @@ class Trainer(Generic[Loss, Effects]):
                 read_taken(self, run)
                 run.other += saved_checkpoint(
                     self, checkpoints, current, state, position, interval,
-                    training_best=not plan.validation and not plan.best, run=run)
+                    training_best=checkpoints.keep.ranked and not plan.validation and not plan.best, run=run)
             if paused:
                 run.paused = current
             else:
@@ -2221,8 +2216,9 @@ class Trainer(Generic[Loss, Effects]):
         """Resolve cadence, ranking, stopping and unconditional final saves in one place; with `full`,
         the step's save holds the whole state and the data position, as a pause's must."""
         checkpoints, current = self.checkpoints, run.current
+        ranked = checkpoints is None or checkpoints.keep.ranked
         ranking = rankings(plan.best, scores, validation=next(iter(plan.suites)) if plan.validation else None,
-                           declared=plan.declared, objective=self.objective)
+                           declared=plan.declared, objective=self.objective, implicit=ranked)
         if plan.held_best and evaluation_due:
             run.best.offer(ranking, dataclasses.replace(state, compute=None))
         winners = checkpoints._candidates(ranking) if (
@@ -2262,7 +2258,7 @@ class Trainer(Generic[Loss, Effects]):
             read_taken(self, run)
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
-                training_best=not plan.validation and not plan.best, run=run,
+                training_best=ranked and not plan.validation and not plan.best, run=run,
                 local=local, persistent=persistent, linked=linked,
                 provisional=not final and plan.evaluates,
                 weights_only=persistent and not run.checkpoint_due and not run.stopped and not full

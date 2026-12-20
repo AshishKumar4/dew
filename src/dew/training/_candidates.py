@@ -45,7 +45,15 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.programs import calls_the_host
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
-from dew.nn.sharding import Link, Schedule, splits_beside, spread_axes, spread_over, stacked_axes, stored_at
+from dew.nn.sharding import (
+    Link,
+    Schedule,
+    handed_compatible,
+    spread_axes,
+    spread_over,
+    stacked_axes,
+    stored_at,
+)
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import TrainState, apart, replays_window, taken, together
@@ -696,6 +704,15 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
             handed = None if handed is None else handed.apart(reads.mixed | anew)
         compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
                                  state.variables) if copies or handed is not None else None
+        if compute is not None and handed is not None and GATHERED_COPY in compute:
+            # Stamp stacking axes on abstract handed copies so Auto meshes preserve them (row 17651).
+            axes_sh = NamedSharding(handed.mesh, P(handed.axes))
+            stamped = jax.tree.map(
+                lambda x: (x if isinstance(x.sharding, NamedSharding) and x.sharding.spec
+                           else jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=axes_sh)),
+                compute[GATHERED_COPY],
+            )
+            compute = {**compute, GATHERED_COPY: stamped}
         prepared = dataclasses.replace(state, compute=compute)
         single = view if state.inner is not None else prepared
         held = window_shapes(single, rows, shapes, records, window=window, split=split,
@@ -736,7 +753,7 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
     tokens = () if shape is None else stream_axes(settings.layout.axis_rules, token_shape=shape, mesh=mesh)
     gathered = gathered_axes(tokens)
     axes = stacked_axes(mesh, gathered)
-    if not axes or splits_beside(mesh, gathered):
+    if not axes:
         return None
     params = variables["params"]
     # Stop at the subtree the objective returned. A rebuilt tree or an alias at two paths
@@ -751,10 +768,15 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
                 g.ndim == p.ndim for g, p in zip(jax.tree.leaves(held.gradient),
                                                 jax.tree.leaves(state.variables["params"]), strict=True))):
             return None
-    # Read where the decoder's parameters are stored (`stored_at`), as its passes read them.
+    # Read where the decoder's parameters are stored (`stored_at`), retaining non-`axes` shards (row 17651).
     with stored_at(*root):
-        paths = tuple(root + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
-                      if decoder.summed_reads(keys := dict_keys(path), leaf.ndim))
+        paths = tuple(
+            root + keys for path, leaf in jax.tree_util.tree_leaves_with_path(params)
+            if decoder.summed_reads(keys := dict_keys(path), leaf.ndim)
+            and handed_compatible(
+                leaf.sharding.spec if isinstance(getattr(leaf, "sharding", None), NamedSharding) else None,
+                axes)
+        )
     return HandedCopies(paths, axes, mesh) if paths else None
 
 
