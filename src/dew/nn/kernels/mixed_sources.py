@@ -38,7 +38,6 @@ from dew.nn.sharding import (
     automatic_axes,
     explicit_spec,
     manual_map,
-    reduced_by,
     spec_partitions,
     typed_mesh,
     whole_first,
@@ -142,10 +141,9 @@ class _Operands(NamedTuple):
     valid: jax.Array | None
 
 
-@whole_first
-def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=None, valid=None,
-                  norm_eps: float, scaled: bool, stream: bool = False, shifted: bool = False, axes=None,
-                  interpret=None) -> tuple[jax.Array, ...]:
+def whole_mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=None, valid=None,
+                        norm_eps: float, scaled: bool, stream: bool = False, shifted: bool = False, axes=None,
+                        interpret=None) -> tuple[jax.Array, ...]:
     """A read's departure from its sources' stream (`KINDS`), float32 `[..., D]`, a tuple of it and, where
     `stream`, beside it the stream `Σ_s ω_s v_s` its starts weigh (the adapters' input), from the same pass.
 
@@ -158,7 +156,8 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     axis splits them (`norm_swiglu.whole_rows`). The last of `values` may be a `Partial`, formed where the
     walks read it; with it, `shifted` hands on its state plus the departure (in place of the departure), and
     its shifted stream in its state's dtype, rounded once; its departure and stream in float32, as any
-    read's."""
+    read's. Its operands whole, no partial sums nor reductions (`sharding.whole_first`), as `mixed_sources`,
+    the public read, and a read composing it (`attention_residuals.anchored_departure`) take them first."""
     if kind not in KINDS:
         raise ValueError(f"a read is one of {KINDS}, not {kind!r}")
     if (kind == "anchored") != (bias is not None and bias.ndim == 3):
@@ -175,16 +174,20 @@ def mixed_sources(values, at, queries, *, kind: str, starts, bias=None, known=No
     return rows_per_shard(read, operands, axes, (True,) * (1 + stream)) if walked else read(*operands)
 
 
-@whole_first
-def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=None, norm_eps: float,
-                   scaled: bool, dtype, axes=None, interpret=None) -> tuple[jax.Array, jax.Array]:
+mixed_sources = whole_first(whole_mixed_sources)
+"""`whole_mixed_sources` of its operands taken whole first (`sharding.whole_first`): the public read."""
+
+
+def whole_adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=None, norm_eps: float,
+                         scaled: bool, dtype, axes=None, interpret=None) -> tuple[jax.Array, jax.Array]:
     """An adapted read's operands of its adapters' products (row 17674: the departure's terms formed in their
     second product's epilogue): each row's shares of its sources, `[..., n]` fp32 (`mixed_sources`' own:
     `_source_shares`, an anchored read's `n softmax`), and the stream its starts weigh, `Σ_s ω_s v_s` in
     fp32, RMS-normalized (`norms.residual_rmsnorm`'s arithmetic, `norm_eps`) and rounded once to `dtype`
     (the first product's compute dtype), `[..., D]`: its read's operands as `mixed_sources`' (including a
     `Partial` last source, formed in-tile). One pass over the sources on a GPU (`rows.row_walk`) where a
-    warpgroup walks their rows whole, else XLA's arithmetic, which its reverse is (`_adapted`)."""
+    warpgroup walks their rows whole, else XLA's arithmetic, which its reverse is (`_adapted`). Its operands
+    whole, as `whole_mixed_sources`' are."""
     kind = "mixture" if bias is None else "anchored"
     operands = (tuple(values), jnp.asarray(at), queries, jnp.asarray(starts),
                 *(None if each is None else jnp.asarray(each) for each in (bias, known, valid)))
@@ -194,6 +197,10 @@ def adapter_inputs(values, at, queries, *, starts, bias=None, known=None, valid=
     # Its shares a value a row a source, its normalized stream a row's features.
     shares, normed = rows_per_shard(read, operands, axes, (False, True)) if walked else read(*operands)
     return shares, normed
+
+
+adapter_inputs = whole_first(whole_adapter_inputs)
+"""`whole_adapter_inputs` of its operands taken whole first (`sharding.whole_first`): the public read."""
 
 
 def _adapted(values, at, queries, starts, bias, known, valid, *, kind: str, eps: float, scaled: bool, dtype,
@@ -511,8 +518,8 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
     value a row a source (`[..., n]`, an adapted read's shares) as their rows are, its sources whole; never
     by an extent, which `n == D` would confuse: the one placement every read of a stream's rows takes. Its
     map on the context's mesh, else on the one its sources' type places them on (`sharding.typed_mesh`, row
-    17924), its rows and outputs `reduced` as its sources' types all are (`sharding.reduced_by`, row 17929;
-    its public reads take their operands whole first, `sharding.whole_first`)."""
+    17924); its operands whole, no partial sums nor reductions, as every read's ingress takes them
+    (`sharding.whole_first`, row 17929)."""
     sources, at = operands[:2]
     leaf = _leaves(sources[0])[0]
     with typed_mesh(leaf):
@@ -525,18 +532,14 @@ def rows_per_shard(read, operands, axes, featured: tuple[bool, ...], rowed: int 
         weighed = place() if at.ndim == 1 else place(*(
             entry if extent == placed.shape[axis] else None
             for axis, (entry, extent) in enumerate(zip(lead, at.shape[:-1], strict=False))), None)
-        reduced = reduced_by(*_rowed(sources))
-        rows_of = place(*lead, None, reduced=reduced)
+        rows_of = place(*lead, None)
         tables = len(operands) - 2 - rowed
         mapped = manual_map(read, (rows_of, weighed, *(rows_of,) * rowed, *(place(),) * tables),
                             (rows_of,) * len(featured))((first, *sources[1:]), *operands[1:])
         if given is None:
             return mapped
-        # Placed back with the map's reduction, which the sources' Explicit placement does not state.
-        entries = spec_partitions(given.spec)
-        featured_as, valued = (jax.sharding.NamedSharding(given.mesh, place(*kept, reduced=reduced))
-                               for kept in (entries, (*entries[:-1], None)))
-        return tuple(jax.sharding.reshard(each, featured_as if features else valued)
+        valued = jax.sharding.NamedSharding(given.mesh, place(*spec_partitions(given.spec)[:-1], None))
+        return tuple(jax.sharding.reshard(each, given if features else valued)
                      for each, features in zip(mapped, featured, strict=True))
 
 

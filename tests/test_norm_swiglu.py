@@ -850,6 +850,46 @@ def test_a_norm_of_partial_sums_is_its_sums_norm():
 
 
 @pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("gated", [False, True], ids=["weighted", "gated"])
+def test_a_norm_of_reduced_rows_beside_its_replicated_weight_runs_alike_on_both_routes(gated):
+    """A weighted or a gated RMS norm (`rms_normalized`, `gated_rms_normalized`) of rows typed `reduced` over
+    the data axis (`_gated_operands`' "reduced" gate and up, fp32 small integers) beside its replicated
+    learned weight: on XLA's program its values and its pullback to the rows' factors and the weight are
+    those of the rows' sums, bitwise; traced for an H100, its kernel's map places its output and cotangents
+    as XLA's program does. Every row operation's operands are retyped to the reduction they all share
+    (`sharding.sums_first`'s `reductions_shared`: here none, the weight's), where XLA's program refused the
+    reduced rows beside the plain weight and the map kept them reduced (row 18011)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    mesh, factors = _split_products(jnp.float32, values=True)
+
+    def normed(implementation, x, w, scale, form):
+        def norm(x, w, scale):
+            _, rows, gate = _gated_operands(x, w, form)
+            if gated:
+                return gated_rms_normalized(rows, gate, scale, 1e-6, jnp.float32, "sigmoid",
+                                            implementation=implementation)
+            return rms_normalized(rows, scale, 1e-6, jnp.float32, scale_offset=False, scale_after_cast=False,
+                                  fp32_statistics=True, implementation=implementation)
+
+        out, pull = jax.vjp(norm, x, w, scale)
+        return out, pull(jnp.ones_like(out))
+
+    with jax.set_mesh(mesh):
+        scale = jax.device_put(jnp.asarray(np.random.default_rng(18011).integers(1, 3, 128), jnp.float32),
+                               NamedSharding(mesh, PartitionSpec()))
+        got, want = (jax.jit(functools.partial(normed, "xla"), static_argnums=3)(*factors, scale, form)
+                     for form in ("reduced", "summed"))
+        with generation.assumed("sm90"):
+            placed = {implementation: [each.sharding.spec for each in jax.tree.leaves(jax.eval_shape(
+                functools.partial(normed, implementation, form="reduced"), *factors, scale))]
+                for implementation in ("pallas", "xla")}
+    for found, expected in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+    assert placed["pallas"] == placed["xla"], placed
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_sinkhorn_and_a_lanes_blend_of_partial_sums_are_their_sums():
     """A softmax Sinkhorn of each device's partial sums of its logits (`hyper_connections.softmax_sinkhorn`)
     and a memory pass's lanes blend of partial lanes and total (`pass_rules._blended_lanes`), each a product

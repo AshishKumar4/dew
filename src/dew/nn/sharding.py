@@ -71,6 +71,7 @@ from dew.mesh import (
     kept_axes,
     logical_spec,
     mesh_axes,
+    placed_once,
     row_axes,
     spec_axes,
 )
@@ -1333,59 +1334,80 @@ def sums_taken[T](tree: T) -> T:
 
 def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
     """A public row operation (a norm, a SwiGLU's dispatch, a mixed-source read) of its operands' sums where
-    they hold partial ones (`sums_taken`), taken at the boundary every implementation it chooses shares: its
-    kernel's map and its XLA program alike, which JAX's nonlinear arithmetic refuses partial sums in (row
-    17929's review: the XLA program of a norm was handed them past its kernel's map)."""
+    they hold partial ones (`sums_taken`), each typed `reduced` as all of them are alone
+    (`reductions_shared`), taken at the boundary every implementation it chooses shares: its kernel's map and
+    its XLA program alike, which JAX's nonlinear arithmetic refuses partial sums in and its elementwise
+    arithmetic operands of different reductions in (row 17929's review: the XLA program of a norm was handed
+    partial sums past its kernel's map; row 18011: reduced rows beside a norm's replicated weight)."""
+    return _taken_first(operation, reductions_shared)
+
+
+def _taken_first[**Arguments, Result](operation: Callable[Arguments, Result], retyped: Callable
+                                      ) -> Callable[Arguments, Result]:
+    """`operation` of its operands' sums where they hold partial ones (`sums_taken`), then as `retyped`
+    retypes their reductions (`reductions_shared`, `reductions_dropped`): its one ingress."""
     @functools.wraps(operation)
-    def summed(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        args, kwargs = sums_taken((args, kwargs))
+    def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
+        args, kwargs = retyped(sums_taken((args, kwargs)))
         return operation(*args, **kwargs)
 
-    return summed
+    return taken
 
 
-def reductions_dropped[T](tree: T) -> T:
-    """`tree`'s arrays typed `reduced` retyped whole on every device as their values are, each array as
-    placed otherwise, so an operation of them beside replicated weights, tables or queries (a read's) runs
-    alike on every route it dispatches to: XLA's program refuses reduced operands beside replicated ones, and
-    its contractions of reduced operands give replicated results, so no route can keep the reduction through
-    them; each operand's cotangent summed over the axes as its type says at the retyping (`reshard`'s
-    transpose; row 17929's review)."""
+def _reduced_as[T](tree: T, reduced: frozenset[str]) -> T:
+    """`tree`'s arrays typed `reduced` over other axes than `reduced` retyped to it (each array whole on every
+    device along the axes it drops, as its values are), each array as placed otherwise; each operand's
+    cotangent summed over the dropped axes as its type says at the retyping (`reshard`'s transpose)."""
     retyped: dict[int, jax.Array] = {}
 
-    def dropped(leaf):
+    def retype(leaf):
         placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
-        if placed is None or not placed.spec.reduced:
+        if placed is None or placed.spec.reduced == reduced:
             return leaf
         # One retyping an operand however often the call passes it (a read's partial source's state, its
         # `state` too), so the read still finds them one value; on its own mesh, as a call outside any mesh
         # context places it.
         if id(leaf) not in retyped:
             retyped[id(leaf)] = jax.sharding.reshard(leaf, jax.sharding.NamedSharding(
-                placed.mesh, placed.spec.update(reduced=frozenset())))
+                placed.mesh, placed.spec.update(reduced=reduced)))
         return retyped[id(leaf)]
 
-    return jax.tree.map(dropped, tree)
+    return jax.tree.map(retype, tree)
+
+
+def reductions_shared[T](tree: T) -> T:
+    """`tree`'s arrays each typed `reduced` over the axes all of them are alone (`reduced_by`; `_reduced_as`):
+    an elementwise row operation of them runs alike on every route it dispatches to, its kernel's map
+    keeping the reduction they share and its XLA program, which refuses operands of different reductions, as
+    well. Reduced rows beside a replicated weight (a norm's) are retyped whole, their reduction none they
+    share (row 18011); a SwiGLU's gate and up reduced alike keep it."""
+    arrays = (leaf for leaf in jax.tree.leaves(tree) if isinstance(leaf, jax.Array))
+    return _reduced_as(tree, reduced_by(*arrays))
+
+
+def reductions_dropped[T](tree: T) -> T:
+    """`tree`'s arrays typed `reduced` retyped whole on every device as their values are (`_reduced_as`), so a
+    read of them beside replicated weights, tables or queries runs alike on every route it dispatches to:
+    XLA's program refuses reduced operands beside replicated ones, and its contractions of reduced operands
+    give replicated results, so no route can keep the reduction through them (row 17929's review)."""
+    return _reduced_as(tree, frozenset())
 
 
 def whole_first[**Arguments, Result](read: Callable[Arguments, Result]) -> Callable[Arguments, Result]:
     """A public read of rows (`mixed_sources.mixed_sources`, `adapter_inputs`,
     `attention_residuals.anchored_departure`) of its operands' sums where they hold partial ones
     (`sums_taken`) and whole on every device where typed `reduced` (`reductions_dropped`), the one placement
-    its walks' map and XLA's program both read (row 17929's review)."""
-    @functools.wraps(read)
-    def taken(*args: Arguments.args, **kwargs: Arguments.kwargs) -> Result:
-        args, kwargs = reductions_dropped(sums_taken((args, kwargs)))
-        return read(*args, **kwargs)
-
-    return taken
+    its walks' map and XLA's program both read (row 17929's review), taken once at its ingress: a read
+    composing another calls its evaluator of whole operands (`mixed_sources.whole_mixed_sources`)."""
+    return _taken_first(read, reductions_dropped)
 
 
 def reduced_by(*arrays) -> frozenset[str]:
     """The mesh axes every one of `arrays` states `reduced` over (its whole value on each device, its
     cotangent summed over them), none where one states none: the reduction a map over them keeps on the
-    operands and the outputs it places alike (`norm_swiglu._per_shard`, `mixed_sources.rows_per_shard`), as
-    XLA's elementwise program keeps it, so their cotangents are summed as the types say."""
+    operands and the outputs it places alike (`norm_swiglu._per_shard`), as XLA's elementwise program keeps
+    it, so their cotangents are summed as the types say; the one a row operation's operands are retyped to
+    (`reductions_shared`)."""
     sets = [placed.spec.reduced if (placed := explicit_placement(jax.typeof(array))) is not None
             else frozenset() for array in arrays if isinstance(array, jax.Array)]
     return frozenset.intersection(*sets) if sets else frozenset()
@@ -1441,13 +1463,10 @@ def contracted_alike(lhs: jax.Array, rhs: jax.Array, dimension_numbers
     entries = [lefts[d] for d in left_batch]
     entries += [lefts[d] for d in range(lhs.ndim) if d not in left_contracted and d not in left_batch]
     entries += [rights[d] for d in range(rhs.ndim) if d not in right_contracted and d not in right_batch]
-    used: set[str] = set(summed)
-    placed = []
-    for entry in entries:
-        names = mesh_axes(entry)
-        placed.append(None if not names or used & set(names) else entry)
-        used |= set(names)
-    return lhs, rhs, jax.sharding.NamedSharding(left.mesh, jax.sharding.PartitionSpec(*placed))
+    # A mesh axis places the first dimension naming it, the summed ones none (`placed_once`): a later
+    # dimension keeps its other axes.
+    return lhs, rhs, jax.sharding.NamedSharding(left.mesh, jax.sharding.PartitionSpec(
+        *placed_once(entries, reserved=summed)))
 
 
 def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:

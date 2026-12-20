@@ -858,7 +858,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         return (state.astype(departure.dtype) + departure).astype(state.dtype)
     leaf = _leaf(values[0])
     known = _known(tables, at_least_fp32(leaf.dtype))
-    return mixed_sources.mixed_sources(
+    return mixed_sources.whole_mixed_sources(
         values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored", starts=starts,
         bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps, scaled=scaled,
         shifted=state is not None, axes=residual_axes(leaf))[0]
@@ -916,7 +916,7 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
     shape, width = values[0].shape, values[0].shape[-1]
     # Its shares and normalized stream in one pass over the sources where a GPU walks them, else XLA's
     # arithmetic of the same (`mixed_sources.adapter_inputs`), then the adapters' first product.
-    shares, normed = mixed_sources.adapter_inputs(
+    shares, normed = mixed_sources.whole_adapter_inputs(
         values, at, tables.queries, starts=starts, bias=tables.bias, known=_known(tables, wide), valid=valid,
         norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(values[0]), interpret=interpret)
     low = _adapted_low(normed, at, tables, values[0]).astype(compute)
@@ -948,7 +948,7 @@ def _adapted_packed_shift(values, at, state: jax.Array | None, starts, tables: R
     assert tables.adapter_b is not None  # an adapted read's (its caller's)
     leaf = _leaf(values[0])
     wide, compute = at_least_fp32(leaf.dtype), leaf.dtype
-    shares, normed = mixed_sources.adapter_inputs(
+    shares, normed = mixed_sources.whole_adapter_inputs(
         values, at, tables.queries, starts=starts, bias=tables.bias, known=_known(tables, wide), valid=valid,
         norm_eps=norm_eps, scaled=scaled, dtype=compute, interpret=interpret)
     low = _adapted_low(normed, at, tables, leaf).astype(compute)
