@@ -137,10 +137,12 @@ def _assert_capabilities_parser(tmp_path: Path) -> None:
 
 
 def _make_durability_repo(tmp_path: Path) -> tuple[Path, Path, str]:
-    """Create a minimal git repo and shard runner tmp dir for `_assert_shard_verdict_durability`."""
-    repo = tmp_path / "durability-repo"
-    rtmp = tmp_path / "durability-tmp"
-    rtmp.mkdir()
+    """Create a minimal git repo and shard runner tmp dir for `_assert_shard_verdict_durability`.
+    Nested under `task-291` so outer shard paths sharing a `task-2` prefix never confuse worktree matching."""
+    outer = tmp_path / "task-291"
+    repo = outer / "durability-repo"
+    rtmp = outer / "durability-tmp"
+    rtmp.mkdir(parents=True)
     shard_json = rtmp / "shard-out/shard-0.json"
     task1_tar = rtmp / "shard-out/shard-0-task-1-artifacts.tar.gz"
     laid(repo, {
@@ -189,13 +191,14 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
     repo, rtmp, sha = _make_durability_repo(tmp_path)
 
     real_run = shard_mod.subprocess.run
+    failed_worktree = str(rtmp / "task-2" / "dew")
 
     def fail_task2_worktree(cmd, *args, **kwargs):
         if (
             isinstance(cmd, list)
             and "worktree" in cmd
             and "add" in cmd
-            and any("task-2" in str(c) for c in cmd)
+            and failed_worktree in map(str, cmd)
         ):
             raise subprocess.CalledProcessError(128, cmd, stderr="simulated worktree add failure")
         return real_run(cmd, *args, **kwargs)
