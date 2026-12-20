@@ -383,6 +383,20 @@ def _assert_cold_setup_and_census_cuts(ci, tmp_path) -> None:
         if e["python"] == "3.14" and e["tests"] == "tests/test_setup_cold.py"
     ]
     assert len(whole_cold) == 2 and all(weight == 645.0 for _, weight in whole_cold)
+    # When timings holds BOTH a warm whole-file `files` timing (150 s vs 120 s warm tests -> 30 s setup)
+    # and historical cold split rows, `files` wins in `ci.weights` so its own warm basis (not cold_rows)
+    # applies: 640 + 30 = 670 s > 650 s target must split instead of being kept whole at 640 s.
+    warm_file_with_cold_split = [
+        (e["split"], e["weight"])
+        for e in ci.plan(650.0, {
+            "files": {"3.12:tests/test_setup_cold.py": 150.0},
+            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
+            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
+        })
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(warm_file_with_cold_split) == 3
+    assert all(weight <= ci.session.WALL_CAP for _, weight in warm_file_with_cold_split)
 
 
 def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(ci, tmp_path):
