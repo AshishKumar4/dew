@@ -238,6 +238,25 @@ def _normalized_row(row: _CalibrationRow) -> _CalibrationRow:
     return sku, row[1], row[2], row[3], row[4]
 
 
+@dataclasses.dataclass(frozen=True)
+class _CellPolicy:
+    """Per-sweep calibration policy for one `(sku, family)` cell, resolved once before scoring candidates."""
+
+    local_gbdt: cost.ResidualCalibrator | None
+    local_bounds: tuple[tuple[float, ...], tuple[float, ...]] | None
+    fallback: tuple[cost.ResidualCalibrator, bool] | None
+
+    def resolve(self, features: tuple[float, ...] | None) -> tuple[cost.ResidualCalibrator, bool] | None:
+        """Select `(calibrator, use_features)` for candidate `features` in O(dim)."""
+        if self.local_gbdt is not None and self.local_bounds is not None and features is not None:
+            lo, hi = self.local_bounds
+            if len(features) == len(lo) and all(
+                a <= x <= b for a, x, b in zip(lo, features, hi, strict=True)
+            ):
+                return self.local_gbdt, True
+        return self.fallback
+
+
 class _Calibration:
     """A GPU model's calibration of Dew's prices over a process's tuning runs: seeded by Dew's shipped
     pre-calibrated Layer 2 GBDT `baseline` (`facts.default_calibrator`, omitted when tokamax's cache is
@@ -248,43 +267,11 @@ class _Calibration:
         self.rows = [_normalized_row(row) for row in rows]
         self.baseline = baseline
         self._fitted: cost.ResidualCalibrator | None = None
-        self._support: dict[tuple[str, str], tuple[int, tuple[float, ...], tuple[float, ...]] | None] = {}
+        self._policies: dict[tuple[str, str], _CellPolicy] = {}
 
     def counted(self, family: str) -> int:
         """The configs of `family` measured locally beside their prices."""
         return sum(row[1] == family for row in self.rows)
-
-    def _local_support(
-        self, sku: str, family: str
-    ) -> tuple[int, tuple[float, ...], tuple[float, ...]] | None:
-        """`(distinct_count, min_features, max_features)` of locally measured feature vectors for
-        `(sku, family)`, or `None` when none exist."""
-        key = (sku, family)
-        if key not in self._support:
-            vectors = [
-                tuple(row[4])
-                for row in self.rows
-                if row[0] == sku and row[1] == family and len(row) == 5 and row[4] is not None
-            ]
-            if not vectors:
-                self._support[key] = None
-            else:
-                width = len(vectors[0])
-                lo = tuple(min(vec[i] for vec in vectors) for i in range(width))
-                hi = tuple(max(vec[i] for vec in vectors) for i in range(width))
-                self._support[key] = (len(set(vectors)), lo, hi)
-        return self._support[key]
-
-    def _within_local_support(
-        self, sku: str, family: str, features: tuple[float, ...] | None, *, min_distinct: int
-    ) -> bool:
-        """Whether `(sku, family)` has at least `min_distinct` distinct local feature vectors and
-        `features` lies within their coordinate bounding box (preventing local tree extrapolation)."""
-        support = self._local_support(sku, family)
-        if support is None or support[0] < min_distinct or features is None:
-            return False
-        _, lo, hi = support
-        return len(features) == len(lo) and all(a <= x <= b for a, x, b in zip(lo, features, hi, strict=True))
 
     def fitted(self) -> cost.ResidualCalibrator:
         """The calibration of its local rows; `baseline` or pure physics where none is measured locally."""
@@ -299,41 +286,60 @@ class _Calibration:
                 self._fitted = cost.ResidualCalibrator.pure_physics()
         return self._fitted
 
-    def calibrator_for(
-        self, sku: str, family: str, *, features: tuple[float, ...] | None = None
-    ) -> tuple[cost.ResidualCalibrator, bool] | None:
-        """`(calibrator, use_features)` for `(sku, family)` at candidate `features`: uses local Layer 2
-        only once local fitting activates Layer 2 with real splits, distinct local feature coverage meets
-        threshold (`shipped_count` on pre-calibrated cells, else `CALIBRATED`), and `features` lies within
-        local feature support; retains shipped Layer 2 outside local support, and falls back to local
-        Layer 1 (`use_features=False`) on unshipped cells when local feature support is insufficient."""
+    def _policy_for(self, sku: str, family: str) -> _CellPolicy:
+        """Resolve fitted calibrators, distinct-feature threshold, and local feature bounding box ONCE
+        per `(sku, family)` until `measured()` adds new rows."""
+        key = (sku, family)
+        if (cached := self._policies.get(key)) is not None:
+            return cached
         local_fitted = self.fitted() if self.counted(family) >= CALIBRATED else None
         shipped_active = self.baseline is not None and self.baseline.gbdt_active_for(sku=sku, family=family)
+        local_gbdt: cost.ResidualCalibrator | None = None
+        local_bounds: tuple[tuple[float, ...], tuple[float, ...]] | None = None
         if local_fitted is not None and local_fitted.gbdt_active_for(sku=sku, family=family):
             min_distinct = (
-                max(CALIBRATED, self.baseline.feature_cell_counts.get((sku, family), 0))
+                max(CALIBRATED, self.baseline.feature_cell_counts.get(key, 0))
                 if shipped_active and self.baseline is not None
                 else CALIBRATED
             )
-            if self._within_local_support(sku, family, features, min_distinct=min_distinct):
-                return local_fitted, True
+            vectors = [
+                tuple(row[4])
+                for row in self.rows
+                if row[0] == sku and row[1] == family and len(row) == 5 and row[4] is not None
+            ]
+            if len(set(vectors)) >= min_distinct:
+                width = len(vectors[0])
+                local_gbdt = local_fitted
+                local_bounds = (
+                    tuple(min(vec[i] for vec in vectors) for i in range(width)),
+                    tuple(max(vec[i] for vec in vectors) for i in range(width)),
+                )
+        fallback: tuple[cost.ResidualCalibrator, bool] | None = None
         if shipped_active:
             assert self.baseline is not None
-            return self.baseline, True
-        if local_fitted is not None:
-            return local_fitted, False
-        if self.baseline is not None:
-            pair = self.baseline.pair_cells.get((sku, family))
+            fallback = (self.baseline, True)
+        elif local_fitted is not None:
+            fallback = (local_fitted, False)
+        elif self.baseline is not None:
+            pair = self.baseline.pair_cells.get(key)
             if pair is not None and pair[2] >= CALIBRATED:
-                return self.baseline, False
-        return None
+                fallback = (self.baseline, False)
+        policy = _CellPolicy(local_gbdt=local_gbdt, local_bounds=local_bounds, fallback=fallback)
+        self._policies[key] = policy
+        return policy
+
+    def calibrator_for(
+        self, sku: str, family: str, *, features: tuple[float, ...] | None = None
+    ) -> tuple[cost.ResidualCalibrator, bool] | None:
+        """`(calibrator, use_features)` for `(sku, family)` at candidate `features`."""
+        return self._policy_for(sku, family).resolve(features)
 
     def measured(self, rows: Sequence[_CalibrationRow]) -> None:
         """`rows` measured here, the next local fit's."""
         if rows:
             self.rows = [*self.rows, *(_normalized_row(row) for row in rows)]
             self._fitted = None
-            self._support.clear()
+            self._policies.clear()
 
 
 _CALIBRATIONS: dict[tuple[str, bool], _Calibration] = {}
@@ -357,28 +363,39 @@ def _calibration(kind: str) -> _Calibration:
     return held
 
 
-@functools.cache
-def _calibration_code_of(op_type: type[KernelOp]) -> str:
-    """Content digest tying stored calibration timings to both `op_type`'s native lowering code and
-    the analytical quote engine (`emission` + `_rime`), excluding stale observations after kernel
-    implementation changes while leaving stored picks readable."""
+def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
+    """Content digest tying stored calibration timings to `op_type`'s native lowering code, the
+    analytical quote engine (`emission` + `_rime`), the installed JAX/jaxlib/CUDA plugin build and
+    compiler env (`verdict_store.sealed_key`), and GPU assembler builds (`assemblers.named`),
+    excluding stale binary timings while leaving stored picks readable. Returns `None` when the JAX
+    installation has no sealed build identity or a GPU host's assembler cannot be identified."""
     from dew import _code
+    from dew.nn.kernels import verdict_store
+    from dew.nn.kernels.templates import assemblers
 
     roots: list[str] = ["dew.nn.kernels.templates.emission"]
     for base in op_type.__mro__:
         if base.__module__.startswith("dew."):
             roots.append(base.__module__)
             break
-    return _code.code_digest(*roots)
+
+    def stated() -> tuple | None:
+        kinds = ("mosaic_gpu", "triton") if jax.default_backend() == "gpu" else ()
+        if (assembling := assemblers.named(kinds)) is None:
+            return None
+        return _code.code_digest(*roots), assembling
+
+    return verdict_store.sealed_key(stated)
 
 
-def _calibration_code(op: KernelOp) -> str:
+def _calibration_code(op: KernelOp) -> str | None:
     return _calibration_code_of(type(op))
 
 
 def _stored_rows(kind: str) -> list[_CalibrationRow]:
     """Every config the stores of GPUs of `kind` hold measured beside its price (`_benchmarks`'
-    `priced_seconds`) whose native program and quote provenance still match the live op (`_measured_row`)."""
+    `priced_seconds`) whose native program, quote, and compiler build provenance still match the live op
+    (`_measured_row`)."""
     from dew.nn.kernels.pick_store import _stored_picks
 
     return [
@@ -386,6 +403,7 @@ def _stored_rows(kind: str) -> list[_CalibrationRow]:
         for (op, _), picks in _stored_picks(kind).items()
         if isinstance(op, KernelOp)
         for code in (_calibration_code(op),)
+        if code is not None
         for timings in picks.values()
         for _, timing in timings._ran()
         if (row := _measured_row(kind, op.resolved_calibration_family, timing, expected_code=code))
@@ -757,11 +775,14 @@ def _ranked(space: Sequence[Hashable], prices: Mapping[Hashable, _Priced | None]
     unpriced_at = [at for at, config in enumerate(space) if prices.get(config) is None]
     if not space or not priced_at:
         return list(space), len(space)
+    policy = calibration._policy_for(sku, family)
+    if policy.local_gbdt is None and policy.fallback is None:
+        return list(space), len(space)
     estimates = []
     for at in priced_at:
         entry = prices[space[at]]
         assert entry is not None
-        resolved = calibration.calibrator_for(sku, family, features=entry.features)
+        resolved = policy.resolve(entry.features)
         if resolved is None:
             return list(space), len(space)
         fitted, use_features = resolved
@@ -940,10 +961,11 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     cal_code = _calibration_code(op)
     measured = _benchmarks(read, evidence, prices, clocks, calibration_code=cal_code)
     # Each config measured beside its price, this process's calibration's from its next sweep.
-    _calibration(kind).measured([
-        row for timing in measured.values()
-        if (row := _measured_row(kind, family, timing, expected_code=cal_code)) is not None
-    ])
+    if cal_code is not None:
+        _calibration(kind).measured([
+            row for timing in measured.values()
+            if (row := _measured_row(kind, family, timing, expected_code=cal_code)) is not None
+        ])
     return Timings({**timings, **measured})
 
 
