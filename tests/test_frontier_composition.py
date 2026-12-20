@@ -704,7 +704,7 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
     variables = nn.unbox(m_off.init(jax.random.key(19028), tok, train=True))
 
     # Explicit FSDP mesh with `Loop(remat=False) + RematPolicy(offload=...) + Mixture + ROUTER_COLLECTION`.
-    from reference_error import assert_as_exact, dew_path
+    from reference_error import as_given, assert_as_exact, dew_path
 
     fsdp_mesh = MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:2])
     row_sh = NamedSharding(fsdp_mesh, P("fsdp", None))
@@ -747,12 +747,12 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
         return v_d, t_d, c_d
 
     assert_as_exact(
-        _eval_fsdp(m_off),
-        dew_path(_eval_fsdp(m_save)),
+        as_given(_eval_fsdp(m_off)),
+        dew_path(as_given(_eval_fsdp(m_save))),
         _draw_fsdp,
         "composed offloaded loop Explicit FSDP MoE",
         seeds=8,
-        truth_fn=_eval_fsdp(m_f64, wide=True),
+        truth_fn=as_given(_eval_fsdp(m_f64, wide=True)),
     )
 
     _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot)
