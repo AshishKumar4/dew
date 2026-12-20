@@ -542,7 +542,7 @@ _BIAS_ADDED = Requirement[GatedCase](
 """Both fused forms add each projection's bias in an epilogue (`_bias_epilogues`)."""
 
 
-def separate_activation(activation: str) -> bool:
+def separate_activation(activation: activations.GatedActivation) -> bool:
     """A named activation dispatch owns its call, including its pullback."""
     return activation == "swiglu" and forced(Choice.SWIGLU) is not None
 

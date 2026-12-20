@@ -7,6 +7,7 @@ launch takes any of its products, else XLA's own program."""
 import collections
 import contextlib
 import contextvars
+import enum
 import functools
 import itertools
 import math
@@ -1669,18 +1670,13 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     split, gathered, rows = placement
     matrix = jax.ShapeDtypeStruct((lhs.shape[-1], sum(each.shape[1] for each in matrices)), matrices[0].dtype)
     product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-    taken, routes = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
-    # A direct dot winning on the device's local rows still needs their
-    # placement. Replanning its global shape can change the selected product
-    # and strand that launch outside the map that would gather its matrix.
-    local_dot = any(r.choice == generation.Choice.GROUPED_MATMUL and r.forced is None
-                    and r.kernel == r.preferred == 'xla' for r in routes)
+    decision, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
     # In a tied layer, a matrix the layout places apart, whose gather's transpose the boundary defers; a
     # replicated one has none to defer and stays the partitioner's (row 15908).
     mesh = jax.sharding.get_abstract_mesh()
     apart = _cache.TIED_AT_LAYER.value and any(spread_apart(spec, mesh, matrices[index - 1])
                                                for index, spec in gathered.items())
-    return (split, gathered) if taken or local_dot or apart else None
+    return (split, gathered) if decision is not _Placement.PARTITIONED or apart else None
 
 
 def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) -> tuple[jax.Array, ...]:
@@ -1930,17 +1926,23 @@ def launches(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype
     automatic mesh axis splits them): a product formed later in the call (a fused MLP's down product,
     `dew.nn.gated_mlp`)."""
     product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-    taken, found = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole)
+    placement, found = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole)
     generation.reported(found)
-    return taken
+    return placement is _Placement.LAUNCH
 
 
-_DECISIONS: collections.OrderedDict[Hashable, Held[tuple[bool, tuple[generation.Route, ...]]]] = (
-    collections.OrderedDict())
+class _Placement(enum.Enum):
+    LAUNCH = enum.auto()
+    LOCAL_DOT = enum.auto()
+    PARTITIONED = enum.auto()
+
+
+type _Decision = tuple[_Placement, tuple[generation.Route, ...]]
+_DECISIONS: collections.OrderedDict[Hashable, Held[_Decision]] = collections.OrderedDict()
 
 
 def _decided(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype: jnp.dtype, product,
-             whole: bool) -> tuple[bool, tuple[generation.Route, ...]]:
+             whole: bool) -> _Decision:
     """`launched`'s decision and the routes it found, held as every held kernel decision is
     (`_cache.holding`, `fusion.DECISIONS_HELD` of them, as the algebra's): by the operands' shapes
     and dtypes, the product and whether each is seen whole, in the context a kernel is chosen in
@@ -1950,17 +1952,17 @@ def _decided(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype
     `launched` reporting them at every call."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
 
-    def made() -> tuple[bool, tuple[generation.Route, ...]]:
+    def made() -> _Decision:
         with generation.probing() as found:
-            taken = _launched_once(rows, matrix, out_dtype, product, whole)
-        return taken, tuple(found)
+            placement = _launched_once(rows, matrix, out_dtype, product, whole)
+        return placement, tuple(found)
 
     key = (rows, matrix, out_dtype, product, whole, choice_context())
     return _cache.holding(_DECISIONS, key, made, DECISIONS_HELD)
 
 
 def _launched_once(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out_dtype, product,
-                   whole: bool) -> bool:
+                   whole: bool) -> _Placement:
     """`launched`'s decision, its routes reported."""
     from dew.nn.kernels import grouped_matmul
 
@@ -1977,9 +1979,15 @@ def _launched_once(rows: jax.ShapeDtypeStruct, matrix: jax.ShapeDtypeStruct, out
              grouped_matmul.tgmm_call(rows, abstract((rows.shape[0], width)), sizes, out_dtype=matrix.dtype,
                                       interpret=False, promoted=product.promoted, dense=dense))
     cases = [grouped_matmul.grouped_case(*call, product=product, whole=whole) for call in calls]
-    if any(selection.selected(grouped_matmul.GROUPED, case).name != 'xla' for case in cases):
-        return True
+    forward = selection.decided(grouped_matmul.GROUPED, cases[0])
+    if forward.kernel != grouped_matmul.XLA.name or any(
+            selection.selected(grouped_matmul.GROUPED, case) is not grouped_matmul.XLA for case in cases[1:]):
+        return _Placement.LAUNCH
     # No launch takes any of them: the product is XLA's dot, its forward reported here; its gradients are
     # XLA's own where a reverse pass runs (a decode's trace derives no plan for one it never takes).
-    selection.select(grouped_matmul.GROUPED, cases[0])
-    return False
+    generation.published(forward)
+    # Replanning a winning local dot at the global row count can select a
+    # different product outside the map that gathers its matrix.
+    if forward.forced is None and forward.preferred == grouped_matmul.XLA.name and not generation.draws():
+        return _Placement.LOCAL_DOT
+    return _Placement.PARTITIONED
