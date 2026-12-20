@@ -327,29 +327,53 @@ def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluatio
     assert failures == [1.0] and 2 in scored and 4 in scored, (failures, scored)
 
 
-@pytest.mark.parametrize("cadence", ["persistent", "local", "local, at the run's last step"])
+@pytest.mark.parametrize("cadence", [
+    "persistent",
+    "local",
+    "local, at the run's last step",
+    "local, before cooldown",
+    "persistent, before cooldown",
+])
 def test_a_checkpoint_due_where_a_failed_validation_warm_ends_the_run_lands_first(tmp_path, cadence):
     """A run whose validation warm beside training fails, the failure ending it (`evaluation_faults="raise"`)
     where it next waits for its evaluations, at a step whose checkpoint falls due there, on its persistent
-    cadence or its local one alone, midway or at its last step, its final save not asked for: the step's
-    checkpoint lands before the failure ends the run, which loses none of its training, a local cadence's
-    copy kept local (row 17617: the wait for the warm raised before the step's save; its reviews: a local
-    cadence's was lost, and at the run's end, row 17773)."""
-    tiers = {"local_directory": str(tmp_path / "local"), "local_every": 2} if cadence != "persistent" else {}
+    cadence or its local one alone, midway, before a cooldown branch, or at its last step, its final save not
+    asked for: the step's checkpoint lands before the failure ends the run, which loses none of its training,
+    a local cadence's copy kept local (rows 17617, 17773, 17837)."""
+    from dew.training import Cooldowns
+
+    is_local = cadence.startswith("local")
+    cooldown = cadence.endswith("cooldown")
+    tiers = {"local_directory": str(tmp_path / "local"), "local_every": 2} if is_local else {}
     checkpoints = Checkpoints(str(tmp_path / "run"), **tiers)
-    trainer = Trainer(FailingWarm(), optax.sgd(0.1), key=jax.random.key(0), checkpoints=checkpoints,
+    optimizer = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1) if cooldown else optax.sgd(0.1)
+    trainer = Trainer(FailingWarm(), optimizer, key=jax.random.key(0), checkpoints=checkpoints,
                       advanced=dataclasses.replace(LOOSE, evaluation_faults="raise"))
-    persistent = {"checkpoint_every": 2} if cadence == "persistent" else {}
+    persistent = {} if is_local else {"checkpoint_every": 2}
     # The last step a stream of two batches ends on, its evaluation then the final one.
     last = cadence.endswith("step")
     train, ending = (val_batches(2), {"checkpoint_final": False}) if last else (Counting, {})
+    extra = {"cooldowns": Cooldowns(at=(2,), length=2)} if cooldown else {}
     with pytest.raises(RuntimeError):
-        trainer.fit(dataset(train=train, val=val_batches(3)), steps=6, log_every=1, eval_every=2, **ending,
-                    **persistent)
+        trainer.fit(dataset(train=train, val=val_batches(3)), steps=6, log_every=1,
+                    eval_every=4 if cooldown else 2, **ending, **persistent, **extra)
     local = [] if not tiers else sorted(int(held.name) for held in Path(checkpoints.local_path).iterdir()
                                         if held.name.isdigit())
     landed = (list(Checkpoints(str(tmp_path / "run")).committed()), local)
-    assert landed == (([2], []) if cadence == "persistent" else ([], [2])), landed
+    assert landed == (([], [2]) if is_local else ([2], [])), landed
+    if cooldown:
+        # Resuming from the landed step-2 checkpoint must run the pending step-2 cooldown branch first.
+        tracker = RecordingTracker()
+        resumed = Trainer(Regression(), optimizer, key=jax.random.key(0),
+                          checkpoints=Checkpoints(str(tmp_path / "run"), **tiers), tracker=tracker,
+                          advanced=LOOSE).fit(
+            dataset(train=Counting, val=val_batches(3)), steps=6, log_every=1, eval_every=4,
+            **persistent, **extra)
+        assert int(resumed.step) == 6
+        cooled = [step for step, scalars in tracker.scalars
+                  if any(name.startswith("cooldown/") for name in scalars)]
+        assert cooled == [2], tracker.scalars
+        assert Checkpoints(str(tmp_path / "run")).cooldown(2) is None
 
 
 def test_a_local_copy_before_a_live_compile_is_one_save_with_the_steps_persistent_one(tmp_path):

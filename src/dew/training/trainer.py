@@ -2091,21 +2091,24 @@ class Trainer(Generic[Loss, Effects]):
         paused = not ending and pausing
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
-        if not ending and (evaluation_due or scored):
-            evaluation_due, state = self._midway(plan, run, interval, state, shardings, position, due,
-                                                 evaluation_due=evaluation_due, scored=scored, saving=saving,
-                                                 paused=paused)
-        evaluated = run.evaluation
-        scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
-        # A preemption inside the branch resumes this step to run it again (`Checkpoints.cooling`); at the
-        # run's last step, after its final save (`_wind_down`). Points due together are one branch.
+        # A preemption or evaluation failure before the branch completes resumes this step to run it first
+        # (`Checkpoints.cooling`); at the run's last step, after its final save (`_wind_down`). Points due
+        # together are one branch.
         crossed = run.committed_examples(interval, plan.example_points, state,
                                          (self._shape.split or 1) * self.accumulation)
-        due = next((b for b in plan.branches if b.due(current, {**counts, "examples": crossed})), None)
-        branch = None if due is None else due.pending(current, self.accumulation)
-        if ending and branch is not None and checkpoints is not None:
-            # Kept before the step's final save makes the run look complete (`Checkpoints.cooldown`).
+        branch_due = next((b for b in plan.branches if b.due(current, {**counts, "examples": crossed})), None)
+        branch = None if branch_due is None else branch_due.pending(current, self.accumulation)
+        if branch is not None and checkpoints is not None:
+            # Kept before any due save, midway evaluation, or cooldown wait makes the step look complete
+            # without its pending branch (`Checkpoints.cooldown`; row 17837).
             checkpoints.cooling(branch)
+        if not ending and (evaluation_due or scored or branch is not None):
+            self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
+        if not ending and (evaluation_due or scored):
+            evaluation_due, state = self._midway(plan, run, interval, state, shardings, position, due,
+                                                 evaluation_due=evaluation_due, scored=scored, paused=paused)
+        evaluated = run.evaluation
+        scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         if ending:
             run.cooling, branch = branch, None
         with contextlib.nullcontext() if branch is None else run.outside_window():
@@ -2170,19 +2173,18 @@ class Trainer(Generic[Loss, Effects]):
 
     def _midway(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                 shardings: Placement[TrainState], position, due: Sequence[str], *, evaluation_due: bool,
-                scored: bool, saving: bool, paused: bool) -> tuple[bool, TrainState]:
+                scored: bool, paused: bool) -> tuple[bool, TrainState]:
         """The step's midway evaluation, of the suites `due` and those its save's scores read (`scored`),
-        after the save that lands before it where one falls (`saving`): whether it scored a due evaluation
-        (`evaluation_due`), and the state back. An evaluation of suites whose programs no warm or earlier
-        evaluation compiled at this rung compiles them on the live path, beside the step's buffers and the
-        communicators' outside XLA's pool, where no warm beside training could (`_warmed`; row 17535: an 8 x
-        B300 run's first one ran out of memory with no checkpoint behind it): the step saved whole and landed
-        first, else not run."""
+        after any due saves have landed at the shared step boundary (`_landed_first`): whether it scored a
+        due evaluation (`evaluation_due`), and the state back. An evaluation of suites whose programs no warm
+        or earlier evaluation compiled at this rung compiles them on the live path, beside the step's buffers
+        and the communicators' outside XLA's pool, where no warm beside training could (`_warmed`; row 17535:
+        an 8 x B300 run's first one ran out of memory with no checkpoint behind it): the step saved whole and
+        landed first, else not run."""
         checkpoints, current = self.checkpoints, run.current
         ranked = plan.saved_suites(paused=paused) if scored else ()
         names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
         rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
-        self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
         run.wait_for_evaluation(interval)
         if checkpoints is not None and not run.scores_compiled(rung, suites):
             # Its save landed before the evaluation scoring it, which then loses no training if it fails: the
@@ -2207,10 +2209,9 @@ class Trainer(Generic[Loss, Effects]):
 
     def _landed_first(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position, *,
                       due: bool, full: bool) -> None:
-        """The saves due at a step before it scores its validation, landed before anything there that may
-        fail, the wait for a warm beside training raising its failure among them (`evaluation_faults="raise"`,
-        row 17617), midway and at the run's end alike (row 17773): a persistent one where `due`, whole where
-        `full`, and a local cadence's, kept local (`_saves`)."""
+        """The saves due at a step, landed before either midway evaluation, a cooldown branch, or final
+        evaluation can join warmup or fail (`evaluation_faults="raise"`, rows 17617, 17773, 17837): a
+        persistent one where `due`, whole where `full`, and a local cadence's, kept local (`_saves`)."""
         if self.checkpoints is not None and (due or run.local_due):
             self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=full)
             self.checkpoints.wait()
