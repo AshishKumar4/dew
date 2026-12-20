@@ -44,10 +44,9 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None = None, ragged: bool = False,
             units: tuple[int, int, int] = (1, 1, 1), dense: bool = False,
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
-            operands: Callable | None = None, walked_rows: int | None = None,
+            step: Callable | None = None, walked_rows: int | None = None,
             walk: Callable | None = None, narrower: bool = False,
             turns_walk: Callable | None = None, gathered: Gathered | None = None,
-            gathered_dtypes: tuple = ((), ()),
             fits: Callable[[int, int], bool] | None = None, placed: dict | None = None) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
@@ -64,11 +63,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     planner sizes (`resources.plan`: its allocations a stage, its registers within a consumer's) on `target`;
     `outputs`, the dtypes its tiles store, where the derivation states their staging (`_ring_staged`);
     `hooked`, whether a column-local epilogue's hook computes them, its tile read out a chunk at a time
-    (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `operands(tile)`, the
-    launch's operands' bytes and decoded forms its tiles are priced by (`_step_seconds`), else `dtype`'s;
-    `gathered_dtypes`, each operand's gathered streams' element dtypes (the left's, the right's, one a
-    stream its rings fill; none where ungathered), a unit of each step its tiles are priced by
-    (`pricing.step_seconds`');
+    (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `step(tile)`, the
+    launch's price of a step including its scales, gathers and decodes, else a plain step at `dtype`;
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
     `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
     at staged widths too where the launch stages them whole (`narrower`, `_derived_columns`); `turns_walk`,
@@ -76,7 +72,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     or block-scaled call's, `_fewer_turns`); `fits(rows, columns)`, where given, the tile shapes it takes (a
     smaller tile filling a wave's, `grouped_mosaic._filling`), read on a tile's shape alone; `placed`, the
     rows of tiles it placed (`_held_row`), which a caller holds across its derivations of one call that
-    answer `candidate`, `launch_of`, `operands` and `walk` alike, so each derivation, however its `fits`
+    answer `candidate`, `launch_of`, `step` and `walk` alike, so each derivation, however its `fits`
     bounds it, places each row once (a cold hybrid step's derivations placed 43,052 rows, 16.9 s of its
     trace, where each placed once a call: 5,407, 8.8 s).
 
@@ -140,9 +136,9 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     on = functools.partial(_derived_on, rows=rows, depth=depth, width=width, dtype=dtype,
                            multiprocessors=multiprocessors, target=target, candidate=candidate,
                            launch_of=launch_of, grouped=grouped, depths=depths, ragged=ragged, units=units,
-                           dense=dense, programs=programs, outputs=outputs, hooked=hooked, operands=operands,
+                           dense=dense, programs=programs, outputs=outputs, hooked=hooked, step=step,
                            walked_rows=walked_rows, walk=walk, narrower=narrower, gathered=gathered,
-                           gathered_dtypes=gathered_dtypes, fits=fits,
+                           fits=fits,
                            placed={} if placed is None else placed)
     held = on(layouts)
     turned = None if held is not None and _widest(held, layouts[0]) else _turned(layouts)
@@ -156,8 +152,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
 def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, multiprocessors: int,
                 target, candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None, ragged: bool,
                 units: tuple[int, int, int], dense: bool, programs: int | None, outputs: tuple, hooked: bool,
-                operands: Callable | None, walked_rows: int | None, walk: Callable | None,
-                narrower: bool, gathered: Gathered | None, gathered_dtypes: tuple,
+                step: Callable | None, walked_rows: int | None, walk: Callable | None,
+                narrower: bool, gathered: Gathered | None,
                 fits: Callable[[int, int], bool] | None, placed: dict, halved: bool = False) -> Tiles | None:
     """Dew: `derived`'s tile on `layouts` at their accumulator turns, at the widths below the widest
     swizzle's where `halved` (`_derived_columns`)."""
@@ -172,15 +168,14 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
 
     padded = grouped and not dense
-    # Every cost of its tiles reads one step's price (`_step_seconds`).
-    step = functools.partial(_step_seconds, target=target, dtype=dtype, operands=operands,
-                             gathered_dtypes=gathered_dtypes, gathered_steps=gathered is Gathered.STEPS)
+    if step is None:
+        step = functools.partial(pricing.step_seconds, target=target, issued=dtype,
+                                 itemsizes=(jnp.dtype(dtype).itemsize,) * 2)
     price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
         _tile_cost, family=family, rows=rows, width=width, padded=padded, step=step, walk=ranked))
     # What a row of its tiles reads besides the callables its caller answers alike (`derived`'s `placed`).
     facts = (layouts, rows, depth, width, dtype, multiprocessors, target, grouped, depths, ragged, units,
-             dense, outputs, hooked, walked_rows, narrower, gathered, gathered_dtypes, walk is None,
-             operands is None)
+             dense, outputs, hooked, walked_rows, narrower, gathered, walk is None)
 
     def tiled(consumers: int, programs: int, sharing: int, layouts: tuple) -> tuple[Tiles | None, bool]:
         """The tile `consumers` take at `programs` a multiprocessor on `layouts`, `sharing` of them splitting
@@ -387,19 +382,6 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
         columns = sorted({*columns, *(block_n for block_n in range(widest - widest % narrower, 0, -narrower)
                                       if width % block_n == 0)}, reverse=True)
     return [block_n for block_n in columns if block_n % unit_of_call == 0]
-
-
-def _step_seconds(tile: Tiles, *, target, dtype, operands: Callable | None,
-                  gathered_dtypes: tuple, gathered_steps: bool) -> float | None:
-    """One step of `tile` on `target` (`pricing.step_seconds`), the one step price every cost of a
-    derivation's tiles reads (`_tile_cost`, `_padded_side`): its operands' bytes and decoded forms
-    `operands(tile)`'s where given (`grouped_matmul.MosaicGmm._operand_bytes`: a packed or converted
-    matrix's, row 5387), else `dtype`'s, its gathered operands' fills of `gathered_dtypes`; None where
-    `target` states no tensor rate."""
-    itemsize = jnp.dtype(dtype).itemsize
-    itemsizes, decoded = ((itemsize, itemsize), (None, None)) if operands is None else operands(tile)
-    return pricing.step_seconds(tile, target, itemsizes, decoded, issued=dtype,
-                                gathered_dtypes=gathered_dtypes, gathered_steps=gathered_steps)
 
 
 def _tile_cost(tile: Tiles, *, family: mosaic.Family, rows: int, width: int, padded: bool, step: Callable,

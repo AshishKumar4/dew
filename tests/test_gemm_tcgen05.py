@@ -339,6 +339,10 @@ def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
         assert op.legal(arguments, config, generation.gpu_target()), config
         # Its matrix's scales two tiles of rows a step: a step a slot, one tcgen05.cp a step (row 16429).
         assert family.scale_spans.b_scales == 1, (config, family.scale_spans)
+        walk = op._priced(arguments, config, generation.gpu_target())
+        assert walk is not None
+        entries = sum(shape.size for shape in shapes)
+        assert walk.operand_bytes == entries + entries // 32
 
 
 def test_an_mxfp8_projection_on_a_b200_derives_the_pairs_256_column_tile_at_one_turn():
@@ -426,6 +430,10 @@ def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_st
         assert isinstance(config, tiling.Tiles), config
         assert 1 < config.scale_span <= steps and (groups > 1 or steps % config.scale_span == 0), config
         assert op.legal(arguments, config, generation.gpu_target()), config
+        walk = op._priced(arguments, config, generation.gpu_target())
+        assert walk is not None
+        entries = rows * (depth + width)
+        assert walk.operand_bytes == entries + entries // 32
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])

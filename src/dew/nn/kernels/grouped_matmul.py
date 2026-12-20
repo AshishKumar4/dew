@@ -205,11 +205,11 @@ FP32_MEASURED = _Need('fp32', lambda case: not (
 """Keeps the launches off the fp32 product of one group of the generations that measured it behind XLA's
 (`FP32_ALONE`), which XLA's takes."""
 
-def _side_free_tgmm(case: GroupedCase):
-    """`(op, ba, target, memory_rate)` when `case` is an eligible side-free, prologue-free dense
-    `MosaicTgmm` kernel gradient on a GPU with memory/SM rates; None otherwise."""
-    if (case.kind.made is not Made.KERNEL_GRADIENT or not case.kind.dense or case.kind.fp8
-            or case.kind.promoted or case.kind.gathered or case.paired):
+def _side_free_dense(case: GroupedCase):
+    """A single dense projection or one of its gradients on local operands."""
+    if (not case.whole or not case.kind.dense or case.kind.fp8 or case.kind.scattered
+            or case.kind.promoted or case.kind.gathered or case.paired
+            or case.kind.made is Made.EXACT_KERNEL_GRADIENT):
         return None
     target = case.call.target
     if targets.tpu(target) or not target.memory_rate or not target.multiprocessors:
@@ -218,11 +218,11 @@ def _side_free_tgmm(case: GroupedCase):
     if bound is None:
         return None
     op, ba = bound
-    if not isinstance(op, MosaicTgmm):
+    if not isinstance(op, (MosaicTgmm, MosaicGmm)) or op._scaled:
         return None
     hooks = ba.arguments['hooks']
-    if (hooks.prologue is not None or ba.arguments.get('beside')
-            or ba.arguments.get('epilogue_operands')):
+    if (hooks.prologue is not None or ba.arguments.get('beside') or ba.arguments.get('exact_sums')
+            or ba.arguments.get('epilogue_operands') or (not op.STAGED_ROWS and hooks.epilogue is not None)):
         return None
     return op, ba, target, target.memory_rate
 
@@ -268,11 +268,10 @@ def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, 
     return picked
 
 
-def _tgmm_region(case: GroupedCase, *, checked=None):
-    """A padded memory-bound dense gradient's region and whether XLA fits its temporary bytes, pricing
-    Mosaic's padded walk + alignment pad/slice passes against XLA's unpadded portable dot
-    (`gemm_xla.direct_dtype`) + `gemm_xla.stored_through` epilogue/cast fusion; None when ineligible."""
-    checked = _side_free_tgmm(case) if checked is None else checked
+def _padded_region(case: GroupedCase, *, checked=None):
+    """Price actual padded inputs, stores and slices against the direct dot and
+    its split workspace. All three products use the same logical M, K, N order."""
+    checked = _side_free_dense(case) if checked is None else checked
     if checked is None:
         return None
     op, ba, target, memory_rate = checked
@@ -283,7 +282,7 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     extents, whole = op._whole_extents(ba, families[0])
     # The launch resolves pins and opt-in tuning picks. A quote based on a
     # different, derived tile must not preempt that choice.
-    if whole == extents or op.pinned(ba) is not None or tuning.reads_picks():
+    if whole == extents or op.chosen(ba) is not None:
         return None
     tile = op.eligible_tile(ba, target)
     if tile is None:
@@ -291,11 +290,14 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     # A swapped walk aligns in the exchanged orientation. Read the actual launch's
     # abstract operands, then account for their padding in the caller's order.
     ran, _ = op._ran(ba, tile, target)
-    whole_depth, _, whole_width = op._generated_extents(ran)
+    whole_depth, contraction, whole_width = op._generated_extents(ran)
+    depth, rows, width = case.extents
+    if contraction is None:
+        rows, depth = depth, rows
+    whole_rows = rows if contraction is None else contraction
     if tile.swapped:
         whole_depth, whole_width = whole_width, whole_depth
-    rows, depth, width = case.extents
-    if (whole_depth, whole_width) == (depth, width):
+    if (whole_depth, whole_rows, whole_width) == (depth, rows, width):
         return None
     walk = op._priced(ba, tile, target)
     if walk is None:
@@ -303,28 +305,35 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     from dew.nn.precision import at_least_fp32
 
     from . import fused_gemm, gemm_xla
+    from .templates import copies
     from .templates.gemm import pricing
     from .templates.gemm.hooks import hook_forms
 
-    tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']
-    tok_sz = jnp.dtype(tokens.dtype).itemsize
-    cot_sz = jnp.dtype(cotangent.dtype).itemsize
+    tokens = ba.arguments['tokens']
+    rhs = ba.arguments['cotangent' if op.STAGED_ROWS else 'kernel']
+    tok_sz, cot_sz = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(rhs.dtype).itemsize
     out_dtype = jnp.dtype(ba.arguments['out_dtype'])
     out_sz = out_dtype.itemsize
     epilogue = hooks.epilogue
     wide = at_least_fp32(case.product.compute)
-    direct = not ba.arguments['interpret']
+    lhs_axis = 0 if op.STAGED_ROWS else 1
+    rhs_axis = 0 if op.STAGED_ROWS else 2 if ba.arguments['trans_rhs'] else 1
     dot_dtype = jnp.dtype(
-        gemm_xla.direct_dtype(tokens, 0, cotangent, 0, out_dtype, case.product.precision, wide)
-        if direct and epilogue is None else wide)
+        gemm_xla.direct_dtype(tokens, lhs_axis, rhs, rhs_axis, out_dtype, case.product.precision, wide)
+        if not ba.arguments['interpret'] and epilogue is None else wide)
     dot_bytes = depth * width * dot_dtype.itemsize
     operand_bytes = float(rows * (depth * tok_sz + width * cot_sz))
     dot_hbm_s = (operand_bytes + dot_bytes) / memory_rate
     family = op.launch_family(ba, tile, target)
     step_flops = 2 * tile.block_m * pricing.tile_columns(tile, family) * tile.block_k
     achievable_rate = walk.multiprocessors * step_flops / walk.step_seconds
-    # Only memory-bound unpadded calls qualify; compute-bound shapes stay on Mosaic.
-    if dot_hbm_s < 2 * rows * depth * width / achievable_rate:
+    # Even a compute-bound projection pays for full materialization when the
+    # original row stride is not a legal TMA stride. A bounded final tile
+    # on a whole stride can keep the template's ordinary route.
+    minor = (tokens.shape[-1], rhs.shape[-1], width)
+    unaligned = any(not copies.whole_rows(size, dtype) for size, dtype in zip(
+        minor, (tokens.dtype, rhs.dtype, out_dtype), strict=True))
+    if not unaligned and (not op.STAGED_ROWS or dot_hbm_s < 2 * rows * depth * width / achievable_rate):
         return None
     partial, aligned = _xla_gradient_scratch(rows, depth, width, dot_bytes, walk.multiprocessors)
     if not partial and min(depth, width) == 1:
@@ -332,10 +341,20 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
         # (`gemm_xla.direct_dtype`). Bound the live products between the two.
         partial = rows * dot_bytes
     merged = epilogue is not None or dot_dtype != out_dtype
-    staged = rows * whole_depth * tok_sz if depth != whole_depth else 0
-    staged += rows * whole_width * cot_sz if width != whole_width else 0
-    slice_size = jnp.dtype(jnp.float32).itemsize if tile.splits > 1 else out_sz
-    staged += whole_depth * whole_width * tile.splits * slice_size
+    passes = []
+    staged = 0
+    for original, padded, size in ((rows * depth, whole_rows * whole_depth, tok_sz),
+                                   (rows * width, whole_rows * whole_width, cot_sz)):
+        if original != padded:
+            staged += padded * size
+            passes.append(float((original + padded) * size))
+    original, padded = depth * width, whole_depth * whole_width
+    if tile.splits > 1:
+        staged += padded * tile.splits * jnp.dtype(jnp.float32).itemsize
+    elif original != padded or tile.swapped:
+        staged += padded * out_sz
+        if not tile.swapped:
+            passes.append(float((original + padded) * out_sz))
     xla_walk = None
     if partial:
         # XLA stores fp32 partials and reads them for the reduction. A trailing
@@ -349,28 +368,20 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
         )(jax.ShapeDtypeStruct((depth, width), dot_dtype)).jaxpr
     else:
         consumers = None
-    # The final transpose or reduction trims the result in the same pass. Only
-    # a direct store of a padded matrix needs a separate slice.
-    trim = tile.splits == 1 and not tile.swapped
-    extra_passes = tuple(float(moved) for moved in (
-        rows * (depth + whole_depth) * tok_sz if whole_depth != depth else 0,
-        rows * (width + whole_width) * cot_sz if whole_width != width else 0,
-        (whole_depth * whole_width + depth * width) * out_sz if trim else 0,
-    ) if moved)
     region = fused_gemm.Region(
         rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
         precision=case.product.precision, operand_bytes=operand_bytes, consumers=consumers,
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
-        launches=(walk.seconds(tile.splits), xla_walk), extra_passes=extra_passes)
+        launches=(walk.seconds(tile.splits), xla_walk), extra_passes=tuple(passes))
     temporary = partial + aligned if partial else dot_bytes if merged else 0
     return region, temporary <= staged
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
-    """Compare the selected padded walk with the unpadded dot for memory-bound dense gradients.
+    """Compare the selected padded walk with the unpadded dot for dense projections and gradients.
     Receipts qualify the hardware and arithmetic. The current operands determine the cost. Raw
     hooks are traced only on automatic selection and only at their actual matrix shape."""
-    checked = _side_free_tgmm(case)
+    checked = _side_free_dense(case)
     if checked is None:
         return None
     _, ba, target, _ = checked
@@ -387,7 +398,7 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     stated = given_hook(hooks.epilogue)
     if isinstance(stated, StatedEpilogue) and stated.consumers not in forms:
         return None
-    built = _tgmm_region(case, checked=checked)
+    built = _padded_region(case, checked=checked)
     if built is None:
         return None
     from dew.nn import programs

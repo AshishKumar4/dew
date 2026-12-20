@@ -1048,6 +1048,33 @@ def nvfp4_coded(x: jax.Array, tensor: jax.Array | None = None) -> tuple[jax.Arra
     return codes.reshape(x.shape), scales, tensor
 
 
+def nvfp4_slices(blocks, tensor, slices: tuple[int, ...], *, encode: Callable, restore: Callable):
+    """Encode each requested residual once, sharing the original tensor scale.
+    The two storage layouts supply their code and scale representation. A
+    repeated term reuses its bytes at each requested contraction position."""
+    codes, scales, tensor = encode(blocks, tensor)
+    if not slices:
+        return codes, scales, tensor
+    terms = [(codes, scales)]
+    for _ in range(max(slices)):
+        value = restore(codes, scales)
+        # The decoded block's six significant bits multiply either half
+        # exactly, so contracting a multiply-add cannot change the next code.
+        if blocks.dtype == jnp.float64:
+            blocks = blocks - value * tensor
+        else:
+            word = jax.lax.bitcast_convert_type(tensor, jnp.uint32)
+            shift = jnp.uint32((jnp.finfo(jnp.float32).nmant + 1) // 2)
+            high = jax.lax.bitcast_convert_type((word >> shift) << shift, jnp.float32)
+            blocks = (blocks - value * high) - value * (tensor - high)
+        codes, scales, _ = encode(blocks, tensor)
+        terms.append((codes, scales))
+    if len(slices) == 1:
+        return *terms[slices[0]], tensor
+    codes, scales = zip(*(terms[i] for i in slices), strict=True)
+    return codes, scales, tensor
+
+
 def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, encoded: bool = False,
                  over: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
                  candidate: Callable[[jax.Array], jax.Array] | None = None):

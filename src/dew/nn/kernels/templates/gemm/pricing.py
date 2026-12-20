@@ -449,9 +449,18 @@ class Decoded(NamedTuple):
     work: unit_cost.Work | None = None
 
 
+def scale_streams(tiles: "Tiles", family: mosaic.Family, dtype):
+    """Scale ring spans and bytes per step on one CTA. A pair splits the
+    left rows and replicates the right scales for all its columns."""
+    scale, depth = product_of.block_format(dtype)
+    per_row = tiles.block_k // depth * scale.itemsize
+    return ((family.scale_spans.a_scales, tiles.block_m * per_row),
+            (family.scale_spans.b_scales, tile_columns(tiles, family) * per_row))
+
+
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
                  decoded: tuple = (None, None), *, issued, terms: int = 1,
-                 gathered_dtypes: tuple = ((), ()), gathered_steps: bool = False
+                 gathered_dtypes: tuple = ((), ()), gathered_steps: bool = False, block_scaled: bool = False
                  ) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
@@ -480,6 +489,10 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     columns = tile_columns(tiles, family)
     products = terms * 2 * tiles.block_m * columns * tiles.block_k / tensor
     moved = step_shared_bytes(tiles, family, itemsizes, decoded)
+    if block_scaled:
+        # One shared-memory write from the scale ring, then a tcgen05.cp
+        # read into tensor memory. Only the latter takes place every step.
+        moved += 2 * sum(size for _, size in scale_streams(tiles, family, issued))
     if targets.tpu(target):
         # A TPU core (`multiprocessors == 1`, no inter-SM L2) DMAs each step's operand blocks from HBM into
         # VMEM, moves its fp32 accumulator through VMEM beside the operands, and pays per-step loop overhead.

@@ -163,9 +163,12 @@ def test_a_b200_decode_step_splits_its_keys_as_its_busiest_multiprocessor_stream
     with generation.assumed("sm100"):
         processors = generation.gpu_target().multiprocessors
         work, rows, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
+        with tuning.reading():
+            uncached, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
     (walk,) = work.values()
     assert attention_decode.launch_programs(rows, walk.config) * walk.slices >= processors, walk
     assert walk.slices == 4, walk
+    assert uncached == work
 
 
 @INTERPRETS

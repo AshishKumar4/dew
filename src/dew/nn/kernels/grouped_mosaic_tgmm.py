@@ -17,14 +17,9 @@ from .grouped_mosaic import (
     Extents,
     SpanWalks,
     _beside_widths,
-    _epilogue_sides,
-    _hook_work,
     _Mosaic,
-    _multiprocessors,
     _PaddedArgument,
     _ranged_dims,
-    _rows_bytes,
-    _side_bytes,
     _side_dims,
     _width,
 )
@@ -341,8 +336,7 @@ class MosaicTgmm(_Mosaic):
         side operands' bytes an output element beside it (a momentum's fp32 tile, a column's vectors: read
         whatever hides their latency), and each tile's wait on them, staged whole a share a tile
         (`mosaic_tgmm._side_tiles`), where its family copies them as it finishes (`pricing.side_awaits`)."""
-        from .templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, row_tiles
-        from .templates.gemm.locality import effective_hooks
+        from .templates.gemm import mosaic_tgmm, row_tiles
 
         transpose_seconds = 0.0
         if tile.swapped:
@@ -359,11 +353,7 @@ class MosaicTgmm(_Mosaic):
         tail = self._planned_tail(ba, tile, target)
         ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
-        # The rows' bytes their prologue's side tiles' too (`_rows_bytes`: a parted prologue's ranges).
-        itemsizes = (_rows_bytes(ba), jax.dtypes.itemsize_bits(ba.arguments['cotangent'].dtype) / 8)
-        step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
-                                    terms=mosaic_gpu.formed_terms(self._formed(ba)),
-                                    gathered_dtypes=self._gathered_dtypes(ba), gathered_steps=True)
+        itemsizes, step = self._priced_step(ba, tile, target)
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=True)
         groups = ba.arguments['sizes'].shape[0]
         whole_steps = bool(ba.arguments.get('whole_steps'))
@@ -391,31 +381,9 @@ class MosaicTgmm(_Mosaic):
             clipped = tuple((n * tile.block_k - read) * bounded
                             for n, read in zip(counts, direct, strict=True))
             operands = sum(counts) * tile.block_k * sum(row_bytes) - sum(clipped)
-        part = (tile.share, pricing.tile_columns(tile, family))
-        hooks = effective_hooks(ba)
-        dtype = jnp.dtype(ba.arguments['out_dtype'])
-        columns = mosaic_tgmm.gradient_read_columns(family, tile, dtype, hooks.after())
-        loaded = pricing.read_out_seconds(tile, family, target, read=columns, dtypes=(dtype,))
-        finishing = pricing.finishing_seconds(_hook_work(hooks, 'epilogue', family), groups * depth * width,
-                                              target)
-        awaits = pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
-                                     turns=pricing.walk_turns(tile, family),
-                                     tail=None if tail is None else tail.tail)
-        # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.moved`).
-        read = _side_bytes(ba, groups * depth, width)
-        return walk.priced(operand_bytes=operands, clipped=clipped,
-                           tmem=pricing.read_out_seconds(tile, family, target, read=columns),
-                           partial_tmem=pricing.read_out_seconds(tile, family, target),
-                           held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
-                           transpose_seconds=transpose_seconds,
-                           stored=dtype.itemsize + (0.0 if awaits.moved else read),
-                           copied=read if awaits.moved else 0.0,
-                           itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
-                           bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target),
-                           serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=tail, awaited=awaits, finishing=finishing, loaded=loaded,
-                           partial_load=pricing.read_out_seconds(tile, family, target, dtypes=(jnp.float32,)))
+        return self._finished_walk(ba, tile, walk, target, operands=operands, sizes=itemsizes,
+                                   step=step, held=groups * depth, width=width, tail=tail,
+                                   clipped=clipped, transpose=transpose_seconds)
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a

@@ -85,28 +85,22 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
         else:
             codes, scales, _ = bits.nvfp4_blocks(blocks, 2, scale, encoded=True, over=over, candidate=e4m3)
             pairs = packed(codes.reshape(across, -1))
-        return pairs, jax.lax.bitcast_convert_type(scales, jnp.uint8)
+        return pairs, jax.lax.bitcast_convert_type(scales, jnp.uint8), scale
 
     def coded(values, scale):
-        from dew.nn.kernels.formats import residual_slice
-
         blocks = values.reshape(values.shape[0], -1, NVFP4.depth)
-        first = quantize(blocks, scale)
-        if not slices:
-            return first
-        terms = [first]
-        for _ in range(max(slices)):
-            pairs, scales = terms[-1]
+
+        def restore(pairs, scales):
             shifts = jax.lax.broadcasted_iota(jnp.uint32, (*pairs.shape, 2), 2) * jnp.uint32(4)
             codes = (pairs.astype(jnp.uint32)[..., None] >> shifts) & jnp.uint32(15)
             decoded = bits.decoded(codes.reshape(blocks.shape), bits.E2M1)
-            blocks = residual_slice(blocks, decoded * bits.scales_decoded(scales)[..., None], scale)
-            terms.append(quantize(blocks, scale))
-        return tuple(zip(*terms, strict=True))
+            return decoded * bits.scales_decoded(scales)[..., None]
+
+        return bits.nvfp4_slices(blocks, scale, slices, encode=quantize, restore=restore)[:2]
 
     codes, scales = rows.map_blocks(x, coded, block=NVFP4.depth, name="nvfp4_quantize", transpose=transpose,
                                     interpret=interpret, code_dtype=jnp.uint8, pack=2, tensor=tensor,
-                                    live=live, tile=tile, warps=warps, tiled=tiled, slices=slices)
+                                    live=live, tile=tile, warps=warps, tiled=tiled, copies=len(slices) or 1)
     return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
 
 

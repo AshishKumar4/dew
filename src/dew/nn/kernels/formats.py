@@ -788,17 +788,6 @@ def live_rows(x, live):
     return jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
 
 
-def residual_slice(blocks, decoded, tensor):
-    """Subtract a decoded block scaled by the tensor. Its six significant bits multiply each
-    half of the fp32 scale exactly, so contracting a multiply-add cannot move a residual code."""
-    if blocks.dtype == jnp.float64:
-        return blocks - decoded * tensor
-    word = jax.lax.bitcast_convert_type(tensor, jnp.uint32)
-    shift = jnp.uint32((jnp.finfo(jnp.float32).nmant + 1) // 2)
-    high = jax.lax.bitcast_convert_type((word >> shift) << shift, jnp.float32)
-    return (blocks - decoded * high) - decoded * (tensor - high)
-
-
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class NvFp4Block:
@@ -841,21 +830,21 @@ class NvFp4Block:
                 return cls.packed(codes, _laid(scales, tiled, whole), scale, tiled=tiled)
             blocks, axis = _source_blocks(live_rows(x, live), formats_of.NVFP4.depth, transpose)
             blocks = blocks.astype(at_least_fp32(x.dtype))
-            codes, scales, scale = bits.nvfp4_blocks(blocks, axis, tensor_scale, encoded=True)
+            def encode(values, scale):
+                return bits.nvfp4_blocks(values, axis, scale, encoded=True)
+
+            def restore(codes, scales):
+                return bits.decoded(codes, bits.E2M1) * jnp.expand_dims(scales.astype(blocks.dtype), axis)
+
+            codes, scales, scale = bits.nvfp4_slices(blocks, tensor_scale, slices, encode=encode,
+                                                     restore=restore)
             shape = list(x.shape)
-            if slices:
-                terms = [(codes, scales)]
-                for _ in range(max(slices)):
-                    values = bits.decoded(codes, bits.E2M1)
-                    decoded = values * jnp.expand_dims(scales.astype(blocks.dtype), axis)
-                    blocks = residual_slice(blocks, decoded, scale)
-                    codes, scales, _ = bits.nvfp4_blocks(blocks, axis, scale, encoded=True)
-                    terms.append((codes, scales))
+            if len(slices) > 1:
                 shape[axis - 1] *= len(slices)
-                scale_shape = list(scales.shape)
+                scale_shape = list(scales[0].shape)
                 scale_shape[axis - 1] *= len(slices)
-                codes = jnp.stack([terms[i][0] for i in slices], axis=axis)
-                scales = jnp.stack([terms[i][1] for i in slices], axis=axis).reshape(scale_shape)
+                codes = jnp.stack(codes, axis=axis)
+                scales = jnp.stack(scales, axis=axis).reshape(scale_shape)
             codes = codes.reshape(shape)
             if transpose:
                 codes, scales = codes.swapaxes(-1, -2), scales.swapaxes(-1, -2)

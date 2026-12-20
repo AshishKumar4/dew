@@ -147,11 +147,12 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         if op._family(ba, target) is None:
             return None
         # A config its caller chooses (a pin or opted-in tuning picks) is retiled, never priced over.
-        chosen_by_caller = op.pinned(ba) is not None or tuning.reads_picks()
+        chosen = op.chosen(ba)
+        chosen_by_caller = chosen is not None
         # Certify the one-slice config only where the plan takes it (`single`), avoiding compiling an unused
         # launch when the step splits.
         derived = None if chosen_by_caller else op.remaining(ba)
-        config = (_certified_stream(op, ba, target) if derived is None
+        config = (_certified_stream(op, ba, target, chosen) if derived is None
                   else op.streaming(ba, derived, target))
         if config is None:
             return None
@@ -280,11 +281,16 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
         prices[1, single] = one
     for count in counts:
         sliced_op, sliced_ba = bound(splits=count)
-        derived = sliced_op.derived(sliced_ba, target)
-        if derived is None:
-            continue
+        # A split can have its own measured key even when the single walk missed.
+        if (chosen := sliced_op.chosen(sliced_ba)) is not None:
+            candidates = (sliced_op.streaming(sliced_ba, chosen, target),)
+        else:
+            derived = sliced_op.derived(sliced_ba, target)
+            if derived is None:
+                continue
+            candidates = sliced_op.streamings(sliced_ba, derived, target)
         staged = sliced_ba.arguments["query"].dtype
-        for tile in sliced_op.streamings(sliced_ba, derived, target):
+        for tile in candidates:
             walk = sliced_op.price_config(sliced_ba, tile, target, issued=issued)
             if walk is None:
                 return None
@@ -361,10 +367,11 @@ def _stream_op(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale
         scaled=chosen.scaled, bounded=chosen.bounded, in_key=in_key, interpret=interpret, accurate=accurate)
 
 
-def _certified_stream(op: attention_mosaic.MosaicForward, ba, target: targets.GpuTarget
+def _certified_stream(op: attention_mosaic.MosaicForward, ba, target: targets.GpuTarget, config=None
                       ) -> attention_mosaic.Tiles | None:
     """Certify `op.streaming(ba, config, target)` starting from `op.taken(ba)`, or return None."""
-    config = op.taken(ba)
+    if config is None:
+        config = op.taken(ba)
     if not isinstance(config, attention_mosaic.Tiles):
         return None
     first = op.streaming(ba, config, target)
