@@ -1277,7 +1277,11 @@ if build_arg:
     xla_bridge.register_plugin("tpu", library_path=tpu_so, build=build_arg)
 else:
     xla_client.load_pjrt_plugin_dynamically("tpu", tpu_so)
+# Compile-only CPU hosts load the TPU plugin without attaching a live client in _backends; the stamp
+# must match an attached TPU host reporting platform_version for the same loaded binary.
+compile_only_ident = _builds.tpu_compiler_identity()
 xla_bridge._backends["tpu"] = types.SimpleNamespace(platform_version="PJRT C API\\nlibtpu version 0.1.same")
+assert _builds.tpu_compiler_identity() == compile_only_ident
 jax.default_backend = lambda: "tpu"
 _cache.keeps_picks = lambda: True
 _cache.kernel_picks_path = lambda _kind: picks_path

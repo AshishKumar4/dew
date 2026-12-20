@@ -197,30 +197,27 @@ def _tpu_plugin_loaded() -> bool:
     return bool(callable(checker) and checker("tpu"))
 
 
-def _tpu_registered_build_and_version() -> tuple[str | None, str | None]:
-    """Registered plugin build (`xla_bridge.plugin_build` / `_backend_factories['tpu'].build`) and
-    `platform_version` of JAX's `'tpu'` backend, without initializing a new backend."""
+def _tpu_registered_build() -> str | None:
+    """Registered plugin build (`xla_bridge.plugin_build` / `_backend_factories['tpu'].build`) of
+    JAX's `'tpu'` backend, without initializing a new backend."""
     import importlib
     import importlib.util
 
     if importlib.util.find_spec("jax._src.xla_bridge") is None:
-        return None, None
+        return None
     xla_bridge = importlib.import_module("jax._src.xla_bridge")
     backends = vars(xla_bridge).get("_backends")
     client = backends.get("tpu") if isinstance(backends, dict) else None
-    version = str(client.platform_version) if client is not None and client.platform_version else None
-    build: str | None = None
     plugin_build = vars(xla_bridge).get("plugin_build")
     if client is not None and callable(plugin_build):
         raw = plugin_build(client)
         if raw:
-            build = str(raw)
-    if build is None:
-        factories = vars(xla_bridge).get("_backend_factories")
-        registration = factories.get("tpu") if isinstance(factories, dict) else None
-        if registration is not None and registration.build:
-            build = str(registration.build)
-    return build, version
+            return str(raw)
+    factories = vars(xla_bridge).get("_backend_factories")
+    registration = factories.get("tpu") if isinstance(factories, dict) else None
+    if registration is not None and registration.build:
+        return str(registration.build)
+    return None
 
 
 def gnu_build_id_from_notes(note_payload: bytes, *, align: int = 4) -> str | None:
@@ -353,21 +350,21 @@ def _loaded_tpu_elf_build_id() -> str | None:
 def tpu_compiler_identity() -> str | None:
     """Identity of the TPU compiler library: when JAX has loaded its registered `'tpu'` PJRT plugin,
     combine the fork's registered `plugin_build` and the in-memory ELF build-id of the `'tpu'` PJRT C API
-    binary alongside `platform_version` (never sealing display `platform_version` alone, never reopening
-    `TPU_LIBRARY_PATH`, and never scanning other PJRT providers); before TPU load, hash the configured
-    `TPU_LIBRARY_PATH` or `libtpu` package library. Returns `None` when unsealable."""
+    binary (omitting client-attachment-only `platform_version` so compile-only CPU hosts and attached TPU
+    hosts produce identical stamps for the same library, never reopening `TPU_LIBRARY_PATH`, and never
+    scanning other PJRT providers); before TPU load, hash the configured `TPU_LIBRARY_PATH` or `libtpu`
+    package library. Returns `None` when unsealable."""
     import importlib
     import importlib.util
 
     if _tpu_plugin_loaded():
-        build, version = _tpu_registered_build_and_version()
+        build = _tpu_registered_build()
         elf_id = _loaded_tpu_elf_build_id()
         if not build and not elf_id:
             return None
         parts = [part for part in (
             f"build={build}" if build else None,
             f"elf={elf_id}" if elf_id else None,
-            f"ver={version}" if version else None,
         ) if part is not None]
         return f"tpu-loaded:{'|'.join(parts)}"
     lib_path = os.environ.get("TPU_LIBRARY_PATH")
