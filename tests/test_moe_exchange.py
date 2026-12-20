@@ -463,11 +463,17 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
     cotangent = jnp.asarray(rng.normal(size=(32, 2, 128)), jnp.bfloat16)
     cotangent = cotangent if exchange == "rows" else cotangent[:, 0]
 
-    def project(rows, sizes, ids, banks):
-        with projection_role("experts"):
-            out = projections.recipe_projection(rows, banks, sizes, out_dtype=rows.dtype)
-        assert out is not None, "the recipe takes the experts"
-        return out, ()
+    class _RecipeProject:
+        accepts_mxfp8 = recipe == "mxfp8"
+
+        def __call__(self, rows, sizes, ids, banks):
+            del ids
+            with projection_role("experts"):
+                out = projections.recipe_projection(rows, banks, sizes, out_dtype=x.dtype)
+            assert out is not None, "the recipe takes the experts"
+            return out, ()
+
+    project = _RecipeProject()
 
     def dispatched(x, indices, banks, weights, *, wire):
         common = {"num_experts": 8, "shards": 4, "output_dtype": x.dtype, "capacity": None, "wire": wire}
@@ -479,11 +485,22 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
         # Each array's element type a CPU's exchange moves (`expert_exchange._blocked`'s all-to-all).
         return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
 
+    def row_quantizations(fn, *args) -> int:
+        from dew.nn import derivative_kinds, programs as dew_programs
+
+        jaxpr = jax.make_jaxpr(fn)(*args).jaxpr
+        return sum(
+            1 for eqn in dew_programs.equations(jaxpr)
+            if isinstance(eqn.params.get("kind"), derivative_kinds.Quantized)
+            and eqn.params["kind"].format == "mxfp8" and not eqn.params["kind"].transposed
+        )
+
     placed = jax.sharding.NamedSharding(mesh, P("expert"))
     given = [jax.device_put(value, placed) for value in (indices, weights, cotangent)]
     numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
                         low_precision=LowPrecision(recipe=recipe, roles=("experts",)))
     found = {}
+    quant_counts = {}
     with generation.run_precision(numerics):
         for name, wire, values in (("wired", recipe, x), ("as they are", None, x), ("landed", None, landed)):
             mapped = jax.jit(jax.shard_map(functools.partial(dispatched, wire=wire), mesh=mesh,
@@ -495,11 +512,17 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
 
             out, pulled = jax.vjp(call, *operands)
             found[name] = (call(*operands), out, *pulled(given[2]))
+            if recipe == "mxfp8" and name in ("wired", "as they are"):
+                quant_counts[name] = row_quantizations(call, *operands)
             if wire is not None:
                 assert "ui8" in read_operations(jax.jit(call).lower(*operands), moved), name
                 gradient = jax.jit(jax.grad(lambda *operands: jnp.sum(call(*operands).astype(jnp.float32)),
                                             argnums=(0, 1)))
                 assert "ui8" not in read_operations(gradient.lower(*operands), moved), name
+    if recipe == "mxfp8":
+        # Wired MXFP8 encodes once on send and carries typed codes/scales straight into the first product
+        # without decoding and re-quantizing on landing (row 17855).
+        assert quant_counts["wired"] == quant_counts["as they are"] == 1, quant_counts
     for name in ("as they are", "landed"):
         np.testing.assert_array_equal(np.asarray(found["wired"][0], np.float32),
                                       np.asarray(found[name][0], np.float32), err_msg=name)
@@ -640,6 +663,8 @@ def _check_wired_draws(family: str, model, make_model, placed, placed_params, pr
     assert steady_progs and all("u8" in dtypes for _, dtypes in steady_progs), (family, steady_progs)
     served_tokens = np.stack([t.result().host().tokens[0] for t in tickets])
     np.testing.assert_array_equal(served_tokens, np.asarray(drawn.host().tokens), err_msg=family)
+    if family == "expert_mlp":
+        _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params, prompts)
     if family == "value_experts_fp32_residual":
         with inference_exchanges():
             wired_logits = jax.jit(lambda p, x: model.apply(p, x, decode=False))(placed_params, prompts)
@@ -655,21 +680,11 @@ def _check_wired_draws(family: str, model, make_model, placed, placed_params, pr
         assert plain_progs and all("u8" not in dtypes for _, dtypes in plain_progs), plain_progs
 
 
-def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, prompts, cpu_mesh) -> None:
-    """Verify compiled 4x B300 (`sm103`) HLO for the FP32-residual MoVA model switches its `ragged-all-to-all`
-    from `f32` to `u8` without inflating temp bytes, and that explicit `wire='mxfp8'` with `wire_dtype=None`
-    preserves FP32 row quantization even when `output_dtype=bfloat16`."""
-    import contextlib
-
-    from flax import linen as nn
+def _b300_exchange_specs(placed_params, prompts):
+    """Build 4x B300 (`sm103`) `MeshSpec(expert=4)` and matching abstract parameter/prompt specs."""
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from kernel_compile import compiling_for
 
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.expert_exchange import wire_decoded, wired_rows
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.moe import expert_dispatch, inference_exchanges
-    from dew.telemetry.instrumentation import hlo_instructions
 
     b300 = MeshSpec(expert=4).build(compile_only_gpus("sm103", 4))
 
@@ -679,6 +694,64 @@ def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, pro
 
     param_specs = jax.tree.map(on_b300, placed_params)
     prompt_spec = jax.ShapeDtypeStruct(prompts.shape, prompts.dtype, sharding=NamedSharding(b300, P()))
+    return b300, param_specs, prompt_spec
+
+
+def _check_sm103_mxfp8_wired_carries_codes_without_requant(model, placed_params, prompts) -> None:
+    """Verify compiled 4x B300 (`sm103`) HLO for wired MXFP8 `ExpertMLP` generation moves `u8` rows via
+    `ragged-all-to-all`, carries typed codes/scales straight into the first product without decoding or
+    re-quantizing on landing (same `mx_quantize` launch count as unwired), and has zero spills (row 17855)."""
+    import contextlib
+
+    from flax import linen as nn
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled
+    from dew.nn.moe import inference_exchanges
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    b300, param_specs, prompt_spec = _b300_exchange_specs(placed_params, prompts)
+
+    def compile_wired(*, wired: bool):
+        ctx = inference_exchanges() if wired else contextlib.nullcontext()
+        with compiling_for("sm103", b300), jax.set_mesh(b300), nn.logical_axis_rules(DEFAULT_RULES), ctx:
+            lowered = jax.jit(lambda p, x: model.apply(p, x, decode=False)).trace(
+                param_specs, prompt_spec).lower()
+            exe = lowered.compile()
+        ragged = [inst.element for inst in hlo_instructions(exe).values()
+                  if inst.op == "ragged-all-to-all" and inst.element]
+        quant_calls = sum(1 for call in kernel_calls(lowered, unrun=True)
+                          if call.name.split("__")[0] == "mx_quantize")
+        binaries = assembled.binaries(exe, named=("mx_quantize", "mx_gated_quantize"))
+        return ragged.count("bf16"), ragged.count("u8"), quant_calls, binaries
+
+    plain_bf16, plain_u8, plain_quants, _ = compile_wired(wired=False)
+    wired_bf16, wired_u8, wired_quants, wired_binaries = compile_wired(wired=True)
+    assert plain_u8 == 0 and wired_u8 >= 1 and wired_bf16 < plain_bf16, (
+        plain_bf16, plain_u8, wired_bf16, wired_u8)
+    # Without carrying typed MxFp8 across landing, wired generation runs an extra `mx_quantize` launch after
+    # decoding the landed rows.
+    assert plain_quants >= 1 and wired_quants == plain_quants, (wired_quants, plain_quants)
+    assert not any(b.spills or b.frame for b in wired_binaries), wired_binaries
+
+
+def _check_sm103_fp32_wired_and_explicit_wire_contract(model, placed_params, prompts, cpu_mesh) -> None:
+    """Verify compiled 4x B300 (`sm103`) HLO for the FP32-residual MoVA model switches its `ragged-all-to-all`
+    from `f32` to `u8` without inflating temp bytes, and that explicit `wire='mxfp8'` with `wire_dtype=None`
+    preserves FP32 row quantization even when `output_dtype=bfloat16`."""
+    import contextlib
+
+    from flax import linen as nn
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.expert_exchange import wire_decoded, wired_rows
+    from dew.nn.moe import expert_dispatch, inference_exchanges
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    b300, param_specs, prompt_spec = _b300_exchange_specs(placed_params, prompts)
 
     def compile_ragged(*, wired: bool):
         ctx = inference_exchanges() if wired else contextlib.nullcontext()

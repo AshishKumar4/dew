@@ -24,7 +24,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -79,6 +79,7 @@ from .expert_exchange import (
     exchange_share,
     exchange_updates,
     overflow_rounds,
+    wired_round,
     wired_rows,
 )
 from .expert_routes import (
@@ -897,7 +898,30 @@ def _scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:
     return rows * scales[:, None]
 
 
-def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4 | Layered,
+@runtime_checkable
+class AcceptsMxFp8[Parameters](Protocol):
+    """An expert projection callback that consumes carried `formats.MxFp8` rows directly on non-differentiated
+    wired exchanges instead of decoding back to float and re-quantizing (row 17855)."""
+
+    accepts_mxfp8: ClassVar[bool]
+
+    def __call__(self, tokens: jax.Array | formats.MxFp8, sizes: jax.Array, expert_ids: jax.Array,
+                 parameters: Parameters) -> "Projected": ...
+
+
+def _mx_dtype_ref(x: jax.Array | Gathered | formats.MxFp8) -> jax.Array:
+    if isinstance(x, Gathered):
+        return x.tokens
+    if isinstance(x, formats.MxFp8):
+        return jnp.zeros((), jnp.bfloat16)
+    return x
+
+
+def _plain_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.Array | Gathered:
+    return x.decoded(compute) if isinstance(x, formats.MxFp8) else x
+
+
+def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array | formats.NvFp4 | Layered,
                       group_sizes: jax.Array, dtype: Dtype | None, implementation: str,
                       precision: PrecisionLike, bias: jax.Array | None = None,
                       scatter: jax.Array | Combined | None = None,
@@ -930,22 +954,20 @@ def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4
     """
     stack, layer = (kernel.stack, kernel.layer) if isinstance(kernel, Layered) else (kernel, None)
     packed = isinstance(stack, formats.NvFp4)
-    compute = canonicalize_dtype(x.tokens if isinstance(x, Gathered) else x, _held(stack),
+    compute = canonicalize_dtype(_mx_dtype_ref(x), _held(stack),
                                  *(() if bias is None else (bias,)), dtype=dtype)
-    # The run's low-precision recipe takes the experts' product where their role takes it, the matrices'
-    # values the compute dtype's, rounded where the recipe's quantization reads the master
-    # (`recipe_projection`'s `rounded_to`: no copy of a bank made), so their gradient keeps the master
-    # dtype. A stack's layer is cut only for it: elsewhere the grouped matmul reads the layer in place. A
-    # packed bank is its checkpoint's own codes, frozen, its product the NVFP4 one (`gemm.nvfp4_product`)
-    # under any recipe.
     with projection_role("experts"):
-        recipe = (None if recipe_role() is None or packed else projections.recipe_projection(
-            jnp.asarray(gathered(x), compute), stack if layer is None else stack[layer], group_sizes,
-            out_dtype=compute, bias=None if bias is None else rounded_operand(bias, compute),
-            tensor_scale=tensor_scale, rounded_to=compute))
+        if recipe_role() is not None and not packed:
+            recipe_rows = x if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
+            recipe = projections.recipe_projection(
+                recipe_rows, stack if layer is None else stack[layer], group_sizes,
+                out_dtype=compute, bias=None if bias is None else rounded_operand(bias, compute),
+                tensor_scale=tensor_scale, rounded_to=compute)
+        else:
+            recipe = None
     if recipe is not None:
         return _scattered(recipe, scatter)
-    tokens, rows, prologue = _streamed(x, compute, hooked=not packed)
+    tokens, rows, prologue = _streamed(_plain_rows(x, compute), compute, hooked=not packed)
     with _named(implementation):
         # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
         # layer or biased (`combined.Combined`'s), whose rows are summed after (`_combined_with`).
@@ -992,7 +1014,7 @@ def paired_projections(x: jax.Array | Gathered, first: jax.Array | Layered, seco
     return first_rows, second_rows
 
 
-def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Array | Layered,
+def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Layered, up: jax.Array | Layered,
                   down: jax.Array | Layered, group_sizes: jax.Array, dtype: Dtype | None, implementation: str,
                   precision: PrecisionLike, activation: GatedActivation, limit: float | None,
                   scatter: jax.Array | Combined | None = None,
@@ -1044,7 +1066,8 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
         # whole, else its tokens, the rows it gathers and the prologue scaling them), as its launch reads
         # them.
         tokens, rows, prologue = (paired[:3] if paired is not None else
-                                  (x.tokens, x.rows, {}) if isinstance(x, Gathered) else (x, None, {}))
+                                  (x.tokens, x.rows, {}) if isinstance(x, Gathered) else
+                                  (x.codes, None, {}) if isinstance(x, formats.MxFp8) else (x, None, {}))
         # A combined call's rows land in their own order (`combined.Combined`): no permutation's stores.
         permutation = None if isinstance(scatter, Combined) else scatter
         fused = fuses_grouped(
@@ -1091,7 +1114,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
                      compute)
 
 
-def _apart(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array, compute: Dtype,
+def _apart(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array, compute: Dtype,
            implementation: str, precision: PrecisionLike,
            scales: tuple[jax.Array | None, ...] | None = None) -> tuple[jax.Array, ...]:
     """`expert_projection` of `x` through each of `kernels` on its own, at its delayed-scaling NVFP4 tensor
@@ -1106,7 +1129,7 @@ def _apart(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array, comp
                  for kernel, scale in zip(kernels, scales, strict=True))
 
 
-def _recipe_joined(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array,
+def _recipe_joined(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array,
                    compute: Dtype) -> tuple[jax.Array, ...] | None:
     """`expert_projection`'s recipe product of `x` through every one of `kernels` as one product of their
     columns side by side (`projections.recipe_joined`): the rows gathered, laid in whole blocks and quantized
@@ -1116,13 +1139,14 @@ def _recipe_joined(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Arr
     if recipe_role() is None or (matrices := _recipe_matrices(kernels)) is None:
         return None
     with projection_role("experts"):
-        joined = projections.recipe_joined(jnp.asarray(gathered(x), compute), matrices, group_sizes,
-                                           out_dtype=compute, rounded_to=compute)
+        rows = x if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
+        joined = projections.recipe_joined(rows, matrices, group_sizes, out_dtype=compute,
+                                           rounded_to=compute)
     return None if joined is None else tuple(_computed(each, compute) for each in joined)
 
 
-def _recipe_chain(x: jax.Array | Gathered, kernels: tuple, hook: Callable, group_sizes: jax.Array,
-                  compute: Dtype) -> jax.Array | None:
+def _recipe_chain(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, hook: Callable,
+                  group_sizes: jax.Array, compute: Dtype) -> jax.Array | None:
     """A gated expert MLP's output of `x` through its gate, up and down `kernels` as one chain of the run's
     recipe (`projections.recipe_chain`: the gate and up one product of the rows laid in each group's
     blocks, the hidden activation `hook`'s, quantized in one launch reading both, then the down product),
@@ -1135,9 +1159,9 @@ def _recipe_chain(x: jax.Array | Gathered, kernels: tuple, hook: Callable, group
         return None
     gate, up, down = matrices
     with projection_role("experts"):
-        chained = projections.recipe_chain(jnp.asarray(gathered(x), compute), up, down, hook,
-                                           out_dtype=compute, gate=gate, group_sizes=group_sizes,
-                                           names=chain_names(), rounded_to=compute)
+        rows = x if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
+        chained = projections.recipe_chain(rows, up, down, hook, out_dtype=compute, gate=gate,
+                                           group_sizes=group_sizes, names=chain_names(), rounded_to=compute)
     return None if chained is None else _computed(chained, compute)
 
 
@@ -1181,7 +1205,7 @@ def _computed(output: jax.Array, compute: Dtype) -> jax.Array:
     return output.astype(compute)
 
 
-def _paired(x: jax.Array | Gathered, first: jax.Array | Layered, second: jax.Array | Layered,
+def _paired(x: jax.Array | Gathered | formats.MxFp8, first: jax.Array | Layered, second: jax.Array | Layered,
             dtype: Dtype | None) -> tuple[Dtype, tuple | None]:
     """The compute dtype of a paired product of `first` and `second` over `x` (`paired_projections`: the
     rows' and both matrices' however a matrix is held), and what the product takes: the template's tokens,
@@ -1192,12 +1216,11 @@ def _paired(x: jax.Array | Gathered, first: jax.Array | Layered, second: jax.Arr
     (first_stack, layer), (second_stack, second_layer) = (
         (kernel.stack, kernel.layer) if isinstance(kernel, Layered) else (kernel, None)
         for kernel in (first, second))
-    compute = canonicalize_dtype(x.tokens if isinstance(x, Gathered) else x, _held(first_stack),
-                                 _held(second_stack), dtype=dtype)
+    compute = canonicalize_dtype(_mx_dtype_ref(x), _held(first_stack), _held(second_stack), dtype=dtype)
     if (layer is not second_layer or isinstance(first_stack, formats.NvFp4)
             or isinstance(second_stack, formats.NvFp4) or _recipe_takes_experts(first_stack)):
         return compute, None
-    tokens, rows, prologue = _streamed(x, compute)
+    tokens, rows, prologue = _streamed(_plain_rows(x, compute), compute)
     return compute, (tokens, rows, prologue, first_stack, second_stack, layer)
 
 
@@ -1358,12 +1381,13 @@ largest magnitude among the rows each of its projections holding a delayed-scali
 calls, rounds and devices, and the layer records them (`dense.observed`, row 12721)."""
 
 
-def admitted_amax(x: jax.Array | Gathered, group_sizes: jax.Array, compute: Dtype) -> jax.Array:
+def admitted_amax(x: jax.Array | Gathered | formats.MxFp8, group_sizes: jax.Array,
+                  compute: Dtype) -> jax.Array:
     """The largest magnitude among `x`'s rows a recipe's grouped product quantizes
     (`projections.recipe_projection`): those `group_sizes` admits, the first `sum(group_sizes)` as
     computed in `compute` (a slot capacity dropped, past them, it never quantizes), finite
     (`projections.nvfp4_amax`); its derivative none (row 12721)."""
-    rows = jnp.asarray(gathered(x), compute)
+    rows = x.decoded(compute) if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
     admitted = jnp.arange(rows.shape[0]) < jnp.sum(group_sizes)
     return jax.lax.stop_gradient(projections.nvfp4_amax(jnp.where(admitted[:, None], rows, 0)))
 
@@ -1886,23 +1910,30 @@ def _exchange_shard[Parameters](
         landed = _landed(counts, start, share)
         return landed.sent, landed.received, (landed.groups, landed.grouped)
 
-    def projected(received: jax.Array, parameters, landed: tuple[jax.Array, jax.Array]) -> Projected:
+    def projected(received: jax.Array | formats.MxFp8, parameters,
+                  landed: tuple[jax.Array, jax.Array]) -> Projected:
         # A round's rows projected where they landed, in rows of the projection's own width (a value expert's
         # need not be its input's); the padding past the groups is sent back nowhere.
         groups, grouped = landed
-        computed, observed = project(received, groups, grouped.astype(experts.dtype), parameters)
+        expert_ids = grouped.astype(experts.dtype)
+        if isinstance(received, formats.MxFp8):
+            assert isinstance(project, AcceptsMxFp8)
+            computed, observed = project(received, groups, expert_ids, parameters)
+        else:
+            computed, observed = project(received, groups, expert_ids, parameters)
         return computed.astype(output_dtype), observed
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
                                  slots=slots, landing_rows=shards * share, updates=updates, wire=wire,
-                                 wire_dtype=wire_dtype)
+                                 wire_dtype=wire_dtype,
+                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
 def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array], parameters,
             rounds: jax.Array, *, share: int, most: int, slots: int, landing_rows: int, updates: int | None,
-            wire: str | None, wire_dtype: Dtype | None) -> Projected:
+            wire: str | None, wire_dtype: Dtype | None, wired_mxfp8: bool = False) -> Projected:
     """An exchange's rounds (`_exchange_shard`, `_exchange_combined`), its `slots` rows sent from `routed()`
     (every slot's row, in the order the exchange sends them; under a `wire`, rounded to `wire_dtype` when
     stated before encoding as its recipe's quantization, `Wired`, matching the first projection's compute
@@ -1917,11 +1948,19 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
     (`overflow_rounds`)."""
     leaves, wide, read = _read_wide(parameters)
+
+    def read_projected(rows, leaves, wide, runs):
+        return projected(rows, read(leaves, wide), runs)
+
+    use_mxfp8 = wire == 'mxfp8' and wired_mxfp8
     if most <= share:
         send = routed()
         wired = None if wire is None else wired_rows(
             wire, send if wire_dtype is None else send.astype(wire_dtype))
         sent, received, held_runs = runs_of(0)
+        if wired is not None and use_mxfp8:
+            return wired_round(read_projected, send, wired, leaves, wide, sent, received, held_runs,
+                               landing_rows=landing_rows, slots=slots, updates=updates)
         arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
                              updates=updates, wired=wired)
         rows, observed = projected(arrived, read(leaves, wide), held_runs)
@@ -1929,12 +1968,10 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
                               updates=updates)
         return returned, observed
 
-    def read_projected(rows, leaves, wide, runs):
-        return projected(rows, read(leaves, wide), runs)
-
     return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
                            slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
-                           share=share, updates=updates, wire=wire, wire_dtype=wire_dtype)
+                           share=share, updates=updates, wire=wire, wire_dtype=wire_dtype,
+                           wire_mxfp8=use_mxfp8)
 
 
 def _exchange_combined[Parameters](
@@ -2008,7 +2045,8 @@ def _exchange_combined[Parameters](
         received = Runs(lands[:, me], sizes[:, me], starts[:, me])
         return sent, received, (table, lands, before)
 
-    def projected(rows: jax.Array, parameters, runs: tuple[jax.Array, jax.Array, jax.Array]) -> Projected:
+    def projected(rows: jax.Array | formats.MxFp8, parameters,
+                  runs: tuple[jax.Array, jax.Array, jax.Array]) -> Projected:
         """A round's pairs' slots, their places and weights sent by expert, projected from the rows their
         pairs landed at (`runs_of`), each pair's slots summed in at least fp32 and rounded to the output
         dtype."""
@@ -2028,8 +2066,15 @@ def _exchange_combined[Parameters](
         first = jnp.cumsum(taken) - taken
         rank = jnp.arange(reach, dtype=jnp.int32)
         within = jnp.where(rank < taken[:, None], by_row[jnp.minimum(first[:, None] + rank, held - 1)], held)
-        computed, observed = project(_routes(rows, jnp.append(jnp.where(real, place, 0), 0), within),
-                                     landed.groups, jnp.append(grouped, per_shard), parameters)
+        slot_index = jnp.append(jnp.where(real, place, 0), 0)
+        expert_ids = jnp.append(grouped, per_shard)
+        if isinstance(rows, formats.MxFp8):
+            assert isinstance(project, AcceptsMxFp8)
+            slotted = formats.MxFp8(rows.codes[slot_index], rows.scales[slot_index])
+            computed, observed = project(slotted, landed.groups, expert_ids, parameters)
+        else:
+            computed, observed = project(_routes(rows, slot_index, within), landed.groups, expert_ids,
+                                         parameters)
         # Each landed row's slots summed, their reverse read at the slots' rows (no scatter): the padding slot
         # and a slot past the groups of no row.
         sums = _slot_sums(computed.astype(jnp.promote_types(computed.dtype, output_dtype)),
@@ -2040,7 +2085,8 @@ def _exchange_combined[Parameters](
 
     returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
                                  slots=slots, landing_rows=landing, updates=moves, wire=wire,
-                                 wire_dtype=wire_dtype)
+                                 wire_dtype=wire_dtype,
+                                 wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.
     combined = _combined_routes(returned, paired.lead.astype(jnp.float32), paired.order, paired.inverse,
                                 None if initial is None else initial.reshape(count, -1))
@@ -2090,9 +2136,10 @@ class ExpertProjection:
     swiglu_limit: float | None
     dtype: Dtype
     delayed: tuple[bool, ...]
+    accepts_mxfp8: ClassVar[bool] = True
 
-    def __call__(self, tokens: jax.Array | Gathered, sizes: jax.Array, _expert_ids: jax.Array,
-                 parameters: tuple) -> Projected:
+    def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
+                 _expert_ids: jax.Array, parameters: tuple) -> Projected:
         kernels = _one_layer(parameters[:len(self.delayed)])
         held = iter(parameters[len(self.delayed):])
         # Each projection's delayed-scaling tensor scale, and the largest magnitude among the rows it
@@ -2109,7 +2156,8 @@ class ExpertProjection:
             return tuple(admitted_amax(hidden_rows[0], sizes, self.dtype) if index == last else read
                          for index, delayed in enumerate(self.delayed) if delayed)
 
-        def linear(x: jax.Array | Gathered, kernel: jax.Array, scatter: jax.Array | Combined | None = None,
+        def linear(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array,
+                   scatter: jax.Array | Combined | None = None,
                    tensor_scale: jax.Array | None = None) -> jax.Array:
             return jnp.asarray(expert_projection(
                 x, kernel, sizes, self.dtype, self.implementation, self.precision, scatter=scatter,
