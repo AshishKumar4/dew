@@ -92,7 +92,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import refusals
 from dew.nn.numerics import Numerics
 from dew.nn.protocols import GATHERED_COPY
-from dew.nn.sharding import Link, Schedule, boxed, spec_partitions, stacked_axes, tracing
+from dew.nn.sharding import Link, Schedule, boxed, prefix_whole, stacked_axes, tracing
 from dew.objectives.base import (
     Aux,
     Initializer,
@@ -750,9 +750,7 @@ class Trainer(Generic[Loss, Effects]):
                 return None
             sample = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape[1:], x.dtype), tree)
             layout = batch_shardings(mesh, sample) if batches else self.layout.shardings(mesh, sample)
-            return jax.tree.map(
-                lambda s: NamedSharding(mesh, s.spec.update(partitions=(None, *spec_partitions(s.spec)))),
-                layout)
+            return jax.tree.map(lambda s: prefix_whole(s, keep_memory=False), layout)
         # A handed copy's partial sum (a leaf of one more axis than its parameter) stacked as the copy is.
         pending = dataclasses.replace(pending,
             gradient=None if accumulation.gradient is None else jax.tree.map(

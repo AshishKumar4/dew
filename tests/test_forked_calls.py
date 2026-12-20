@@ -525,6 +525,9 @@ def test_forked_rows_over_an_explicit_sequence_split_match_separate_rows(mixer):
         assert_rows_near(np.asarray(shared.gathered(jnp.asarray(logits)))[mask],
                          np.asarray(whole.gathered(jnp.asarray(whole_logits)))[mask],
                          f"{mixer} explicit forked logits (mesh={with_mesh})", scaled=1e-4)
+        if with_mesh:
+            _check_forked_gathered_and_targets_placement(mixer, rows, mesh, split_2d, split_rows,
+                                                         split_3d, logits)
         grad_leaves = jax.tree.leaves(grads)
         assert any(float(np.max(np.abs(np.asarray(leaf)))) > 0.0 for leaf in grad_leaves)
         for index, (got, want) in enumerate(zip(grad_leaves, jax.tree.leaves(whole_grads), strict=True)):
@@ -534,6 +537,138 @@ def test_forked_rows_over_an_explicit_sequence_split_match_separate_rows(mixer):
                              f"{mixer} explicit forked grad[{index}] (mesh={with_mesh})", scaled=1e-4)
     if mixer in ("lightning_attention", "gated_delta_net"):
         _check_forked_recurrence_sm103_hlo(mixer, rows)
+
+
+def _check_forked_gathered_and_targets_placement(
+    mixer: str, rows: list[list[int]], mesh, split_2d, split_rows, split_3d, logits,
+) -> None:
+    """Row 18807: `ForkedRows.gathered` preserves explicit `sequence` placement and reduction metadata
+    when original token slots divide `sequence`, and `targets` slices shortened width via `slice_sequence`."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.nn.sharding import sums_taken
+
+    even_pack = ForkedRows.pack([row[:8] for row in rows], WIDTH, length=8, blocks=2)
+    even_placed = dataclasses.replace(even_pack,
+                                      index=jax.device_put(jnp.asarray(even_pack.index), split_2d))
+    with jax.set_mesh(mesh):
+        gathered_sh = jax.jit(even_placed.gathered)(logits)
+        assert gathered_sh.sharding.is_equivalent_to(split_3d, 3), gathered_sh.sharding
+        red_vals = jax.device_put(np.asarray(logits),
+                                  NamedSharding(mesh, PartitionSpec("data", None, None,
+                                                                    reduced={"sequence"})))
+        placed_rows = jax.device_put(jnp.asarray(even_pack.index), split_rows)
+
+        def _reduced_gather(v):
+            gath = dataclasses.replace(even_pack, index=placed_rows).gathered(v)
+            assert jax.typeof(gath).sharding.spec == PartitionSpec(
+                "data", None, None, reduced={"sequence"}), jax.typeof(gath).sharding
+            return jax.sharding.reshard(gath, PartitionSpec("data", None, None))
+
+        red_gath = jax.jit(_reduced_gather)(red_vals)
+        assert_rows_near(np.asarray(red_gath).reshape(-1, VOCAB),
+                         np.asarray(gathered_sh).reshape(-1, VOCAB),
+                         f"{mixer} explicit reduced forked gather", scaled=1e-5)
+
+        # Unreduced partial contributions across `sequence=2` resolve once without double-adding.
+        logits_np = np.asarray(logits)
+        half0 = logits_np * 0.35
+        half1 = logits_np * 0.65
+        pair = jax.device_put(np.stack([half0, half1], axis=0),
+                              NamedSharding(mesh, PartitionSpec("sequence", "data", None, None)))
+
+        def _unreduced_gather(stacked):
+            partial = jax.shard_map(
+                lambda x: x[0], mesh=mesh,
+                in_specs=(PartitionSpec("sequence", "data", None, None),),
+                out_specs=PartitionSpec("data", None, None, unreduced={"sequence"}),
+                check_vma=False,
+            )(stacked)
+            gath = dataclasses.replace(even_pack, index=placed_rows).gathered(partial)
+            assert not jax.typeof(gath).sharding.spec.unreduced, jax.typeof(gath).sharding
+            return sums_taken(gath)
+
+        unred_gath = jax.jit(_unreduced_gather)(pair)
+        assert_rows_near(np.asarray(unred_gath).reshape(-1, VOCAB),
+                         np.asarray(gathered_sh).reshape(-1, VOCAB),
+                         f"{mixer} explicit unreduced forked gather", scaled=1e-5)
+
+        # Odd pack width `W=9`: next-token values `[P, 8, V]` stay validly split on `sequence=2`
+        # without padding to indivisible width 9.
+        odd_pack = ForkedRows.pack([row[:9] for row in rows], 9, length=9, blocks=2)
+        odd_vals_np = np.asarray(logits)[:odd_pack.tokens.shape[0], :8]
+        odd_placed = dataclasses.replace(
+            odd_pack, index=jax.device_put(jnp.asarray(odd_pack.index), split_rows))
+        odd_sh = jax.device_put(odd_vals_np, split_3d)
+        targets_sh = jax.jit(odd_placed.targets)(odd_sh)
+        assert isinstance(targets_sh.sharding, NamedSharding)
+        assert targets_sh.sharding.spec == split_3d.spec, targets_sh.sharding
+        _check_empty_and_replicated_unreduced_fork_targets(
+            mesh, even_pack, logits_np, gathered_sh, rows, mixer)
+    targets_ref = odd_pack.targets(jnp.asarray(odd_vals_np))
+    assert_rows_near(np.asarray(targets_sh).reshape(-1, VOCAB),
+                     np.asarray(targets_ref).reshape(-1, VOCAB),
+                     f"{mixer} explicit sequence-sharded odd-width forked targets", scaled=1e-5)
+
+
+def _check_empty_and_replicated_unreduced_fork_targets(mesh, even_pack, logits_np, gathered_sh, rows,
+                                                       mixer: str) -> None:
+    """Rows 18977, 18979: single-token / zero-width next-token targets and replicated `unreduced` gathers."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from dew.data.forked_rows import ForkedRows
+
+    # Row 18977: single-token rows (`length=1`) and empty next-token values (`width=0`) preserve shape and
+    # placement without crashing on `reshape(blocks, -1, 0)`.
+    one_tok = ForkedRows.pack([row[:1] for row in rows], 4, length=1, blocks=2)
+    vals_3 = jnp.zeros((one_tok.tokens.shape[0], 3, VOCAB), jnp.float32)
+    out_empty = one_tok.targets(vals_3)
+    assert out_empty.shape == (one_tok.rows, 0, VOCAB), out_empty.shape
+    split_data = NamedSharding(mesh, PartitionSpec("data", None))
+    one_placed = dataclasses.replace(one_tok, index=jax.device_put(jnp.asarray(one_tok.index), split_data))
+
+    def _check_one_tok(v):
+        out = one_placed.targets(v)
+        assert jax.typeof(out).sharding.spec == PartitionSpec("data", None, None), jax.typeof(out).sharding
+        return out
+
+    out_empty_sh = jax.jit(_check_one_tok)(
+        jax.device_put(vals_3, NamedSharding(mesh, PartitionSpec("data", None, None))))
+    assert out_empty_sh.shape == (one_tok.rows, 0, VOCAB), out_empty_sh.shape
+
+    zero_win = ForkedRows.pack([row[:1] for row in rows], 1, length=2, blocks=2)
+    vals_0 = jnp.zeros((zero_win.tokens.shape[0], 0, VOCAB), jnp.float32)
+    out_zero = zero_win.targets(vals_0)
+    assert out_zero.shape == (zero_win.rows, 1, VOCAB) and not np.any(np.asarray(out_zero))
+    zero_placed = dataclasses.replace(
+        zero_win, index=jax.device_put(jnp.asarray(zero_win.index), split_data))
+    out_zero_sh = jax.jit(zero_placed.targets)(
+        jax.device_put(vals_0, NamedSharding(mesh, PartitionSpec("data", None, None))))
+    assert out_zero_sh.shape == (zero_win.rows, 1, VOCAB) and not np.any(np.asarray(out_zero_sh))
+    assert isinstance(out_zero_sh.sharding, NamedSharding)
+    assert out_zero_sh.sharding.spec == PartitionSpec("data", None, None), out_zero_sh.sharding
+
+    # Row 18979: replicated operand with Explicit `unreduced={"sequence"}` (zero split dims) resolves before
+    # gather rather than bypassing `inferred_like`.
+    rep_pair = jax.device_put(np.stack([logits_np * 0.4, logits_np * 0.6], axis=0),
+                              NamedSharding(mesh, PartitionSpec("sequence", None, None, None)))
+    rep_index = jax.device_put(jnp.asarray(even_pack.index), NamedSharding(mesh, PartitionSpec(None, None)))
+
+    def _rep_unreduced_gather(stacked):
+        partial = jax.shard_map(
+            lambda x: x[0], mesh=mesh,
+            in_specs=(PartitionSpec("sequence", None, None, None),),
+            out_specs=PartitionSpec(None, None, None, unreduced={"sequence"}),
+            check_vma=False,
+        )(stacked)
+        return dataclasses.replace(even_pack, index=rep_index).gathered(partial)
+
+    rep_gath = jax.jit(_rep_unreduced_gather)(rep_pair)
+    assert isinstance(rep_gath.sharding, NamedSharding)
+    assert not rep_gath.sharding.spec.unreduced, rep_gath.sharding
+    assert_rows_near(np.asarray(rep_gath).reshape(-1, VOCAB),
+                     np.asarray(gathered_sh).reshape(-1, VOCAB),
+                     f"{mixer} replicated unreduced forked gather", scaled=1e-5)
 
 
 def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> None:

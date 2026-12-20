@@ -530,9 +530,7 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
     from dew.nn.attention_masks import whole_beside
     from dew.nn.backbones.loop_stopping import _placed_groups, _slots_as
     from dew.nn.fake_quant import _held_codes
-    from dew.nn.linear import _row_split
     from dew.nn.mixers.mamba import _readout
-    from dew.nn.norms import _cuts_groups
     from dew.nn.precision import _spread
     from dew.nn.scatter import token_placed
 
@@ -564,10 +562,6 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
         grp_out = jax.eval_shape(_placed_groups, grp_vals, grp_like)
         assert isinstance(grp_out.sharding, NamedSharding)
         assert grp_out.sharding.spec == P("fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
-
-        row_x = jax.ShapeDtypeStruct((2, 4, 8), jnp.float32,
-                                     sharding=NamedSharding(mesh, P("fsdp", None, None, reduced={"data"})))
-        assert jax.eval_shape(lambda x: jnp.asarray(_row_split(x) is None), row_x) is not None
 
         red_limb = jax.ShapeDtypeStruct((2, 4), jnp.float32,
                                         sharding=NamedSharding(mesh, P(None, None, reduced={"data"})))
@@ -603,7 +597,6 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
         assert held_reduced.shape == (4, 16)
         assert isinstance(held_reduced.sharding, NamedSharding)
         assert held_reduced.sharding.spec == P("fsdp", None, reduced={"data"})
-        assert jax.eval_shape(lambda x: jnp.asarray(_cuts_groups(x, -2, 2)), row_x) is not None
         spread_in = jax.ShapeDtypeStruct(
             (4, 1), jnp.float32, sharding=NamedSharding(mesh, P("fsdp", None, reduced={"data"}))
         )
@@ -619,6 +612,233 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
         assert jax.eval_shape(lambda s, c: _readout(4, s, c), states_red, c_plain).shape == (2, 4, 4)
 
     _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax)
+    _check_row_conv_grouped_norm_and_anchor_scope(mesh, P, ax, uk_max)
+
+
+def _check_row_conv_grouped_norm_and_anchor_scope(mesh, P, ax, uk_max) -> None:
+    """Rows 18819, 18807, 18822, 18823: real public row-local `causal_conv1d` work/output/gradient parity,
+    grouped Mamba `output_normed` crossing group boundaries, single-anchor `anchor_mesh_scope` /
+    `inferred_like` resolution, and shared `with_partitions`/`prefix_whole`/`drop_leading` metadata."""
+    from jax.sharding import Mesh
+    from reference_error import assert_rows_near
+
+    from dew.nn import programs as dew_programs
+    from dew.nn.linear import causal_conv1d
+
+    rng = np.random.default_rng(18819)
+    # 1. Public `causal_conv1d` row-local shard_map on 1D Explicit `fsdp` (work + output + gradients),
+    #    and non-splitting under 2D `P("fsdp", None, None, reduced={"data"})` (no double-counted `dk`/`db`).
+    mesh1 = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(ax,))
+    x_raw = jnp.asarray(rng.normal(size=(4, 8, 8)) * 0.25, jnp.float32)
+    k_raw = jnp.asarray(rng.normal(size=(8, 4)) * 0.25, jnp.float32)
+    b_raw = jnp.asarray(rng.normal(size=(8,)) * 0.25, jnp.float32)
+    w_out = jnp.asarray(rng.normal(size=(4, 8, 8)) * 0.25, jnp.float32)
+
+    def conv_loss(x, k, b, w):
+        return jnp.sum(causal_conv1d(x, k, None, b) * w)
+
+    def _check_vg(got_v, got_g, ref_v, ref_g, label: str) -> None:
+        from dew.nn.sharding import sums_taken
+
+        assert_rows_near(np.asarray([[sums_taken(got_v)]], np.float64), np.asarray([[ref_v]], np.float64),
+                         f"{label} value", scaled=1e-5)
+        for got, ref in zip(got_g, ref_g, strict=True):
+            g, r = np.asarray(sums_taken(got), np.float64), np.asarray(ref, np.float64)
+            assert_rows_near(g.reshape(-1, g.shape[-1]), r.reshape(-1, r.shape[-1]),
+                             f"{label} grad", scaled=1e-5)
+
+    def _run_row_conv(target_mesh):
+        with jax.set_mesh(target_mesh):
+            x_sh = jax.device_put(x_raw, NamedSharding(target_mesh, P("fsdp", None, None)))
+            k_sh = jax.device_put(k_raw, NamedSharding(target_mesh, P()))
+            b_sh = jax.device_put(b_raw, NamedSharding(target_mesh, P()))
+            w_sh = jax.device_put(w_out, NamedSharding(target_mesh, P("fsdp", None, None)))
+            jx_conv = jax.make_jaxpr(jax.value_and_grad(conv_loss, argnums=(0, 1, 2)))(
+                x_sh, k_sh, b_sh, w_sh)
+            assert any(eqn.primitive.name == "shard_map" for eqn in dew_programs.equations(jx_conv.jaxpr))
+            cv, cg = jax.jit(jax.value_and_grad(conv_loss, argnums=(0, 1, 2)))(x_sh, k_sh, b_sh, w_sh)
+            assert isinstance(cg[0].sharding, NamedSharding)
+            assert cg[0].sharding.spec == P("fsdp", None, None)
+            return cv, cg
+
+    ref_cv, ref_cg = jax.jit(jax.value_and_grad(conv_loss, argnums=(0, 1, 2)))(x_raw, k_raw, b_raw, w_out)
+    got_cv, got_cg = _run_row_conv(mesh1)
+    _check_vg(got_cv, got_cg, ref_cv, ref_cg, "row-local causal_conv1d")
+
+    # Row-local shard_map stays active when non-row Explicit axes (`data`) merely replicate rows.
+    part_cv, part_cg = _run_row_conv(mesh)
+    _check_vg(part_cv, part_cg, ref_cv, ref_cg, "2d-mesh row-local causal_conv1d")
+
+    with jax.set_mesh(mesh):
+        k_rep = jax.device_put(k_raw, NamedSharding(mesh, P()))
+        b_rep = jax.device_put(b_raw, NamedSharding(mesh, P()))
+        w_part = jax.device_put(w_out, NamedSharding(mesh, P("fsdp", None, None)))
+        # Actual `reduced={"data"}` input keeps `shard_map`, preserves `reduced` on output, and produces
+        # partial `unreduced={"data"}` cotangents matching unsharded gradients once summed.
+        x_red = jax.device_put(x_raw, NamedSharding(mesh, P("fsdp", None, None, reduced={"data"})))
+
+        def reduced_conv_loss(x_in, k_in, b_in, w_in):
+            y_red = causal_conv1d(x_in, k_in, None, b_in)
+            assert jax.typeof(y_red).sharding.spec == P("fsdp", None, None, reduced={"data"})
+            return jnp.sum(jax.sharding.reshard(y_red, P("fsdp", None, None)) * w_in)
+
+        jx_red = jax.make_jaxpr(jax.value_and_grad(reduced_conv_loss, argnums=(0, 1, 2)))(
+            x_red, k_rep, b_rep, w_part)
+        assert any(eqn.primitive.name == "shard_map" for eqn in dew_programs.equations(jx_red.jaxpr))
+        red_cv, red_cg = jax.jit(jax.value_and_grad(reduced_conv_loss, argnums=(0, 1, 2)))(
+            x_red, k_rep, b_rep, w_part)
+        assert isinstance(red_cg[0].sharding, NamedSharding)
+        assert red_cg[0].sharding.spec == P("fsdp", None, None, unreduced={"data"})
+        # Actual `unreduced={"data"}` activation partial sums (as from a row-parallel contraction) resolve
+        # once before padding/SiLU while retaining the `fsdp` row-local `shard_map`, matching
+        # `causal_conv1d(h0 + h1, ...)`.
+        half0 = x_raw * 0.3
+        half1 = x_raw * 0.7
+        x_pair = jax.device_put(jnp.stack([half0, half1], axis=0),
+                                NamedSharding(mesh, P("data", "fsdp", None, None)))
+        ones_d = jax.device_put(jnp.ones((2,), jnp.float32), NamedSharding(mesh, P("data")))
+
+        def unreduced_conv_loss(pair_in, k_in, b_in, w_in):
+            x_part = jnp.einsum("dbsc,d->bsc", pair_in, ones_d,
+                                out_sharding=P("fsdp", None, None, unreduced={"data"}))
+            y_out = causal_conv1d(x_part, k_in, activation=True, bias=b_in)
+            assert not jax.typeof(y_out).sharding.spec.unreduced, jax.typeof(y_out).sharding
+            return jnp.sum(y_out * w_in)
+
+        jx_unred = jax.make_jaxpr(unreduced_conv_loss)(x_pair, k_rep, b_rep, w_part)
+        # Expect `causal_conv1d`'s row-local `shard_map` to stay active after resolving `unreduced`.
+        assert any(eqn.primitive.name == "shard_map" for eqn in dew_programs.equations(jx_unred.jaxpr))
+        unred_cv, unred_cg = jax.jit(jax.value_and_grad(unreduced_conv_loss, argnums=(0, 1, 2)))(
+            x_pair, k_rep, b_rep, w_part)
+    _check_vg(red_cv, red_cg, ref_cv, ref_cg, "2d-mesh reduced causal_conv1d")
+    ref_silu_cv, ref_silu_cg = jax.jit(
+        jax.value_and_grad(lambda x, k, b, w: jnp.sum(causal_conv1d(x, k, activation=True, bias=b) * w),
+                           argnums=(0, 1, 2)))(x_raw, k_raw, b_raw, w_out)
+    unred_pair_g = np.asarray(unred_cg[0])
+    _check_vg(unred_cv, (unred_pair_g[0], unred_cg[1], unred_cg[2]), ref_silu_cv, ref_silu_cg,
+              "2d-mesh unreduced silu causal_conv1d")
+    _check_vg(unred_cv, (unred_pair_g[1], unred_cg[1], unred_cg[2]), ref_silu_cv, ref_silu_cg,
+              "2d-mesh unreduced silu causal_conv1d shard 1")
+    _check_mixed_mesh_conv_and_aliased_inferred_like(
+        P, ax, x_raw, k_raw, b_raw, w_out, conv_loss, ref_cv, ref_cg, _check_vg)
+    _check_unconstrained_and_norm_anchor_scope(mesh, mesh1, P, ax, uk_max, rng, _check_vg)
+
+
+def _check_mixed_mesh_conv_and_aliased_inferred_like(
+    P, ax, x_raw, k_raw, b_raw, w_out, conv_loss, ref_cv, ref_cg, _check_vg,
+) -> None:
+    """Rows 18979, 18980, 18981: mixed Auto+Explicit mesh row-local `causal_conv1d` splits rows on both
+    `data` and `fsdp`, and `inferred_like` resolves replicated/aliased `unreduced` operands once via shared
+    `dew.mesh.sums_taken`."""
+    from jax.sharding import AxisType, Mesh
+
+    from dew.mesh import DEFAULT_RULES, bound_rules, inferred_like, sums_taken
+    from dew.nn import programs as dew_programs
+    from dew.nn.sharding import sums_taken as sharding_sums_taken
+
+    assert sums_taken is sharding_sums_taken
+    mixed_df = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"),
+                    axis_types=(AxisType.Auto, ax))
+    with jax.set_mesh(mixed_df), bound_rules(DEFAULT_RULES):
+        x_sh = jax.device_put(x_raw, NamedSharding(mixed_df, P("fsdp", None, None)))
+        k_sh = jax.device_put(k_raw, NamedSharding(mixed_df, P()))
+        b_sh = jax.device_put(b_raw, NamedSharding(mixed_df, P()))
+        w_sh = jax.device_put(w_out, NamedSharding(mixed_df, P("fsdp", None, None)))
+        jx_mixed = jax.make_jaxpr(jax.value_and_grad(conv_loss, argnums=(0, 1, 2)))(x_sh, k_sh, b_sh, w_sh)
+        smaps = [eqn for eqn in dew_programs.equations(jx_mixed.jaxpr) if eqn.primitive.name == "shard_map"]
+        assert smaps, "mixed-mesh causal_conv1d must emit row-local shard_map"
+        row_specs = [eqn.params["in_specs"][0] for eqn in smaps]
+        assert any(spec[0] == ("data", "fsdp") for spec in row_specs), row_specs
+        m_cv, m_cg = jax.jit(jax.value_and_grad(conv_loss, argnums=(0, 1, 2)))(x_sh, k_sh, b_sh, w_sh)
+    _check_vg(m_cv, m_cg, ref_cv, ref_cg, "mixed-mesh row-local causal_conv1d")
+
+    # Rows 18979 & 18981: replicated `unreduced={"fsdp"}` aliased twice into `inferred_like` resolves once
+    # via shared `sums_taken` without entering `auto_axes`.
+    mesh1 = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(ax,))
+    pair = jax.device_put(np.stack([np.asarray(b_raw) * 0.25, np.asarray(b_raw) * 0.75], axis=0),
+                          NamedSharding(mesh1, P("fsdp", None)))
+
+    def aliased_inferred(stacked):
+        partial = jax.shard_map(
+            lambda s: s[0], mesh=mesh1, in_specs=(P("fsdp", None),),
+            out_specs=P(None, unreduced={"fsdp"}), check_vma=False)(stacked)
+        return inferred_like(lambda a, b: a + b, P(None))(partial, partial)
+
+    with jax.set_mesh(mesh1):
+        jx_alias = jax.make_jaxpr(aliased_inferred)(pair)
+        eqns = list(dew_programs.equations(jx_alias.jaxpr))
+        assert not any(eqn.primitive.name == "auto_axes" for eqn in eqns), eqns
+        # Expect one collective resolution (`shard_map`/`sharding_constraint`/reshard) for the aliased leaf.
+        reshards = [eqn for eqn in eqns if eqn.primitive.name == "reshard"]
+        assert len(reshards) == 1, reshards
+        got_alias = jax.jit(aliased_inferred)(pair)
+    from reference_error import assert_rows_near
+
+    assert_rows_near(np.asarray(got_alias)[None, :], (2.0 * np.asarray(b_raw))[None, :],
+                     "aliased replicated unreduced inferred_like", scaled=1e-5)
+
+
+def _check_unconstrained_and_norm_anchor_scope(mesh, mesh1, P, ax, uk_max, rng, _check_vg) -> None:
+    """Rows 18819, 18822, 18823: preserve `P.UNCONSTRAINED` across rank transforms, keep grouped Mamba
+    `output_normed` sharded across group boundaries, and resolve single-anchor mesh scope."""
+    from jax.sharding import AxisType, Mesh
+
+    from dew.inference.banks import bank_sharding, row_sharding
+    from dew.mesh import inferred_like
+    from dew.nn.norms import OutputNorm, output_normed
+    from dew.nn.sharding import drop_leading, prefix_whole, with_partitions
+
+    mixed_mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("stage", "data"),
+                      axis_types=(ax, AxisType.Auto))
+    unconstrained = NamedSharding(mixed_mesh, P("stage", P.UNCONSTRAINED))
+    prefixed = prefix_whole(unconstrained)
+    assert prefixed.spec == P(None, "stage", P.UNCONSTRAINED), prefixed
+    assert drop_leading(prefixed).spec == unconstrained.spec
+    banked_unc = bank_sharding(unconstrained, memory_kind=None)
+    assert banked_unc.spec == P(None, "stage", P.UNCONSTRAINED), banked_unc
+    assert row_sharding(banked_unc).spec == unconstrained.spec
+    assert with_partitions(unconstrained.spec, ("stage", P.UNCONSTRAINED)) == unconstrained.spec
+
+    # 2. Public grouped Mamba `output_normed` whose head split (`fsdp=2` over `Hv=4, heads=4 -> groups=1`)
+    #    crosses group boundaries: keeps outputs sharded along `fsdp` and matches unsharded fwd + bwd.
+    norm = OutputNorm(1e-6, heads=4)
+    o_raw = jnp.asarray(rng.normal(size=(2, 4, 4, 8)) * 0.3, jnp.float32)
+    z_raw = jnp.asarray(rng.normal(size=(2, 4, 4, 8)) * 0.3, jnp.float32)
+    wt_raw = jnp.asarray(rng.uniform(0.5, 1.5, size=(4, 8)), jnp.float32)
+    nc_raw = jnp.asarray(rng.normal(size=(2, 4, 4, 8)) * 0.2, jnp.float32)
+
+    def norm_loss(o, z, wt, cot):
+        return jnp.sum(output_normed(norm, o, z, wt, jnp.float32, jnp.float32) * cot)
+
+    ref_nv, ref_ng = jax.jit(jax.value_and_grad(norm_loss, argnums=(0, 1, 2)))(
+        o_raw, z_raw, wt_raw, nc_raw)
+    with jax.set_mesh(mesh):
+        h_sh = NamedSharding(mesh, P(None, None, "fsdp", None))
+        o_sh = jax.device_put(o_raw, h_sh)
+        z_sh = jax.device_put(z_raw, h_sh)
+        wt_sh = jax.device_put(wt_raw, NamedSharding(mesh, P("fsdp", None)))
+        nc_sh = jax.device_put(nc_raw, h_sh)
+        y_sh = jax.jit(lambda o, z, wt: output_normed(norm, o, z, wt, jnp.float32, jnp.float32))(
+            o_sh, z_sh, wt_sh)
+        assert isinstance(y_sh.sharding, NamedSharding) and y_sh.sharding.spec.partitions[2] == "fsdp"
+        got_nv, got_ng = jax.jit(jax.value_and_grad(norm_loss, argnums=(0, 1, 2)))(o_sh, z_sh, wt_sh, nc_sh)
+    _check_vg(got_nv, got_ng, ref_nv, ref_ng, "grouped cross-shard output_normed")
+
+    # 3. Single-anchor mesh resolution (row 18822): meshless `inferred_like` resolves both concrete and
+    #    abstract mesh from its chosen split operand rather than mixing another anchor's concrete mesh.
+    mesh_b = Mesh(np.asarray(jax.devices()[2:4]), ("data",), axis_types=(ax,))
+    like_a = jax.device_put(jnp.zeros((2, 4), jnp.float32), NamedSharding(mesh1, P()))
+    x_b = jax.device_put(jnp.arange(8.0, dtype=jnp.float32).reshape(2, 4),
+                         NamedSharding(mesh_b, P("data", None)))
+    out_b = inferred_like(lambda t: t + 1.0, like_a)(x_b)
+    assert isinstance(out_b.sharding, NamedSharding) and out_b.sharding.mesh == mesh_b
+    np.testing.assert_array_equal(np.asarray(out_b), np.asarray(x_b) + 1.0)
+
+    # 4. Shared metadata-preserving rank & reduction transforms (rows 18807, 18823).
+    u_spec = P("fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+    assert with_partitions(u_spec, ("fsdp", None), over=("fsdp",)) == P("fsdp", None)
+    s_u = NamedSharding(mesh, u_spec)
+    assert drop_leading(prefix_whole(s_u, 2), 2).spec == u_spec
 
 
 def _check_spread_and_quant_unreduced(mesh, P) -> None:

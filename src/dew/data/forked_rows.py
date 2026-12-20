@@ -28,7 +28,15 @@ from flax import struct
 from dew.batch import BLOCKS_FIELD
 from dew.data.tokens import common_prefix
 from dew.layout import Coordinates, Forks, coordinates
-from dew.mesh import explicit_placement, inferred_like, mesh_axes
+from dew.mesh import (
+    explicit_placement,
+    inferred_like,
+    mesh_axes,
+    slice_sequence,
+    spec_axes,
+    spec_partitions,
+    with_partitions,
+)
 
 
 @struct.dataclass
@@ -64,8 +72,10 @@ class ForkedRows:
         index = jnp.asarray(self.index)
 
         def gather_blocks(vals: jax.Array, slots: jax.Array) -> jax.Array:
+            if width == 0 or slots.shape[-1] == 0:
+                return jnp.zeros((self.rows, slots.shape[-1], *rest), vals.dtype)
             flat = vals.reshape(blocks, (windows // blocks) * width, *rest)
-            grouped = slots.reshape(blocks, -1, slots.shape[-1])
+            grouped = slots.reshape(blocks, self.rows // blocks, slots.shape[-1])
 
             def taken(block, at):
                 picked = jnp.take(block, jnp.maximum(at, 0), axis=0)
@@ -74,13 +84,32 @@ class ForkedRows:
             out = jax.vmap(taken)(flat, grouped)
             return out.reshape(self.rows, slots.shape[-1], *rest)
 
-        placed = explicit_placement(jax.typeof(values))
+        vals_placed = explicit_placement(jax.typeof(values))
+        idx_placed = explicit_placement(jax.typeof(index))
+        placed = vals_placed or idx_placed
         if placed is not None:
-            parts = (*placed.spec.partitions, *(None,) * values.ndim)[:values.ndim]
-            lead = parts[0]
-            if lead is not None and self.rows % math.prod(placed.mesh.shape[a] for a in mesh_axes(lead)):
-                lead = None
-            out_spec = jax.sharding.PartitionSpec(lead, None, *parts[2:])
+            val_parts = (spec_partitions(vals_placed.spec, values.ndim)
+                         if vals_placed is not None else (None,) * values.ndim)
+            idx_parts = (spec_partitions(idx_placed.spec, index.ndim)
+                         if idx_placed is not None else (None,) * index.ndim)
+            trail = val_parts[2:]
+            used_trail = spec_axes(jax.sharding.PartitionSpec(*trail))
+            mesh = placed.mesh
+
+            def _pick_dim(preferred, fallback, size: int, used: set[str]):
+                for entry in (preferred, fallback):
+                    if entry is None or entry is jax.sharding.PartitionSpec.UNCONSTRAINED:
+                        continue
+                    axes = mesh_axes(entry)
+                    if not (set(axes) & used) and size % math.prod(mesh.shape[a] for a in axes) == 0:
+                        return entry
+                return None
+
+            lead = _pick_dim(idx_parts[0], val_parts[0], self.rows, used_trail)
+            used_lead = used_trail | spec_axes(jax.sharding.PartitionSpec(lead))
+            seq = _pick_dim(idx_parts[1], val_parts[1], index.shape[1], used_lead)
+            base_spec = vals_placed.spec if vals_placed is not None else placed.spec
+            out_spec = with_partitions(base_spec, (lead, seq, *trail), over=base_spec.reduced)
             return inferred_like(gather_blocks, out_spec)(values, index)
         return inferred_like(gather_blocks, index)(values, index)
 
@@ -88,9 +117,15 @@ class ForkedRows:
         """A next-token loss's `values` over the windows `[P, W - 1, ...]` (the token at `t + 1`'s at `t`, as
         `TokenScorer.token_scores` gives them over rows whose coordinates carry forks) read for each row,
         `[N, L - 1, ...]`, its token at `t + 1`'s at `t`: each token's value scored from its predecessor
-        (`dew.layout.Forks.predecessors`), zero past a row's end."""
-        widened = jnp.pad(values, ((0, 0), (1, 0), *((0, 0),) * (values.ndim - 2)))
-        return self.gathered(widened)[:, 1:]
+        (`dew.layout.Forks.predecessors`), zero past a row's end. Translates slots directly into `W - 1`
+        window coordinates instead of padding `values` to `W`, preserving Explicit sequence sharding when
+        `W - 1` divides the sequence axis and `W` does not (row 18807)."""
+        width = values.shape[1]
+        window_width = width + 1
+        slots = slice_sequence(jnp.asarray(self.index), 1, None)
+        win, col = slots // window_width, slots % window_width
+        shifted = jnp.where((slots >= 0) & (col > 0), win * width + (col - 1), -1)
+        return dataclasses.replace(self, index=shifted).gathered(values)
 
     @classmethod
     def needed(cls, rows: Sequence[Sequence[int]], width: int, *, share: bool = True,
