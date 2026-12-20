@@ -56,6 +56,7 @@ from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.nn.programs import mixed_reads, narrowed_reads, readers
 from dew.nn.protocols import COPIES, COPIES_SCOPE, GATHERED_COPY, NARROW_READ
+from dew.nn.sharding import spec_partitions
 from dew.optim import widens
 
 
@@ -178,7 +179,8 @@ def handed_in(placement: Variables | None) -> HandedCopies | None:
     if not leaves:
         return None
     sharding = leaves[0][1]
-    lead = sharding.spec[0] if len(sharding.spec) else None
+    parts = spec_partitions(sharding.spec)
+    lead = parts[0] if parts else None
     return HandedCopies(tuple(dict_keys(path) for path, _ in leaves),
                         (lead,) if isinstance(lead, str) else tuple(lead or ()), sharding.mesh)
 

@@ -1118,6 +1118,11 @@ class ProbabilityWeights:
         """Each target's weight from its cross entropy `losses` (`-log p`): `max(sg(p), floor)`."""
         return jnp.maximum(jax.lax.stop_gradient(jnp.exp(-losses)), jnp.asarray(self.floor, losses.dtype))
 
+    def weighed(self, weights: jax.Array, losses: jax.Array) -> jax.Array:
+        """Each target's detached weight in the loss: `weights * max(sg(p), floor)`, at least float32."""
+        width = at_least_fp32(jnp.result_type(weights.dtype, losses.dtype))
+        return weights.astype(width) * self.held(losses.astype(width))
+
     def setting_record(self) -> dict[str, JSON]:
         """The weighting as an objective's training record states it (`Objective.training_record`), so a
         resume under another is refused as another computation."""
@@ -1228,7 +1233,7 @@ def _fused_total(losses, log_z, weights: tuple[jax.Array, ...], z_loss: float,
     the z-loss's (`fused_head_loss`'s `z_weights`), the losses' own by no probability."""
     weight, *apart = weights
     if probability is not None:
-        apart, weight = apart or [weight], weight * probability.held(losses.astype(weight.dtype))
+        apart, weight = apart or [weight], probability.weighed(weight, losses)
     active = weight != 0
     kept_losses = jnp.where(active, losses, 0)
     if not apart:

@@ -36,7 +36,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental.layout import Format, Layout as DeviceLayout
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
+from jax.sharding import Mesh, NamedSharding, Sharding, make_single_device_sharding
 from jax.typing import DTypeLike
 
 from dew.batch import Variables, merge, without
@@ -565,13 +565,18 @@ class StreamedBank:
 def bank_sharding(row: NamedSharding, *, memory_kind: str | None) -> NamedSharding:
     """A bank's sharding from one of its rows': the layer axis in front and
     unsharded, the row's own axes after it, in `memory_kind`."""
-    return NamedSharding(row.mesh, P(None, *row.spec), memory_kind=memory_kind)
+    from dew.nn.sharding import spec_partitions
+
+    return NamedSharding(row.mesh, row.spec.update(partitions=(None, *spec_partitions(row.spec))),
+                         memory_kind=memory_kind)
 
 
 def row_sharding(bank: NamedSharding, *, memory_kind: str | None = None) -> NamedSharding:
     """One row's sharding out of a bank's (`bank_sharding`): the layer axis dropped, in
     `memory_kind`, the bank's own memory when None."""
-    return NamedSharding(bank.mesh, P(*bank.spec[1:]),
+    from dew.nn.sharding import spec_partitions
+
+    return NamedSharding(bank.mesh, bank.spec.update(partitions=spec_partitions(bank.spec)[1:]),
                          memory_kind=bank.memory_kind if memory_kind is None else memory_kind)
 
 

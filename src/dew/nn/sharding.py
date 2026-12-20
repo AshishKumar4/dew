@@ -1318,14 +1318,23 @@ def sums_taken[T](tree: T) -> T:
     summed: dict[int, jax.Array] = {}
 
     def taken(leaf):
-        sharding = jax.typeof(leaf).sharding if isinstance(leaf, jax.Array) else None
+        if not isinstance(leaf, jax.Array):
+            return leaf
+        concrete = not isinstance(leaf, jax_core.Tracer)
+        sharding = leaf.sharding if concrete else jax.typeof(leaf).sharding
         if not isinstance(sharding, jax.sharding.NamedSharding) or not sharding.spec.unreduced:
             return leaf
         # One sum an operand however often the call passes it, which the call then finds one value.
         if id(leaf) not in summed:
-            with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
-                summed[id(leaf)] = jax.sharding.reshard(leaf, sharding.spec.update(
-                    unreduced=frozenset(), unreduced_kind=None))
+            resolved = sharding.spec.update(unreduced=frozenset(), unreduced_kind=None)
+            if concrete:
+                summed[id(leaf)] = jax.sharding.reshard(
+                    leaf,
+                    jax.sharding.NamedSharding(sharding.mesh, resolved, memory_kind=sharding.memory_kind),
+                )
+            else:
+                with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
+                    summed[id(leaf)] = jax.sharding.reshard(leaf, resolved)
         return summed[id(leaf)]
 
     return jax.tree.map(taken, tree)

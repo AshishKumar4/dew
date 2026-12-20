@@ -33,7 +33,7 @@ import numpy as np
 from flax import linen as nn
 from flax.core import FrozenDict, freeze, unfreeze
 from flax.traverse_util import flatten_dict, unflatten_dict
-from jax.sharding import NamedSharding, PartitionSpec, is_single_device_sharding, make_single_device_sharding
+from jax.sharding import NamedSharding, is_single_device_sharding, make_single_device_sharding
 
 from dew.batch import FROZEN, PACKED_FROZEN, Variables, merge, select, thaw, under
 from dew.nn.protocols import Adapted, ProjectionGroup, Serving
@@ -315,8 +315,13 @@ def _leading_whole(sharding: jax.sharding.Sharding, count: int) -> jax.sharding.
     if is_single_device_sharding(sharding):
         return sharding
     if isinstance(sharding, NamedSharding):
-        return NamedSharding(sharding.mesh, PartitionSpec(*(None,) * count, *sharding.spec),
-                             memory_kind=sharding.memory_kind)
+        from dew.nn.sharding import spec_partitions
+
+        return NamedSharding(
+            sharding.mesh,
+            sharding.spec.update(partitions=(*(None,) * count, *spec_partitions(sharding.spec))),
+            memory_kind=sharding.memory_kind,
+        )
     raise TypeError(f"a run's rows placed by {type(sharding).__name__} stack under no stated placement; "
                     "place them on a mesh (NamedSharding) or one device")
 
