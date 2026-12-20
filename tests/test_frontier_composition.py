@@ -760,6 +760,20 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
         truth_fn=_eval_fsdp(m_f64, wide=True),
     )
 
+    _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot)
+
+
+def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot) -> None:
+    """All-Manual `shard_map(check_vma=True)` MoE + GPU pipelined host-offload compiler options +
+    derived host-memory environment defaults (rows 19027, 19028)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew import _devices
+    from dew.nn.kernels import generation
+    from dew.nn.moe import ROUTER_COLLECTION
+    from dew.objectives.lm.objective import LMObjective
+    from dew.training import memory as memory_mod
+
     def run_step(model, v_in, ids_in, c_in):
         def loss(p):
             y, st = model.apply({**v_in, "params": p}, ids_in, train=True,
@@ -771,7 +785,6 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
         (_, y), g = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
         return y, g
 
-    # All-Manual `shard_map(check_vma=True)` with `Loop(remat=False) + Mixture + ROUTER_COLLECTION`.
     manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
 
     @functools.partial(jax.shard_map, mesh=manual_mesh,
@@ -790,8 +803,6 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
         )
     assert np.isfinite(np.asarray(manual_out)).all()
 
-    # Auto-configured pipelined host offloading on GPU without unbounded `xla_gpu_pipeline_all_gather`,
-    # plus lazy pinned host memory env defaults derived from host RAM.
     off_obj = LMObjective(m_off, 7, head_chunks=1, ema_decay=None)
     save_obj = LMObjective(m_save, 7, head_chunks=1, ema_decay=None)
     with generation.assumed("sm103"):

@@ -6,9 +6,9 @@ import functools
 import jax
 import jax.numpy as jnp
 import pytest
+from contract_support import assert_contract, normal_draw
 from flax import linen as nn
 
-from contract_support import assert_contract, normal_draw
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
 
@@ -347,8 +347,8 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     pol = REMAT_POLICIES["save_dot_with_context_except_mlp"]
     loop_cfg = Loop(steps=6, layers=(1, 7), step_norm=False, remat=False, backprop_steps=4,
                     sampler="exp", exits=False, rule=rule)
-    wide_kw = dict(num_layers=8, emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8,
-                   mlp_features=64, loop=loop_cfg)
+    wide_kw = {"num_layers": 8, "emb_features": 32, "num_heads": 4, "num_kv_heads": 2, "head_dim": 8,
+               "mlp_features": 64, "loop": loop_cfg}
     m_saved = tiny(**wide_kw, dtype="float32", remat=pol)
     m_ref = tiny(**wide_kw, dtype="float32", remat=None)
     m_f64 = tiny(**wide_kw, dtype="float64", remat=None)

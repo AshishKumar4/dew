@@ -1143,6 +1143,7 @@ def eval_avals(fn: Callable, *args):
     closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*args)
     structs = [
         jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat)
+        if isinstance(aval, jax.core.ShapedArray) else aval
         for aval in closed.out_avals
     ]
     return jax.tree.unflatten(jax.tree.structure(out_shape), structs)
