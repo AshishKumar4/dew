@@ -227,6 +227,47 @@ def _side_free_tgmm(case: GroupedCase):
     return op, ba, target, target.memory_rate
 
 
+def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, processors: int
+                          ) -> tuple[int, int]:
+    """Partial and padded operand bytes for a dense Blackwell BF16 gradient.
+
+    OpenXLA's SplitKRewriter (`xla/backends/gpu/hlo/transforms/splitk_rewriter.cc`,
+    `EstimateGemmCostAfterSplitK` and `ChooseSplitK`) weighs 128-square tiles, with
+    proportionally more resident tiles on a narrow axis. Its Blackwell coefficients
+    below choose the partition count only. Dew prices the resulting traffic at the
+    device's bandwidth. Each partition starts on a 16-byte boundary.
+    """
+    tile = 128
+    area = min(depth, tile) * min(width, tile)
+    tiles = (-(-depth // tile)) * (-(-width // tile))
+    waves = tiles * area / (processors * tile * tile)
+    source_row = (depth + width) * jnp.dtype(jnp.bfloat16).itemsize
+    accumulator = depth * width * jnp.dtype(jnp.float32).itemsize
+    compute = 100.0 * 2 * area
+    read = source_row * rows
+    launch = 1.21563e8
+    best = max(compute * rows * max(1, waves), (read + result_bytes) * 0.0848863)
+    picked = (0, 0)
+    # Once the reduction alone costs as much as the best walk, every larger
+    # power of two loses regardless of its wave count or alignment.
+    split = 2
+    while True:
+        partial = split * accumulator
+        merge = launch + (partial + result_bytes) * 189.711
+        if merge >= best:
+            break
+        unit = split * (16 // jnp.dtype(jnp.bfloat16).itemsize)
+        aligned = -(-rows // unit) * unit
+        walk = max(compute * (-(-rows // split)) * max(1, waves * split),
+                   (read + partial) * 0.0848863)
+        padding = 0 if aligned == rows else 2 * launch + read * 189.711
+        if (cost := walk + merge + padding) < best:
+            best = cost
+            picked = partial, aligned * source_row if padding else 0
+        split *= 2
+    return picked
+
+
 def _tgmm_region(case: GroupedCase, *, checked=None):
     """`(region, target)` for a padded memory-bound dense kernel gradient (`fused_gemm.Region`), pricing
     Mosaic's padded walk + alignment pad/slice passes against XLA's unpadded portable dot
@@ -284,6 +325,22 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     # Only memory-bound unpadded calls qualify; compute-bound shapes stay on Mosaic.
     if dot_hbm_s < 2 * rows * depth * width / achievable_rate:
         return None
+    dot_bytes = depth * width * dot_dtype.itemsize
+    partial, aligned = _xla_gradient_scratch(rows, depth, width, dot_bytes, walk.multiprocessors)
+    xla_walk = None
+    if partial:
+        staged = rows * whole_depth * tok_sz if depth != whole_depth else 0
+        staged += rows * whole_width * cot_sz if width != whole_width else 0
+        slice_size = jnp.dtype(jnp.float32).itemsize if tile.splits > 1 else out_sz
+        staged += whole_depth * whole_width * tile.splits * slice_size
+        if partial + aligned > staged:
+            return None
+        # XLA stores fp32 partials and reads them for the reduction. A trailing
+        # conversion or hook shares that reduction and its output store.
+        merged = epilogue is not None or dot_dtype != out_dtype
+        extra = partial + aligned - (dot_bytes if merged else 0)
+        launches = 1 + int(not merged) + 2 * bool(aligned)
+        xla_walk = dot_hbm_s + 2 * extra / memory_rate + launches * (target.launch_seconds or 0.0)
     if epilogue is not None or dot_dtype != out_dtype:
         consumers = jax.make_jaxpr(
             lambda sums: gemm_xla.stored_through(epilogue, sums[None], out_dtype)[0]
@@ -302,7 +359,7 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
         rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
         precision=case.product.precision, operand_bytes=operand_bytes, consumers=consumers,
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
-        launches=(walk.seconds(tile.splits), None), extra_passes=extra_passes), target
+        launches=(walk.seconds(tile.splits), xla_walk), extra_passes=extra_passes), target
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:

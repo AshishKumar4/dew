@@ -340,7 +340,8 @@ def _check_narrow_kernel_gradient_pricing() -> None:
             assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
         op, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
         with generation.assumed("sm103"):
-            tile = op.eligible_tile(bound, case.call.target)
+            tile = op.taken(bound)
+            assert tile is not None
             with tuning.pinned({type(op): tile}):
                 assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
             with tuning.reading():
@@ -461,6 +462,17 @@ def _check_narrow_dw_lowerings() -> None:
                 with generation.chosen(grouped_matmul="mosaic"):
                     padded = jax.jit(gradient).trace(*args).lower().compile().memory_analysis()
                 assert selected.temp_size_in_bytes < padded.temp_size_in_bytes
+
+        # Reversing the orientation can leave the template unsplit. The unpadded
+        # dot's split reduction then holds more memory than the padded launch.
+        inputs = tuple(jax.ShapeDtypeStruct((12288, n), bf16) for n in (16, 8192))
+        for stored in (bf16, f32):
+            gradient = functools.partial(gemm.gemm_t, group_sizes=None, out_dtype=stored)
+            with generation.chosen(grouped_matmul="mosaic"):
+                padded = jax.jit(gradient).trace(*inputs).lower().compile().memory_analysis()
+            selected = jax.jit(gradient).trace(*inputs).lower().compile().memory_analysis()
+            assert selected.output_size_in_bytes == padded.output_size_in_bytes
+            assert selected.temp_size_in_bytes <= padded.temp_size_in_bytes
 
         # A valid sided epilogue hook at the measured (8192, 4) FP32 shape stays on Mosaic through public
         # `gemm.gemm_t` without tripping side-free receipt tracing.
