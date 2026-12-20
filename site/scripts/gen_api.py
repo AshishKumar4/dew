@@ -902,6 +902,39 @@ def undocumented(package: griffe.Module, pages: dict[str, Page], home: dict[str,
     return problems
 
 
+def _public_methods(entry: Entry) -> list[str]:
+    """Method names of a class entry that appear in the generated API reference."""
+    if not entry.obj.is_class:
+        return []
+    return [name for name, member in entry.obj.members.items()
+            if P.method(name) and not member.is_alias and member.is_function]
+
+
+def _summary_rows(path: str, page: Page, home: dict[str, str], linker: Linker) -> list[str]:
+    """Summary-table rows for `page`, emitting forwarding anchors for re-exported symbols so existing
+    deep links on re-exporting pages keep landing on their symbols."""
+    anchor = Slugger()
+    for entry in page.entries:
+        if home[entry.canonical] == path:
+            anchor(entry.name)
+            for method_name in _public_methods(entry):
+                anchor(f"{entry.name}.{method_name}")
+    rows = []
+    for entry in page.entries:
+        url = linker.by_path.get(entry.canonical, "")
+        local = home[entry.canonical] == path
+        anchors = ""
+        if not local:
+            ids = [anchor(entry.name), *(anchor(f"{entry.name}.{m}") for m in _public_methods(entry))]
+            anchors = "".join(f'<span id="{ident}"></span>' for ident in ids)
+        note = "" if local else f" Documented in [`{home[entry.canonical]}`](/{page_slug(home[entry.canonical])}/)."
+        rows.append(
+            f"| {anchors}[`{entry.name}`]({url}) | "
+            f"{escape(first_sentence(entry.obj)).replace('|', '&#124;')}{note} |"
+        )
+    return rows
+
+
 def linked(pages: dict[str, Page], home: dict[str, str]) -> Linker:
     """Every documented name's URL: its page and the anchor of its heading there."""
     linker = Linker()
@@ -915,12 +948,10 @@ def linked(pages: dict[str, Page], home: dict[str, str]) -> Linker:
                 url = f"/{page_slug(path)}/#{anchor(entry.name)}"
                 linker.add(entry.canonical, url, entry.name)
                 linker.add(f"{path}.{entry.name}", url)
-                if entry.obj.is_class:
-                    for name, member in entry.obj.members.items():
-                        if P.method(name) and not member.is_alias and member.is_function:
-                            method = f"/{page_slug(path)}/#{anchor(f'{entry.name}.{name}')}"
-                            linker.add(f"{entry.canonical}.{name}", method, f"{entry.name}.{name}")
-                            linker.add(f"{path}.{entry.name}.{name}", method)
+                for name in _public_methods(entry):
+                    method = f"/{page_slug(path)}/#{anchor(f'{entry.name}.{name}')}"
+                    linker.add(f"{entry.canonical}.{name}", method, f"{entry.name}.{name}")
+                    linker.add(f"{path}.{entry.name}.{name}", method)
     return linker
 
 
@@ -974,12 +1005,7 @@ def main() -> None:
         body = []
         if module.docstring:
             body += [prose(module.docstring.value, linker, path, f"/{page_slug(path)}/"), ""]
-        rows = []
-        for entry in page.entries:
-            url = linker.by_path.get(entry.canonical, "")
-            local = home[entry.canonical] == path
-            note = "" if local else f" Documented in [`{home[entry.canonical]}`](/{page_slug(home[entry.canonical])}/)."
-            rows.append(f"| [`{entry.name}`]({url}) | {escape(first_sentence(entry.obj)).replace('|', '&#124;')}{note} |")
+        rows = _summary_rows(path, page, home, linker)
         if rows:
             body += ["| Name | Summary |", "|---|---|", *rows, ""]
         for entry in page.entries:

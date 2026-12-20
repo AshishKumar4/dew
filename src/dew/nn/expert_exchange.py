@@ -25,6 +25,8 @@ from .kernels import formats, generation, projections
 from .programs import holes
 from .sharding import varying_like
 
+__all__ = ["exchange_share"]
+
 
 def exchange_share(slots: int, shards: int) -> int:
     """The most rows one exchange round moves from a device of `slots` slots to one of `shards` shards
