@@ -579,7 +579,7 @@ def as_mx(codes: jax.Array, scales: jax.Array, per: int = 1, *, tiled: bool = Fa
 
 
 def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_blocks, out_dtype, interpret,
-                            sources: tuple) -> jax.Array:
+                            sources: tuple, *, epilogue: Hook | None = None):
     """A blockwise FP8 product of quantized rows (E4M3 codes `[rows, depth]` and their 1 x 128 scales
     `[depth / 128, rows]`) by quantized matrices (K-major codes `[groups, width, depth]` and their 128 x 128
     scales `[groups, depth / 128, width / 128]`), each group `group_blocks` whole 128-row blocks: on
@@ -587,18 +587,28 @@ def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_bloc
     its choice and route the recipe's; the operands restated `as_mx`), else the blockwise product's own
     route (`blockwise_fp8_product`: Hopper's step-scaled walk, else XLA's). `sources`, the arrays the
     operands were quantized from, place the call with its group sizes (`launched_whole`)."""
-    groups, width, depth = blocks.shape
-    taken = mxfp8_takes(MxFp8.laid(jax.ShapeDtypeStruct(rows.shape, rows.dtype)),
-                        MxFp8.laid(jax.ShapeDtypeStruct((groups, width, depth), blocks.dtype)), group_blocks,
+    from dew.nn.kernels.templates.gemm import quantized
+
+    finish = {} if epilogue is None else dict(
+        epilogue=epilogue, out_dtypes=(out_dtype, jnp.uint8, jnp.float32),
+        out_forms=(None, *quantized.rows_forms("blockwise_fp8")), dense=True)
+    taken = mxfp8_takes(MxFp8.laid(rows), MxFp8.laid(blocks), group_blocks,
                         out_dtype=out_dtype, whole=launched_whole(*sources, group_blocks),
-                        interpret_on_cpu=interpret, op=BLOCKWISE_MX)
-    if taken is not None:
-        matrices = as_mx(blocks, jnp.swapaxes(blocks_scales, 1, 2), SCALE_DEPTH, tiled=True)
-        return mxfp8_product(as_mx(rows, rows_scales.T, tiled=True), matrices, group_blocks,
-                             out_dtype=out_dtype, interpret_on_cpu=interpret, decoded=jnp.bfloat16,
-                             taken=taken)
-    return blockwise_fp8_product(rows, blocks, (group_blocks * SCALE_DEPTH).astype(jnp.int32), rows_scales,
-                                 blocks_scales, out_dtype=out_dtype, interpret_on_cpu=interpret)
+                        interpret_on_cpu=interpret, op=BLOCKWISE_MX, **finish)
+    if taken is None:
+        sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
+        if epilogue is None:
+            return blockwise_fp8_product(rows, blocks, sizes, rows_scales, blocks_scales,
+                                         out_dtype=out_dtype, interpret_on_cpu=interpret)
+        return blockwise_fp8_finished(rows, blocks, sizes, rows_scales, blocks_scales,
+                                      interpret_on_cpu=interpret, **finish)
+    lhs = as_mx(rows, rows_scales.T, tiled=True)
+    matrices = as_mx(blocks, blocks_scales.swapaxes(1, 2), SCALE_DEPTH, tiled=True)
+    if epilogue is None:
+        return mxfp8_product(lhs, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                             decoded=jnp.bfloat16, taken=taken)
+    return mxfp8_finished(lhs, matrices, group_blocks, decoded=jnp.bfloat16, taken=taken,
+                          interpret_on_cpu=interpret, **finish)
 
 
 def _quantized_rows_product(rows, rows_scales, w, group_blocks, out_dtype, interpret) -> jax.Array:
@@ -656,11 +666,7 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
     their activation as the down projection's rows (`_rows_hook`: codes and 1 x 128
     scales, `[width / 128, rows]`, as `blockwise_fp8_product` reads its rows' scales). No tensor scales:
     each tile's is its own."""
-    from dew.nn.kernels.templates.gemm import quantized
-
     del tensor_scales
-
-    sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     rows, rows_scales = rows_quantized(x)
     *gate, w_up = w_ins
     up, up_scales = blocks_quantized(as_groups(w_up), k_major=True)
@@ -670,18 +676,9 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
     gated = tuple(_quantized_rows_product(rows, rows_scales.T, matrix, group_blocks, out_dtype, interpret)
                   for matrix in gate)
     epilogue = _rows_hook("blockwise_fp8", activation, out_dtype, gated)
-    dtypes = (out_dtype, jnp.uint8, jnp.float32)
-    forms = (None, *quantized.rows_forms("blockwise_fp8"))
-
-    def stepped():
-        return blockwise_fp8_finished(rows, up, sizes, rows_scales.T, up_scales, epilogue=epilogue,
-                                       out_dtypes=dtypes, out_forms=forms, dense=True,
-                                       interpret_on_cpu=interpret)
-
-    product, codes, scales = mxfp8_finished(
-        as_mx(rows, rows_scales, tiled=True), as_mx(up, up_scales.swapaxes(1, 2), SCALE_DEPTH, tiled=True),
-        group_blocks, epilogue=epilogue, out_dtypes=dtypes, out_forms=forms, dense=True,
-        interpret_on_cpu=interpret, decoded=jnp.bfloat16, apart=stepped, op=BLOCKWISE_MX)
+    product, codes, scales = _blockwise_rows_product(
+        rows, rows_scales.T, up, up_scales, group_blocks, out_dtype, interpret,
+        (rows, w_up, *gated), epilogue=epilogue)
     products = (*gated, product)
     # The codes cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
     codes = jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn)

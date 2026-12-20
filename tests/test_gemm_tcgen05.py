@@ -439,7 +439,8 @@ def test_an_mx_kernel_gradient_of_stated_groups_derives_a_tile_legal_for_their_w
     `test_gemm_mxfp8`'s stated walks)."""
     from dew.nn.kernels import grouped_quantized
 
-    rows, depth, width = sum(held), 2560, 9216
+    # Leave the final two blocks of the buffer unrouted.
+    rows, depth, width = sum(held) + 256, 2560, 9216
     with generation.assumed(generation_name), tuning.seen() as launched:
         jax.make_jaxpr(_mx_kernel_gradient(held))(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
                                                   jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
@@ -450,8 +451,19 @@ def test_an_mx_kernel_gradient_of_stated_groups_derives_a_tile_legal_for_their_w
         target = generation.gpu_target()
         assert op.legal(arguments, config, target), config
         walk = op._priced(arguments, config, target)
+        assert walk is not None
         assert walk.stores * sum(size > 0 for size in held) == walk.output * len(held)
         assert walk.steps == max(held) // config.block_k
+        assert walk.operand_bytes == sum(held) * (depth + width)
+        # Replay the launch's longest-first order. Odd rounds visit their programs in
+        # reverse, including a short last round. Every empty group's tile still stores.
+        per_group = walk.stores // len(held)
+        work = np.repeat(sorted(held, reverse=True), per_group) // config.block_k
+        totals = np.zeros(walk.wave, np.int64)
+        for turn, start in enumerate(range(0, work.size, walk.wave)):
+            runs = work[start:start + walk.wave]
+            totals[:runs.size] += runs[::-1] if turn % 2 else runs
+        assert walk.busiest(1) == totals.reshape(-1, walk.multiprocessors).sum(0).max()
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
@@ -1305,6 +1317,9 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
         # honor the region price when both products fit.
         fused, apart, _ = priced(region, target)
         assert fused is not None and apart is not None and region.finished_bytes > 0
+        assert region.separate.outvars[-1].aval.shape == (region.rows,)
+        assert region.consumers.outvars[-1].aval.shape == (region.finished_bytes // (4 * region.rows),
+                                                          region.rows)
         return priced(dataclasses.replace(region, launches=(fused + apart, region.launches[1])), target)
 
     for tokens, experts in ((4096, 32), (8192, 256)):
@@ -1320,7 +1335,8 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
                        for config in summed), (summed, launches)
     with monkeypatch.context() as patch, generation.assumed("sm103"), tuning.seen() as separate:
         patch.setattr(fused_gemm, "priced", separate_better)
-        gradient, shapes = _combined_pulled(8192, 256)
+        # A fresh signature so the binder derives the deliberately costlier launch.
+        gradient, shapes = _combined_pulled(2048, 256)
         jax.eval_shape(gradient, *shapes)
     assert any(isinstance(each.op, grouped_matmul.MosaicGmm)
                and each.arguments.arguments["out_dtype"] == "float32" for each in separate), separate

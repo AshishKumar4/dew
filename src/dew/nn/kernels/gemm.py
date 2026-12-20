@@ -239,10 +239,10 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         config = XlaConfig(transpose_rhs, precision, compute if straight else None, plain['dense'])
         lhs = lhs if gather is None else rows_gathered_wide(lhs, gather)
-        out = scattered(xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes,
-                                      before, prologue_arrays, prologue_axes, after, epilogue_arrays,
-                                      epilogue_axes, dtypes, several, paired=paired, first=first,
-                                      beside=beside), scatter)
+        out = xla_mainloop(config, lhs if straight else lhs.astype(compute), rhs, group_sizes,
+                           before, prologue_arrays, prologue_axes, after, epilogue_arrays,
+                           epilogue_axes, dtypes, several, paired=paired, first=first,
+                           beside=beside, scatter=scatter)
         return tuple(out[residuals:]) if residuals else out
 
     selected_value = _grouped_bound(value)
@@ -392,7 +392,9 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     # Gathered rows are read where they lie (row 1376), their cotangent summed back into the tokens.
     cotangent, read = combined.read(cotangent, scatter, epilogue=epilogue, first=first)
     # The forward's named outputs (`named`), stored where their rows landed, read in the product's row order.
-    saved = saved if not isinstance(scatter, jax.Array) else tuple(rows_permuted(v, scatter) for v in saved)
+    if isinstance(scatter, jax.Array):
+        saved = quantized.on_rows(saved, stated_forms(epilogue), lambda v: rows_permuted(v, scatter),
+                                  indices=call.named)
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
     # matrix's kernel gradient, or an operand no reverse pass reaches, is never formed.
     hooked = () if hook is None or operand == 0 else (operand,) if isinstance(operand, int) else operand
@@ -1523,7 +1525,8 @@ class Taken[P](NamedTuple):
 
 
 def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array | jax.ShapeDtypeStruct, *,
-                out_dtype, whole: bool,
+                out_dtype, whole: bool, epilogue: Hook | None = None, out_dtypes: tuple = (),
+                out_forms: tuple | None = None, dense: bool = False,
                 interpret_on_cpu: bool = False, op: selection.Op[ScaledCase] = MXFP8
                 ) -> Taken[_Scaled] | None:
     """`mxfp8_product` into `out_dtype` on operands laid as `lhs` and `matrices` (their codes and scales
@@ -1532,8 +1535,10 @@ def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array | jax.ShapeDt
     (`Taken`, which the product's `taken` runs, its route `op`'s) where it runs the template, else None. A
     caller forms its operands' codes only on the route that reads them, its other route's operands its own
     (`projections._mx_backward`'s dequantized kernel gradient)."""
-    scaled = _scaled(lhs, matrices, group_blocks, interpret_on_cpu, dtypes=(jnp.dtype(out_dtype),),
-                     whole=whole)
+    finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
+    scaled = _scaled(lhs, matrices, group_blocks, interpret_on_cpu, epilogue=finish, sides=tiles,
+                     dtypes=tuple(map(jnp.dtype, out_dtypes or (out_dtype,))), out_forms=out_forms,
+                     dense=dense, whole=whole)
     route = selection.decided(op, scaled.case)
     return Taken(scaled, route) if route.kernel == 'mosaic' else None
 
@@ -1651,7 +1656,8 @@ def _scaled(lhs, matrices, group_blocks: jax.Array | jax.ShapeDtypeStruct, inter
     tables = (() if gather is None else (gather_rows(gather),))
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     hooks = NO_HOOKS if epilogue is None else Hooks(
-        epilogue=epilogue, epilogue_axes=side_axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
+        epilogue=epilogue, epilogue_axes=side_axes or (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides),
+        out_dtypes=tuple(dtype.name for dtype in dtypes),
         out_forms=out_forms)
     stored = dtypes[0].name
     # Gathered rows' block scales are the table's rows of the rows' own (`_gathered_scales`), planned from
@@ -1677,16 +1683,15 @@ def _scaled(lhs, matrices, group_blocks: jax.Array | jax.ShapeDtypeStruct, inter
 def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
                    out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
                    decoded=jnp.float32, apart: Callable[[], tuple] | None = None,
-                   op: selection.Op[ScaledCase] = MXFP8) -> tuple[jax.Array, ...]:
+                   taken: Taken[_Scaled] | None = None) -> tuple[jax.Array, ...]:
     """`mxfp8_product`'s fp32 sums through `epilogue`, its several outputs in `out_dtypes` stored as
     `out_forms` states, as `blockwise_fp8_finished`'s: the template's epilogue on Blackwell's block-scaled
     tensor cores, XLA's the same function of its sums (a next product's rows quantized from them,
     `quantized.QuantizedRows`), its side tiles (`sides.finished`) taken after the sums. `dense` and
     `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s; `apart`, `_block_scaled`'s."""
     finish, tiles = hook_sides.finished(epilogue)
-    return _block_scaled(lhs, matrices, group_blocks, op, interpret_on_cpu, epilogue=finish, sides=tiles,
-                         side_axes=(hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles),
-                         dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
+    return _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, epilogue=finish, sides=tiles,
+                         dtypes=tuple(map(jnp.dtype, out_dtypes)), out_forms=out_forms, taken=taken,
                          dense=dense, decoded=decoded, apart=apart)
 
 
@@ -1886,11 +1891,11 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                      dtypes, epilogue is not None, whole=whole, transpose_rhs=transpose_rhs,
                                      interpret=interpret, precision=precision, dense=dense, first=first,
                                      summed_as=summed_as, formed=counts is not None)
-            return scattered(_apart(rows, (rhs, *(() if paired is None else (paired,)), *beside), group_sizes,
-                                     prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
-                                     epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
-                                     transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
-                                     precision=precision, dense=dense, first=first, gather=read), scatter)
+            return _apart(rows, (rhs, *(() if paired is None else (paired,)), *beside), group_sizes,
+                          prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
+                          epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
+                          transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
+                          precision=precision, dense=dense, first=first, gather=read, scatter=scatter)
         if launch is None and isinstance(prologue, Parted) and gather is not None:
             # Gathered ranges no launch reads where they lie: formed apart (`_formed_rows`, row 17035).
             formed = _formed_rows(prologue, lhs, gather, prologue_arrays, prologue_axes, group_sizes)
@@ -1903,11 +1908,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
             # grouped launches taking the rows between, never XLA's ragged dot over every group's matrix.
-            return scattered(kernel(lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
-                                    prologue_arrays,
-                                    epilogue_arrays, paired, first, None, None, None, beside, chained,
-                                    interpret=interpret),
-                             scatter)
+            outputs = kernel(lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
+                             prologue_arrays, epilogue_arrays, paired, first, None, None, None,
+                             beside, chained, interpret=interpret)
+            return quantized.on_rows(outputs, stated_forms(epilogue), lambda v: scattered(v, scatter))
         if not callable(launch) or _UNBUILT.get():
             direct = not interpret and not targets.tpu(generation.gpu_target())
             return portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
@@ -1917,12 +1921,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  joined, beside, chained, *, direct_bf16: bool = False):
         config = XlaConfig(transpose_rhs, precision, dense=dense, direct_bf16=direct_bf16)
-        outs = xla_mainloop(config, lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
-                            prologue,
-                            prologue_arrays, prologue_axes, epilogue, epilogue_arrays, epilogue_axes, dtypes,
-                            several, paired=paired, first=first, joined=joined, beside=beside,
-                            chained=chained)
-        return scattered(outs, scatter)
+        return xla_mainloop(config, lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
+                            prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
+                            epilogue_axes, dtypes, several, paired=paired, first=first, joined=joined,
+                            beside=beside, chained=chained, scatter=scatter)
 
     from .templates.gemm import batched
 
@@ -2290,7 +2292,7 @@ def _apart_rows(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
 
 
 def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
-           epilogue_arrays, epilogue_axes, dtypes, *, several: bool, summed_as: tuple, **options):
+           epilogue_arrays, epilogue_axes, dtypes, *, several: bool, summed_as: tuple, scatter, **options):
     """A paired product no launch takes whole (`grouped_matmul.APART`): each matrix's product through the
     launches that take it (`_gemm`, each reading the rows through `options`' `gather` where given), summed as
     the call's outputs sum (`summed_as`), then the epilogue in
@@ -2308,7 +2310,7 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
         rows = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
         sides = hook_sides.rows(epilogue_arrays, epilogue_axes, group_sizes, rows)
         products = _tupled(epilogue, *products, *sides)
-    return stored_products(products, dtypes, epilogue, several=several)
+    return stored_products(products, dtypes, epilogue, several=several, scatter=scatter)
 
 
 def _prologued(prologue, prologue_meaning, prologue_tiling):

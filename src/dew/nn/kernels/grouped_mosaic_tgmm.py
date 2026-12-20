@@ -111,22 +111,23 @@ class MosaicTgmm(_Mosaic):
 
         return mosaic_tgmm.walked_family(config, self._operand_dtype(ba), target)
 
-    def _stated_walks(self, ba, tile: tiling.Tiles, target) -> tuple[int, ...] | None:
+    def _stated_walks(self, ba, tile: tiling.Tiles, target) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Each group's walk's whole steps at `tile` where the call states its sizes (host constants, read
-        from the call as bound: its probes' stand-ins, `_aligned`, hold its sizes' shape alone), else None:
+        from the call as bound), and the first row of each walk, else two empty tuples:
         the one statement its span's candidates (`_spanned_steps`) and its price (`_span_walks`) read."""
         from .templates.gemm import boundaries, row_tiles
 
         sizes = ba.arguments['sizes']
         if ba.arguments.get('dense') or not row_tiles.static(sizes):
-            return None
+            return (), ()
         family = self.launch_family(ba, tile, target)
         unit = row_tiles.row_unit(family, ba.arguments['tokens'].dtype)
         origin = boundaries.step_origin(family, unit, tile.block_k,
                                         whole=self.K_MAJOR or bool(ba.arguments.get('step_scales')),
                                         sides=ba.arguments.get('prologue_operands', ()),
                                         sides_axes=ba.arguments['hooks'].prologue_axes)
-        return tuple(map(int, row_tiles.group_blocks(sizes, tile.block_k, origin)[2]))
+        _, _, steps, starts = row_tiles.group_blocks(sizes, tile.block_k, origin)
+        return tuple(map(int, steps)), tuple(map(int, starts))
 
     def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
         # A tile's walks: a dense call's one of its stated steps; a grouped call's each group's rows its own
@@ -134,7 +135,7 @@ class MosaicTgmm(_Mosaic):
         # else their total the rows' steps (`walked_rows`), each walk's length set as it runs.
         if ba.arguments.get('dense'):
             return SpanWalks((steps,), steps, 1)
-        if (stated := self._stated_walks(ba, tile, target)) is not None:
+        if stated := self._stated_walks(ba, tile, target)[0]:
             return SpanWalks(stated, sum(stated), len(stated))
         ran, tile = self._ran(ba, tile, target)
         rows = walked_rows(ran.arguments['tokens'], ran.arguments.get('gather'), gradient=True)
@@ -144,7 +145,7 @@ class MosaicTgmm(_Mosaic):
         # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:
         # `mosaic_tgmm.tgmm_stated`); a grouped call's a group's on average, whose rows set its walks as they
         # run, each walk's slots its own (`mosaic.ScaleSpans.ragged`).
-        if (walks := self._stated_walks(ba, tile, target)) is not None:
+        if walks := self._stated_walks(ba, tile, target)[0]:
             # Stated groups: spans up to the longest walk's steps, each walk's slots its own.
             return max(walks) or None
         ran, tile = self._ran(ba, tile, target)
@@ -371,10 +372,17 @@ class MosaicTgmm(_Mosaic):
         # Its steps whole where its runs' are or its operands lie rows-contiguous (`mosaic_tgmm.tgmm`'s).
         whole = whole_steps or self.K_MAJOR
         family = self.launch_family(ba, tile, target)
+        counts, starts = self._stated_walks(ba, tile, target)
+        layout = dict(unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']))
         walk = mosaic_tgmm.tgmm_walked(
             tile, family, rows=rows, m=depth, n=width, groups=groups, per=None if whole else groups,
-            dense=bool(ba.arguments.get('dense')), whole_steps=whole_steps, unstaged=self.unstaged(ba),
-            interpret=bool(ba.arguments['interpret']), group_steps=self._stated_walks(ba, tile, target) or ())
+            dense=bool(ba.arguments.get('dense')), whole_steps=whole_steps, group_steps=counts, **layout)
+        if counts:
+            # Neighbouring groups can read the same rows at a boundary. Count both
+            # windows, clipped at the padded extent where a bounded copy reads zeros.
+            multiple = mosaic_tgmm.tgmm_row_multiple(tile, family, **layout)
+            limit = -(-rows // multiple) * multiple
+            rows = sum(min(n * tile.block_k, limit - start) for n, start in zip(counts, starts, strict=True))
         part = (tile.share, pricing.tile_columns(tile, family))
         hooks = effective_hooks(ba)
         dtype = jnp.dtype(ba.arguments['out_dtype'])

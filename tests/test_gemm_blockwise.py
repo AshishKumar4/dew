@@ -549,7 +549,7 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
 
 
 @INTERPRETS
-def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_own():
+def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_own(monkeypatch):
     """The blockwise FP8 recipe's projection of grouped rows (`projections.blockwise_fp8_projection`: its
     forward, input and kernel gradients) interpreted as a B200's: each product Blackwell's block-scaled one
     (`MosaicMxGmm`, `MosaicMxTgmm`; `projections.as_mx`: each 1 x 128 or 128 x 128 power-of-two scale its
@@ -586,7 +586,12 @@ def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_o
     assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
     # Named on an H100, whose warpgroup MMA takes no block scales: the recipe's step-scaled walk, its chain's
     # too, the Blackwell form's unplanned tile handing the call on (`gemm.BLOCKWISE_MX`).
-    a_blockwise_chain_is_its_two_projections_apart(384, interpret=True)
+    def unused(*args, **kwargs):
+        raise AssertionError("the step-scaled product built unused MX operands")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(projections, "as_mx", unused)
+        a_blockwise_chain_is_its_two_projections_apart(384, interpret=True)
     a_blockwise_chain_is_its_two_projections_apart(384, interpret=True, chip="sm100")
     for got, want in zip(native, blockwise, strict=True):
         np.testing.assert_array_equal(got, want)

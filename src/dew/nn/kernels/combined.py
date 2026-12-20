@@ -198,4 +198,7 @@ def read(cotangent, scatter, *, epilogue, first) -> tuple:
         return cotangent, scatter.rows
     if scatter is None or (epilogue is None and first is None):
         return cotangent, scatter
-    return jax.tree.map(lambda d: rows_permuted(d, scatter), cotangent), None
+    from dew.nn.kernels.templates.gemm import hooks, quantized
+
+    return quantized.on_rows(cotangent, hooks.stated_forms(epilogue),
+                             lambda d: rows_permuted(d, scatter)), None

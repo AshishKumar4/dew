@@ -285,6 +285,9 @@ class Region:
     extra_passes: tuple[float, ...] = ()
     """Additional XLA device-memory copy passes (each in bytes) the fused arm runs outside its launch, such
     as alignment pad and slice copies around a padded kernel-gradient walk."""
+    separate: jax_core.Jaxpr | None = None
+    """The consumer on a materialized product where it differs from the launch's epilogue.
+    A routed pullback sums each full row here, and each block in the epilogue."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -378,7 +381,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     unfused_seconds = forming + max(cost.seconds(launch_unfused, target), walked_unfused or 0.0)
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
     if region.consumers is not None:
-        chain = counted(region.consumers) + cost.Work(
+        chain = counted(region.separate if region.separate is not None else region.consumers) + cost.Work(
             device_bytes=written + region.captured_bytes + output_bytes, kernels=1.0)
         unfused_seconds += xla(chain)
         unfused_work += chain
@@ -401,13 +404,23 @@ def combined_region(hooked, h_tile, plain, p_tile) -> Region:
     sides = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args[4])
     summed = jnp.dtype(p_bound.arguments["out_dtype"])
     acc = jax.ShapeDtypeStruct((rows, width), summed)
-    program = jax.make_jaxpr(hook.after())(acc, *sides).jaxpr
+    after = hook.after()
+
+    def partial(*args):
+        return quantized.stored_all(after(*args), hook.out_forms, dtypes=hook.out_dtypes)
+
+    def complete(*args):
+        *outputs, terms = after(*args)
+        return (*outputs, terms.sum(axis=-1))
+
+    program = jax.make_jaxpr(partial)(acc, *sides).jaxpr
+    separate = jax.make_jaxpr(complete)(acc, *sides).jaxpr
     outputs = quantized.output_bytes(hook.out_dtypes, hook.out_forms)
     partials = quantized.output_bytes(hook.out_dtypes[-1:], hook.out_forms[-1:])
     return Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
                   cost.stored(*args[:2]), program, cost.stored(*sides), rows * width * outputs,
                   forms=hook_forms(launch.launch_family(bound, h_tile, target)),
-                  finished_bytes=rows * width * partials,
+                  finished_bytes=rows * width * partials, separate=separate,
                   launches=(None if fused is None else fused.seconds(h_tile.splits),
                             None if bare is None else bare.seconds(p_tile.splits)))
 

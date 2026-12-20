@@ -1138,14 +1138,28 @@ def test_a_hook_reading_a_whole_side_and_its_whole_row_runs_on_every_route(name,
     hook = Hook(_first_table_centred, (Side(tables, ("whole", "columns")),))
     summed = hooks.StatedEpilogue(_first_table_centred, (), out_forms=(
         quantized.Form(32, transposed=True, summed=True),))
+    order = jnp.asarray(draw.permutation(256), jnp.int32)
+
+    def reduced(lhs):
+        return gemm.gemm(lhs, w, sizes, epilogue=Hook(summed, hook.sides), out_dtype=jnp.float32,
+                         scatter=order, interpret_on_cpu=True)
+
     with generation.assumed(name), generation.chosen(grouped_matmul=route):
         got = gemm.gemm(x, w, sizes, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
-        partials = gemm.gemm(x, w, sizes, epilogue=Hook(summed, hook.sides), out_dtype=jnp.float32,
-                             interpret_on_cpu=True)
+        partials, pull = jax.vjp(reduced, x)
+        weights = jnp.asarray(draw.integers(-2, 3, (4, 256)), jnp.float32)
+        (dx,) = pull(weights)
     acc = jax.lax.ragged_dot(x.astype(jnp.float32), w.astype(jnp.float32), sizes)
     expected = np.asarray(_first_table_centred(acc, tuple(tables)))
     np.testing.assert_array_equal(got, expected)
-    np.testing.assert_array_equal(partials, expected.reshape(256, 4, 32).sum(axis=-1).T)
+    np.testing.assert_array_equal(partials[:, order], expected.reshape(256, 4, 32).sum(axis=-1).T)
+
+    def reference(lhs):
+        full = jax.lax.ragged_dot(lhs.astype(jnp.float32), w.astype(jnp.float32), sizes)
+        terms = _first_table_centred(full, tuple(tables)).reshape(256, 4, 32)
+        return jnp.sum(terms.sum(-1) * weights[:, order].T)
+
+    np.testing.assert_array_equal(dx, jax.grad(reference)(x))
 
 
 @pytest.mark.mesh(devices=2)

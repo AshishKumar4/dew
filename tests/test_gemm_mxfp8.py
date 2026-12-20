@@ -224,13 +224,16 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
 
     def gradient(kernel, out_dtype, tiled=False):
         lhs, rhs = (quantized(each, transpose=True, tiled=tiled) for each in (x, dy))
+        schedule = held if tiled else blocks
         with generation.assumed("sm100"), generation.chosen(**{op.choice: kernel}), tuning.seen() as seen:
             out = jax.jit(lambda lhs, rhs: gemm.block_scaled_gradient(
-                lhs, rhs, held if tiled else blocks, op, out_dtype=out_dtype, interpret_on_cpu=True))(lhs, rhs)
+                lhs, rhs, schedule, op, out_dtype=out_dtype, interpret_on_cpu=True))(lhs, rhs)
             if tiled and kernel == "mosaic":
-                [launch] = [call for call in seen if isinstance(call.op, grouped_quantized.MosaicMxTgmm)]
-                walk = launch.op._priced(launch.arguments, launch.config, generation.gpu_target())
-                assert walk.stores * 2 == walk.output * 3 and walk.steps == 2
+                [(launch, args, config)] = [(c.op, c.arguments, c.config) for c in seen
+                                            if isinstance(c.op, grouped_quantized.MosaicMxTgmm)
+                                            and isinstance(c.config, tiling.Tiles)]
+                walk = launch._priced(args, config, generation.gpu_target())
+                assert walk is not None and walk.stores * 2 == walk.output * 3 and walk.steps == 2
         return out, [type(each.op) for each in seen]
 
     (native, launched), (decoded, _) = gradient("mosaic", jnp.float32), gradient("xla", jnp.float32)

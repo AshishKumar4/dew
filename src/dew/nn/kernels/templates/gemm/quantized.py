@@ -749,6 +749,25 @@ def stored_bytes(dtypes: tuple, forms: tuple | None) -> float:
                for dtype, form in zip(dtypes, forms or (None,) * len(dtypes), strict=True))
 
 
+def on_rows(outs, forms, apply: Callable, *, indices=None):
+    """Apply a row permutation to stored results, their cotangents or named residuals.
+    A transposed scale or block sum has its logical rows on the last axis."""
+    if not forms:
+        return jax.tree.map(apply, outs)
+    forms = _formed(forms)
+    if indices is not None:
+        forms = tuple(forms[i] for i in indices)
+
+    def permute(value, form):
+        if value is None:
+            return None
+        if form is not None and form.transposed:
+            return apply(value.T).T
+        return apply(value)
+
+    return tuple(permute(out, form) for out, form in zip(outs, forms, strict=True))
+
+
 def stored_all(outs, forms: tuple | None, *, dtypes: tuple | None = None):
     """A call's outputs each as its form stores it (`stored`), the outputs as they are where none states
     one: a several-output call's alone (`forms_of`)."""

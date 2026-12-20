@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from flax.typing import PrecisionLike
 
 from dew.nn.kernels import xla_products
-from dew.nn.kernels.templates.gemm import gather_rows, hooks, quantized, routed_rows, sides
+from dew.nn.kernels.templates.gemm import gather_rows, hooks, quantized, routed_rows, scattered, sides
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.precision_values import effective_precision, precision_names
 from dew.nn.sharding import explicit_spec
@@ -89,7 +89,7 @@ def direct_dtype(lhs, lhs_axis: int, rhs, rhs_axis: int, out_dtype, precision: j
 def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
                  epilogue_arrays, epilogue_axes, dtypes, several: bool, *, paired: jax.Array | None = None,
                  first: jax.Array | None = None, joined: jax.Array | None = None, beside: tuple = (),
-                 chained: tuple = ()):
+                 chained: tuple = (), scatter=None):
     """The template's portable mainloop at `config` (docs/design/kernel-templates.md's `xla_mainloop`):
     `gemm`'s arithmetic in XLA, the kernels' products of `lhs`'s dtype summed in at least fp32 (an fp64
     product's in fp64, which no kernel takes), one rounding, a dense call's as XLA's own dot
@@ -151,14 +151,16 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         accs = tuple(accs)
     accs = (functools.reduce(jnp.add, accs),) if chained else accs
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))
-    return stored_products(outs, dtypes, epilogue, several=several)
+    return stored_products(outs, dtypes, epilogue, several=several, scatter=scatter)
 
 
-def stored_products(values, dtypes, epilogue, *, several: bool):
+def stored_products(values, dtypes, epilogue, *, several: bool, scatter):
     """Store whole-program results as their launch does, including block sums and packed codes."""
     forms = hooks.stated_forms(epilogue) if several else None
-    outs = quantized.stored_all(values, forms, dtypes=dtypes)
-    return outs if several else outs[0]
+    typed = tuple(out.astype(dtype) for out, dtype in zip(values, dtypes, strict=True))
+    if not several:
+        return scattered(typed[0], scatter)
+    return quantized.stored_all(scattered(typed, scatter), forms)
 
 
 def as_tuple(outs) -> tuple:
