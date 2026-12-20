@@ -26,6 +26,7 @@ from jax.extend.mlir.dialects import arith, memref, scf, vector
 
 from dew.nn import precision
 from dew.nn.kernels.templates import native
+from dew.nn.kernels.templates.mosaic import READ
 
 THREADS = utils.WARPGROUP_SIZE
 """A warpgroup's threads, a block's positions spread over them."""
@@ -1032,7 +1033,7 @@ def tiled_vector(ref, height: int, *, interpret: bool = False) -> jax.Array:
         return jnp.tile(ref[:].astype(jnp.float32), height)
     layout = blocked(total)
     loaded: Callable[..., jax.Array] = plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(),),
+        arg_types=(READ,),
         return_type=plgpu.ShapeDtypeStruct((total,), jnp.dtype(jnp.float32), layout=layout),
     )(TiledVector(height, width))
     return loaded(ref)
@@ -1069,7 +1070,7 @@ def grouped_load_scalars(ref, row_block, height: int, total: int, *, interpret: 
         return jnp.repeat(ref[row_block, :].astype(jnp.float32), total // height)
     layout, scalar = blocked(total), plgpu.Layout.WG_SPLAT(())
     loaded: Callable[..., jax.Array] = plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(), scalar),
+        arg_types=(READ, scalar),
         return_type=plgpu.ShapeDtypeStruct((total,), jnp.dtype(jnp.float32), layout=layout),
     )(GroupedLoadScalars(height, total))
     return loaded(ref, jnp.asarray(row_block, jnp.int32))
@@ -1088,10 +1089,10 @@ class GroupedLoadScalars:
         group = THREADS // self.height
         f32 = ir.F32Type.get()
         g = arith.divui(native.warpgroup_thread(), native.i32(group))
-        val = memref.load(ref, native.indexed(row_block.registers.item(), g))
-        if val.type != f32:
-            val = arith.extf(f32, val)
-        spread = vector.broadcast(ir.VectorType.get((vec,), f32), val)
+        scalar = memref.load(ref, native.indexed(row_block.registers.item(), g))
+        if scalar.type != f32:
+            scalar = arith.extf(f32, scalar)
+        spread = vector.broadcast(ir.VectorType.get((vec,), f32), scalar)
         return fa.FragmentedArray(_registers=np.array([spread], dtype=object),
                                   _layout=fa.WGStridedFragLayout(shape=(self.total,), vec_size=vec),
                                   _is_signed=None)
@@ -1104,7 +1105,8 @@ def grouped_store_scalars(ref, row_block, values: jax.Array, height: int, *,
         ref[row_block, :] = values[::values.shape[0] // height].astype(ref.dtype)
         return
     scalar = plgpu.Layout.WG_SPLAT(())
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), scalar, blocked(values.shape[0])), return_type=())(
+    args = plgpu.RefType(read=False), scalar, blocked(values.shape[0])
+    plgpu.inline_mgpu(arg_types=args, return_type=())(
         GroupedStoreScalars(height))(ref, jnp.asarray(row_block, jnp.int32), values.astype(jnp.float32))
 
 
@@ -1120,20 +1122,20 @@ class GroupedStoreScalars:
         tid = native.warpgroup_thread()
         g = arith.divui(tid, native.i32(group))
         lead = arith.cmpi(arith.CmpIPredicate.eq, arith.remui(tid, native.i32(group)), native.i32(0))
-        val = vector.extract(values.registers.flat[0], [], [0])
+        scalar = vector.extract(values.registers.flat[0], [], [0])
         with utils.when(lead):
-            memref.store(val, ref, native.indexed(row_block.registers.item(), g))
+            memref.store(scalar, ref, native.indexed(row_block.registers.item(), g))
 
 
 def grouped_reduce_partial(values: jax.Array, smem, dest, index, height: int, width: int, *,
                            interpret: bool = False) -> None:
-    """Reduce `blocked(height * width)` FP32 accumulators across `height` groups into `dest[index, :width]`."""
+    """Reduce `blocked(height * width)` accumulators over the packed rows into `dest[index, :width]`."""
     if interpret:
         dest[index, :] = values.reshape(height, width).sum(axis=0)
         return
     scalar = plgpu.Layout.WG_SPLAT(())
     plgpu.inline_mgpu(
-        arg_types=(blocked(height * width), plgpu.RefType(), plgpu.RefType(), scalar),
+        arg_types=(blocked(height * width), plgpu.RefType(), plgpu.RefType(read=False), scalar),
         return_type=(),
     )(GroupedReducePartial(height, width))(values, smem, dest, jnp.asarray(index, jnp.int32))
 
@@ -1156,14 +1158,14 @@ class GroupedReducePartial:
             at = native.indexed(arith.addi(first, native.i32(i)))
             memref.store(vector.extract(held, [], [i]), smem, at)
         utils.warpgroup_barrier()
-        idx = index.registers.item()
+        program = index.registers.item()
 
         def finish(col):
             acc = memref.load(smem, native.indexed(col))
             for row in range(1, self.height):
                 at = arith.addi(col, native.i32(row * self.width))
                 acc = arith.addf(acc, memref.load(smem, native.indexed(at)))
-            memref.store(acc, dest, native.indexed(idx, col))
+            memref.store(acc, dest, native.indexed(program, col))
 
         if self.width < THREADS:
             with utils.when(arith.cmpi(arith.CmpIPredicate.ult, tid, native.i32(self.width))):

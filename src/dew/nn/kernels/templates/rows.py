@@ -994,29 +994,10 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         # takes the warpgroup's path and its staging rather than masking off part of each tile.
         columns = _dividing(width, columns) or columns
     direct = warpgroup and width % columns == 0 and columns % scan.THREADS == 0
-    # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,
-    # its map reading them back, where they fit beside the reduction's scratch; a parted source's row its
-    # parts' columns side by side, as it lies.
-    family = bundles.of(target.generation, jnp.bfloat16, scoped=True) if direct else None
-    staged = tuple(staged_row(width * n, a.dtype) for a, n in rowed) if family is not None else ()
-    staging = family is not None and width > columns and _fits(family, target, staged)
-    # A forward row too wide for one CTA's shared memory split over a pair where the GPU runs pairs, each
-    # CTA staging its half and the pair's total handed between them (`across.total_across_pair`, QuACK's
-    # cluster reduction); never interpreted, whose interpreter signals no peer's barrier, nor where its map
-    # sums its rows (`along`), whose halves each CTA would sum and write alone.
-    scratch = staged if staging else ()
-    if (family is not None and not staging and not interpret and statistics is None and not along
-            and width % (2 * columns) == 0 and target.architecture.cluster >= 2):
-        halves = (*(staged_row(width // 2 * n, a.dtype) for a, n in rowed),
-                  *across.pair_totaling(PAIRED_TILE).values())
-        scratch = halves if _fits(family, target, halves) else ()
-    paired = bool(scratch) and not staging
-    staged_partial = False
-    if family is not None and partial and width > columns:
-        buffered = (*scratch, staged_row(width, jnp.float32))
-        if _fits(family, target, buffered):
-            scratch, staged_partial = buffered, True
+    scratch, staged, paired, staged_partial = (), 0, False, False
     if direct:
+        scratch, staged, paired, staged_partial = _reduction_scratch(
+            target, rowed, width, columns, partial=partial, pair=not (interpret or reverse or along))
         groups = _wave(target, size, width, period, columns, live, scratch, paired=paired,
                        asked=asked, mosaic=mosaic)
     count = groups * period
@@ -1036,7 +1017,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
                   else outputs.output(each.dtype, m, each.count) for each in along),
                 side)
     entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish,
-                       staged=len(rowed) if (staging or paired) else 0, scratched=len(scratch),
+                       staged=staged, scratched=len(scratch),
                        paired=paired, spread=spread, along=along, parts=parts, formed=formed,
                        uneven=uneven, staged_partial=staged_partial)
     args = (*arrays, weight, statistics)
@@ -1048,6 +1029,27 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         return _warpgroup(body, args, out_type, name=name, grid=(count,), width=columns, vectors=live,
                           interpret=interpret, scratch=scratch, cluster=2 if paired else 1, stated=stated)
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
+
+
+def _reduction_scratch(target, rowed, width, columns, *, partial: bool, pair: bool):
+    """Stage the source rows between passes, and the weight partial between steps, where
+    they fit. A wide forward without side reductions may split the row across two CTAs."""
+    if width == columns:
+        return (), 0, False, False
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
+    scratch = tuple(staged_row(width * n, a.dtype) for a, n in rowed)
+    if not _fits(family, target, scratch):
+        if pair and width % (2 * columns) == 0 and target.architecture.cluster >= 2:
+            halves = (*(staged_row(width // 2 * n, a.dtype) for a, n in rowed),
+                      *across.pair_totaling(PAIRED_TILE).values())
+            if _fits(family, target, halves):
+                return halves, len(rowed), True, False
+        scratch = ()
+    if partial:
+        buffered = (*scratch, staged_row(width, jnp.float32))
+        if _fits(family, target, buffered):
+            return buffered, len(scratch), False, True
+    return scratch, len(scratch), False, False
 
 
 def grouped_height(target, size: int, width: int, period: int, dtype, *, mosaic: bool) -> int | None:
@@ -1077,10 +1079,10 @@ def _grouped_reduce_rows(arrays: list, weight, statistics, terms: Callable, fini
     scratch = (gpu.SMEM((total,), jnp.float32),) if partial else ()
     groups = _wave(target, blocks, total, 1, total, live, scratch, paired=False, asked=asked, mosaic=True)
     trips = pl.cdiv(blocks, groups)
-    flat_arrays = [None if a is None else a.reshape(blocks, total) for a in arrays]
+    x = arrays[0].reshape(blocks, total)
+    flat_arrays = [x, *(None if a is None else a.reshape(blocks, total) for a in arrays[1:])]
     flat_stats = None if statistics is None else statistics.reshape(blocks, height)
-    ref_x = flat_arrays[0]
-    m, n_flat = outputs.axis(ref_x, 0), outputs.axis(ref_x, 1)
+    m, n_flat = outputs.axis(x, 0), outputs.axis(x, 1)
     side = (outputs.output(jnp.float32, m.sized(groups), width) if partial else
             None if reverse else outputs.output(jnp.float32, m, height))
     out_type = (*(None if dt is None else outputs.output(dt, m, n_flat) for dt in dtypes), side)
@@ -1103,9 +1105,9 @@ def _grouped_reduce_rows(arrays: list, weight, statistics, terms: Callable, fini
             vals, carry = terms(*reads, weight=weights, statistic=stat, mask=True)
             summed = scan.grouped_summed(vals, group, interpret=interpret)
             outs, other = finish(carry, summed)
-            for out_ref, val in zip(written, outs, strict=True):
+            for out_ref, value in zip(written, outs, strict=True):
                 if out_ref is not None:
-                    scan.owned_store(out_ref.at[block_idx], val.astype(out_ref.dtype))
+                    scan.owned_store(out_ref.at[block_idx], value.astype(out_ref.dtype))
             if saved is None:
                 scan.grouped_store_scalars(extra, block_idx, other, height, interpret=interpret)
                 return accumulated
@@ -1115,7 +1117,7 @@ def _grouped_reduce_rows(arrays: list, weight, statistics, terms: Callable, fini
         whole, rest = divmod(blocks, groups)
         walks = whole + (index < rest).astype(jnp.int32) if rest else whole
         final = step(0, initial) if blocks == groups else lax.fori_loop(0, walks, step, initial)
-        if partial:
+        if final is not None:
             scan.grouped_reduce_partial(final, refs[-1], extra, index, height, width, interpret=interpret)
 
     stated = walked_rows(blocks, trips)
@@ -1371,14 +1373,15 @@ class _Reduction:
         whole, rest = divmod(self.size // self.period, self.groups)
         return whole + (group < rest).astype(jnp.int32)
 
+    def buffers(self, scratch, steps):
+        """Source rows followed by the pair's exchanges or the reverse's weight partial."""
+        rest = scratch[self.staged:]
+        totaling = dict(zip(across.pair_totaling(PAIRED_TILE), rest, strict=True)) if self.paired else None
+        partial = _HeldRows(rest[0], self.columns, steps) if self.staged_partial else None
+        return scratch[:self.staged] or None, totaling, partial
+
     def run(self, inputs, *refs):
         *sources, scale, saved = refs[:inputs + 2]
-        scratch = refs[len(refs) - self.scratched:]
-        stages = scratch[:self.staged] or None
-        rest_scratch = scratch[self.staged:]
-        partial_buf = rest_scratch[-1] if self.staged_partial else None
-        totaling = dict(zip(across.pair_totaling(PAIRED_TILE), rest_scratch, strict=True)
-                        ) if self.paired else None
         *written, extra = refs[inputs + 2:len(refs) - self.scratched]
         cut = len(written) - len(self.along)
         destinations, alongs = written[:cut], written[cut:]
@@ -1386,7 +1389,7 @@ class _Reduction:
         group, residue = index // self.period, index % self.period
         steps = pl.cdiv(self.width, self.columns)
         partial = saved is not None and scale is not None
-        held_partial = _HeldRows(partial_buf, self.columns, steps) if partial_buf is not None else None
+        stages, totaling, held_partial = self.buffers(refs[len(refs) - self.scratched:], steps)
         # A pair's CTA walks its half of each row's tiles, staged from the half's first column.
         rank = lax.axis_index(rings.CLUSTER) if self.paired else 0
         # Its tiles' count static whatever its rank, its first tile its own: a loop of the CTA's own trips,
@@ -1582,6 +1585,7 @@ class _RowPlan(NamedTuple):
     scratch: tuple
     held: int
     vectors: int
+    staged: int = 0
 
 
 def _row_walk_vectors(walk: ColumnWalk) -> int:
@@ -1592,7 +1596,8 @@ def _row_walk_vectors(walk: ColumnWalk) -> int:
     return inputs + max(walk.sums, outputs_v)
 
 
-def _row_plan(width: int, walk: ColumnWalk, *, kept: int, mosaic: bool) -> _RowPlan | None:
+def _row_plan(width: int, walk: ColumnWalk, *, kept: int, mosaic: bool,
+              rowed: tuple = ()) -> _RowPlan | None:
     """`row_walk`'s launch: the widest warpgroup tile dividing `width` (`_dividing`) whose live tiles fit a
     thread's registers beside its scalars and `kept` values, its scratch, and the programs a multiprocessor
     holds by its registers and its shared memory (`held_programs`); None where no warpgroup walks it."""
@@ -1609,6 +1614,13 @@ def _row_plan(width: int, walk: ColumnWalk, *, kept: int, mosaic: bool) -> _RowP
     scratch = (*((scan.together_scratch(walk.sums),) if walk.sums else ()),
                *((gpu.SMEM((rows_summed, width), jnp.float32),) if rows_summed else ()))
     held = held_programs(target, columns, peak_vectors, scalars=row_scalars, scratch=scratch)
+    if rowed and width > columns and walk.sums:
+        stages = tuple(staged_row(width * n, a.dtype) for a, n in zip(rowed, walk.rowed, strict=True))
+        staged = held_programs(target, columns, peak_vectors, scalars=row_scalars,
+                               scratch=(*scratch, *stages))
+        # Two passes over the sources become one. Keep at least half the resident walks.
+        if staged and 2 * staged >= held:
+            return _RowPlan(columns, (*scratch, *stages), staged, peak_vectors, len(stages))
     return _RowPlan(columns, scratch, held, peak_vectors) if held else None
 
 
@@ -1765,24 +1777,13 @@ def row_walk(rowed: tuple, scalars: tuple, summed: Callable | None, finished: Ca
     a `TableMix` skipping zero weights uniformly."""
     kept = 0 if keeping is None else keeping[0]
     noted, note = (0, None) if noting is None else noting
-    plan = _row_plan(width, walk, kept=kept, mosaic=mosaic)
+    plan = _row_plan(width, walk, kept=kept, mosaic=mosaic, rowed=rowed)
     if plan is None:
         raise ValueError(f"no warpgroup walks a {width}-wide row of {walk}")
     size, target = rowed[0].shape[0], _target()
-    columns, scratch, held, peak_vectors = plan
+    columns, scratch, held, peak_vectors, staged_count = plan
     tiles, rows_summed = width // columns, sum(walk.accumulated)
     row_scalars = walk.scalars_for(direct=False) + kept
-    staged_count = 0
-    if tiles > 1 and walk.sums > 0:
-        row_stages = tuple(staged_row(width * parts, arr.dtype)
-                           for arr, parts in zip(rowed, walk.rowed, strict=True))
-        staged_held = held_programs(target, columns, peak_vectors, scalars=row_scalars,
-                                    scratch=(*scratch, *row_stages))
-        # Two passes over the sources become one. Keep at least half the resident walks.
-        if 2 * staged_held >= held:
-            scratch = (*scratch, *row_stages)
-            held = staged_held
-            staged_count = len(row_stages)
     programs = max(1, min(size, (target.multiprocessors or 1) * held))
     rpers = tuple(size // array.shape[0] for array in rowed)
     pers = tuple(size // array.shape[0] for array in scalars)

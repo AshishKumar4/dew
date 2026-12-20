@@ -443,10 +443,10 @@ def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(
     assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
 
 
-@pytest.mark.parametrize(("widths", "beside"), [((320, 4), False), ((256, 128), True)],
-                         ids=["a site's rank and its inject", "whole tiles"])
-def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widths, beside):
-    """A gated residual site's projections of 32,768 rows of 8,192 on a compile-only B300
+@pytest.mark.parametrize(("rows", "widths", "beside"), [
+    (8192, (320, 4), False), (32768, (320, 4), False), (32768, (256, 128), True)])
+def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(rows, widths, beside):
+    """A gated residual site's projections of rows of 8,192 on a compile-only B300
     (`joined.concatenated_dense`: a site's 320-wide rank beside its 4-wide inject, and two whole-tile
     widths), lowered and compiled end to end with gradients: side by side where `gemm_route.beside_pays`
     prices no slower (whole tiles), else one concatenated launch (`(320, 4)`), with one shared forward
@@ -460,9 +460,9 @@ def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widt
     from dew.nn.kernels.templates import assembled, refusals
 
     pair = _ConcatenatedPair(widths=widths)
-    x = jax.ShapeDtypeStruct((1, 32768, 8192), jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((1, rows, 8192), jnp.bfloat16)
     params = jax.eval_shape(pair.init, jax.random.key(0), x)
-    cotangents = tuple(jax.ShapeDtypeStruct((1, 32768, width), jnp.bfloat16) for width in widths)
+    cotangents = tuple(jax.ShapeDtypeStruct((1, rows, width), jnp.bfloat16) for width in widths)
     b300 = jax.sharding.Mesh(compile_only_gpus("sm103", 1), ("data",))
     with compiling_for("sm103", b300), refusals.scope(), tuning.seen() as launches:
         traced = jax.jit(with_gradients(pair.apply)).trace(params, x, cotangents)
@@ -470,7 +470,7 @@ def test_a_b300s_concatenation_joins_side_by_side_where_it_prices_no_slower(widt
         executable = lowered.compile()
     assert not refusals.misses()
     outputs, _, _ = traced.out_info
-    assert tuple(out.shape for out in outputs) == ((1, 32768, widths[0]), (1, 32768, widths[1]))
+    assert tuple(out.shape for out in outputs) == ((1, rows, widths[0]), (1, rows, widths[1]))
     forwards = [obs for obs in launches
                 if isinstance(obs.op, grouped_matmul.MosaicGmm) and not obs.arguments.arguments["trans_rhs"]]
     input_grads = [obs for obs in launches

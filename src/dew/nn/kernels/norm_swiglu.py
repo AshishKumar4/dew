@@ -984,7 +984,6 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
             stored, summed = formed_rows.laid_outputs(
                 formed_rows.streams_consumed(cotangent, parted, dstreams, held, dx_dtype), stored_as)
             return (None, *stored, dgate), dy * normalized, (*(stream * dx for stream in streams), *summed)
-        # The cotangent's fused consumers' outputs, each side spread over its tile (`formed_rows.Cotangent`).
         fused = () if cotangent is None else tuple(cotangent(dx.astype(dx_dtype), *(
             jnp.broadcast_to(side, dx.shape) for side in held)))
         if branch is None:
@@ -1006,7 +1005,6 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
                else (rows.Along(),) if branch is not None else ()), parts=parts,
         parted=(*first, None, None, None, None, "values", *side_parts) if collapsed else (), formed=engine)
     written, (dgate, *summed, partial) = made[:len(stored_dtypes)], made[len(stored_dtypes):]
-    # A branch's injection's cotangent a value a row, or each stream's weight's (`[rows, parts]`), as written.
     injected = summed[0] if summed else None
     fused = formed_rows.stored_outputs(written, summed[1:], stored_as)
     return (dx, dgate, injected, partial, *((fused,) if cotangent is not None else ()))
@@ -1152,7 +1150,8 @@ def _norm_walk(ba, *, reverse: bool):
     width, size = _row_width(ba), x.shape[0]
     target = generation.interpreted_target() if interpret else generation.gpu_target()
     period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
-    lowers = rows.warpgroups(target, True) and _warpgroup_lowers(args.get('epilogue'), reverse, interpret)
+    lowers = rows.warpgroups(target, mosaic=True) and _warpgroup_lowers(
+        args.get('epilogue'), reverse, interpret)
     branch = args.get('branch')
     if (lowers and args.get('collapse') is None and args.get('inject') is None
             and args.get('cotangent') is None

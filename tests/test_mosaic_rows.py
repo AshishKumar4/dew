@@ -396,28 +396,36 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
 def test_blackwell_norms_share_rows_within_warps_or_stage_their_partials(width, gated):
     """The normalized rows, their input gradients and their accumulated scale gradient all
     use the same row boundaries, including several different rows sharing one warpgroup."""
+    from reference_error import assert_fp32_reduction_bound
+
     from dew.nn.norms import gated_rms_normalized, rms_normalized
 
-    def step(x, scale, gate, dy, *, implementation="pallas"):
+    def step(x, scale, gate, dy):
         def norm(a, w, g):
             if gated:
-                return gated_rms_normalized(a, g, w, 1e-6, a.dtype, "silu", implementation=implementation)
-            return rms_normalized(a, w, 1e-6, a.dtype, False, False, fp32_statistics=True,
-                                  implementation=implementation)
+                return gated_rms_normalized(a, g, w, 1e-6, a.dtype, "silu", implementation="pallas")
+            return rms_normalized(a, w, 1e-6, a.dtype, scale_offset=False, scale_after_cast=False,
+                                  fp32_statistics=True, implementation="pallas")
 
         y, pull = jax.vjp(norm, x, scale, gate)
         return y, *pull(dy)
 
     rng = np.random.default_rng(width)
-    x, gate, dy = (jnp.asarray(rng.integers(-2, 3, (32, width)), jnp.bfloat16) for _ in range(3))
+    x, gate, dy = (jnp.asarray(rng.choice([-1, 1], (32, width)), jnp.bfloat16) for _ in range(3))
+    # Vary each row's statistic and each column's scale independently.
+    x = x * jnp.asarray(rng.choice([1, 2, 4], (32, 1)), x.dtype)
     args = (x, jnp.asarray(rng.choice([-1, 1], width), jnp.float32), gate, dy)
     with generation.assumed("sm103", interpreted=True):
         got = step(*args)
     with generation.assumed("sm90", interpreted=True):
         want = step(*args)
-    for actual, ref in zip(got, want, strict=True):
-        np.testing.assert_allclose(np.asarray(actual, np.float32), np.asarray(ref, np.float32),
-                                   rtol=1e-5, atol=1e-5)
+    for index, (actual, ref) in enumerate(zip(got, want, strict=True)):
+        if index == 2:
+            # dscale sums one product per row. Normalized inputs, SiLU and dy are
+            # each bounded by one for these rows. Packed lanes change the sum order.
+            assert_fp32_reduction_bound(actual, ref, x.shape[0], x.shape[0])
+        else:
+            np.testing.assert_array_equal(actual, ref)
     with generation.assumed("sm103"), refusals.scope():
         def lower():
             return lowered_for(step, tuning.shapes(args), "sm103")

@@ -951,8 +951,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tabled = self._gathered(ba) is not None or ba.arguments.get('scatter') is not None
         # A pair doubles the accumulator width, possibly leaving only one turn beside its scales.
         # Price that lost overlap against a single CTA's walk instead of taking the first legal pair.
+        # A kernel gradient with a narrow free axis may fit a full single-CTA width
+        # where the pair can only issue narrow tiles. Include both before choosing a split.
+        gradient = self.STAGED_ROWS and call.arguments.get('dense')
         ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
-                  if (tabled or self.BLOCK_SCALED) and not apart else None)
+                  if (tabled or self.BLOCK_SCALED or gradient) and not apart else None)
         for layouts in self._groups(ba, target):
             tiles = []
             for tried in derivation.paired_first(layouts, rows, narrower=True):

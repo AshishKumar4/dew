@@ -124,30 +124,40 @@ def beside_pays(candidate: Beside) -> bool:
     whole column tiles, `MosaicGmm._priced`) price no slower than one product of them concatenated (their
     widths together, padded once) and its output split into each one's, read and written apart: the choice of
     a caller whose alternative is that concatenation (`joined.concatenated_dense`), each launch's walk at the
-    tile it derives (`derived_seconds`); side by side where either prices nothing (a target stating no rate).
-    A B300 site's rank of 320 beside its 4-wide inject over 32768 rows of 8192 prices 198 us so, 169 us
-    concatenated."""
+    tile it derives and the copies at its boundaries. Keep the separate matrices where either walk
+    has no quote."""
     rows, matrices, out_dtype, precision, whole, case = candidate
     target = generation.gpu_target()
-    beside = _mosaic_seconds(case, target)
+    beside = _projection_seconds(case, target, concatenated=False)
     width = sum(matrix.shape[-1] for matrix in matrices)
     joined = jax.ShapeDtypeStruct((1, matrices[0].shape[0], width), matrices[0].dtype)
     call, product = _gemm_call(rows, joined, DENSE_SIZES, None, (), (), None, (), (), (jnp.dtype(out_dtype),),
                                several=False, transpose_rhs=False, interpret=False, precision=precision,
                                dense=True, paired=None, first=None, gather=None, scatter=None, summed_as=())
-    concatenated = _mosaic_seconds(grouped_matmul.grouped_case(*call, product=product, whole=whole), target)
-    if beside is None or concatenated is None or not target.memory_rate:
-        return True
-    split = 2 * rows.shape[0] * width * jnp.dtype(out_dtype).itemsize / target.memory_rate
-    return beside <= concatenated + split + (target.launch_seconds or 0.0)
+    single = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+    concatenated = _projection_seconds(single, target, concatenated=True)
+    return beside is None or concatenated is None or beside <= concatenated
 
 
-def _mosaic_seconds(case, target) -> float | None:
-    """The seconds Mosaic GPU's launch of `case` walks at the tile it derives (`MosaicGmm.derived_seconds`),
-    None where it derives none or the target states no rate."""
+def _projection_seconds(case, target, *, concatenated: bool) -> float | None:
+    """Time the launch and each matrix packed before it and output sliced after it.
+    Concatenating the weights and splitting the result can include their padding. Separate
+    matrices need those copies only on the widths their tile pads."""
     implementation, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
-    assert isinstance(implementation, grouped_matmul.MosaicGmm)  # the call binds Mosaic GPU's launch by name
-    return implementation.derived_seconds(bound, target)
+    if not target.memory_rate or (tile := implementation.eligible_tile(bound, target)) is None:
+        return None
+    seconds = implementation._walk_seconds(bound, tile, target)
+    family = implementation.launch_family(bound, tile, target)
+    original, padded = implementation._aligned_extents(bound, family, target, config=tile)
+    args = bound.arguments
+    matrix, rows = args['kernel'], args['tokens']
+    per_column = (matrix.shape[1] * matrix.dtype.itemsize
+                  + rows.shape[0] * jnp.dtype(args['out_dtype']).itemsize)
+    for axis, width in original.items():
+        if axis != 'depth' and (concatenated or width != padded[axis]):
+            seconds += (width + padded[axis]) * per_column / target.memory_rate + 2 * (
+                target.launch_seconds or 0.0)
+    return seconds
 
 
 def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed_as: tuple,
