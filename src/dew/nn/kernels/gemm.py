@@ -64,7 +64,7 @@ from dew.nn.kernels.gemm_xla import (
     XlaConfig,
     as_tuple,
     gathered as _gathered,
-    stored_outputs,
+    stored_products,
     stored_through as _stored_through,
     transposed_mainloop,
     xla_mainloop,
@@ -2308,7 +2308,7 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
         rows = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
         sides = hook_sides.rows(epilogue_arrays, epilogue_axes, group_sizes, rows)
         products = _tupled(epilogue, *products, *sides)
-    return stored_outputs(products, dtypes, epilogue, several=several)
+    return stored_products(products, dtypes, epilogue, several=several)
 
 
 def _prologued(prologue, prologue_meaning, prologue_tiling):

@@ -169,20 +169,11 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                            prologue_operands=prologue_operands, prologue_axes=prologue_axes,
                            exact_sums=exact_sums, gather=gather, dense=dense, registers=registers,
                            shared=shared, epilogue=(epilogue, epilogue_operands, epilogue_axes))
-    # Dew: the rows padded to a multiple of 8, as `gmm`'s, past every group; to whole row blocks where the
-    # family's loads read past an operand unpredicated (its last group's last block). A table is padded to
-    # whole row blocks always, a pad reading row 0 of its operand, which stays as it is: its producer reads
-    # a step's entries by plain loads, which no TMA bounds (`_walked_rows`).
-    # A rows-contiguous call's stages are read whole as ever (`_whole_stages`).
-    # A stage read as loaded (`rows_unstaged`) zeroes no rows past the call's, so its rows are padded to whole
-    # steps wherever its loads past them do not read zeros (an interpreted slice clamps).
+    # Pad tables to whole steps. Operands with bounded loads need only whole copy units.
     multiple = tgmm_row_multiple(tiles, family, unstaged=unstaged, interpret=bool(interpret))
     lhs, rhs, beside, tables, slots = _tgmm_rows_padded((lhs, rhs), beside, tables, row_axis=int(k_major),
         multiple=multiple, block_k=block_k, origin=origin, interpret=bool(interpret), family=family)
-    # The steps the groups' walks take together over the padded rows: whole ones where no group starts within
-    # a step, else at most one more for each group starting after the first and no more groups nonempty than
-    # the call's rows (`pricing.walked_tiles`), a split's runs of a group none. A group's steps from its own
-    # first row (`group_blocks` at `origin`) are no more than the block grid's steps over its rows.
+    # Host schedules state exact steps. Dynamic ones use the bound from the padded layout.
     schedule = row_tiles.walk_tables(sizes, block_k, origin)
     steps = tuple(map(int, schedule[3])) if row_tiles.static(sizes) else ()
     walk = tgmm_walked(tiles, family, rows=k, m=m, n=n, groups=g, group_steps=steps,

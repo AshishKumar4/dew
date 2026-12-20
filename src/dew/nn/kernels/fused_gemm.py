@@ -399,12 +399,12 @@ def combined_region(hooked, h_tile, plain, p_tile) -> Region:
     args, options = hooked.stated
     hook = options["hooks"]
     sides = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args[4])
-    result = jnp.dtype(p_bound.arguments["out_dtype"])
-    acc = jax.ShapeDtypeStruct((rows, width), result)
+    summed = jnp.dtype(p_bound.arguments["out_dtype"])
+    acc = jax.ShapeDtypeStruct((rows, width), summed)
     program = jax.make_jaxpr(hook.after())(acc, *sides).jaxpr
     outputs = quantized.output_bytes(hook.out_dtypes, hook.out_forms)
     partials = quantized.output_bytes(hook.out_dtypes[-1:], hook.out_forms[-1:])
-    return Region(rows, depth, width, hooked.product.compute, result, hooked.product.precision,
+    return Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
                   cost.stored(*args[:2]), program, cost.stored(*sides), rows * width * outputs,
                   forms=hook_forms(launch.launch_family(bound, h_tile, target)),
                   finished_bytes=rows * width * partials,

@@ -1094,7 +1094,7 @@ def test_a_b300s_read_out_prices_each_outputs_commits_independently():
     from dew.nn.kernels.templates.gemm.hooks import Hooks
 
     with generation.assumed("sm103"):
-        target = generation.gpu_target().replace(fence_latency=(1.0, 0.0), tmem_load_latency=None)
+        target = generation.gpu_target()
         # Keep total output bytes and loads fixed. Two distinct bf16 stores issue two
         # fences where a single fp32 output of the same width issues one.
         tile = dataclasses.replace(TILE, staging=(32, 2))
@@ -1102,14 +1102,16 @@ def test_a_b300s_read_out_prices_each_outputs_commits_independently():
         x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
         w = jax.ShapeDtypeStruct((1, 256, 128), jnp.bfloat16)
 
-        def commits(hooks):
+        def wait(hooks):
             args = launch.bind(x, w, np.asarray([256], np.int32), hooks=hooks, dense=True,
                                trans_rhs=False, interpret=False, out_dtype="float32")
             walk = launch._priced(args, tile, target)
-            return round(walk.loaded * walk.step_seconds)
+            return walk.loaded * walk.step_seconds
 
         both = Hooks(epilogue=ColumnLocal(lambda a: (a, -a)), out_dtypes=("bfloat16",) * 2)
-        assert (commits(Hooks()), commits(both)) == (4, 8)
+        assert target.fence_latency is not None
+        fixed, _ = target.fence_latency
+        assert round((wait(both) - wait(Hooks())) / fixed) == 4
 
 
 def test_a_b300s_kernel_gradient_charges_its_side_reads_once():

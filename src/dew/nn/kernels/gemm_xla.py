@@ -151,10 +151,10 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         accs = tuple(accs)
     accs = (functools.reduce(jnp.add, accs),) if chained else accs
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))
-    return stored_outputs(outs, dtypes, epilogue, several=several)
+    return stored_products(outs, dtypes, epilogue, several=several)
 
 
-def stored_outputs(values, dtypes, epilogue, *, several: bool):
+def stored_products(values, dtypes, epilogue, *, several: bool):
     """Store whole-program results as their launch does, including block sums and packed codes."""
     forms = hooks.stated_forms(epilogue) if several else None
     outs = quantized.stored_all(values, forms, dtypes=dtypes)
