@@ -1636,7 +1636,7 @@ class ScaledPlan(NamedTuple):
             summed = xla_products.xla_ragged_dot(values, jnp.swapaxes(mat_val, 1, 2), sizes,
                                                  precision=jax.lax.Precision.DEFAULT,
                                                  preferred_element_type=jnp.float32)
-            return _finished(summed, side_args, hooks.epilogue, dtypes, hooks.out_forms)
+            return _finished(summed, side_args, hooks.after(), dtypes, hooks.out_forms)
 
         def mosaic(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest, interpret):
             gather_arg, side_args = rest[:len(tables)], rest[len(tables):]

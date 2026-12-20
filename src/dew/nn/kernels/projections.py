@@ -1032,17 +1032,19 @@ def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), ord
 
     def encoded(tiled, live=None):
         if scales:
-            return (NvFp4Block.quantized(x, scales[0], transpose=True, slices=order[0], tiled=tiled),
-                    NvFp4Block.quantized(tokens, scales[1], transpose=True, live=live, slices=order[1],
-                                         tiled=tiled))
+            rows = NvFp4Block.quantized(x, scales[0], transpose=True, slices=order[0], tiled=tiled)
+            dy = NvFp4Block.quantized(tokens, scales[1], transpose=True, live=live, slices=order[1],
+                                       tiled=tiled)
+            return rows, dy, (rows.scale, dy.scale)
         return (MxFp8.quantized(x, transpose=True, tiled=tiled),
-                MxFp8.quantized(tokens, transpose=True, tiled=tiled, live=live))
+                MxFp8.quantized(tokens, transpose=True, tiled=tiled, live=live), ())
 
     if one is not None:
         live, blocks = one
         plan = scaled_plan(left, right, blocks, op=op, interpret=interpret, whole=whole, dtypes=(w.dtype,))
         if scales or plan.tiled:
-            (value,) = plan(*encoded(plan.tiled, live), blocks, decoded=decoded)
+            rows, dy, _ = encoded(plan.tiled, live)
+            (value,) = plan(rows, dy, blocks, decoded=decoded)
             return as_given(value[None], w)
     else:
         counts = group_blocks * len(order[0]) if order[0] else group_blocks
@@ -1053,10 +1055,10 @@ def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), ord
             finish = Hook(ColumnLocal(_tensor_scaled, rows_local=True), vectors)
         route, run = gradient_plan(left, right, counts, op, interpret, whole, w.dtype, epilogue=finish)
         if scales or route.kernel == "mosaic":
-            values = encoded(route.kernel == "mosaic")
-            sides = tuple(jnp.broadcast_to(v.scale, side.value.shape)
-                          for v, side in zip(values, finish.sides, strict=True)) if scales else ()
-            return as_given(run(*values, sides=sides), w)
+            rows, dy, factors = encoded(route.kernel == "mosaic")
+            sides = tuple(jnp.broadcast_to(factor, side.value.shape)
+                          for factor, side in zip(factors, finish.sides, strict=True))
+            return as_given(run(rows, dy, sides=sides), w)
 
     rows, dy = (MxFp8.dequantized(each, transpose=True, dtype=decoded) for each in (x, cotangent))
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
@@ -1124,16 +1126,17 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
     banks = tuple(map(as_groups, w_ins))
 
     def plan(rows, matrix, *sources, finish=False):
-        options = {}
+        epilogue = forms = None
         if finish:
             shape = (rows.shape[0], matrix.shape[-1])
             gates = tuple(jax.ShapeDtypeStruct(shape, out_dtype) for _ in banks[:-1])
-            options = dict(epilogue=_rows_hook(recipe, activation, out_dtype, gates),
-                           forms=(None, *quantized.rows_forms(recipe)), scalars=int(nv), dense=True)
+            epilogue = _rows_hook(recipe, activation, out_dtype, gates)
+            forms = (None, *quantized.rows_forms(recipe))
         dtypes = (out_dtype, jnp.uint8, jnp.uint8) if finish else (out_dtype,)
         return scaled_plan(Laid.of(rows, code, transpose=False), Laid.of(matrix, code, transpose=True),
                            group_blocks, op=op, dtypes=dtypes, interpret=interpret,
-                           whole=launched_whole(*sources, matrix, group_blocks), **options)
+                           whole=launched_whole(*sources, matrix, group_blocks), epilogue=epilogue,
+                           forms=forms, scalars=int(nv and finish), dense=finish)
 
     def product(taken, rows, matrix, dtype, gates=(), scalars=()):
         bank = (NvFp4Block.quantized(matrix, transpose=True, tiled=taken.tiled) if nv else
@@ -1146,7 +1149,7 @@ def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, a
     first = [plan(raw, matrix, x) for matrix in gate]
     chosen = fused if fused.tiled else plan(raw, up, x)
     tiled = chosen.tiled and all(each.tiled for each in first)
-    rows = (NvFp4Block.quantized(x, tensor_scales[0], tiled=tiled) if nv else
+    rows = (NvFp4Block.quantized(raw, tensor_scales[0], tiled=tiled) if nv else
             _mx_rows_operand(x, tiled=tiled))
     gated = tuple(product(each, rows, matrix, raw.dtype)[0]
                   for each, matrix in zip(first, gate, strict=True))

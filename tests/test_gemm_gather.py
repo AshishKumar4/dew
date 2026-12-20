@@ -234,11 +234,20 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
     picks = jnp.asarray(rng.integers(0, 384, 512), jnp.int32)
     in_rows = formats.scales_in_rows(held.scales, formats.scale_extents(held))
     picked = dataclasses.replace(held, codes=held.codes[picks], scales=in_rows[picks], tiled=False)
+
+    def planned(lhs, table):
+        op = gemm.MXFP8 if format_ == "mxfp8" else gemm.NVFP4_BLOCK_OP
+        layouts = (formats.Laid.of(v.codes, v.codes.dtype, transpose=False) for v in (lhs, matrices))
+        plan = gemm.scaled_plan(*layouts, blocks, op=op, interpret=True, dtypes=(jnp.float32,),
+                                whole=True, gather=table)
+        return plan(lhs, matrices, blocks, decoded=jnp.float32 if format_ == "mxfp8" else jnp.bfloat16)[0]
+
     for kernel in ("mosaic", "xla"):
         with generation.assumed("sm100"), generation.chosen(**{choice: kernel}):
             got, expected = (jax.jit(lambda lhs, table: product(lhs, matrices, blocks, out_dtype=jnp.float32,
                                                                 interpret_on_cpu=True, gather=table))(*each)
                              for each in ((held, picks), (picked, None)))
+            np.testing.assert_array_equal(np.asarray(jax.jit(planned)(held, picks)), np.asarray(expected))
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
