@@ -409,11 +409,9 @@ def _padded_region(case: GroupedCase, *, checked=None):
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
         launches=(walk.seconds(tile.splits), xla_walk), extra_passes=tuple(passes))
     temporary = partial + aligned if partial else dot_bytes if merged else 0
-    if split is None:
-        # cuBLAS owns its workspace. No Triton split or partial reduction
-        # runs, but the library still reserves scratch beside the result.
-        temporary += target.reference_workspace or 0
-    return region, temporary <= staged
+    # Without Triton, cuBLAS reserves scratch beside the result.
+    library = (target.reference_workspace or 0) if split is None else 0
+    return region, temporary + library <= staged
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:

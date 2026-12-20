@@ -431,6 +431,11 @@ def test_a_narrow_gradient_compares_the_workspace_of_the_configured_split():
 
     from dew.nn.kernels import gemm, options
 
+    def compiled(args, flags):
+        def gradient(x, dy):
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
+        return jax.jit(gradient, compiler_options=flags).trace(*args).lower().compile().memory_analysis()
+
     mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", 1), ("data",))
     with compiling_for("sm103", mesh), jax.default_matmul_precision("default"):
         for rows, depth, width, split, triton, winner in (
@@ -439,17 +444,12 @@ def test_a_narrow_gradient_compares_the_workspace_of_the_configured_split():
             args = tuple(jax.ShapeDtypeStruct((rows, n), jnp.bfloat16) for n in (depth, width))
             flags = {"xla_gpu_experimental_force_split_k": split, "xla_gpu_enable_triton_gemm": triton}
 
-            def compiled():
-                def gradient(x, dy):
-                    return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
-                return jax.jit(gradient, compiler_options=flags).trace(*args).lower().compile()
-
             with options.compiled_with(flags), generation.routes() as selected:
-                auto = compiled().memory_analysis()
+                auto = compiled(args, flags)
             assert [r.kernel for r in selected if r.choice == "grouped_matmul"] == [winner]
             other = "mosaic" if winner == "xla" else "xla"
             with options.compiled_with(flags), generation.chosen(grouped_matmul=other):
-                assert auto.temp_size_in_bytes < compiled().memory_analysis().temp_size_in_bytes
+                assert auto.temp_size_in_bytes < compiled(args, flags).temp_size_in_bytes
 
 
 def _check_narrow_dw_lowerings() -> None:

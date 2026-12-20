@@ -125,7 +125,7 @@ def test_a_scanned_block_saves_the_output_projection_with_its_rms_statistic():
     ids = jax.ShapeDtypeStruct((1, tokens), jnp.int32)
 
     def loss(params, x):
-        return model.apply(params, x, train=True, method=model.hidden_states).astype(jnp.float32).sum()
+        return jnp.asarray(model.apply(params, x, train=True, method=model.hidden_states), jnp.float32).sum()
 
     with generation.chosen(layer_scan="scanned"), jax.default_matmul_precision("tensorfloat32"):
         params = jax.eval_shape(model.init, jax.random.key(0), ids)

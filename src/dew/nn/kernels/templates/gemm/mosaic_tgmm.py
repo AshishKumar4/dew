@@ -498,30 +498,27 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                    shared: int | None = None, stated: int | None = None, beside: Beside | None = None,
                    beside_operands: tuple = (), epilogue: tuple = (None, ()), slots=(1, 1),
                    epilogue_operands: tuple = (), scale_loads=None) -> jax.Array | tuple[jax.Array, ...]:
-    """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its depth share by all
-    the columns, one MMA a step (two cooperative; ping-pong: a tile whole), on its family's bundle
-    (`family_of`), its streams running across the persistent loop's tiles where the family streams so. Each
-    consumer reads its depth share of the rows' stage, which it prepares (the prologue, the neighbouring
-    groups' rows zeroed), and the whole cotangent's, a column share of which each zeroes, waiting for the
-    other's where a group boundary falls in the step; an `unstaged` stage (`rows_unstaged`) is read as loaded,
-    prepared by none and met at no boundary. A dense call's balanced last wave (`tail`) walks a tile by
-    several programs, the last to arrive adding their fp32 partials and storing it; interpreted, one program
-    walks every program's tiles, a balanced tail's ordered (`tail.ordered`). `operands` are padded, then each
-    one's gather table (or None); `groups` the groups' tables at `origin`, stacked (`_stacked_groups`);
-    `shape` its unpadded rows' and output's extents; `stated`, the steps every tile walks, stated to its
-    schedule (`tgmm_stated`: a dense call's, or a split's alike runs'); `beside`, cotangents side by side,
-    `beside_operands` past `rhs`; `mx_scales`, block scales its products read; `epilogue`, each tile stored
-    through it, `formed` its operands' parts, `slots` its tables' entries' divisors (`tgmm`'s)."""
+    """Stream padded operands over the persistent gradient walk. Each consumer prepares its
+    depth share of the rows and a column share of the cotangent, synchronizing at group
+    boundaries before reading the whole cotangent. Unstaged rows need neither preparation
+    nor synchronization. In a balanced last wave the last program adds the partials.
+
+    The input and output counts are independent. Multiple cotangents supply their own
+    streams. A single stream can also address several output banks, one per column range.
+    The walk uses the unpadded `shape` and stacked `groups` at `origin`."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     family = walked_family(tiles, lhs.dtype if formed is None else jnp.bfloat16)
     roles = launch_roles(tiles, family, rewritten := rewrites(family, k_major, unstaged), TGMM)
     (rows, m, n, g), consumers, block_n, block_k = shape, tiles.warpgroups, tiles.block_n, tiles.block_k
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
-    grid, pair, pairs = walk.grid, tiles.cluster, multiprocessors // tiles.cluster  # its planner's walk's
+    pair, pairs = tiles.cluster, multiprocessors // tiles.cluster
     stepped, read, fixed = stepped_sides(family, prologue_axes, 'rows')
     blocked, scaled = mx_scales is not None, step_scales is not None or mx_scales is not None
     mx_scales = spanned_mx_scales(family, tiles, mx_scales, lhs.dtype, interpret=interpret)  # as read
-    typed, besides = jax.tree.map(jax.typeof, tables), len(beside_operands)  # the body's: no traced value
+    typed = jax.tree.map(jax.typeof, tables)
+    partials_out, out_type = _tgmm_outputs(lhs, (rhs, *beside_operands), groups, (g, m, n), out_dtype,
+                                           k_major, beside, tail, (tiles, family, pair * pairs))
+    counts = len(beside_operands), len(out_type)
     allocations, parts = _tgmm_allocated(
         family, tiles, operands, (prologue_operands, prologue_axes), out_dtype=out_dtype, m=m, formed=formed,
         interpret=bool(interpret), unstaged=unstaged, k_major=k_major, scaled=step_scales is not None,
@@ -534,16 +531,16 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     def body(held, lhs_gmem, rhs_gmem, *refs):
         sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem = _group_refs(held)
         table_gmems, beside_gmems, side_gmems, (scale_gmems, mx_gmems), workspace, o_gmems = _tgmm_refs(
-            typed, refs, tail=tail, scaled=scaled, blocked=blocked, beside=besides, ranged=(ranges, m),
-            outputs=len(beside.widths) if beside else 1)
+            typed, refs, tail=tail, scaled=scaled, blocked=blocked, counts=counts, ranged=(ranges, m))
         streamed = None if scale_loads is not None else scale_gmems  # a ring's, else its epilogue's
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
         schedule = functools.partial(
-            _tgmm_scheduled, beside=(beside, (rhs_gmem, *beside_gmems)) if besides else None,
+            _tgmm_scheduled, beside=(beside, (rhs_gmem, *beside_gmems)) if beside_gmems else None,
             groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem), prologue_axes=prologue_axes,
             operands=(lhs_gmem, rhs_gmem, side_gmems), interpreted=bool(interpret), scale_gmems=streamed,
             table_gmems=table_gmems, dense_steps=stated, mx_gmems=mx_gmems, table_slots=slots, origin=origin,
-            k_major=k_major, stepped=stepped, programs=pairs, tiles=tiles, parts=parts, tail=tail, grid=grid)
+            k_major=k_major, stepped=stepped, programs=pairs, tiles=tiles, parts=parts, tail=tail,
+            grid=walk.grid)
 
         def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, parted, windows, *meeting, streams):
             halves, names = (meeting[0] if meeting else None), tuple(allocations.blocks)
@@ -599,8 +596,6 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                                              joined=operand_streams(rewritten),
                                              **_tgmm_gathered(typed, allocations.blocks, interpret, ranges)))
 
-    partials_out, out_type = _tgmm_outputs(lhs, (rhs, *beside_operands), groups, (g, m, n), out_dtype,
-                                           k_major, beside, tail, (tiles, family, pair * pairs))
     called = (groups, lhs, rhs, *(table for table in tables if table is not None), *beside_operands,
               *(step_scales or ()), *(mx_scales or ()), *prologue_operands, *epilogue_operands)
     kernel = family.kernel(body, out_type=(*partials_out, *out_type), grid=(1 if interpret else pairs,),
@@ -809,13 +804,15 @@ def _tables_placed(tables: tuple, refs: tuple) -> tuple:
     return tuple(placed), refs
 
 
-def _tgmm_refs(tables: tuple, refs: tuple, *, tail, scaled: bool, blocked: bool = False,
-               beside: int = 0, ranged: tuple = (1, 0), outputs: int = 1) -> tuple:
+def _tgmm_refs(tables: tuple, refs: tuple, *, tail, scaled: bool, blocked: bool,
+               counts: tuple[int, int], ranged: tuple) -> tuple:
     """Dew: a `tgmm` kernel's refs past its rows and cotangent, named: its gather tables' (`_tables_placed`),
-    the further cotangents side by side (`beside` of them), its side operands' (the rows' further column
+    the further cotangents side by side (`counts` gives their number and the output count), its side
+    operands' (the rows' further column
     ranges each at its own columns, `ranged`'s ranges of its width, `ranged_refs`; its epilogue's past its
     prologue's), its scales' (where `scaled`: its step scales' and its block scales', the one its kind,
     `blocked`, the other None), a balanced `tail`'s partials (None without one), and its outputs'."""
+    beside, outputs = counts
     table_gmems, refs = _tables_placed(tables, refs)
     beside_gmems, refs = refs[:beside], refs[beside:]
     side_gmems, o_gmems = list(refs[:-outputs]), refs[-outputs:]

@@ -540,7 +540,7 @@ class MosaicTgmm(_Mosaic):
             block = pricing.tile_columns(config, self.launch_family(bound, config, target))
             if width % (banks * block) == 0:
                 widths = (width // banks,) * banks
-                outputs = Beside(Beside.started(widths, block), widths, block, False)
+                outputs = Beside(Beside.started(widths, block), widths, block, transpose_rhs=False)
         out = mosaic_tgmm.tgmm(
             lhs.T if self.K_MAJOR else lhs, rhs.T if self.K_MAJOR else rhs, sizes,
             tiles=config, out_dtype=out_dtype, k_major=self.K_MAJOR,

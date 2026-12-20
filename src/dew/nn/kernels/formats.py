@@ -561,13 +561,10 @@ class MxFp8:
         from dew.nn.kernels import mx_quantize
 
         joined = jnp.asarray(joined)
-        hidden = jax.ShapeDtypeStruct((*joined.shape[:-1], joined.shape[-1] // 2), joined.dtype)
-        whole = tiled and _in_whole_tiles(hidden, formats_of.MXFP8.depth, transpose=False)
-        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled and whole,
-                                     kept=kept)
+        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled, kept=kept)
         if launched is not None:
             codes, scales, *values = launched
-            coded = cls(codes, _laid(scales, tiled, whole), tiled=tiled)
+            coded = cls(codes, scales, tiled=tiled)
             return (coded, values[0]) if kept else coded
         # Both halves in `out_dtype`, as the launch takes them: one arithmetic whichever route runs.
         width = joined.shape[-1] // 2

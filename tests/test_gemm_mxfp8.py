@@ -572,11 +572,16 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     for got_each, want_each in zip(kept, (*launched[False], hidden), strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                       np.asarray(want_each).view(np.uint8))
-    blockwise = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True,
-                                         tiled=True, kept=True, codec=projections._blockwise_mx_codes)
-    coded = projections.as_mx(*projections.rows_quantized(hidden), tiled=True)
-    for mine, theirs in zip(blockwise, (coded.codes, coded.scales, hidden), strict=True):
-        np.testing.assert_array_equal(np.asarray(mine).view(np.uint8), np.asarray(theirs).view(np.uint8))
+    for transpose in (False, True):
+        source = hidden.swapaxes(-1, -2) if transpose else hidden
+        for codec, coded in ((projections._blockwise_mx_codes,
+                              projections.as_mx(*projections.rows_quantized(source), tiled=True)),
+                             (None, formats.MxFp8.quantized(source, tiled=True))):
+            fused = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True,
+                                             tiled=True, kept=True, codec=codec, transpose=transpose)
+            for mine, theirs in zip(fused, (coded.codes, coded.scales, hidden), strict=True):
+                np.testing.assert_array_equal(np.asarray(mine).view(np.uint8),
+                                              np.asarray(theirs).view(np.uint8))
     # An fp32 activation of bf16 halves: each route multiplies the halves in fp32.
     exact = 1.015625 + rng.integers(0, 4, joined.shape) / 64
     joined = jnp.asarray(exact, jnp.bfloat16)
@@ -795,6 +800,12 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     gradients = [(tuple(shape for shape, _ in call.signature[1]), count)
                  for call, count in kernel_launches(trained) if call.name.startswith("dew_tgmm")]
     assert sorted(gradients) == [((gate.shape, up.shape), 1), ((down.shape,), 1)]
+    # The down gradient reads codes blocked over tokens. Its quantizer consumes
+    # both projections directly, keeping the hidden rows out of global memory.
+    transposed = [(call.signature[0][0], call.signature[1][0]) for call, _ in kernel_launches(trained)
+                  if call.name.startswith("mx_gated_quantize")]
+    assert any(dtype == "bf16" and n == 2 * up.shape[-1] and coded == (up.shape[-1], m)
+               for ((m, n), dtype), (coded, _) in transposed)
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))

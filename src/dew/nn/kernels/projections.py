@@ -668,14 +668,26 @@ def _bank_dtype(matrices):
         first, *(w.dtype for w in matrices[1:]))
 
 
-def _blockwise_backward(x, matrices, group_blocks, cotangent, interpret):
+def _gated_transpose(gated, dtype, codec=None):
+    """Form the hidden rows in the down gradient's quantizer. Grouped chains
+    lay every expert in whole blocks, including its zero padding."""
+    if gated is None:
+        return None
+    from dew.nn.kernels import mx_quantize
+
+    products, activation = gated
+    encoded = mx_quantize.gated(jnp.concatenate(products, axis=-1), activation, out_dtype=dtype,
+                                tiled=True, transpose=True, codec=codec)
+    return None if encoded is None else MxFp8(*encoded, tiled=True)
+
+
+def _blockwise_backward(x, matrices, group_blocks, cotangent, interpret, *, gated=None):
     dtype = _bank_dtype(matrices)
     dy, dy_scales = rows_quantized(cotangent)
     blocks, blocks_scales = _block_banks(matrices)
     # The matrices `[groups, depth, width]`: the input gradient's, K-major over the width it contracts.
     (d_x,) = _blockwise_rows_product(dy, dy_scales.T, blocks, jnp.swapaxes(blocks_scales, 1, 2),
                                      group_blocks, x.dtype, interpret, (cotangent, *matrices))
-    rows_t, rows_t_scales = rows_quantized(x.T)
     dy_t, dy_t_scales = rows_quantized(cotangent.T)
     # One group is every row (its rows 128 times its blocks, `blockwise_fp8_projection`): a dense call's.
     dense = group_blocks.shape == (1,)
@@ -686,8 +698,12 @@ def _blockwise_backward(x, matrices, group_blocks, cotangent, interpret):
     if grouped.tiled:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
         # blocks' (`as_mx`), on the recipe's own route, stored in the matrix's dtype.
-        d_w = grouped(as_mx(rows_t, rows_t_scales, tiled=True), as_mx(dy_t, dy_t_scales, tiled=True))
+        rows = _gated_transpose(gated, x.dtype, _blockwise_mx_codes)
+        if rows is None:
+            rows = as_mx(*rows_quantized(x.T), tiled=True)
+        d_w = grouped(rows, as_mx(dy_t, dy_t_scales, tiled=True))
     else:
+        rows_t, rows_t_scales = rows_quantized(x.T)
         d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
                                             out_dtype=dtype, interpret_on_cpu=interpret)
     return with_gradients_formed(d_x, jax.tree.map(lambda dw: as_given(dw, matrices[0]), d_w))
@@ -840,7 +856,14 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     cotangent = jnp.where(kept, cotangent, jnp.zeros((), cotangent.dtype))
     activated, pulled = jax.vjp(lambda *values: activation(*values).astype(out_dtype), *products)
     activated = jnp.where(kept, hidden[0] if hidden else activated, jnp.zeros((), activated.dtype))
-    d_activated, d_w_down, *_ = backward(out_dtype, interpret, (activated, w_down, group_blocks), cotangent)
+    if joined is not None and not hidden:
+        # Rematerialize inside the transpose quantizer so no activation or
+        # shared fp32 intermediate survives until the activation pullback.
+        d_activated, d_w_down = joined(activated, (w_down,), group_blocks, cotangent, interpret,
+                                       gated=(products, activation))
+    else:
+        d_activated, d_w_down, *_ = backward(out_dtype, interpret, (activated, w_down, group_blocks),
+                                            cotangent)
     d_products = tuple(jnp.where(kept, d_product, jnp.zeros((), d_product.dtype))
                        for d_product in pulled(d_activated))
     if joined is not None:
@@ -1002,7 +1025,7 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent, rounded=None):
     return (*_mx_gradients(x, (w,), group_blocks, cotangent, interpret, rounded), None)
 
 
-def _mx_gradients(x, matrices: tuple, group_blocks, cotangent, interpret, rounded=None):
+def _mx_gradients(x, matrices: tuple, group_blocks, cotangent, interpret, rounded=None, *, gated=None):
     """Both gradients use the same joined cotangent. Its columns are
     independent when quantizing and contracting over tokens."""
     banks = tuple(as_groups(w) for w in matrices)
@@ -1012,7 +1035,7 @@ def _mx_gradients(x, matrices: tuple, group_blocks, cotangent, interpret, rounde
     shape = (*matrices[0].shape[:-1], cotangent.shape[-1])
     bank = jax.ShapeDtypeStruct(shape, _bank_dtype(matrices))
     return with_gradients_formed(d_x, _matrix_gradient(x, bank, group_blocks, cotangent, interpret,
-                                                       banks=len(matrices)))
+                                                       banks=len(matrices), gated=gated))
 
 
 _UNSLICED = ((), ())
@@ -1025,7 +1048,7 @@ def _column_scales(width):
 
 
 def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), order=_UNSLICED, spans=None,
-                     banks=1):
+                     banks=1, gated=None):
     """Contract over each group's tokens. A single bank can use the ordinary product with
     the unused rows masked. NVFP4 carries the tensor scales from the forward and input
     gradient. An off-template MXFP8 gradient quantizes directly to decoded values."""
@@ -1048,8 +1071,10 @@ def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), ord
             if one is None:
                 sides = (rows.scale, *(sides or (dy.scale,)))
             return rows, dy, sides
-        return (MxFp8.quantized(x, transpose=True, tiled=tiled),
-                MxFp8.quantized(tokens, transpose=True, tiled=tiled, live=live), ())
+        rows = _gated_transpose(gated, x.dtype)
+        if rows is None:
+            rows = MxFp8.quantized(x, transpose=True, tiled=tiled)
+        return rows, MxFp8.quantized(tokens, transpose=True, tiled=tiled, live=live), ()
 
     if one is not None:
         live, blocks = one
@@ -1319,7 +1344,6 @@ def _nvfp4_backward(spans, order, out_dtype, interpret, residuals, cotangent):
     contract the common rows once, with the same scale per span of columns."""
     del out_dtype
     x, w, group_blocks, *held = residuals
-    x_scale, w_scale = held[0] if held else (None, None)
 
     def input_gradient(matrix, scale, dy):
         bank = as_groups(matrix)
@@ -1330,10 +1354,12 @@ def _nvfp4_backward(spans, order, out_dtype, interpret, residuals, cotangent):
         return gradient, pulled.scale
 
     if spans is None:
+        x_scale, w_scale = held[0] if held else (None, None)
         d_x, dy_scale = input_gradient(w, w_scale, cotangent)
     else:
+        (x_scale, member_scales), = held
         gradients = (input_gradient(w[..., start:end], scale, cotangent[..., start:end])
-                     for (start, end), scale in zip(_span_edges(spans), w_scale, strict=True))
+                     for (start, end), scale in zip(_span_edges(spans), member_scales, strict=True))
         parts, dy_scale = zip(*gradients, strict=True)
         d_x = functools.reduce(jnp.add, reversed(parts))
     d_w = _matrix_gradient(x, w, group_blocks, cotangent, interpret, scales=(x_scale, dy_scale),
