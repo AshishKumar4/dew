@@ -518,7 +518,8 @@ class RMSNorm(nn.Module):
     def reads_squares(self) -> bool:
         """A whole row's FP32 total is the statistic this norm consumes."""
         return (self.fp32_statistics and self.groups == 1 and self.activation is None
-                and self.implementation == 'auto' and type(self).__call__ is RMSNorm.__call__)
+                and self.implementation == 'auto' and type(self).__call__ is RMSNorm.__call__
+                and type(self).seam is RMSNorm.seam)
 
     def __call__(self, x, *, axes=None):
         """The norm of `x`. `axes`, `x`'s logical axes, place the fused kernel on a mesh."""
@@ -576,9 +577,9 @@ class RMSNorm(nn.Module):
         `x + branch` (`x` for a None branch) and its norm, whose fused kernel
         owns the add and the stream's cotangent (`stream_rms_normalized`); a
         grouped norm's `Injected` branch written into each group."""
-        projected = x if isinstance(x, Squared) else None
-        if projected is not None:
-            x = projected.rows
+        projected = None
+        if isinstance(x, Squared):
+            projected, x = x, x.rows
         # An injected write is formed in the stream's dtype (`Injected`).
         injected = isinstance(branch, Injected)
         stream_dtype = x.dtype if branch is None or injected else jnp.result_type(x, branch)

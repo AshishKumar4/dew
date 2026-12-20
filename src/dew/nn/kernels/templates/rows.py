@@ -678,7 +678,8 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
                          f"{None if weights is None else weights.shape}, initial "
                          f"{None if initial is None else initial.shape}")
     stored = operands[0].dtype if dtype is None else jnp.dtype(dtype)
-    wide = jnp.result_type(jnp.float32, stored, operands[0], *operands[2:])
+    wide = functools.reduce(jnp.promote_types, (stored, operands[0].dtype, jnp.float32,
+                                                *(each.dtype for each in operands[2:])))
     direct, tile, live, grid = gather_plan(_target(), width, tokens, routes, started=started, mosaic=mosaic)
     out_type = outputs.output(stored, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
 

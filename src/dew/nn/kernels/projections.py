@@ -1567,12 +1567,14 @@ def squared_product(rows, matrix, name, *, precision, **options):
 def squared_dense(layer, x, name):
     """A plain Dense's output with an adjacent norm's statistic. Use the
     projection's own casts, placement and parameter gather, including its transpose."""
-    from dew.nn.joined import JOIN_SUPPORTS, join_case, prepared
+    from dew.nn.joined import JOIN_SUPPORTS, join_case, plain_denses, prepared
 
+    if not x.size or not plain_denses((layer,)) or layer.use_bias:
+        return None
     case = join_case((layer,), x)
     leaves = case.projections.leaves
-    if (not x.size or leaves is None or not all(rule.holds(case) for rule in JOIN_SUPPORTS)
-            or layer.use_bias or case.projections.recipe or leaves.kernels[0].shape[0] != x.shape[-1]):
+    if (leaves is None or not all(rule.holds(case) for rule in JOIN_SUPPORTS)
+            or case.projections.recipe or leaves.kernels[0].shape[0] != x.shape[-1]):
         return None
     operands = prepared(x, leaves.layers, leaves)
     inputs, matrix = operands.inputs[0], operands.kernels[0]

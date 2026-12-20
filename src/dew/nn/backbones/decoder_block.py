@@ -244,16 +244,16 @@ class ReadsSquares(Protocol):
     def reads_squares(self) -> bool: ...
 
 
-def _output_statistics(producer, norm) -> dict:
+def _output_statistics(producer: nn.Module, norm: nn.Module) -> dict:
     """Request a sum of squares only across an unobserved, direct edge.
     Capturing or modifying either module must see its original array."""
     from ..dense import intercepting, observed
     from ..kernels import generation
 
-    if (isinstance(producer, WritesSquares) and isinstance(norm, ReadsSquares)
-            and not producer.is_initializing() and generation.kernel_named(generation.Choice.RMS_NORM) is None
+    if (not producer.is_initializing() and generation.kernel_named(generation.Choice.RMS_NORM) is None
             and 'tcgen05' in generation.gpu_target().architecture.issuers
             and not any(intercepting(module) or observed(module) for module in (producer, norm))
+            and isinstance(producer, WritesSquares) and isinstance(norm, ReadsSquares)
             and producer.writes_squares and norm.reads_squares):
         return {"_squares": True}
     return {}

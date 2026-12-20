@@ -1001,13 +1001,14 @@ class CausalSelfAttention(nn.Module):
         if attention_metadata is not None and attention_metadata.rotary_positions is not None:
             rotary_positions = attention_metadata.rotary_positions
         own_value = value
+        project = functools.partial(self._output, squares=True) if _squares else self._output
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
                                              key_input=(call.site_inputs or {}).get('k'))
-            return self._output(attention, gate, B, S, own_value, progress, _squares)
+            return project(attention, gate, B, S, own_value, progress)
         sinks = self.sink_proj(x).astype(at_least_fp32(x.dtype)) if self.projected_sinks else self.sinks
         if reference is not None and sinks is not None:
             sinks = paired_heads(sinks, sinks, axis=-1)
@@ -1023,8 +1024,7 @@ class CausalSelfAttention(nn.Module):
                 force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
                 sinks=sinks,
                 softcap=self.ctx.attn_logit_softcap), Residual.CONTEXT)
-            return self._output(self._referenced(attention, reference), gate, B, S, own_value, progress,
-                                _squares)
+            return project(self._referenced(attention, reference), gate, B, S, own_value, progress)
         if refused := self._unhonoured(attention_metadata, "general"):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
         masking = self._masking(query, key, value, positions, counted, held, rotary_positions, append,
@@ -1049,8 +1049,8 @@ class CausalSelfAttention(nn.Module):
                           and reference is None and not apart) else None)
         attention = self._attended(masking, positions, append, sinks, train, bias=bias,
                                    prologues=prologues, gate=taken)
-        return self._output(self._referenced(attention, reference), None if taken is not None else gate, B, S,
-                            own_value, progress, _squares)
+        return project(self._referenced(attention, reference), None if taken is not None else gate, B, S,
+                       own_value, progress)
 
     def _placed_heads(self, query, key, value, positions, places, rotary_positions, tokens, deferred: bool,
                       decode: bool, kv_store) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook] | None]:

@@ -104,10 +104,12 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
 
 @COMPILES_ON_CPU
 def test_sandwich_rms_statistics_are_stored_by_both_output_projections():
+    from flax import linen as nn
     from kernel_compile import lowered_for
 
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.mlp import GatedMLP
     from dew.telemetry import hlo
 
     depth, hidden, tokens = 2048, 4096, 4096
@@ -135,6 +137,17 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections():
     assert sum(count for call, count in kernel_launches(lowered)
                if ((tokens, depth), "bf16") in call.signature[0]
                and ((tokens,), "f32") in call.signature[1]) == 2
+
+    # A custom projection owns its call even when the following norm can
+    # consume statistics. Its implementation need not expose Dense fields.
+    def wrapped(width, *, name, **kwargs):
+        return nn.Sequential([nn.Dense(width), jnp.negative], name=name)
+
+    layer = GatedMLP(hidden_features=16, out_features=8, activation=jax.nn.relu, linear=wrapped)
+    values = jnp.arange(24, dtype=jnp.float32).reshape(3, 8)
+    variables = layer.init(jax.random.key(5), values)
+    np.testing.assert_array_equal(layer.apply(variables, values, _squares=True),
+                                  layer.apply(variables, values))
 
 
 @pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])

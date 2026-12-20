@@ -242,7 +242,7 @@ class GatedMLP(nn.Module):
     def writes_squares(self) -> bool:
         """Whether the down projection returns its rows unchanged."""
         return (self.down_multiplier == 1.0 and not self.activation_after
-                and type(self).__call__ is GatedMLP.__call__)
+                and type(self).__call__ is GatedMLP.__call__ and type(self)._down is GatedMLP._down)
 
     def __call__(self, x, train: bool = False, *, _squares: bool = False):
         # Column-parallel under a tensor axis: the hidden width splits and
@@ -250,11 +250,12 @@ class GatedMLP(nn.Module):
         activation = self._activation()
         axes = self._axes(x)
         squares = _squares and self.writes_squares
+        project = functools.partial(self._down, squares=True) if squares else self._down
         if not isinstance(activation, (str, Situ)):
             out = self._chained(x, (self.up_proj, self.down_proj), activation, train)
             if out is None:
                 up = checkpoint_name(self._placed(self.up_proj(x)), Residual.UP_PROJ)
-                out = self._down(activation(up), train, gated=False, squares=squares)
+                out = project(activation(up), train, gated=False)
             return activation(out) if self.activation_after else out
         # A packed MLP holds no gate_proj apart (`_fusable`): its projections are read past that.
         # A named gate/up plan owns the two projections. Let side_by_side resolve it before a
@@ -283,7 +284,7 @@ class GatedMLP(nn.Module):
                 if axes is not None:
                     gate_up = constrain(gate_up, PACKED_HIDDEN)
                 gate_up = checkpoint_name(checkpoint_name(gate_up, Residual.GATE_PROJ), Residual.UP_PROJ)
-                return self._down(packed_gated_product(activation, axes=axes)(gate_up), train, squares=squares)
+                return project(packed_gated_product(activation, axes=axes)(gate_up), train)
         if self._packed():
             group = self._group()
             halves = dict(zip(group.members, group.split(self.gate_up_proj(x)), strict=True))
@@ -293,11 +294,11 @@ class GatedMLP(nn.Module):
         gate = checkpoint_name(self._placed(gate), Residual.GATE_PROJ)
         up = checkpoint_name(self._placed(up), Residual.UP_PROJ)
         if self.ngpt is not None:
-            return self._down(self._ngpt_hidden(self.ngpt, gate, up, activation), train, squares=squares)
+            return project(self._ngpt_hidden(self.ngpt, gate, up, activation), train)
         gate, up = swiglu_clamped(scaled(gate, self.gate_multiplier), up, self.swiglu_limit)
         if self.activation_sparsity:
             gate = gaussian_topk(gate, self.activation_sparsity)
-        return self._down(gated_product(activation, axes=axes)(gate, up), train, squares=squares)
+        return project(gated_product(activation, axes=axes)(gate, up), train)
 
     def _fusable(self) -> bool:
         """Whether the gated product and its three projections may run fused (`dew.nn.gated_mlp`), where the
