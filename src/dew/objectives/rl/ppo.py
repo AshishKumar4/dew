@@ -19,11 +19,21 @@ from dew.layout import Coordinates, token_coordinates
 from dew.nn.backbones.decoder_stack import DecoderBank, nested_sites, part_stage_sites
 from dew.nn.backbones.loop_gathering import planned_gathering
 from dew.nn.dense import Dense
+from dew.nn.flops import MissingFlopsCount, counted_flops, projection_flops
 from dew.nn.inputs import ModelInputs, local_rows, mesh_of
 from dew.nn.inspection import component, in_parts
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import END, Progress, ReadsProgress, progressed
-from dew.nn.protocols import BankedStacks, ForkedCalls, HiddenStates, LoopGathering, OutputTable
+from dew.nn.protocols import (
+    BankedStacks,
+    Counted,
+    CountedTraining,
+    ForkedCalls,
+    HiddenStates,
+    HiddenWidth,
+    LoopGathering,
+    OutputTable,
+)
 from dew.objectives.base import (
     OMITTED,
     Aux,
@@ -117,6 +127,31 @@ class ValueHead(nn.Module):
             return ()
         return nested_sites("backbone", self.backbone.bank_sites(part(store, "backbone")))
 
+    @nn.nowrap
+    def _backbone_width(self) -> int:
+        if not isinstance(self.backbone, HiddenWidth):
+            raise MissingFlopsCount(
+                f"{type(self.backbone).__name__} does not expose hidden width for ValueHead")
+        return self.backbone.emb_features
+
+    @nn.nowrap
+    def model_flops(self, lengths: np.ndarray) -> float:
+        """Forward work of the critic backbone plus its scalar value projection (row 17758)."""
+        if not isinstance(self.backbone, Counted):
+            raise MissingFlopsCount(f"{type(self.backbone).__name__} has no declared model FLOPs")
+        return counted_flops(self.backbone, lengths) + projection_flops(lengths, self._backbone_width(), 1)
+
+    @nn.nowrap
+    def training_flops(self, lengths: np.ndarray) -> float:
+        """Training work of the critic backbone (adapted or dense) plus scalar value head (row 17758)."""
+        if isinstance(self.backbone, CountedTraining):
+            backbone = self.backbone.training_flops(lengths)
+        elif isinstance(self.backbone, Counted):
+            backbone = 3.0 * counted_flops(self.backbone, lengths)
+        else:
+            raise MissingFlopsCount(f"{type(self.backbone).__name__} has no declared model FLOPs")
+        return backbone + 3.0 * projection_flops(lengths, self._backbone_width(), 1)
+
     @nn.compact
     def __call__(self, tokens: jax.Array, *, segment_ids: jax.Array | None = None,
                  positions: jax.Array | None = None, coordinates: Coordinates | None = None,
@@ -185,10 +220,7 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     # critic (`_critic_scores`).
     passes_progress = True
     _model_part = "policy"
-    undelegated: ClassVar[Mapping[str, str]] = dict.fromkeys(
-        ("real_lengths", "scored_tokens", "model_flops", "training_flops"),
-        "its actor's counts omit the separate critic forward; its work is refused by name "
-        "(`MissingFlopsCount`)")
+    undelegated: ClassVar[Mapping[str, str]] = {}
     """The capabilities its actor states that it answers by no delegation, each with its reason (row
     17565)."""
 
@@ -224,6 +256,31 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     def row_tokens(self, batch: Batch) -> int | None:
         """The actor's tokens a row, of the rows the actor and the critic both read."""
         return self.actor.row_tokens(batch)
+
+    def real_lengths(self, batch: Batch) -> np.ndarray:
+        """Real input tokens per packed document for actor and critic forwards (row 17758)."""
+        return self.actor.real_lengths(batch)
+
+    def scored_tokens(self, batch: Batch) -> np.ndarray:
+        """Scored next-token targets per row for the actor policy (row 17758)."""
+        return self.actor.scored_tokens(batch)
+
+    def model_flops(self, model, batch: Batch) -> float:
+        """Forward work of the GRPO actor (plus optional reference) and the PPO critic (row 17758)."""
+        if not isinstance(self.critic, Counted):
+            raise MissingFlopsCount(
+                f"{type(self.critic).__name__} has no declared model_flops for the PPO critic")
+        return self.actor.model_flops(model, batch) + counted_flops(self.critic, self.real_lengths(batch))
+
+    def training_flops(self, model, batch: Batch) -> float:
+        """Training work of the GRPO actor (plus 1x frozen reference) and PPO critic (row 17758)."""
+        if not isinstance(self.critic, Counted):
+            raise MissingFlopsCount(
+                f"{type(self.critic).__name__} has no declared model_flops for the PPO critic")
+        lengths = self.real_lengths(batch)
+        critic = (self.critic.training_flops(lengths) if isinstance(self.critic, CountedTraining)
+                  else 3.0 * counted_flops(self.critic, lengths))
+        return self.actor.training_flops(model, batch) + critic
 
     def admit(self, batch: Batch) -> None:
         """The actor's admission (`GRPOObjective.admit`) of the batch its policy and its critic read."""

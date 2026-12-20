@@ -54,6 +54,149 @@ def test_a_sampled_pass_runs_rows_each_carry_their_own_share_of_its_batchs_work(
                       for row in range(2)])
     assert own[0] > own[1], own
     assert_within_roundings(counted, whole * own / own.sum(), roundings=2, dtype=np.float32)
+    _check_grpo_scorer_flops(model, assert_within_roundings)
+    _check_dpo_and_ppo_scorer_flops(model)
+
+
+def _grpo_test_batch(width: int = 12):
+    """Packed 2-row GRPO batch: row 0 has 10 real tokens (4 response), row 1 has 6 (2 response)."""
+    from dew.objectives.rl.sessions import (
+        ADVANTAGES_KEY,
+        BEHAVIOR_LOG_PROBS_KEY,
+        IDS_KEY,
+        POSITIONS_KEY,
+        RESPONSE_MASK_KEY,
+        SEGMENT_IDS_KEY,
+    )
+
+    ids = np.zeros((2, width), np.int32)
+    segs = np.zeros((2, width), np.int32)
+    pos = np.zeros((2, width), np.int32)
+    resp = np.zeros((2, width), np.float32)
+    ids[0, :10], segs[0, :10], pos[0, :10], resp[0, 6:10] = 1, 1, np.arange(10), 1.0
+    ids[1, :6], segs[1, :6], pos[1, :6], resp[1, 4:6] = 2, 1, np.arange(6), 1.0
+    return {
+        IDS_KEY: ids, SEGMENT_IDS_KEY: segs, POSITIONS_KEY: pos, RESPONSE_MASK_KEY: resp,
+        ADVANTAGES_KEY: np.ones((2, width), np.float32),
+        BEHAVIOR_LOG_PROBS_KEY: -np.ones((2, width), np.float32),
+    }
+
+
+def _check_grpo_scorer_flops(model, assert_within_roundings) -> None:
+    """Row 17758: verify GRPO (plain, beta > 0 reference, non-unit sampling_temperature, support replay,
+    score_centering K+1, OPRD K) FLOP accounting and `prepare_counts` integration."""
+    from dew.batch import TRAINING_FLOPS
+    from dew.nn.flops import MissingFlopsCount, counted_flops, projection_flops
+    from dew.objectives.rl import GRPOObjective
+    from dew.objectives.rl.sessions import (
+        DISTILLED_SUPPORT_KEY,
+        HEAD_IDS_KEY,
+        HEAD_LOG_PROBS_KEY,
+        SUPPORT_COLUMNS_KEY,
+        SUPPORT_KEY,
+        TEACHER_LOG_PROBS_KEY,
+    )
+    from dew.training.model_flops import prepare_counts
+
+    width = 12
+    base_batch = _grpo_test_batch(width)
+    plain = GRPOObjective(model, width - 1)
+    lengths = np.array([10, 6], np.int64)
+    targets = np.array([4, 2], np.int64)
+    trunk_fwd = counted_flops(model, lengths)
+    head_fwd = model.logits_flops(targets)
+    assert plain.model_flops(None, base_batch) == trunk_fwd + head_fwd
+    assert plain.training_flops(None, base_batch) == 3.0 * (trunk_fwd + head_fwd)
+    prepared = prepare_counts(plain, base_batch, count_model=True)
+    assert_within_roundings(np.sum(prepared[TRAINING_FLOPS]), plain.training_flops(None, base_batch),
+                            roundings=2, dtype=np.float32)
+
+    with_beta = GRPOObjective(model, width - 1, beta=0.05)
+    assert with_beta.model_flops(None, base_batch) == 2.0 * (trunk_fwd + head_fwd)
+    assert with_beta.training_flops(None, base_batch) == 4.0 * (trunk_fwd + head_fwd)
+
+    tempered = GRPOObjective(model, width - 1, beta=0.05, sampling_temperature=0.7)
+    assert tempered.model_flops(None, base_batch) == 2.0 * (trunk_fwd + 2.0 * head_fwd)
+    assert tempered.training_flops(None, base_batch) == 4.0 * trunk_fwd + 8.0 * head_fwd
+
+    sup_cols = np.full((2, 6), -1, np.int32)
+    sup_cols[0, :4] = [6, 6, 7, 8]
+    sup_cols[1, :2] = [4, 5]
+    sup_batch = {**base_batch, SUPPORT_KEY: np.ones((2, 6), np.int32), SUPPORT_COLUMNS_KEY: sup_cols}
+    sup_fwd = projection_flops(np.array([4, 2], np.int64), model.emb_features, 1)
+    assert plain.model_flops(None, sup_batch) == trunk_fwd + head_fwd + sup_fwd
+    assert plain.training_flops(None, sup_batch) == 3.0 * (trunk_fwd + head_fwd + sup_fwd)
+
+    centered = GRPOObjective(model, width - 1, score_centering=True)
+    with pytest.raises(MissingFlopsCount):
+        centered.training_flops(None, base_batch)
+    k_head = 4
+    head_ids = np.full((2, width, k_head), -1, np.int32)
+    head_ids[0, 6:10, :] = np.arange(k_head)
+    head_ids[1, 4:6, :2] = [0, 1]
+    center_batch = {**base_batch, HEAD_IDS_KEY: head_ids,
+                    HEAD_LOG_PROBS_KEY: np.full((2, width, k_head), -1.0, np.float32)}
+    center_fwd = projection_flops(np.array([4 * (k_head + 1), 2 * (2 + 1)], np.int64), model.emb_features, 1)
+    assert centered.model_flops(None, center_batch) == trunk_fwd + head_fwd + center_fwd
+    assert centered.training_flops(None, center_batch) == 3.0 * (trunk_fwd + head_fwd + center_fwd)
+
+    oprd = GRPOObjective(model, width - 1, oprd_lambda=0.5)
+    with pytest.raises(MissingFlopsCount):
+        oprd.training_flops(None, base_batch)
+    dist_ids = np.full((2, width, 3), -1, np.int32)
+    dist_ids[0, 6:10, :] = [1, 2, 3]
+    dist_ids[1, 4:6, :2] = [1, 2]
+    oprd_batch = {**base_batch, DISTILLED_SUPPORT_KEY: dist_ids,
+                  TEACHER_LOG_PROBS_KEY: np.full((2, width, 3), -1.0, np.float32)}
+    oprd_fwd = projection_flops(np.array([12, 4], np.int64), model.emb_features, 1)
+    assert oprd.model_flops(None, oprd_batch) == trunk_fwd + head_fwd + oprd_fwd
+    assert oprd.training_flops(None, oprd_batch) == 3.0 * (trunk_fwd + head_fwd + oprd_fwd)
+
+
+def _check_dpo_and_ppo_scorer_flops(model) -> None:
+    """Row 17758: verify DPO (packed and halved) and PPO (actor + ValueHead critic) FLOP accounting."""
+    from flax import linen as nn
+
+    from dew.data.preferences import windows
+    from dew.nn.flops import MissingFlopsCount, counted_flops, projection_flops
+    from dew.objectives.rl import DPOObjective, GRPOObjective, PPOObjective, ValueHead
+
+    pair = {"prompt": [1, 2, 3], "chosen": [4, 5, 6], "rejected": [7, 8]}
+    dpo_packed = DPOObjective(model, 12, beta=0.1)
+    packed_win = windows([pair, pair], 13, inputs=16)
+    p_len, p_tgt = dpo_packed.real_lengths(packed_win), dpo_packed.scored_tokens(packed_win)
+    p_one = counted_flops(model, p_len) + model.logits_flops(p_tgt)
+    assert p_len.sum() > 0 and p_tgt.sum() > 0
+    assert dpo_packed.model_flops(None, packed_win) == 2.0 * p_one
+    assert dpo_packed.training_flops(None, packed_win) == 4.0 * p_one
+
+    dpo_halved = DPOObjective(model, 12, beta=0.1, segments=1)
+    halved_win = windows([pair, pair], 13, segments=1)
+    h_len, h_tgt = dpo_halved.real_lengths(halved_win), dpo_halved.scored_tokens(halved_win)
+    h_one = counted_flops(model, h_len) + model.logits_flops(h_tgt)
+    assert h_tgt.shape == (2,) and h_len.sum() > 0 and h_tgt.sum() > 0
+    assert dpo_halved.model_flops(None, halved_win) == 2.0 * h_one
+    assert dpo_halved.training_flops(None, halved_win) == 4.0 * h_one
+
+    width = 12
+    base_batch = _grpo_test_batch(width)
+    lengths = np.array([10, 6], np.int64)
+    trunk_fwd = counted_flops(model, lengths)
+    with_beta = GRPOObjective(model, width - 1, beta=0.05)
+    critic = ValueHead(model)
+    ppo = PPOObjective(model, width - 1, critic=critic, beta=0.05)
+    critic_fwd = trunk_fwd + projection_flops(lengths, model.emb_features, 1)
+    assert ppo.model_flops(None, base_batch) == with_beta.model_flops(None, base_batch) + critic_fwd
+    assert ppo.training_flops(None, base_batch) == (
+        with_beta.training_flops(None, base_batch) + 3.0 * critic_fwd)
+
+    class _UncountedCritic(nn.Module):
+        @nn.compact
+        def __call__(self, tokens, **_):
+            return jnp.zeros(tokens.shape, jnp.float32)
+
+    with pytest.raises(MissingFlopsCount):
+        PPOObjective(model, width - 1, critic=_UncountedCritic()).training_flops(None, base_batch)
 
 
 def test_a_world_model_run_reports_its_updates_gradient_programs_work():

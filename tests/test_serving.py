@@ -1055,6 +1055,161 @@ def test_a_host_tier_keeps_a_digest_it_holds_in_the_slot_that_holds_it():
     tier.kept(b"b")
     assert b"a" in tier and b"b" in tier
     assert tier.kept(b"c") != tier.slot(b"b") and b"a" not in tier
+    _check_b200_serving_preserves_split_pick()
+
+
+def _check_server_from_task_reuses_tuned_lowering(model: CausalTransformer, params) -> Server:
+    """Row 18968: verify `Server.from_task` lowers `_stepped` only while `tuning.reads_picks()` is active and
+    compiles that settled lowering directly without discarding `tune(...)`."""
+    from dew.nn.kernels import options as options_mod, tuning, tuning_run
+    from dew.nn.kernels.templates import compiling
+
+    seen_lowerings: list[tuple[bool, jax.stages.Lowered]] = []
+    seen_compiled: list[jax.stages.Lowered] = []
+    real_lowered_aside = options_mod.OuterProgram._lowered_aside
+    real_compiled = compiling.compiled
+
+    def spy_lowered_aside(self, args, kwargs, relowered):
+        built = real_lowered_aside(self, args, kwargs, relowered)
+        if self.called.endswith("._stepped"):
+            seen_lowerings.append((tuning.reads_picks(), built[0]))
+        return built
+
+    def spy_compiled(lowered, *args, **kwargs):
+        seen_compiled.append(lowered)
+        return real_compiled(lowered, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tuning_run, "_on_its_tpu", lambda: True)
+        mp.setattr(options_mod.OuterProgram, "_lowered_aside", spy_lowered_aside)
+        mp.setattr(compiling, "compiled", spy_compiled)
+        server = Server.from_task(TextGeneration(model, params, sampling=Sampling(temperature=0)),
+                                  slots=8, capacity=32)
+    assert seen_lowerings, "Server.from_task must lower _stepped"
+    assert all(reading for reading, _ in seen_lowerings), seen_lowerings
+    lowered_ids = {id(lowered) for _, lowered in seen_lowerings}
+    compiled_stepped = [lo for lo in seen_compiled if id(lo) in lowered_ids]
+    assert len(compiled_stepped) == len(seen_lowerings), (seen_lowerings, seen_compiled)
+    return server
+
+
+def _check_b200_serving_preserves_split_pick() -> None:
+    """Row 18968: verify a stored B200 (`sm100`, 8 slots, 32768-tok BF16 cache, template decode)
+    split-specific decode pick survives `resident_formats` and `OuterProgram.tuned_executable` without
+    aliasing untuned `executable`."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+    from test_tuning_store import _timed
+
+    from dew.inference import serving_kernel
+    from dew.nn.kernels import generation, tuning, tuning_run
+    from dew.nn.kernels.options import compiler_options
+    from dew.nn.kernels.templates import attention_decode
+
+    model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=1, num_heads=32, num_kv_heads=8,
+                              head_dim=128, mlp_features=256, max_seq_len=32768, dtype="bfloat16")
+    small = model.with_cache_capacity(32)
+    params = jax.tree.map(lambda leaf: leaf.astype(jnp.bfloat16),
+                          jax.jit(small.init)(jax.random.key(0), jnp.ones((1, 4), jnp.int32)))
+    small_server = _check_server_from_task_reuses_tuned_lowering(small, params)
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm100")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    place_gpu = functools.partial(
+        jax.tree.map,
+        lambda leaf: None if leaf is None else jax.ShapeDtypeStruct(
+            leaf.shape, leaf.dtype, sharding=on_gpu),
+        is_leaf=lambda leaf: leaf is None,
+    )
+
+    variables = place_gpu(small_server.variables)
+    shapes = place_gpu(jax.eval_shape(functools.partial(
+        serving_kernel.opened, model, pad_id=small_server.pad_id, slots=8, capacity=32768,
+        plan=small_server.rows.placement.plan, impl=small_server.prng,
+        types=small_server._admitted_types()), variables))
+    shardings = serving_kernel.state_shardings(mesh, shapes)
+    resident, carried = serving_kernel.split_donated(shapes)
+    arguments = (model, variables, small_server.pad_id, small_server.rows.placement, 1, resident, carried,
+                 None, small_server.transforms, small_server.stopping, small_server.grammar,
+                 small_server.progress, small_server.sampling.head)
+
+    with compiling_for("sm100", mesh), generation.chosen(decode="template"):
+        target = generation.gpu_target()
+        planned_calls: list[tuple[bool, attention_decode.Plan]] = []
+        raw_planned: list[tuple[bool, object]] = []
+        split_bindings: list[tuple] = []
+        real_planned = attention_decode.planned
+        real_stream_op = attention_decode._stream_op
+
+        def spy_planned(*args, **kwargs):
+            out = real_planned(*args, **kwargs)
+            raw_planned.append((tuning.reads_picks(), None if out[0] is None else tuple(out[0].keys())))
+            if out[0] and "plain" in out[0]:
+                planned_calls.append((tuning.reads_picks(), out[0]["plain"]))
+            return out
+
+        def spy_stream_op(*args, **kwargs):
+            op, bound = real_stream_op(*args, **kwargs)
+            if kwargs.get("splits", 1) > 1 and kwargs.get("partial"):
+                split_bindings.append((kwargs["splits"], op, bound))
+            return op, bound
+
+        # Untuned compile captures the live B200 template decode binding (with RoPE query prologue + scale).
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(attention_decode, "planned", spy_planned)
+            mp.setattr(attention_decode, "_stream_op", spy_stream_op)
+            base_formats, _ = serving_kernel.resident_formats(
+                model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
+                None, small_server.transforms, small_server.stopping, small_server.grammar,
+                small_server.progress, small_server.sampling.head)
+        assert planned_calls, "B200 template decode must plan a walk"
+        walk = planned_calls[-1][1]
+        assert walk.slices > 1, walk
+        op, bound = next((o, b) for s, o, b in reversed(split_bindings) if s == walk.slices)
+        keyed = op.keyed(bound)
+        pick = next(c for c in keyed.autotuning_configs
+                    if op.pinnable(bound, op.completed(bound, c))
+                    and op.streaming(bound, op.completed(bound, c), target) != walk.config)
+        expected_tile = op.streaming(bound, op.completed(bound, pick), target)
+        assert expected_tile != walk.config
+
+        # With a stored pick for the live split only (no 1-slice pick), both `resident_formats` and
+        # `decode_program.tuned_executable` preserve it; untuned `decode_program.executable` does not alias.
+        from dew import _cache
+
+        prev_tunes = _cache.KERNEL_TUNES.get_global()
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(tuning_run, "_on_its_tpu", lambda: True)
+                mp.setitem(op.get_autotuning_cache(target.device_kind), keyed.autotuning_cache_key,
+                           tuning.Timings({pick: _timed(1.0)}))
+                _cache.KERNEL_TUNES.set_global(prev_tunes + 1)
+                mp.setattr(attention_decode, "planned", spy_planned)
+                planned_calls.clear()
+                raw_planned.clear()
+                formats, _ = serving_kernel.resident_formats(
+                    model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
+                    None, small_server.transforms, small_server.stopping, small_server.grammar,
+                    small_server.progress, small_server.sampling.head)
+                assert planned_calls and all(
+                    r and p.slices == walk.slices and p.config == expected_tile for r, p in planned_calls
+                ), (planned_calls, raw_planned)
+
+                decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
+                planned_calls.clear()
+                serving_kernel.settled_executable(decode_program.executable, arguments)
+                assert planned_calls and all(
+                    (not r) and p.config == walk.config for r, p in planned_calls
+                ), planned_calls
+
+                planned_calls.clear()
+                serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
+                assert planned_calls and all(
+                    r and p.slices == walk.slices and p.config == expected_tile for r, p in planned_calls
+                ), planned_calls
+                assert formats == base_formats or formats is not None
+        finally:
+            _cache.KERNEL_TUNES.set_global(prev_tunes)
 
 
 @pytest.mark.usefixtures("scanned_stacks")

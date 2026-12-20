@@ -17,9 +17,10 @@ from dataclasses import replace
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.artifacts import TokenScores
-from dew.batch import COORDINATES_FIELD, VALID_ROWS, Variables, loop_passes_given
+from dew.batch import COORDINATES_FIELD, VALID_ROWS, Batch, Variables, loop_passes_given
 from dew.data.preferences import (
     DOCUMENTS_KEY,
     HALVES_KEY,
@@ -32,7 +33,8 @@ from dew.data.preferences import (
     window_shape,
 )
 from dew.inputs import Field, InputSpec
-from dew.layout import Coordinates, Forks, coordinates
+from dew.layout import Coordinates, Forks, coordinates, scored_targets, window_predecessors
+from dew.nn.flops import counted_flops
 from dew.nn.inspection import watched_positions
 from dew.nn.scatter import slice_sequence
 from dew.nn.sharding import whole_along
@@ -144,6 +146,7 @@ class DPOObjective(TokenScorer):
 
     ema_is_reference = True
     counts_tokens = False
+    _counts_own_flops = True
     """Preference pairs need their windows' geometry, not LM's text rows."""
 
     keeps_whole_logits = False
@@ -216,6 +219,56 @@ class DPOObjective(TokenScorer):
         if VALID_ROWS in batch:
             laid[VALID_ROWS] = jnp.repeat(jnp.asarray(batch[VALID_ROWS]).reshape(rows), 2)
         return {**batch, **laid}
+
+    def _window_host_geometry(self, batch: Batch):
+        ids = np.asarray(batch[IDS_KEY], np.int32)
+        real = np.asarray(batch[REAL_KEY]) > 0
+        if self.halved:
+            rows = ids.shape[0] * 2
+            ids, real = ids.reshape(rows, ids.shape[-1]), real.reshape(rows, real.shape[-1])
+        finals = self.finals if DOCUMENTS_KEY in batch else 1
+        documents = np.asarray(batch[DOCUMENTS_KEY], np.int32) if DOCUMENTS_KEY in batch else None
+        if self.halved and documents is not None:
+            documents = documents.reshape(ids.shape)
+        predecessors = None
+        if documents is not None and PARENTS_KEY in batch:
+            parents = np.asarray(batch[PARENTS_KEY], np.int32)
+            if self.halved:
+                parents = parents.reshape(ids.shape[0], parents.shape[-1])
+            predecessors = window_predecessors(
+                documents, finals, Forks(parents, depth=1, held=self.pairs), xp=np)
+        return ids, real, documents, finals, predecessors
+
+    def real_lengths(self, batch: Batch) -> np.ndarray:
+        """Real input tokens per preference document before the finals tail (row 17758)."""
+        _, real, documents, finals, _ = self._window_host_geometry(batch)
+        return self._row_lengths(real[:, :-finals], None if documents is None else documents[:, :-finals])
+
+    def _prediction_lengths(self, batch: Batch, depth: int = 0) -> np.ndarray:
+        """Scored completion targets per preference row (row 17758)."""
+        del depth
+        ids, real, documents, _, predecessors = self._window_host_geometry(batch)
+        scored = scored_targets(np, ids, self.pad_id, real, documents, 0, predecessors=predecessors)
+        mask = np.asarray(batch[MASK_KEY])
+        if self.halved:
+            mask = mask.reshape(ids.shape)
+        per_window = np.sum((mask[:, 1:] != 0) & (scored > 0), axis=-1, dtype=np.int64)
+        return per_window.reshape(-1, 2).sum(axis=-1) if self.halved else per_window
+
+    def model_flops(self, model, batch: Batch) -> float:
+        """Forward FLOPs of policy plus frozen reference over preference windows (row 17758)."""
+        model = self._counted_trunk(model)
+        lengths, targets = self.real_lengths(batch), self._prediction_lengths(batch)
+        single = counted_flops(model, lengths) + self._head_forward_flops(model, targets)
+        return 2.0 * single
+
+    def training_flops(self, model, batch: Batch) -> float:
+        """Training FLOPs of policy plus 1x forward of frozen reference over windows (row 17758)."""
+        model = self._counted_trunk(model)
+        lengths, targets = self.real_lengths(batch), self._prediction_lengths(batch)
+        policy = self._trunk_training_flops(model, lengths) + self._head_training_flops(model, targets)
+        reference = counted_flops(model, lengths) + self._head_forward_flops(model, targets)
+        return policy + reference
 
     def loss(self, variables, batch, step):
         """Compute the preference term over each pair's completion tokens.

@@ -815,8 +815,6 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     `state` is abstract: choosing the layout allocates nothing. `shardings`
     places each leaf (`state_shardings`).
     """
-    from dew.nn.kernels.tuning_run import tune
-
     resident, carried = split_donated(state)
 
     def automatic(half: Slots) -> Formats:
@@ -831,11 +829,9 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     program = _compiled(automatic(resident), automatic(carried), rows, compiler_options() or None)
     arguments = (model, params, pad_id, placement, steps, abstract(resident), abstract(carried), None,
                  transforms, stopping, grammar, progress, head)
-    # Tuned first: a program a block hands (`dew.training.ahead.kept`) is the one its tuned lowering is, which
-    # its compile finds by its fingerprint and runs, compiling nothing.
-    stated = (*arguments, True)  # `_stepped`'s last static argument: its weights stated settled
-    tune(lambda: program.lower(*stated))
-    compiled, settled = settled_executable(program.compiled, arguments)
+    # Compile the settled tuned lowering directly so split-specific decode picks survive through
+    # `Server.from_task` without discarding `tune(...)` or re-lowering outside `tuning.reading()` (row 18968).
+    compiled, settled = settled_executable(program.tuned_compiled, arguments)
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, settled, formats)
 
@@ -1072,7 +1068,7 @@ def dispatched(program: OuterProgram) -> Step:
                      stopping, grammar, progress, head)
         held = executables.get(key)
         if held is None:
-            held = executables[key] = settled_executable(program.executable, arguments)
+            held = executables[key] = settled_executable(program.tuned_executable, arguments)
         executable, settled = held
         return program.invoked(executable, (*arguments, settled), {}, params, resident, carried,
                                admission, transforms, stopping, grammar, progress)

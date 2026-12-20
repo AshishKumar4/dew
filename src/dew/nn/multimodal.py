@@ -321,6 +321,10 @@ class MultimodalTransformer(DecoderWrapper):
         return self.language_model.logits_flops(lengths)
 
     @nn.nowrap
+    def selected_logits_flops(self, lengths, columns) -> float:
+        return self.language_model.selected_logits_flops(lengths, columns)
+
+    @nn.nowrap
     def matrix_usage(self, path: tuple[str, ...], lengths, *, logits: bool = False):
         """The same native language scope the wrapper actually invokes without media."""
         relative = path[1:] if path and path[0] == 'params' else path

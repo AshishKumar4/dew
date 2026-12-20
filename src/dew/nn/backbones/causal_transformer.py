@@ -807,6 +807,12 @@ class CausalTransformer(LinearProducts):
         return decoder_counts.logits_flops(self, lengths)
 
     @nn.nowrap
+    def selected_logits_flops(self, lengths, columns) -> float:
+        """Selected-column head projection over `columns` vocabulary entries (or full head when no
+        `OutputTable` applies; row 17758)."""
+        return decoder_counts.selected_logits_flops(self, lengths, columns)
+
+    @nn.nowrap
     def prediction_flops(self, lengths, *, prediction_lengths=None) -> float:
         """Each trained prediction depth shortens the real sequence by one token."""
         return decoder_counts.prediction_flops(self, lengths, counted_flops, prediction_lengths)
