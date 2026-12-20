@@ -357,14 +357,20 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
 
     def read() -> None:
         assert proc.stdout is not None
-        for line in proc.stdout:
-            lines.append(line)
+        try:
+            for line in proc.stdout:
+                lines.append(line)
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
 
     reader = threading.Thread(target=read, daemon=True)
+    reader_started = False
     outer_expired = False
     reaped = False
     try:
         reader.start()
+        reader_started = True
         try:
             exited = _wait_exited_unreaped(proc.pid, timeout=seconds + outer_grace)
             if not exited and not _exited_unreaped(proc.pid):
@@ -393,6 +399,9 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
             with contextlib.suppress(ChildProcessError, ProcessLookupError, OSError):
                 os.wait4(proc.pid, 0)
         _close_fds(status_r)
+        if not reader_started and proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
         raise
     finally:
         if reader.is_alive():
