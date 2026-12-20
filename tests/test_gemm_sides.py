@@ -1181,6 +1181,19 @@ def test_a_whole_column_side_crosses_the_copy_boundary_in_one_launch(chip, n):
                and each.arguments.arguments["hooks"].epilogue is not None for each in seen)
     np.testing.assert_array_equal(y, jnp.broadcast_to(128 + table[0] + table[-1], y.shape))
 
+    from dew.nn.kernels.templates import axes
+    from dew.nn.kernels.templates.gemm import allocations, pricing
+
+    [call] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    tile = call.config
+    family = pricing.family_of(tile, x.dtype, generation.gpu_target(chip))
+    plan = allocations.gmm_allocations(
+        tile, family, dtype=x.dtype, rhs_dtype=w.dtype, transpose_rhs=False,
+        prologue_axes=(), prologue_dtypes=(), epilogue_axes=((axes.whole_axis(n), 'columns'),),
+        epilogue_dtypes=(table.dtype,), dtypes=(y.dtype,))
+    [barrier] = plan.staged[1]
+    assert (barrier is None) == (chip == "sm80")
+
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("case", ["its tables split on a mesh axis", "no depth",

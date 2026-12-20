@@ -1009,6 +1009,25 @@ def test_a_swiglu_split_by_its_type_beside_logical_features_runs_each_devices_ro
     assert launched == ({(16, 256)} if packed else {(16, 128)}), launched
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_norm_moves_the_feature_split_without_losing_the_sequence_shards():
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.sharding import RESIDUAL
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("sequence", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Explicit))
+    with jax.set_mesh(mesh), generation.assumed("sm90"), tuning.seen() as seen:
+        place = NamedSharding(mesh, PartitionSpec(None, None, "tensor"))
+        x = jax.ShapeDtypeStruct((2, 6, 4096), jnp.bfloat16, sharding=place)
+        w = jax.ShapeDtypeStruct((4096,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+        jax.eval_shape(functools.partial(rms_normalized, epsilon=1e-6, dtype=x.dtype, scale_offset=False,
+                                         scale_after_cast=False, fp32_statistics=True,
+                                         implementation="pallas", axes=RESIDUAL), x, w)
+    assert {c.arguments.args[0].shape for c in seen if isinstance(c.op, norm_swiglu.RmsForward)} == {
+        (3, 4096)}
+
+
 @pytest.mark.mesh(devices=8)
 def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
     from jax.sharding import AxisType, NamedSharding, PartitionSpec

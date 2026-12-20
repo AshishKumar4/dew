@@ -813,6 +813,20 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
             read = 256 * (104 if left is None else 128) + 512 * (104 if right is None else 128)
             assert walk is not None and walk.operand_bytes == read * 2
 
+        # Each group occupies one CTA. The first reads 200 rows across its
+        # two steps. The second reads just eight. Both commit, even a third
+        # group without a product, which needs no tensor memory load.
+        tile = dataclasses.replace(tile, block_k=128, stages=2)
+        x = jax.ShapeDtypeStruct((200, 128), bf16)
+        ba = op.bind(x, x, np.asarray([192, 8, 0], np.int32), interpret=False, out_dtype="bfloat16")
+        walk = op._priced(ba, tile, generation.gpu_target())
+        assert walk is not None
+        _, stream = walk._walked(1)
+        assert round(stream * walk.step_seconds * walk.bandwidth / walk.multiprocessors) == 200 * 256 * 2
+        # Isolate the waits: one SM, three commits of one step, two loads of two.
+        serial = dataclasses.replace(walk, wave=1, multiprocessors=1, loaded=3., tmem=2.)
+        assert serial.finished() == 7.
+
 
 def _stated_work(fn, shapes: tuple, generation_name: str, pin: tiling.Tiles | None = None) -> tuple:
     """The flops and device bytes `fn`'s launches state on `generation_name`'s GPU as their emission counts

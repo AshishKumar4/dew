@@ -196,7 +196,8 @@ class Walk:
                partial_bytes: float | None = None, serial: float = 0.0,
                tail: tail_of.Quote | None = None, finishing: float = 0.0, loaded: float = 0.0,
                awaited: "Awaits | None" = None, copied: float = 0.0,
-               partial_load: float = 0.0, transpose_seconds: float = 0.0) -> "SplitWalk | None":
+               partial_load: float = 0.0, transpose_seconds: float = 0.0, clipped: tuple = (),
+               tmem: float = 0.0, partial_tmem: float = 0.0) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -233,7 +234,8 @@ class Walk:
                          awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=stores,
                          copied=held * width * copied / bandwidth / step_seconds,
                          partial_load=partial_load / step_seconds, group_steps=self.group_steps,
-                         transpose_seconds=transpose_seconds)
+                         transpose_seconds=transpose_seconds, clipped=clipped,
+                         tmem=tmem / step_seconds, partial_tmem=partial_tmem / step_seconds)
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -375,7 +377,8 @@ class Awaits(NamedTuple):
 
 
 def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, sides: tuple, target, *,
-                turns: int, slots: int = 1, tail: tail_of.Tail | None = None) -> Awaits:
+                turns: int, slots: int = 1, tail: tail_of.Tail | None = None,
+                during_finish: bool = False) -> Awaits:
     """The seconds a consumer's tile waits on its epilogue side tiles' copies past its products and the tiles
     of a program that wait so (`SplitWalk.awaited`, `awaited_tiles`), `sides` each side operand's axes and
     dtype, staged at its `part` of a tile at its read-out's `read` columns as its launch stages them
@@ -417,7 +420,7 @@ def side_awaits(family: mosaic.Family, part: tuple[int, int], read: int | None, 
         return Awaits(sum(piece.copies for piece in pieces) * fixed, pieces=pieces if slots > 1 else (),
                       moved=sum(piece.moved for piece in pieces))
     fixed *= first_copies
-    if turns > 1 or not allocations.copied_early(family, whole=True):
+    if during_finish or turns > 1 or not allocations.copied_early(family, whole=True):
         return Awaits(fixed, moved=sum(sized))
     seconds = fixed + per_byte * sum(sized)
     return Awaits(seconds, early=True) if tail is None else Awaits(seconds, _shared_reached(tail))
@@ -1109,27 +1112,40 @@ def bounded_registers(family: mosaic.Family, config: "Tiles", dtype, *, dense: b
         family, config, dtype, dense=dense, staged_rows=staged_rows) else 0
 
 
-def _busiest_gradient(steps: tuple[int, ...], stores: int, splits: int, wave: int, sms: int) -> int:
+def _busiest_gradient(steps: tuple[int, ...], stores: int, splits: int, wave: int, sms: int, *,
+                      per_step=1, clipped=(), commit=0, load=0):
     """The longest CTA walk on a stated gradient. Split runs differ by at most one step
     (`row_tiles.sliced`). The schedule orders them longest first and reflects alternate
     waves (`mosaic_tgmm._segmented`). Count full waves once and only visit the two ends
     of each remaining interval, even for large matrices."""
     per_group = stores // len(steps)
-    runs: dict[int, int] = {}
-    for count in steps:
+    runs: dict[int, list] = {}
+
+    def add(length, count, cut=0):
+        if count:
+            group = runs.setdefault(length, [])
+            value = length * per_step - cut + commit + (load if length else 0)
+            if group and group[-1][1] == value:
+                count += group.pop()[0]
+            group.append((count, value))
+
+    # The final run always receives a longest slice (floor divisions
+    # in row_tiles.sliced). Only its last copy can hit the operand end.
+    for index, count in enumerate(steps):
         each, extra = divmod(count, splits)
-        runs[each + 1] = runs.get(each + 1, 0) + extra
-        runs[each] = runs.get(each, 0) + splits - extra
+        add(each, splits - extra - (extra == 0))
+        add(each + 1, max(0, extra - 1))
+        add(each + (extra > 0), 1, clipped[index] if clipped else 0)
     slots = min(wave, stores * splits)
     deltas = [0] * (slots + 1)
     first = common = 0
-    for length in sorted(runs, reverse=True):
-        end = first + runs[length] * per_group
+    for count, value in itertools.chain.from_iterable(runs[n] for n in sorted(runs, reverse=True)):
+        end = first + count * per_group
         while first < end:
             turn, lo = divmod(first, slots)
             if lo == 0 and end - first >= slots:
                 rounds = (end - first) // slots
-                common += rounds * length
+                common += rounds * value
                 first += rounds * slots
                 continue
             size = min(slots, stores * splits - turn * slots)
@@ -1137,8 +1153,8 @@ def _busiest_gradient(steps: tuple[int, ...], stores: int, splits: int, wave: in
             first += hi - lo
             if turn % 2:
                 lo, hi = size - hi, size - lo
-            deltas[lo] += length
-            deltas[hi] -= length
+            deltas[lo] += value
+            deltas[hi] -= value
     loads = [0] * min(slots, sms)
     for program, extra in enumerate(itertools.accumulate(deltas[:-1])):
         loads[program % sms] += common + extra
@@ -1220,6 +1236,11 @@ class SplitWalk:
     group_steps: tuple[int, ...] = ()
     transpose_seconds: float = 0.0
     """Time to restore output layout after a kernel gradient walked in swapped orientation."""
+    clipped: tuple[float, ...] = ()
+    """Per group, bytes not transferred by the final bounded copy. A gathered stream is uncut."""
+    tmem: float = 0.0
+    partial_tmem: float = 0.0
+    """Tensor loads within loaded and partial_load. Empty groups only commit zeros."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1258,16 +1279,25 @@ class SplitWalk:
             return 0.0, 0.0
         busiest = self.busiest(splits)
         if self.group_steps:
-            # Each CTA's share of the operand stream follows its steps, including a partial
-            # final step. Empty groups contribute no reads.
-            programs = (self.stores // len(self.group_steps)) * sum(self.group_steps)
-            running = busiest
+            per_step = (self.operand_bytes + sum(self.clipped)) / sum(self.group_steps)
+            moved = _busiest_gradient(self.group_steps, self.stores, splits, self.wave,
+                                       self.multiprocessors, per_step=per_step, clipped=self.clipped)
+            per_tile = moved / (self.stores // len(self.group_steps))
+            return busiest, unit_cost.streamed(per_tile, 1, self.bandwidth,
+                                               self.multiprocessors) / self.step_seconds
         else:
             running = unit_cost.busiest_programs(programs, self.wave, self.multiprocessors)
         # The busiest multiprocessor's programs' shares of the operands, at its share of the memory's rate.
         stream = unit_cost.streamed(self.operand_bytes / programs, running, self.bandwidth,
                                     self.multiprocessors) / self.step_seconds
         return busiest, stream
+
+    def _readout(self, tiles: int, splits: int = 1) -> float:
+        full, load = ((self.loaded, self.tmem) if splits == 1 else (self.partial_load, self.partial_tmem))
+        if not self.group_steps or not load:
+            return tiles * full
+        return _busiest_gradient(self.group_steps, self.stores, splits, self.wave, self.multiprocessors,
+                                  per_step=0, commit=full - load, load=load)
 
     def finished(self, *, copies: bool = True) -> float:
         """Its epilogue's work as the busiest multiprocessor's consumers issue it, in steps: its tiles' shares
@@ -1300,7 +1330,7 @@ class SplitWalk:
             # its program's share of the busiest multiprocessor's products or stream, a tile at a time (its
             # own steps: the other programs' products run while it waits, row 17895).
             awaited = max(0.0, awaited - max(self._walked(1)) / max(tiles, 1))
-        finish = max(share, (share + tiles * self.loaded) / (resident * self.consumers))
+        finish = max(share, (share + self._readout(tiles)) / (resident * self.consumers))
         if len(self.awaited_pieces) > 1:
             # A piece's copies run under the last piece's epilogue, its program's share of its
             # multiprocessor's finish (`mosaic_gpu._finished`): a tile waits on its first piece's (its sides
@@ -1375,7 +1405,8 @@ class SplitWalk:
             tiles = unit_cost.busiest_programs(count, self.wave, self.multiprocessors)
             held = self.wave // self.multiprocessors
             resident = held if self.target is None else unit_cost.sharing(count, held, self.target)
-            finished = tiles * self.partial_load / (resident * self.consumers) + self.finishing + self.copied
+            finished = (self._readout(tiles, splits) / (resident * self.consumers)
+                        + self.finishing + self.copied)
         else:
             finished = self.finished()
         overlapped = self.turns >= 2 or self.wave >= 2 * self.multiprocessors

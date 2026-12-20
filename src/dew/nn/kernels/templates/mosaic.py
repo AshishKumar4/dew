@@ -836,7 +836,7 @@ class Transport[Allocated, Opened](abc.ABC):
         held = [(consumers,) if count == 1 else (consumers, count) for count in counts]
         return {f'{name}_smems': [self.staged_memory((*each, *shape), gmem.dtype)
                                   for each, (shape, gmem) in zip(held, shaped, strict=True)],
-                f'{name}_barriers': [self.load_barriers(consumers * count * number)
+                f'{name}_barriers': [self.load_barriers(consumers * count * number) if number else None
                                     for count, number in zip(counts, copies, strict=True)]}
 
     def staged_memory(self, shape: tuple[int, ...], dtype, swizzle: int | None = None):

@@ -281,6 +281,7 @@ class QuantizedRows:
     recipe: str = "blockwise_fp8"
     scale_vectors_after: int | None = None
     held: int | None = None
+    keep_hidden: bool = False
 
     def __post_init__(self):
         if jnp.dtype(self.out_dtype).itemsize > 4:
@@ -326,7 +327,10 @@ class QuantizedRows:
             return
         with _rounding_as_traced():
             hidden = rounded if self.activation is None else self.activation(*held, rounded)
-        yield from codec(hidden.astype(self.out_dtype).astype(jnp.float32), *scale)
+        hidden = hidden.astype(self.out_dtype)
+        if self.keep_hidden:
+            yield hidden
+        yield from codec(hidden.astype(jnp.float32), *scale)
 
     def fragment(self, rows, columns, inputs):
         """Specialize the arbitrary activation, not the trusted format's coordinate-respecting codec."""

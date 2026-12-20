@@ -571,6 +571,8 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
     meaning = _meaning_of(prologue)
 
     def separate():
+        from dew.nn.kernels.templates.gemm import pulled
+
         # As in _made_kernel_gradient, a single column tile can form the
         # weighted rows in the kernel. A longer walk reads them formed once.
         in_kernel = False
@@ -581,7 +583,10 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
                 in_kernel = _prologue_keeps_launch(
                     source, d, group_sizes, weighing, sides, axes, matrices[0].dtype,
                     {**options, 'gather': (None, options['gather'])})
-        return meaning, combine.weights.dtype, retained, matrix_live, in_kernel
+        # The operand cotangent has the input's shape and compute dtype.
+        case, _ = pulled.plan(meaning, dtype, (lhs, lhs, *arrays), group_sizes)
+        reverse = selection.selected(pulled.PULLED, case)
+        return case.program, reverse.generic, combine.weights.dtype, retained, matrix_live, in_kernel
 
     # The input gradient's product: `d` times the matrix the forward multiplied, its orientation turned.
     options = {**options, 'transpose_rhs': not options['transpose_rhs']}

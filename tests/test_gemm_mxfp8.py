@@ -610,8 +610,9 @@ def _gated_experts(sizes):
 
 
 @pytest.mark.parametrize("sizes", [(100, 0, 200, 37), (128,)], ids=["banks", "one bank"])
-def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes):
-    """`projections.recipe_chain`'s `group_sizes` under MXFP8: a gated expert MLP's rows laid in each group's
+@pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
+def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes, preset):
+    """`projections.recipe_chain`'s `group_sizes` under either FP8 recipe: a gated MLP's rows in each group's
     blocks once, its gate and up one product, its hidden activation quantized from their halves
     (`MxFp8.gated`), value and gradients bitwise its projections apart as an expert layer runs them
     (`recipe_joined` of its gate and up, so the rows' gradient is one product of both cotangents, the
@@ -631,7 +632,7 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes):
         hidden = activation(*joined).astype(jnp.bfloat16)
         return projections.recipe_projection(hidden, down, sizes, out_dtype=jnp.bfloat16)
 
-    with generation.run_precision(MXFP8), projection_role("mlp"):
+    with generation.run_precision(preset), projection_role("experts"):
         ran = [jax.jit(with_gradients(form))(rows, gate, up, down, cotangent) for form in (chained, apart)]
     for mine, theirs in zip(*ran, strict=True):
         np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
@@ -651,7 +652,7 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes):
     def copied(rows, gate, up, down):
         return chained(rows, *(rounded_operand(each, jnp.bfloat16) for each in (gate, up, down)))
 
-    with generation.run_precision(MXFP8), projection_role("mlp"):
+    with generation.run_precision(preset), projection_role("experts"):
         ran = [jax.jit(with_gradients(form))(rows, *masters, cotangent) for form in (read, copied)]
     for mine, theirs in zip(*ran, strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))

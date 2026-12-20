@@ -22,7 +22,7 @@ from dew.nn.kernels import generation, grouped_launch, selection, targets, tunin
 from dew.nn.kernels.templates import bundles, mosaic, mosaic_sm100, outputs, resources, rings, tail as tail_of
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
-from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
+from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, side_shapes, typed
 from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     APPROX_MATH,
     MOVES,
@@ -37,10 +37,12 @@ from dew.nn.kernels.templates.gemm.pricing import (
     family_of,
     finishing_seconds,
     read_out_seconds,
+    side_awaits,
     step_seconds,
     tile_columns,
     tile_rows,
     tiled_walk,
+    walk_turns,
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS
 from dew.nn.kernels.templates.gemm.tiling import Tiles
@@ -67,6 +69,12 @@ def supports_dtype(dtype) -> bool:
     return jnp.dtype(dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 
 
+def _side_vectors(bias: bool):
+    """Target indices per row, and the optional vocabulary bias per column."""
+    vectors = ((('rows',), jnp.int32), (('columns',), jnp.float32))
+    return vectors if bias else vectors[:1]
+
+
 def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpose_rhs: bool,
                           has_bias: bool = False, interpret: bool = False, logits: bool = False
                           ) -> Allocations:
@@ -79,9 +87,9 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     columns = tile_columns(tiles, family)
     rhs_block = (block_n, block_k) if transpose_rhs else (block_k, block_n)
     blocks = {"rows": ((block_m, block_k), dtype), "matrix": (rhs_block, dtype)}
-    side_specs = [((tiles.share,), typed(jnp.int32))]
-    if has_bias:
-        side_specs.append(((columns,), typed(jnp.float32)))
+    names, dtypes = zip(*_side_vectors(has_bias), strict=True)
+    _, shapes = side_shapes(family, (tiles.share, columns), None, names)
+    side_specs = [(shape, typed(dt)) for shape, dt in zip(shapes, dtypes, strict=True)]
     sides = family.staging("side", side_specs, tiles.warpgroups)
     stored = (((tiles.share, columns), dtype),) if logits else ()
     return Allocations(blocks, (sides["side_smems"], sides["side_barriers"]), stored,
@@ -160,11 +168,9 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
     part_row = row_start + tiles.share_row(wg)
     row_slice = pl.ds(part_row, tiles.share)
     loads = [(targets_gmem.at[row_slice], side_smems[0].at[wg], side_barriers[0].at[wg])]
-    load_axes: tuple[tuple[str, ...], ...] = (("rows",),)
     if bias_gmem is not None:
         loads.append((bias_gmem.at[pl.ds(col_tile, columns)], side_smems[1].at[wg], side_barriers[1].at[wg]))
-        load_axes = (("rows",), ("columns",))
-    family.loaded(loads, axes=load_axes)
+    family.loaded(loads, axes=tuple(names for names, _ in _side_vectors(bias_gmem is not None)))
     bias_smem = None if bias_gmem is None else side_smems[1].at[wg]
 
     def stored(start: int, chunk: jax.Array) -> None:
@@ -452,11 +458,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                            in_flight=family.in_flight, unrolled=True, accumulators=allocations.held,
                            producer=tiles.producers.of(LINEAR_CE))
 
-        side_specs = [((tiles.share,), targets_gmem)]
-        if bias_gmem is not None:
-            side_specs.append(((block_n,), bias_gmem))
-        sides = family.staging("side", side_specs, tiles.warpgroups)
-        family.scoped(scope, sides["side_smems"], sides["side_barriers"],
+        family.scoped(scope, *allocations.staged,
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared)))
 
@@ -481,7 +483,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
 
 
 def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, logits: bool,
-                  best: bool = False) -> float:
+                  best: bool = False, has_bias: bool = False) -> float:
     """`linear_ce`'s walk of a `[rows, vocabulary, depth]` head at `tiles` on `target` as the planner prices
     it (`pricing.Walk.priced`), its operands each read once: every tile's products, and its epilogue's
     reduction of every logit (`FINISH_OPERATIONS` and an exponential each, on the CUDA cores and the
@@ -502,8 +504,17 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
         loaded += read_out_seconds(tiles, family, target, read=mosaic_sm100.LOAD_COLUMNS)
     elif not logits:
         loaded = read_out_seconds(tiles, family, target)
+    # The finish issues its own loads after the products. Every consumer reloads
+    # its targets for each vocabulary tile, and its bias for each row tile.
+    part = tiles.share, tile_columns(tiles, family)
+    vectors = _side_vectors(has_bias)
+    waits = side_awaits(family, part, None, vectors, target, turns=walk_turns(tiles, family),
+                       during_finish=True)
+    moved = sum(n * jnp.dtype(dt).itemsize for n, (_, dt) in zip(part, vectors, strict=False))
+    sides = moved * walked * tiles.cluster * tiles.sharing / (m * v)
     walk = tiled_walk(tiles, family, walked, -(-k // tiles.block_k)).priced(
-        operand_bytes=k * (m + v) * itemsize, held=m, width=v, stored=stored,
+        operand_bytes=k * (m + v) * itemsize, held=m, width=v,
+        stored=stored + (0.0 if waits.moved else sides), copied=sides if waits.moved else 0.0, awaited=waits,
         uniform_depth=True, itemsizes=(itemsize, itemsize), multiprocessors=target.multiprocessors or 1,
         step_seconds=step_seconds(tiles, target, (itemsize, itemsize), issued=dtype),
         bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
@@ -563,7 +574,8 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
                                   multiprocessors=multiprocessors, target=target, candidate=candidate,
                                   launch_of=launch_of, grouped=False, dense=True, ragged=True, walked_rows=m,
                                   walk=functools.partial(_walk_seconds, shape=(m, v, k), dtype=dtype,
-                                                         target=target, logits=logits, best=best))
+                                                         target=target, logits=logits, best=best,
+                                                         has_bias=has_bias))
         if tile is not None:
             return tile
     return None

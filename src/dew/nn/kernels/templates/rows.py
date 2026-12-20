@@ -1065,7 +1065,7 @@ def grouped_height(target, size: int, width: int, period: int, dtype, *, mosaic:
     if period != 1 or not size or not width or width & (width - 1) or not warpgroups(target, mosaic):
         return None
     packed = scan.THREADS * copies.ROW_BYTES // jnp.dtype(dtype).itemsize
-    height = min(packed // width, size & -size, scan.THREADS)
+    height = min(packed // width, scan.THREADS)
     if height < scan.THREADS // target.multiprocessor.warp_threads or height * width < scan.THREADS:
         return None
     return height
@@ -1079,20 +1079,18 @@ def _grouped_reduce_rows(arrays: list, weight, statistics, terms: Callable, fini
     warp-shuffle `scan.grouped_summed` (zero SMEM, zero barriers), and accumulates weight gradients in
     registers before one final SMEM group reduction."""
     target = _target()
-    blocks, total, group = size // height, height * width, scan.THREADS // height
+    blocks, total, group = pl.cdiv(size, height), height * width, scan.THREADS // height
     reverse = statistics is not None
     partial = reverse and weight is not None
     scratch = (gpu.SMEM((total,), jnp.float32),) if partial else ()
     groups = _wave(target, blocks, total, 1, total, live, scratch, paired=False, asked=asked, mosaic=True)
     trips = pl.cdiv(blocks, groups)
-    x = arrays[0].reshape(blocks, total)
-    flat_arrays = [x, *(None if a is None else a.reshape(blocks, total) for a in arrays[1:])]
-    flat_stats = None if statistics is None else statistics.reshape(blocks, height)
+    x = arrays[0]
     m, n_flat = outputs.axis(x, 0), outputs.axis(x, 1)
     side = (outputs.output(jnp.float32, m.sized(groups), width) if partial else
-            None if reverse else outputs.output(jnp.float32, m, height))
+            None if reverse else outputs.output(jnp.float32, m))
     out_type = (*(None if dt is None else outputs.output(dt, m, n_flat) for dt in dtypes), side)
-    n_inputs = len(flat_arrays)
+    n_inputs = len(arrays)
 
     def entry(*refs):
         sources, scale, saved = refs[:n_inputs], refs[n_inputs], refs[n_inputs + 1]
@@ -1102,22 +1100,21 @@ def _grouped_reduce_rows(arrays: list, weight, statistics, terms: Callable, fini
 
         def step(i, accumulated):
             block_idx = row_step(i) * groups + index
-            stat = (None if saved is None
-                    else scan.grouped_load_scalars(saved, block_idx, height, total, interpret=interpret))
-            reads = tuple(
-                None if ref is None else gpu.load(ref.at[block_idx], layout=scan.blocked(total),
-                                                  optimized=False).astype(jnp.float32)
-                for ref in sources)
-            vals, carry = terms(*reads, weight=weights, statistic=stat, mask=True)
+            def read(ref):
+                return None if ref is None else scan.grouped_load(
+                    ref, block_idx, height, total, interpret=interpret)
+            mask = (True if size % height == 0 else gpu.layout_cast(
+                jnp.arange(total) < (size - block_idx * height) * width, scan.blocked(total)))
+            vals, carry = terms(*map(read, sources), weight=weights, statistic=read(saved), mask=mask)
             summed = scan.grouped_summed(vals, group, interpret=interpret)
             outs, other = finish(carry, summed)
             for out_ref, value in zip(written, outs, strict=True):
                 if out_ref is not None:
-                    scan.owned_store(out_ref.at[block_idx], value.astype(out_ref.dtype))
+                    scan.grouped_store(out_ref, block_idx, value, height, interpret=interpret)
             if saved is None:
-                scan.grouped_store_scalars(extra, block_idx, other, height, interpret=interpret)
+                scan.grouped_store(extra, block_idx, other, height, interpret=interpret)
                 return accumulated
-            return accumulated + other if partial else accumulated
+            return accumulated + jnp.where(mask, other, 0) if partial else accumulated
 
         initial = (gpu.layout_cast(jnp.zeros(total, jnp.float32), scan.blocked(total)) if partial else None)
         whole, rest = divmod(blocks, groups)
@@ -1128,13 +1125,9 @@ def _grouped_reduce_rows(arrays: list, weight, statistics, terms: Callable, fini
 
     stated = walked_rows(blocks, trips)
     scale = None if weight is None else weight.reshape(width)
-    launched = _warpgroup(entry, (*flat_arrays, scale, flat_stats), out_type, name=name, grid=(groups,),
-                          width=total, vectors=live, interpret=interpret, scratch=scratch, stated=stated)
-    reshaped = [None if out is None else out.reshape(size, width) for out in launched[:-1]]
-    last = launched[-1]
-    if last is not None and not partial:
-        last = last.reshape(size)
-    return (*reshaped, last)
+    saved = None if statistics is None else statistics.reshape(size)
+    return _warpgroup(entry, (*arrays, scale, saved), out_type, name=name, grid=(groups,),
+                      width=total, vectors=live, interpret=interpret, scratch=scratch, stated=stated)
 
 
 def row_step(index):

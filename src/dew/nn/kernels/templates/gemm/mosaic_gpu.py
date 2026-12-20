@@ -1151,7 +1151,7 @@ def _side_copies(family, sides: tuple, origins: dict, group, wg, slot: jax.Array
             at = indices if box is None else (box, *indices[1:])
             ref = stage if box is None else stage.at[box]
             done = first if len(boxes) == 1 else first * len(boxes) + i
-            copies.append((gmem.at[at], ref, barrier.at[done]))
+            copies.append((gmem.at[at], ref, None if barrier is None else barrier.at[done]))
             held.append(axes.held(axes.entry_axes(side_axes) if isinstance(box, int) else side_axes))
     return copies, {'axes': tuple(held)}
 

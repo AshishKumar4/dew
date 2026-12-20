@@ -238,7 +238,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     plan, side_tiles = side_shapes(family, part, read, epilogue_axes)
     sides = family.staging('side', [(shape, typed(side))
                                     for shape, side in zip(side_tiles, epilogue_dtypes, strict=True)],
-                            tiles.warpgroups, plan.slots(tiles.side_slots), pieces=plan.copies)
+                            tiles.warpgroups, plan.slots(tiles.side_slots),
+                            pieces=plan.copies if family.copies_vectors else (0,) * len(side_tiles))
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     shared = packing.shared_decode(tiles, interpret=interpret)

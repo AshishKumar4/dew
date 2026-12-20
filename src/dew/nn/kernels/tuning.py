@@ -663,14 +663,20 @@ class KernelOp(tokamax.Op):
     def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
         """An explicit pin precedes a measured pick. Only a derivation is certified here."""
+        if (selected := self.configured(ba, keyed=keyed, admission=admission)) is not None:
+            return selected
+        derived = self.remaining(ba)
+        return None if derived is None else self._certified(ba, derived)
+
+    def configured(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
+                   admission: tuning_evidence.Admission | None = None) -> Hashable | None:
+        """A requested configuration or a measured winner, before derivation or certification."""
         if (pin := self.pinned(ba)) is not None:
             return self._checked(ba, pin)
         if _READING.get():
             pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission)
-            if (selected := self._measured_pick(ba, pick)) is not None:
-                return selected
-        derived = self.remaining(ba)
-        return None if derived is None else self._certified(ba, derived)
+            return self._measured_pick(ba, pick)
+        return None
 
     def _checked(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
         if not self.pinnable(ba, config):

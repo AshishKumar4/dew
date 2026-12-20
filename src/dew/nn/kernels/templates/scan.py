@@ -20,6 +20,7 @@ from jax import lax
 from jax._src.lib.mlir.dialects import llvm, math as mlir_math, nvvm
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental.mosaic.gpu import fragmented_array as fa, utils
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref, scf, vector
@@ -1064,21 +1065,36 @@ class TiledVector:
                                   _is_signed=None)
 
 
-def grouped_load_scalars(ref, row_block, height: int, total: int, *, interpret: bool = False) -> jax.Array:
-    """Read `height` FP32 scalars `ref[row_block, :]` broadcast to each group's slice of `blocked(total)`."""
+def grouped_load(ref, row_block, height: int, total: int, *, interpret: bool) -> jax.Array:
+    """One contiguous vector a lane, or one saved norm statistic broadcast to its row.
+    Inactive rows contribute zeros, with unit statistics for the reciprocal square root."""
     if interpret:
-        return jnp.repeat(ref[row_block, :].astype(jnp.float32), total // height)
+        start = row_block * height
+        rest = ref.shape[0] % height
+        scalar = len(ref.shape) == 1
+
+        def tail():
+            return jnp.pad(ref[-rest:], ((0, height - rest), *((0, 0),) * (len(ref.shape) - 1)),
+                           constant_values=1 if scalar else 0)
+
+        def full():
+            return ref[pl.ds(start, height)]
+
+        block = (tail() if ref.shape[0] < height else full() if not rest
+                 else lax.cond(start == ref.shape[0] - rest, tail, full))
+        values = block.astype(jnp.float32)
+        return jnp.repeat(values, total // height) if scalar else values.reshape(total)
     layout, scalar = blocked(total), plgpu.Layout.WG_SPLAT(())
     loaded: Callable[..., jax.Array] = plgpu.inline_mgpu(
         arg_types=(READ, scalar),
         return_type=plgpu.ShapeDtypeStruct((total,), jnp.dtype(jnp.float32), layout=layout),
-    )(GroupedLoadScalars(height, total))
+    )(GroupedLoad(height, total))
     return loaded(ref, jnp.asarray(row_block, jnp.int32))
 
 
 @dataclasses.dataclass(frozen=True)
-class GroupedLoadScalars:
-    """`grouped_load_scalars`' body (`plgpu.inline_mgpu`'s)."""
+class GroupedLoad:
+    """`grouped_load`'s body (`plgpu.inline_mgpu`'s)."""
 
     height: int
     total: int
@@ -1086,45 +1102,90 @@ class GroupedLoadScalars:
     def __call__(self, ctx, ref, row_block):
         del ctx
         vec = self.total // THREADS
-        group = THREADS // self.height
         f32 = ir.F32Type.get()
-        g = arith.divui(native.warpgroup_thread(), native.i32(group))
-        scalar = memref.load(ref, native.indexed(row_block.registers.item(), g))
-        if scalar.type != f32:
-            scalar = arith.extf(f32, scalar)
-        spread = vector.broadcast(ir.VectorType.get((vec,), f32), scalar)
-        return fa.FragmentedArray(_registers=np.array([spread], dtype=object),
+        packed = ir.VectorType.get((vec,), f32)
+        at, active, _ = _grouped_address(ref, row_block, self.height, vec)
+
+        def read():
+            if len(at) == 1:
+                return vector.broadcast(packed, memref.load(ref, at))
+            element = ir.MemRefType(ref.type).element_type
+            values = vector.load(ir.VectorType.get((vec,), element), ref, at)
+            return values if element == f32 else arith.extf(packed, values)
+
+        if active is None:
+            values = read()
+        else:
+            branch = scf.IfOp(active, [packed], has_else=True)
+            with ir.InsertionPoint(branch.then_block):
+                scf.YieldOp([read()])
+            with ir.InsertionPoint(branch.regions[1].blocks[0]):
+                fill = arith.constant(f32, 1.0 if len(at) == 1 else 0.0)
+                scf.YieldOp([vector.broadcast(packed, fill)])
+            values = branch.result
+        return fa.FragmentedArray(_registers=np.array([values], dtype=object),
                                   _layout=fa.WGStridedFragLayout(shape=(self.total,), vec_size=vec),
                                   _is_signed=None)
 
 
-def grouped_store_scalars(ref, row_block, values: jax.Array, height: int, *,
-                          interpret: bool = False) -> None:
-    """Store each group's scalar value from `blocked(height * width)` `values` into `ref[row_block, g]`."""
+def grouped_store(ref, row_block, values: jax.Array, height: int, *, interpret: bool) -> None:
+    """Write the live rows of a packed tile or their scalar statistics."""
+    values = values.astype(ref.dtype)
     if interpret:
-        ref[row_block, :] = values[::values.shape[0] // height].astype(ref.dtype)
+        start = row_block * height
+        block = values.reshape(height, -1)
+        tile = block[:, 0] if len(ref.shape) == 1 else block
+        rest = ref.shape[0] % height
+        if ref.shape[0] < height:
+            ref[...] = tile[:rest]
+        elif rest:
+            @pl.when(start == ref.shape[0] - rest)
+            def tail():
+                ref[-rest:] = tile[:rest]
+
+            @pl.when(start < ref.shape[0] - rest)
+            def full():
+                ref[pl.ds(start, height)] = tile
+        else:
+            ref[pl.ds(start, height)] = tile
         return
     scalar = plgpu.Layout.WG_SPLAT(())
     args = plgpu.RefType(read=False), scalar, blocked(values.shape[0])
     plgpu.inline_mgpu(arg_types=args, return_type=())(
-        GroupedStoreScalars(height))(ref, jnp.asarray(row_block, jnp.int32), values.astype(jnp.float32))
+        GroupedStore(height))(ref, jnp.asarray(row_block, jnp.int32), values)
+
+
+def _grouped_address(ref, row_block, height, vec):
+    """The row shared by a lane group and each lane's vector in that row."""
+    group = native.i32(THREADS // height)
+    tid = native.warpgroup_thread()
+    lane = arith.remui(tid, group)
+    row = arith.addi(arith.muli(row_block.registers.item(), native.i32(height)), arith.divui(tid, group))
+    rows, *features = ir.MemRefType(ref.type).shape
+    active = arith.cmpi(arith.CmpIPredicate.ult, row, native.i32(rows)) if rows % height else None
+    at = native.indexed(row, arith.muli(lane, native.i32(vec))) if features else native.indexed(row)
+    return at, active, lane
 
 
 @dataclasses.dataclass(frozen=True)
-class GroupedStoreScalars:
-    """`grouped_store_scalars`' body (`plgpu.inline_mgpu`'s)."""
+class GroupedStore:
+    """`grouped_store`'s body (`plgpu.inline_mgpu`'s)."""
 
     height: int
 
     def __call__(self, ctx, ref, row_block, values) -> None:
         del ctx
-        group = THREADS // self.height
-        tid = native.warpgroup_thread()
-        g = arith.divui(tid, native.i32(group))
-        lead = arith.cmpi(arith.CmpIPredicate.eq, arith.remui(tid, native.i32(group)), native.i32(0))
-        scalar = vector.extract(values.registers.flat[0], [], [0])
-        with utils.when(lead):
-            memref.store(scalar, ref, native.indexed(row_block.registers.item(), g))
+        [value] = values.registers.flat
+        at, active, lane = _grouped_address(ref, row_block, self.height, ir.VectorType(value.type).shape[0])
+        if len(at) == 1:
+            leader = arith.cmpi(arith.CmpIPredicate.eq, lane, native.i32(0))
+            with utils.when(leader if active is None else arith.andi(leader, active)):
+                memref.store(vector.extract(value, [], [0]), ref, at)
+        elif active is None:
+            vector.store(value, ref, at)
+        else:
+            with utils.when(active):
+                vector.store(value, ref, at)
 
 
 def grouped_reduce_partial(values: jax.Array, smem, dest, index, height: int, width: int, *,

@@ -1297,17 +1297,16 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
         # Replay the decision with a losing fused arm. The pullback must still
         # honor the region price when both products fit.
         fused, apart, _ = priced(region, target)
-        assert fused is not None and apart is not None and region.finished_bytes > 0
+        assert fused is not None and apart is not None and region.finish is not None
         # The first pass returns the activation cotangent and the slot sums.
         # A second pass differentiates the prologue. The matrix gradient reads
         # the weighted operand formed separately for this multi-tile width.
         shape = (region.rows, region.width)
         assert [v.aval.shape for v in region.separate.outvars] == [shape, (region.rows,)]
-        pull, weigh = region.following
-        assert [v.aval.shape for v in pull.outvars] == [shape, shape]
+        [weigh] = region.following
+        assert [v.aval.shape for v in region.native_reverse.outvars] == [shape, shape]
         assert [v.aval.shape for v in weigh.outvars] == [shape]
-        assert region.consumers.outvars[-1].aval.shape == (region.finished_bytes // (4 * region.rows),
-                                                          region.rows)
+        assert region.consumers.outvars[-1].aval.shape == region.finish.invars[0].aval.shape
         return priced(dataclasses.replace(region, launches=(fused + apart, region.launches[1])), target)
 
     for tokens, experts in ((4096, 32), (8192, 256)):

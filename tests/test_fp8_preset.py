@@ -1045,7 +1045,8 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         if gated:
             name = Residual.GATED_PRODUCT
             # One chain's region, where its projections apart are each their own.
-            assert (len(regions(jax.make_jaxpr(retained)(variables, x))) == 1) == (recipe == "mxfp8")
+            assert (len(regions(jax.make_jaxpr(retained)(variables, x))) == 1) == (
+                recipe in ("mxfp8", "blockwise_fp8"))
             pinned = jax.checkpoint(retained, policy=jax.checkpoint_policies.save_only_these_names(name))
             held = saved_residuals(pinned, variables, x)
             shapes = [aval.shape for aval, source in held

@@ -404,8 +404,13 @@ def whole_rows(first, axes, whole: int) -> tuple:
             now = spec_partitions(jax.typeof(first).sharding.spec, first.ndim)
             moving = mesh_axes(now[axis])
             if moving:
-                onto = next((dim for dim in reversed(range(lead)) if first.shape[dim] % math.prod(
-                    placed.mesh.shape[name] for name in (*mesh_axes(now[dim]), *moving)) == 0), None)
+                # Prefer a destination preserving every split in the current
+                # layout before making room for the Explicit axes alone.
+                layout = shard_spec(axes, first)
+                held = spec_partitions(layout, first.ndim) if layout is not None else now
+                onto = next((dim for spec in (held, now) for dim in reversed(range(lead))
+                             if first.shape[dim] % math.prod(placed.mesh.shape[name]
+                                 for name in (*mesh_axes(spec[dim]), *moving)) == 0), None)
                 first = whole_along(first, axis, onto=onto)
     spec = shard_spec(axes, first)
     if spec is None:

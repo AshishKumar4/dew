@@ -746,7 +746,9 @@ def _weighed(call: base.Call, kernel: str, *, bare: bool = False) -> Weighed:
         return Weighed(kernel, None, None)
     template, ba = bound
     target = generation.gpu_target()
-    tile = template.derived(ba, target)
+    tile = template.configured(ba)
+    if tile is None:
+        tile = template.derived(ba, target)
     seconds = (template._walk_seconds(ba, tile, target)
                if kernel == MosaicGmm.name and tile is not None and isinstance(template, MosaicGmm)
                and not targets.tpu(target) else None)

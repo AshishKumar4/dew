@@ -397,8 +397,8 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
     first projections one product as a grouped chain's, its reverse the chain's own. With `group_sizes`, a
     gated expert MLP's (`up` and `gate` `[groups, in, hidden]`, `down` `[groups, hidden, out]`, the sizes
     counting each group's leading rows as `recipe_projection`'s): its rows laid in each group's whole blocks
-    (`_laid_groups`), under MXFP8 alone (`_mx_gated_chain_value`: the hidden activation quantized in one
-    launch reading the gate's and up's products), its activation one taking a zero up product to zero (a gated
+    (`_laid_groups`). The blockwise epilogue stores its rows in each group's range. MXFP8 quantizes the
+    joined gate and up. The activation takes a zero up product to zero (a gated
     MLP's, as its groups' padding rows need); rows a mesh splits each device's own chain over its share of
     each group (`local_sizes`), the sizes counting every device's rows. `rounded_to`, `recipe_projection`'s:
     the matrices' masters taken in that dtype, each rounded as MXFP8's quantizations read it, no copy made,
@@ -412,7 +412,7 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
     if (held is None or count == 0 or up.ndim != 2 + grouped or down.ndim != 2 + grouped
             or recipe_refusal(*up.shape[-2:]) is not None or recipe_refusal(*down.shape[-2:]) is not None
             or (gate is not None and gate.shape != up.shape)
-            or ((grouped or _hidden_named(names)) and (gate is None or held[0].recipe != "mxfp8"))):
+            or ((grouped or _hidden_named(names)) and gate is None)):
         return None
     recipe = held[0]
     if tensor_scales is not None and recipe.tensor_scaling != "delayed":
@@ -423,6 +423,8 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
     # given its own.
     chained = recipe.recipe
     if chained not in _CHAINS or (chained == "nvfp4" and tensor_scales is None):
+        return None
+    if (grouped or _hidden_named(names)) and _CHAINS[chained].joined is None:
         return None
     rows, up, down, gate, tensor_scales = reductions_dropped(
         sums_taken((rows, up, down, gate, tensor_scales)))
@@ -445,7 +447,7 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
 
             def grouped_each(rows, up, down, gate, group_sizes):
                 sizes = local_sizes(group_sizes, rows.shape[0], axes)
-                return _grouped_chain(rows, up, down, gate, activation, sizes, out_dtype=out_dtype,
+                return _grouped_chain(chained, rows, up, down, gate, activation, sizes, out_dtype=out_dtype,
                                       names=names, rounded=None)
 
             return on_shards(grouped_each, jax.sharding.PartitionSpec(along, None),
@@ -461,8 +463,8 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
                                                                           *(tensor_scales or ())),
                          whole=(1, 2, 3, 4, 5))
     if grouped:
-        return _grouped_chain(rows, up, down, gate, activation, group_sizes, out_dtype=out_dtype, names=names,
-                              rounded=rounded)
+        return _grouped_chain(chained, rows, up, down, gate, activation, group_sizes,
+                              out_dtype=out_dtype, names=names, rounded=rounded)
     laid = _padded_rows(rows)
     # Its padding zero rows the backward keeps out of every gradient (`_chain_pulled`'s live rows).
     # The matrices as held, each grouped inside the chain's derivative (`as_groups`, row 14192).
@@ -470,15 +472,15 @@ def recipe_chain(rows: jax.Array | MxFp8, up: jax.Array, down: jax.Array, activa
                     interpret=False, tensor_scales=tensor_scales, names=names, rounded=rounded)[:count]
 
 
-def _grouped_chain(rows, up, down, gate, activation, group_sizes, *, out_dtype, names, rounded) -> jax.Array:
-    """`recipe_chain`'s grouped MXFP8 chain of a gated expert MLP: its rows laid in each group's whole blocks
+def _grouped_chain(recipe, rows, up, down, gate, activation, group_sizes, *, out_dtype, names, rounded):
+    """A gated expert MLP's chain, with its rows laid in each group's whole blocks
     (`_laid_groups`), the chain run over them (`_chained`, its groups' blocks), its output's rows read back
     from their places, a row outside every group zero. Every row the chain reads is live (`_chain_pulled`):
     a group's padding rows are zero, their products zero and, a gated activation taking a zero up product
     to zero, their hidden activation zero, as the projections apart lay it; their cotangent is the read's
     own, zero."""
     laid, group_blocks, place, _ = _laid_groups(rows, group_sizes, up.shape[0])
-    out = _chained("mxfp8", laid, up, down, activation, out_dtype=out_dtype, gate=gate,
+    out = _chained(recipe, laid, up, down, activation, out_dtype=out_dtype, gate=gate,
                    live=_row_count(laid), interpret=False, names=names, group_blocks=group_blocks,
                    rounded=rounded, grouped=True)
     return out.at[place].get(mode="fill", fill_value=0)
@@ -579,7 +581,8 @@ def as_mx(codes: jax.Array, scales: jax.Array, per: int = 1, *, tiled: bool = Fa
 
 
 def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_blocks, out_dtype, interpret,
-                            sources: tuple, *, epilogue: Hook | None = None) -> tuple[jax.Array, ...]:
+                            sources: tuple, *, epilogue: Hook | None = None, dense: bool = False,
+                            kept: bool = False) -> tuple[jax.Array, ...]:
     """A blockwise FP8 product of quantized rows (E4M3 codes `[rows, depth]` and their 1 x 128 scales
     `[depth / 128, rows]`) by quantized matrices (K-major codes `[groups, width, depth]` and their 128 x 128
     scales `[groups, depth / 128, width / 128]`), each group `group_blocks` whole 128-row blocks: on
@@ -589,12 +592,13 @@ def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_bloc
     operands were quantized from, place the call with its group sizes (`launched_whole`)."""
     from dew.nn.kernels.templates.gemm import quantized
 
-    dtypes = () if epilogue is None else (out_dtype, jnp.uint8, jnp.float32)
-    forms = None if epilogue is None else (None, *quantized.rows_forms("blockwise_fp8"))
+    held = 1 + kept
+    dtypes = () if epilogue is None else (out_dtype,) * held + (jnp.uint8, jnp.float32)
+    forms = None if epilogue is None else (None,) * held + quantized.rows_forms("blockwise_fp8")
     taken = mxfp8_takes(MxFp8.laid(rows), MxFp8.laid(blocks), group_blocks,
                         out_dtype=out_dtype, whole=launched_whole(*sources, group_blocks),
                         interpret_on_cpu=interpret, op=BLOCKWISE_MX, epilogue=epilogue,
-                        out_dtypes=dtypes, out_forms=forms, dense=epilogue is not None)
+                        out_dtypes=dtypes, out_forms=forms, dense=dense)
     if taken is None:
         sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
         if epilogue is None:
@@ -602,14 +606,14 @@ def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_bloc
                                           out_dtype=out_dtype, interpret_on_cpu=interpret),)
         return blockwise_fp8_finished(rows, blocks, sizes, rows_scales, blocks_scales,
                                       epilogue=epilogue, out_dtypes=dtypes, out_forms=forms,
-                                      dense=True, interpret_on_cpu=interpret)
+                                      dense=dense, interpret_on_cpu=interpret)
     lhs = as_mx(rows, rows_scales.T, tiled=True)
     matrices = as_mx(blocks, blocks_scales.swapaxes(1, 2), SCALE_DEPTH, tiled=True)
     if epilogue is None:
         return (mxfp8_product(lhs, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
                               decoded=jnp.bfloat16, taken=taken),)
     return mxfp8_finished(lhs, matrices, group_blocks, decoded=jnp.bfloat16, taken=taken,
-                          epilogue=epilogue, out_dtypes=dtypes, out_forms=forms, dense=True,
+                          epilogue=epilogue, out_dtypes=dtypes, out_forms=forms, dense=dense,
                           interpret_on_cpu=interpret)
 
 
@@ -663,7 +667,17 @@ _blockwise_projection = bind(
     Realization(_projection_value, kind=Surrogate()))
 
 
-def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret):
+def _blockwise_joined_backward(out_dtype, interpret, residuals, cotangents):
+    """Use the same contraction and rounding as the gate and up projection joined by the layer."""
+    x, matrices, groups = residuals
+    joined = jnp.concatenate(matrices, axis=-1)
+    d_x, d_w, _ = _projection_backward(out_dtype, interpret, (x, joined, groups),
+                                       jnp.concatenate(cotangents, axis=-1))
+    return d_x, tuple(jnp.split(d_w, len(matrices), axis=-1))
+
+
+def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret, *,
+                 grouped=False, kept=False):
     """The blockwise FP8 `chain`'s value and its first projections' rounded products: an ungated MLP's up, or
     a gated one's gate and up (the gate's its side tile, row 12689), the up projection's epilogue quantizing
     their activation as the down projection's rows (`_rows_hook`: codes and 1 x 128
@@ -678,14 +692,15 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
     # consumer's 336 registers at FP8's least 128 columns; row 12689).
     gated = tuple(_quantized_rows_product(rows, rows_scales.T, matrix, group_blocks, out_dtype, interpret)
                   for matrix in gate)
-    epilogue = _rows_hook("blockwise_fp8", activation, out_dtype, gated)
-    product, codes, scales = _blockwise_rows_product(
+    epilogue = _rows_hook("blockwise_fp8", activation, out_dtype, gated, kept=kept)
+    product, *hidden, codes, scales = _blockwise_rows_product(
         rows, rows_scales.T, up, up_scales, group_blocks, out_dtype, interpret,
-        (rows, w_up, *gated), epilogue=epilogue)
+        (rows, w_up, *gated), epilogue=epilogue, dense=not grouped, kept=kept)
     products = (*gated, product)
     # The codes cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
     codes = jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn)
-    return _quantized_rows_product(codes, scales, w_down, group_blocks, out_dtype, interpret), tuple(products)
+    out = _quantized_rows_product(codes, scales, w_down, group_blocks, out_dtype, interpret)
+    return out, products, *hidden
 
 
 def _chain(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret, live,
@@ -832,9 +847,8 @@ def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live:
     if names is not None and len(names) not in (2, 3):
         raise ValueError(f"a chain's names are its gate's, its up projection's and, kept, its hidden "
                          f"activation's, not {names}")
-    if _hidden_named(names) and (recipe != "mxfp8" or gate is None):
-        raise ValueError(f"a chain keeps its hidden activation where it is a gated MXFP8 chain's, not "
-                         f"{recipe}'s{'' if gate is not None else ' ungated'}")
+    if _hidden_named(names) and (_CHAINS[recipe].joined is None or gate is None):
+        raise ValueError(f"{recipe} needs a gated chain with a joined gradient to keep its activation")
     if recipe == "mxfp8" and isinstance(x, MxFp8):
         # Pre-quantized wired MXFP8 rows only cross the non-differentiated generation boundary (row 17855).
         return _mx_chain_value(x, w_ins, w_down, group_blocks, scales, activation, jnp.dtype(out_dtype),
@@ -1319,12 +1333,12 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
     return out, (*gated, product)
 
 
-def _rows_hook(recipe: str, activation, out_dtype, gated: tuple) -> Hook:
+def _rows_hook(recipe: str, activation, out_dtype, gated: tuple, *, kept: bool = False) -> Hook:
     """A `recipe` chain's up epilogue (`_CHAINS`): its activation of the gate's rounded products (`gated`, its
     side tiles) and its own, quantized as the down projection's rows (`quantized.QuantizedRows`)."""
     from dew.nn.kernels.templates.gemm import quantized
 
-    return Hook(quantized.QuantizedRows(activation, out_dtype, recipe),
+    return Hook(quantized.QuantizedRows(activation, out_dtype, recipe, keep_hidden=kept),
                 tuple(Side(gate, ('rows', 'columns')) for gate in gated))
 
 
@@ -1339,7 +1353,7 @@ class _Chain(NamedTuple):
     joined: Callable | None = None
 
 
-_CHAINS = {"blockwise_fp8": _Chain(_chain_value, _projection_backward),
+_CHAINS = {"blockwise_fp8": _Chain(_chain_value, _projection_backward, _blockwise_joined_backward),
            "mxfp8": _Chain(_mx_chain_value, _mx_backward, _mx_joined_backward),
            "nvfp4": _Chain(_nvfp4_chain_value, _nvfp4_backward)}
 """The recipe chains (`recipe_chain`, `_chained`) by their recipe's name (`RECIPES`'): an MLP's projections
