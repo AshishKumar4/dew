@@ -664,7 +664,7 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
             if layout == "whole":
                 return step(params, batch)
             with jax.set_mesh(mesh):
-                return step(*placed(params, batch))
+                return step(*_placed_axis_tree(params, batch, mesh, "fsdp"))
 
     drawn = drawn_parameters(params)
     layouts_agree(run, lambda seed: (*drawn(seed), batch),
