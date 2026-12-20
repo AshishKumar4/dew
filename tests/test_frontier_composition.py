@@ -672,18 +672,13 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
     """Rows 19027 & 19028: composed `Loop(remat=False) + RematPolicy(offload=(Residual.Q_PROJ,)) + Explicit
     FSDP + all-Manual Mixture + ROUTER_COLLECTION`, plus lazy PJRT host memory defaults and
     `xla_gpu_enable_pipelined_host_offloading` without `xla_gpu_pipeline_all_gather`."""
-    import functools
-    import os
-
     from jax.sharding import NamedSharding, PartitionSpec as P
 
-    from dew import _devices
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, RematPolicy
     from dew.nn.kernels import generation
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.nn.residuals import Residual
-    from dew.objectives.lm.objective import LMObjective
-    from dew.training import MeshSpec, memory as memory_mod
+    from dew.training import MeshSpec
 
     assert REMAT_POLICIES["q_proj_offloaded"].offload == (Residual.Q_PROJ,)
     assert Residual.Q_PROJ in REMAT_POLICIES["minimal_with_context_offload_q_proj"].offload
@@ -766,6 +761,9 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
 def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot) -> None:
     """All-Manual `shard_map(check_vma=True)` MoE + GPU pipelined host-offload compiler options +
     derived host-memory environment defaults (rows 19027, 19028)."""
+    import functools
+    import os
+
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew import _devices
