@@ -55,7 +55,7 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
     if heaviest is not None and heaviest + setup <= _keep_limit(session, target):
         count = cut
     else:
-        room = max(target - setup, target / 2)
+        room = min(max(target - setup, target / 2), max(session.WALL_CAP - setup, 0.0))
         count = len(session.starts(session.milliseconds(tests), round(room * 1000)))
     return [sum(tests[run.start:run.stop]) + setup for run in session.groups(tests, count) if run]
 

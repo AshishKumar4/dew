@@ -75,20 +75,15 @@ def cost(held: Entry) -> float:
     return warm if cold is None else max(warm, cold)
 
 
-def _raw_durations(path: Path) -> dict[str, Entry]:
-    """The decoded durations JSON at `path`, or empty when absent."""
-    return json.loads(path.read_text()) if path.is_file() else {}
-
-
 def costs(path: Path) -> dict[str, float]:
     """The durations record at `path` (`DURATIONS`, or a GPU tier's own), each test's cost (`cost`)."""
-    return {node: cost(held) for node, held in _raw_durations(path).items()}
+    return {node: cost(held) for node, held in entries(path).items()}
 
 
 def costs_and_cold(path: Path) -> tuple[dict[str, float], frozenset[str]]:
     """The durations record at `path` (`DURATIONS`, or a GPU tier's own): each test's cost (`cost`) and the
     node ids whose entry carries a recorded cold time."""
-    raw = _raw_durations(path)
+    raw = entries(path)
     return (
         {node: cost(held) for node, held in raw.items()},
         frozenset(node for node, held in raw.items() if warm_cold(held)[1] is not None),
