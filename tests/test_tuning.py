@@ -1626,8 +1626,8 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     from dew.nn.kernels.templates import attention_algebra, merged
 
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
-    x_s = jax.ShapeDtypeStruct((64, 1024), jnp.bfloat16)
-    scale_s = jax.ShapeDtypeStruct((1024,), jnp.bfloat16)
+    x_s = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
+    scale_s = jax.ShapeDtypeStruct((2048,), jnp.bfloat16)
     with generation.assumed(gh200):
         with tuning.seen() as seen_rows:
             jax.eval_shape(
