@@ -1753,6 +1753,55 @@ MX_PAIRS = {"128 x 64, two turns": dataclasses.replace(PAIRED, block_n=64, block
 or 128 of a 256-column product at one, its matrix's scales a slot of two tiles of rows (`ScaleRing`)."""
 
 
+def _paired_block_gradient(recipe: str):
+    """A paired gradient with unequal groups and an empty group between them."""
+    from dew.nn.kernels import formats, grouped_quantized
+
+    fmt, op = ((formats.MxFp8, gemm.MXFP8) if recipe == "mxfp8"
+               else (formats.NvFp4Block, gemm.NVFP4_BLOCK_OP))
+    tile = MX_PAIRS["128 x 128, one turn"]
+    blocks = np.asarray([1, 0, 3], np.int32)
+
+    def product(x, dy):
+        values = (fmt.quantized(v, transpose=True, tiled=True) for v in (x, dy))
+        pin = {grouped_quantized.MosaicMxTgmm: tile}
+        with generation.chosen(**{op.choice: "mosaic"}), tuning.pinned(pin):
+            return gemm.block_scaled_gradient(*values, blocks, op)
+
+    def reference(x, dy, wide=jnp.float32):
+        left, right = (fmt.quantized(v, transpose=True).decoded(wide) for v in (x, dy))
+        edges = np.cumsum(blocks) * 128
+        return jnp.stack([jnp.dot(left[:, start:end], right[:, start:end].T, precision="highest")
+                          for start, end in zip((0, *edges[:-1]), edges, strict=True)])
+
+    return product, reference
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
+def test_a_paired_gradient_reads_both_column_scale_tiles_without_spilling(recipe):
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+
+    product, _ = _paired_block_gradient(recipe)
+    operands = (jax.ShapeDtypeStruct((512, 512), jnp.bfloat16),) * 2
+    binaries = assembled.binaries(lowered_for(product, operands, "sm103").compile())
+    assert binaries and all(not b.frame and not b.spills for b in binaries), binaries
+
+
+def paired_block_gradient_holds_check_1(recipe: str):
+    product, reference = _paired_block_gradient(recipe)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return tuple((rng.normal(size=(512, 512)) * np.exp2(np.arange(512) // stride)).astype(jnp.bfloat16)
+                     for stride in (128, 64))
+
+    assert_as_exact(jax.jit(product), jax.jit(reference), draw, f"a paired {recipe} grouped gradient",
+                    seeds=SEEDS, truth_fn=functools.partial(reference, wide=jnp.float64))
+
+
 def mxfp8_pair_holds_check_1_on_blackwell(tile: tiling.Tiles = MX_PAIRS["128 x 64, two turns"]):
     """An MXFP8 product pinned on the pair at `tile` (`MX_PAIRS`) against its decoded operands' product
     (tests/test_gpu_gemm.py's cell): the rows' 128-row blocks drawn at magnitudes that differ between the

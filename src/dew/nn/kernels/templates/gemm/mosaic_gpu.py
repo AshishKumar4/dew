@@ -1570,6 +1570,13 @@ def _gmm_allocated(tiles: Tiles, family: mosaic.Family, operands: tuple, hooks: 
                                paired, scales, joined, parts, count)
 
 
+def scale_tile(tiles: Tiles, family: mosaic.Family) -> bool:
+    """Both scale streams cover whole tiles. Each CTA holds its rows and all accumulator columns."""
+    extents = (tiles.block_m, tile_columns(tiles, family), tiles.block_k)
+    return (tiles.splits == 1 and not tiles.swapped
+            and all(extent % mosaic_sm100.SCALE_ROWS == 0 for extent in extents))
+
+
 def _mx_refused(mx_scales, tiles: Tiles, family: mosaic.Family, *, transpose_rhs: bool, plain: bool) -> None:
     """Dew: `gmm`'s refusal of a block-scaled product (`mx_scales`: the rows' and the matrices' scales, one
     every block of depths, `product.block_format`'s, tiled as `tcgen05.scales_layout` lays them out, `[rows /
@@ -1584,9 +1591,7 @@ def _mx_refused(mx_scales, tiles: Tiles, family: mosaic.Family, *, transpose_rhs
     applied and its next product's rows quantized there, `gemm.nvfp4_block_finished`, row 12721)."""
     if mx_scales is None:
         return
-    extents = (tiles.block_m, tile_columns(tiles, family), tiles.block_k)
-    if not (family.block_formats and transpose_rhs and plain and tiles.splits == 1
-            and all(extent % 128 == 0 for extent in extents)):
+    if not (family.block_formats and transpose_rhs and plain and scale_tile(tiles, family)):
         raise ValueError(f"a block-scaled product runs on a family whose products take block scales "
                          f"({family.name}'s do not, or its call or {tiles} is not one it takes)")
 
@@ -1892,8 +1897,8 @@ def pair_refuses(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, ex
     tensor memory; `_tgmm_scheduled`) or a product's gathered rows each CTA's own (`gathered.Committed`'s
     `paired`), so none of `parts` (a prologue, a kernel gradient's gathered steps: each CTA's columns of a
     step's rows, which no partitioned gather splits), no scales `scaled`
-    names (a packed matrix's, step scales, a kernel gradient's block scales: a product's block scales the
-    pair streams, `mosaic_sm100.PairedScaleRing`), transposed rows, exact sums, a split or a stage its
+    names (a packed matrix's, step scales; the pair streams both products' block scales through
+    `mosaic_sm100.PairedScaleRing`), transposed rows, exact sums, a split or a stage its
     family's role rewrites (`rewritten`, `rewrites`: the pair's persist sums and prepares nothing,
     `mosaic_sm100`). The one statement `gmm`'s and `tgmm`'s refusals (`_pair_refused`) and a
     launch's candidate (`grouped_matmul._Mosaic.candidate`) read, so a derivation never takes a tile its

@@ -1179,6 +1179,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                       if bundle.name == config.family), None)
         family = None if named is None else pricing.turned(named, config)
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
+                or (self.BLOCK_SCALED and not mosaic_gpu.scale_tile(config, family))
                 or (family.pairs_product and ba.arguments['interpret'])
                 or self._pair_refuses(ba, config, family) or self._pingpong_refuses(ba, config, family)
                 or self._claimed_refuses(ba, config, family) or self._span_refuses(ba, config, target)
@@ -1232,7 +1233,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _pair_scaled(self) -> bool:
         """Whether the call carries scales a pair's product refuses (`mosaic_gpu.pair_refuses`' `scaled`):
         `_scaled`'s, but those a launch's pair streams."""
-        return self._scaled
+        return self._scaled and not self.BLOCK_SCALED
 
     def _pingpong_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a ping-pong tile (`Tiles.pingpong`) is one the launch does not run: on a family that takes
@@ -1529,11 +1530,6 @@ class MosaicGmm(_Mosaic):
     def _scaled(self) -> bool:
         # A packed matrix's words (`STEPS`), a step's row scales or an MX product's block scales.
         return self.STEPS is not None or self.STEP_SCALED or self.BLOCK_SCALED
-
-    @property
-    def _pair_scaled(self) -> bool:
-        # A pair streams an MX product's block scales (`mosaic_sm100.PairedScaleRing`), no other scales.
-        return self.STEPS is not None or self.STEP_SCALED
 
     def output_sides(self, ba) -> tuple[int, int]:
         return _product_sides(ba)

@@ -508,7 +508,8 @@ class MosaicTgmm(_Mosaic):
              out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
              return_residuals: bool = False,
-             whole_steps: bool = False) -> tuple[jax.Array | tuple[jax.Array, ...], None]:
+             whole_steps: bool = False, step_scales: tuple = (), mx_scales: tuple = ()
+             ) -> tuple[jax.Array | tuple[jax.Array, ...], None]:
         # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned_operands`), its
         # output sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_tgmm.tgmm`'s;
         # `beside`, cotangents side by side, an output each (their widths whole column tiles, unpadded).
@@ -527,12 +528,18 @@ class MosaicTgmm(_Mosaic):
         # receipt's timed tail matches the call's own extents, not its padded ones.
         bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, epilogue_operands,
                           out_dtype=out_dtype, interpret=interpret, hooks=hooks, exact_sums=exact_sums,
-                          dense=dense, whole_steps=whole_steps)
+                          dense=dense, whole_steps=whole_steps, step_scales=step_scales, mx_scales=mx_scales)
         call = self._aligned_operands(bound, target, config=config).arguments
+        # Bind every product in logical row order. A scale block contracts contiguous rows, so
+        # its two physical code arrays enter the walk transposed.
+        lhs, rhs = call['tokens'], call['cotangent']
+        programs = self._launched(config, self.K_MAJOR and interpret, target)
         # The gradient, or with cotangents side by side one each (a tuple, `mosaic_tgmm.tgmm`'s `beside`).
         out = mosaic_tgmm.tgmm(
-            call['tokens'], call['cotangent'], sizes, tiles=config, out_dtype=out_dtype,
-            multiprocessors=self._programs(config, target), interpret=INTERPRETED if interpret else False,
+            lhs.T if self.K_MAJOR else lhs, rhs.T if self.K_MAJOR else rhs, sizes,
+            tiles=config, out_dtype=out_dtype, k_major=self.K_MAJOR,
+            step_scales=tuple(step_scales) or None, mx_scales=tuple(mx_scales) or None,
+            multiprocessors=programs, interpret=INTERPRETED if interpret else False,
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), ranges=hooks.ranges,

@@ -155,7 +155,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                                              tabled=gather is not None, formed=formed is not None)
     _pingpong_refused(tiles, unstaged)
     _pair_refused(tiles, family, transpose_lhs=False, exact_sums=exact_sums,
-                  scaled=step_scales is not None or mx_scales is not None,
+                  scaled=step_scales is not None,
                   parts=(prologue, gather), rewritten=rewrites(family, k_major, unstaged))
     sizes = np.asarray([k], np.int32) if dense else group_sizes.astype(np.int32)  # `row_tiles.static`
     out_dtype = jnp.dtype(out_dtype)
@@ -407,7 +407,7 @@ def _stored_chunks(family: mosaic.Family, summed, store: Callable, place: tuple,
                    sides_at: Callable | None = None, columns: int | None = None) -> None:
     """Dew: a `tgmm` tile's columns stored as its family reads them out (`chunks`: a register home's whole,
     tensor memory's a chunk at a time, `columns` of them where its epilogue's read-out narrows it,
-    `_read_out_columns`), each at its column (`store(value, place)`), through `epilogue` where given
+    `read_out_columns`), each at its column (`store(value, place)`), through `epilogue` where given
     (`tgmm`'s), beside its side tiles' same columns where it reads any (`sides_at(start, columns)`,
     `_side_tiles`)."""
     row_start, first_row, stored, column, *ladder = place
@@ -706,7 +706,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     beside its side tiles (`sides`: their refs, staging and barriers, `_side_tiles`; none beside, taken as
     `awaited` hands them where its walk copied them, or loaded by a tail tile's combiner,
     `_tgmm_finishing`), an empty group's too; each a chunk of `read` columns at a time where its epilogue's
-    read-out narrows its issuer's (`_read_out_columns`)."""
+    read-out narrows its issuer's (`read_out_columns`)."""
     finish, side_axes = epilogue
     gmems, smems, barriers = sides
     sides = tuple(zip(gmems, side_axes, smems, barriers, strict=True))
@@ -1027,10 +1027,13 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
     if mx_gmems is not None:
         # Its depth rows' and its columns' block-scale tiles at a step's rows: whole 128-row tiles of each
         # (the tile's), a step's whole tiles of the rows (a group's rows are whole steps, `k_major`).
+        # Each CTA loads the scales for its own rows, but both need the scales for every column
+        # of the pair's accumulator. The scale rings partition the same row range as ring_0.
+        source = pair_depth if family.pairs_product else depth
         views |= block_scale_views(
-            mx_gmems[0].at[pl.ds(depth.start // SCALE_ROWS, tiles.block_m // SCALE_ROWS)],
+            mx_gmems[0].at[pl.ds(source.start // SCALE_ROWS, source.size // SCALE_ROWS)],
             mx_gmems[1].at[pl.ds(columns.start // SCALE_ROWS, width // SCALE_ROWS)],
-            lambda j: first // tiles.block_k + j, spans=family.scale_spans)
+            lambda j: first // tiles.block_k + j, spans=family.scale_spans, paired=family.pairs_product)
     # A gathered range of the rows read at their table's entries as the rows are (`GatheredRange`).
     views = {**views,
              **{f'ring_{2 + position}': (side_gmems[i].ref, gathered_rows(

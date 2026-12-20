@@ -1518,9 +1518,9 @@ class Tcgen05PairRings(Tcgen05Rings):
     CTA's block of them) and holds all of them for its own rows in tensor memory, as the product it shares
     writes them. A block-scaled product's scales (`PairedScaleRing`): the rows' split as its rows are, the
     matrix's the pair's columns' in each CTA, both copied to tensor memory by the leader: at 128 columns a
-    CTA two accumulator turns of the pair's 256 fill tensor memory before any scale ring, so its block-scaled
-    tile is 64 a CTA (`derivation.derived`'s narrower offer), an MXFP8 one; E2M1's staged unit, 128 columns,
-    leaves NVFP4 none. A product's gathered rows each CTA's own (`gathered.Committed`'s `topology`: its load
+    CTA two accumulator turns of the pair's 256 fill tensor memory before any scale ring. The planner
+    weighs a single turn and narrower staged widths where the issuer can load them. A product's gathered
+    rows each CTA's own (`gathered.Committed`'s `topology`: its load
     warps' gathers partitioned over the pair); a kernel gradient's gathered steps, a step's rows each CTA's
     columns of, none (`mosaic_gpu.pair_refuses`)."""
 

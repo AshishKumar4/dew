@@ -370,8 +370,8 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     if chained == "blockwise_fp8" and mxfp8_takes(
             MxFp8.laid(jax.ShapeDtypeStruct((-(-rows.shape[0] // SCALE_DEPTH) * SCALE_DEPTH, rows.shape[1]),
                                             jnp.float8_e4m3fn)),
-            MxFp8.laid(as_groups(up), transpose=True), jnp.ones((1,), jnp.int32), out_dtype=out_dtype,
-            whole=True, op=BLOCKWISE_MX) is not None:
+            MxFp8.laid(as_groups(up), transpose=True), jax.ShapeDtypeStruct((1,), jnp.int32),
+            out_dtype=out_dtype, whole=True, op=BLOCKWISE_MX) is not None:
         # Blackwell's block-scaled products take the blockwise projections where the recipe's choice names
         # or admits them (`_blockwise_rows_product`, each device's rows as the whole's), where the chain's
         # quantizing epilogue is Hopper's step-scaled walk's alone: its projections apart.
@@ -968,8 +968,8 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
     """The MXFP8 `chain`'s value and its first projections' rounded products: an ungated MLP's up, or a gated
     one's gate and up (the gate's its side tile), the up projection's epilogue quantizing their activation
     as the down projection's rows (`_rows_hook`: E4M3 codes and E8M0 scales `[width / 32, rows]`), read by
-    the down projection as they are stored, where the template takes that epilogue (a receipt names its
-    cell, or the call names the template). Elsewhere the up product apart at its own cell's route and the
+    the down projection as they are stored, where the template plans a tile for that epilogue.
+    Elsewhere the up product apart at its own route and the
     activation quantized by its own selector (`MxFp8.quantized`), as the projections apart run
     (`gemm.mxfp8_finished`'s `apart`): XLA's product and epilogue in place of a measured product and
     quantizer would be no receipt's route. No tensor scales: each block's is its own. `rounded`, the dtype
@@ -1168,6 +1168,11 @@ def _nvfp4_projection_backward(out_dtype, interpret, spans, residuals, cotangent
     return (*with_gradients_formed(d_x, d_w), None, None, None)
 
 
+def _tensor_scaled(sums, rows, columns):
+    return twice_scaled(sums, jax.lax.broadcast_in_dim(rows, sums.shape, (0,)),
+                        jax.lax.broadcast_in_dim(columns, sums.shape, (1,)))
+
+
 def _nvfp4_gradients(x, w, group_blocks, x_scale, w_scale, cotangent, interpret):
     """The NVFP4 projection's input and matrix gradients (`_nvfp4_backward`'s, before they are formed): its
     cotangent quantized at its own tensor scale, taken once for both its quantizations (row 14083)."""
@@ -1186,14 +1191,18 @@ def _nvfp4_gradients(x, w, group_blocks, x_scale, w_scale, cotangent, interpret)
                                                        live=live), blocks,
                                   out_dtype=w.dtype, interpret_on_cpu=interpret)[None]
     else:
-        rows = NvFp4Block.quantized(x, x_scale, transpose=True)
-        cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True)
+        from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+        rows = NvFp4Block.quantized(x, x_scale, transpose=True, tiled=True)
+        cotangents = NvFp4Block.quantized(cotangent, pulled.scale, transpose=True, tiled=True)
         # Each group's products of the block-scaled values, each exact in bfloat16 (`nvfp4_block_product`'s):
         # the template's on Blackwell, else the decoded values' on a 16-bit route; the tensor scales applied
-        # once after the sums.
-        summed = block_scaled_gradient(rows, cotangents, group_blocks, NVFP4_BLOCK_OP,
-                                       interpret_on_cpu=interpret)
-        d_w = twice_scaled(summed, rows.scale, cotangents.scale).astype(w.dtype)
+        # once to the accumulator before storing it at the matrix's dtype.
+        scales = (Side(jnp.broadcast_to(rows.scale, (x.shape[1],)), ('rows',)),
+                  Side(jnp.broadcast_to(cotangents.scale, (cotangent.shape[1],)), ('columns',)))
+        d_w = block_scaled_gradient(rows, cotangents, group_blocks, NVFP4_BLOCK_OP, out_dtype=w.dtype,
+                                    epilogue=Hook(ColumnLocal(_tensor_scaled, rows_local=True), scales),
+                                    interpret_on_cpu=interpret)
     return d_x, d_w
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor

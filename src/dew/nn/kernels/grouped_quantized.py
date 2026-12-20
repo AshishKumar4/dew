@@ -16,7 +16,6 @@ import jax.numpy as jnp
 
 from . import generation, targets
 from .formats import Bf16Window, TernaryWeights
-from .grouped_launch import INTERPRETED
 from .grouped_mosaic import MosaicGmm, _beside, _Mosaic, _stored_dtypes
 from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates.gemm import packed, tiling
@@ -372,15 +371,6 @@ class MosaicMxGmm(_ScaledGmm):
                 and ba.arguments['trans_rhs'] and ba.arguments['hooks'].prologue is None
                 and ba.arguments.get('paired') is None and not ba.arguments.get('exact_sums'))
 
-    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
-        from .templates.gemm import pricing
-
-        if (config.splits != 1 or config.swapped or config.block_m % 128 or config.block_k % 128
-                or not super().candidate(ba, config, target)):
-            return False
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        return pricing.tile_columns(config, family) % 128 == 0
-
 
 @dataclasses.dataclass(frozen=True)
 class _ScaledTgmm(MosaicTgmm):
@@ -393,28 +383,6 @@ class _ScaledTgmm(MosaicTgmm):
 
     STEPS: ClassVar[tuple[int, ...] | None] = (SCALE_DEPTH,)  # whole steps of each group's 128-row blocks
     K_MAJOR: ClassVar[bool] = True
-
-    def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array, prologue_operands: tuple = (),
-             gather: tuple | None = None, beside: tuple = (), epilogue_operands: tuple = (), *,
-             out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS, exact_sums: bool = False,
-             dense: bool = False, step_scales: tuple = (), mx_scales: tuple = (), config: tiling.Tiles,
-             return_residuals: bool = False, whole_steps: bool = False):
-        from .templates.gemm import mosaic_tgmm
-
-        del prologue_operands, gather, beside, epilogue_operands, hooks, return_residuals, whole_steps
-        target = generation.gpu_target()
-        bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret,
-                          exact_sums=exact_sums, dense=dense, step_scales=step_scales, mx_scales=mx_scales)
-        # Its codes padded to its block scales' tiles (`_whole_extents`), its gradient sliced back; a
-        # step-scaled call's lie as they are.
-        call = self._aligned_operands(bound, target, config=config).arguments
-        out = mosaic_tgmm.tgmm(call['tokens'].T, call['cotangent'].T, sizes, tiles=config,
-                              out_dtype=out_dtype, multiprocessors=self._launched(config, interpret, target),
-                              interpret=INTERPRETED if interpret else False, exact_sums=exact_sums,
-                              dense=dense, k_major=True, step_scales=tuple(step_scales) or None,
-                              mx_scales=tuple(mx_scales) or None, **self._stated(bound, config, target))
-        assert not isinstance(out, tuple)  # one gradient: no cotangents side by side
-        return out[:, :tokens.shape[1], :cotangent.shape[1]], None
 
 
 class MosaicStepScaledTgmm(_ScaleLoaded, _ScaledTgmm):
@@ -451,8 +419,8 @@ class MosaicMxTgmm(_ScaledTgmm):
     E2M1 operands rows-contiguous, each block of 32 (MXFP8) or 16 (NVFP4) rows scaled in the products
     (`mosaic_tgmm.tgmm`'s `mx_scales`, `mosaic.Issuer.scaled_products`) on a family whose products take block
     scales (tcgen05's), its tiles whole 128s of depth and columns, a step a group's 128-row block (`STEPS`:
-    whole steps of each group, as `k_major` reads them), and no split, pair, hook or exact sums: as
-    `MosaicMxGmm`'s forward over each group's rows contracted."""
+    whole steps of each group, as `k_major` reads them). A CTA pair splits the contracted operands
+    along their feature axes and reads block scales as `MosaicMxGmm` does."""
 
     BLOCK_SCALED: ClassVar[bool] = True
 
@@ -462,13 +430,8 @@ class MosaicMxTgmm(_ScaledTgmm):
 
     def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
         # Its products scale each block in the instruction, summed by the tensor cores: no step promoted.
-        return (jnp.dtype(dtype) in family.block_formats and ba.arguments['hooks'] == NO_HOOKS
+        return (jnp.dtype(dtype) in family.block_formats and ba.arguments['hooks'].prologue is None
                 and not ba.arguments.get('exact_sums'))
-
-    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
-        whole = all(extent % 128 == 0 for extent in (config.block_m, config.block_n, config.block_k))
-        return (config.splits == 1 and config.cluster == 1 and not config.swapped and whole
-                and super().candidate(ba, config, target))
 
 
 def _column_scale_registers(ba, config: tiling.Tiles, target=None) -> int:

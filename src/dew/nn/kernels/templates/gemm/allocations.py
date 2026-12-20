@@ -422,7 +422,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     blocks = {'ring_0': ((block_m, block_k) if k_major else (block_k, block_m), lhs_dtype),
               'ring_1': ((block_n, block_k) if k_major else (block_k, block_n), rhs_dtype),
               **(scales_of.blocks(block_m, block_n) if step_scaled and scale_loads is None else {}),
-              **(_scale_tiles(block_m, block_n, block_k, lhs_dtype) if block_scaled else {}),
+              **(_scale_tiles(block_m, tile_columns(tiles, family), block_k, lhs_dtype)
+                 if block_scaled else {}),
               **{f'ring_{2 + position}': (axes.named(axes.held(prologue_axes[i]), extent),
                                           prologue_dtypes[i]) for position, i in enumerate(stepped)}}
     if step_scaled and scales_of.windowed(family) and scale_loads is None:

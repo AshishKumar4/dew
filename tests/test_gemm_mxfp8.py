@@ -183,12 +183,7 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
     blocks = jnp.asarray([1, 0, 2], jnp.int32)
     rng = np.random.default_rng(16507)
 
-    def operand(width):
-        tokens = rng.integers(0, 2, (384 // 32, 1)).repeat(32, axis=0)
-        tiles = rng.integers(0, 2, (1, width // 128)).repeat(128, axis=1)
-        return jnp.asarray(rng.integers(-1, 2, (384, width)) * np.exp2(tokens + tiles), jnp.float32)
-
-    x, dy = operand(256), operand(256)
+    x, dy = (_scaled_operand(rng, 384, 256) for _ in range(2))
     op, quantized = {"mxfp8": (gemm.MXFP8, formats.MxFp8.quantized),
                      "nvfp4": (gemm.NVFP4_BLOCK_OP, formats.NvFp4Block.quantized)}[recipe]
 
@@ -368,13 +363,8 @@ def test_an_mx_kernel_gradients_scale_rings_hold_a_span_of_its_walks_steps_a_slo
     rng = np.random.default_rng(16430)
     rows = 128 * sum(blocks)
 
-    def operand(width):
-        tokens = rng.integers(0, 2, (rows // 32, 1)).repeat(32, axis=0)
-        tiles = rng.integers(0, 2, (1, width // 128)).repeat(128, axis=1)
-        return jnp.asarray(rng.integers(-1, 2, (rows, width)) * np.exp2(tokens + tiles), jnp.float32)
-
-    lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True)
-                for each in (operand(256), operand(128)))
+    lhs, rhs = (formats.MxFp8.quantized(_scaled_operand(rng, rows, width), transpose=True, tiled=True)
+                for width in (256, 128))
     pinned = {} if span is None else {
         grouped_quantized.MosaicMxTgmm: tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=span)}
     stated = np.asarray([128 * each for each in blocks], np.int32)
@@ -390,6 +380,12 @@ def test_an_mx_kernel_gradients_scale_rings_hold_a_span_of_its_walks_steps_a_slo
     spans = [config.scale_span for config in configs if isinstance(config, tiling.Tiles)]
     assert len(spans) == 1 and span in (None, *spans), configs
     np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
+
+
+def _scaled_operand(rng, rows, width):
+    tokens = rng.integers(0, 2, (rows // 32, 1)).repeat(32, axis=0)
+    tiles = rng.integers(0, 2, (1, width // 128)).repeat(128, axis=1)
+    return jnp.asarray(rng.integers(-1, 2, (rows, width)) * np.exp2(tokens + tiles), jnp.float32)
 
 
 def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():

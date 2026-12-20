@@ -202,6 +202,18 @@ def test_an_nvfp4_block_products_tensor_scales_are_its_launchs_epilogue():
     apart = np.asarray(twice_scaled(summed, lhs.scale, matrices.scale).astype(jnp.bfloat16))
     np.testing.assert_array_equal(native.view(np.uint16), apart.view(np.uint16))
 
+    def gradient(kernel):
+        x = lhs.decoded(jnp.bfloat16)
+        dy = matrices.decoded(jnp.bfloat16)[0]
+        w = matrices.decoded(jnp.bfloat16)
+        with generation.assumed("sm100"), generation.chosen(nvfp4_block=kernel):
+            def project(w):
+                return projections.nvfp4_projection(x, w, blocks, out_dtype=x.dtype, tensor_scale=lhs.scale,
+                                                    interpret_on_cpu=True)
+            return jax.vjp(project, w)[1](dy)[0]
+
+    np.testing.assert_array_equal(np.asarray(gradient("mosaic")), np.asarray(gradient("xla")))
+
 
 @INTERPRETS
 def test_a_decode_sized_nvfp4_product_swapped_is_its_decoded_product():
@@ -693,15 +705,23 @@ def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
     and its 4-bit rows' copies start where their arithmetic proves them even (`boundaries.stepped_rows`)."""
     rows, depth, width, groups = 1024, 256, 256, 4
 
-    def gradient(x, cotangent):
+    def gradient(x, matrix, cotangent):
         with generation.chosen(nvfp4_block="mosaic"):
-            return gemm.block_scaled_gradient(
-                formats.NvFp4Block.quantized(x, transpose=True),
-                formats.NvFp4Block.quantized(cotangent, transpose=True),
-                jnp.asarray([rows // groups // 128] * groups, jnp.int32), gemm.NVFP4_BLOCK_OP)
+            blocks = jnp.asarray([rows // groups // 128] * groups, jnp.int32)
+            raw = gemm.block_scaled_gradient(formats.NvFp4Block.quantized(x, transpose=True),
+                                              formats.NvFp4Block.quantized(cotangent, transpose=True),
+                                              blocks, gemm.NVFP4_BLOCK_OP)
+            trained, = jax.vjp(lambda w: projections.nvfp4_projection(
+                x, w, blocks, out_dtype=x.dtype), matrix)[1](cotangent)
+            return raw, trained
 
-    lowered_for(gradient, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-                           jax.ShapeDtypeStruct((rows, width), jnp.bfloat16)), "sm100")
+    from dew.nn.kernels.lowered import kernel_calls
+
+    shapes = ((rows, depth), (groups, depth, width), (rows, width))
+    lowered = lowered_for(gradient, tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in shapes), "sm100")
+    stores = [dtype for call in kernel_calls(lowered, unrun=True)
+              for shape, dtype in call.signature[1] if shape == (groups, depth, width)]
+    assert sorted(stores) == ["bf16", "f32"], stores
 
 
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
