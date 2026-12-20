@@ -143,9 +143,12 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
     spec.loader.exec_module(shard_mod)
 
     repo = tmp_path / "durability-repo"
+    rtmp = tmp_path / "durability-tmp"
+    rtmp.mkdir()
+    shard_json = rtmp / "shard-out/shard-0.json"
     laid(repo, {
         "tools/armada/ci.py": (
-            "import json, os, pathlib, sys\n"
+            "import json, os, pathlib, sys, time\n"
             "args = dict(a[2:].split('=', 1) for a in sys.argv[2:] if a.startswith('--') and '=' in a)\n"
             "tests = args['tests']\n"
             "out = pathlib.Path(args['out'])\n"
@@ -155,6 +158,15 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
             "    out.write_text(json.dumps({'rows': [{'name': '3.12:tests/test_red.py', 'exitCode': 1, "
             "'tests': ['tests/test_red.py::t'], 'skipped': [], 'artifacts': ['diag.txt']}]}))\n"
             "    raise SystemExit(3)\n"
+            "if tests == 'tests/test_ok.py':\n"
+            f"    verdict = pathlib.Path({str(shard_json)!r})\n"
+            "    deadline = time.monotonic() + 8.0\n"
+            "    while time.monotonic() < deadline:\n"
+            "        if verdict.is_file() and '\"1\"' in verdict.read_text():\n"
+            "            break\n"
+            "        time.sleep(0.05)\n"
+            "    else:\n"
+            "        raise SystemExit(99)\n"
             "out.write_text(json.dumps({'rows': [{'name': '3.12:tests/test_ok.py', 'exitCode': 0, "
             "'tests': ['tests/test_ok.py::t'], 'skipped': []}]}))\n"
         ),
@@ -176,8 +188,6 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
             raise subprocess.CalledProcessError(128, cmd, stderr="simulated worktree add failure")
         return real_run(cmd, *args, **kwargs)
 
-    rtmp = tmp_path / "durability-tmp"
-    rtmp.mkdir()
     tasks = [
         {"idx": 0, "name": "ok", "python": "3.12", "tests": "tests/test_ok.py"},
         {"idx": 1, "name": "red", "python": "3.12", "tests": "tests/test_red.py"},
@@ -241,21 +251,37 @@ def _assert_shard_handoff_runs_zero_cargo(
         "mainline": modern_sha,
         "shards": [{"id": 0, "tasks": [{"idx": 0, "name": "t0", "python": "3.12", "tests": "tests/t.py"}]}],
     }).encode())).decode("ascii")
+    cap_script = _step_by_id(workflow["jobs"]["shards-run"], "rust-cap")["run"]
     stage_script = _step_by_id(workflow["jobs"]["shards-run"], "stage-rust-handoff")["run"]
     run_script = _step_by_name(workflow["jobs"]["shards-run"], "Run shard CPU tasks")["run"]
 
     def stage_env(rtmp: Path) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
         shard_home = rtmp / "shard-home"
         shard_home.mkdir(exist_ok=True)
-        wtools = rtmp / "workflow-tools"
-        wtools.mkdir(exist_ok=True)
-        shutil.copy(TOOLS / "armada/shard_task.py", wtools / "shard_task.py")
+        # Simulate actions/checkout@v4 sparse checkout of trusted workflow tools, then run the real
+        # `rust-cap` step to stage `workflow-tools/` and resolve `direct_ready` from the candidate commit.
+        wf_tools_src = repo / ".gha-workflow-tools/tools/armada"
+        wf_tools_src.mkdir(parents=True, exist_ok=True)
+        for name in ("capabilities.py", "shard_task.py"):
+            shutil.copy(TOOLS / "armada" / name, wf_tools_src / name)
+        cap_out = rtmp / "cap-github-output"
+        cap_out.write_text("")
+        cap_res = subprocess.run(
+            ["bash", "-c", cap_script], cwd=repo, capture_output=True, text=True,
+            env={**plan_env, "RUNNER_TEMP": str(rtmp), "GITHUB_OUTPUT": str(cap_out),
+                 "INPUT_SHA": modern_sha, "RUST_ARTIFACT": "true"},
+        )
+        assert cap_res.returncode == 0, cap_res.stdout + cap_res.stderr
+        assert not (repo / ".gha-workflow-tools").exists()
+        assert (rtmp / "workflow-tools/shard_task.py").is_file()
+        direct_ready = _parse_gh_out(cap_out)["direct_ready"]
+        assert direct_ready == "true"
         gh_env = rtmp / "shard-github-env"
         gh_env.write_text("")
         env = {
             **plan_env, "HOME": str(shard_home), "RUNNER_TEMP": str(rtmp), "GITHUB_ENV": str(gh_env),
             "INPUT_SHA": modern_sha, "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0",
-            "RUST_ARTIFACT": "true", "RUST_DIRECT_READY": "true", "DEW_SHARD_WORKERS": "1",
+            "RUST_ARTIFACT": "true", "RUST_DIRECT_READY": direct_ready, "DEW_SHARD_WORKERS": "1",
         }
         staged = subprocess.run(
             ["bash", "-c", stage_script], cwd=repo, capture_output=True, text=True, env=env,
