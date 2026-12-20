@@ -378,19 +378,16 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
     prologue's ranges the gradient's depth), every operand abstract (its shape and dtype alone: nothing
     formed to bind them): each its whole program's restriction to a fragment unless declared local
     (`locality.bound`), the epilogue handed off whole (`Hooks.handed`) where no fragment computes it."""
-    from dew.nn.kernels.gemm import _summed_dtype
-
     def abstract(value, dtype=None):
         return None if value is None else jax.ShapeDtypeStruct(value.shape, dtype or value.dtype)
 
     prologue, prologue_arrays, prologue_axes = prologue
     epilogue_arrays, epilogue_axes = epilogue_sides
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
-    sizes = (jax.ShapeDtypeStruct((1,), jnp.int32) if dense
-             else jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32))
+    sizes = DENSE_SIZES if dense else jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32)
     hooks, sides, _ = transposed_hooks(prologue, abstract(lhs), tuple(map(abstract, prologue_arrays)),
                                        prologue_axes, epilogue, epilogue_axes, compute)
-    summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
+    summed = _summed_dtype(epilogue, out_dtype, lhs, rhs, epilogue_arrays, epilogue_axes, hooks.ranges)
     tables = None if gather is None else jax.tree.map(abstract, tuple(gather))
     call = grouped_matmul.tgmm_call(
         abstract(lhs, compute), abstract(rhs, compute), sizes, sides, tables, out_dtype=out_dtype,
@@ -912,7 +909,7 @@ def kernel_gradients_beside(lhs, cotangents: tuple, group_sizes, table: jax.Arra
             raise _matrix_refused()
         return apart(lhs, sizes, table, *cotangents)
     compute = product_dtype(lhs.dtype, first.dtype)
-    summed = _summed_dtype(epilogue, out_dtype)
+    summed = _summed_dtype(epilogue, out_dtype, lhs, first)
     product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, first.dtype))
 
     def routed(lhs, sizes, table, *cotangents, interpret):

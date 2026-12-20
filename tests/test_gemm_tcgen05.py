@@ -959,8 +959,8 @@ def test_a_b300s_ragged_tile_prices_the_side_columns_its_last_piece_copies():
     chunk = 128 * 48 * 2
     walk = pricing.SplitWalk(1, 1, 1, 1, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, finishing=chunk * 160 / 64,
                              awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=1)
-    (first, _), (full, _), _ = awaits.pieces
-    assert walk.finished() == chunk * 160 / 64 + first + full - chunk, walk
+    first, full, _ = awaits.pieces
+    assert walk.finished() == chunk * 160 / 64 + first.moved + full.moved - chunk, walk
 
 
 def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them():

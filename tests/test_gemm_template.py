@@ -1398,7 +1398,7 @@ def test_a_kernel_gradients_columns_split_off_its_epilogues_blocks_keep_the_whol
     its mean): a device's 48 columns hold no whole blocks, so its columns are not mapped one launch a device
     (`gemm_route.cells_mapped`, `locality.cell_columns`), where the map cut the middle block (row 17897);
     the update takes the call's whole domain, bitwise the update of the gradient XLA sums, its dtype and its
-    launch's key traced at whole blocks (`sides.gradient_probe`, `grouped_launch.epilogue_extent`)."""
+    launch's key traced at whole blocks (`gemm._summed_dtype`, `grouped_launch.epilogue_extent`)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     x, dy, momentum, *_ = _momentum_drawn(17897)

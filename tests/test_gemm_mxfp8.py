@@ -29,7 +29,8 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
     mlp = GatedMLP(hidden_features=256, out_features=128, activation="gelu", dtype=jnp.bfloat16)
     inputs = jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
     params = jax.eval_shape(mlp.init, jax.random.key(0), inputs)
-    with generation.assumed("sm103"), generation.run_precision(FP8), tuning.seen() as seen:
+    with (generation.assumed("sm103"), generation.run_precision(FP8), projection_role("mlp"),
+          tuning.seen() as seen):
         result = jax.eval_shape(mlp.apply, params, inputs)
     assert result.shape == inputs.shape
     assert any(isinstance(each.op, grouped_quantized.MosaicMxGmm)

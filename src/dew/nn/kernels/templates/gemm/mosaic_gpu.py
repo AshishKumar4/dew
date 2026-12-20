@@ -1138,12 +1138,8 @@ def _fixed_loaded(family: mosaic.Family, prologue_gmems, prologue_axes: tuple, f
 
 def _side_copies(family, sides: tuple, origins: dict, group, wg, slot: jax.Array | int | None = None,
                  columns: int | None = None) -> tuple[list, dict]:
-    """Dew: a consumer's side tiles' copies (`Family.loaded`'s and `loading`'s): each side's global ref at
-    `origins`, a side operand by group at the tile's `group`, a run's at its narrowed output's columns of its
-    run (`axes.run_origins`), one held whole all of that axis (`axes.whole_origins`), into its staging and
-    barrier at `wg`, at its `slot` of them where it holds several (`Tiles.side_slots`: a consumer's barriers
-    its slots' in a row), its first `columns` where a chunk reads fewer than it stages (a ragged width's
-    last, `allocations.SidePlan.pieces`), and the axes its tile holds."""
+    """Copy each side from its tile origin into the consumer's staging slot,
+    a barrier per box. A partial final chunk reads only its own columns."""
     copies, held = [], []
     for gmem, side_axes, smem, barrier in sides:
         indices = axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)

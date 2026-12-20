@@ -821,13 +821,16 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
                    epilogue_sides=hook_sides.gradient_sides(sides))
 
 
-def _summed_dtype(epilogue: Callable | None, dtype, sides: tuple = (), axes_of: tuple = ()):
-    """The dtype a kernel gradient's sums are stored as: its epilogue's result's (a rounding's, which its sums
-    follow as a narrow output's do: `grouped_matmul._summed`), at a tile of whole units of it and each of
-    its `sides`' tiles on its axes as every route hands them (`sides.gradient_probe`), else `dtype`."""
+def _summed_dtype(epilogue: Callable | None, dtype, lhs, rhs, sides: tuple = (), axes_of: tuple = (),
+                  parts: int = 1):
+    """Type the epilogue at the gradient's own shape. Tile locality is a
+    separate question and a call naming XLA needs no tile at all."""
     if epilogue is None:
         return dtype
-    return jax.eval_shape(epilogue, *hook_sides.gradient_probe(epilogue, sides, axes_of)).dtype
+    shape = (lhs.shape[1] // parts, rhs.shape[1])
+    specs = (jax.ShapeDtypeStruct(hook_sides.gradient_tile(axes, shape), side.dtype)
+             for side, axes in zip(sides, axes_of, strict=True))
+    return jax.eval_shape(epilogue, jax.ShapeDtypeStruct(shape, jnp.float32), *specs).dtype
 
 
 def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes,
@@ -883,7 +886,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         hooks, sides, (fn, axes, broadcast, parts) = transposed_hooks(
             prologue, lhs, prologue_arrays, prologue_axes, epilogue, epilogue_axes, compute)
         # Promoted and summed as a rounding epilogue stores.
-        summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
+        summed = _summed_dtype(epilogue, out_dtype, lhs, rhs, epilogue_arrays, epilogue_axes, parts)
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
                                    gather=tables if tabled else None, interpret=interpret, dense=dense,
                                    epilogue_operands=epilogue_arrays)
