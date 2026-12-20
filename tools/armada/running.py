@@ -680,14 +680,10 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     if processes is None:
         return ci.unstarted(out, rows, python, tests, group)
     returncode, output, expired, dump, opened, wrote, evidence = processes.last
-    # Skip cgroup memory.peak on shared runners (e.g. GitHub Actions running 4 shard workers inside one
-    # shared VM cgroup), where memory.peak reflects the whole VM (~15.8 GiB) rather than this task and
-    # otherwise flips every file to `size: large` and ping-pongs it onto Fleet.
-    shared_cgroup = os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("DEW_SHARED_CGROUP") == "1"
-    peak = None if shared_cgroup else max(
-        (found for found in (ci.progress.task_peak(ci.host), peak_before) if found is not None),
-        default=None,
-    )
+    # This attempt's isolated peak (progress.task_peak returns None on shared cgroups), plus any task-scoped
+    # peak carried from a recalled earlier attempt (`progress.resumed`).
+    peak = max((found for found in (ci.progress.task_peak(ci.host), peak_before) if found is not None),
+               default=None)
     terminal, reported = ci.reported_cases(report)
     cases = processes.earlier + terminal
     # How collection found each file: a file with no row is green only where every test it holds was set aside
@@ -729,7 +725,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **({"cold": cold} if (cold := sorted(set(ci.grading.compiled_cold(own)) | {
                         node for node in cold_before if ci.grading.holds(name, node)})) else {}),
                     "ynn_switched": ci.grading.ynn_switched(own), "cells": ci.grading.flow_cells(own),
-                    **({"peak": peak} if peak is not None else {}),
+                    **({"peak": peak, "peak_scope": "task"} if peak is not None else {}),
                     **judging(python, name, site, ci.row(python, name, group if site or variant.startswith(
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
                     **ci.stopped(site)})

@@ -72,27 +72,24 @@ class MeasuredWeight(NamedTuple):
     row_shards: Mapping[int, float] | None = None
 
 
+def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "CutHistory"]:
+    """Parse `timings['rows']` once per file under `python` into one canonical `CutHistory` index."""
+    grouped = ci.grouped_rows(timings.get("rows", {}))
+    return {name: ci.cuts.history(grouped.get((python, name), {})) for name in files}
+
+
 def measured_weights(
-    files: list[str], timings: dict, python: str = ci.PYTHONS[0],
-    grouped: Mapping[tuple[str, str], Mapping[str, float]] | None = None,
-    histories: Mapping[str, "CutHistory"] | None = None,
+    files: list[str], timings: dict, python: str, histories: Mapping[str, "CutHistory"],
 ) -> dict[str, MeasuredWeight | None]:
     """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`),
-    cut count, heaviest observed shard, and any complete multi-shard row timings from one grouped index (or
-    pre-parsed `CutHistory` map): armada's estimate of its whole runs, or its rows' sum at the cut they name
-    where the timings hold none (`measured_cut`); None for a file the fleet has not timed whole or at every
-    group of a cut, which the plan estimates (`estimated`)."""
+    cut count, heaviest observed shard, and any complete multi-shard row timings from one pre-parsed
+    `CutHistory` index: armada's estimate of its whole runs, or its rows' sum at the cut they name where the
+    timings hold none (`measured_cut`); None for a file the fleet has not timed whole or at every group of a
+    cut, which the plan estimates (`estimated`)."""
     measured: dict[str, MeasuredWeight | None] = {}
     whole_files = timings.get("files", {})
-    by_row = None if histories is not None else (
-        ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
-    )
     for name in files:
-        source_hist = (
-            histories[name] if histories is not None
-            else ci.cuts.history((by_row or {}).get((python, name), {}))
-        )
-        rows = ci.cuts.measured_rows(source_hist)
+        rows = ci.cuts.measured_rows(histories[name])
         row_shards = (
             {index: value for index, value in enumerate(rows, start=1)}
             if rows is not None and len(rows) > 1
@@ -114,26 +111,16 @@ def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | N
     return ci.cuts.measured_cut(ci.grouped_rows(timings.get("rows", {})).get((python, name), {}))
 
 
-def estimated(files: list[str], timings: dict, python: str,
-              recorded: Mapping[str, list[float]],
-              grouped: Mapping[tuple[str, str], Mapping[str, float]] | None = None,
-              histories: Mapping[str, "CutHistory"] | None = None,
-              ) -> dict[str, "Imputed"]:
-    """For each of `files`, which no run measured whole or at every group of one cut (`weights` gives None),
-    an estimate of its seconds under `python`, never taken for a measure: the cut some of whose groups its
-    rows in `timings` measured, its other groups imputed (`cuts.imputed_cut`, from its tests' times
-    `recorded`), else its tests' times recorded summed. A file of neither is absent, and runs alone."""
-    by_row = None if histories is not None else (
-        ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
-    )
+def estimated(files: list[str], recorded: Mapping[str, list[float]],
+              histories: Mapping[str, "CutHistory"]) -> dict[str, "Imputed"]:
+    """For each of `files`, which no run measured whole or at every group of one cut (`measured_weights`
+    gives None), an estimate of its seconds from one pre-parsed `CutHistory` index: the cut some of whose
+    groups its rows measured, its other groups imputed (`cuts.imputed_cut`, from its tests' times `recorded`),
+    else its tests' times recorded summed. A file of neither is absent, and runs alone."""
     found = {}
     for name in files:
         tests = recorded.get(name, [])
-        source_hist = (
-            histories[name] if histories is not None
-            else ci.cuts.history((by_row or {}).get((python, name), {}))
-        )
-        if (cut := ci.cuts.imputed_cut(ci.session, source_hist, tests)) is not None:
+        if (cut := ci.cuts.imputed_cut(ci.session, histories[name], tests)) is not None:
             found[name] = cut
         elif sum(tests) > 0:
             found[name] = ci.cuts.Imputed(sum(tests), None, 0)
