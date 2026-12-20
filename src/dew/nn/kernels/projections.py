@@ -558,9 +558,7 @@ def blocks_quantized(w: jax.Array, *, k_major: bool = False) -> tuple[jax.Array,
 
     groups, depth, width = w.shape
     edge = SCALE_DEPTH
-    # A format with no word of its own (an integer's, FP6's) read widened, exactly, as its codes are.
-    read = w if jnp.issubdtype(w.dtype, jnp.floating) and jnp.finfo(w.dtype).bits >= 8 else (
-        w.astype(at_least_fp32(w.dtype)))
+    read = fake_quant.fp8_scale_input(w)
     rows = largest_magnitude(read.reshape(groups, depth, width // edge, edge), -1)
     amax = largest_magnitude(rows.reshape(groups, depth // edge, edge, width // edge), 2)
     scale = fake_quant.fp8_block_scale(amax.astype(at_least_fp32(w.dtype)))
@@ -1267,12 +1265,12 @@ requantized operands. DeepSeek-V3's blockwise FP8, its operands E4M3 by 1 x 128 
 each product's contraction; NVFP4, E2M1 under an E4M3 scale every 16 of it and a tensor scale."""
 
 
-def _nvfp4_plan(x, matrix, groups, out_dtype, interpret, order, *, transpose=True, columned=False):
+def _nvfp4_plan(x, matrix, groups, out_dtype, interpret, order, *, transpose=True, weight_factors=None):
     """Select on the actual placement and expanded contraction before laying out the scales."""
     lhs = Laid.of(x, jnp.float4_e2m1fn, transpose=False, slices=order[0])
     rhs = Laid.of(matrix, jnp.float4_e2m1fn, transpose=transpose, slices=order[1])
     return scaled_plan(lhs, rhs, groups, whole=launched_whole(x, matrix, groups), interpret=interpret,
-                       dtypes=(out_dtype,), columned=columned)
+                       dtypes=(out_dtype,), weight_factors=weight_factors)
 
 
 def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret, spans, order):
@@ -1281,15 +1279,18 @@ def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, in
     where `w` joins several, `_nvfp4_spanned`), which its backward quantizes the same tensors at again, each
     scale one reduction of its tensor a step, not one a quantization (row 14083)."""
     bank = as_groups(w)
-    plan = _nvfp4_plan(x, bank, group_blocks, out_dtype, interpret, order, columned=spans is not None)
+    factors = (None if spans is None else
+               Side(jax.ShapeDtypeStruct((bank.shape[-1],), jnp.float32), ("columns",)))
+    plan = _nvfp4_plan(x, bank, group_blocks, out_dtype, interpret, order, weight_factors=factors)
     rows = NvFp4Block.quantized(x, tensor_scale, slices=order[0], tiled=plan.tiled)
     x_scale = rows.scale if tensor_scale is None else None
     if spans is None:
         matrices = NvFp4Block.quantized(bank, weight_scale, transpose=True, slices=order[1], tiled=plan.tiled)
-        scales = matrices.scale
+        scales, sides = matrices.scale, ()
     else:
-        matrices, scales = _nvfp4_spanned(bank, spans, order[1], plan.tiled)
-    (value,) = plan(rows, matrices)
+        matrices, scales, columns = _nvfp4_spanned(bank, spans, order[1], plan.tiled)
+        sides = (columns,)
+    (value,) = plan(rows, matrices, *sides)
     return value, (x, w, group_blocks, (x_scale, scales))
 
 
@@ -1312,7 +1313,7 @@ def _nvfp4_spanned(matrices: jax.Array, spans: Sequence[int], right: tuple, tile
     scales = tuple(member.scale for member in members)
     columns = jnp.concatenate([jnp.broadcast_to(scale, (width,))
                                for scale, width in zip(scales, spans, strict=True)])
-    return NvFp4Block(codes, factors, columns, tiled), scales
+    return NvFp4Block(codes, factors, jnp.float32(1), tiled), scales, columns
 
 
 def _nvfp4_backward(out_dtype, interpret, residuals, cotangent, order=_UNSLICED):

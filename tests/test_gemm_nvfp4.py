@@ -27,7 +27,7 @@ from dew.nn.kernels import formats, gemm, generation, grouped_quantized, mx_quan
 from dew.nn.kernels.templates import axes, bundles, refusals
 from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, pricing, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
-from dew.nn.numerics import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
+from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role
 from dew.nn.precision import twice_scaled
 from dew.quantization import QUANTIZATION, packed_values
 
@@ -727,7 +727,10 @@ def test_the_mainloops_nvfp4_decode_lowers_for_cuda(family, decoded):
 
 
 @COMPILES_ON_CPU
-def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns_in_the_launch():
+@pytest.mark.parametrize(("preset", "rows", "widths"), [(NVFP4, 385, (96, 160)), (FP8, 4096, (256, 256))],
+                         ids=["independent tensor scales", "blockwise scales"])
+def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns_in_the_launch(
+        preset, rows, widths):
     from dew.nn.kernels.lowered import kernel_calls
     from dew.telemetry import hlo
 
@@ -738,15 +741,15 @@ def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns
         values, pull = jax.vjp(joined, x, weights)
         return values, pull(dy)
 
-    rows, groups, depth = 385, 4, 512
-    widths = (96, 160)
+    groups, depth = 4, 512
     sizes = jax.ShapeDtypeStruct((groups,), jnp.int32)
     x = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16)
     weights = tuple(x.update(shape=(groups, depth, width)) for width in widths)
     dy = tuple(x.update(shape=(rows, width)) for width in widths)
-    with generation.run_precision(NVFP4), projection_role("experts"):
+    with generation.run_precision(preset), projection_role("experts"):
         lowered = lowered_for(step, (x, weights, sizes, dy), "sm103")
-        module, = hlo.compiled_modules(lowered.compile())
+        compiled = lowered.compile()
+        module, = hlo.compiled_modules(compiled)
     # A lossless layout and its inverse need no scatter of activations or
     # their cotangents, including the unassigned tail of the routed rows.
     assert not [op.name for op in hlo.instructions(module) if op.opcode in ("scatter", "copy")
@@ -755,6 +758,12 @@ def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns
                 for out in call.signature[1]
                 if len(out[0]) == 2 and out[0][1] == sum(widths) and out[0][0] >= rows]
     assert products and {dtype for _, dtype in products} == {"bf16"}, products
+    if preset is FP8:
+        # One staged BF16 copy and one E4M3 encoding per operand and its
+        # cotangent suffice. Widening the routed rows before reducing their
+        # block maxima holds both full matrices in FP32 at the peak.
+        elements = x.size + sum(v.size for v in (*weights, *dy))
+        assert compiled.memory_analysis().temp_size_in_bytes <= 2 * elements * (x.dtype.itemsize + 1)
 
 
 def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
