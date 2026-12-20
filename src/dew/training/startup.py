@@ -306,6 +306,21 @@ def computation_differs[LossT, EffectsT](trainer: "Trainer[LossT, EffectsT]", ch
             + training_differs(training, trainer.phase_passes.training_record(resumed)))
 
 
+def _missing_adaptation_weighted(saved: JSON, now: JSON, path: str) -> list[str]:
+    """Refuse markerless checkpoints combining `ChunkAdaptation` and `ProbabilityWeights` whose saved
+    `artifact` carried no `InContext` provenance to distinguish legacy unweighted from weighted inner steps
+    (row 18771)."""
+    from dew.objectives.lm.objective import ADAPTATION_WEIGHTED
+
+    if not (isinstance(saved, dict) and isinstance(now, dict)):
+        return []
+    missing = [f"{path}.{ADAPTATION_WEIGHTED}"] if (
+        ADAPTATION_WEIGHTED in now and ADAPTATION_WEIGHTED not in saved) else []
+    if "student" in saved and "student" in now:
+        missing.extend(_missing_adaptation_weighted(saved["student"], now["student"], f"{path}.student"))
+    return missing
+
+
 def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
     """Changes to the computation, including passes of trained phases and effective numerics."""
     from dew.training.phase_passes import trained_counts
@@ -318,6 +333,7 @@ def training_differs(training: JSON, now: dict[str, JSON]) -> list[str]:
             # checkpoint resumed drawing, its record naming no law, differed on no key both held).
             if now.get("sampled_passes") and "sampled_passes" not in training:
                 dropped.append("training.sampled_passes")
+            dropped.extend(_missing_adaptation_weighted(training, now, "training"))
             match training.get("phase_passes"), now.get("phase_passes"):
                 case list() as saved_counts, list() as counts:
                     now = {**now, "phase_passes": trained_counts(saved_counts, counts)}

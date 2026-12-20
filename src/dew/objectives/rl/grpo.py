@@ -294,6 +294,10 @@ class GRPOObjective(TokenScorer):
             raise ValueError(f"sampling_temperature is a positive temperature, got {sampling_temperature}")
         self.sampling_temperature = sampling_temperature
 
+    def rollout_actor(self) -> tuple[GRPOObjective, str | None]:
+        """Return `(actor, subtree)` for `RolloutScheduler` policy scoring and reference penalties."""
+        return self, None
+
     def reference_penalty(self, policy: jax.Array, reference: jax.Array, weights: jax.Array,
                           mass: jax.Array) -> Ratio:
         """The loss's reference penalty over the current likelihoods `policy` and the reference's, by

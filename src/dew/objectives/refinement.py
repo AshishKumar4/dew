@@ -136,12 +136,28 @@ class RefinementLoss:
         return (3 + self.continued(model)) * query_flops(model).refined_flops(lengths)
 
     def best(self, losses: Sequence[jax.Array] | None, weights: jax.Array, owned: jax.Array,
-             masses: jax.Array) -> jax.Array | None:
-        """Each scored document's earliest minimum task loss; the last pass for an unscored document."""
+             masses: jax.Array, *, pass_weights: Sequence[jax.Array] | None = None) -> jax.Array | None:
+        """Each scored document's earliest minimum task loss; the last pass for an unscored document.
+        When `pass_weights` is given (e.g. under `ProbabilityWeights(normalized=True)`, row 18769), each
+        candidate pass ranks by its own effective per-token weights and document denominator rather than
+        the shared mixture weights."""
         if self.target == "last":
             return None
         if losses is None or len(losses) < 2:
             raise ValueError("the best refinement target needs task scores from every pass")
+        if pass_weights is not None:
+            def normalized_cost(loss, weight):
+                weighted_sum = owned_masses(jnp.where(weight > 0, loss, 0) * weight, owned, masses.size)
+                den = owned_masses(weight, owned, masses.size)
+                return weighted_sum / jnp.where(den > 0, den, 1.0)
+
+            if self.target == "endpoints":
+                first = normalized_cost(losses[0], pass_weights[0])
+                last = normalized_cost(losses[-1], pass_weights[-1])
+                return jnp.where((masses > 0) & (first <= last), 0, 1)
+            costs = jax.vmap(normalized_cost)(jnp.stack(losses), jnp.stack(pass_weights))
+            return jnp.where(masses > 0, jnp.argmin(costs, axis=0), len(losses) - 1)
+
         def cost(loss):
             return owned_masses(jnp.where(weights > 0, loss, 0) * weights, owned, masses.size)
 

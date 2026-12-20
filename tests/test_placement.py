@@ -608,6 +608,8 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
             (4, 1), jnp.float32, sharding=NamedSharding(mesh, P("fsdp", None, reduced={"data"}))
         )
         assert jax.eval_shape(lambda x: _spread(x, (4, 8), None), spread_in).shape == (4, 8)
+        _check_spread_and_quant_unreduced(mesh, P)
+
         states_red = jax.ShapeDtypeStruct(
             (2, 4, 4, 2),
             jnp.float32,
@@ -617,3 +619,82 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
         assert jax.eval_shape(lambda s, c: _readout(4, s, c), states_red, c_plain).shape == (2, 4, 4)
 
     _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax)
+
+
+def _check_spread_and_quant_unreduced(mesh, P) -> None:
+    """Rows 18766 & 18767: `_spread` keeps wide/blocked CPU outer-product transpose on Explicit `reduced`,
+    and FP8/MXFP8 block quantizers resolve Explicit `unreduced` sums before scaling in `recipe_projection`."""
+    from jax.sharding import NamedSharding
+
+    from dew.nn.kernels import projections
+    from dew.nn.precision import _spread
+
+    sp_val = jnp.ones((4, 1), jnp.float32)
+    # Cancelling terms `[1e7, 1.0, -1e7]` lose `1.0` under plain fp32 broadcast reduction, while wide CPU
+    # outer-product accumulation (`DEW_WIDE_CPU_ARITHMETIC`) preserves `1.0` exactly.
+    sp_cot = jnp.broadcast_to(
+        jnp.asarray([[1e7, 1.0, -1e7, 0.0, 0.0, 0.0, 0.0, 0.0]], jnp.float32), (4, 8))
+    plain_sp = jax.device_put(sp_val, NamedSharding(mesh, P("fsdp", None)))
+    red_sp = jax.shard_map(
+        lambda x: x, mesh=mesh, axis_names=frozenset({"data"}),
+        in_specs=P(), out_specs=P(reduced={"data"}), check_vma=False)(plain_sp)
+    cot_plain = jax.device_put(sp_cot, NamedSharding(mesh, P("fsdp", None)))
+    cot_unred = jax.shard_map(
+        lambda x: x, mesh=mesh, axis_names=frozenset({"data"}),
+        in_specs=P(), out_specs=P(unreduced={"data"}), check_vma=False)(cot_plain)
+
+    def run_vjp(inp, cot):
+        out, pulled = jax.vjp(lambda x: _spread(x, (4, 8), None), inp)
+        return out, pulled(cot)[0]
+
+    ref_out, ref_grad = jax.jit(run_vjp)(plain_sp, cot_plain)
+    red_out, red_grad = jax.jit(run_vjp)(red_sp, cot_unred)
+    assert red_out.sharding.spec == P("fsdp", None, reduced={"data"})
+    assert red_grad.sharding.spec == P("fsdp", None, unreduced={"data"})
+    resolved_grad = jax.jit(
+        jax.shard_map(
+            lambda x: jax.lax.psum(x, "data"), mesh=mesh, axis_names=frozenset({"data"}),
+            in_specs=P(unreduced={"data"}), out_specs=P(), check_vma=False))(red_grad)
+    np.testing.assert_array_equal(np.asarray(red_out), np.asarray(ref_out))
+    np.testing.assert_array_equal(np.asarray(ref_grad), np.ones((4, 1), np.float32))
+    np.testing.assert_array_equal(np.asarray(resolved_grad), np.asarray(ref_grad) * mesh.shape["data"])
+
+    q_rng = np.random.default_rng(18766)
+    part_a = jnp.asarray(q_rng.normal(size=(128, 128)), jnp.bfloat16)
+    part_b = jnp.asarray(q_rng.normal(size=(128, 128)), jnp.bfloat16)
+    weight = jax.device_put(
+        jnp.asarray(q_rng.normal(size=(1, 128, 128)) * 0.1, jnp.bfloat16), NamedSharding(mesh, P()))
+    group_blocks = jax.device_put(jnp.asarray([1], jnp.int32), NamedSharding(mesh, P()))
+    stacked = jax.device_put(
+        jnp.stack((part_a, part_b), axis=0), NamedSharding(mesh, P("data", None, None)))
+    unred_x = jax.shard_map(
+        lambda s: s[0], mesh=mesh, axis_names=frozenset({"data"}),
+        in_specs=P("data", None, None), out_specs=P(unreduced={"data"}), check_vma=False)(stacked)
+    resolved_x = jax.device_put(part_a + part_b, NamedSharding(mesh, P()))
+    for proj_fn in (projections.blockwise_fp8_projection, projections.mxfp8_projection):
+        got_y = jax.jit(lambda inp, w, fn=proj_fn: fn(inp, w, group_blocks, out_dtype=jnp.bfloat16))(
+            unred_x, weight)
+        want_y = jax.jit(lambda inp, w, fn=proj_fn: fn(inp, w, group_blocks, out_dtype=jnp.bfloat16))(
+            resolved_x, weight)
+        np.testing.assert_array_equal(np.asarray(got_y, np.float32), np.asarray(want_y, np.float32))
+
+    # Row 18766: `NvFp4.quantized` also resolves Explicit `unreduced` resident expert banks before tensor and
+    # block scaling (cancelling halves yield a strictly smaller tensor/block scale than either half alone).
+    from dew.nn.kernels.formats import NvFp4
+
+    bank_base = jnp.asarray(q_rng.normal(size=(2, 32, 32)) * 4.0, jnp.float32)
+    bank_rem = jnp.asarray(q_rng.normal(size=(2, 32, 32)) * 0.25, jnp.float32)
+    bank_a, bank_b = bank_base + bank_rem, -bank_base + bank_rem
+    bank_stack = jax.device_put(
+        jnp.stack((bank_a, bank_b), axis=0), NamedSharding(mesh, P("data", None, None, None)))
+    unred_bank = jax.shard_map(
+        lambda s: s[0], mesh=mesh, axis_names=frozenset({"data"}),
+        in_specs=P("data", None, None, None), out_specs=P(unreduced={"data"}), check_vma=False)(bank_stack)
+    resolved_bank = jax.device_put(bank_a + bank_b, NamedSharding(mesh, P()))
+    got_q = jax.jit(NvFp4.quantized)(unred_bank)
+    want_q = jax.jit(NvFp4.quantized)(resolved_bank)
+    np.testing.assert_array_equal(np.asarray(got_q.words), np.asarray(want_q.words))
+    np.testing.assert_array_equal(np.asarray(got_q.scales), np.asarray(want_q.scales))
+    np.testing.assert_array_equal(np.asarray(got_q.scale), np.asarray(want_q.scale))
+    np.testing.assert_array_equal(np.asarray(got_q.decoded(), np.float32),
+                                  np.asarray(want_q.decoded(), np.float32))

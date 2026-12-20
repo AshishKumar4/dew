@@ -1085,6 +1085,12 @@ def _shape_of(value) -> tuple[int, ...]:
     return np.asarray(value).shape if shape is None else tuple(shape)
 
 
+def _dtype_of(value) -> np.dtype:
+    """Dtype of an array or abstract `ShapeDtypeStruct` without materializing concrete values."""
+    dtype = getattr(value, "dtype", None)
+    return np.asarray(value).dtype if dtype is None else np.dtype(dtype)
+
+
 def _centered_head_invalid(xp, packed: Mapping[str, object], vocab_size: int | None):
     """Per-position boolean mask of trained sampled ids whose sampler head lacks finite mass, carries
     NaN/+inf at a nonnegative id, or indexes past `vocab_size` (shared by host `centered_heads` and
@@ -1127,6 +1133,9 @@ def centered_heads_schema(packed: Mapping[str, object], *, require_columns: bool
     if len(ids_shape) != 3 or ids_shape != lp_shape or ids_shape[:2] != mask_shape:
         raise ValueError(f"score centering expects [rows, width, K] sampler head columns beside "
                          f"{RESPONSE_MASK_KEY} {mask_shape}; got {ids_shape} and {lp_shape}")
+    ids_dtype = _dtype_of(packed[HEAD_IDS_KEY])
+    if not np.issubdtype(ids_dtype, np.integer):
+        raise ValueError(f"score centering expects integer {HEAD_IDS_KEY!r} indices; got {ids_dtype}")
     return True
 
 

@@ -1115,8 +1115,14 @@ class Checkpoints:
     def training(self, step: int) -> JSON:
         """What the objective's loss computed at `step` (`Objective.training_record`), which a resume holds
         the run to (`dew.training.startup.computation_differs`); None for a step saved outside `fit` or before
-        Dew recorded it."""
-        return saved_under(self, step, "training")
+        Dew recorded it. Resolves `ADAPTATION_WEIGHTED` from saved `artifact` provenance on markerless
+        `ChunkAdaptation` + `ProbabilityWeights` checkpoints (row 18771)."""
+        from dew.objectives.lm.objective import needs_adaptation_provenance, with_adaptation_provenance
+
+        held = saved_under(self, step, "training")
+        if not needs_adaptation_provenance(held):
+            return held
+        return with_adaptation_provenance(held, saved_under(self, step, "artifact"))
 
     def control(self, step: int) -> dict:
         """The run's control `step` resumes with: its save's, or that save's published with its late scores,

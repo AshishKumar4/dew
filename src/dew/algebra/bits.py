@@ -1038,7 +1038,11 @@ def nvfp4_quotient(dtype):
 
 
 def nvfp4_coded(x: jax.Array, tensor: jax.Array | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """NVFP4 codes for a [depth, columns] matrix, its block scales and its tensor scale."""
+    """NVFP4 codes for a [depth, columns] matrix, its block scales and its tensor scale, resolving Explicit
+    `unreduced` partial sums before scaling (row 18766)."""
+    from dew.nn.sharding import sums_taken
+
+    x = sums_taken(x)
     blocks = x.reshape(-1, NVFP4.depth, x.shape[-1])
     codes, scales, tensor = nvfp4_blocks(blocks, 1, tensor, encoded=True)
     return codes.reshape(x.shape), scales, tensor

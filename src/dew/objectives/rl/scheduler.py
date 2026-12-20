@@ -148,7 +148,7 @@ import numpy as np
 
 from dew._cleanup import attempted
 from dew._coordination import agreed, agreed_count, from_every_process
-from dew.batch import LOOP_PASSES, VALID_ROWS, Batch, Variables
+from dew.batch import LOOP_PASSES, VALID_ROWS, Batch, Variables, part
 from dew.data.dataset import DataPartition, Loader, rows_of, tapped
 from dew.distributed.batches import first_reader_batch, shard_batch
 from dew.inference.rollouts import counted
@@ -168,6 +168,7 @@ from .sessions import (
     ADVANTAGES_KEY,
     OLD_LOG_PROBS_KEY,
     RESPONSE_MASK_KEY,
+    TOKEN_REWARDS_KEY,
     Collector,
     Moments,
     Planned,
@@ -580,14 +581,15 @@ class Asynchronous:
 
 
 def scored_rows(objective: GRPOObjective, variables: Variables, packed: Mapping[str, np.ndarray],
-                progress: Progress) -> np.ndarray:
+                progress: Progress, *, subtree: str | None = None) -> np.ndarray:
     """This process's packed rows' sampled ids' log-probabilities under `variables` (`packed_log_probs`)
     at the run's `progress`, over a mesh scored once over the pool's rows, placed as the step places the
     batch, in float32 or the scores' own wider dtype (a float64 truth's twin keeps its float64)."""
-    mesh = mesh_of(variables)
+    held = variables if subtree is None else part(variables, subtree)
+    mesh = mesh_of(held)
     rescore = objective.program("packed log probs", objective.packed_log_probs)
     placed = packed if mesh is None else shard_batch(mesh, dict(packed))
-    scored = local_rows(rescore(variables, placed, progress=progress))
+    scored = local_rows(rescore(held, placed, progress=progress))
     return scored.astype(at_least_fp32(scored.dtype)) * packed[RESPONSE_MASK_KEY]
 
 
@@ -595,6 +597,18 @@ def _within[T](mesh, phase: str, operation: Callable[[], T]) -> T:
     """`operation`, agreed across the processes of `mesh` (`dew._coordination.agreed`); a process
     without one runs it alone."""
     return operation() if mesh is None else agreed(phase, operation)
+
+
+def _rollout_actor[L, E](objective: Scorer | Objective[L, E]) -> tuple[GRPOObjective | None, str | None]:
+    """Resolve the underlying `GRPOObjective` policy actor and optional variable subtree key (`"policy"` for
+    `PPOObjective`, None for direct `GRPOObjective`, row 17805)."""
+    if isinstance(objective, GRPOObjective):
+        return objective, None
+    from .ppo import PPOObjective
+
+    if isinstance(objective, PPOObjective):
+        return objective.rollout_actor()
+    return None, None
 
 
 class Scorer(Protocol):
@@ -607,17 +621,18 @@ class Scorer(Protocol):
 def reads_reference[L, E](objective: Scorer | Objective[L, E]) -> bool:
     """Whether a rollout for `objective` reads its reference, the frozen tree a run's `TrainState.ema`
     holds: a reward that pays its reward-side reference penalty where it states one
-    (`GRPOObjective.reward_kl`). The one rule a call's reward (`RolloutScheduler`, `_penalized`) and a
-    rollout's copy of the run's weights onto its devices (`dew.training.rollout.on_devices`) read."""
-    return isinstance(objective, GRPOObjective) and objective.reward_kl > 0
+    (`GRPOObjective.reward_kl`, including a `PPOObjective`'s actor, row 17805)."""
+    actor, _ = _rollout_actor(objective)
+    return actor is not None and actor.reward_kl > 0
 
 
 def _rescores(objective: Scorer) -> bool:
     """Whether a collection's rows are rescored for the objective they train, one policy every factory
-    reads: at the step's weights where a GRPO objective's ratio reads its policy at another
-    `sampling_temperature` than the proximal likelihoods' 1 (`Synchronous.rescores`), so unchanged weights
-    give a ratio of 1."""
-    return isinstance(objective, GRPOObjective) and objective.sampling_temperature != 1.0
+    reads: at the step's weights where a policy actor reads its ratio at another `sampling_temperature`
+    than the proximal likelihoods' 1 (`Synchronous.rescores`), so unchanged weights give a ratio of 1
+    (GRPO and PPO alike, row 17805)."""
+    actor, _ = _rollout_actor(objective)
+    return actor is not None and actor.sampling_temperature != 1.0
 
 
 class RolloutScheduler:
@@ -1059,9 +1074,9 @@ class RolloutScheduler:
             raise ValueError("generation_batches above 1 draws further batches through the trainer's read of "
                              "its stream (further=), and this call was handed none")
         self._own_policy(objective)
-        grpo = objective if isinstance(objective, GRPOObjective) else None
-        if self.acquisition.rescores and grpo is None:
-            raise TypeError("the call rescores its rows, a GRPO objective's, and the step trains a "
+        actor, subtree = _rollout_actor(objective)
+        if self.acquisition.rescores and actor is None:
+            raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
                             f"{type(objective).__name__}")
         # The reward pays the step's objective's reference penalty where it states one: the rule the trainer
         # reads to copy the reference onto the devices the call samples on (`reads_reference`).
@@ -1087,11 +1102,12 @@ class RolloutScheduler:
                          lambda: self._packed(entries[0], rollouts, whitening=whitening) if sampling else {})
         if mesh is not None:
             packed = first_reader_batch(mesh, agreed_records(packed, self.support_capacity))
-        if self.acquisition.rescores and grpo is not None:
+        if self.acquisition.rescores and actor is not None:
             # At the updates the step's loss reads its policy at (`Objective.progress`).
-            packed[OLD_LOG_PROBS_KEY] = scored_rows(grpo, state.variables, packed, Progress(state.updates))
-        if penalized and grpo is not None:
-            packed = self._penalized(state, mesh, mine if sampling else None, packed, grpo)
+            packed[OLD_LOG_PROBS_KEY] = scored_rows(actor, state.variables, packed, Progress(state.updates),
+                                                    subtree=subtree)
+        if penalized and actor is not None:
+            packed = self._penalized(state, mesh, mine if sampling else None, packed, actor, subtree=subtree)
         if sampling:
             updates = snapshot.updates
             versions = [call.version for rollout in rollouts for call in rollout.calls]
@@ -1181,15 +1197,16 @@ class RolloutScheduler:
         return pooled([Moments(**share) for share in from_every_process(dataclasses.asdict(moments))])
 
     def _penalized(self, state: TrainState, mesh, rollouts: Sequence[Session] | None,
-                   packed: dict[str, np.ndarray], objective: GRPOObjective) -> dict[str, np.ndarray]:
+                   packed: dict[str, np.ndarray], objective: GRPOObjective, *,
+                   subtree: str | None = None) -> dict[str, np.ndarray]:
         """Score the frozen reference across the pool. Only first readers own sessions
-        and write new advantages, using the same calls that paid the reference penalty."""
+        and write new advantages and KL-penalized token rewards (for both GRPO and PPO GAE, row 17805)."""
         if state.ema is None:
             raise ValueError("the rewards' reference penalty reads the frozen starting policy, and the "
                              "state holds none; build it from the objective that names the penalty")
         frozen = state.averaged
         # At the progress the proximal column is read at, so the penalty is nil where the weights are alike.
-        reference = scored_rows(objective, frozen, packed, Progress(state.updates))
+        reference = scored_rows(objective, frozen, packed, Progress(state.updates), subtree=subtree)
         calls = None if rollouts is None else SampledCalls(packed)
         shaping = None if calls is None else calls.penalties(rollouts or (), reference, objective.reward_kl)
         whitening = self._whitening(mesh, rollouts or [], shaping) if self.estimator == "global" else None
@@ -1199,7 +1216,15 @@ class RolloutScheduler:
                 return packed
             values = advantages(rollouts, self.estimator, truncation=self.truncation, credit=self.credit,
                                 overlong=self.overlong, shaping=shaping, whitening=whitening)
-            return {**packed, ADVANTAGES_KEY: calls.placed(values)}
+            updated = {**packed, ADVANTAGES_KEY: calls.placed(values)}
+            if TOKEN_REWARDS_KEY in packed:
+                rewards = np.array(packed[TOKEN_REWARDS_KEY], np.float32, copy=True)
+                old = np.asarray(packed[OLD_LOG_PROBS_KEY], np.float64)
+                ref = np.asarray(reference, np.float64)
+                rewards[calls.sampled] -= (objective.reward_kl * (old[calls.sampled] - ref[calls.sampled])
+                                           ).astype(np.float32)
+                updated[TOKEN_REWARDS_KEY] = rewards
+            return updated
 
         packed = _within(mesh, "reference penalty", priced)
         return packed if mesh is None else first_reader_batch(mesh, packed)

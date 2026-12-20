@@ -129,7 +129,11 @@ def fp8_block_scale(amax):
 
 
 def fp8_scaled_blocks(x, block: int):
-    """`x` in fp32 blocks of `block` channels and each block's power-of-two scale (`fp8_block_scale`)."""
+    """`x` in fp32 blocks of `block` channels and each block's power-of-two scale (`fp8_block_scale`),
+    resolving any Explicit `unreduced` partial sums before computing block scales (row 18766)."""
+    from dew.nn.sharding import sums_taken
+
+    x = sums_taken(x)
     blocks = x.astype(at_least_fp32(x.dtype)).reshape(*x.shape[:-1], -1, block)
     return blocks, fp8_block_scale(largest_magnitude(blocks, -1, keepdims=True))
 
@@ -213,7 +217,10 @@ def fp4_scaled_blocks(x, block: int, e4m3_scale: bool):
     """`x` in blocks of `block` channels at its width, fp32 at least (a float64 truth's float64), and each
     block's scale (fp4_act_quant, kernel.py:127-204): with `e4m3_scale` the E4M3 of amax / 6 with amax
     floored at 6 * 2**-9 (the compressed KV), else the ceiling power of two of amax / 6 with amax floored
-    at 6 * 2**-126 (the indexer)."""
+    at 6 * 2**-126 (the indexer), resolving Explicit `unreduced` partial sums first (row 18766)."""
+    from dew.nn.sharding import sums_taken
+
+    x = sums_taken(x)
     wide = at_least_fp32(x.dtype)
     blocks = x.astype(wide).reshape(*x.shape[:-1], -1, block)
     amax = largest_magnitude(blocks, -1, keepdims=True)
