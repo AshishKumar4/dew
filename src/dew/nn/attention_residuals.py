@@ -286,6 +286,8 @@ class DepthAttention(nn.Module):
     """The weight the stream gives each source, where the site reads their departure from it."""
     rows: int = 1
     """The rows an anchored site's query and biases hold (`anchored`)."""
+    active_rows: int | None = None
+    """Maximum nonzero rows of `at` per token, derived from the site's `read_at` rule (None when unknown)."""
     adapter_rank: int = 0
     identity_keys: bool = False
     """Whether an anchored site's rows each hold an identity query (`identity_query_<r>`, drawn at zero),
@@ -394,7 +396,8 @@ class DepthAttention(nn.Module):
         """An anchored site's read of its operands and those operands, its tables last."""
         assert self.anchored is not None, "a mixing site's read moves no stream it departs from"
         operands = (tuple(values), jnp.asarray(at, jnp.float32), valid, self.read_parameters(keys))
-        read = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps, scaled=self.scaled)
+        read = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps, scaled=self.scaled,
+                                 active_rows=self.active_rows)
         return read, operands
 
 
@@ -481,6 +484,7 @@ class ReadBank:
     differential: bool = struct.field(pytree_node=False, default=False)
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
+    active_rows: int | None = struct.field(pytree_node=False, default=None)
 
     @classmethod
     def over(cls, sources, opened, weights, first, sites, keys=None, mid_sites=(), *, differential=False):
@@ -494,14 +498,15 @@ class ReadBank:
 
         rows = LayerRows(stacked(sites), stacked(mid_sites) if mid_sites else None)
         return cls(sources, opened, jnp.asarray(weights, jnp.float32), rows, first,
-                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled, differential)
+                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled, differential, sites[0].active_rows)
 
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
 
     def read(self, state, parameters):
         """A layer's read of the stream `state` by its rows `parameters`, and its operands."""
-        read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled)
+        read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled,
+                                 active_rows=self.active_rows)
         return read, ((*self.sources, partial_offset(state, self.opened)), self.weights, None, parameters)
 
 
@@ -602,6 +607,7 @@ class SpanReads:
     differential: bool = struct.field(pytree_node=False, default=False)
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
+    active_rows: int | None = struct.field(pytree_node=False, default=None)
 
     def rows(self, first: int, count: int):
         assert self.parameters is not None, "a first pass's sub-blocks read nothing"
@@ -628,7 +634,7 @@ def span_reading(bank: SpanReads, fixed: tuple[jax.Array, ...], weights: jax.Arr
     valid = jnp.concatenate([jnp.ones((len(fixed),), jnp.float32),
                              (jnp.arange(slots) < index).astype(jnp.float32)])
     return PeriodReads(sources, opened, jnp.asarray(weights, jnp.float32), valid, parameters, 0, bank.eps,
-                       bank.scaled, bank.differential)
+                       bank.scaled, bank.differential, bank.active_rows)
 
 
 @struct.dataclass
@@ -650,6 +656,7 @@ class PeriodReads:
     differential: bool = struct.field(pytree_node=False, default=False)
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
+    active_rows: int | None = struct.field(pytree_node=False, default=None)
 
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
@@ -658,7 +665,7 @@ class PeriodReads:
         """A layer's read of the stream `state` by its rows `parameters`, and its operands."""
         tables, starts, partial = parameters
         valid = jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)])
-        read = functools.partial(_masked, eps=self.eps, scaled=self.scaled)
+        read = functools.partial(_masked, eps=self.eps, scaled=self.scaled, active_rows=self.active_rows)
         sources = (*self.sources, partial_offset(state, self.opened))
         return read, (sources, self.weights, starts, valid, tables)
 
@@ -756,16 +763,16 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, valid, tables, *, starts, eps, scaled, state=None):
+def _anchored(values, at, valid, tables, *, starts, eps, scaled, state=None, active_rows=None):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
-                              state=state)
+                              state=state, active_rows=active_rows)
 
 
-def _masked(values, at, starts, valid, tables, *, eps, scaled, state=None):
+def _masked(values, at, starts, valid, tables, *, eps, scaled, state=None, active_rows=None):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
-                              state=state)
+                              state=state, active_rows=active_rows)
 
 
 def _read(read, values, parameters, **options):
@@ -774,7 +781,8 @@ def _read(read, values, parameters, **options):
 
 
 def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
-                       valid: jax.Array | None = None, state: jax.Array | None = None) -> jax.Array:
+                       valid: jax.Array | None = None, state: jax.Array | None = None,
+                       active_rows: int | None = None) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
     `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
     alike over its streams) the weight `starts` (`ω`), in at least float32:
@@ -828,7 +836,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         stated = isinstance(starts, tuple)
         read = functools.partial(_adapted_shift if batch_routed else _adapted_packed_shift,
                                  norm_eps=norm_eps, scaled=scaled,
-                                 **({} if batch_routed else {"shifted_partial": shifted_partial}))
+                                 **({} if batch_routed else {"shifted_partial": shifted_partial,
+                                                             "active_rows": active_rows}))
 
         def shifting(values, at, state, tables, valid, *operand):
             return (read(values, at, state, starts if stated else operand[0], tables, valid),)
@@ -927,7 +936,8 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
 
 def _adapted_packed_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
                           valid: jax.Array | None, *, norm_eps: float, scaled: bool,
-                          shifted_partial: bool = False, interpret=None) -> jax.Array:
+                          shifted_partial: bool = False, active_rows: int | None = None,
+                          interpret=None) -> jax.Array:
     """An adapted read under per-token packed weights (`at` `[B, S, r]`): `adapter_inputs` mixes compact
     queries in-tile to produce `(shares, normed)`, `_adapted_low` forms `low` `[..., r, k]`, and
     `adapted_read.packed_shifted` contracts `low @ adapter_b` on tensor cores under the matmul precision
@@ -943,7 +953,8 @@ def _adapted_packed_shift(values, at, state: jax.Array | None, starts, tables: R
     low = _adapted_low(normed, at, tables, leaf).astype(compute)
     held = values[-1].state if shifted_partial else state
     return adapted_read.packed_shifted(
-        values, at, shares, starts, tables.bias, low, tables.adapter_b, state=held, interpret=interpret)
+        values, at, shares, starts, tables.bias, low, tables.adapter_b, state=held,
+        active_rows=active_rows, interpret=interpret)
 
 
 def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,

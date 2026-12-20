@@ -194,6 +194,11 @@ class PassReads:
         """The rows each read's parameters hold: one a later pass."""
         return self.passes - 1
 
+    @property
+    def active_rows(self) -> int:
+        """How many rows of `at` can be nonzero for a single token (one-hot pass index)."""
+        return 1
+
 
 @dataclasses.dataclass(frozen=True)
 class TimeReads:
@@ -217,6 +222,11 @@ class TimeReads:
     @property
     def rows(self) -> int:
         return self.knots * (2 if self.shortcut else 1)
+
+    @property
+    def active_rows(self) -> int:
+        """How many rows of `at` can be nonzero for a single token (2 linear knots, or 4 with shortcut)."""
+        return min(self.rows, 4 if self.shortcut else 2)
 
 
 class AnchorShift(nn.Module):
@@ -949,7 +959,8 @@ def read_modules(model, num_layers: int, features: int, norm_eps: float, stream)
     def site(layer: int, name: str, *, mid: bool = False):
         starts = tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer, mid=mid))
         return DepthAttention(emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows,
-                              name=name, adapter_rank=reads.adapter_rank, anchored=starts,
+                              active_rows=reads.read_at.active_rows, name=name,
+                              adapter_rank=reads.adapter_rank, anchored=starts,
                               scaled=reads.scaled, identity_keys=reads.identity_keys,
                               mixture=not reads.anchored)
 

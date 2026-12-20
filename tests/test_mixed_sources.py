@@ -563,8 +563,10 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
     bias/shift epilogue, never `mixed_anchored_adapted_shift`) unspilled with `< 75 MiB` forward temp and
     bounded backward temp."""
     from dew.nn import attention_residuals
+    from dew.nn.pass_rules import TimeReads
 
     tokens, n, width, rank = 12288, 4, 2560, 4
+    active_rows = TimeReads(rows).active_rows
     leaves = tuple(jax.ShapeDtypeStruct((1, tokens, width), jnp.bfloat16) for _ in range(n + 1))
     specs = (leaves, jax.ShapeDtypeStruct((1, tokens, rows), jnp.float32),
              jax.ShapeDtypeStruct((rows, width), jnp.float32), jax.ShapeDtypeStruct((n,), jnp.float32),
@@ -574,13 +576,15 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
              jax.ShapeDtypeStruct((rows, width, rank), jnp.bfloat16),
              jax.ShapeDtypeStruct((rows, rank, width), jnp.bfloat16))
 
-    def forward(leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b):
+    def forward(leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b, *,
+                active=active_rows):
         values = (*leaves[:-2], mixed_sources.Partial(leaves[-2], leaves[-1]))
         tables = attention_residuals.ReadTables(
             queries=queries, bias=bias, identities=identities, keys=keys,
             adapter_a=adapter_a if adapted else None, adapter_b=adapter_b if adapted else None)
         return attention_residuals.anchored_departure(
-            values, starts, at, tables, norm_eps=1e-6, scaled=True, state=leaves[-2])
+            values, starts, at, tables, norm_eps=1e-6, scaled=True, state=leaves[-2],
+            active_rows=active)
 
     with generation.assumed(chip), refusals.scope():
         lowered = lowered_for(forward, specs, chip)
@@ -619,7 +623,8 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
             return jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8), has_aux=True)(
                 leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b)
 
-        with generation.assumed(chip), refusals.scope():
+        with (jax.default_matmul_precision("default"), generation.assumed(chip), refusals.scope(),
+              generation.routes() as vag_routes):
             vag_lowered = lowered_for(training_step, specs, chip)
             vag_raw = kernel_calls(vag_lowered, unrun=True)
             vag_calls = {call.name.split("__")[0] for call in vag_raw}
@@ -633,14 +638,61 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
         if sparse:
             want_vag |= {"mixed_anchored_shift", "mixed_anchored_shift_reverse",
                          "mixed_anchored_bgrad", "mixed_anchored_swgrad"}
-        assert want_vag <= vag_calls, vag_calls
-        assert any(call.name.split("__")[0] == "dew_tgmm" and any(
-            op[0][-1] == width for op in call.signature[1]) for call in vag_raw), vag_raw
+        assert want_vag <= vag_calls, (vag_calls, list(vag_routes))
+        # Qualify adapter dB launch at default precision: both matrix operands (`signature[0][1:3]`, after
+        # stacked group tables) stay BF16 on tensor cores rather than promoting to FP32 / XLA (row 18028).
+        assert any(call.name.split("__")[0] == "dew_tgmm"
+                   and any(op[0][-1] == width for op in call.signature[1])
+                   and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
+                   for call in vag_raw), vag_raw
         assert not any(name.startswith("mixed_anchored_adapted_shift") for name in vag_calls), vag_calls
         assert vag_bins and not any(spills or frame for _, _, spills, frame in vag_bins), vag_bins
         vag_temp = vag_exe.memory_analysis().temp_size_in_bytes
         vag_limit = (860 if sparse else 760) * 1024 * 1024
         assert vag_temp < vag_limit, (vag_temp, vag_limit)
+        if chip == "sm103" and sparse:
+            _check_width576_sparse_fallback_avoided(training_step, forward, specs, n, rows, rank)
+
+
+def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: int, rows: int,
+                                            rank: int) -> None:
+    """Width 576 is not divisible by warpgroup row-walk tile widths, so 64-knot packed adapted reads stay
+    on one fused whole-axis `dew_gmm` epilogue with BF16 `dew_tgmm` dB and zero spills instead of writing a
+    wide FP32 intermediate and falling back to dense portable bias contractions (row 18031); unconstrained
+    `active_rows=None` also stays fused on one `dew_gmm` epilogue (row 18029)."""
+    with jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope():
+        dense_low = lowered_for(functools.partial(forward, active=None), specs, "sm103")
+        dense_calls = {call.name.split("__")[0] for call in kernel_calls(dense_low, unrun=True)}
+    assert "mixed_anchored_shift" not in dense_calls and "dew_gmm" in dense_calls, dense_calls
+    w576 = 576
+    specs_576 = (
+        tuple(jax.ShapeDtypeStruct((1, 2048, w576), jnp.bfloat16) for _ in range(n + 1)),
+        jax.ShapeDtypeStruct((1, 2048, rows), jnp.float32),
+        jax.ShapeDtypeStruct((rows, w576), jnp.float32),
+        jax.ShapeDtypeStruct((n,), jnp.float32),
+        jax.ShapeDtypeStruct((rows, n, w576), jnp.float32),
+        jax.ShapeDtypeStruct((rows, w576), jnp.float32),
+        jax.ShapeDtypeStruct((n, w576), jnp.float32),
+        jax.ShapeDtypeStruct((rows, w576, rank), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, rank, w576), jnp.bfloat16),
+    )
+    with jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope():
+        low576 = lowered_for(training_step, specs_576, "sm103")
+        raw576 = kernel_calls(low576, unrun=True)
+        calls576 = {call.name.split("__")[0] for call in raw576}
+        exe576 = low576.compile()
+        assert not refusals.misses()
+        bins576 = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame)
+                   for b in assembled.binaries(exe576)]
+    assert "mixed_anchored_shift" not in calls576, calls576
+    assert any(call.name.split("__")[0] == "dew_gmm"
+               and any(op[0] == (rows, 2048) for op in call.signature[0])
+               for call in raw576), raw576
+    assert any(call.name.split("__")[0] == "dew_tgmm"
+               and any(op[0][-1] == w576 for op in call.signature[1])
+               and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
+               for call in raw576), raw576
+    assert bins576 and not any(spills or frame for _, _, spills, frame in bins576), bins576
 
 
 def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_walk_hold_truth():
@@ -749,8 +801,12 @@ def _check_bf16_partial_and_sparse_wide_parity() -> None:
     matching `mixed_sources._taken`/`_whole`) and wide FP32 adapter intermediate parity in
     `_sparse_anchored_shift` for both `state=None` (FP32 output) and `state=bf16` (row 17943)."""
     from dew.nn import attention_residuals
-    from dew.nn.kernels import adapted_read, gemm
-    from dew.nn.pass_rules import knot_weights
+    from dew.nn.kernels import adapted_read
+    from dew.nn.pass_rules import PassReads, TimeReads, knot_weights
+
+    assert PassReads(5).active_rows == 1
+    assert TimeReads(64).active_rows == 2
+    assert TimeReads(64, shortcut=True).active_rows == 4
 
     rng = np.random.default_rng(1794302)
     b, s, n, width, rank = 1, 16, 3, 64, 4
@@ -803,17 +859,18 @@ def _check_bf16_partial_and_sparse_wide_parity() -> None:
             assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]),
                              f"bf16 partial shifted={shifted}", scaled=2e-2)
 
-    # Sparse 64-knot wide FP32 adapter intermediate: state=None returns exact FP32 without BF16 rounding.
-    r64 = 64
+    # Sparse 64-knot wide FP32 adapter intermediate at legal warpgroup walk width (256): state=None returns
+    # exact FP32 without BF16 rounding and exercises the real sparse `row_walk` forward + reverse.
+    r64, w_sparse = 64, 256
     at64 = jnp.asarray(knot_weights(taus, r64), f32)
     weights64, per64 = mixed_sources.row_weights(at64, (b, s), r64)
     shares64 = jnp.asarray(rng.uniform(0.1, 0.5, size=(b * s, n)), f32)
-    bias64 = jnp.asarray(rng.normal(size=(r64, n, width)) * 0.15, f32)
+    bias64 = jnp.asarray(rng.normal(size=(r64, n, w_sparse)) * 0.15, f32)
     low64 = jnp.asarray(rng.normal(size=(b * s, r64 * rank)) * 0.2, bf16)
-    b64 = jnp.asarray(rng.normal(size=(r64 * rank, width)) * 0.2, bf16)
-    flat_vals = tuple(v.reshape(-1, width) for v in vals_bf16)
-    flat_state = jnp.asarray(rng.normal(size=(b * s, width)) * 0.25, bf16)
-    flat_anchor = jnp.asarray(rng.normal(size=(b * s, width)) * 0.25, bf16)
+    b64 = jnp.asarray(rng.normal(size=(r64 * rank, w_sparse)) * 0.2, bf16)
+    flat_vals = tuple(jnp.asarray(rng.normal(size=(b * s, w_sparse)) * 0.25, bf16) for _ in range(n - 1))
+    flat_state = jnp.asarray(rng.normal(size=(b * s, w_sparse)) * 0.25, bf16)
+    flat_anchor = jnp.asarray(rng.normal(size=(b * s, w_sparse)) * 0.25, bf16)
     for state_is_partial in (False, True):
         out_dt = jnp.dtype(bf16 if state_is_partial else f32)
 
@@ -821,10 +878,13 @@ def _check_bf16_partial_and_sparse_wide_parity() -> None:
                         state_is_partial=state_is_partial, out_dt=out_dt):
             sources = (*given, mixed_sources.Partial(st, anc))
             if walked:
-                acc = gemm.gemm(lo64, b_m, None, out_dtype=f32, interpret_on_cpu=True)
+                leaves_s = mixed_sources._rowed(sources)
+                fwd_walk, rev_walk = adapted_read._sparse_walk_specs(
+                    len(leaves_s), n, tuple(each.dtype for each in leaves_s), out_dt, extra_state=False)
                 out = adapted_read._sparse_anchored_shift(
-                    sources, w64, sh64, st_row, bi64, acc, None, width=width, count=n, knots=r64,
-                    per=per64, state_is_partial=state_is_partial, out_dtype=out_dt, interpret=True)
+                    sources, w64, sh64, st_row, bi64, lo64, b_m, None, width=w_sparse, count=n, knots=r64,
+                    per=per64, state_is_partial=state_is_partial, out_dtype=out_dt,
+                    fwd_walk=fwd_walk, rev_walk=rev_walk, interpret=True)
             else:
                 acc = jax.lax.dot_general(lo64, b_m, (((1,), (0,)), ((), ())), preferred_element_type=f32)
                 vals = [mixed_sources._whole(src) for src in sources]
