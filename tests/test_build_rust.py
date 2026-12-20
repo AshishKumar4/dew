@@ -96,10 +96,19 @@ def test_local_mirror_publishes_and_serves_cold_checkouts_without_shared_mount_c
     assert unrelated_three.read_text() == "keep-unrelated"
 
     # A warm mirror hit whose required DEW_RUST_PREBUILT write fails must exit nonzero with the
-    # destination error on stderr and NEVER fall through to Cargo.
+    # destination path on stderr (even when platform `mkdir` omits it) and NEVER fall through to Cargo.
     bad_prebuilt = tmp_path / "bad-prebuilt"
     bad_prebuilt.write_text("not-a-directory")
+    terse_bin = tmp_path / "terse-mkdir-bin"
+    terse_bin.mkdir()
+    real_mkdir = shutil.which("mkdir")
+    assert real_mkdir is not None
+    (terse_bin / "mkdir").write_text(
+        f'#!/bin/sh\n{real_mkdir!r} "$@" 2>/dev/null || {{ echo "mkdir: Not a directory" >&2; exit 1; }}\n',
+    )
+    (terse_bin / "mkdir").chmod(0o755)
     bad_pre, bad_pre_env = checkout_of(tmp_path / "bad-pre", kept=kept, prebuilt=bad_prebuilt)
+    bad_pre_env["PATH"] = f"{terse_bin}:{bad_pre_env['PATH']}"
     bad_pre_done = subprocess.run(
         ["sh", "tools/build_rust.sh"], cwd=bad_pre, env=bad_pre_env, capture_output=True, text=True,
     )

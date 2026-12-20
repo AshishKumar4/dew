@@ -54,10 +54,19 @@ ready_file() {  # path: regular non-empty file
   [ -f "$1" ] && [ -s "$1" ]
 }
 
+make_dir() {  # dir...: create directories, always naming the failing path on stderr
+  for target_dir in "$@"; do
+    if ! err=$(mkdir -p "$target_dir" 2>&1); then
+      printf 'build_rust.sh: failed to create directory %s: %s\n' "$target_dir" "$err" >&2
+      return 1
+    fi
+  done
+}
+
 copied_fd() {  # destination: copy stdin to exact-path destination atomically (0=ok, 1=empty src, 3=dest err)
   [ ! -d "$1" ] || { echo "build_rust.sh: destination is a directory: $1" >&2; return 3; }
   dir=$(dirname "$1")
-  mkdir -p "$dir" || return 3
+  make_dir "$dir" || return 3
   part=$(mktemp "$dir/.$(basename "$1").XXXXXX") || return 3
   if ! cat > "$part"; then
     rm -f "$part"
@@ -205,7 +214,7 @@ if [ "$rc" -eq 0 ]; then
 fi
 [ "$rc" -eq 1 ] || exit "$rc"
 
-mkdir -p "$home/src" "$staged"
+make_dir "$home/src" "$staged"
 wait_file=""
 gen_tmp=""
 owned_gen=""
@@ -344,7 +353,7 @@ while [ "$pinned" -eq 0 ]; do
     cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
   fi
   if [ -f licenses/highs-LICENSE ]; then
-    mkdir -p "$home/src/licenses"
+    make_dir "$home/src/licenses"
     if [ ! -f "$home/src/licenses/highs-LICENSE" ] || ! cmp -s licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"; then
       rm -f "$home/src/licenses/highs-LICENSE"
       cp licenses/highs-LICENSE "$home/src/licenses/highs-LICENSE"
