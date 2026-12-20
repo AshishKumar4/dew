@@ -890,7 +890,7 @@ def _check_prepare_code_pretrace_and_streaming(
         assert self.split == 2 and self._pre_transformed
         return real_compiled_prepare(self, batch_arg)
 
-    with pytest.MonkeyPatch.context() as mp:
+    with generation.assumed(h100), pytest.MonkeyPatch.context() as mp:
         mp.setattr(streaming_mod.HostExecution, "compiled_prepare", spy_compiled_prepare)
         fits_s, _, price_s = streaming_mod.streamed(
             stream_tr, stream_start, abs_gpu_batch, jnp.bfloat16, (_NoopDeviceStep(),), 0.0)
