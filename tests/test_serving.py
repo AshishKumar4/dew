@@ -1197,11 +1197,16 @@ def _check_b200_serving_preserves_split_pick() -> None:
 
                 decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
                 planned_calls.clear()
-                serving_kernel.settled_executable(decode_program.executable, arguments)
+                untuned_exe = serving_kernel.settled_executable(decode_program.executable, arguments)
                 assert planned_calls and all(
                     (not r) and p.config == walk.config for r, p in planned_calls
                 ), planned_calls
 
+                # Cached tuned executable from `resident_formats` does not alias `executable`, and a fresh
+                # `tuned_executable` compile after `released()` preserves the live split pick.
+                tuned_cached = serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
+                assert tuned_cached is not untuned_exe
+                decode_program.released()
                 planned_calls.clear()
                 serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
                 assert planned_calls and all(
