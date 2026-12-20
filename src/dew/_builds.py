@@ -158,3 +158,36 @@ def _sized(distribution, file) -> bool:
         return os.stat(distribution.locate_file(file)).st_size == file.size
     except OSError:
         return False
+
+
+@functools.cache
+def file_digest(resolved: str, size: int, modified: int) -> str:
+    """The SHA-256 hex digest of `resolved`, cached per `(resolved, size, modified)` so a file rewritten in
+    place is read again."""
+    import hashlib
+
+    del size, modified
+    with open(resolved, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def tpu_compiler_identity() -> str | None:
+    """Content identity of the loaded TPU compiler library (`TPU_LIBRARY_PATH` or `libtpu`), or `None`
+    when no TPU library file can be resolved on a TPU host (shared by tuning provenance and pre-trace
+    AOT executable admission)."""
+    import importlib
+    import importlib.util
+
+    lib_path = os.environ.get("TPU_LIBRARY_PATH")
+    if not lib_path and importlib.util.find_spec("libtpu") is not None:
+        mod = importlib.import_module("libtpu")
+        getter = vars(mod).get("get_library_path")
+        if callable(getter):
+            lib_path = str(getter())
+        elif mod.__file__:
+            lib_path = os.path.join(os.path.dirname(mod.__file__), "libtpu.so")
+    if not lib_path or not os.path.isfile(lib_path):
+        return None
+    resolved = os.path.realpath(lib_path)
+    st = os.stat(resolved)
+    return f"{os.path.basename(resolved)}:{file_digest(resolved, st.st_size, st.st_mtime_ns)}"

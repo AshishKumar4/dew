@@ -15,7 +15,6 @@ import functools
 import json
 import logging
 import math
-import os
 import statistics
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -366,36 +365,13 @@ def _calibration(kind: str) -> _Calibration:
     return held
 
 
-def _tpu_compiler_identity() -> str | None:
-    """Content identity of the loaded TPU compiler library (`TPU_LIBRARY_PATH` or `libtpu`), or `None`
-    when no TPU library file can be resolved on a TPU host (`18872`)."""
-    import importlib
-    import importlib.util
-
-    from dew.nn.kernels.templates import assemblers
-
-    lib_path = os.environ.get("TPU_LIBRARY_PATH")
-    if not lib_path and importlib.util.find_spec("libtpu") is not None:
-        mod = importlib.import_module("libtpu")
-        getter = vars(mod).get("get_library_path")
-        if callable(getter):
-            lib_path = str(getter())
-        elif mod.__file__:
-            lib_path = os.path.join(os.path.dirname(mod.__file__), "libtpu.so")
-    if not lib_path or not os.path.isfile(lib_path):
-        return None
-    resolved = os.path.realpath(lib_path)
-    st = os.stat(resolved)
-    return f"{os.path.basename(resolved)}:{assemblers._contents_digest(resolved, st.st_size, st.st_mtime_ns)}"
-
-
 def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
     """Content digest tying stored calibration timings to `op_type`'s native lowering code, the
     analytical quote engine (`emission` + `_rime`), the installed JAX/jaxlib/CUDA/libtpu build and
     compiler env (`verdict_store.sealed_key`), and backend compiler/assembler builds (`assemblers.named`
-    on GPU, `_tpu_compiler_identity` on TPU), excluding stale binary timings while leaving stored picks
-    readable. Returns `None` when the installation or backend compiler cannot be sealed."""
-    from dew import _code
+    on GPU, `_builds.tpu_compiler_identity` on TPU), excluding stale binary timings while leaving stored
+    picks readable. Returns `None` when the installation or backend compiler cannot be sealed."""
+    from dew import _builds, _code
     from dew.nn.kernels import verdict_store
     from dew.nn.kernels.templates import assemblers
 
@@ -411,7 +387,7 @@ def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
             if (compiler := assemblers.named(("mosaic_gpu", "triton"))) is None:
                 return None
         elif backend == "tpu":
-            if (compiler := _tpu_compiler_identity()) is None:
+            if (compiler := _builds.tpu_compiler_identity()) is None:
                 return None
         else:
             compiler = []

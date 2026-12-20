@@ -1167,39 +1167,84 @@ def _assert_stored_rows_provenance(tmp_path, monkeypatch, ba, p_native, p_padded
             assert tuning_run._calibration_code(ba.op) is None
             assert tuning_run._stored_rows("NVIDIA B200") == []
 
-        # Unsealed build (`_builds.installation() is None`) skips persisted replay while still
-        # feeding freshly timed pure-native rows into in-process calibration (`18870`).
-        with monkeypatch.context() as mp:
+    _assert_unsealed_sweep_and_tpu_provenance(
+        tmp_path, monkeypatch, ba, configs, picks_path, p_native, p_padded,
+    )
+
+
+def _assert_unsealed_sweep_and_tpu_provenance(
+    tmp_path, monkeypatch, ba, configs, picks_path, p_native, p_padded,
+) -> None:
+    """An unsealed build (`_builds.installation() is None`) skips persisted replay while `_measured` still
+    feeds freshly timed pure-native rows into the live in-process `_Calibration`, and replacing
+    `TPU_LIBRARY_PATH` changes `_calibration_code` via `_builds.tpu_compiler_identity`."""
+    import types
+
+    from dew import _builds, _cache
+    from dew.nn.kernels import pick_store
+    from dew.telemetry import benchmark
+
+    class _FakeTimer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def behind(self, _exe, _flush, _arrays):
+            return [types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]
+
+    saved_calibrations = dict(tuning_run._CALIBRATIONS)
+    try:
+        with generation.assumed("sm100"), monkeypatch.context() as mp:
             mp.setattr(_cache, "keeps_picks", lambda: True)
             mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
             mp.setattr(_builds, "installation", lambda: None)
+            mp.setattr(tuning_run, "materialized", lambda _op, _ba: ((), lambda *_: None))
+            mp.setattr(tuning_run, "_space", lambda *_: [configs[0], configs[3]])
+            mp.setattr(
+                tuning_run, "_priced",
+                lambda timed_fn, _specs: p_native if timed_fn == configs[0] else p_padded,
+            )
+            mp.setattr(tuning_run, "_timed", lambda _op, _fill, cfg, _replays: cfg)
+            mp.setattr(tuning_run, "_shortlist", lambda *_, **__: ([configs[0], configs[3]], 2))
+            mp.setattr(
+                tuning_run, "_swept",
+                lambda _op, _ba, _calls, _att, _r, _w, measure: measure({
+                    configs[0]: ("exe", 1.0, 2.0), configs[3]: ("exe", 1.0, 2.0),
+                }),
+            )
+            mp.setattr(
+                tuning_run, "get_default_device",
+                lambda: types.SimpleNamespace(platform="cpu", device_kind="NVIDIA B200"),
+            )
+            mp.setattr(benchmark, "eviction", lambda: None)
+            mp.setattr(benchmark, "device_time", _FakeTimer)
+            tuning_run._CALIBRATIONS.clear()
             assert tuning_run._calibration_code(ba.op) is None
             assert tuning_run._stored_rows("NVIDIA B200") == []
-            fresh_bm = tuning_run._benchmarks(
-                {configs[0]: (fake_run, 1.0, 2.0), configs[3]: (fake_run, 1.0, 2.0)}, {},
-                {configs[0]: p_native, configs[3]: p_padded}, calibration_code=None,
-            )
-            fresh_row = tuning_run._native_calibration_row("NVIDIA B200", "gemm", fresh_bm[configs[0]])
-            padded_row = tuning_run._native_calibration_row("NVIDIA B200", "gemm", fresh_bm[configs[3]])
-            assert fresh_row is not None and padded_row is None
+            swept = tuning_run._measured(ba.op, ba)
+            assert swept[configs[0]].metadata.get("calibration_code") is None
+            assert tuning_run._calibration("NVIDIA B200").counted("gemm") == 1
+    finally:
+        tuning_run._CALIBRATIONS.clear()
+        tuning_run._CALIBRATIONS.update(saved_calibrations)
 
-        # On TPU hosts, replacing `TPU_LIBRARY_PATH` changes `_calibration_code` and excludes stale
-        # TPU timings from `_stored_rows` while keeping stored picks readable (`18872`).
-        tpu_a = tmp_path / "libtpu_a.so"
-        tpu_b = tmp_path / "libtpu_b.so"
-        tpu_a.write_bytes(b"libtpu-build-a")
-        tpu_b.write_bytes(b"libtpu-build-b")
-        with monkeypatch.context() as mp:
-            mp.setattr(_cache, "keeps_picks", lambda: True)
-            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
-            mp.setattr(jax, "default_backend", lambda: "tpu")
-            mp.setenv("TPU_LIBRARY_PATH", str(tpu_a))
-            tpu_code_a = tuning_run._calibration_code(ba.op)
-            mp.setenv("TPU_LIBRARY_PATH", str(tpu_b))
-            tpu_code_b = tuning_run._calibration_code(ba.op)
-            assert tpu_code_a is not None and tpu_code_b is not None and tpu_code_a != tpu_code_b
-            assert len(pick_store._stored_picks("NVIDIA B200")) == 1
-            assert tuning_run._stored_rows("NVIDIA B200") == []
+    tpu_a = tmp_path / "libtpu_a.so"
+    tpu_b = tmp_path / "libtpu_b.so"
+    tpu_a.write_bytes(b"libtpu-build-a")
+    tpu_b.write_bytes(b"libtpu-build-b")
+    with monkeypatch.context() as mp:
+        mp.setattr(_cache, "keeps_picks", lambda: True)
+        mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
+        mp.setattr(jax, "default_backend", lambda: "tpu")
+        mp.setenv("TPU_LIBRARY_PATH", str(tpu_a))
+        tpu_code_a = tuning_run._calibration_code(ba.op)
+        mp.setenv("TPU_LIBRARY_PATH", str(tpu_b))
+        tpu_code_b = tuning_run._calibration_code(ba.op)
+        assert tpu_code_a is not None and tpu_code_b is not None and tpu_code_a != tpu_code_b
+        assert len(pick_store._stored_picks("NVIDIA B200")) == 1
+        assert tuning_run._stored_rows("NVIDIA B200") == []
 
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
