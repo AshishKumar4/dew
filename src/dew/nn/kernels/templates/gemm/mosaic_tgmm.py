@@ -102,38 +102,22 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
          runs: int = 1, beside: tuple = (), epilogue=None, epilogue_operands: tuple = (),
          epilogue_axes: tuple = (), outputs: Beside | None = None, output_rows: int | None = None
          ) -> jax.Array | tuple[jax.Array, ...]:
-    """Each group's rows of `lhs` `[rows, depth]` transposed times its rows of `rhs` `[rows, width]`:
-    `[groups, depth, width]` in `out_dtype`, an empty group's zero; `beside`, further cotangents side by side
-    (`Beside.gradients`), each one's an output of its own. With `outputs`, one joined stream writes
-    its whole column tiles into separate outputs. For block-scaled operands, `output_rows`
-    excludes rows added only to complete the scales' tiles. The depth must divide by
-    `tiles.block_m` and each
-    width by `tiles.block_n`, and the tile takes one multiprocessor; `tiles.block_k` is the rows a step takes.
+    """Compute each group's `lhs.T @ rhs` over its rows, producing a
+    `[groups, depth, width]` array in `out_dtype` with zeros for empty groups.
+    Each extra cotangent in `beside` has its own output. With `outputs`, a single
+    joined stream instead writes whole column tiles into separate outputs.
 
-    Dew: `prologue(rows, *side_tiles)` transforms each `[block_k, block_m]` stage of `lhs`'s rows (a
-    cooperative tile's consumer, half its depth) in place before the group masking and the MMA; side operands
-    follow 'rows' and 'depth' as `gmm`'s. `exact_sums` adds each step's product into the fp32 sum by an IEEE
-    add, which holds two accumulators in registers. A `dense` call (one group, every row) on a family that
-    fixes up a tile across programs (`balanced`) runs its output tiles' last wave balanced over the programs;
-    with no prologue, its stages are read as loaded (`rows_unstaged`), and so are the runs of its split (each
-    a group of whole steps from the call's first row, `sliced`: `whole_steps`, which no other call states); a
-    ragged split's groups are `runs` runs each of one of its own (whole steps from that group's first), so
-    only its own groups' boundaries fall within a step, as the launch states its steps (`pricing.tgmm_walk`).
-    With `k_major`, `lhs` is `[depth, rows]` and `rhs` `[width, rows]`, the rows contiguous (an FP8 product's
-    operands, as Hopper's FP8 tensor cores read both), each group's rows whole steps of `tiles.block_k` (the
-    caller's layout: no step straddles groups, so no stage is rewritten), with no prologue or split; with
-    `step_scales` besides (`row_scales` `[rows / 128, depth]`, `column_scales` `[rows / 128, width]`, fp32;
-    exact sums, 128-row steps), each step's partial times its depth rows' and columns' scales before its add
-    (`gmm`'s `step_scales`: a blockwise FP8 recipe's kernel gradient, row 4518); with `mx_scales` instead
-    (each operand's block scales along its rows, `mosaic_sm100.scales_tiled`'s), its products scale each
-    block in the instruction (`gmm`'s `mx_scales`: an MX or NVFP4 recipe's kernel gradient, `_layout_refused`;
-    its scale rings' slots each walk's own, `spanned_refused`'s ragged). `gather`, a table for either operand
-    (`(lhs_table, rhs_table)`, int32 `[rows]` or None), makes the rows that operand's rows at the table's
-    entries, read where they lie (`gmm`'s `gather`: a mixture of experts' tokens, and a scattered product's
-    cotangent at its slots, row 1376), on a ring family's producer, with no rows-contiguous layout, step
-    scales or dense call. `registers`, `shared` and `balanced` as `gmm`'s, its split's runs at the tile
-    unsplit, as the launch prices them; a ping-pong tile reads its stages as loaded (`_pingpong_refused`);
-    `epilogue` `gemm.gemm_t`'s, its sides `epilogue_operands`; `scale_loads`, its epilogue's scale loads."""
+    Dew: The producer can gather either operand from a row table. The prologue
+    transforms the left stage before masking rows from other groups. Each step
+    contracts `tiles.block_k` rows. With `exact_sums`, the accumulator adds each
+    step's product in fp32. A dense walk may balance its last wave across
+    programs. Split walks assign whole steps to runs within each group.
+
+    In `k_major` layout the rows are contiguous in both operands and each group
+    spans whole steps. Blockwise FP8 applies `step_scales` before each partial
+    is added. MXFP8 and NVFP4 apply `mx_scales` in the instruction. Their inputs
+    fill whole scale tiles, but only `output_rows` rows need to be stored.
+    The optional epilogue reads the sum and its side tiles before the store."""
     block_m, block_k = tiles.block_m, tiles.block_k
     family, formed = _tgmm_family(tiles, lhs, rhs, exact_sums, (prologue, step_scales, mx_scales,
                                                                 k_major or None, beside or None))
