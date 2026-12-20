@@ -1389,6 +1389,21 @@ def _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native) -> None
     assert "build=custom-build-2" in str(res_reg["ident"])
     assert res_reg["code"] != res_a["code"] and res_reg["rows"] == 0 and res_reg["picks"] == 1
 
+    # Shared ELF note decoder agrees with tools/armada/natives.build_id and respects 8-byte alignment.
+    import importlib.util
+    import struct
+
+    from dew import _builds
+
+    natives_path = os.path.join(os.path.dirname(tests_dir), "tools", "armada", "natives.py")
+    spec = importlib.util.spec_from_file_location("armada_natives_probe", natives_path)
+    assert spec is not None and spec.loader is not None
+    natives_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(natives_mod)
+    assert f"elf={natives_mod.build_id(tpu_b)}" in str(res_b["ident"])
+    note_8 = struct.pack("<III", 4, 4, 3) + b"GNU\x00" + b"\x00\x00\x00\x00" + b"\xde\xad\xbe\xef"
+    assert _builds.gnu_build_id_from_notes(note_8, align=8) == "deadbeef"
+
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
     """Verify native splitless-GBDT rejection, per-candidate local support vs shipped fallback on B200,
