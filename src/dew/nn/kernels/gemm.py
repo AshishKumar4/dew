@@ -110,7 +110,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import (
-    NVFP4,
+    NVFP4 as NVFP4_BLOCKS,
     SCALE_DEPTH,
     bf16_part_count,
     block_format,
@@ -1638,7 +1638,7 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
     launch = grouped_quantized.MosaicMxGmm()
     tables = () if gather is None else (gather_rows(gather),)
     dtypes = tuple(map(jnp.dtype, dtypes))
-    tensor_scaled = block_format(lhs.codes.dtype) is NVFP4
+    tensor_scaled = block_format(lhs.codes.dtype) == NVFP4_BLOCKS
     op = NVFP4_BLOCK_OP if tensor_scaled else mx_op
     if decoded is None:
         decoded = jnp.float32 if op is MXFP8 else jnp.bfloat16
