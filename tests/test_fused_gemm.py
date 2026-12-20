@@ -802,9 +802,8 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials(monkey
 
     blocks = run(quote.consumers)
     values = jax.nn.silu(product)
-    np.testing.assert_allclose(blocks, values.reshape(256, -1, fused_gemm.SUMMED.divisor).sum(-1).T,
-                               atol=1e-5)
-    np.testing.assert_allclose(run(quote.separate), values.sum(-1), atol=1e-5)
+    np.testing.assert_array_equal(blocks, values.reshape(256, -1, fused_gemm.SUMMED.divisor).sum(-1).T)
+    np.testing.assert_array_equal(run(quote.separate), values.sum(-1))
     assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
     assert found.fused_seconds < found.unfused_seconds, found
     assert (grouped.epilogue.kernel, grouped.epilogue.refusal.code) == ("xla", "summed_grouped"), grouped
