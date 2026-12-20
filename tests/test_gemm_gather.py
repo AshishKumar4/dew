@@ -236,11 +236,10 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
     picked = dataclasses.replace(held, codes=held.codes[picks], scales=in_rows[picks], tiled=False)
 
     def planned(lhs, table):
-        op = gemm.MXFP8 if format_ == "mxfp8" else gemm.NVFP4_BLOCK_OP
         layouts = (formats.Laid.of(v.codes, v.codes.dtype, transpose=False) for v in (lhs, matrices))
-        plan = gemm.scaled_plan(*layouts, blocks, op=op, interpret=True, dtypes=(jnp.float32,),
-                                whole=True, gather=table)
-        return plan(lhs, matrices, blocks, decoded=jnp.float32 if format_ == "mxfp8" else jnp.bfloat16)[0]
+        plan = gemm.scaled_plan(*layouts, blocks, interpret=True, dtypes=(jnp.float32,), whole=True,
+                                gather=table)
+        return plan(lhs, matrices)[0]
 
     for kernel in ("mosaic", "xla"):
         with generation.assumed("sm100"), generation.chosen(**{choice: kernel}):

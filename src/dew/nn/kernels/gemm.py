@@ -109,7 +109,15 @@ from dew.nn.kernels.templates.gemm.hooks import (
     stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
-from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
+from dew.nn.kernels.templates.product import (
+    NVFP4,
+    SCALE_DEPTH,
+    bf16_part_count,
+    block_format,
+    declared,
+    formed,
+    terms,
+)
 from dew.nn.precision import at_least_fp32, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import varying_like
@@ -1519,8 +1527,8 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     below bfloat16's least subnormal)."""
     # Rounded where the sums are: the launch stores `out_dtype`, no fp32 product written and read again.
     plan = scaled_plan(lhs, matrices, group_blocks, interpret=interpret_on_cpu, gather=gather,
-                       dtypes=(out_dtype,))
-    (out,) = plan(lhs, matrices, group_blocks, decoded=decoded)
+                       dtypes=(out_dtype,), decoded=decoded)
+    (out,) = plan()
     return out
 
 
@@ -1532,13 +1540,12 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
     call has one group containing every row. Where no block-scaled tile runs, `gemm_t` contracts
     the operands in `decoded`."""
     whole = launched_whole(lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks)
-    _, run = gradient_plan(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense,
-                           epilogue, decoded)
-    return run(lhs, rhs)
+    return gradient_plan(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense,
+                         epilogue, decoded)()
 
 
-def _run_gradient(lhs, rhs, group_blocks, launch, case, route, interpret_on_cpu, out_dtype, decoded,
-                  hooks, sides):
+def _run_gradient(lhs, rhs, group_blocks, *sides, launch, case, route, interpret_on_cpu, out_dtype, decoded,
+                  hooks):
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, sizes, *sides)
     stored = jnp.dtype(out_dtype)
@@ -1564,7 +1571,7 @@ def _run_gradient(lhs, rhs, group_blocks, launch, case, route, interpret_on_cpu,
 
 
 def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_dtype, dense: bool = False,
-                  epilogue: Hook = NO_HOOK, decoded=jnp.bfloat16) -> tuple:
+                  epilogue: Hook = NO_HOOK, decoded=jnp.bfloat16) -> ScaledPlan:
     """Select and bind a gradient from the same code and scale layouts, hook and side operands."""
     from dew.nn.kernels import grouped_quantized
 
@@ -1583,9 +1590,10 @@ def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_
 
     case = _scaled_case(launch, bound, whole=whole and launched_whole(*sides))
     route = selection.decided(op, case)
-    return route, functools.partial(_run_gradient, group_blocks=group_blocks, case=case, route=route,
-                                    launch=functools.partial(launch, dense=dense), interpret_on_cpu=interpret,
-                                    out_dtype=out_dtype, decoded=decoded, hooks=hooks, sides=sides)
+    run = functools.partial(_run_gradient, case=case, route=route, interpret_on_cpu=interpret,
+                            launch=functools.partial(launch, dense=dense), hooks=hooks,
+                            out_dtype=out_dtype, decoded=decoded)
+    return ScaledPlan(route, (lhs, rhs, group_blocks, *sides), run)
 
 
 def _in_tiles(operand, scales, tables=()):
@@ -1601,28 +1609,70 @@ def _in_tiles(operand, scales, tables=()):
 
 
 class ScaledPlan(NamedTuple):
-    """A block-scaled contraction bound and selected once, before its operands choose their layout."""
+    """The selected product or gradient owns every concrete operand. Only abstract slots
+    take execution arguments, in order, including any deferred epilogue sides."""
 
-    launch: grouped_quantized.MosaicMxGmm
-    hooks: Hooks
-    dtypes: tuple
-    tables: tuple
-    case: ScaledCase
     route: generation.Route
-    dense: bool
-    interpret: bool
+    operands: tuple
+    run: Callable
 
     @property
     def tiled(self) -> bool:
         return self.route.kernel == "mosaic"
 
-    def __call__(self, lhs, matrices, group_blocks, *, decoded=jnp.bfloat16, tiles=(), scalars=()):
-        """Run the chosen product with the actual codes, scales and epilogue operands. The
-        NVFP4 tensor scales follow the side tiles, spread over rows as the launch expects."""
-        launch, hooks, dtypes, tables, case, route, dense, interpret = self
+    def __call__(self, *values):
+        inputs = list(self.operands)
+        slots = (i for i, v in enumerate(inputs) if isinstance(v, (formats.Laid, jax.ShapeDtypeStruct)))
+        for i, value in zip(slots, values, strict=True):
+            inputs[i] = value
+        return self.run(*inputs)
+
+
+def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, whole: bool | None = None,
+                mx_op: selection.Op = MXFP8, epilogue: Hook | None = None, scalars: tuple = (),
+                forms: tuple | None = None, dense: bool = False, gather=None, decoded=None) -> ScaledPlan:
+    """Bind concrete or abstract (`Laid`) codes and scales. The caller supplies the placement of
+    the source operands. The selected route is published only if the caller runs this product."""
+    from dew.nn.kernels import grouped_quantized
+
+    launch = grouped_quantized.MosaicMxGmm()
+    tables = () if gather is None else (gather_rows(gather),)
+    dtypes = tuple(map(jnp.dtype, dtypes))
+    tensor_scaled = block_format(lhs.codes.dtype) is NVFP4
+    op = NVFP4_BLOCK_OP if tensor_scaled else mx_op
+    if decoded is None:
+        decoded = jnp.float32 if op is MXFP8 else jnp.bfloat16
+    rows = tables[0].shape if tables else lhs.codes.shape[:1]
+    if tensor_scaled:
+        vectors = 2 + len(scalars)
+        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, vectors)
+        sides = tiles + (jax.ShapeDtypeStruct(rows, jnp.float32),) * vectors
+    else:
+        finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
         sides = tiles
-        if isinstance(lhs, NvFp4Block):
-            rows = tables[0].shape if tables else lhs.codes.shape[:1]
+        axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
+    hooks = NO_HOOKS if finish is None else Hooks(
+        epilogue=finish, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
+        out_forms=quantized.forms_of(forms, dtypes) or None)
+    sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
+    codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
+    tables_spec = _abstract(*tables)
+
+    def bound():
+        rows, bank = _abstract(lhs.scales, matrices.scales)
+        scales = (_in_tiles(lhs, rows, tables_spec), _in_tiles(matrices, bank))
+        return launch.bind(*codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec,
+                           out_dtype=dtypes[0].name, trans_rhs=True, interpret=interpret, scales=scales,
+                           hooks=hooks, dense=dense)
+
+    if whole is None:
+        whole = launched_whole(lhs, matrices, group_blocks)
+    case = _scaled_case(launch, bound, whole=whole and launched_whole(*tables, *tiles, *scalars))
+    route = selection.decided(op, case)
+
+    def run(lhs, matrices, group_blocks, *sides):
+        if tensor_scaled:
+            # The tensor factors follow the side tiles as vectors over the launch's rows.
             sides += tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
                            for scale in (lhs.scale, matrices.scale, *scalars))
         operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
@@ -1651,42 +1701,7 @@ class ScaledPlan(NamedTuple):
         kept = marked(Protected(), portable)
         return _scaled_run(generation.published(route), case, mosaic, kept, interpret, *operands)
 
-
-def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, whole: bool | None = None,
-                op: selection.Op = MXFP8, epilogue: Hook | None = None, scalars: int = 0,
-                forms: tuple | None = None, dense: bool = False, gather=None) -> ScaledPlan:
-    """Bind concrete or abstract (`Laid`) codes and scales. The caller supplies the placement of
-    the source operands. The selected route is published only if the caller runs this product."""
-    from dew.nn.kernels import grouped_quantized
-
-    launch = grouped_quantized.MosaicMxGmm()
-    tables = () if gather is None else (gather_rows(gather),)
-    dtypes = tuple(map(jnp.dtype, dtypes))
-    if op is NVFP4_BLOCK_OP:
-        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, 2 + scalars)
-        rows = tables[0].shape if tables else lhs.codes.shape[:1]
-        sides = tiles + (jax.ShapeDtypeStruct(rows, jnp.float32),) * (2 + scalars)
-    else:
-        finish, sides = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
-        axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
-    hooks = NO_HOOKS if finish is None else Hooks(
-        epilogue=finish, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
-        out_forms=quantized.forms_of(forms, dtypes) or None)
-    sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
-    codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
-    tables_spec = _abstract(*tables)
-
-    def bound():
-        rows, bank = _abstract(lhs.scales, matrices.scales)
-        scales = (_in_tiles(lhs, rows, tables_spec), _in_tiles(matrices, bank))
-        return launch.bind(*codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec,
-                           out_dtype=dtypes[0].name, trans_rhs=True, interpret=interpret, scales=scales,
-                           hooks=hooks, dense=dense)
-
-    if whole is None:
-        whole = launched_whole(lhs, matrices, group_blocks, *tables, *sides)
-    case = _scaled_case(launch, bound, whole=whole)
-    return ScaledPlan(launch, hooks, dtypes, tables, case, selection.decided(op, case), dense, interpret)
+    return ScaledPlan(route, (lhs, matrices, group_blocks, *tiles), run)
 
 
 def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
@@ -1698,8 +1713,8 @@ def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epil
     `quantized.QuantizedRows`), its side tiles (`sides.finished`) taken after the sums. `dense` and
     `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s."""
     plan = scaled_plan(lhs, matrices, group_blocks, interpret=interpret_on_cpu, dtypes=out_dtypes,
-                       epilogue=epilogue, forms=out_forms, dense=dense)
-    return plan(lhs, matrices, group_blocks, decoded=decoded, tiles=tuple(s.value for s in epilogue.sides))
+                       epilogue=epilogue, forms=out_forms, dense=dense, decoded=decoded)
+    return plan()
 
 
 NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product")
@@ -1744,10 +1759,9 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     Each NVFP4 value (a code's at most two significant bits times its E4M3 scale, 2^-10 to
     2688) is exact in bfloat16, its decoded product's dtype in XLA."""
     plan = scaled_plan(lhs, matrices, group_blocks, interpret=interpret_on_cpu, dtypes=out_dtypes,
-                       op=NVFP4_BLOCK_OP, gather=gather, epilogue=epilogue, forms=out_forms, dense=dense,
-                       scalars=len(epilogue_scalars))
-    return plan(lhs, matrices, group_blocks, tiles=tuple(s.value for s in epilogue.sides),
-                scalars=epilogue_scalars)
+                       gather=gather, epilogue=epilogue, forms=out_forms, dense=dense,
+                       scalars=epilogue_scalars)
+    return plan()
 
 
 @combined.through
