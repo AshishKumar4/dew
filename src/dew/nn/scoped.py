@@ -18,8 +18,16 @@ _FANNED: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar("dew_f
 """The streams the calls applied in the innermost fan-out drew from (`fanned_streams`)."""
 
 
+def _rewound(lifted):
+    """`lifted` rewound to zero RNG counters with every stream in `lifted.rngs` initialized."""
+    rewound = lifted.rewound(rewind_rngs=True)
+    for name in rewound.rngs:
+        rewound.rng_counters.setdefault(name, 0)
+    return rewound
+
+
 def applied_in_scope[Value](module: nn.Module, body: Callable[..., Value], *, writes: bool = True,
-                            rows: int | None = None) -> Value:
+                            rows: int | None = None, method: Callable | None = None) -> Value:
     """`body(apply)` under one lifted transform of `module` (`flax.core.lift.pack`), `apply(variables, rngs,
     *args, **kwargs)` calling `module` over `variables` (`{"params": ..., ...}`) and the streams `rngs`
     (`fanned_streams`' row: a key of each stream it holds, none for none) in place of those it holds, at the
@@ -49,7 +57,7 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[..., Value], *, wr
                 def apply(variables: Mapping, rngs: Mapping[str, jax.Array], *args, **kwargs):
                     own = scope_fn(((dict(variables),),), ((dict(rngs),),), mutable_filter=writes)
                     # Its one scope (a list of the lifted scopes), its counters from zero.
-                    own = jax.tree.map(lambda scope: scope.rewound(rewind_rngs=True), own)
+                    own = jax.tree.map(_rewound, own)
                     out = call(own, *args, **kwargs)
                     fanned = _FANNED.get()
                     if fanned is not None:
@@ -63,12 +71,28 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[..., Value], *, wr
 
             return lift.pack(inner, (True,), (writes,), (True,), name="in_scope")(scope)
 
-        return lift_direct_transform(transform, (_called,), module)
+        return lift_direct_transform(transform, (_called if method is None else method,), module)
 
     if rows is None:
         return run(None)
     with fanned_streams(module, rows) as streams:
         return run(streams)
+
+
+def split_rng(module: nn.Module, name: str, shape: int | tuple[int, ...]) -> jax.Array:
+    """Fold `module`'s RNG stream `name` inside its own mesh before resharding onto an enclosing Explicit
+    mesh and splitting to `shape` (rows 17710, 19028)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    replicated = jax.sharding.PartitionSpec() if mesh.explicit_axes else None
+    raw_leaves = jax.tree.leaves(module.scope.rngs[name]) if module.scope is not None else ()
+    own_mesh = (jax.typeof(raw_leaves[0]).sharding.mesh
+                if raw_leaves and isinstance(raw_leaves[0], jax.Array) else mesh)
+    ctx = jax.sharding.use_abstract_mesh(own_mesh) if own_mesh != mesh else contextlib.nullcontext()
+    with ctx:
+        key = module.make_rng(name)
+    if replicated is not None and jax.typeof(key).sharding.mesh != mesh:
+        key = jax.sharding.reshard(key, replicated)
+    return jax.random.split(key, shape)
 
 
 @contextlib.contextmanager
@@ -86,17 +110,76 @@ def fanned_streams(module: nn.Module, shape: int | tuple[int, ...], *, parameter
     it applies; each call's draws are its own scopes' (`Scope.rewound`), none of them `module`'s."""
     held = () if module.scope is None else sorted(
         name for name in module.scope.rngs if parameters or name != "params")
-    streams = {name: jax.random.split(module.make_rng(name), shape) for name in held}
+    streams = {name: split_rng(module, name, shape) for name in held}
     drawn: set[str] = set()
+    parent = _FANNED.get()
     token = _FANNED.set(drawn)
     try:
         yield streams
     finally:
         _FANNED.reset(token)
+    if parent is not None:
+        parent.update(drawn)
     if module.scope is not None:
         # The parameters' draw stands, which no count of draws reads, so an initialization draws as ever.
         for name in streams.keys() - drawn - {"params"}:
             module.scope.rng_counters[name] -= 1
+
+
+def _reset_counters(scopes) -> None:
+    """Give each lifted scope its own fresh zeroed `rng_counters` without mutating outer scopes."""
+    for leaf in jax.tree.leaves(scopes):
+        leaf.rng_counters = dict.fromkeys(leaf.rngs, 0)
+
+
+def drawn_streams[Value](module: nn.Module, body: Callable[[nn.Module], Value]) -> frozenset[str]:
+    """Non-`params` RNG streams that `body(module)` draws during abstract tracing, without mutating
+    `module`'s collections or advancing its RNG counters (row 17710)."""
+    scope = module.scope
+    if scope is None:
+        return frozenset()
+    held = sorted(name for name in scope.rngs if name != "params")
+    if not held:
+        return frozenset()
+    drawn: set[str] = set()
+
+    def transform(call, lifted_scope):
+        def inner(scope_fn, repack_fn, variable_groups, rng_groups):
+            def traced():
+                own = scope_fn(variable_groups, rng_groups, mutable_filter=True)
+                _reset_counters(own)
+                out = call(own)
+                for leaf in jax.tree.leaves(own):
+                    drawn.update(_drawn_streams(leaf.rng_counters))
+                return out
+
+            jax.eval_shape(traced)
+            return None, repack_fn(scope_fn(variable_groups, rng_groups))
+
+        return lift.pack(inner, (True,), (False,), (True,), name="probe_draws")(lifted_scope)
+
+    lift_direct_transform(transform, (body,), module)
+    return frozenset(drawn - {"params"})
+
+
+def with_rngs[Value](module: nn.Module, rngs: Mapping[str, jax.Array],
+                     body: Callable[..., Value], *args, **kwargs) -> Value:
+    """Run `body(module, *args, **kwargs)` with `rngs` replacing non-`params` streams at `module`'s scope,
+    preserving per-pass RNG identity across loop drivers without advancing outer counters (row 17710)."""
+    if not rngs:
+        return body(module, *args, **kwargs)
+
+    def transform(call, lifted_scope, *call_args, **call_kwargs):
+        def inner(scope_fn, repack_fn, variable_groups, rng_groups):
+            replaced = tuple(tuple({**group, **rngs} for group in groups) for groups in rng_groups)
+            own = scope_fn(variable_groups, replaced)
+            _reset_counters(own)
+            out = call(own, *call_args, **call_kwargs)
+            return out, repack_fn(own)
+
+        return lift.pack(inner, (True,), (True,), (True,), name="pass_rngs")(lifted_scope)
+
+    return lift_direct_transform(transform, (body,), module, *args, **kwargs)
 
 
 def _drawn_streams(counters: Mapping) -> set[str]:

@@ -176,15 +176,12 @@ def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, windo
     ranked = sorted(range(whole), key=lambda place: (works[place], place))
     draws = np.random.default_rng([balance.seed & 0xFFFFFFFF, window])
     order = []
+    places = batch // spread
     for step in map(int, draws.permutation(steps)):
-        # Each `steps` rows of like rank give the step one, odd ones counted from the far end, so a step
-        # pairs light rows with heavy ones and every step's work is alike: its rows, by rank.
-        held = [ranked[at + (step if at // steps % 2 == 0 else steps - 1 - step)]
-                for at in range(0, whole, steps)]
-        # A stratum of `spread` like rows at each place on a shard, dealt among the shards by the draw; the
-        # step's row of share `share`'s row shard `shard` at place `at` is its share's row
-        # `shard * places + at`, the step's row `(shard * places + at) * shares + share`.
-        places = batch // spread
+        # One contiguous block of `batch` like-ranked rows per step (so each step holds one set of rows at
+        # any count of shares or shards), cut into `places` contiguous strata of `spread` consecutive ranks
+        # dealt across the shards so synchronous microbatches stay balanced across ranks (row 18905).
+        held = ranked[step * batch:(step + 1) * batch]
         dealt = [0] * batch
         for at in range(places):
             stratum = held[at * spread:(at + 1) * spread]

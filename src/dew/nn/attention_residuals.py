@@ -558,7 +558,7 @@ class SpanState:
 
     opened: jax.Array
     finished: jax.Array | None
-    written: jax.Array
+    written: Any
     index: jax.Array
 
     def closed(self, out: jax.Array) -> SpanState:
@@ -623,33 +623,110 @@ class SpanReads:
                             parameters)
 
 
+def split_finished(finished: jax.Array) -> tuple[jax.Array, ...]:
+    """The pass's finished sub-blocks' offsets `[blocks, ...]` split into its `blocks - 1` readable slots
+    (every slot but the last): one full-axis split transposes via `concatenate` rather than per-slot `pad`
+    + `add` fusions."""
+    blocks = finished.shape[0]
+    slots = blocks - 1
+    if slots <= 0:
+        return ()
+    parts = jax.lax.split(finished, (1,) * blocks, axis=0)[:slots]
+    return tuple(jnp.squeeze(part, axis=0) for part in parts)
+
+
+def split_period_rows(rows: LayerRows, index: jax.Array, *, groups: tuple[tuple[int, int], ...],
+                      fixed_count: int, finished_count: int) -> tuple[LayerRows, ...]:
+    """Pre-slice a sub-block's stacked `LayerRows` per run group `(start, size)` and fold each layer's
+    `valid` mask into the `partial` slot outside `jax.vjp(..., saveable_args=False)` so no per-layer slices
+    or `valid` masks are constructed and retained as opaque residuals inside a saved pullback."""
+    base_valid = jnp.concatenate([
+        jnp.ones((fixed_count,), jnp.float32),
+        (jnp.arange(finished_count) < index).astype(jnp.float32),
+    ])
+
+    def split_entry(entry, start: int, size: int):
+        if entry is None:
+            return None
+        sliced = jax.tree.map(lambda leaf: leaf[start] if size == 1 else leaf[start:start + size], entry)
+        partial = sliced[2]
+        if size == 1:
+            valid = jnp.concatenate([base_valid, jnp.reshape(partial, (1,)).astype(jnp.float32)])
+        else:
+            valid = jnp.concatenate([
+                jnp.broadcast_to(base_valid, (size, base_valid.shape[0])),
+                partial[:, None].astype(jnp.float32),
+            ], axis=-1)
+        return (sliced[0], sliced[1], jax.lax.stop_gradient(valid), *sliced[3:])
+
+    return tuple(LayerRows(split_entry(rows.read, start, size), split_entry(rows.mid, start, size))
+                 for start, size in groups)
+
+
+def merge_period_rows(parts: tuple[LayerRows, ...], template: LayerRows, *,
+                      groups: tuple[tuple[int, int], ...]) -> LayerRows:
+    """Reassemble per-group cotangents produced for `split_period_rows` back into `template`'s `LayerRows`
+    shapes (zeroing the non-differentiable `partial` slot)."""
+    def merge_entry(group_entries: tuple, tmpl_entry):
+        if tmpl_entry is None:
+            return None
+
+        def cat_slot(slot_idx: int):
+            if slot_idx == 2:
+                return jnp.zeros_like(tmpl_entry[2])
+            expanded = [
+                jax.tree.map(lambda leaf, sz=size: leaf[None] if sz == 1 else leaf, entry[slot_idx])
+                for (_, size), entry in zip(groups, group_entries, strict=True)
+            ]
+            return jax.tree.map(lambda *xs: jnp.concatenate(xs, axis=0), *expanded)
+
+        return tuple(cat_slot(idx) for idx in range(len(tmpl_entry)))
+
+    return LayerRows(
+        merge_entry(tuple(part.read for part in parts), template.read),
+        merge_entry(tuple(part.mid for part in parts), template.mid),
+    )
+
+
+def span_reading_slots(bank: SpanReads, fixed: tuple[jax.Array, ...],
+                       finished_slots: tuple[jax.Array, ...], weights: jax.Array | None,
+                       opened: jax.Array, index: jax.Array, parameters,
+                       split_groups: tuple[tuple[int, int], ...] = ()) -> PeriodReads:
+    """`span_reading` over pre-split `finished_slots` (a tuple of `blocks - 1` `[...]` arrays) and optional
+    pre-split `parameters` (`split_period_rows`), passed verbatim as primal arguments into
+    `jax.vjp(..., saveable_args=False)` so neither `fixed`, the slots, nor per-layer table slices/`valid`
+    masks are retained as opaque residuals (`spanned.spanned_run`)."""
+    sources = (*fixed, *finished_slots)
+    valid = (None if split_groups else jnp.concatenate([
+        jnp.ones((len(fixed),), jnp.float32),
+        (jnp.arange(len(finished_slots)) < index).astype(jnp.float32),
+    ]))
+    return PeriodReads(sources, opened, jnp.asarray(weights, jnp.float32), valid, parameters, 0, bank.eps,
+                       bank.scaled, bank.differential, bank.active_rows, split_groups)
+
+
 def span_reading(bank: SpanReads, fixed: tuple[jax.Array, ...], weights: jax.Array | None, opened: jax.Array,
                  finished: jax.Array, index: jax.Array, parameters) -> PeriodReads:
     """The reads of a sub-block of `bank`'s pass (its form: `eps`, `scaled`, `differential`), the
-    `index`th, opened at `opened`, over the stream's `fixed` sources and the pass's `finished` sub-blocks'
+    `index`th, opened at `opened`, over the stream's `fixed` sources and the pass's finished sub-blocks'
     offsets `[blocks, ...]` (those from `index` on read as none) under the reads' row `weights`, its
     layers' rows `parameters`: its sources the fixed ones and every finished slot but the last."""
-    slots = finished.shape[0] - 1
-    sources = (*fixed, *(finished[slot] for slot in range(slots)))
-    valid = jnp.concatenate([jnp.ones((len(fixed),), jnp.float32),
-                             (jnp.arange(slots) < index).astype(jnp.float32)])
-    return PeriodReads(sources, opened, jnp.asarray(weights, jnp.float32), valid, parameters, 0, bank.eps,
-                       bank.scaled, bank.differential, bank.active_rows)
+    return span_reading_slots(bank, fixed, split_finished(finished), weights, opened, index, parameters)
 
 
 @struct.dataclass
 class PeriodReads:
     """One sub-block's reads inside a scan over a pass's sub-blocks (`SpanReads.at`): its sources, the stream
     it opened at, the reads' row weights, which sources but its partial offset it reads (`valid`, one where
-    it does, zero where not), and its layers' rows (`SpanReads.parameters`' layout, `LayerRows`: each
-    layer's tables, the weights `ω` its stream gives its sources and whether it reads a partial offset), one
-    a layer from `first`."""
+    it does, zero where not; None when pre-split into each layer's `parameters` by `split_period_rows`), and
+    its layers' rows (`SpanReads.parameters`' layout, `LayerRows`: each layer's tables, the weights `ω` its
+    stream gives its sources and whether it reads a partial offset), one a layer from `first`."""
 
     sources: tuple[jax.Array, ...]
     opened: jax.Array
     weights: jax.Array
-    valid: jax.Array
-    parameters: LayerRows
+    valid: jax.Array | None
+    parameters: Any
     first: int = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False)
     scaled: bool = struct.field(pytree_node=False, default=True)
@@ -657,17 +734,28 @@ class PeriodReads:
     """Whether its layers' mixers difference their attention against the stream before their reads
     (`ResidualReads.differential_attention`, `PassRead`)."""
     active_rows: int | None = struct.field(pytree_node=False, default=None)
+    split_groups: tuple[tuple[int, int], ...] = struct.field(pytree_node=False, default=())
 
     def rows(self, first: int, count: int):
+        if self.split_groups:
+            return self.parameters[self.split_groups.index((first - self.first, count))]
         return _layer_rows(self.parameters, first - self.first, count)
 
     def read(self, state, parameters):
         """A layer's read of the stream `state` by its rows `parameters`, and its operands."""
-        tables, starts, partial = parameters
-        valid = jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)])
+        if len(parameters) == 4:
+            tables, starts, partial, fixed_scores = parameters
+        else:
+            tables, starts, partial = parameters
+            fixed_scores = None
+        if self.valid is None:
+            valid = partial
+        else:
+            valid = jax.lax.stop_gradient(
+                jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)]))
         read = functools.partial(_masked, eps=self.eps, scaled=self.scaled, active_rows=self.active_rows)
         sources = (*self.sources, partial_offset(state, self.opened))
-        return read, (sources, self.weights, starts, valid, tables)
+        return read, (sources, self.weights, starts, valid, fixed_scores, tables)
 
 
 def bank_departure(bank: ReadBank | PeriodReads, state, parameters) -> jax.Array:
@@ -769,10 +857,11 @@ def _anchored(values, at, valid, tables, *, starts, eps, scaled, state=None, act
                               state=state, active_rows=active_rows)
 
 
-def _masked(values, at, starts, valid, tables, *, eps, scaled, state=None, active_rows=None):
+def _masked(values, at, starts, valid, fixed_scores, tables, *, eps, scaled, state=None,
+            active_rows=None):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid,
-                              state=state, active_rows=active_rows)
+                              state=state, active_rows=active_rows, fixed_scores=fixed_scores)
 
 
 def _read(read, values, parameters, **options):
@@ -783,7 +872,8 @@ def _read(read, values, parameters, **options):
 @whole_first
 def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
                        valid: jax.Array | None = None, state: jax.Array | None = None,
-                       active_rows: int | None = None) -> jax.Array:
+                       active_rows: int | None = None,
+                       fixed_scores: jax.Array | None = None) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
     `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
     alike over its streams) the weight `starts` (`ω`), in at least float32:
@@ -821,7 +911,8 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    if adapted and _shift_launches(values) and (
+    prefer_fixed_xla = adapted and fixed_scores is not None and scalar_time_prefers_xla(values, at)
+    if adapted and not prefer_fixed_xla and _shift_launches(values) and (
             _batch_rows(at, _leaf(values[0])) is not None
             or tables.bias is None
             or mixed_sources.walks(values)):
@@ -847,7 +938,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     if whole or adapted or not mixed_sources.walks(values):
         formed = tuple(_formed(value) for value in values)
         departure = _formed_departure(formed, starts, at, tables, norm_eps=norm_eps, scaled=scaled,
-                                      valid=valid)
+                                      valid=valid, fixed_scores=fixed_scores)
         if state is None:
             return departure
         return (state.astype(departure.dtype) + departure).astype(state.dtype)
@@ -876,6 +967,17 @@ def _batch_rows(at, value) -> int | None:
     if any(extent != 1 for extent in weights[1:-1]) or value.shape[0] != weights[0]:
         return None
     return weights[0]
+
+
+def scalar_time_prefers_xla(values, at) -> bool:
+    """Whether a global per-pass scalar-time adapted read (`ndim(at) == 1`) prefers XLA departure with
+    batched fixed-source scores over the hooked shift launch on the active target."""
+    from .kernels import generation, grouped_cells
+
+    return (jnp.ndim(at) == 1
+            and (not _shift_launches(values)
+                 or (generation.backend() == "gpu"
+                     and grouped_cells.adapted_shift_prefers_xla(generation.gpu_target().generation))))
 
 
 def _shift_launches(values) -> bool:
@@ -940,7 +1042,7 @@ def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTabl
 
 
 def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
-                      valid: jax.Array | None = None) -> jax.Array:
+                      valid: jax.Array | None = None, fixed_scores: jax.Array | None = None) -> jax.Array:
     """`anchored_departure` of whole sources `values` through Toolkit's one portable implementation
     (`mixed_sources.portable_departure`, rows 17746 and 17781), rank-preserving on Explicit-sharded leading
     axes, plus the adapters' products over its normalized stream."""
@@ -952,7 +1054,8 @@ def _formed_departure(values, starts, at, tables: ReadTables, *, norm_eps: float
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
     departed, normed = mixed_sources.portable_departure(
         values, starts, at_over, tables.queries, bias=tables.bias, known=_known(tables, wide), valid=valid,
-        norm_eps=norm_eps, scaled=scaled, stream=adapted, normalize_stream=adapted)
+        norm_eps=norm_eps, scaled=scaled, stream=adapted, normalize_stream=adapted,
+        fixed_scores=fixed_scores, stream_dtype=values[0].dtype)
     if normed is not None:
         # Each product the sources' compute dtype's (`computed_einsum`: a bf16 run's Tensor Cores), summed in
         # float32.

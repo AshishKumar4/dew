@@ -30,7 +30,7 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import holes, own_preset
-from dew.nn.residuals import Residual
+from dew.nn.residuals import Residual, coalesced_context
 
 from .attention_kernels import (
     ATTENTION,
@@ -1091,7 +1091,7 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
                                  scale_logits=False, mask_fill: float | None = None,
                                  route: Route | None = None, deciding: list[Route] | None = None,
                                  query_prologue: Hook | None = None, key_prologue: Hook | None = None,
-                                 output_hook: Hook | None = None):
+                                 output_hook: Hook | None = None, context_named: bool = False):
     """Attend over [B, S, H, D] queries, keys and values: [B, S, H, Dv] out.
 
     `implementation` names the kernel (`AttentionImpl`, dispatched by `attention_kernel`, whose
@@ -1168,7 +1168,7 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
             image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
             query_slots=query_slots, scale_logits=scale_logits, mask_fill=mask_fill, route=route,
             deciding=deciding, query_prologue=query_prologue, key_prologue=key_prologue,
-            output_hook=output_hook)
+            output_hook=output_hook, context_named=context_named)
 
 
 def _scaled_dot_product_attention_body(
@@ -1177,7 +1177,8 @@ def _scaled_dot_product_attention_body(
         key_value_seq_lengths, dropout_rate, dropout_rng, deterministic, key_segment_ids,
         key_value_seq_starts, block_groups, image_groups, key_valid, key_runs, places, query_slots,
         scale_logits, mask_fill: float | None, route: Route | None, deciding: list[Route] | None,
-        query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None):
+        query_prologue: Hook | None, key_prologue: Hook | None, output_hook: Hook | None,
+        context_named: bool = False):
     value, in_key = _value_of(key, value)
     shards = sequence_shards()
     query, key, prologues, in_key = _prologues_kept(
@@ -1214,6 +1215,8 @@ def _scaled_dot_product_attention_body(
             sliding_window=sliding_window, mask=mask, bias=dense_bias(bias, key.shape[-3]), sinks=sinks,
             key_value_seq_lengths=key_value_seq_lengths,
             dropout_rate=rate, dropout_seed=words, visibility=visibility), output_hook)
+        if context_named:
+            out = checkpoint_name(out, Residual.CONTEXT)
     else:
         out = kernel(query, key, value, causal=causal, sliding_window=sliding_window,
                      mask=mask, bias=bias, sinks=sinks, segment_ids=segment_ids,
@@ -1221,7 +1224,7 @@ def _scaled_dot_product_attention_body(
                      key_value_seq_starts=key_value_seq_starts, block_groups=block_groups,
                      image_groups=image_groups, key_valid=key_valid, key_runs=key_runs, places=places,
                      query_slots=query_slots, dropout_rate=rate, dropout_seed=words,
-                     output_hook=output_hook)
+                     output_hook=output_hook, context_named=context_named)
     return checkpoint_name(out, Residual.ATTENTION_OUTPUT)
 
 
@@ -1450,6 +1453,15 @@ def forward_mode_attention():
         yield
 
 
+def _named_context(out, resolved: str, output_hook, dropout_seed, mask_fill):
+    """Tag attention `out` with `Residual.CONTEXT` unless ungated template attention already tagged it with
+    `ATTENTION_KEPT` in the active rung's matching save/offload tier."""
+    coalesced = (resolved == 'template' and output_hook is None and dropout_seed is None
+                 and mask_fill is None and not _cache.FORWARD_MODE_ATTENTION.value
+                 and coalesced_context())
+    return out if coalesced else checkpoint_name(out, Residual.CONTEXT)
+
+
 def attention_kernel(query, key, value, dtype=None, precision=None,
                      force_fp32_for_softmax=True, implementation: AttentionImpl = 'auto',
                      causal=False, sliding_window=None, mask=None, bias=None, sinks=None,
@@ -1459,7 +1471,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
                      dropout_places=None, wide_logits: bool = False, scale_logits: bool = False,
                      mask_fill: float | None = None, in_key: bool = False,
                      route: Route | None = None, deciding: list[Route] | None = None,
-                     prologues: tuple[Hook, Hook] | None = None, output_hook: Hook | None = None):
+                     prologues: tuple[Hook, Hook] | None = None, output_hook: Hook | None = None,
+                     context_named: bool = False):
     """Dispatch one whole-sequence attention call to the kernel it names,
     differentiable in forward mode under `forward_mode_attention`.
 
@@ -1563,7 +1576,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
         filled = functools.partial(ran, 'reference' if templated else 'template', mask_fill)
         out = _filled(ran, filled, mask_fill, live, query, key, value, bias=bias, sinks=sinks,
                       softcap=softcap, precision=precision, dropping=dropout_seed is not None)
-    return out if hooked or output_hook is None else _output_applied(out, output_hook)
+    out = out if hooked or output_hook is None else _output_applied(out, output_hook)
+    return _named_context(out, resolved, output_hook, dropout_seed, mask_fill) if context_named else out
 
 
 class _Arms(NamedTuple):

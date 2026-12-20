@@ -312,22 +312,32 @@ def test_the_all_but_delta_memory_policy_trains_the_same_model_as_full():
 
 
 def test_a_rungs_recomputed_names_key_the_traces_that_read_them():
-    """A jitted callable that reads its rung's recomputed and retained names as it traces
+    """A jitted callable that reads its rung's recomputed, retained and offloaded names as it traces
     (`residuals.recomputing`) traces again under another rung, never replaying the trace JAX cached under
-    the first: both are contexts JAX keys its traces on, as the gathered weights' are."""
-    from dew.nn.residuals import RETAINED, Residual, recomputed_memory, recomputing
+    the first: all three are contexts JAX keys its traces on, as the gathered weights' are."""
+    from dew.nn.residuals import OFFLOADED, RETAINED, Residual, recomputed_memory, recomputing
 
     traced = []
 
     @jax.jit
     def read(x):
-        traced.append((recomputed_memory(), RETAINED.value))
+        traced.append((recomputed_memory(), RETAINED.value, OFFLOADED.value))
         return x
 
-    for names, retained in [((Residual.DELTA_MEMORY,), ()), (None, ()), (None, (Residual.CONV,))]:
-        with recomputing(names, retained=retained):
+    for names, retained, offloaded in [
+        ((Residual.DELTA_MEMORY,), (), ()),
+        (None, (), ()),
+        (None, (Residual.CONV,), ()),
+        (None, (Residual.CONV,), (Residual.CONV,)),
+    ]:
+        with recomputing(names, retained=retained, offloaded=offloaded):
             read(jnp.ones(()))
-    assert traced == [(True, ()), (False, ()), (False, (Residual.CONV,))], traced
+    assert traced == [
+        (True, (), ()),
+        (False, (), ()),
+        (False, (Residual.CONV,), ()),
+        (False, (Residual.CONV,), (Residual.CONV,)),
+    ], traced
 
 
 CONTEXT_RUNGS = sorted(name for name, policy in REMAT_POLICIES.items() if Residual.CONTEXT in policy.save)
@@ -342,13 +352,20 @@ def test_a_rung_keeping_its_attentions_context_replays_none_of_its_attention(run
     products than one under its twin keeping no context, which replays the attention's whole forward to
     recover them, and where it keeps every product's output besides, as many as the step recomputing
     nothing."""
+    import dataclasses
+
     from model_support import attending
 
     from dew.nn.programs import equations
 
-    saved = set(REMAT_POLICIES[rung].save)
-    twin = next(name for name, policy in REMAT_POLICIES.items()
-                if set(policy.save) == saved - {Residual.CONTEXT, Residual.ATTENTION_KEPT})
+    policy = REMAT_POLICIES[rung]
+    saved = set(policy.save)
+    attn_ctx = {Residual.CONTEXT, Residual.ATTENTION_KEPT}
+    twin = dataclasses.replace(
+        policy,
+        save=tuple(name for name in policy.save if name not in attn_ctx),
+        offload=tuple(name for name in policy.offload if name not in attn_ctx),
+    )
     ids = batch()["text"]
 
     @attending("template")
@@ -453,3 +470,77 @@ def test_recomputed_pipeline_preserves_updates_and_sown_values(shape, scan):
         assert_as_exact(as_given(placed(rerun)), as_given(placed(run)), draw,
                         f"a recomputed {shape} pipeline's step, scan {scan}", seeds=STEP_SEEDS,
                         truth_fn=placed(wide_step(plain)))
+
+
+def test_ungated_template_attention_coalesces_context_and_attention_kept():
+    """Ungated template attention under `minimal_with_context` saves its output once (`ATTENTION_KEPT`)
+    while preserving exact nonzero outputs and gradients; gated attention preserves its distinct post-gate
+    `CONTEXT` save."""
+    from model_support import attending
+
+    from dew.nn.programs import equations
+
+    ids = batch()["text"]
+
+    @attending("template")
+    def run(remat, *, output_gate: bool):
+        model = model_for("dense", remat=remat, dropout_rate=0.0, output_gate=output_gate)
+        variables = nn.unbox(model.init(jax.random.key(0), ids))
+
+        def loss(params):
+            y = model.apply({**variables, "params": params}, ids, train=True)
+            return jnp.mean(y ** 2), y
+
+        traced = jax.make_jaxpr(jax.value_and_grad(loss, has_aux=True))(variables["params"])
+        ctx_count = sum(
+            eqn.primitive.name == "name" and eqn.params.get("name") == Residual.CONTEXT
+            for eqn in equations(traced.jaxpr)
+        )
+        (val, out), grads = jax.value_and_grad(loss, has_aux=True)(variables["params"])
+        return ctx_count, val, out, grads
+
+    from dew.nn.backbones.decoder_block import RematPolicy
+
+    ctx_ungated, _, _, g_remat = run("minimal_with_context", output_gate=False)
+    ctx_gated, _, _, _ = run("minimal_with_context", output_gate=True)
+    ctx_mismatched, _, _, _ = run(
+        RematPolicy(save=(Residual.ATTENTION_KEPT,), offload=(Residual.CONTEXT,)), output_gate=False)
+    assert ctx_ungated == 0 and ctx_gated > 0 and ctx_mismatched > 0
+    v_leaves = [v for p, v in jax.tree_util.tree_leaves_with_path(g_remat)
+                if "layers_" in "/".join(str(k) for k in p) and "v_proj" in "/".join(str(k) for k in p)]
+    assert len(v_leaves) == 4 and all(bool(jnp.any(v != 0)) for v in v_leaves)
+
+    for output_gate in (False, True):
+        m_remat = model_for("dense", remat="minimal_with_context", dropout_rate=0.0, output_gate=output_gate,
+                            emb_features=32, num_heads=4, num_kv_heads=2, mlp_features=64)
+        m_ref = model_for("dense", remat=None, dropout_rate=0.0, output_gate=output_gate,
+                          emb_features=32, num_heads=4, num_kv_heads=2, mlp_features=64)
+        m_f64 = m_ref.clone(dtype=jnp.float64)
+
+        def _draw(seed, _m=m_remat):
+            x = jnp.asarray(np.random.default_rng(seed + 100).integers(1, 32, (8, 16)), jnp.int32)
+            v = nn.unbox(_m.init(jax.random.key(seed + 100), x))
+            return v, x
+
+        def _eval(model, route_name: str, wide: bool = False):
+            @attending(route_name)
+            def _fn(v, x):
+                v_in = jax.tree.map(lambda a: a.astype(jnp.float64), v) if wide else v
+
+                def loss(p):
+                    y = model.apply({**v_in, "params": p}, x, train=True)
+                    return jnp.mean(y ** 2), y
+
+                (val, out), grads = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
+                return (val, out, *jax.tree.leaves(grads))
+
+            return jax.jit(_fn)
+
+        assert_as_exact(
+            _eval(m_remat, "template"),
+            dew_path(_eval(m_ref, "reference")),
+            _draw,
+            f"coalesced attention context gate={output_gate}",
+            seeds=16,
+            truth_fn=_eval(m_f64, "reference", wide=True),
+        )

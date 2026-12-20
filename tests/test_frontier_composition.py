@@ -665,3 +665,111 @@ def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_a
     checked = [b for b in bins if b.kernel.split("__")[0].startswith(("dew_gmm", "dew_tgmm", "mixed_"))]
     assert checked and not any(b.spills or b.frame for b in checked), [
         (b.kernel, b.registers, b.spills, b.frame) for b in checked if b.spills or b.frame]
+    _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults()
+
+
+def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
+    """Rows 19027 & 19028: composed `Loop(remat=False) + RematPolicy(offload=(Residual.Q_PROJ,)) + Explicit
+    FSDP + all-Manual Mixture + ROUTER_COLLECTION`, plus lazy PJRT host memory defaults and
+    `xla_gpu_enable_pipelined_host_offloading` without `xla_gpu_pipeline_all_gather`."""
+    import functools
+    import os
+
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew import _devices
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, RematPolicy
+    from dew.nn.kernels import generation
+    from dew.nn.moe import ROUTER_COLLECTION
+    from dew.nn.residuals import Residual
+    from dew.objectives.lm.objective import LMObjective
+    from dew.training import MeshSpec, memory as memory_mod
+
+    assert REMAT_POLICIES["q_proj_offloaded"].offload == (Residual.Q_PROJ,)
+    assert Residual.Q_PROJ in REMAT_POLICIES["minimal_with_context_offload_q_proj"].offload
+    rule = ResidualReads(
+        block_size=2, read_at=TimeReads(knots=2, anchor_shift=True),
+        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
+        identity_keys=True, core_read=True,
+    )
+    off_policy = RematPolicy(offload=(Residual.Q_PROJ,))
+    save_policy = RematPolicy(save=(Residual.Q_PROJ,))
+    loop_cfg = Loop(steps=4, layers=(0, 4), step_norm=False, remat=False, backprop_steps=2,
+                    sampler="exp", exits=False, rule=rule)
+    common = {
+        "vocab_size": 32, "num_layers": 4, "emb_features": 16, "num_heads": 2, "num_kv_heads": 2,
+        "head_dim": 8, "mlp_features": 32, "max_seq_len": 16, "dtype": "float32",
+        "mixture": Mixture(experts=4, top_k=2), "loop": loop_cfg,
+    }
+    m_off = CausalTransformer(**common, remat=off_policy)
+    m_save = CausalTransformer(**common, remat=save_policy)
+    tok = jnp.asarray(np.random.default_rng(19027).integers(1, 32, (4, 8)), jnp.int32)
+    cot = jax.random.normal(jax.random.key(19027), (4, 8, 32), jnp.float32) * 0.1
+    variables = nn.unbox(m_off.init(jax.random.key(19028), tok, train=True))
+
+    # Explicit FSDP mesh with `Loop(remat=False) + RematPolicy(offload=...) + Mixture + ROUTER_COLLECTION`.
+    fsdp_mesh = MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:2])
+    row_sh = NamedSharding(fsdp_mesh, P("fsdp", None))
+    rep_sh = NamedSharding(fsdp_mesh, P())
+    tok_sh = jax.device_put(tok, row_sh)
+    cot_sh = jax.device_put(cot, NamedSharding(fsdp_mesh, P("fsdp", None, None)))
+    vars_sh = jax.tree.map(lambda a: jax.device_put(a, rep_sh), variables)
+
+    def run_step(model, v_in, ids_in, c_in):
+        def loss(p):
+            y, st = model.apply({**v_in, "params": p}, ids_in, train=True,
+                                mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(3))
+            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st)
+                       if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
+            return jnp.sum(y * c_in) + 0.01 * aux, y
+
+        (_, y), g = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
+        return y, g
+
+    with generation.chosen(layer_scan="scanned"), jax.set_mesh(fsdp_mesh):
+        y_off, g_off = jax.jit(lambda v, x, c: run_step(m_off, v, x, c))(vars_sh, tok_sh, cot_sh)
+        y_save, g_save = jax.jit(lambda v, x, c: run_step(m_save, v, x, c))(vars_sh, tok_sh, cot_sh)
+    np.testing.assert_allclose(np.asarray(y_off), np.asarray(y_save), rtol=1e-4, atol=1e-4)
+    for go, gs in zip(jax.tree.leaves(g_off), jax.tree.leaves(g_save), strict=True):
+        np.testing.assert_allclose(np.asarray(go), np.asarray(gs), rtol=1e-4, atol=1e-4)
+
+    # All-Manual `shard_map(check_vma=True)` with `Mixture + ROUTER_COLLECTION + offload`.
+    manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
+
+    @functools.partial(jax.shard_map, mesh=manual_mesh,
+                       in_specs=(P(), P("fsdp"), P("fsdp", None, None)),
+                       out_specs=P("fsdp"), check_vma=True)
+    def manual_step(v_in, ids_in, c_in):
+        y, g = run_step(m_off, v_in, ids_in, c_in)
+        return jnp.sum(y, axis=(-1, -2)) + sum((jnp.sum(a) for a in jax.tree.leaves(g)),
+                                               jnp.asarray(0.0, jnp.float32))
+
+    with generation.chosen(layer_scan="scanned"):
+        manual_out = manual_step(
+            variables,
+            jax.device_put(tok, NamedSharding(manual_mesh, P("fsdp", None))),
+            jax.device_put(cot, NamedSharding(manual_mesh, P("fsdp", None, None))),
+        )
+    assert np.isfinite(np.asarray(manual_out)).all()
+
+    # Auto-configured pipelined host offloading on GPU without unbounded `xla_gpu_pipeline_all_gather`,
+    # plus lazy pinned host memory env defaults derived from host RAM.
+    off_obj = LMObjective(m_off, 7, head_chunks=1, ema_decay=None)
+    save_obj = LMObjective(m_save, 7, head_chunks=1, ema_decay=None)
+    with generation.assumed("sm103"):
+        off_opts = memory_mod.step_compiler_options(off_obj, 512, False, 8)
+        save_opts = memory_mod.step_compiler_options(save_obj, 512, False, 8)
+    assert off_opts is not None and off_opts.get("xla_gpu_enable_pipelined_host_offloading") is True
+    assert "xla_gpu_pipeline_all_gather" not in off_opts
+    assert save_opts is None or "xla_gpu_enable_pipelined_host_offloading" not in save_opts
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_devices, "backend_open", lambda: False)
+        mp.setattr(_devices, "cuda_plugin", lambda: True)
+        mp.setattr(_devices, "host_memory_bytes", lambda: 64 * 1024 ** 3)
+        mp.delenv(_devices.HOST_PREALLOCATE, raising=False)
+        mp.delenv(_devices.HOST_LIMIT_MB, raising=False)
+        mp.setenv("LOCAL_WORLD_SIZE", "2")
+        _devices.preallocate_gpu_pool()
+        assert os.environ[_devices.HOST_PREALLOCATE] == "false"
+        assert int(os.environ[_devices.HOST_LIMIT_MB]) == int(64 * 1024 * 0.75 // 2)

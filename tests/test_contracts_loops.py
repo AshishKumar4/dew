@@ -90,3 +90,477 @@ def test_a_residual_read_pass_holds_every_order_through_its_span(case):
     assert_contract(functools.partial(output, train=True), operands, directions, cotangent,
                     f"a residual-read pass's span: {case}", plain_fn=functools.partial(output, train=False),
                     taking=taking, placement=placement)
+
+
+def test_a_cut_residual_read_window_deduplicates_adjacent_endpoints():
+    """A cut `SpanOffsets` window (`loop_window._dedup_window_passes`) over grouped sub-blocks (size 3)
+    with MoE `ROUTER_COLLECTION` sows (floating scores + inert indices/ran) matches plain un-rematted value,
+    VJP, and JVP across `K=2, 4, 6`, and stores one `[W, blocks, ...]` endpoint history."""
+    import dataclasses
+
+    import numpy as np
+    from reference_error import assert_as_exact, dew_path
+    from test_loop import VOCAB, tiny
+    from test_residual_reads import moved_reads
+
+    from dew.nn.backbones import loop_window
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture
+    from dew.nn.moe import ROUTER_COLLECTION
+    from dew.nn.programs import equations
+
+    rule = ResidualReads(
+        block_size=3, read_at=TimeReads(knots=2, anchor_shift=True),
+        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
+        identity_keys=True, core_read=True,
+    )
+    pol = dataclasses.replace(REMAT_POLICIES["minimal_with_context"], spanned_local=True, spanned_chunk=2)
+    loop_d = Loop(steps=6, layers=(1, 7), step_norm=False, remat=True, backprop_steps=4, sampler="exp",
+                  exits=False, rule=rule)
+    loop_r = dataclasses.replace(loop_d, remat=False)
+    mix = Mixture(experts=4, top_k=2)
+    m_dedup = tiny(num_layers=8, dtype="float32", mixture=mix, remat=pol, loop=loop_d)
+    m_ref = tiny(num_layers=8, dtype="float32", mixture=mix, remat=None, loop=loop_r)
+    m_f64 = tiny(num_layers=8, dtype="float64", mixture=mix, remat=None, loop=loop_r)
+
+    def _draw(seed):
+        rng = np.random.default_rng(seed + 20)
+        tok = jnp.asarray(rng.integers(1, VOCAB, (2, 12)), jnp.int32)
+        cot = jax.random.normal(jax.random.key(seed + 21), (*tok.shape, VOCAB), jnp.float32) * 0.1
+        v = moved_reads(m_dedup.init(jax.random.key(seed + 20), tok, train=True), seed + 20)
+        p_leaves, p_def = jax.tree.flatten(v["params"])
+        keys = jax.random.split(jax.random.key(seed + 22), len(p_leaves))
+        tan = p_def.unflatten([jax.random.normal(k, x.shape, x.dtype) * 0.1
+                               for k, x in zip(keys, p_leaves, strict=True)])
+        return v, tok, cot, tan
+
+    def _eval(model, *, wide: bool = False, forward_jvp: bool = False):
+        w_dt = jnp.float64 if wide else jnp.float32
+
+        def _run(v, tok, cot, tan, k_passes):
+            v_in = jax.tree.map(lambda a: a.astype(jnp.float64), v) if wide else v
+            t_in = jax.tree.map(lambda a: a.astype(w_dt), tan)
+            c_in = cot.astype(w_dt)
+
+            def loss(p):
+                y, st = model.apply({**v_in, "params": p}, tok, train=True,
+                                    mutable=[ROUTER_COLLECTION], loop_passes=k_passes)
+                aux = sum((jnp.sum(a.astype(w_dt)) for a in jax.tree.leaves(st)
+                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, w_dt))
+                return jnp.sum(y.astype(w_dt) * c_in) + 0.01 * aux, y
+
+            (val, y), grads = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
+            if forward_jvp:
+                _, dy = jax.jvp(lambda p: loss(p)[0], (v_in["params"],), (t_in,))
+            else:
+                dy = sum((jnp.sum(t.astype(w_dt) * g.astype(w_dt))
+                          for t, g in zip(jax.tree.leaves(t_in), jax.tree.leaves(grads), strict=True)),
+                         jnp.asarray(0.0, w_dt))
+            return (val, dy, y, *jax.tree.leaves(grads))
+
+        return jax.jit(_run)
+
+    run_dedup = _eval(m_dedup, forward_jvp=True)
+    run_ref = dew_path(_eval(m_ref, forward_jvp=False))
+    run_f64 = _eval(m_f64, wide=True, forward_jvp=False)
+    for k_passes in (2, 4, 6):
+        k_arr = jnp.int32(k_passes)
+        assert_as_exact(
+            run_dedup,
+            run_ref,
+            lambda seed, _k=k_arr: (*_draw(seed), _k),
+            f"dedup window endpoints K={k_passes}",
+            seeds=8,
+            truth_fn=run_f64,
+        )
+
+    # Confirm `_dedup_window_passes` actually ran (did not return None) and emits one endpoint history.
+    v0, t0, c0, _ = _draw(0)
+    calls: list[bool] = []
+    orig_dedup = loop_window._dedup_window_passes
+
+    def _spy(*a, **kw):
+        out = orig_dedup(*a, **kw)
+        calls.append(out is not None)
+        return out
+
+    loop_window._dedup_window_passes = _spy
+    try:
+        def _loss0(params):
+            y, st = m_dedup.apply({**v0, "params": params}, t0, train=True,
+                                  mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(6))
+            aux = sum((jnp.sum(a.astype(jnp.float32)) for a in jax.tree.leaves(st)
+                       if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
+            return jnp.sum(y.astype(jnp.float32) * c0) + 0.01 * aux
+
+        vg_jaxpr = jax.make_jaxpr(jax.value_and_grad(_loss0))(v0["params"]).jaxpr
+    finally:
+        loop_window._dedup_window_passes = orig_dedup
+    assert calls and all(calls), calls
+    ep_shape = (4, 2, t0.shape[0], t0.shape[1], m_dedup.emb_features)
+    scan_ep_outs = [
+        sum(1 for v in eqn.outvars if getattr(v.aval, "shape", None) == ep_shape)
+        for eqn in equations(vg_jaxpr) if eqn.primitive.name == "scan"
+    ]
+    assert max(scan_ep_outs, default=0) == 1, scan_ep_outs
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_cut_residual_read_window_deduplicates_on_fsdp_mesh():
+    """FSDP=2 gathered cut-window exercises `_dedup_window_passes`, `ExpertBalance` router sows under
+    `spanned_chunk=2`, `exits=True` histories under Explicit sharding, and checked `shard_map` Manual axes."""
+    import dataclasses
+
+    import numpy as np
+    import optax
+    from test_loop import VOCAB, tiny
+
+    from dew.distributed.batches import shard_batch
+    from dew.layout import coordinates
+    from dew.nn.backbones import loop_window
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture
+    from dew.nn.kernels import generation
+    from dew.nn.moe import ROUTER_COLLECTION
+    from dew.objectives.lm import LMObjective
+    from dew.objectives.routing import ExpertBalance
+    from dew.training import Layout, MeshSpec, SampledPasses, Trainer, TrainerAdvanced
+
+    rule = ResidualReads(
+        block_size=3, read_at=TimeReads(knots=2, anchor_shift=True),
+        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
+        identity_keys=True, core_read=True,
+    )
+    pol = dataclasses.replace(REMAT_POLICIES["minimal_with_context"], spanned_local=True, spanned_chunk=2)
+    segs = jnp.asarray([[1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 0]] * 4, jnp.int32)
+    pos = jnp.asarray([[0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0]] * 4, jnp.int32)
+    toks = jnp.asarray(np.random.default_rng(7).integers(1, VOCAB, (4, 13)), jnp.int32)
+    raw_batch = {"text": toks, "text_coordinates": coordinates(segments=segs, positions=pos,
+                                                               valid=segs > 0, max_segments=2)}
+    sampled = SampledPasses(law="discrete", cap=6, choices=(2, 4, 6), weights=(0.2, 0.5, 0.3))
+    mesh = MeshSpec(fsdp=2)
+    built_mesh = mesh.build(jax.devices()[:2])
+
+    for exits_flag, remat_flag, n_layers in ((False, True, 8), (True, False, 9)):
+        loop_g = Loop(steps=6, layers=(1, 7), gathered=True, step_norm=False, remat=remat_flag,
+                      backprop_steps=4, sampler="exp", exits=exits_flag, rule=rule)
+        m_g = tiny(num_layers=n_layers, dtype="bfloat16", mixture=Mixture(experts=4, top_k=2),
+                   remat=pol, loop=loop_g)
+        obj = LMObjective(m_g, 12, balance=ExpertBalance(aux_loss_alpha=0.001),
+                          pass_weights="mean" if exits_flag else None)
+        trainer = Trainer(obj, optax.adam(1e-3), split=1, key=jax.random.key(0), mesh=mesh,
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
+                                                   sampled_passes=sampled),
+                          checkpoints=None, tracker=None)
+        trainer.device_mesh = built_mesh
+        orig_dedup = loop_window._dedup_window_passes
+        orig_recomp = loop_window.recomputed_pass
+        fsdp_calls: list[bool] = []
+        recomp_calls: list[bool] = []
+
+        def _spy_fsdp(*a, _orig=orig_dedup, _calls=fsdp_calls, **kw):
+            out = _orig(*a, **kw)
+            _calls.append(out is not None)
+            return out
+
+        def _spy_recomp(*a, _orig=orig_recomp, _calls=recomp_calls, **kw):
+            _calls.append(True)
+            return _orig(*a, **kw)
+
+        loop_window._dedup_window_passes = _spy_fsdp
+        loop_window.recomputed_pass = _spy_recomp
+        try:
+            with generation.chosen(layer_scan="scanned"):
+                state = trainer.place()[0]
+                batch = shard_batch(built_mesh, raw_batch)
+                _, loss_v, *_ = trainer.compile(state, batch)(state, batch)
+        finally:
+            loop_window._dedup_window_passes = orig_dedup
+            loop_window.recomputed_pass = orig_recomp
+        if exits_flag:
+            assert not fsdp_calls and not recomp_calls, (fsdp_calls, recomp_calls)
+        else:
+            assert fsdp_calls and all(fsdp_calls), fsdp_calls
+        assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss_v)), loss_v
+
+    # Checked Manual batch axis (`check_vma=True`): skip zeros, router sows, and reverse
+    # accumulators preserve `.varying`.
+    manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
+    loop_m = Loop(steps=6, layers=(1, 7), step_norm=False, remat=True, backprop_steps=4,
+                  sampler="exp", exits=False, rule=rule)
+    m_m = tiny(num_layers=8, dtype="float32", mixture=Mixture(experts=4, top_k=2), remat=pol, loop=loop_m)
+    v_m = nn.unbox(m_m.init(jax.random.key(3), toks[:, :12], train=True))
+
+    @functools.partial(jax.shard_map, mesh=manual_mesh,
+                       in_specs=(jax.sharding.PartitionSpec(), jax.sharding.PartitionSpec("data")),
+                       out_specs=jax.sharding.PartitionSpec("data"), check_vma=True)
+    def _manual_step(variables, batch_tokens):
+        def loss(params):
+            y, st = m_m.apply({**variables, "params": params}, batch_tokens, train=True,
+                              mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(2))
+            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
+                      jnp.asarray(0.0, jnp.float32))
+            return jnp.sum(y ** 2) + 0.01 * aux
+
+        val, grads = jax.value_and_grad(loss)(variables["params"])
+        return val[None] + sum((jnp.sum(g ** 2) for g in jax.tree.leaves(grads)),
+                               jnp.asarray(0.0, jnp.float32))[None]
+
+    with generation.chosen(layer_scan="scanned"):
+        manual_out = _manual_step(
+            v_m, jax.device_put(toks[:, :12], jax.sharding.NamedSharding(
+                manual_mesh, jax.sharding.PartitionSpec("data"))))
+    assert np.isfinite(np.asarray(manual_out)).all(), manual_out
+
+
+def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
+    """With `Loop.remat=False` and a saving `RematPolicy`, later residual-read passes retain their sub-block
+    pullbacks via `jax.vjp(..., saveable_args=False)` without duplicating `finished`/`fixed` across
+    sub-blocks, matching an independent unrolled (`layer_scan='plain'`) reference on both VJP and JVP."""
+    import numpy as np
+    from reference_error import assert_as_exact, dew_path
+    from test_loop import VOCAB, tiny
+    from test_residual_reads import moved_reads
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+
+    rule = ResidualReads(
+        block_size=3, read_at=TimeReads(knots=2, anchor_shift=True),
+        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
+        identity_keys=True, core_read=True,
+    )
+    pol = REMAT_POLICIES["save_dot_with_context_except_mlp"]
+    loop_cfg = Loop(steps=6, layers=(1, 7), step_norm=False, remat=False, backprop_steps=4,
+                    sampler="exp", exits=False, rule=rule)
+    m_saved = tiny(num_layers=8, dtype="float32", remat=pol, loop=loop_cfg)
+    m_ref = tiny(num_layers=8, dtype="float32", remat=None, loop=loop_cfg)
+    m_f64 = tiny(num_layers=8, dtype="float64", remat=None, loop=loop_cfg)
+
+    def _draw(seed):
+        rng = np.random.default_rng(seed + 40)
+        tok = jnp.asarray(rng.integers(1, VOCAB, (2, 12)), jnp.int32)
+        cot = jax.random.normal(jax.random.key(seed + 41), (*tok.shape, VOCAB), jnp.float32) * 0.1
+        v = moved_reads(m_saved.init(jax.random.key(seed + 40), tok, train=True), seed + 40)
+        p_leaves, p_def = jax.tree.flatten(v["params"])
+        keys = jax.random.split(jax.random.key(seed + 42), len(p_leaves))
+        tan = p_def.unflatten([jax.random.normal(k, x.shape, x.dtype) * 0.1
+                               for k, x in zip(keys, p_leaves, strict=True)])
+        return v, tok, cot, tan
+
+    def _eval(model, *, scan_mode: str, wide: bool = False, forward_jvp: bool = False):
+        w_dt = jnp.float64 if wide else jnp.float32
+
+        def _run(v, tok, cot, tan, k_passes):
+            v_in = jax.tree.map(lambda a: a.astype(jnp.float64), v) if wide else v
+            t_in = jax.tree.map(lambda a: a.astype(w_dt), tan)
+            c_in = cot.astype(w_dt)
+
+            def loss(p):
+                with generation.chosen(layer_scan=scan_mode):
+                    y = model.apply({**v_in, "params": p}, tok, train=True, loop_passes=k_passes)
+                return jnp.sum(y.astype(w_dt) * c_in), y
+
+            (val, y), grads = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
+            if forward_jvp:
+                _, dy = jax.jvp(lambda p: loss(p)[0], (v_in["params"],), (t_in,))
+            else:
+                dy = sum((jnp.sum(t.astype(w_dt) * g.astype(w_dt))
+                          for t, g in zip(jax.tree.leaves(t_in), jax.tree.leaves(grads), strict=True)),
+                         jnp.asarray(0.0, w_dt))
+            return (val, dy, y, *jax.tree.leaves(grads))
+
+        return jax.jit(_run)
+
+    run_saved = _eval(m_saved, scan_mode="scanned", forward_jvp=True)
+    run_ref = dew_path(_eval(m_ref, scan_mode="plain", forward_jvp=False))
+    run_f64 = _eval(m_f64, scan_mode="plain", wide=True, forward_jvp=False)
+    for k_passes in (2, 4, 6):
+        k_arr = jnp.int32(k_passes)
+        assert_as_exact(
+            run_saved,
+            run_ref,
+            lambda seed, _k=k_arr: (*_draw(seed), _k),
+            f"saved later-pass pullbacks K={k_passes}",
+            seeds=8,
+            truth_fn=run_f64,
+        )
+
+    # Confirm no sub-block scan duplicates the `[blocks, B, S, D]` finished bank across sub-blocks.
+    v0, t0, c0, _ = _draw(0)
+    with generation.chosen(layer_scan="scanned"):
+        vg_jaxpr = jax.make_jaxpr(jax.value_and_grad(
+            lambda p: jnp.sum(m_saved.apply({**v0, "params": p}, t0, train=True,
+                                            loop_passes=jnp.int32(6)).astype(jnp.float32) * c0)
+        ))(v0["params"]).jaxpr
+    quad_shape = (2, 2, t0.shape[0], t0.shape[1], m_saved.emb_features)
+    bad = [eqn for eqn in equations(vg_jaxpr) if eqn.primitive is jax.lax.scan_p
+           and any(getattr(v.aval, "shape", None) == quad_shape for v in eqn.outvars)]
+    assert not bad, bad
+
+
+@pytest.mark.mesh(devices=2)
+def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
+    """With `Loop.remat=False` and an offloading `RematPolicy`, `_Passes.scan` unrolls only the outer pass
+    scan before AD (`_unrolled_outer_scan`), matching device-saving `nn.scan` across cut windows (`K=2,4,6`,
+    MoE sows), non-window `counted_step` with dropout + post-loop RNG draws, `shard_map(check_vma=True)`, and
+    off-GPU `sm103` XLA GPU compilation (zero `HostOffloader` errors, no outer `window_passes` while)."""
+    import numpy as np
+    from reference_error import assert_as_exact, dew_path
+    from test_loop import VOCAB, tiny
+    from test_residual_reads import moved_reads
+
+    from dew.nn.backbones.decoder_block import Mixture, RematPolicy
+    from dew.nn.kernels import generation
+    from dew.nn.moe import ROUTER_COLLECTION
+    from dew.nn.residuals import Residual
+
+    rule = ResidualReads(
+        block_size=3, read_at=TimeReads(knots=2, anchor_shift=True),
+        previous_weight=0.0, adapter_rank=4, memory_lanes=1,
+        identity_keys=True, core_read=True,
+    )
+    pol_save, pol_off = RematPolicy(save=(Residual.Q_PROJ,)), RematPolicy(offload=(Residual.Q_PROJ,))
+    mix = Mixture(experts=4, top_k=2)
+
+    # 1. Cut window (`window_passes`, K=2, 4, 6) + MoE router sows parity against float64 truth.
+    loop_win = Loop(steps=6, layers=(1, 7), step_norm=False, remat=False, backprop_steps=4,
+                    sampler="exp", exits=False, rule=rule)
+    m_save = tiny(num_layers=8, dtype="float32", mixture=mix, remat=pol_save, loop=loop_win)
+    m_off = tiny(num_layers=8, dtype="float32", mixture=mix, remat=pol_off, loop=loop_win)
+    m_f64 = tiny(num_layers=8, dtype="float64", mixture=mix, remat=None, loop=loop_win)
+
+    def _draw_win(seed, k_val):
+        tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (4, 16)), jnp.int32)
+        cot = jax.random.normal(jax.random.key(seed + 171), (*tok.shape, VOCAB), jnp.float32) * 0.1
+        v = moved_reads(nn.unbox(m_save.init(jax.random.key(seed + 172), tok, train=True)), seed + 172)
+        return v, tok, cot, jnp.int32(k_val)
+
+    def _eval_win(model, *, wide: bool = False):
+        w_dt = jnp.float64 if wide else jnp.float32
+
+        def _run(v, tok, cot, k_passes):
+            v_in = jax.tree.map(lambda a: a.astype(jnp.float64), v) if wide else v
+            c_in = cot.astype(w_dt)
+
+            def loss(p):
+                y, st = model.apply({**v_in, "params": p}, tok, train=True,
+                                    mutable=[ROUTER_COLLECTION], loop_passes=k_passes)
+                aux = sum((jnp.sum(a.astype(w_dt)) for a in jax.tree.leaves(st)
+                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, w_dt))
+                return jnp.sum(y.astype(w_dt) * c_in) + 0.01 * aux, (y, st)
+
+            with generation.chosen(layer_scan="scanned"):
+                (_, (y, st)), grads = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
+            sows = [a for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)]
+            return (y, *sows, *jax.tree.leaves(grads))
+
+        return jax.jit(_run)
+
+    run_off, run_save, run_f64 = _eval_win(m_off), dew_path(_eval_win(m_save)), _eval_win(m_f64, wide=True)
+    for k_val in (2, 4, 6):
+        assert_as_exact(run_off, run_save, lambda s, _k=k_val: _draw_win(s, _k),
+                        f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64)
+
+    # 2. Non-window `counted_step` + dropout RNG split & post-loop counter parity.
+    loop_drop = Loop(steps=4, layers=(1, 7), step_norm=False, remat=False, backprop_steps=None,
+                     sampler="exp", exits=False, rule=rule)
+    md_save = tiny(num_layers=8, dtype="float32", attention_dropout_rate=0.2, remat=pol_save, loop=loop_drop)
+    md_off = tiny(num_layers=8, dtype="float32", attention_dropout_rate=0.2, remat=pol_off, loop=loop_drop)
+    md_f64 = tiny(num_layers=8, dtype="float64", attention_dropout_rate=0.2, remat=None, loop=loop_drop)
+
+    def _call_with_after(decoder_mod, ids, k_passes):
+        y = decoder_mod(ids, train=True, loop_passes=k_passes)
+        noise = jax.random.normal(decoder_mod.make_rng("dropout"), y.shape, jnp.float32).astype(y.dtype)
+        return y + noise * 0.05
+
+    def _draw_drop(seed):
+        tok = jnp.asarray(np.random.default_rng(seed + 190).integers(1, VOCAB, (4, 16)), jnp.int32)
+        cot = jax.random.normal(jax.random.key(seed + 191), (*tok.shape, VOCAB), jnp.float32) * 0.1
+        init_rngs = {"params": jax.random.key(seed + 192), "dropout": jax.random.key(seed + 193)}
+        v = moved_reads(nn.unbox(md_save.init(init_rngs, tok, train=True)), seed + 192)
+        return v, tok, cot, jax.random.key(seed + 194)
+
+    def _eval_drop(decoder, *, wide: bool = False):
+        w_dt = jnp.float64 if wide else jnp.float32
+
+        def _run(v, tok, cot, drop_key):
+            v_in = jax.tree.map(lambda a: a.astype(jnp.float64), v) if wide else v
+            c_in = cot.astype(w_dt)
+
+            def loss(p):
+                y = decoder.apply({**v_in, "params": p}, tok, jnp.int32(3),
+                                  rngs={"dropout": drop_key}, method=_call_with_after)
+                return jnp.sum(y.astype(w_dt) * c_in), y
+
+            with generation.chosen(layer_scan="scanned"):
+                (_, y), grads = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
+            return (y, *jax.tree.leaves(grads))
+
+        return jax.jit(_run)
+
+    assert_as_exact(_eval_drop(md_off), dew_path(_eval_drop(md_save)), _draw_drop,
+                    "unrolled offloaded counted_step dropout", seeds=8,
+                    truth_fn=_eval_drop(md_f64, wide=True))
+
+    v0, tok0, cot0, _ = _draw_win(0, 4)
+    _check_offloaded_manual_and_sm103(m_off, v0, tok0, cot0)
+
+
+def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
+    """Verify `shard_map(check_vma=True)` Manual axes and off-GPU `sm103` XLA `HostOffloader` acceptance
+    with no outer `window_passes` while loop while keeping inner `spanned_run` rolled."""
+    import numpy as np
+
+    from dew.nn.kernels import generation
+    from dew.nn.moe import ROUTER_COLLECTION
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
+
+    @functools.partial(jax.shard_map, mesh=manual_mesh,
+                       in_specs=(jax.sharding.PartitionSpec(), jax.sharding.PartitionSpec("data")),
+                       out_specs=jax.sharding.PartitionSpec("data"), check_vma=True)
+    def _manual_offload(v_in, batch_tokens):
+        def loss(params):
+            y, st = model.apply({**v_in, "params": params}, batch_tokens, train=True,
+                                mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(4))
+            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
+                      jnp.asarray(0.0, jnp.float32))
+            return jnp.sum(y ** 2) + 0.01 * aux
+
+        val, grads = jax.value_and_grad(loss)(v_in["params"])
+        return val[None] + sum((jnp.sum(g ** 2) for g in jax.tree.leaves(grads)),
+                               jnp.asarray(0.0, jnp.float32))[None]
+
+    with generation.chosen(layer_scan="scanned"):
+        manual_out = _manual_offload(
+            variables, jax.device_put(tok, jax.sharding.NamedSharding(
+                manual_mesh, jax.sharding.PartitionSpec("data"))))
+    assert np.isfinite(np.asarray(manual_out)).all(), manual_out
+
+    gpu_devs = generation.compile_only_gpus("sm103", 1)
+    gpu_mesh = jax.sharding.Mesh(np.asarray(gpu_devs), ("data",))
+    spec_all = jax.sharding.NamedSharding(gpu_mesh, jax.sharding.PartitionSpec())
+    abs_p = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=spec_all),
+                         variables["params"])
+
+    def _gpu_step(params, ids, c, k_passes):
+        def loss(p):
+            y, st = model.apply({"params": p}, ids, train=True,
+                                mutable=[ROUTER_COLLECTION], loop_passes=k_passes)
+            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
+                      jnp.asarray(0.0, jnp.float32))
+            return jnp.sum(y * c) + 0.01 * aux
+
+        return jax.value_and_grad(loss)(params)
+
+    with generation.assumed("sm103"), generation.chosen(layer_scan="scanned"), jax.set_mesh(gpu_mesh):
+        compiled = jax.jit(_gpu_step).lower(
+            abs_p, jax.ShapeDtypeStruct(tok.shape, tok.dtype, sharding=spec_all),
+            jax.ShapeDtypeStruct(cot.shape, cot.dtype, sharding=spec_all),
+            jax.ShapeDtypeStruct((), jnp.int32, sharding=spec_all)).compile()
+    instrs = hlo_instructions(compiled)
+    outer_whiles = [name for name, inst in instrs.items()
+                    if inst.op == "while" and any("window_passes" in t for t in inst.traced)]
+    assert not outer_whiles, outer_whiles
+    assert any(inst.op == "while" for inst in instrs.values())

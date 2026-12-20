@@ -19,7 +19,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.core import meta
+from flax.core import lift, meta
+from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _cache
@@ -387,7 +388,22 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping 
             trans_out_fn=lambda variables: {
                 name: tree if name == 'params' else typed_on(tree, mesh)
                 for name, tree in variables.items()})
-        return mapped(model, x)
+
+        def run_mapped(module, x):
+            return mapped(module, x)
+
+        def with_rngs(call, scope, x):
+            def inner(scope_fn, repack_fn, variable_groups, rng_groups):
+                placed_rngs = jax.tree.map(
+                    lambda value: jax.sharding.reshard(value, whole) if isinstance(value, jax.Array) else value,
+                    rng_groups,
+                )
+                own = scope_fn(variable_groups, placed_rngs)
+                return call(own, x), repack_fn(own)
+
+            return lift.pack(inner, (True,), (True,), (True,), name='gathered_rngs')(scope)
+
+        return lift_direct_transform(with_rngs, (run_mapped,), model, x)
     return explicit_over(run_inside, x)
 
 

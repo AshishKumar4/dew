@@ -154,6 +154,145 @@ def test_a_sampled_runs_step_trains_a_batch_holding_its_count_at_that_count():
         drawn.extend(step.counts)
     assert set(drawn) != {1}, drawn
     assert len(set(losses)) == 1, (losses, drawn)
+    _check_exit_coda_rng_keys_across_drivers()
+
+
+def _check_exit_coda_rng_keys_across_drivers() -> None:
+    """Row 17710: a looped decoder with deterministic attention layers in the loop block and a stochastic
+    `InContextMemoryMixer` dropout head in the exit coda neither crashes in `traced_once` (`InvalidRngError`)
+    under fixed-count training nor splits RNG keys apart across fixed vs traced-count drivers."""
+    from flax import linen as nn
+
+    from dew.nn.backbones.layer_plan import LayerKind
+    from dew.nn.memory import InContextMemory, Objective
+    from dew.nn.mixers.memory import InContextMemoryMixer
+
+    class _DropoutMemory(nn.Module):
+        dtype: jnp.dtype | None = None
+
+        @nn.compact
+        def __call__(self, x):
+            return nn.Dense(x.shape[-1], use_bias=False)(nn.Dropout(rate=0.25, deterministic=False)(x))
+
+    mem_mixer = InContextMemoryMixer(
+        InContextMemory(network=_DropoutMemory(), heads=2, head_features=4, chunk=4,
+                        objective=Objective("dot")))
+    loop = Loop(8, layers=(0, 6), remat=True, exits=True, backprop_steps=1)
+    model = CausalTransformer(
+        vocab_size=32, emb_features=32, num_layers=7, num_heads=2, mlp_features=64, max_seq_len=16,
+        loop=loop, dtype="float32", dropout_rate=0.0, attention_dropout_rate=0.0,
+        layer_types=("attention",) * 6 + ("memory",), kinds={"memory": LayerKind(mixer=mem_mixer)})
+    ids = jnp.asarray(np.random.default_rng(17710).integers(0, 32, (2, 8)), jnp.int32)
+    tree = nn.unbox(model.init(jax.random.key(0), ids))
+    cot = jnp.asarray(np.random.default_rng(17711).normal(size=(2, 8, 32)), jnp.float32)
+
+    def step(passes, key_seed: int):
+        extra = {} if passes is None else {"loop_passes": jnp.int32(passes)}
+
+        def loss(params):
+            out, sown = model.apply({**tree, "params": params}, ids, train=True, mutable=["exits"],
+                                    rngs={"dropout": jax.random.key(key_seed)}, **extra)
+            exit_states = jnp.stack(sown["exits"]["states"])
+            return jnp.sum(out * cot) + 0.1 * jnp.sum(exit_states ** 2), (out, exit_states)
+
+        return jax.jit(jax.value_and_grad(loss, has_aux=True))(tree["params"])
+
+    (val_f, (out_f, ex_f)), grad_f = step(None, 42)
+    (val_c, (out_c, ex_c)), grad_c = step(8, 42)
+    (_, (out_other, _)), _ = step(None, 99)
+    assert not np.array_equal(np.asarray(out_f), np.asarray(out_other))
+    np.testing.assert_array_equal(np.asarray(val_f), np.asarray(val_c))
+    np.testing.assert_array_equal(np.asarray(out_f), np.asarray(out_c))
+    np.testing.assert_array_equal(np.asarray(ex_f), np.asarray(ex_c))
+    for gf, gc in zip(jax.tree.leaves(grad_f), jax.tree.leaves(grad_c), strict=True):
+        np.testing.assert_array_equal(np.asarray(gf), np.asarray(gc))
+
+
+def check_singleton_window_skip_and_sm103_carry_aliasing(tiny, vocab: int, switches_fn,
+                                                         handing_on_fn) -> None:
+    """Rows 17145 & 17146: verify (1) singleton `backprop_steps=1` skips the later block at `count=1` on
+    sharded FSDP (both unrematted and rematted) matching 1-device parity; (2) `sm103 x8 FSDP` compiled HLO
+    for `Loop(8, layers=(4, 12), backprop_steps=4, remat=True, gathered=False)` emits zero copies in every
+    `conditional` skip arm."""
+    import functools
+
+    from flax import linen as nn
+    from reference_error import assert_rows_near
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import placing
+    from dew.telemetry import hlo
+    from dew.training import MeshSpec
+
+    fsdp4 = MeshSpec(fsdp=4).build(jax.devices()[:4])
+    layout = Layout(min_shard=1)
+    ids = jnp.asarray(np.random.default_rng(17146).integers(0, vocab, (4, 8)), jnp.int32)
+    cot = jnp.asarray(np.random.default_rng(17147).normal(size=(4, 8, vocab)), jnp.float32)
+
+    def scored_step(params, count, *, mod, base):
+        out = mod.apply({**base, "params": params}, ids, train=True, loop_passes=count)
+        return jnp.sum(out * cot)
+
+    for remat in (False, True):
+        loop = Loop(4, layers=(1, 3), backprop_steps=1, remat=remat, gathered="sharded")
+        model = tiny(num_layers=4, loop=loop, dtype="float32")
+        tree = nn.unbox(model.init(jax.random.key(0), ids))
+        with jax.set_mesh(fsdp4), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            placed = jax.device_put(tree, layout.shardings(fsdp4, tree))
+            sharded_loss = functools.partial(scored_step, mod=model, base=placed)
+            v_sh, g_sh = jax.jit(jax.value_and_grad(sharded_loss))(placed["params"], jnp.int32(1))
+            prog = jax.make_jaxpr(jax.value_and_grad(sharded_loss))(placed["params"], jnp.int32(1))
+        skips = [eqn.params["branches"][0].jaxpr for eqn in switches_fn(prog.jaxpr)
+                 if handing_on_fn(eqn.params["branches"][0].jaxpr)]
+        assert len(skips) >= 2, (remat, len(skips))
+        v_ref, g_ref = jax.value_and_grad(functools.partial(scored_step, mod=model, base=tree))(
+            tree["params"], jnp.int32(1))
+        assert_rows_near(np.asarray([[v_sh]]), np.asarray([[v_ref]]), f"singleton remat={remat} val",
+                         scaled=1e-4)
+        for gs, gr in zip(jax.tree.leaves(g_sh), jax.tree.leaves(g_ref), strict=True):
+            a, b = np.asarray(gs), np.asarray(gr)
+            assert_rows_near(a.reshape(-1, a.shape[-1]), b.reshape(-1, b.shape[-1]),
+                             f"singleton remat={remat} grad", scaled=1e-3)
+
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    mesh8 = MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8))
+    loop8 = Loop(8, layers=(4, 12), backprop_steps=4, remat=True, gathered=False)
+    model8 = tiny(num_layers=14, loop=loop8, dtype="bfloat16", emb_features=64, num_heads=4,
+                  mlp_features=128)
+    ids8_raw = jax.ShapeDtypeStruct((8, 16), jnp.int32)
+    key8 = jax.ShapeDtypeStruct((), jax.random.key(0).dtype)
+    tree8 = jax.eval_shape(model8.init, key8, ids8_raw)
+    raw8 = nn.unbox(tree8)
+    ids8 = jax.ShapeDtypeStruct((8, 16), jnp.int32, sharding=NamedSharding(mesh8, P("fsdp", None)))
+    count8 = jax.ShapeDtypeStruct((), jnp.int32, sharding=NamedSharding(mesh8, P()))
+    with jax.set_mesh(mesh8), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+        placed8 = jax.tree.map(lambda leaf, sh: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sh),
+                               raw8, layout.shardings(mesh8, tree8))
+        other8 = {name: subtree for name, subtree in placed8.items() if name != "params"}
+
+        def loss8(p, rest, tokens, count):
+            return jnp.sum(model8.apply({**rest, "params": p}, tokens, train=True, loop_passes=count),
+                           dtype=jnp.float32)
+
+        compiled8 = jax.jit(jax.value_and_grad(loss8)).lower(
+            placed8["params"], other8, ids8, count8).compile()
+    skip_copies: list[tuple[str, str, str, list[int]]] = []
+    for mod in hlo.compiled_modules(compiled8):
+        by_comp: dict[str, list[hlo.Instruction]] = {}
+        for inst in hlo.instructions(mod):
+            by_comp.setdefault(inst.computation, []).append(inst)
+        for group in by_comp.values():
+            for inst in group:
+                if inst.opcode == "conditional" and inst.called:
+                    skip_copies.extend(
+                        (inst.name, inst.called[0], op.name, list(op.proto.shape.dimensions))
+                        for op in by_comp.get(inst.called[0], ())
+                        if op.opcode == "copy" and math.prod(op.proto.shape.dimensions) >= 1024
+                    )
+    assert not skip_copies, skip_copies
 
 
 DISCRETE = SampledPasses(cap=4, law="discrete", choices=(1, 2, 4), weights=(0.5, 0.25, 0.25))
