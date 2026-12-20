@@ -33,7 +33,7 @@ import threading
 import types
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
-from typing import overload
+from typing import Protocol, overload, runtime_checkable
 
 import _rime
 from dew import _environment
@@ -202,6 +202,9 @@ def scoped_digest(*roots: str) -> str:
                        f"{unread or 'a file is gone since the tree was listed'}") from None
 
 
+_CALIBRATOR_RESOURCE = "dew/_rime/residual_calibrator.json.gz"
+
+
 def _whole_digest(*, rust_digest: str | None = None) -> str:
     digest = hashlib.sha256()
     try:
@@ -212,6 +215,8 @@ def _whole_digest(*, rust_digest: str | None = None) -> str:
         return _untied_digest(str(untied))
     resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
     digest.update(f"_rime\0{resolved}\0".encode())
+    with contextlib.suppress(_Changed):
+        digest.update(f"{_CALIBRATOR_RESOURCE}\0{_contents_at(_CALIBRATOR_RESOURCE)}\0".encode())
     return digest.hexdigest()
 
 
@@ -236,7 +241,8 @@ def _untied_digest(why: str) -> str:
 def _digest(modules: Collection[str], *, rust_digest: str | None = None) -> str:
     """The digest of `modules` by their paths and contents as this process's snapshot holds them
     (`_contents`): the files of `modules` alone are read, plus `_rime`'s build-time Rust source
-    digest whenever the closure reaches `dew._rime` or imports `_rime`."""
+    digest whenever the closure reaches `dew._rime` or imports `_rime`, and the packaged calibrator
+    bundle digest whenever the closure reaches `dew._rime.facts`."""
     digest = hashlib.sha256()
     uses_rime = False
     for module in sorted(modules):
@@ -251,6 +257,8 @@ def _digest(modules: Collection[str], *, rust_digest: str | None = None) -> str:
     if uses_rime:
         resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
         digest.update(f"_rime\0{resolved}\0".encode())
+    if "dew._rime.facts" in modules:
+        digest.update(f"{_CALIBRATOR_RESOURCE}\0{_contents_at(_CALIBRATOR_RESOURCE)}\0".encode())
     return digest.hexdigest()
 
 
@@ -398,6 +406,16 @@ def states_its_code(values: Sequence[object]) -> bool:
                    for value in values for part in _held(value))
 
 
+@runtime_checkable
+class _Untraced(Protocol):
+    @classmethod
+    def _untraced(cls) -> Mapping[str, str]: ...
+
+
+def _untraced_names(value) -> frozenset[str]:
+    return frozenset(type(value)._untraced()) if isinstance(value, _Untraced) else frozenset()
+
+
 def _held(value) -> Sequence[object]:
     """`value` and every value it holds: a dataclass's fields', a plain class of Dew's attributes, a
     sequence's or a set's members, a mapping's values, each once however often it is held, so a graph that
@@ -412,7 +430,9 @@ def _held(value) -> Sequence[object]:
         seen.add(id(current))
         found.append(current)
         if dataclasses.is_dataclass(current) and not isinstance(current, type):
-            pending.extend(getattr(current, field.name) for field in dataclasses.fields(current))
+            skipped = _untraced_names(current)
+            pending.extend(getattr(current, field.name) for field in dataclasses.fields(current)
+                           if field.name not in skipped)
         elif isinstance(current, (tuple, list, frozenset, set)):
             pending.extend(current)
         elif isinstance(current, Mapping):
@@ -420,9 +440,12 @@ def _held(value) -> Sequence[object]:
         elif not isinstance(current, type) and stated_class(type(current)):
             # A plain class of Dew's holds its values as attributes (an objective's criterion, its model): in
             # its `__dict__`, and in the slots its classes declare where they do (a slotted class has none).
+            # Respect `Objective._untraced()` exclusions across nested objectives (row 18761).
+            skipped = _untraced_names(current)
             if type(current).__dictoffset__:
-                pending.extend(vars(current).values())
-            pending.extend(getattr(current, name) for name in _slots(type(current)) if hasattr(current, name))
+                pending.extend(val for name, val in vars(current).items() if name not in skipped)
+            pending.extend(getattr(current, name) for name in _slots(type(current))
+                           if name not in skipped and hasattr(current, name))
     return found
 
 

@@ -551,7 +551,7 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
     if isinstance(value, jcore.Jaxpr):
         digest, opaques = jaxpr_digest(value)
         held = ("object", "subkey", _SubKey(digest, opaques)) if opaques else ()
-        consts = tuple(_nested_const_key(const) for const in value.consts) if value.consts else ()
+        consts = tuple(_captured_const_key(const) for const in value.consts) if value.consts else ()
         return "jaxpr", digest, held, consts
     return _parameter_key_other(value, kind, set() if seen is None else seen)
 
@@ -725,10 +725,14 @@ class _Unshareable(Exception):
     """Raised internally by `body_key` when a body holds nested consts, cycles, or device arrays."""
 
 
-def _nested_const_key(const) -> Hashable:
-    if isinstance(const, jax.Array) and not isinstance(const, jax_core.Tracer):
+def _captured_const_key(const) -> Hashable:
+    """Exact in-process key for a closed Jaxpr's captured constant: live values (`Tracer`, `jax.Array`)
+    compare by object identity without reading device buffers; host values compare by shape, dtype, and
+    raw bytes (row 18801)."""
+    if isinstance(const, (jax_core.Tracer, jax.Array)):
         return "object", _named(type(const)), _Identity(const)
-    return parameter_key(const)
+    array = np.ascontiguousarray(np.asarray(const))
+    return "const", array.shape, array.dtype, array.tobytes()
 
 
 def _extended_dtype(dtype) -> Hashable | None:
@@ -878,7 +882,7 @@ def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_devic
             return "jaxpr", child.digest, _opaque_parameter("subkey", child, opaques), ()
         child = _in_process_digest(value)
         reference = _opaque_parameter("subkey", child, opaques)
-        consts = tuple(_nested_const_key(c) for c in value.consts) if value.consts else ()
+        consts = tuple(_captured_const_key(c) for c in value.consts) if value.consts else ()
         if consts and opaques is not None:
             consts = tuple(_collect_opaque(c, opaques) for c in consts)
         return "jaxpr", child.digest, reference, consts
@@ -1244,37 +1248,15 @@ def jaxpr_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = False) -> tuple[str, 
     return digest
 
 
-def _captured_consts(program: jcore.Jaxpr) -> list:
-    """The constants a program captures, then each nested program's, in its equations' order."""
-    found = list(program.consts)
-    for equation in program.eqns:
-        for inner in jcore.jaxprs_in_params(equation.params):
-            found.extend(_captured_consts(inner))
-    return found
-
-
-def _same_captured(constant, other) -> bool:
-    """Whether two closed programs' captured constants are one value: the same object, or host values of one
-    shape, dtype and bits. Live values (an enclosing trace's, a device array) compare by identity without
-    reading device buffers."""
-    if constant is other:
-        return True
-    if any(isinstance(each, (jax_core.Tracer, jax.Array)) for each in (constant, other)):
-        return False
-    constant, other = np.asarray(constant), np.asarray(other)
-    return (constant.shape == other.shape and constant.dtype == other.dtype
-            and np.ascontiguousarray(constant).tobytes() == np.ascontiguousarray(other).tobytes())
-
-
 def same_closed_program(first: jcore.Jaxpr, other: jcore.Jaxpr) -> bool:
-    """Whether two closed Jaxprs compute one program in this process: identical context-aware structure
-    (`jaxpr_digest(..., in_process=True)`) and matching captured constants (`_captured_consts`,
-    `_same_captured`)."""
+    """Whether two closed Jaxprs compute one program in this process: identical DAG-memoized in-process
+    structure (including nested captures via `_captured_const_key`) and matching root constants."""
     if jaxpr_digest(first, in_process=True) != jaxpr_digest(other, in_process=True):
         return False
-    mine, theirs = _captured_consts(first), _captured_consts(other)
-    return len(mine) == len(theirs) and all(
-        _same_captured(constant, held) for constant, held in zip(mine, theirs, strict=True))
+    if len(first.consts) != len(other.consts):
+        return False
+    return all(_captured_const_key(mine) == _captured_const_key(theirs)
+               for mine, theirs in zip(first.consts, other.consts, strict=True))
 
 
 def body_key(closed: jcore.Jaxpr, *, cached_only: bool = False) -> Hashable | None:

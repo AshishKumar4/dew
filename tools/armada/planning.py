@@ -774,7 +774,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     # (`session.shared_setups`), not where a cut first reads it.
     for name in every:
         ci.session.shared_setups(name)
-    recorded = ci.recorded_tests()
+    recorded = ci.recorded_plan()
     reading = ci.run_keys.Reading()
     heavy = ci.session.heavy_files()
     entries = []
@@ -862,36 +862,78 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     return ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
 
 
-def file_weights(files: list[str], timings: dict, python: str, recorded: Mapping[str, list[float]]
+def _measured_basis(timings: dict, python: str, name: str, cut: int,
+                    warm_totals: Mapping[str, float] | None) -> float | None:
+    """The recorded test-work sum on the same warm/cold basis as `name`'s prior measured `cut` rows:
+    None when `timings` marks those rows as already measured cold (or the file has no cold/warm gap),
+    else the file's recorded warm test sum."""
+    if not warm_totals or name not in warm_totals:
+        return None
+    cold_rows = timings.get("cold_rows")
+    if cold_rows:
+        prior = ({ci.row(python, name, f"{group}/{cut}") for group in range(1, cut + 1)}
+                 if cut > 1 else {ci.row(python, name, "")})
+        if prior.issubset(cold_rows):
+            return None
+    return warm_totals[name]
+
+
+def file_weights(files: list[str], timings: dict, python: str, recorded
                  ) -> tuple[dict[str, float | None], dict[str, "Imputed"]]:
     """Each of `files`' seconds under `python`, as the fleet measured it (`weights`), else as estimated
-    (`estimated`), None where neither; and those estimated, each named on stderr as an estimate with its cut
-    and how many of its groups were imputed, never taken for a measure."""
+    (`estimated`), floored at its recorded cold total plus any warm-measured setup where standing non-site
+    tests carry cold entries (`recorded.cold_floors`, `recorded.warm_totals`), None where neither; and those
+    estimated, each named on stderr as an estimate with its cut and how many of its groups were imputed, never
+    taken for a measure."""
     timed = ci.weights(files, timings, python)
     guessed = ci.estimated([name for name, seconds in timed.items() if seconds is None], timings, python,
-                           recorded)
+                           recorded.units)
     if guessed:
         print(f"plan: {python}: {len(guessed)} files weighed by estimate, no measure of theirs whole: "
               + json.dumps({name: [round(each.seconds), each.cut, each.imputed]
                             for name, each in sorted(guessed.items())}), file=sys.stderr)
-    return {**timed, **{name: each.seconds for name, each in guessed.items()}}, guessed
+    merged = {**timed, **{name: each.seconds for name, each in guessed.items()}}
+    if recorded.cold_floors:
+        floored: dict[str, float | None] = {}
+        for name, seconds in merged.items():
+            if seconds is not None and name in recorded.cold_floors:
+                if timed.get(name) is not None:
+                    measured = ci.measured_cut(timings, python, name)
+                    cut = measured[1] if measured is not None else 1
+                    basis = _measured_basis(timings, python, name, cut, recorded.warm_totals)
+                    extra = max(seconds - basis, 0.0) if basis is not None else 0.0
+                    floored[name] = max(seconds, recorded.cold_floors[name] + extra)
+                else:
+                    floored[name] = max(seconds, recorded.cold_floors[name])
+            else:
+                floored[name] = seconds
+        merged = floored
+    return merged, guessed
 
 
-def file_groups(timed: Mapping[str, float | None], held: float, recorded: Mapping[str, list[float]],
-                timings: dict, python: str,
-                guessed: Mapping[str, "Imputed"]) -> dict[str, list[tuple[str, float]]]:
+def file_groups(timed: Mapping[str, float | None], held: float, recorded,
+                timings: dict, python: str, guessed: Mapping[str, "Imputed"]
+                ) -> dict[str, list[tuple[str, float]]]:
     """Each file of `timed` heavier than `held` seconds by the groups it is cut into (`cuts.weighed`), each
     a row of its own: its group's name (`G/N`, none where one group holds it) and weight, from the cut its
-    rows measured, else the cut its estimate imputed the rest of (`guessed`, `estimated`), which it keeps
-    where its groups still fit, so the groups that ran keep their rows. A file one group holds runs whole,
-    alone, under its own row, and is not here."""
+    rows measured (deriving setup on the warm basis when prior rows ran warm before adding cold test
+    weights), else the cut its estimate imputed the rest of (`guessed`, `estimated`), which it keeps where
+    its groups still fit, so the groups that ran keep their rows. A file one group holds runs whole, alone,
+    under its own row, and is not here."""
     groups = {}
     for name, seconds in timed.items():
         if seconds is not None and seconds > held:
             measured = ci.measured_cut(timings, python, name)
+            basis = (_measured_basis(timings, python, name, measured[1], recorded.warm_totals)
+                     if measured is not None and measured[1] > 1 else None)
             if measured is None and (guess := guessed.get(name)) is not None and guess.cut is not None:
                 measured = (guess.seconds, guess.cut)
-            cut = ci.cuts.weighed(ci.session, recorded.get(name, []), seconds, held, measured)
+            elif measured is not None and measured[1] == 1:
+                measured = None
+            if measured is not None and basis is None and name in recorded.cold_floors:
+                measured = (max(measured[0], recorded.cold_floors[name]), measured[1])
+            cut = ci.cuts.weighed(ci.session, recorded.units.get(name, []), seconds, held, measured,
+                                  measured_tests=basis)
             groups[name] = [(f"{group}/{len(cut)}" if len(cut) > 1 else "", weight)
                             for group, weight in enumerate(cut, start=1)]
     return groups

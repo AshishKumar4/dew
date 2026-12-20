@@ -935,27 +935,34 @@ jobs:
           if [ -n "$INPUT_BASE" ]; then
             git merge-base --is-ancestor "$INPUT_BASE" HEAD
           fi
-      # Checkout and run the single Platform-owned capability parser from the trusted workflow ref BEFORE
-      # any candidate code (such as `tools/armada/install.sh`) executes (row 17995).
+      # Checkout the Platform-owned capability parser and shard runner from the trusted workflow ref
+      # BEFORE any candidate code executes so pre-cutover candidate SHAs use the workflow's own runner.
       - uses: actions/checkout@v4
-        if: needs.shards-plan.outputs.rust_artifact == 'true'
         with:
           path: .gha-workflow-tools
           fetch-depth: 1
-          sparse-checkout: tools/armada/capabilities.py
+          sparse-checkout: |
+            tools/armada/capabilities.py
+            tools/armada/shard_task.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - id: rust-cap
-        name: Resolve pinned Rust handoff capability
-        if: needs.shards-plan.outputs.rust_artifact == 'true'
+        name: Stage workflow tools and resolve pinned Rust handoff capability
         env:
           INPUT_SHA: ${{ inputs.sha }}
+          RUST_ARTIFACT: ${{ needs.shards-plan.outputs.rust_artifact }}
         shell: bash
         run: |
           set -euo pipefail
-          ready=$(python3 -I -S .gha-workflow-tools/tools/armada/capabilities.py gang-rust-ready "$PWD" "$INPUT_SHA")
+          wtools="$RUNNER_TEMP/workflow-tools"
+          rm -rf "$wtools"
+          mkdir -p "$wtools"
+          cp .gha-workflow-tools/tools/armada/capabilities.py .gha-workflow-tools/tools/armada/shard_task.py "$wtools/"
           rm -rf .gha-workflow-tools
-          echo "direct_ready=$ready" >> "$GITHUB_OUTPUT"
+          if [ "$RUST_ARTIFACT" = "true" ]; then
+            ready=$(python3 -I -S "$wtools/capabilities.py" gang-rust-ready "$PWD" "$INPUT_SHA")
+            echo "direct_ready=$ready" >> "$GITHUB_OUTPUT"
+          fi
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
@@ -1020,19 +1027,16 @@ jobs:
         run: |
           set -uo pipefail
           python3 - <<'PY'
-          import base64, concurrent.futures, gzip, hashlib, io, json, os, shutil, subprocess, sys, tarfile
-          import threading
-          import time
+          import base64, gzip, json, os, sys
           from pathlib import Path
-
-          MAX_TASK_ARTIFACT_BYTES = 10 * 1024 * 1024
-          MAX_SHARD_ARTIFACT_BYTES = 50 * 1024 * 1024
-          MAX_TASK_ARTIFACT_FILES = 256
-          MAX_SHARD_ARTIFACT_FILES = 2048
 
           base_repo = Path.cwd().resolve()
           input_sha = os.environ["INPUT_SHA"]
+          runner_tmp = Path(os.environ["RUNNER_TEMP"])
+          wtools = runner_tmp / "workflow-tools"
           sys.path.insert(0, str(base_repo / "tools" / "armada"))
+          if (wtools / "shard_task.py").is_file():
+            sys.path.insert(0, str(wtools))
           import shard_task
           try:
             import host as armada_host
@@ -1044,20 +1048,10 @@ jobs:
           sid = int(os.environ["SHARD_ID"])
           mainline = str(payload.get("mainline") or "")
           shard = next(s for s in payload["shards"] if int(s["id"]) == sid)
-          runner_tmp = Path(os.environ["RUNNER_TEMP"])
-          out_dir = runner_tmp / "shard-out"
-          out_dir.mkdir(parents=True, exist_ok=True)
-          art_tar_path = out_dir / f"shard-{sid}-artifacts.tar.gz"
-          tasks_out = {}
-
-          venv_links = {p.name: p.resolve(strict=True) for p in base_repo.glob(".venv*")}
-          fetched_src = base_repo / "tests" / "fixtures" / "fetched"
-          base_src_caches = sorted((base_repo / "src").rglob("__pycache__")) if (base_repo / "src").is_dir() else []
           rust_handoff_so = None
           rust_direct_ready = False
           if os.environ.get("RUST_ARTIFACT") == "true":
-            handoff_dir = runner_tmp / "rust-handoff"
-            handoff_so = handoff_dir / "_rime.abi3.so"
+            handoff_so = runner_tmp / "rust-handoff" / "_rime.abi3.so"
             if not (handoff_so.is_file() and handoff_so.stat().st_size > 0):
               raise SystemExit(f"shards-run: missing verified Rust handoff artifact at {handoff_so}")
             for var in ("DEW_RUST_PREBUILT", "DEW_RUST_KEPT", "DEW_RUST_HOME", "CARGO_TARGET_DIR"):
@@ -1068,201 +1062,20 @@ jobs:
             if raw_ready not in ("true", "false"):
               raise SystemExit(f"shards-run: missing resolved RUST_DIRECT_READY capability ({raw_ready!r})")
             rust_direct_ready = raw_ready == "true"
-          shard_artifact_bytes = 0
-          shard_artifact_files = 0
-          archived_any = False
 
-          # DEW_SHARD_WORKERS tasks at once, each in its own worktree; Git's worktree list written one task at a time.
-          worktrees = threading.Lock()
-
-          def ran(task):
-            idx = int(task["idx"])
-            task_root = runner_tmp / f"task-{idx}"
-            task_tmp = task_root / "tmp"
-            task_art = task_root / "artifacts"
-            task_tree = task_root / "dew"
-            task_tmp.mkdir(parents=True, exist_ok=True)
-            task_art.mkdir(parents=True, exist_ok=True)
-            out_file = task_root / "verdict.json"
-            env = {
-              **os.environ,
-              "JAX_PLATFORMS": "cpu",
-              "PYTHONFAULTHANDLER": "1",
-              "DEW_TEST_CACHE": "off",
-              "DEW_MAINLINE": task.get("main") or mainline,
-              "TMPDIR": str(task_tmp),
-              "ARMADA_ARTIFACTS": str(task_art),
-              **({"DEW_RUST_READY": "1"} if rust_direct_ready else {}),
-            }
-            cmd = [
-              "python3",
-              "tools/armada/ci.py",
-              "task",
-              f"--python={task['python']}",
-              f"--tests={task['tests']}",
-              f"--split={task.get('split') or ''}",
-              f"--out={out_file}",
-              "--cache=off",
-              f"--census={task.get('census') or ''}",
-              f"--main={task.get('main') or mainline}",
-            ]
-            t0 = time.monotonic()
-            timed_out = False
-            cpu_seconds = None
-            try:
-              # Isolate each task in its own fresh detached worktree of INPUT_SHA so tracked, untracked,
-              # or sibling writes from an earlier task can never leak into a later task in the same shard.
-              with worktrees:
-                subprocess.run(
-                  ["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", str(task_tree), input_sha],
-                  check=True,
-                )
-              for name, target in venv_links.items():
-                link_path = task_tree / name
-                if not os.path.lexists(link_path):
-                  os.symlink(target, link_path)
-              if fetched_src.exists():
-                fetched_dst = task_tree / "tests" / "fixtures" / "fetched"
-                fetched_dst.parent.mkdir(parents=True, exist_ok=True)
-                if not os.path.lexists(fetched_dst):
-                  os.symlink(fetched_src, fetched_dst)
-              # Copy checked-hash src/__pycache__ produced by tools/armada/install.sh so each isolated
-              # worktree reuses precompiled Dew bytecode without sharing writable directories across tasks.
-              for cache_dir in base_src_caches:
-                if cache_dir.is_dir():
-                  rel_cache = cache_dir.relative_to(base_repo)
-                  shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
-              if rust_direct_ready and rust_handoff_so is not None:
-                (task_tree / "src").mkdir(parents=True, exist_ok=True)
-                shutil.copy2(rust_handoff_so, task_tree / "src" / "_rime.abi3.so")
-              # The task in a session of its own, killed whole past its 1200 s, and reaped (wait4) for its CPU,
-              # user and system, its descendants' it waited for among them, whatever holds its output open
-              # (tools/armada/shard_task.py): every task states what it spent, as a fleet task does.
-              rc, output, timed_out, cpu_seconds = shard_task.ran(cmd, cwd=str(task_tree), env=env, seconds=1200)
-            finally:
-              with worktrees:
-                subprocess.run(
-                  ["git", "-C", str(base_repo), "worktree", "remove", "--force", str(task_tree)],
-                  check=False,
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-                )
-                shutil.rmtree(task_tree, ignore_errors=True)
-                subprocess.run(
-                  ["git", "-C", str(base_repo), "worktree", "prune"],
-                  check=False,
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-                )
-            return out_file, task_art, rc, output, round(time.monotonic() - t0, 2), timed_out, cpu_seconds
-
-          with concurrent.futures.ThreadPoolExecutor(int(os.environ["DEW_SHARD_WORKERS"])) as pool:
-            results = list(pool.map(ran, shard["tasks"]))
-
-          with tarfile.open(art_tar_path, "w:gz") as art_tar:
-            for task, ran_task in zip(shard["tasks"], results):
-              out_file, task_art, rc, output, elapsed, timed_out, cpu_seconds = ran_task
-              idx = int(task["idx"])
-              tail = "\n".join(output.splitlines()[-120:])
-              rows_obj = None
-              if out_file.is_file():
-                try:
-                  rows_obj = json.loads(out_file.read_text())
-                except ValueError:
-                  rows_obj = None
-              # Transfer only regular artifact files that fit within bounded byte and entry-count caps;
-              # scan incrementally via os.scandir so huge directory trees never exhaust memory, and never
-              # report unuploaded files as kept evidence.
-              pending_files = []
-              task_bytes = 0
-              artifact_ok = True
-              file_limit = min(MAX_TASK_ARTIFACT_FILES, MAX_SHARD_ARTIFACT_FILES - shard_artifact_files)
-              entry_limit = max(0, MAX_TASK_ARTIFACT_FILES * 2)
-              scanned_entries = 0
-              stack = [task_art]
-              while stack and artifact_ok:
-                cur_dir = stack.pop()
-                try:
-                  with os.scandir(cur_dir) as it:
-                    for entry in it:
-                      scanned_entries += 1
-                      if scanned_entries > entry_limit:
-                        artifact_ok = False
-                        break
-                      if entry.is_symlink():
-                        artifact_ok = False
-                        break
-                      if entry.is_dir(follow_symlinks=False):
-                        stack.append(Path(entry.path))
-                        continue
-                      if not entry.is_file(follow_symlinks=False):
-                        continue
-                      if len(pending_files) >= file_limit:
-                        artifact_ok = False
-                        break
-                      path = Path(entry.path)
-                      rel = path.relative_to(task_art).as_posix()
-                      if not rel or rel.startswith("/") or ".." in Path(rel).parts:
-                        artifact_ok = False
-                        break
-                      remaining = min(
-                        MAX_TASK_ARTIFACT_BYTES - task_bytes,
-                        MAX_SHARD_ARTIFACT_BYTES - shard_artifact_bytes - task_bytes,
-                      )
-                      try:
-                        st_size = entry.stat(follow_symlinks=False).st_size
-                      except OSError:
-                        artifact_ok = False
-                        break
-                      if st_size > remaining:
-                        artifact_ok = False
-                        break
-                      try:
-                        with path.open("rb") as fh:
-                          raw = fh.read(remaining + 1)
-                      except OSError:
-                        artifact_ok = False
-                        break
-                      if len(raw) > remaining:
-                        artifact_ok = False
-                        break
-                      task_bytes += len(raw)
-                      pending_files.append((rel, raw))
-                except OSError:
-                  artifact_ok = False
-                  break
-              artifact_files = {}
-              if artifact_ok and pending_files:
-                pending_files.sort(key=lambda item: item[0])
-                for rel, raw in pending_files:
-                  info = tarfile.TarInfo(name=f"task-{idx}/{rel}")
-                  info.size = len(raw)
-                  info.mode = 0o644
-                  art_tar.addfile(info, io.BytesIO(raw))
-                  artifact_files[rel] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
-                shard_artifact_bytes += task_bytes
-                shard_artifact_files += len(pending_files)
-                archived_any = True
-              print(f"=== shard {sid} idx={idx} {task['name']} exit={rc} ({elapsed:.1f} s)", flush=True)
-              if rc != 0 and tail:
-                print(tail, flush=True)
-              tasks_out[str(idx)] = {
-                "exit": rc,
-                "seconds": elapsed,
-                "tail": tail,
-                "cpu_class": cpu_class,
-                "rows": rows_obj,
-                "artifacts": sorted(artifact_files),
-                "artifact_files": artifact_files,
-                "artifacts_complete": artifact_ok,
-                "timed_out": timed_out,
-                "oom_killed": rc in (137, -9),
-                "cpu_seconds": cpu_seconds,
-              }
-
-          if not archived_any:
-            art_tar_path.unlink(missing_ok=True)
-          (out_dir / f"shard-{sid}.json").write_text(json.dumps(tasks_out, indent=1) + "\n")
+          shard_task.run_shard(
+            base_repo=base_repo,
+            input_sha=input_sha,
+            shard_id=sid,
+            tasks=shard["tasks"],
+            mainline=mainline,
+            runner_tmp=runner_tmp,
+            workers=int(os.environ["DEW_SHARD_WORKERS"]),
+            cpu_class=cpu_class,
+            base_env=os.environ,
+            rust_handoff_so=rust_handoff_so,
+            rust_direct_ready=rust_direct_ready,
+          )
           PY
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1316,8 +1129,8 @@ jobs:
               if bundle.is_file() and not bundle.is_symlink():
                 shutil.copy2(bundle, out_dir / bundle.name)
 
-          missing = [i for i in expected if str(i) not in tasks]
-          failed = [i for i in expected if str(i) in tasks and tasks[str(i)].get("exit") != 0]
+          missing = [i for i in expected if str(i) not in tasks or tasks[str(i)].get("lost")]
+          failed = [i for i in expected if str(i) in tasks and not tasks[str(i)].get("lost") and tasks[str(i)].get("exit") != 0]
           if download_outcome != "success" or not expected or missing:
             conclusion = "infra"
           elif failed:

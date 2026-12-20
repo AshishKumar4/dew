@@ -320,15 +320,19 @@ class ModelInputs:
 
     def slice_tokens(self, start: int | None = None, stop: int | None = None) -> ModelInputs:
         """Slice the tokens and token fields to slots `start:stop`; media features keep their indices."""
-        selection = slice(start, stop)
+        from dew.nn.scatter import slice_sequence
+
         # A field may be a tree of arrays, each sliced alike; `coordinates` slices its token-aligned ones
         # (`Coordinates.along_tokens`).
+        def cut(leaf):
+            return slice_sequence(leaf, start, stop) if isinstance(leaf, jax.Array) else leaf[:, start:stop]
+
         def sliced(value):
             if isinstance(value, Coordinates):
-                return value.along_tokens(lambda leaf: leaf[:, selection], prefix=start in (None, 0))
-            return jax.tree.map(lambda leaf: leaf[:, selection], value)
+                return value.along_tokens(cut, prefix=start in (None, 0))
+            return jax.tree.map(cut, value)
 
-        return replace(self, tokens=self.tokens[:, selection],
+        return replace(self, tokens=cut(self.tokens),
                        token_fields={name: sliced(value) for name, value in self.token_fields.items()})
 
     def align_left(self, left_padding: jax.Array) -> ModelInputs:

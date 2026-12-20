@@ -880,10 +880,10 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
         placement, replicated = batch_shardings(mesh, batch), NamedSharding(mesh, P())
         candidate = candidate_for(stepping, state, batch, schedule, placement, replicated, split, narrow,
                                   mesh=mesh, platforms=('cuda',))
-        # The plan's sizing of its largest layer over the variables as the target's mesh places them, as a
-        # run's search sizes it over its placed ones (`StepCompiler`'s `gathered`).
+        # The plan's sizing of its largest layer over the variables as the target's mesh places them, using
+        # the candidate's canonical per-leaf narrow copy dtypes (`candidate.copies`, row 18762).
         variables = candidate.prepared.variables
-        gathered = layer_gathers(objective, variables, mesh.size)
+        gathered = layer_gathers(objective, variables, mesh.size, copies=candidate.copies)
         options = (compiler_options() or None if xla_defaults
                    else step_options(objective, candidate.micro, variables, mesh, gathered))
         return candidate.lowered, unlimited(options)

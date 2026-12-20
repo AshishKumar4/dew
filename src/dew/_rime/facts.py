@@ -7,15 +7,16 @@ without loading JAX or NumPy. All pricing math executes natively in Rust.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 import gzip
-import importlib.resources
 import itertools
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
 
 import _rime
 
@@ -198,7 +199,7 @@ def _device_kind_of(target: TargetLike | str) -> str:
 @functools.cache
 def default_calibrator() -> ResidualCalibrator:
     """Pre-calibrated Layer 2 GBDT `ResidualCalibrator` shipped with Dew."""
-    raw = importlib.resources.files("dew._rime").joinpath("residual_calibrator.json.gz").read_bytes()
+    raw = Path(__file__).with_name("residual_calibrator.json.gz").read_bytes()
     return ResidualCalibrator.from_dict(json.loads(gzip.decompress(raw)))
 
 
@@ -285,6 +286,26 @@ def calibrated_seconds(
     if features is None:
         return physics_seconds
     return cal.predict(physics_seconds, sku=sku, family=family, features=features).mu_seconds
+
+
+class NativeQuote(NamedTuple):
+    """Single canonical analytical quote and residual feature inputs for a sequence of emitted native
+    launches on a GPU target."""
+
+    seconds: float
+    launches: tuple[LaunchFeatureDict, ...]
+    per_kernel: tuple[tuple[str, float], ...]
+
+    def by_kernel(self) -> dict[str, float]:
+        """Analytical seconds summed by kernel name."""
+        grouped: dict[str, float] = collections.defaultdict(float)
+        for name, seconds in self.per_kernel:
+            grouped[name] += seconds
+        return dict(grouped)
+
+    def calibrated(self, target: TargetLike, family: str) -> float:
+        """Calibrated whole-product seconds on `target` for `family`."""
+        return calibrated_seconds(target, family, self.launches, self.seconds)
 
 
 @functools.cache

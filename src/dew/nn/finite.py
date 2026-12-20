@@ -33,9 +33,17 @@ def leaf_finite(leaf: jax.Array) -> jax.Array:
 
 
 def all_finite(tree) -> jax.Array:
-    """Whether every floating leaf of `tree` is finite throughout, within a traced program."""
+    """Whether every floating leaf of `tree` is finite throughout, within a traced program.
+
+    Reduces scalar predicates in a balanced binary tree instead of a flat `jnp.stack`, avoiding
+    multi-thousand-operand `concatenate` fusions during XLA GPU compilation of large parameter trees."""
     flags = [leaf_finite(leaf) for leaf in jax.tree.leaves(tree) if _inexact(leaf)]
-    return jnp.logical_and.reduce(jnp.stack(flags)) if flags else jnp.asarray(a=True)
+    if not flags:
+        return jnp.asarray(a=True)
+    while len(flags) > 1:
+        flags = [jnp.logical_and(flags[i], flags[i + 1]) if i + 1 < len(flags) else flags[i]
+                 for i in range(0, len(flags), 2)]
+    return flags[0]
 
 
 def zeroed_unless(ok: jax.Array, tree):

@@ -67,7 +67,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [17804]
 - Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17809]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]

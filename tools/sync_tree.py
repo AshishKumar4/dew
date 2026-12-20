@@ -33,14 +33,31 @@ def removed(path: str) -> None:
         os.unlink(path)
 
 
-def synced(source: str, kept: str, excepted: frozenset[str] = frozenset()) -> None:
+def synced(
+    source: str,
+    kept: str,
+    excepted: frozenset[str] = frozenset(),
+    *,
+    excluded_dirs: frozenset[str] = frozenset(),
+    excluded_suffixes: tuple[str, ...] = (),
+) -> None:
     """`kept` made to hold what `source` does (the module's docstring), `excepted` names at its top left
-    alone."""
+    alone and `excluded_dirs`/`excluded_suffixes` omitted at every depth."""
     if os.path.lexists(kept) and (os.path.islink(kept) or not os.path.isdir(kept)):
         removed(kept)
     os.makedirs(kept, exist_ok=True)
     writable(kept)
-    names = {name for name in os.listdir(source) if name not in excepted}
+    names = set()
+    for name in os.listdir(source):
+        if name in excepted:
+            continue
+        here = os.path.join(source, name)
+        if not os.path.islink(here) and os.path.isdir(here):
+            if name in excluded_dirs:
+                continue
+        elif excluded_suffixes and name.endswith(excluded_suffixes):
+            continue
+        names.add(name)
     for name in os.listdir(kept):
         if name not in names and name not in excepted:
             removed(os.path.join(kept, name))
@@ -53,7 +70,7 @@ def synced(source: str, kept: str, excepted: frozenset[str] = frozenset()) -> No
                     removed(there)
                 os.symlink(link, there)
         elif os.path.isdir(here):
-            synced(here, there)
+            synced(here, there, excluded_dirs=excluded_dirs, excluded_suffixes=excluded_suffixes)
         else:
             if os.path.lexists(there) and (os.path.islink(there) or not os.path.isfile(there)):
                 removed(there)
@@ -71,5 +88,13 @@ if __name__ == "__main__":
     parser.add_argument("source")
     parser.add_argument("kept")
     parser.add_argument("--except", dest="excepted", action="append", default=[])
+    parser.add_argument("--exclude-dir", dest="excluded_dirs", action="append", default=[])
+    parser.add_argument("--exclude-suffix", dest="excluded_suffixes", action="append", default=[])
     arguments = parser.parse_args()
-    synced(arguments.source, arguments.kept, frozenset(arguments.excepted))
+    synced(
+        arguments.source,
+        arguments.kept,
+        frozenset(arguments.excepted),
+        excluded_dirs=frozenset(arguments.excluded_dirs),
+        excluded_suffixes=tuple(arguments.excluded_suffixes),
+    )

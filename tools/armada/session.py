@@ -77,9 +77,19 @@ def cost(held: Entry) -> float:
 
 def costs(path: Path) -> dict[str, float]:
     """The durations record at `path` (`DURATIONS`, or a GPU tier's own), each test's cost (`cost`)."""
-    if not path.is_file():
-        return {}
-    return {node: cost(held) for node, held in json.loads(path.read_text()).items()}
+    return {node: cost(held) for node, held in entries(path).items()}
+
+
+def costs_and_warm(path: Path) -> tuple[dict[str, float], dict[str, float], frozenset[str]]:
+    """The durations record at `path` (`DURATIONS`, or a GPU tier's own): each test's cost (`cost`), its
+    recorded warm seconds (`warm_cold`), and the node ids whose entry carries a recorded cold time."""
+    raw = entries(path)
+    warm = {node: warm_cold(held)[0] for node, held in raw.items()}
+    return (
+        {node: cost(held) for node, held in raw.items()},
+        warm,
+        frozenset(node for node, held in raw.items() if warm_cold(held)[1] is not None),
+    )
 DEADLINE = 1680.0
 """Seconds a task's tests run before they are interrupted and the files they hold are red: below armada's own
 task timeout (.armada.json's), so the verdict is written."""

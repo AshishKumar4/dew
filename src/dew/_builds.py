@@ -7,8 +7,11 @@ import Dew from, and `dew._devices` asks it at `import dew`.
 
 import contextlib
 import functools
+import logging
 import os
 import re
+
+_log = logging.getLogger(__name__)
 
 CUDA_BUILDS = (("cuda13", 580, (7, 5), 13000), ("cuda12", 525, (5, 2), 12000))
 """JAX's CUDA builds, newest first, each with the least NVIDIA driver major,
@@ -104,9 +107,12 @@ def dew_cache_dir() -> str:
     )
 
 
-INSTALLED = ("jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt")
-"""The distributions whose code lowers and compiles Dew's kernels: JAX, jaxlib and the CUDA plugins Dew's
-extras install (pyproject.toml's `cuda12` and `cuda13`)."""
+INSTALLED = (
+    "jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt",
+    "libtpu", "libtpu-nightly",
+)
+"""The distributions whose code lowers and compiles Dew's kernels: JAX, jaxlib, the CUDA plugins, and
+libtpu (pyproject.toml's `cuda12`, `cuda13`, and `tpu` extras)."""
 
 
 @functools.cache
@@ -155,3 +161,223 @@ def _sized(distribution, file) -> bool:
         return os.stat(distribution.locate_file(file)).st_size == file.size
     except OSError:
         return False
+
+
+_FILE_DIGESTS: dict[tuple[int, int, int, int], str] = {}
+
+
+def _digest_handle(handle) -> str:
+    """SHA-256 hex digest of an open binary file `handle`, bound to its `(dev, ino, size, mtime_ns)`."""
+    import hashlib
+
+    st = os.fstat(handle.fileno())
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if (cached := _FILE_DIGESTS.get(key)) is not None:
+        return cached
+    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    _FILE_DIGESTS[key] = digest
+    return digest
+
+
+def file_digest(path: str | os.PathLike[str]) -> str:
+    """SHA-256 hex digest of `path`, bound atomically to the opened file's `(dev, ino, size, mtime_ns)`."""
+    with open(path, "rb") as handle:
+        return _digest_handle(handle)
+
+
+def _tpu_plugin_loaded() -> bool:
+    """Whether JAX has already loaded a TPU PJRT plugin in this process."""
+    import importlib
+    import importlib.util
+
+    if importlib.util.find_spec("jaxlib.xla_client") is None:
+        return False
+    xla_client = importlib.import_module("jaxlib.xla_client")
+    checker = vars(xla_client).get("pjrt_plugin_loaded")
+    return bool(callable(checker) and checker("tpu"))
+
+
+def _tpu_registered_build_and_version() -> tuple[str | None, str | None]:
+    """Registered plugin build (`xla_bridge.plugin_build` / `_backend_factories['tpu'].build`) and
+    `platform_version` of JAX's `'tpu'` backend, without initializing a new backend."""
+    import importlib
+    import importlib.util
+
+    if importlib.util.find_spec("jax._src.xla_bridge") is None:
+        return None, None
+    xla_bridge = importlib.import_module("jax._src.xla_bridge")
+    backends = vars(xla_bridge).get("_backends")
+    client = backends.get("tpu") if isinstance(backends, dict) else None
+    version = str(client.platform_version) if client is not None and client.platform_version else None
+    build: str | None = None
+    plugin_build = vars(xla_bridge).get("plugin_build")
+    if client is not None and callable(plugin_build):
+        raw = plugin_build(client)
+        if raw:
+            build = str(raw)
+    if build is None:
+        factories = vars(xla_bridge).get("_backend_factories")
+        registration = factories.get("tpu") if isinstance(factories, dict) else None
+        if registration is not None and registration.build:
+            build = str(registration.build)
+    return build, version
+
+
+def _elf_note_build_id(note_payload: bytes) -> str | None:
+    """Extract the GNU build-id hex digest (`NT_GNU_BUILD_ID`) from a raw ELF `PT_NOTE` payload."""
+    import struct
+
+    offset = 0
+    size = len(note_payload)
+    while offset + 12 <= size:
+        namesz, descsz, note_type = struct.unpack_from("<III", note_payload, offset)
+        offset += 12
+        name_end = offset + namesz
+        desc_start = offset + ((namesz + 3) & ~3)
+        desc_end = desc_start + descsz
+        if desc_end > size:
+            break
+        if note_type == 3 and note_payload[offset:name_end].rstrip(b"\x00") == b"GNU" and descsz > 0:
+            return note_payload[desc_start:desc_end].hex()
+        offset = desc_start + ((descsz + 3) & ~3)
+    return None
+
+
+def _elf_build_id_for_address(address: int) -> str | None:
+    """In-memory ELF GNU build-id of the shared object owning `address`, via `dladdr` + `dl_iterate_phdr`."""
+    import ctypes
+    import sys
+
+    if sys.platform != "linux" or ctypes.sizeof(ctypes.c_void_p) != 8 or not address:
+        return None
+
+    class _DlInfo(ctypes.Structure):
+        _fields_ = (
+            ("dli_fname", ctypes.c_char_p),
+            ("dli_fbase", ctypes.c_void_p),
+            ("dli_sname", ctypes.c_char_p),
+            ("dli_saddr", ctypes.c_void_p),
+        )
+
+    class _Elf64Phdr(ctypes.Structure):
+        _fields_ = (
+            ("p_type", ctypes.c_uint32),
+            ("p_flags", ctypes.c_uint32),
+            ("p_offset", ctypes.c_uint64),
+            ("p_vaddr", ctypes.c_uint64),
+            ("p_paddr", ctypes.c_uint64),
+            ("p_filesz", ctypes.c_uint64),
+            ("p_memsz", ctypes.c_uint64),
+            ("p_align", ctypes.c_uint64),
+        )
+
+    class _DlPhdrInfo(ctypes.Structure):
+        _fields_ = (
+            ("dlpi_addr", ctypes.c_uint64),
+            ("dlpi_name", ctypes.c_char_p),
+            ("dlpi_phdr", ctypes.POINTER(_Elf64Phdr)),
+            ("dlpi_phnum", ctypes.c_uint16),
+        )
+
+    libc = ctypes.CDLL(None)
+    dladdr = libc.dladdr
+    dladdr.argtypes = (ctypes.c_void_p, ctypes.POINTER(_DlInfo))
+    dladdr.restype = ctypes.c_int
+    symbol_info = _DlInfo()
+    if not dladdr(ctypes.c_void_p(address), ctypes.byref(symbol_info)) or not symbol_info.dli_fbase:
+        return None
+    base = int(symbol_info.dli_fbase)
+    found: list[str] = []
+    callback_type = ctypes.CFUNCTYPE(
+        ctypes.c_int, ctypes.POINTER(_DlPhdrInfo), ctypes.c_size_t, ctypes.c_void_p,
+    )
+
+    def _visit(phdr_info_ptr, _size: int, _context: int) -> int:
+        phdr_info = phdr_info_ptr.contents
+        if phdr_info.dlpi_addr != base:
+            return 0
+        for header_index in range(phdr_info.dlpi_phnum):
+            phdr = phdr_info.dlpi_phdr[header_index]
+            if phdr.p_type == 4 and phdr.p_filesz > 0:
+                build_id = _elf_note_build_id(ctypes.string_at(base + phdr.p_vaddr, phdr.p_filesz))
+                if build_id is not None:
+                    found.append(build_id)
+                    return 1
+        return 1
+
+    dl_iterate_phdr = libc.dl_iterate_phdr
+    dl_iterate_phdr.argtypes = (callback_type, ctypes.c_void_p)
+    dl_iterate_phdr.restype = ctypes.c_int
+    dl_iterate_phdr(callback_type(_visit), None)
+    return found[0] if found else None
+
+
+def _loaded_tpu_elf_build_id() -> str | None:
+    """ELF build-id of the shared library backing JAX's registered `'tpu'` PJRT C API capsule."""
+    import ctypes
+    import importlib
+    import importlib.util
+
+    c_api: object | None = None
+    if importlib.util.find_spec("jaxlib._jax") is not None:
+        jax_ext = importlib.import_module("jaxlib._jax")
+        getter = vars(jax_ext).get("get_pjrt_plugin")
+        if callable(getter):
+            try:
+                c_api = getter("tpu")
+            except RuntimeError as exc:
+                _log.debug("cannot fetch loaded TPU PJRT capsule: %s", exc)
+    if c_api is None and importlib.util.find_spec("jax._src.xla_bridge") is not None:
+        xla_bridge = importlib.import_module("jax._src.xla_bridge")
+        factories = vars(xla_bridge).get("_backend_factories")
+        registration = factories.get("tpu") if isinstance(factories, dict) else None
+        if registration is not None:
+            c_api = registration.c_api
+    if c_api is None:
+        return None
+    get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+    get_ptr.argtypes = (ctypes.py_object, ctypes.c_char_p)
+    get_ptr.restype = ctypes.c_void_p
+    try:
+        ptr = get_ptr(c_api, b"pjrt_c_api")
+    except (ValueError, TypeError) as exc:
+        _log.debug("cannot unwrap TPU PJRT capsule: %s", exc)
+        return None
+    return _elf_build_id_for_address(int(ptr)) if ptr else None
+
+
+def tpu_compiler_identity() -> str | None:
+    """Identity of the TPU compiler library: when JAX has loaded its registered `'tpu'` PJRT plugin,
+    combine the fork's registered `plugin_build` and the in-memory ELF build-id of the `'tpu'` PJRT C API
+    binary alongside `platform_version` (never sealing display `platform_version` alone, never reopening
+    `TPU_LIBRARY_PATH`, and never scanning other PJRT providers); before TPU load, hash the configured
+    `TPU_LIBRARY_PATH` or `libtpu` package library. Returns `None` when unsealable."""
+    import importlib
+    import importlib.util
+
+    if _tpu_plugin_loaded():
+        build, version = _tpu_registered_build_and_version()
+        elf_id = _loaded_tpu_elf_build_id()
+        if not build and not elf_id:
+            return None
+        parts = [part for part in (
+            f"build={build}" if build else None,
+            f"elf={elf_id}" if elf_id else None,
+            f"ver={version}" if version else None,
+        ) if part is not None]
+        return f"tpu-loaded:{'|'.join(parts)}"
+    lib_path = os.environ.get("TPU_LIBRARY_PATH")
+    if not lib_path and importlib.util.find_spec("libtpu") is not None:
+        mod = importlib.import_module("libtpu")
+        getter = vars(mod).get("get_library_path")
+        if callable(getter):
+            lib_path = str(getter())
+        elif mod.__file__:
+            lib_path = os.path.join(os.path.dirname(mod.__file__), "libtpu.so")
+    if not lib_path:
+        return None
+    try:
+        return f"libtpu:{file_digest(lib_path)}"
+    except OSError as exc:
+        _log.debug("cannot seal configured TPU plugin %s: %s", lib_path, exc)
+        return None

@@ -356,6 +356,88 @@ def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(
     assert cut({}) == [("1/2", 60.0), ("2/2", 60.0)]
     assert [weight for _, weight in cut({"3.12:tests/test_heavy.py": 480.0})] == [80.0] * 6
 
+    # Recorded cold durations floor warm fleet measures so a file that ran warm within the target is still
+    # split and weighed for cold runs (both whole-file and warm-cut timings), light cold files do not
+    # over-pack together, and a sharded check-1 site's cold entry never inflates its file's own row.
+    written(tmp_path, {
+        "test_light_cold_a.py": "def test_a():\n    pass\n",
+        "test_light_cold_b.py": "def test_b():\n    pass\n",
+        "test_site_only.py": SITE,
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        **{f"tests/test_heavy.py::test_{index}": [5.0, 30.0, 0] for index in range(12)},
+        "tests/test_light_cold_a.py::test_a": [20.0, 80.0, 0],
+        "tests/test_light_cold_b.py::test_b": [20.0, 80.0, 0],
+        "tests/test_site_only.py::test_light": [1.0, None, 0],
+        "tests/test_site_only.py::test_site": [10.0, 400.0, 0],
+    }))
+    warm_whole = {
+        "files": {
+            "3.12:tests/test_heavy.py": 60.0,
+            "3.12:tests/test_light_cold_a.py": 20.0,
+            "3.12:tests/test_light_cold_b.py": 20.0,
+            "3.12:tests/test_site_only.py": 1.0,
+        },
+    }
+    plan_whole = [entry for entry in ci.plan(100.0, warm_whole) if entry["python"] == "3.12"]
+    heavy_whole = [(e["split"], e["weight"]) for e in plan_whole if e["tests"] == "tests/test_heavy.py"]
+    assert heavy_whole == [(f"{group}/4", 90.0) for group in range(1, 5)]
+    light_bins = [
+        e for e in plan_whole
+        if "3.12:tests/test_light_cold_a.py" in e.get("rows", ())
+        or "3.12:tests/test_light_cold_b.py" in e.get("rows", ())
+    ]
+    assert len(light_bins) == 2 and all(e["weight"] >= 80.0 for e in light_bins)
+    site_own = next(e for e in plan_whole if "3.12:tests/test_site_only.py" in e.get("rows", ()))
+    assert site_own["split"] == "" and site_own["weight"] < 100.0
+    assert cut({"3.12:tests/test_heavy.py#1/2": 30.0, "3.12:tests/test_heavy.py#2/2": 30.0}) == [
+        (f"{group}/4", 90.0) for group in range(1, 5)
+    ]
+    assert cut({f"3.12:tests/test_heavy.py#{group}/3": 20.0 for group in range(1, 4)}) == [
+        (f"{group}/3", 120.0) for group in range(1, 4)
+    ]
+
+    # Even at the 675 s wall budget (where KEPT * target = 1,012.5 s > 900 s WALL_CAP), an old 2-group warm
+    # cut whose cold groups would weigh 960 s each must recut within the wall budget.
+    written(tmp_path, {
+        "test_wide_cold.py": "".join(f"def test_{index}():\n    pass\n" for index in range(24)),
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
+        {f"tests/test_wide_cold.py::test_{index}": [10.0, 80.0, 0] for index in range(24)}))
+    wide_cut = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {"rows": {"3.12:tests/test_wide_cold.py#1/2": 120.0,
+                                          "3.12:tests/test_wide_cold.py#2/2": 120.0}})
+        if e["python"] == "3.12" and e["tests"] == "tests/test_wide_cold.py"
+    ]
+    assert wide_cut == [(f"{group}/3", 640.0) for group in range(1, 4)]
+
+    # Replacement cuts through ci.plan must preserve warm-measured setup when adding cold test weights:
+    # 8 tests at 15 s warm / 80 s cold with two prior warm 710 s groups (650 s setup each) must recut to
+    # 3 groups (<= 890 s <= 900 s WALL_CAP), and the same file already timed cold at 970 s/group (`cold_rows`)
+    # must derive the same 650 s setup without double-counting the cold test delta.
+    written(tmp_path, {
+        "test_setup_cold.py": "".join(f"def test_{index}():\n    pass\n" for index in range(8)),
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
+        {f"tests/test_setup_cold.py::test_{index}": [15.0, 80.0, 0] for index in range(8)}))
+    setup_warm = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {"rows": {"3.12:tests/test_setup_cold.py#1/2": 710.0,
+                                          "3.12:tests/test_setup_cold.py#2/2": 710.0}})
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(setup_warm) == 3 and max(weight for _, weight in setup_warm) <= ci.session.WALL_CAP
+    setup_cold = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {
+            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
+            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
+        })
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert setup_cold == setup_warm
+
 
 def test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates(ci):
     """Units are priced at the slower of their span's rate, one run's, and the site's (`Cost.unit_at`): a cut
@@ -1453,20 +1535,106 @@ worker.wait()
     assert _reaped(burner_stat), "the expired task's separate-session grandchild was not reaped"
 
 
-def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(tmp_path):
+def _assert_launch_failure_cleanup(shard_task, tmp_path: Path, monkeypatch) -> None:
+    """Missing payloads, helper fork errors, outer wrapper spawn failures, and reader thread start
+    failures all fail explicitly with zero leaked FDs and zero surviving separate-session descendants."""
+    import contextlib
+    import errno
+    import os
+
+    with pytest.raises(shard_task.PayloadLaunchError):
+        shard_task.ran(
+            [str(tmp_path / "does-not-exist-binary")], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0,
+        )
+
+    status_r, status_w = os.pipe()
+    ctrl_r, ctrl_w = os.pipe()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(shard_task.os, "fork", lambda: (_ for _ in ()).throw(OSError(errno.EAGAIN, "busy")))
+            assert shard_task._scope_main(10.0, status_w, ctrl_r, ["true"]) == 0
+        meta = shard_task._read_pipe_json(status_r)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(ctrl_w)
+    assert meta.get("launch_failed") is True and meta.get("returncode") is None
+
+    before_fds = set(os.listdir("/proc/self/fd"))
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            shard_task.subprocess, "Popen",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EAGAIN, "busy")),
+        )
+        with pytest.raises(OSError):
+            shard_task.ran(["true"], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0)
+    assert set(os.listdir("/proc/self/fd")) == before_fds
+
+    start_fail_dir = tmp_path / "reader-start-fail"
+    start_fail_dir.mkdir()
+    descendant_pid = start_fail_dir / "descendant_pid"
+    descendant_py = start_fail_dir / "descendant.py"
+    _write_sleeper(descendant_py, descendant_pid)
+    launcher_py = start_fail_dir / "launcher.py"
+    launcher_py.write_text(
+        "import subprocess, sys\n"
+        f"child = subprocess.Popen([sys.executable, {str(descendant_py)!r}], start_new_session=True)\n"
+        "child.wait()\n",
+    )
+    descendant_stat: Path | None = None
+
+    wrapper_pids: list[int] = []
+    real_popen = shard_task.subprocess.Popen
+
+    def track_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        wrapper_pids.append(proc.pid)
+        return proc
+
+    def fail_after_descendant_live(_self) -> None:
+        nonlocal descendant_stat
+        descendant_stat = _published_pid(descendant_pid)
+        assert _live(descendant_stat)
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(shard_task.subprocess, "Popen", track_popen)
+        mp.setattr(
+            shard_task.threading, "Thread",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cannot allocate reader thread")),
+        )
+        with pytest.raises(RuntimeError):
+            shard_task.ran(["true"], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0)
+    assert not wrapper_pids
+    assert set(os.listdir("/proc/self/fd")) == before_fds
+
+    with monkeypatch.context() as mp:
+        mp.setattr(shard_task.subprocess, "Popen", track_popen)
+        mp.setattr(shard_task.threading.Thread, "start", fail_after_descendant_live)
+        with pytest.raises(RuntimeError) as exc_info:
+            shard_task.ran(
+                [sys.executable, str(launcher_py)],
+                cwd=str(start_fail_dir), env=dict(os.environ), seconds=10.0,
+            )
+    # Keep `exc_info` (whose traceback pins `proc`) alive across the FD check so an unclosed
+    # `proc.stdout` pipe cannot be hidden by early GC.
+    assert len(wrapper_pids) == 1 and _reaped(Path(f"/proc/{wrapper_pids[0]}/stat"))
+    assert descendant_stat is not None and _reaped(descendant_stat)
+    assert set(os.listdir("/proc/self/fd")) == before_fds
+    assert isinstance(exc_info.value, RuntimeError)
+
+
+def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(tmp_path, monkeypatch):
     """When the inner helper stalls (SIGSTOP before its inner timer fires) or dies externally (SIGKILL with
     a live separate-session descendant), the outer per-task subreaper scope kills/adopts and reaps every
-    generation through ECHILD, reports `cpu_seconds=None`, and preserves `-9` on external SIGKILL."""
+    generation through ECHILD, reports `cpu_seconds=None`, and preserves `-9` on external SIGKILL; missing
+    payload executables and helper/reader startup failures clean up FDs and descendants cleanly."""
     import concurrent.futures
     import contextlib
     import os
     import signal
 
     shard_task = load("shard_task", "tools/armada")
-    missing_rc, _, missing_timed_out, missing_cpu = shard_task.ran(
-        [str(tmp_path / "does-not-exist-binary")], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0,
-    )
-    assert missing_rc != 0 and not missing_timed_out and missing_cpu is None
+    _assert_launch_failure_cleanup(shard_task, tmp_path, monkeypatch)
 
     for mode in ("stall", "sigkill"):
         case_dir = tmp_path / mode

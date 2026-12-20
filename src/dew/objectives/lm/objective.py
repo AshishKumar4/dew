@@ -117,6 +117,7 @@ from dew.nn.protocols import (
     refuse_block_reading,
     refuse_prefix,
 )
+from dew.nn.scatter import slice_sequence
 from dew.nn.sharding import LOGITS, abstract, constrain
 from dew.objectives.base import (
     OMITTED,
@@ -390,10 +391,13 @@ def _with_columns(prepared: ModelInputs, columns: Mapping[str, jax.Array | np.nd
 
 
 def _predicted(states: jax.Array, before: jax.Array) -> jax.Array:
-    """`states` `[B, S, ...]` read at each target's predecessor's slot `before` `[B, S]`
-    (`Forks.predecessors`, a row's first token's -1 read as its first slot, which scores nothing)."""
-    at = jnp.maximum(before, 0).reshape(*before.shape, *(1,) * (states.ndim - 2))
-    return jnp.take_along_axis(states, at, axis=1)
+    """`states` `[B, S, ...]` read at each target's predecessor's slot `before` `[B, T]`
+    (`Forks.predecessors`, a row's first token's -1 read as its first slot, which scores nothing), using
+    `gather_positions` so Explicit sequence-split `states` gather cleanly onto `before`'s placement
+    (row 18806)."""
+    from dew.nn.scatter import gather_positions
+
+    return gather_positions(states, jnp.maximum(before, 0), like=before)
 
 
 def _target_predecessors(laid: Coordinates | None) -> jax.Array | None:
@@ -402,7 +406,9 @@ def _target_predecessors(laid: Coordinates | None) -> jax.Array | None:
     target its parent's last), read from its states by `_predicted`; None where the ids shift by one."""
     if laid is None or not _predicted_by_slot(laid):
         return None
-    return laid.predecessors()[:, 1:]
+    from dew.nn.scatter import slice_sequence
+
+    return slice_sequence(laid.predecessors(), 1)
 
 
 def _finals(fields: Mapping[str, jax.Array | np.ndarray | Coordinates]) -> int:
@@ -1469,7 +1475,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         if temperature == 1.0 and support is None:
             return log_probs
         params = thaw(params)
-        targets = tokens[:, 1:]
+        from dew.nn.scatter import slice_sequence, token_placed
+
+        targets = slice_sequence(tokens, 1)
         if temperature != 1.0:
             losses, _, _ = self.head_terms(self.model, params, scores.hidden, targets, predict=False,
                                            temperature=temperature)
@@ -1486,7 +1494,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                 logits = model_logits(self.model, params, scores.hidden)
                 filtered, present = logits_support_log_probs(logits, targets, ids, owners,
                                                              temperature=temperature)
-            log_probs = jnp.where(present, filtered, log_probs)
+            log_probs = jnp.where(token_placed(present, log_probs), token_placed(filtered, log_probs),
+                                  log_probs)
         return log_probs
 
     def _batch_roles(self, batch, xp=jnp):
@@ -1519,9 +1528,9 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         A query counts when its token is real (`real_slots`), and not the pad id.
         """
         finals = _finals(prepared.token_fields)
-        real = real_slots(prepared.token_fields, prepared.tokens.shape)[:, :-finals]
+        real = slice_sequence(real_slots(prepared.token_fields, prepared.tokens.shape), None, -finals)
         if self.pad_id is not None:
-            real = real & (prepared.tokens[:, :-finals] != self.pad_id)
+            real = real & (slice_sequence(prepared.tokens, None, -finals) != self.pad_id)
         return real.astype(dtype)
 
     def _input_shape(self, shape, finals: int) -> tuple[int, int]:
@@ -1534,9 +1543,11 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
     def _rows(self, prepared: ModelInputs) -> tuple[jax.Array, jax.Array]:
         """All slots before the finals are inputs. Positions after the first are targets."""
+        from dew.nn.scatter import slice_sequence
+
         tokens = prepared.tokens
         _, inputs = self._input_shape(tokens.shape, _finals(prepared.token_fields))
-        return tokens[:, :inputs], tokens[:, 1:]
+        return slice_sequence(tokens, None, inputs), slice_sequence(tokens, 1)
 
     @property
     def draws_preview(self) -> bool:
@@ -1943,7 +1954,8 @@ class LMObjective(TokenScorer):
         width = at_least_fp32(jnp.result_type(*kls))
         weights = self._query_weights(prepared, width)
         total = jnp.sum(jnp.stack([
-            self.row_mean(kl.astype(width), batch, weights=weights[:, :kl.shape[1]]).total for kl in kls]))
+            self.row_mean(kl.astype(width), batch,
+                          weights=slice_sequence(weights, None, kl.shape[1])).total for kl in kls]))
         mass = jax.lax.stop_gradient(self.row_mean(weights, batch).total)
         return total / len(kls), mass
 

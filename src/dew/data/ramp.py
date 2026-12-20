@@ -440,25 +440,40 @@ def recorded_ramp_record(run_record: Mapping[str, object]) -> Mapping[str, objec
     }}}
 
 
-def ramp_held(position: bytes, run_record: Mapping[str, object]) -> bytes:
+def ramp_held(
+    position: bytes,
+    run_record: Mapping[str, object] | Callable[[], Mapping[str, object] | None],
+) -> bytes:
     """`position` with each rampable non-`WorkBalance` plan lacking `plan.RAMP_STEPS` populated from the
-    attested `(batch_ramp, accumulation)` in `run_record` and each saved plan's own recorded `BatchStage`
-    size, walking cursors through `_position.replanned_at` and preserving exact bytes on no-ops."""
+    attested `(batch_ramp, accumulation)` in `run_record` (or resolved lazily once on the first eligible plan
+    when `run_record` is a callable, row 18824) and each saved plan's own recorded `BatchStage` size, walking
+    cursors once through `_position.replanned_at` and preserving exact original bytes on no-ops."""
     from dew._records import record
     from dew.data.plan import RAMP_STATED, RAMP_STEPS
 
-    parsed = _recorded_ramp(run_record)
-    if parsed is None:
-        return position
-    ramp, window = parsed
+    resolved = False
+    parsed: tuple[Ramp, int] | None = None
+    if not callable(run_record):
+        resolved = True
+        parsed = _recorded_ramp(run_record)
+        if parsed is None:
+            return position
 
     def with_steps(plan: Mapping[str, object], offset: int | None) -> Mapping[str, object]:
+        nonlocal resolved, parsed
         if offset is None or plan.get(RAMP_STATED) is True:
             return plan
         rules = record(plan.get("rules", {}), "saved data plan rules")
         derived = record(plan.get("derived", {}), "saved derived order")
         if "balance" in rules or RAMP_STEPS in derived:
             return plan
+        if not resolved:
+            resolved = True
+            raw = run_record() if callable(run_record) else None
+            parsed = None if raw is None else _recorded_ramp(raw)
+        if parsed is None:
+            return plan
+        ramp, window = parsed
         final = _plan_batch_size(plan)
         if final is None:
             return plan

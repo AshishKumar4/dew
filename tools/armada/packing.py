@@ -8,7 +8,7 @@ import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from cuts import Imputed
@@ -18,11 +18,39 @@ ci: Any = __spec__.loader_state
 loader state as it loads it (`ci._sibling`)."""
 
 
+class RecordedPlan(NamedTuple):
+    """Standing non-site tests' recorded unit weights, cold-time floors, and warm-basis totals by file."""
+
+    units: dict[str, list[float]]
+    cold_floors: dict[str, float]
+    warm_totals: dict[str, float]
+
+
+def recorded_plan() -> RecordedPlan:
+    """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units`) and, for
+    each file with at least one standing cold entry, its cold-time floor (sum of `max(warm, cold)` unit
+    weights) and its warm-basis test total (sum of recorded warm unit weights) so setup inferred from prior
+    warm fleet cuts is measured on the warm basis before adding cold test weights."""
+    parted, warmed, cold = ci.run_keys.parted_record_with_cold()
+    recorded: dict[str, list[float]] = {}
+    cold_floors: dict[str, float] = {}
+    warm_totals: dict[str, float] = {}
+    for name, tests in parted.items():
+        if not (own := ci.run_keys.own_tests(name, tests)):
+            continue
+        nodes = list(own)
+        units = ci.session.unit_seconds(nodes, list(own.values()))
+        recorded[name] = units
+        if any(node in cold for node in own):
+            cold_floors[name] = sum(units)
+            warm_map = warmed[name]
+            warm_totals[name] = sum(ci.session.unit_seconds(nodes, [warm_map[node] for node in nodes]))
+    return RecordedPlan(recorded, cold_floors, warm_totals)
+
+
 def recorded_tests() -> dict[str, list[float]]:
     """Each file's tests' times recorded (`own_tests`), one shared setup's one weight (`session.units`)."""
-    found = {name: ci.run_keys.own_tests(name, tests) for name, tests in ci.run_keys.parted_record().items()}
-    return {name: ci.session.unit_seconds(list(own), list(own.values()))
-            for name, own in found.items() if own}
+    return recorded_plan().units
 
 
 def weights(files: list[str], timings: dict, python: str = ci.PYTHONS[0]) -> dict[str, float | None]:

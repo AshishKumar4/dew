@@ -20,6 +20,10 @@ from pathlib import Path
 RUST_ROOT = "rust"
 CARGO_EXCLUDED_SUBDIRS = ("target", "lean")
 """Top-level directories under `rust/` excluded from Cargo builds and extension cache keys."""
+CARGO_EXCLUDED_DIR_NAMES = ("target", "__pycache__")
+"""Directory names excluded at any depth under Cargo build inputs (`iter_files`, `sync_tree`, sdist)."""
+CARGO_EXCLUDED_SUFFIXES = (".pyc", ".pyo")
+"""File suffixes excluded at any depth under Cargo build inputs (ignored Python bytecode)."""
 CARGO_EXTRA_FILES = ("rust-toolchain.toml", "licenses/highs-LICENSE")
 """Repository files outside `rust/` read by Cargo / `build.rs` when compiling the workspace."""
 EXTENSION_TOOL_FILES = ("tools/build_rust.sh", "tools/sync_tree.py", "tools/rust_toolchain.sh",
@@ -36,11 +40,15 @@ _CHUNK_BYTES = 1 << 16
 
 
 def git_cargo_pathspecs(paths: tuple[str, ...], *, include_lean: bool = False) -> tuple[str, ...]:
-    """`paths` with git pathspec exclusions for build outputs (`rust/target`, and `rust/lean` unless
-    `include_lean=True`)."""
-    excluded = ("target",) if include_lean else CARGO_EXCLUDED_SUBDIRS
-    exclusions = tuple(f":!{RUST_ROOT}/{sub}" for sub in excluded) if RUST_ROOT in paths else ()
-    return (*paths, *exclusions)
+    """`paths` with git pathspec exclusions for build outputs (`rust/lean` unless `include_lean=True`,
+    and `CARGO_EXCLUDED_DIR_NAMES` / `CARGO_EXCLUDED_SUFFIXES` at any depth)."""
+    top_excluded = () if include_lean else tuple(s for s in CARGO_EXCLUDED_SUBDIRS if s not in CARGO_EXCLUDED_DIR_NAMES)
+    exclusions = tuple(f":!{RUST_ROOT}/{sub}" for sub in top_excluded) if RUST_ROOT in paths else ()
+    deep = (
+        *(f":(exclude,glob)**/{name}/**" for name in CARGO_EXCLUDED_DIR_NAMES),
+        *(f":(exclude,glob)**/*{suffix}" for suffix in CARGO_EXCLUDED_SUFFIXES),
+    )
+    return (*paths, *exclusions, *deep)
 
 
 def _raise_walk_error(exc: OSError) -> None:
@@ -69,9 +77,11 @@ def iter_files(root: Path, paths: tuple[str, ...], *, exclude_rust_subdirs: bool
             at_rust_root = name == RUST_ROOT and current == target
             dirnames[:] = sorted(
                 d for d in dirnames
-                if d != "target" and not (at_rust_root and d in excluded)
+                if d not in CARGO_EXCLUDED_DIR_NAMES and not (at_rust_root and d in excluded)
             )
             for fname in sorted(filenames):
+                if fname.endswith(CARGO_EXCLUDED_SUFFIXES):
+                    continue
                 candidate = current / fname
                 if stat.S_ISREG(os.stat(candidate).st_mode):
                     yield candidate
@@ -127,11 +137,14 @@ def render_workflow_paths(text: str) -> str:
 
 
 def render_manifest(text: str) -> str:
-    """Rewrite the generated Rust source-package block in `MANIFEST.in` from `EXTENSION_BUILD` and
-    `CARGO_EXCLUDED_SUBDIRS` (row 17987)."""
+    """Rewrite the generated Rust source-package block in `MANIFEST.in` from `EXTENSION_BUILD`,
+    `CARGO_EXCLUDED_SUBDIRS`, `CARGO_EXCLUDED_DIR_NAMES`, and `CARGO_EXCLUDED_SUFFIXES` (rows 17987, 18814)."""
+    top_only = tuple(s for s in CARGO_EXCLUDED_SUBDIRS if s not in CARGO_EXCLUDED_DIR_NAMES)
     entries = [
         f"graft {RUST_ROOT}",
-        *(f"prune {RUST_ROOT}/{sub}" for sub in CARGO_EXCLUDED_SUBDIRS),
+        *(f"prune {RUST_ROOT}/{sub}" for sub in top_only),
+        *(f"prune {RUST_ROOT}/**/{name}" for name in CARGO_EXCLUDED_DIR_NAMES),
+        "global-exclude " + " ".join(f"*{s}" for s in CARGO_EXCLUDED_SUFFIXES),
         "include " + " ".join((*CARGO_EXTRA_FILES, *EXTENSION_TOOL_FILES)),
     ]
     return _replace_marked_block(text, _MANIFEST_BEGIN, _MANIFEST_END, entries)
@@ -150,9 +163,18 @@ if __name__ == "__main__":
         print(extension_digest(Path(".")).hex())
     elif cmd == "sync-except":
         print("\n".join(CARGO_EXCLUDED_SUBDIRS))
+    elif cmd == "sync-args":
+        args = [
+            *(f"--except\n{sub}" for sub in CARGO_EXCLUDED_SUBDIRS),
+            *(f"--exclude-dir\n{name}" for name in CARGO_EXCLUDED_DIR_NAMES),
+            *(f"--exclude-suffix\n{suffix}" for suffix in CARGO_EXCLUDED_SUFFIXES),
+        ]
+        print("\n".join(args))
     elif cmd == "sync-workflow":
         _sync_file(Path(sys.argv[2]) if len(sys.argv) > 2 else WORKFLOW_PATH, render_workflow_paths)
     elif cmd == "sync-manifest":
         _sync_file(Path(sys.argv[2]) if len(sys.argv) > 2 else MANIFEST_PATH, render_manifest)
     else:
-        raise SystemExit("usage: rust_inputs.py <extension-digest|sync-except|sync-workflow|sync-manifest [path]>")
+        raise SystemExit(
+            "usage: rust_inputs.py <extension-digest|sync-except|sync-args|sync-workflow|sync-manifest [path]>"
+        )

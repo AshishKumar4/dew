@@ -48,7 +48,7 @@ from dew.inference import RunProcessor, TextGeneration
 from dew.inference.serving import Server
 from dew.mesh import logical_spec
 from dew.nn.backbones import CausalTransformer, Mixture
-from dew.nn.moe import exchange_share
+from dew.nn.expert_exchange import exchange_share
 from dew.nn.sharding import RESIDUAL
 from dew.objectives.lm import LMObjective
 from dew.objectives.routing import ExpertBalance

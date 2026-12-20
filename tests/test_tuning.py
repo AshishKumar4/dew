@@ -832,7 +832,7 @@ def test_a_calibrated_sweep_keeps_normalized_derived_baseline(admitted):
     space = tuning_run._space(op, keyed, [call])
 
     kind = "derived-baseline-gpu"
-    family = tuning_run._family(op)
+    family = op.resolved_calibration_family
     # Price expected baseline dearest (3.0x) so only explicit derived-baseline retention keeps it.
     priced_by_config = {
         c: tuning_run._Priced(p := (3.0 if c == expected else 1.0 + 0.01 * i), p, 0.0)
@@ -1004,11 +1004,16 @@ def test_sweep_pricing_includes_xla_padding_and_excludes_unpriceable_replays_fro
     legacy = tokamax.BenchmarkData(
         evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
         metadata={"priced_seconds": p_padded.seconds})
-    current = tokamax.BenchmarkData(
+    missing_code = tokamax.BenchmarkData(
         evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
         metadata={"priced_seconds": p_plain.seconds, "price_version": tuning_run.PRICE_VERSION})
-    assert tuning_run._measured_row("H100", "rows", legacy) is None
-    assert tuning_run._measured_row("H100", "rows", current) is not None
+    current = tokamax.BenchmarkData(
+        evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
+        metadata={"priced_seconds": p_plain.seconds, "price_version": tuning_run.PRICE_VERSION,
+                  "calibration_code": "code-v1"})
+    assert tuning_run._measured_row("H100", "rows", legacy, expected_code="code-v1") is None
+    assert tuning_run._measured_row("H100", "rows", missing_code, expected_code="code-v1") is None
+    assert tuning_run._measured_row("H100", "rows", current, expected_code="code-v1") is not None
 
     # A CUDA replay through `xla_products.dispatched` (`platform_dependent` `cond_p`) resolves its known
     # arm once for both native launch discovery and XLA segment pricing; a replay whose schedule reports
@@ -1079,42 +1084,454 @@ def _trace_native_gemm(m: int, k: int, n: int):
     )
     timed = tuning_run._timed(op, fill, tiles, None)
     assert timed is not None
-    return timed, specs
+    return timed, specs, ba
 
 
-def _assert_pick_roundtrip_and_local_takeover(cal, shipped, p_native, p_padded) -> None:
-    """Verify native feature round-trip, XLA replay exclusion, anti-downgrade, and local Layer 2 takeover."""
+def _distinct_cluster_rows(gpu: str, center, count: int) -> list:
+    """Build `count` distinct feature-bearing rows spanning a local neighborhood around `center`
+    (containing `center.features` inside its coordinate bounding box) with two residual regimes so
+    local GBDT learns real splits without covering distant shapes."""
+    rows = []
+    half = count // 2
+    for idx in range(count):
+        scale = 1.35 if idx < half else 0.85
+        feats = list(center.features)
+        feats[0] = feats[0] + (idx - half) * 1.0e-3
+        rows.append((gpu, "gemm", center.seconds, center.seconds * scale, tuple(feats)))
+    return rows
+
+
+def _assert_stored_rows_provenance(tmp_path, monkeypatch, ba, p_native, p_padded) -> None:
+    """Persisted picks with stale or missing `calibration_code` (or XLA replay overhead) remain
+    readable via `pick_store._stored_picks`, while `tuning_run._stored_rows` admits only matching
+    pure-native rows."""
     import types
 
-    from dew.nn.kernels.pick_store import _timing, _timing_json
+    from dew import _builds, _cache
+    from dew.nn.kernels import pick_store
+    from dew.nn.kernels.templates import assemblers
 
+    op_code = tuning_run._calibration_code(ba.op)
+    assert op_code is not None
     fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
-    bm = tuning_run._benchmarks({"native": (fake_run, 1.0, 2.0), "padded": (fake_run, 1.0, 2.0)}, {},
-                                {"native": p_native, "padded": p_padded})
-    row_native = tuning_run._measured_row("NVIDIA B200", "gemm", _timing(_timing_json(bm["native"])))
-    assert row_native is not None and len(row_native) == 5 and row_native[0] == "b200"
-    assert tuning_run._measured_row("NVIDIA B200", "gemm", _timing(_timing_json(bm["padded"]))) is None
+    with generation.assumed("sm100"):
+        configs = list(ba.autotuning_configs)[:4]
+        assert len(configs) == 4
+        bm_ok = tuning_run._benchmarks(
+            {configs[0]: (fake_run, 1.0, 2.0), configs[3]: (fake_run, 1.0, 2.0)}, {},
+            {configs[0]: p_native, configs[3]: p_padded}, calibration_code=op_code,
+        )
+        bm_stale = tuning_run._benchmarks(
+            {configs[1]: (fake_run, 1.0, 2.0)}, {}, {configs[1]: p_native}, calibration_code="0" * 64,
+        )
+        bm_missing = tuning_run._benchmarks(
+            {configs[2]: (fake_run, 1.0, 2.0)}, {}, {configs[2]: p_native}, calibration_code=None,
+        )
+        timings = tuning.Timings({
+            configs[0]: bm_ok[configs[0]],
+            configs[1]: bm_stale[configs[1]],
+            configs[2]: bm_missing[configs[2]],
+            configs[3]: bm_ok[configs[3]],
+        })
+        picks_path = tmp_path / "picks.json"
+        picks_path.write_text(pick_store.dumps_picks("NVIDIA B200", [(ba, timings)]))
+        with monkeypatch.context() as mp:
+            mp.setattr(_cache, "keeps_picks", lambda: True)
+            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
+            stored = pick_store._stored_picks("NVIDIA B200")
+            assert len(stored) == 1 and len(next(iter(stored.values())).values()) == 1
+            [read_timings] = next(iter(stored.values())).values()
+            assert len(read_timings) == 4
+            rows = tuning_run._stored_rows("NVIDIA B200")
+            assert len(rows) == 1 and len(rows[0]) == 5 and rows[0][0] == "b200"
 
-    # Eight featureless rows never downgrade an active shipped Layer 2 GBDT to Layer 1 alone; eight local
-    # feature rows activate the local Layer 2 GBDT for gemm while keeping shipped baseline for recurrence.
+            # Switching compiler installation or GPU assembler build keeps picks readable while excluding
+            # prior binary timings from calibration (`18864`).
+            mp.setattr(_builds, "installation", lambda: "alt-jaxlib-cuda-build")
+            assert tuning_run._calibration_code(ba.op) != op_code
+            assert len(pick_store._stored_picks("NVIDIA B200")) == 1
+            assert tuning_run._stored_rows("NVIDIA B200") == []
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_cache, "keeps_picks", lambda: True)
+            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
+            mp.setattr(jax, "default_backend", lambda: "gpu")
+            mp.setattr(assemblers, "named", lambda _kinds: [("ptxas", "build-v1")])
+            gpu_code_v1 = tuning_run._calibration_code(ba.op)
+            assert gpu_code_v1 is not None and gpu_code_v1 != op_code
+            mp.setattr(assemblers, "named", lambda _kinds: [("ptxas", "build-v2")])
+            gpu_code_v2 = tuning_run._calibration_code(ba.op)
+            assert gpu_code_v2 is not None and gpu_code_v2 != gpu_code_v1
+            assert tuning_run._stored_rows("NVIDIA B200") == []
+            mp.setattr(assemblers, "named", lambda _kinds: None)
+            assert tuning_run._calibration_code(ba.op) is None
+            assert tuning_run._stored_rows("NVIDIA B200") == []
+
+    _assert_unsealed_sweep_and_tpu_provenance(
+        tmp_path, monkeypatch, ba, configs, picks_path, p_native, p_padded,
+    )
+
+
+def _assert_unsealed_sweep_and_tpu_provenance(
+    tmp_path, monkeypatch, ba, configs, picks_path, p_native, p_padded,
+) -> None:
+    """An unsealed build (`_builds.installation() is None`) skips persisted replay while `_measured` still
+    feeds freshly timed pure-native rows into the live in-process `_Calibration`, and replacing
+    `TPU_LIBRARY_PATH` changes `_calibration_code` via `_builds.tpu_compiler_identity`."""
+    import types
+
+    from dew import _builds, _cache
+    from dew.telemetry import benchmark
+
+    class _FakeTimer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def behind(self, _exe, _flush, _arrays):
+            return [types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]
+
+    saved_calibrations = dict(tuning_run._CALIBRATIONS)
+    try:
+        with generation.assumed("sm100"), monkeypatch.context() as mp:
+            mp.setattr(_cache, "keeps_picks", lambda: True)
+            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
+            mp.setattr(_builds, "installation", lambda: None)
+            mp.setattr(tuning_run, "materialized", lambda _op, _ba: ((), lambda *_: None))
+            mp.setattr(tuning_run, "_space", lambda *_: [configs[0], configs[3]])
+            mp.setattr(
+                tuning_run, "_priced",
+                lambda timed_fn, _specs: p_native if timed_fn == configs[0] else p_padded,
+            )
+            mp.setattr(tuning_run, "_timed", lambda _op, _fill, cfg, _replays: cfg)
+            mp.setattr(tuning_run, "_shortlist", lambda *_, **__: ([configs[0], configs[3]], 2))
+            mp.setattr(
+                tuning_run, "_swept",
+                lambda _op, _ba, _calls, _att, _r, _w, measure: measure({
+                    configs[0]: ("exe", 1.0, 2.0), configs[3]: ("exe", 1.0, 2.0),
+                }),
+            )
+            mp.setattr(
+                tuning_run, "get_default_device",
+                lambda: types.SimpleNamespace(platform="cpu", device_kind="NVIDIA B200"),
+            )
+            mp.setattr(benchmark, "eviction", lambda: None)
+            mp.setattr(benchmark, "device_time", _FakeTimer)
+            tuning_run._CALIBRATIONS.clear()
+            assert tuning_run._calibration_code(ba.op) is None
+            assert tuning_run._stored_rows("NVIDIA B200") == []
+            swept = tuning_run._measured(ba.op, ba)
+            assert swept[configs[0]].metadata.get("calibration_code") is None
+            assert tuning_run._calibration("NVIDIA B200").counted("gemm") == 1
+    finally:
+        tuning_run._CALIBRATIONS.clear()
+        tuning_run._CALIBRATIONS.update(saved_calibrations)
+
+    _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native)
+
+
+def _build_pjrt_stub(directory, name: str, tag: int) -> str:
+    """Compile a minimal ELF PJRT C API shared library with a distinct GNU build-id for `tag`."""
+    import shutil
+    import subprocess
+
+    compiler = shutil.which("cc")
+    assert compiler is not None, "stand-in PJRT plugins require the host C compiler, cc"
+    source = directory / f"{name}.c"
+    target = directory / f"{name}.so"
+    source.write_text(
+        "#include <stddef.h>\n#include <stdint.h>\n"
+        "struct PjrtApiStub { size_t struct_size; void *ext; size_t ver_size; void *ver_ext; "
+        "int32_t major; int32_t minor; uint64_t pad[256]; };\n"
+        "static const struct PjrtApiStub kApi = {\n"
+        f"    sizeof(struct PjrtApiStub), NULL, 24, NULL, 0, 50, {{ {tag}ULL }},\n"
+        "};\n"
+        "const void *GetPjrtApi(void) { return &kApi; }\n"
+    )
+    subprocess.run(
+        [compiler, "-shared", "-fPIC", "-Wl,--build-id=sha1", "-o", str(target), str(source)],
+        check=True,
+    )
+    return str(target)
+
+
+_TPU_LOADED_PROBE = """
+import json, os, sys, types
+from pathlib import Path
+import jax
+from jax._src import xla_bridge
+from jaxlib import xla_client
+from dew import _builds, _cache
+from dew.nn.kernels import generation, pick_store, tuning, tuning_run
+from test_tuning import _trace_native_gemm
+
+mode, tpu_so, other_so, alt_so, picks_path, build_arg = sys.argv[1:7]
+os.environ.pop("TPU_LIBRARY_PATH", None)
+if other_so:
+    xla_bridge.register_plugin("other_pjrt", library_path=other_so, build="other-9")
+    pre_id = _builds.tpu_compiler_identity()
+    assert pre_id is None or "other-9" not in pre_id
+if build_arg:
+    xla_bridge.register_plugin("tpu", library_path=tpu_so, build=build_arg)
+else:
+    xla_client.load_pjrt_plugin_dynamically("tpu", tpu_so)
+xla_bridge._backends["tpu"] = types.SimpleNamespace(platform_version="PJRT C API\\nlibtpu version 0.1.same")
+jax.default_backend = lambda: "tpu"
+_cache.keeps_picks = lambda: True
+_cache.kernel_picks_path = lambda _kind: picks_path
+
+with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+    timed_small, small_specs, ba = _trace_native_gemm(256, 128, 128)
+    p_native = tuning_run._priced(timed_small, small_specs)
+    cfg = list(ba.autotuning_configs)[0]
+ident = _builds.tpu_compiler_identity()
+code = tuning_run._calibration_code(ba.op)
+assert ident is not None and ident.startswith("tpu-loaded:"), f"unexpected ident: {ident!r}"
+assert code is not None, f"unexpected code: {code!r}"
+if mode == "write":
+    fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
+    with generation.assumed("sm100"):
+        bm = tuning_run._benchmarks({cfg: (fake_run, 1.0, 2.0)}, {}, {cfg: p_native}, calibration_code=code)
+        Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(ba, tuning.Timings(bm))]))
+    assert len(tuning_run._stored_rows("TPU v5e")) == 1
+    # Retargeting TPU_LIBRARY_PATH and replacing the path atomically on disk never alters live identity.
+    os.environ["TPU_LIBRARY_PATH"] = alt_so
+    os.replace(alt_so, tpu_so)
+    assert _builds.tpu_compiler_identity() == ident
+    assert tuning_run._calibration_code(ba.op) == code
+    assert len(tuning_run._stored_rows("TPU v5e")) == 1
+print(json.dumps({
+    "ident": ident,
+    "code": code,
+    "rows": len(tuning_run._stored_rows("TPU v5e")),
+    "picks": len(pick_store._stored_picks("TPU v5e")),
+}))
+"""
+
+
+def _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native) -> None:
+    """Verify configured in-place TPU library invalidation and real isolated-process PJRT registration,
+    in-memory ELF build-id sealing, and persisted calibration rejection across builds sharing
+    `platform_version`."""
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import types
+
+    from jaxlib import xla_client
+
+    from dew import _cache
+
+    tpu_lib = tmp_path / "libtpu.so"
+    tpu_lib.write_bytes(b"libtpu-build-v1")
+    tpu_picks = tmp_path / "tpu_picks.json"
+    fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
+    with monkeypatch.context() as mp:
+        mp.setattr(_cache, "keeps_picks", lambda: True)
+        mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(tpu_picks))
+        mp.setattr(jax, "default_backend", lambda: "tpu")
+        mp.setattr(xla_client, "pjrt_plugin_loaded", lambda _name: False)
+        mp.setenv("TPU_LIBRARY_PATH", str(tpu_lib))
+        tpu_code_v1 = tuning_run._calibration_code(ba.op)
+        assert tpu_code_v1 is not None
+        with generation.assumed("sm100"):
+            bm_tpu = tuning_run._benchmarks(
+                {configs[0]: (fake_run, 1.0, 2.0)}, {}, {configs[0]: p_native}, calibration_code=tpu_code_v1,
+            )
+            tpu_picks.write_text(pick_store.dumps_picks("TPU v5e", [(ba, tuning.Timings(bm_tpu))]))
+        assert len(tuning_run._stored_rows("TPU v5e")) == 1
+
+        # Replacing bytes in place at the same path invalidates calibration while keeping picks readable.
+        tpu_lib.write_bytes(b"libtpu-build-v2-changed")
+        tpu_code_v2 = tuning_run._calibration_code(ba.op)
+        assert tpu_code_v2 is not None and tpu_code_v2 != tpu_code_v1
+        assert len(pick_store._stored_picks("TPU v5e")) == 1
+        assert tuning_run._stored_rows("TPU v5e") == []
+
+        # A disappearing configured file is unsealable (`None`), never fatal to a measured sweep.
+        tpu_lib.unlink()
+        assert tuning_run._calibration_code(ba.op) is None
+
+    # Exercise real PJRT plugin loading and `register_plugin(..., build=...)` in isolated processes.
+    so_dir = tmp_path / "pjrt_stubs"
+    so_dir.mkdir()
+    tpu_a = _build_pjrt_stub(so_dir, "tpu_a", 1)
+    tpu_a_copy = str(so_dir / "tpu_a_copy.so")
+    shutil.copy2(tpu_a, tpu_a_copy)
+    tpu_b = _build_pjrt_stub(so_dir, "tpu_b", 2)
+    tpu_b_copy = str(so_dir / "tpu_b_copy.so")
+    shutil.copy2(tpu_b, tpu_b_copy)
+    other_so = _build_pjrt_stub(so_dir, "other", 3)
+    loaded_picks = str(tmp_path / "loaded_tpu_picks.json")
+    tests_dir = os.path.dirname(os.path.abspath(__file__))
+    src_dir = os.path.join(os.path.dirname(tests_dir), "src")
+    py_path = os.pathsep.join(filter(None, (src_dir, tests_dir, os.environ.get("PYTHONPATH"))))
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": py_path}
+
+    def _run_probe(mode: str, plugin: str, other: str, alt: str, build: str) -> dict[str, object]:
+        proc = subprocess.run(
+            [sys.executable, "-c", _TPU_LOADED_PROBE, mode, plugin, other, alt, loaded_picks, build],
+            capture_output=True, text=True, check=False, env=env, timeout=120,
+        )
+        assert proc.returncode == 0, f"probe {mode} failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    res_a = _run_probe("write", tpu_a, other_so, tpu_b_copy, "")
+    res_b = _run_probe("read", tpu_b, "", "", "")
+    res_reg = _run_probe("read", tpu_a_copy, "", "", "custom-build-2")
+    assert res_a["rows"] == 1 and res_a["picks"] == 1 and "elf=" in str(res_a["ident"])
+    assert res_b["code"] != res_a["code"] and res_b["ident"] != res_a["ident"]
+    assert res_b["rows"] == 0 and res_b["picks"] == 1
+    assert "build=custom-build-2" in str(res_reg["ident"])
+    assert res_reg["code"] != res_a["code"] and res_reg["rows"] == 0 and res_reg["picks"] == 1
+
+
+def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
+    """Verify native splitless-GBDT rejection, per-candidate local support vs shipped fallback on B200,
+    and distinct-feature gating on unshipped B300 (preventing 2-shape tree takeover)."""
+    # 1. Native splitless-GBDT rejection on both fit (`b300/gemm` 8 identical rows) and legacy restore.
+    b300_splitless = tuning_run._Calibration(
+        [("NVIDIA B300 SXM6 AC", "gemm", p_native.seconds, p_native.seconds * 1.2, p_native.features)]
+        * tuning_run.CALIBRATED,
+        baseline=shipped,
+    )
+    res_splitless = b300_splitless.calibrator_for("b300", "gemm", features=p_native.features)
+    assert res_splitless is not None and res_splitless[1] is False and not res_splitless[0].has_gbdt
+
+    splitless_dict = shipped.to_dict()
+    splitless_dict["gbdt"] = {
+        **splitless_dict["gbdt"],
+        "members": [{"base_score": 0.0, "trees": [[(0, 0, 0, 0.0)]]}],
+    }
+    restored_splitless = type(shipped).from_dict(splitless_dict)
+    assert not restored_splitless.has_gbdt
+    assert not restored_splitless.gbdt_active_for(sku="b200", family="gemm")
+
+    # 2. Unshipped B300 with 2 repeated shapes learns a real split, yet stays on Layer 1.
+    b300_kind = "NVIDIA B300 SXM6 AC"
+    b300_rep = tuning_run._Calibration(
+        [
+            *[(b300_kind, "gemm", p_native.seconds, p_native.seconds * 1.8, p_native.features)] * 12,
+            *[(b300_kind, "gemm", p_large.seconds, p_large.seconds * 0.5, p_large.features)] * 12,
+        ],
+        baseline=shipped,
+    )
+    assert b300_rep.fitted().gbdt_active_for(sku="b300", family="gemm")
+    res_b300_rep = b300_rep.calibrator_for("b300", "gemm", features=p_native.features)
+    assert res_b300_rep is not None and res_b300_rep[1] is False
+    probe_s = 1.0e-4
+    ranked_b300_rep, _ = tuning_run._ranked(
+        ["a", "b"],
+        {
+            "a": tuning_run._Priced(probe_s, probe_s, 0.0, p_native.features),
+            "b": tuning_run._Priced(probe_s * 1.05, probe_s * 1.05, 0.0, p_large.features),
+        },
+        "a", b300_rep, "NVIDIA B300 SXM6 AC", "gemm",
+    )
+    assert ranked_b300_rep[0] == "a", ranked_b300_rep
+
+    # 3. Unshipped B300 with 24 distinct rows around `p_native` uses L2 in-support and L1 out-of-support.
+    b300_cal = tuning_run._Calibration(
+        _distinct_cluster_rows("NVIDIA B300 SXM6 AC", p_native, 24), baseline=shipped,
+    )
+    b300_in = b300_cal.calibrator_for("b300", "gemm", features=p_native.features)
+    b300_out = b300_cal.calibrator_for("b300", "gemm", features=p_large.features)
+    assert b300_in is not None and b300_in[0] is not shipped and b300_in[1] is True
+    assert b300_out is not None and b300_out[0] is b300_in[0] and b300_out[1] is False
+
+    # 4. B200 takeover: featureless, under-covered, and 2-shape repeated stay shipped; full distinct local
+    #    cluster uses local L2 ONLY in-support and retains shipped L2 for uncovered shapes in the same sweep.
     cal.measured([("NVIDIA B200", "gemm", p_native.seconds, p_native.seconds * 1.1)] * tuning_run.CALIBRATED)
-    assert cal.calibrator_for("b200", "gemm") is shipped
-    cal.measured([row_native] * tuning_run.CALIBRATED)
-    local_gemm = cal.calibrator_for("b200", "gemm")
-    assert local_gemm is not None and local_gemm is not shipped
-    assert local_gemm.has_gbdt and local_gemm.gbdt_active_for(sku="b200", family="gemm")
-    assert cal.calibrator_for("b200", "recurrence") is shipped
+    assert cal.calibrator_for("b200", "gemm", features=p_native.features) == (shipped, True)
+    shipped_n = shipped.feature_cell_counts[("b200", "gemm")]
+    cal_under = tuning_run._Calibration(
+        _distinct_cluster_rows("NVIDIA B200", p_native, 24), baseline=shipped,
+    )
+    assert cal_under.fitted().gbdt_active_for(sku="b200", family="gemm")
+    assert cal_under.calibrator_for("b200", "gemm", features=p_native.features) == (shipped, True)
+
+    half = (shipped_n + 1) // 2
+    cal_rep = tuning_run._Calibration(
+        [
+            *[("NVIDIA B200", "gemm", p_native.seconds, p_native.seconds * 1.35, p_native.features)] * half,
+            *[("NVIDIA B200", "gemm", p_large.seconds, p_large.seconds * 0.85, p_large.features)] * half,
+        ],
+        baseline=shipped,
+    )
+    assert cal_rep.fitted().gbdt_active_for(sku="b200", family="gemm")
+    assert cal_rep.calibrator_for("b200", "gemm", features=p_native.features) == (shipped, True)
+
+    cal_cluster = tuning_run._Calibration(
+        _distinct_cluster_rows("NVIDIA B200", p_native, shipped_n), baseline=shipped,
+    )
+    in_sup = cal_cluster.calibrator_for("b200", "gemm", features=p_native.features)
+    out_sup = cal_cluster.calibrator_for("b200", "gemm", features=p_large.features)
+    assert in_sup is not None and in_sup[0] is not shipped and in_sup[1] is True
+    assert out_sup == (shipped, True)
+    assert cal_cluster.calibrator_for("b200", "recurrence", features=p_native.features) == (shipped, True)
+
+    # Single sweep containing BOTH an in-support candidate and an out-of-support candidate uses local L2
+    # for the covered shape and shipped L2 for the uncovered shape.
+    local_mu = in_sup[0].predict(probe_s, sku="b200", family="gemm", features=p_native.features).mu_seconds
+    shipped_out_mu = shipped.predict(probe_s, sku="b200", family="gemm", features=p_large.features).mu_seconds
+    ranked_mixed, _ = tuning_run._ranked(
+        ["covered", "uncovered"],
+        {
+            "covered": tuning_run._Priced(probe_s, probe_s, 0.0, p_native.features),
+            "uncovered": tuning_run._Priced(probe_s, probe_s, 0.0, p_large.features),
+        },
+        "covered", cal_cluster, "NVIDIA B200", "gemm",
+    )
+    expected_first = "covered" if local_mu < shipped_out_mu else "uncovered"
+    assert ranked_mixed[0] == expected_first, (ranked_mixed, local_mu, shipped_out_mu)
+
+
+def _assert_recurrence_selector_uses_layer2(monkeypatch, shipped) -> None:
+    """Verify the production B200 recurrence selector (`Mosaic.derived`) chooses a different winning
+    schedule with Layer 2 features vs Layer 1 alone (`features=None`) on packed Kimi KDA."""
+    from test_recurrence_mosaic import resource_operands
+
+    from dew._rime import facts
+    from dew.nn.kernels.templates import base
+    from dew.nn.kernels.templates.recurrence import template as recurrence
+
+    def _l1_only_calibrated(target, family, launches, physics_seconds, *, sm_clock_mhz=None):
+        del launches, sm_clock_mhz
+        sku = facts.sku_for_device(facts._device_kind_of(target), pinned_only=True)
+        if sku is None or not shipped.gbdt_active_for(sku=sku, family=family):
+            return physics_seconds
+        return shipped.predict(physics_seconds, sku=sku, family=family, features=None).mu_seconds
+
+    with generation.assumed("sm100"), monkeypatch.context() as mp:
+        mp.setattr(base.verdict_store, "stored_choice", lambda *_args, **_kw: None)
+        target = generation.gpu_target()
+        starts = jax.ShapeDtypeStruct((1, 32768), jnp.bool_)
+        bound = recurrence.MOSAIC.bind(
+            *resource_operands("kimi-linear-kda", jnp.bfloat16, 1, 32768),
+            starts=starts, max_segments=64, bound=1.0, delta=True, rounded=True, decayed=True,
+        )
+        base._DERIVED.clear()
+        tiles_l2 = recurrence.MOSAIC.derived(bound, target)
+        mp.setattr(facts, "calibrated_seconds", _l1_only_calibrated)
+        base._DERIVED.clear()
+        tiles_l1 = recurrence.MOSAIC.derived(bound, target)
+        base._DERIVED.clear()
+    assert tiles_l2 is not None and tiles_l1 is not None and tiles_l2 != tiles_l1, (tiles_l2, tiles_l1)
 
 
 @lowers("sm100")
-def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calibrates_recurrence():
+def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calibrates_recurrence(
+    tmp_path, monkeypatch
+):
     """Dew's shipped Layer 2 GBDT `ResidualCalibrator` activates on sweep #1 via canonical `(sku, family)`
     keys, changes shortlist order relative to Layer 1 alone, prunes priced candidates without skipping
-    unpriced ones, preserves shipped GBDT until local feature rows activate Layer 2, keeps mixed XLA replays
-    out of native calibration, and calibrates B200 recurrence tile pricing."""
+    unpriced ones, preserves shipped GBDT outside local feature support, rejects stale picks through
+    `_stored_rows`, and changes B200 recurrence tile selection."""
     import math
-
-    from test_recurrence_mosaic import resource_operands
 
     from dew._rime import facts
     from dew.nn.kernels import grouped_mosaic, norm_swiglu
@@ -1125,15 +1542,15 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     class _ForeignRows(norm_swiglu.RmsForward):
         pass
 
-    assert tuning_run._family(grouped_mosaic.MosaicGmm()) == "gemm"
-    assert tuning_run._family(attention_mosaic.MosaicForward()) == "attention"
-    assert tuning_run._family(recurrence.MOSAIC) == "recurrence"
-    assert tuning_run._family(norm_swiglu.RmsForward()) == "rows"
-    assert tuning_run._family(_ForeignRows()) == "rows"
+    assert grouped_mosaic.MosaicGmm().resolved_calibration_family == "gemm"
+    assert attention_mosaic.MosaicForward().resolved_calibration_family == "attention"
+    assert recurrence.MOSAIC.resolved_calibration_family == "recurrence"
+    assert norm_swiglu.RmsForward().resolved_calibration_family == "rows"
+    assert _ForeignRows().resolved_calibration_family == "rows"
 
     with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
-        timed_small, small_specs = _trace_native_gemm(256, 128, 128)
-        timed_large, large_specs = _trace_native_gemm(4096, 2048, 2048)
+        timed_small, small_specs, small_ba = _trace_native_gemm(256, 128, 128)
+        timed_large, large_specs, _ = _trace_native_gemm(4096, 2048, 2048)
         p_native = tuning_run._priced(timed_small, small_specs)
         p_large = tuning_run._priced(timed_large, large_specs)
         p_padded = tuning_run._priced(
@@ -1147,7 +1564,7 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     # Fresh calibration for NVIDIA B200 uses the shipped GBDT on sweep #1 and moment-matches XLA replay work.
     shipped = facts.default_calibrator()
     cal = tuning_run._Calibration([], baseline=shipped)
-    assert cal.calibrator_for("b200", "gemm") is shipped
+    assert cal.calibrator_for("b200", "gemm", features=p_native.features) == (shipped, True)
     est_native = tuning_run._estimate_priced(shipped, p_native, "b200", "gemm")
     est_padded = tuning_run._estimate_priced(shipped, p_padded, "b200", "gemm")
     assert est_padded.physics_seconds == p_padded.seconds and est_padded.mu_seconds > est_native.mu_seconds
@@ -1189,16 +1606,6 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     )
     assert wanted_mix == 2 and set(ranked_mix[:wanted_mix]) == {"fast", "unpriced"}
     assert ranked_mix[-1] == "slow"
-    _assert_pick_roundtrip_and_local_takeover(cal, shipped, p_native, p_padded)
-
-    # B200 recurrence default tile pricing applies the active Layer 2 GBDT cell.
-    with generation.assumed("sm100"):
-        target = generation.gpu_target()
-        bound = recurrence.MOSAIC.bind(*resource_operands("qwen3.5-27b-gdn", jnp.bfloat16, 1, 256), None,
-                                       bound=1.0)
-        tiles = recurrence.MOSAIC.derived(bound, target)
-        assert tiles is not None
-        raw_prices = recurrence.MOSAIC.launch_prices(bound, tiles, target, training=True)
-        calibrated = recurrence.MOSAIC.priced_seconds(bound, tiles, target, training=True)
-    assert raw_prices is not None and calibrated is not None
-    assert calibrated > 0.0 and calibrated != sum(raw_prices.values())
+    _assert_stored_rows_provenance(tmp_path, monkeypatch, small_ba, p_native, p_padded)
+    _assert_local_takeover_and_support(cal, shipped, p_native, p_large)
+    _assert_recurrence_selector_uses_layer2(monkeypatch, shipped)

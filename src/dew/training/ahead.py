@@ -400,6 +400,13 @@ class AheadOfTime:
     """Whether an executable leaves a choice to runtime that a native compile would fix."""
     starts: dict[str, Executable] = dataclasses.field(default_factory=dict)
     """Supporting programs keyed by their lowered computation, signature and compiler options."""
+    pretrace_key: dict[str, JSON] | None = None
+    """Validated pre-trace cache key (`rungs.step_digest` + topology + autotune digest + links + gathered
+    threshold + plan rung) allowing a matching live run to load `executable` directly without re-tracing
+    JAX, Rime, or Mosaic (row 18761); None on artifacts saved before pre-trace caching."""
+    copies: tuple[tuple[tuple[str, ...], str], ...] = ()
+    """Narrowed compute-copy `(path, dtype_name)` table captured alongside `pretrace_key` so pre-trace loads
+    reconstruct `Candidate.copies` without tracing the loss."""
 
     def taking(self) -> contextlib.AbstractContextManager[None]:
         """A fit can request several startup programs. Verify the shared target once in this
@@ -493,6 +500,15 @@ class AheadOfTime:
         with measured("verified"):
             self.built.held(devices)
 
+    def _supports_device(self, device: GpuTarget) -> bool:
+        """Whether `device` runs launches derived for `self.target` (`derived_for`, `pretrace_loaded`)."""
+        if self.target is None or device.generation != self.target.generation:
+            return False
+        return tpu(self.target) or (
+            device.shared_limit is not None and self.target.shared_limit is not None
+            and device.shared_limit >= self.target.shared_limit
+            and device.multiprocessors == self.target.multiprocessors)
+
     def derived_for(self, device: GpuTarget) -> GpuTarget:
         """The facts a run on a device of `device`'s facts derives its launches for while it reproduces
         this program (`handed`): the target it was compiled for (`target`), which the device runs where
@@ -502,10 +518,7 @@ class AheadOfTime:
         if self.target is None:
             raise ValueError("this step was compiled ahead before steps recorded the GPU their launches were "
                              "derived for, which a run reproduces it under; compile it ahead again")
-        held = tpu(self.target) or (device.shared_limit is not None and self.target.shared_limit is not None
-                                    and device.shared_limit >= self.target.shared_limit
-                                    and device.multiprocessors == self.target.multiprocessors)
-        if device.generation != self.target.generation or not held:
+        if not self._supports_device(device):
             raise ValueError(f"the step was compiled ahead for {self.target.device_kind} "
                              f"({self.target.generation}, {self.target.multiprocessors} multiprocessors, "
                              f"{self.target.shared_limit} bytes of shared memory a block), whose launches "
@@ -526,6 +539,99 @@ class AheadOfTime:
                 "compiled under other XLA options: compile it ahead from this run's config, data and options "
                 "(dew lower, target:ahead), with this Dew, and no plan recorded for another rung")
         return self.loaded()
+
+    def pretrace_admits(self, live_key: dict[str, JSON] | None, *, devices: Sequence,
+                        has_sampled: bool) -> bool:
+        """Whether this artifact's local pre-trace key, target, and build facts match `live_key` and
+        `devices` without deserializing executables (checked across ranks before loading, row 18790)."""
+        if (self.pretrace_key is None or live_key is None or live_key != self.pretrace_key
+                or self.built is None or (has_sampled and self.sampled is None)):
+            return False
+        found = list(devices)
+        if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
+            return False
+        if self.built.differences(BuildTarget.of(found)):
+            return False
+        return not (found and found[0].platform == "gpu" and not self._supports_device(gpu_target()))
+
+    def load_pretraced(self, *, devices: Sequence,
+                       has_sampled: bool) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None]:
+        """Deserialize the step (and optional sampled companion) after `pretrace_admits` was agreed across
+        every rank (row 18790)."""
+        found = list(devices)
+        step_exe = self.executable.loaded(found)
+        sampled_exe = (None if not has_sampled or self.sampled is None
+                       else self.sampled.executable.loaded(found))
+        return step_exe, sampled_exe
+
+    def pretrace_loaded(self, live_key: dict[str, JSON] | None, *, devices: Sequence,
+                        has_sampled: bool) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None] | None:
+        """Load the step (and optional sampled companion) without tracing JAX, Rime, or Mosaic when
+        `pretrace_admits` holds (row 18761); returns None on legacy artifacts or any mismatch so the caller
+        falls back to trace-and-verify (`taken`)."""
+        if not self.pretrace_admits(live_key, devices=devices, has_sampled=has_sampled):
+            return None
+        return self.load_pretraced(devices=devices, has_sampled=has_sampled)
+
+
+def autotune_digest(devices: Sequence) -> str:
+    """Digest of autotune state affecting compiled executables: `compiling.autotuned(devices)` plus any
+    loaded autotune results file or per-fusion autotune cache directory from `XLA_FLAGS` (row 18761)."""
+    flags = os.environ.get("XLA_FLAGS", "")
+    parts: list[object] = [compiling.autotuned(devices)]
+    for name, span in _xla_flags.spans(flags):
+        if name == "--xla_gpu_load_autotune_results" and "=" in span:
+            path = Path(span.split("=", 1)[1].strip("'\""))
+            if path.is_file():
+                parts.append((name, hashlib.sha256(path.read_bytes()).hexdigest()))
+            else:
+                parts.append((name, str(path)))
+        elif name == "--xla_gpu_per_fusion_autotune_cache_dir" and "=" in span:
+            path = Path(span.split("=", 1)[1].strip("'\""))
+            if path.is_dir():
+                entries = sorted((entry.name, entry.stat().st_size, entry.stat().st_mtime_ns)
+                                 for entry in path.iterdir() if entry.is_file())
+                parts.append((name, entries))
+            else:
+                parts.append((name, str(path)))
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence,
+                     mesh_shape: Mapping[str, int], links: Mapping[str, Link],
+                     gathered: int | None, inspection: bool, sampled_passes: bool,
+                     staging_sites: Sequence[str], split: int,
+                     rung: Mapping[str, JSON]) -> dict[str, JSON] | None:
+    """Build the validated pre-trace cache key stored on `AheadOfTime` and compared before tracing
+    (row 18761). Returns None when `digest` is unestablished."""
+    if digest is None:
+        return None
+    mesh_record: dict[str, JSON] = {axis: int(size) for axis, size in mesh_shape.items()}
+    topology_record: dict[str, JSON] = {
+        "generation": target.generation,
+        "multiprocessors": target.multiprocessors,
+        "devices": len(devices),
+        "mesh": mesh_record,
+        "chips": tpu_chips(devices),
+    }
+    link_records: list[JSON] = [
+        [axis, link.bytes_per_second, link.flops_per_second] for axis, link in sorted(links.items())
+    ]
+    sites_record: list[JSON] = [*sorted(staging_sites)]
+    return {
+        "version": 1,
+        "program": digest,
+        "xla_flags": " ".join(computation_flags()),
+        "topology": topology_record,
+        "autotune": autotune_digest(devices),
+        "links": link_records,
+        "gathered": gathered,
+        "inspection": inspection,
+        "sampled_passes": sampled_passes,
+        "staging_sites": sites_record,
+        "split": split,
+        "rung": dict(rung),
+    }
 
 
 DUMP_FLAGS = ("--xla_dump", "--xla_gpu_dump")
@@ -787,12 +893,25 @@ class AheadPrograms:
         return {name: program.loaded(devices) for name, program in self.programs.items()}
 
 
+_OPTIONAL_AHEAD_FIELDS = frozenset({"pretrace_key", "copies"})
+"""Optional cache-only `AheadOfTime` fields added after initial release; prior artifacts migrate cleanly with
+defaults (`None`, `()`) so they still reach trace-and-fingerprint admission (row 18795)."""
+
+
 def _saved[Saved: (AheadOfTime, AheadPrograms)](path: str | Path, kind: type[Saved], what: str) -> Saved:
     """What a `save` of `kind` wrote to `path`, refused where it is not one (`what` it holds), or where it
-    was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`)."""
+    was saved by a Dew whose `kind` held other fields than this one's (`_same_fields`), migrating known
+    optional pre-trace cache fields on prior `AheadOfTime` artifacts."""
     loaded = pickle.loads(Path(path).read_bytes())
     if not isinstance(loaded, kind):
         raise ValueError(f"{path} holds no {what} compiled ahead of time")
+    if isinstance(loaded, AheadOfTime) and kind is AheadOfTime:
+        held = set(vars(loaded))
+        known = {field.name for field in dataclasses.fields(AheadOfTime)}
+        if not (held - known) and (known - held) and (known - held) <= _OPTIONAL_AHEAD_FIELDS:
+            rebuilt = kind(**vars(loaded))
+            _same_fields(path, rebuilt, what)
+            return rebuilt
     _same_fields(path, loaded, what)
     return loaded
 
@@ -1859,6 +1978,17 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     programs = _step_programs(planned, starts, placed_shapes(start.abstract, start.shardings))
     need = programs_need(devices[0], [(compiled_memory(executable), held, built)
                                       for executable, held, built in programs])
+    pretrace_info = trainer._compiler._last_pretrace
+    pretrace_key = None
+    if pretrace_info is not None:
+        pretrace_key = pretrace_key_for(
+            pretrace_info.digest, target=target, devices=devices,
+            mesh_shape=trainer.device_mesh.shape, links=trainer._compiler.links(trainer.device_mesh),
+            gathered=pretrace_info.gathered, inspection=pretrace_info.inspection,
+            sampled_passes=pretrace_info.sampled_passes, staging_sites=pretrace_info.staging_sites,
+            split=planned.split, rung=pretrace_info.rung)
+    copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
+                   for path, dtype in sorted(planned.candidate.copies.items()))
     return AheadOfTime(
         generation, len(devices), dict(trainer.device_mesh.shape),
         _fingerprint(lowered, planned.options), Executable.of(compiled),
@@ -1870,7 +2000,8 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         built=dataclasses.replace(built, memory=need),
         refusals=refusals.refused_launches(), sampled=sampled,
         at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
-        starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()})
+        starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()},
+        pretrace_key=pretrace_key, copies=copies)
 
 
 def _step_programs(planned: Planned, starts: Started, placed: TrainState

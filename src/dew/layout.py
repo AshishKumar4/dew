@@ -813,6 +813,22 @@ def cached_coordinates(coordinates: Coordinates | None, shape: tuple[int, ...]) 
     return held
 
 
+def _slice_seq(array, start: int | None, stop: int | None, *, xp):
+    if xp is np:
+        return array[:, start:stop]
+    from dew.nn.scatter import slice_sequence
+
+    return slice_sequence(jnp.asarray(array), start, stop)
+
+
+def _gather_seq(values, positions, *, xp, like):
+    if xp is np:
+        return np.take_along_axis(np.asarray(values), positions, axis=1)
+    from dew.nn.scatter import gather_positions
+
+    return gather_positions(jnp.asarray(values), positions, like=like)
+
+
 def shifted_span(shape: tuple[int, ...], shift: int, *, valid=None, segments=None, xp=jnp):
     """Which `[B, S - shift]` source positions can reach the token `shift` places later: every
     intervening token is valid, including both endpoints, and their document IDs match. Padding
@@ -823,9 +839,10 @@ def shifted_span(shape: tuple[int, ...], shift: int, *, valid=None, segments=Non
     admitted = xp.ones((batch, width), bool)
     if valid is not None:
         for offset in range(shift + 1):
-            admitted = admitted & xp.asarray(valid[:, offset:offset + width], bool)
+            admitted = admitted & xp.asarray(_slice_seq(valid, offset, offset + width, xp=xp), bool)
     if segments is not None:
-        admitted = admitted & (segments[:, :width] == segments[:, shift:shift + width])
+        admitted = admitted & (_slice_seq(segments, None, width, xp=xp)
+                               == _slice_seq(segments, shift, shift + width, xp=xp))
     return admitted
 
 
@@ -851,24 +868,24 @@ def scored_targets(xp, tokens, pad_id: int | None, attention_mask, segment_ids, 
         if depth or segment_ids is None:
             raise ValueError("a target scored from its predecessor is its own token's, at depth 0 over the "
                              "segments its rows number")
-        before = xp.asarray(predecessors)[:, 1:]
+        before = _slice_seq(xp.asarray(predecessors), 1, None, xp=xp)
         real = xp.ones(tokens.shape, bool) if attention_mask is None else xp.asarray(attention_mask, bool)
-        source = xp.take_along_axis(real, xp.maximum(before, 0), axis=1)
-        counted = (before >= 0) & real[:, 1:] & source
+        source = _gather_seq(real, xp.maximum(before, 0), xp=xp, like=before)
+        counted = (before >= 0) & _slice_seq(real, 1, None, xp=xp) & source
     else:
         counted = shifted_span(tokens.shape, span, valid=attention_mask, segments=segment_ids, xp=xp)
     if pad_id is not None:
-        counted = counted & (tokens[:, span:] != pad_id)
+        counted = counted & (_slice_seq(tokens, span, None, xp=xp) != pad_id)
     if segment_ids is not None:
-        counted = counted & (segment_ids[:, span:] != 0)
+        counted = counted & (_slice_seq(segment_ids, span, None, xp=xp) != 0)
     if role is not None and roles is not None:
-        counted = counted & (roles[:, span:] == role)
+        counted = counted & (_slice_seq(roles, span, None, xp=xp) == role)
     if blocks is not None:
         # The state's block holds the target (`dew.nn.visibility.same_group`, which this module sits below):
         # the state at the target's predecessor where the rows carry forks.
-        source = (blocks[:, :-span] if before is None
-                  else xp.take_along_axis(xp.asarray(blocks), xp.maximum(before, 0), axis=1))
-        counted = counted & ~((source == blocks[:, span:]) & (source >= 0))
+        source = (_slice_seq(blocks, None, -span, xp=xp) if before is None
+                  else _gather_seq(blocks, xp.maximum(before, 0), xp=xp, like=before))
+        counted = counted & ~((source == _slice_seq(blocks, span, None, xp=xp)) & (source >= 0))
     return counted
 
 

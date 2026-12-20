@@ -368,16 +368,11 @@ def test_an_adapted_reads_inputs_hold_to_their_float64_truth(kind, valid, lead):
 
 @pytest.mark.parametrize("sources", [6, 17], ids=["six sources", "a core read's seventeen"])
 def test_an_adapted_reads_inputs_compile_to_one_unspilled_launch(sources):
-    """An adapted read's operands of its adapters' products (`mixed_sources.adapter_inputs`) over a looped
-    model's bf16 rows of 2048, every operand the program's own (a batch row's weights, trainable tables),
-    compiled for a compile-only B300: one row walk (`mixed_anchored_adapted`), its shares noted at each row
-    beside its normalized stream, no thread's registers spilled; past it XLA's work the weight rows' query
-    and known terms alone, no instruction over the tokens' rows (row 17674 review: constant tables folded
-    those products out of the program its witness compiled)."""
-    from dew.telemetry.instrumentation import PALLAS, custom_call_kind, hlo_instructions
+    """An adapted read's operands (`mixed_sources.adapter_inputs`) over a looped model's bf16 rows of 2048,
+    compiled for a compile-only B300 (row 18759): runs factored tensor-core/XLA scoring without emitting slow
+    scalar `mixed_anchored_adapted` row walks, spills zero registers, and avoids singleton-group scatters."""
+    from dew.telemetry.instrumentation import hlo_instructions
 
-    # More tokens than a row's features, so the weight rows' products ([D, R_a] as XLA lays them) are no
-    # token's.
     lead = (4, 1024)
     values, at, operands = _operands("anchored", lead=lead, width=2048, sources=sources)
     tables = (at, operands["queries"], operands["starts"], operands["bias"], operands["known"])
@@ -389,16 +384,15 @@ def test_an_adapted_reads_inputs_compile_to_one_unspilled_launch(sources):
                                             norm_eps=1e-6, scaled=True, dtype=jnp.bfloat16)
 
     with generation.assumed("sm103"), refusals.scope():
-        executable = lowered_for(inputs, specs, "sm103").compile()
+        lowered = lowered_for(inputs, specs, "sm103")
+        raw_calls = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)}
+        executable = lowered.compile()
         binaries = assembled.binaries(executable)
-    launched = [(b.kernel.split("__")[0], b.registers, b.frame) for b in binaries]
-    assert [name for name, *_ in launched] == ["mixed_anchored_adapted"], launched
-    assert all(not frame for *_, frame in launched), launched
-    placed = {"parameter", "get-tuple-element", "bitcast", "tuple"}
-    rowed = sorted({(each.op, each.dims) for each in hlo_instructions(executable).values()
-                    if not (each.op in placed or custom_call_kind(each.target) in PALLAS)
-                    and int(np.prod(each.dims[:-1])) >= int(np.prod(lead))})
-    assert not rowed, rowed
+    assert not any(name.startswith("mixed_anchored_adapted") for name in raw_calls), raw_calls
+    assert not any(b.spills or b.frame for b in binaries), binaries
+    wide_scatters = [inst for inst in hlo_instructions(executable).values()
+                     if "scatter" in inst.op and len(inst.dims) >= 2 and inst.dims[-1] == 2048]
+    assert not wide_scatters, wide_scatters
 
 
 @pytest.mark.mesh(devices=2)
@@ -596,8 +590,8 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
         binaries = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame)
                     for b in assembled.binaries(executable)]
     sparse = adapted and rows == 64
-    expected = (["mixed_anchored_adapted", "mixed_anchored_shift"] if sparse
-                else ["mixed_anchored_adapted"] if adapted else ["mixed_anchored"])
+    expected = (["mixed_anchored_shift"] if sparse
+                else [] if adapted else ["mixed_anchored"])
     assert calls == expected, (calls, all_calls)
     if adapted:
         padded_k = ((rows * rank + 63) // 64) * 64
@@ -609,7 +603,7 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
         else:
             assert any(call.name.split("__")[0] == "dew_gmm" and any(
                 op[0] == (rows, tokens) for op in call.signature[0]) for call in raw_calls), raw_calls
-        assert "mixed_anchored_adapted_shift" not in all_calls, all_calls
+        assert not any(name.startswith("mixed_anchored_adapted") for name in all_calls), all_calls
     assert binaries and not any(spills or frame for _, _, spills, frame in binaries), binaries
     temp = executable.memory_analysis().temp_size_in_bytes
     limit = (175 if sparse else 75 if adapted else 2) * 1024 * 1024
@@ -632,26 +626,110 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
             assert not refusals.misses()
             vag_bins = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame)
                         for b in assembled.binaries(vag_exe)]
-        want_vag = {"mixed_anchored_adapted", "mixed_anchored_adapted_reverse",
-                    "mixed_anchored_adapted_qgrad", "mixed_anchored_adapted_wgrad",
-                    "dew_gmm", "dew_tgmm"}
+        want_vag = {"dew_gmm", "dew_tgmm"}
         if sparse:
             want_vag |= {"mixed_anchored_shift", "mixed_anchored_shift_reverse",
                          "mixed_anchored_bgrad", "mixed_anchored_swgrad"}
         assert want_vag <= vag_calls, (vag_calls, list(vag_routes))
+        assert not any(name.startswith("mixed_anchored_adapted") for name in vag_calls), vag_calls
         # Qualify adapter dB launch at default precision: both matrix operands (`signature[0][1:3]`, after
         # stacked group tables) stay BF16 on tensor cores rather than promoting to FP32 / XLA (row 18028).
         assert any(call.name.split("__")[0] == "dew_tgmm"
                    and any(op[0][-1] == width for op in call.signature[1])
                    and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
                    for call in vag_raw), vag_raw
-        assert not any(name.startswith("mixed_anchored_adapted_shift") for name in vag_calls), vag_calls
         assert vag_bins and not any(spills or frame for _, _, spills, frame in vag_bins), vag_bins
         vag_temp = vag_exe.memory_analysis().temp_size_in_bytes
         vag_limit = (860 if sparse else 760) * 1024 * 1024
         assert vag_temp < vag_limit, (vag_temp, vag_limit)
         if chip == "sm103" and sparse:
             _check_width576_sparse_fallback_avoided(training_step, forward, specs, n, rows, rank)
+        elif chip == "sm103" and not sparse:
+            _check_derived_tile_non_aligned_pullback(n, rows, width)
+
+
+def _check_derived_tile_non_aligned_pullback(n: int, rows: int, width: int) -> None:
+    """Row 18794: `_tile_rows` derives its tile from live per-row footprint and active target L2 capacity
+    (shrinking for wider rows and smaller-L2 GPUs), and non-aligned packed BF16 batches process their tail
+    through the shared pullback body without padding full inputs/cotangents and matching the reference."""
+    from dew.nn import programs as dew_programs
+
+    with generation.assumed("sm103"):
+        tile_b300 = mixed_sources._tile_rows(12288, 102400)
+        tile_wide = mixed_sources._tile_rows(12288, 409600)
+    with generation.assumed("sm90"):
+        tile_h100 = mixed_sources._tile_rows(12288, 102400)
+    assert tile_wide < tile_b300 and tile_h100 < tile_b300, (tile_wide, tile_h100, tile_b300)
+
+    # Abstract non-aligned 1300-row trace under sm103 must scan full tiles + tail with zero full-operand pad.
+    non_aligned = 1300
+    abs_leaves = tuple(jax.ShapeDtypeStruct((1, non_aligned, width), jnp.bfloat16) for _ in range(n + 1))
+    abs_at = jax.ShapeDtypeStruct((1, non_aligned, rows), jnp.float32)
+    abs_q = jax.ShapeDtypeStruct((rows, width), jnp.float32)
+    abs_starts = jax.ShapeDtypeStruct((n,), jnp.float32)
+    abs_sw = jax.ShapeDtypeStruct((1, non_aligned, n), jnp.float32)
+    abs_nw = jax.ShapeDtypeStruct((1, non_aligned, width), jnp.float32)
+
+    def adapted_loss(leaves, at, queries, starts, share_w, norm_w):
+        values = (*leaves[:-2], mixed_sources.Partial(leaves[-2], leaves[-1]))
+        shares, normed = mixed_sources.adapter_inputs(
+            values, at, queries, starts=starts, norm_eps=1e-6, scaled=True, dtype=jnp.bfloat16)
+        return jnp.sum(shares * share_w) + jnp.sum(normed.astype(jnp.float32) * norm_w)
+
+    with generation.assumed("sm103"):
+        jaxpr = jax.make_jaxpr(jax.value_and_grad(adapted_loss, argnums=(0, 1, 2, 3)))(
+            abs_leaves, abs_at, abs_q, abs_starts, abs_sw, abs_nw)
+    full_pads = [
+        var.aval.shape for eqn in dew_programs.equations(jaxpr)
+        if eqn.primitive.name == "pad" for var in eqn.outvars
+        if isinstance(var.aval, ShapedArray) and var.aval.ndim >= 2
+        and var.aval.shape[-1] == width and var.aval.shape[0] >= non_aligned
+    ]
+    assert not full_pads, f"non-aligned packed pullback padded full operands: {full_pads}"
+
+    # Behavioral parity on non-aligned rows (`tile_b300 + 44` tail on sm103) with a nonuniform share
+    # cotangent across sources so tail query and row-weight gradients are strictly nonzero.
+    rng = np.random.default_rng(18794)
+    tail_rows = tile_b300 + 44
+    leaves_np = tuple(jnp.asarray(rng.normal(size=(1, tail_rows, width)) * 0.2, jnp.bfloat16)
+                      for _ in range(n + 1))
+    at_np = jnp.asarray(rng.normal(size=(1, tail_rows, rows)) * 0.2, jnp.float32)
+    q_np = jnp.asarray(rng.normal(size=(rows, width)) * 0.2, jnp.float32)
+    starts_np = jnp.asarray(rng.uniform(0.5, 1.5, size=(n,)), jnp.float32)
+    share_w_np = jnp.asarray(rng.normal(size=(1, tail_rows, n)), jnp.float32)
+    norm_w_np = jnp.asarray(rng.normal(size=(1, tail_rows, width)) * 0.1, jnp.float32)
+
+    def ref_loss(leaves, at, queries, starts, share_w, norm_w):
+        values = (*leaves[:-2], mixed_sources.Partial(leaves[-2], leaves[-1]))
+        flat_vals = tuple(
+            mixed_sources.Partial(v.state.reshape(-1, width), v.anchor.reshape(-1, width))
+            if isinstance(v, mixed_sources.Partial) else v.reshape(-1, width) for v in values)
+        shares, normed, *_ = mixed_sources._factored_read(
+            flat_vals, at.reshape(-1, rows), 1, queries, starts=starts, known=None, valid=None,
+            norm_eps=1e-6, scaled=True, anchored=False, dtype=jnp.bfloat16)
+        assert normed is not None
+        return (jnp.sum(shares * share_w.reshape(-1, n))
+                + jnp.sum(normed.astype(jnp.float32) * norm_w.reshape(-1, width)))
+
+    with generation.assumed("sm103"):
+        got_val, got_grads = jax.jit(jax.value_and_grad(adapted_loss, argnums=(0, 1, 2, 3)))(
+            leaves_np, at_np, q_np, starts_np, share_w_np, norm_w_np)
+    ref_val, ref_grads = jax.jit(jax.value_and_grad(ref_loss, argnums=(0, 1, 2, 3)))(
+        leaves_np, at_np, q_np, starts_np, share_w_np, norm_w_np)
+    assert_rows_near(np.asarray([[got_val]], np.float64), np.asarray([[ref_val]], np.float64),
+                     "non-aligned tiled adapted_inputs value", scaled=2e-3)
+    got_at_grad, got_q_grad = got_grads[1], got_grads[2]
+    tail_at = np.asarray(got_at_grad[:, tile_b300:], np.float64).reshape(-1, rows)
+    q_arr = np.asarray(got_q_grad, np.float64)
+    with pytest.raises(AssertionError):
+        assert_rows_near(np.zeros_like(tail_at), tail_at, "nonzero tail at gradient", scaled=1e-3)
+    with pytest.raises(AssertionError):
+        assert_rows_near(np.zeros_like(q_arr), q_arr, "nonzero query gradient", scaled=1e-3)
+    for got, ref in zip(jax.tree.leaves(got_grads), jax.tree.leaves(ref_grads), strict=True):
+        g, r = np.asarray(got, np.float64), np.asarray(ref, np.float64)
+        assert_rows_near(g.reshape(-1, g.shape[-1]), r.reshape(-1, r.shape[-1]),
+                         "non-aligned tiled adapted_inputs pullback",
+                         scaled=1e-2 if got.dtype == jnp.bfloat16 else 1e-4)
 
 
 def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: int, rows: int,
@@ -698,7 +776,7 @@ def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: in
 def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_walk_hold_truth():
     """Whole-source anchored `anchored_departure` on an Explicit `('sequence', 2)` mesh (`P(None,
     'sequence', None)`) stays rank-preserving across unadapted and adapted reads (no unplaced flatten), and
-    `_adapted_packed_shift` with sparse `TimeReads` `knot_weights` (both `Partial` shifted state and
+    `_adapted_shift` with sparse `TimeReads` `knot_weights` (both `Partial` shifted state and
     `state=None`, anchored and mixture) matches its float64 meaning forward and backward."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
@@ -759,7 +837,7 @@ def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_wa
             tables = attention_residuals.ReadTables(
                 queries=queries, bias=bias if anchored else None, adapter_a=a, adapter_b=b_mat)
             if interpret:
-                out = attention_residuals._adapted_packed_shift(
+                out = attention_residuals._adapted_shift(
                     values, at, None, jnp.asarray(starts_np), tables, None,
                     norm_eps=1e-6, scaled=True, shifted_partial=shifted, interpret=True)
             else:
@@ -833,7 +911,7 @@ def _check_bf16_partial_and_sparse_wide_parity() -> None:
             values = (*given, mixed_sources.Partial(st, anc))
             tables = attention_residuals.ReadTables(queries=q, bias=bi, adapter_a=a_m, adapter_b=b_m)
             if fused:
-                out = attention_residuals._adapted_packed_shift(
+                out = attention_residuals._adapted_shift(
                     values, at, None, starts, tables, None, norm_eps=1e-6, scaled=True,
                     shifted_partial=shifted, interpret=True)
             else:
@@ -951,7 +1029,7 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
 
         def packed_fn(vals, at, q, b_tbl, a_mat, b_mat):
             tables = attention_residuals.ReadTables(queries=q, bias=b_tbl, adapter_a=a_mat, adapter_b=b_mat)
-            out = attention_residuals._adapted_packed_shift(
+            out = attention_residuals._adapted_shift(
                 vals, at, vals[-1], starts, tables, None, norm_eps=1e-6, scaled=True, interpret=True)
             return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
 
@@ -1015,13 +1093,13 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
         exe = lowered.compile()
         assert not refusals.misses()
         bins = assembled.binaries(exe)
-    assert {"mixed_anchored_adapted", "dew_gmm", "dew_tgmm"} <= calls, calls
+    assert {"dew_gmm", "dew_tgmm"} <= calls, calls
     adapter_padded_k = ((3 * rule.adapter_rank + 63) // 64) * 64
     assert any(call.name.split("__")[0] == "dew_gmm" and any(
         op[0] == (3, 64) for op in call.signature[0]) for call in raw_calls), raw_calls
     assert any(call.name.split("__")[0] == "dew_tgmm" and any(
         op[0] == (1, adapter_padded_k, 128) for op in call.signature[1]) for call in raw_calls), raw_calls
-    assert not any(name.startswith("mixed_anchored_adapted_shift") for name in calls), calls
+    assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     assert bins and not any(b.spills or b.frame for b in bins), bins
 
 
@@ -1055,9 +1133,7 @@ def test_a_looped_models_later_reads_walk_only_their_unadapted_partial_offsets(a
         lowered = lowered_for(jax.grad(step), (params,), "sm103")
     walked = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)
               if call.name.startswith("mixed_")}
-    adapted_launches = {"mixed_anchored_adapted", "mixed_anchored_adapted_reverse",
-                        "mixed_anchored_adapted_qgrad", "mixed_anchored_adapted_wgrad"}
-    assert walked == (adapted_launches if adapters else SHARED_LAUNCHES), walked
+    assert walked == (set() if adapters else SHARED_LAUNCHES), walked
     if not adapters:
         # Row 17799: T4 (sm75) has neither Mosaic warpgroups nor sm80+ Triton, so FP16 looped reads stay XLA.
         from dew.nn import programs as dew_programs

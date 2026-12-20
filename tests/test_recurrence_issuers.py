@@ -79,11 +79,16 @@ def test_a_write_gates_training_issuers_hold_its_fast_backward_on_an_h100():
 class _Halved(template.Mosaic):
     """The template pricing each launch its tiles try or take another issuer for at half its price."""
 
-    def launch_prices(self, ba, tiles, target, *, training):
-        found = super().launch_prices(ba, tiles, target, training=training)
+    def _quoted(self, ba, tiles, target, *, training):
+        quote = super()._quoted(ba, tiles, target, training=training)
+        if quote is None:
+            return None
         product = tiles.product(training)
-        return found and {name: seconds / 2 if product.issuers.of(name) else seconds
-                          for name, seconds in found.items()}
+        per_kernel = tuple(
+            (name, seconds / 2 if product.issuers.of(name) else seconds)
+            for name, seconds in quote.per_kernel
+        )
+        return quote._replace(seconds=sum(seconds for _, seconds in per_kernel), per_kernel=per_kernel)
 
 
 def test_a_forward_alones_issuers_are_held_to_its_own_tiles():
@@ -100,9 +105,13 @@ def test_a_forward_alones_issuers_are_held_to_its_own_tiles():
         target = generation.gpu_target()
         tiles = template.MOSAIC.derived(bound, target)
         assert tiles is not None
+        legal_alone = dataclasses.replace(tiles, forward=None, issuers=mainloop.Issuers())
+        assert template.MOSAIC._product_holds(bound, legal_alone, target, training=False)
+        issued_legal = _Halved()._issued(bound, dataclasses.replace(tiles, forward=legal_alone), target)
         alone = dataclasses.replace(tiles, stages=64, forward=None, issuers=mainloop.Issuers())
         assert not template.MOSAIC._product_holds(bound, alone, target, training=False)
         issued = _Halved()._issued(bound, dataclasses.replace(tiles, forward=alone), target)
+    assert issued_legal.forward is not None and issued_legal.forward.issuers.chosen
     assert issued.forward == alone
 
 
