@@ -7,18 +7,26 @@ reaped through `ECHILD` on exit, inner timeout, or hard outer failsafe while pre
 incomplete (row 17701). Its output's end decides nothing: an escaped process keeping stdout open costs only
 the unread tail past `DRAIN_SECONDS`, never the shard."""
 
+import concurrent.futures
 import contextlib
 import ctypes
+import dataclasses
 import errno
+import hashlib
+import io
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 DRAIN_SECONDS = 30
 """How long a task's output is read after its subreaper ended and its tree was killed."""
@@ -199,7 +207,17 @@ def _wait_helper_or_ctrl(helper_pid: int, ctrl_r: int) -> bool:
 def _subreaper_main(seconds: float, status_fd: int, command: list[str]) -> int:
     subreaper_ok = _enable_subreaper()
     my_pid = os.getpid()
-    child = subprocess.Popen(command, start_new_session=True)
+    try:
+        child = subprocess.Popen(command, start_new_session=True)
+    except OSError as exc:
+        print(f"shard_task: payload spawn failed: {exc}", file=sys.stderr, flush=True)
+        _write_pipe_json(status_fd, {
+            "expired": False,
+            "returncode": None,
+            "launch_failed": True,
+            "complete": False,
+        })
+        return 0
     exited = _wait_exited_unreaped(child.pid, timeout=seconds)
     # Decide expiry strictly before signaling/reaping while `child.pid` is pinned unreaped so an
     # already-exited child (including `-9`/OOM) is never misclassified as 124 (row 17980).
@@ -211,6 +229,7 @@ def _subreaper_main(seconds: float, status_fd: int, command: list[str]) -> int:
     _write_pipe_json(status_fd, {
         "expired": expired,
         "returncode": child.returncode,
+        "launch_failed": False,
         "complete": reached_echild and subreaper_ok,
     })
     return 0
@@ -229,8 +248,23 @@ def _scope_main(seconds: float, status_fd: int, ctrl_r: int, command: list[str])
     inner helper reparents the payload and all separate-session descendants directly to this scope for
     kernel-pinned direct-child termination and reaping through `ECHILD`."""
     scope_subreaper_ok = _enable_subreaper()
-    helper_r, helper_w = os.pipe()
-    helper_pid = os.fork()
+    helper_r = helper_w = -1
+    try:
+        helper_r, helper_w = os.pipe()
+        helper_pid = os.fork()
+    except OSError as exc:
+        print(f"shard_task: helper fork failed: {exc}", file=sys.stderr, flush=True)
+        for fd in (helper_r, helper_w, ctrl_r):
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        _write_pipe_json(status_fd, {
+            "expired": False,
+            "returncode": None,
+            "launch_failed": True,
+            "complete": False,
+        })
+        return 0
     if helper_pid == 0:
         os.close(ctrl_r)
         os.close(status_fd)
@@ -241,6 +275,12 @@ def _scope_main(seconds: float, status_fd: int, ctrl_r: int, command: list[str])
             code = _subreaper_main(seconds, helper_w, command)
         except BaseException as exc:
             print(f"shard_task: helper launch failed: {exc}", file=sys.stderr, flush=True)
+            _write_pipe_json(helper_w, {
+                "expired": False,
+                "returncode": None,
+                "launch_failed": True,
+                "complete": False,
+            })
             code = 127
         finally:
             os._exit(code)
@@ -259,9 +299,12 @@ def _scope_main(seconds: float, status_fd: int, ctrl_r: int, command: list[str])
     strays_cleared, had_strays = _reap_direct_children(os.getpid(), REAP_GRACE_SECONDS)
     helper_meta = _read_pipe_json(helper_r)
     clean_helper = not outer_triggered and not had_strays
+    launch_failed = bool(helper_meta.get("launch_failed"))
     raw_helper_rc = helper_meta.get("returncode")
-    if isinstance(raw_helper_rc, int) and not isinstance(raw_helper_rc, bool):
-        helper_rc: int | None = raw_helper_rc
+    if launch_failed:
+        helper_rc: int | None = None
+    elif isinstance(raw_helper_rc, int) and not isinstance(raw_helper_rc, bool):
+        helper_rc = raw_helper_rc
     else:
         wait_rc = os.waitstatus_to_exitcode(helper_status)
         # Missing helper status on an otherwise exit-0 helper fails closed rather than turning a launch
@@ -270,17 +313,23 @@ def _scope_main(seconds: float, status_fd: int, ctrl_r: int, command: list[str])
     _write_pipe_json(status_fd, {
         "expired": bool(helper_meta.get("expired")) or outer_triggered,
         "returncode": None if outer_triggered else helper_rc,
+        "launch_failed": launch_failed and not outer_triggered,
         "complete": bool(helper_meta.get("complete")) and scope_subreaper_ok and clean_helper
         and strays_cleared,
     })
     return 0
 
 
+class PayloadLaunchError(OSError):
+    """Raised when the per-task subreaper could not spawn the payload process itself."""
+
+
 def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
         outer_grace: float = REAP_GRACE_SECONDS + 15.0) -> tuple[int, str, bool, float | None]:
     """`command`'s exact exit code (`124` on timeout; negative `-sig` preserved for signal termination such
     as `-9` on SIGKILL/OOM), its output, whether it ran past `seconds`, and the CPU-seconds spent by the
-    task and all its reaped descendants (or `None` when subtree reaping could not be confirmed complete)."""
+    task and all its reaped descendants (or `None` when subtree reaping could not be confirmed complete).
+    Raises `PayloadLaunchError` if the payload process itself could not be spawned."""
     status_r, status_w = os.pipe()
     ctrl_r, ctrl_w = os.pipe()
     os.set_inheritable(status_w, True)
@@ -318,6 +367,9 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
     proc.returncode = os.waitstatus_to_exitcode(status)
     meta = _read_pipe_json(status_r)
     reader.join(DRAIN_SECONDS)
+    output = "".join(lines)
+    if bool(meta.get("launch_failed")) and not outer_expired:
+        raise PayloadLaunchError(output.strip() or f"failed to spawn {command[0]!r}")
     timed_out = bool(meta.get("expired")) or outer_expired
     raw_rc = meta.get("returncode")
     if timed_out:
@@ -330,7 +382,364 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
     complete = bool(meta.get("complete")) and not outer_expired
     cpu_seconds = round(usage.ru_utime + usage.ru_stime, 2) if complete else None
     proc.returncode = rc
-    return rc, "".join(lines), timed_out, cpu_seconds
+    return rc, output, timed_out, cpu_seconds
+
+
+MAX_TASK_ARTIFACT_BYTES = 10 * 1024 * 1024
+MAX_SHARD_ARTIFACT_BYTES = 50 * 1024 * 1024
+MAX_TASK_ARTIFACT_FILES = 256
+MAX_SHARD_ARTIFACT_FILES = 2048
+
+
+def _collect_task_artifacts(
+    task_art: Path,
+    *,
+    shard_artifact_bytes: int,
+    shard_artifact_files: int,
+) -> tuple[list[tuple[str, bytes]], bool, int]:
+    """Scan `task_art` incrementally under per-task and per-shard caps, rejecting symlinks and
+    oversized trees so bounded evidence never exhausts runner memory."""
+    pending_files: list[tuple[str, bytes]] = []
+    task_bytes = 0
+    artifact_ok = True
+    file_limit = min(MAX_TASK_ARTIFACT_FILES, MAX_SHARD_ARTIFACT_FILES - shard_artifact_files)
+    entry_limit = max(0, MAX_TASK_ARTIFACT_FILES * 2)
+    scanned_entries = 0
+    stack = [task_art]
+    while stack and artifact_ok:
+        cur_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    scanned_entries += 1
+                    if scanned_entries > entry_limit or entry.is_symlink():
+                        artifact_ok = False
+                        break
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    if len(pending_files) >= file_limit:
+                        artifact_ok = False
+                        break
+                    path = Path(entry.path)
+                    rel = path.relative_to(task_art).as_posix()
+                    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                        artifact_ok = False
+                        break
+                    remaining = min(
+                        MAX_TASK_ARTIFACT_BYTES - task_bytes,
+                        MAX_SHARD_ARTIFACT_BYTES - shard_artifact_bytes - task_bytes,
+                    )
+                    try:
+                        st_size = entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        artifact_ok = False
+                        break
+                    if st_size > remaining:
+                        artifact_ok = False
+                        break
+                    try:
+                        with path.open("rb") as fh:
+                            raw = fh.read(remaining + 1)
+                    except OSError:
+                        artifact_ok = False
+                        break
+                    if len(raw) > remaining:
+                        artifact_ok = False
+                        break
+                    task_bytes += len(raw)
+                    pending_files.append((rel, raw))
+        except OSError:
+            artifact_ok = False
+            break
+    if not artifact_ok:
+        return [], False, 0
+    pending_files.sort(key=lambda item: item[0])
+    return pending_files, True, task_bytes
+
+
+@dataclasses.dataclass(frozen=True)
+class _TaskOutcome:
+    """Single typed outcome of one shard task: either a completed exit code or a `lost_reason`."""
+
+    out_file: Path
+    task_art: Path
+    elapsed: float
+    output: str
+    exit_code: int | None = None
+    timed_out: bool = False
+    cpu_seconds: float | None = None
+    lost_reason: str | None = None
+
+
+def _run_one_shard_task(
+    task: Mapping[str, Any],
+    *,
+    base_repo: Path,
+    input_sha: str,
+    mainline: str,
+    runner_tmp: Path,
+    base_env: Mapping[str, str],
+    venv_links: Mapping[str, Path],
+    fetched_src: Path,
+    base_src_caches: Sequence[Path],
+    worktrees: threading.Lock,
+    rust_handoff_so: Path | None,
+    rust_direct_ready: bool,
+    task_seconds: float,
+) -> _TaskOutcome:
+    """Execute one shard task inside an isolated detached worktree, converting any setup/spawn
+    exception once into a `_TaskOutcome(lost_reason=...)` while always removing its worktree."""
+    idx = int(task["idx"])
+    task_root = runner_tmp / f"task-{idx}"
+    task_tmp = task_root / "tmp"
+    task_art = task_root / "artifacts"
+    task_tree = task_root / "dew"
+    out_file = task_root / "verdict.json"
+    t0 = time.monotonic()
+    try:
+        task_tmp.mkdir(parents=True, exist_ok=True)
+        task_art.mkdir(parents=True, exist_ok=True)
+        env = {
+            **base_env,
+            "JAX_PLATFORMS": "cpu",
+            "PYTHONFAULTHANDLER": "1",
+            "DEW_TEST_CACHE": "off",
+            "DEW_MAINLINE": str(task.get("main") or mainline),
+            "TMPDIR": str(task_tmp),
+            "ARMADA_ARTIFACTS": str(task_art),
+            **({"DEW_RUST_READY": "1"} if rust_direct_ready else {}),
+        }
+        cmd = [
+            "python3",
+            "tools/armada/ci.py",
+            "task",
+            f"--python={task['python']}",
+            f"--tests={task['tests']}",
+            f"--split={task.get('split') or ''}",
+            f"--out={out_file}",
+            "--cache=off",
+            f"--census={task.get('census') or ''}",
+            f"--main={task.get('main') or mainline}",
+        ]
+        with worktrees:
+            subprocess.run(
+                ["git", "-C", str(base_repo), "worktree", "add", "-q", "--detach", str(task_tree), input_sha],
+                check=True,
+            )
+        for name, target in venv_links.items():
+            link_path = task_tree / name
+            if not os.path.lexists(link_path):
+                os.symlink(target, link_path)
+        if fetched_src.exists():
+            fetched_dst = task_tree / "tests" / "fixtures" / "fetched"
+            fetched_dst.parent.mkdir(parents=True, exist_ok=True)
+            if not os.path.lexists(fetched_dst):
+                os.symlink(fetched_src, fetched_dst)
+        for cache_dir in base_src_caches:
+            if cache_dir.is_dir():
+                rel_cache = cache_dir.relative_to(base_repo)
+                shutil.copytree(cache_dir, task_tree / rel_cache, dirs_exist_ok=True)
+        if rust_direct_ready and rust_handoff_so is not None:
+            (task_tree / "src").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(rust_handoff_so, task_tree / "src" / "_rime.abi3.so")
+        rc, output, timed_out, cpu_seconds = ran(cmd, cwd=str(task_tree), env=env, seconds=task_seconds)
+        return _TaskOutcome(
+            out_file=out_file,
+            task_art=task_art,
+            elapsed=round(time.monotonic() - t0, 2),
+            output=output,
+            exit_code=rc,
+            timed_out=timed_out,
+            cpu_seconds=cpu_seconds,
+        )
+    except Exception as exc:
+        reason = f"shard task setup/launch failed: {exc!r}"
+        return _TaskOutcome(
+            out_file=out_file,
+            task_art=task_art,
+            elapsed=round(time.monotonic() - t0, 2),
+            output=reason,
+            lost_reason=reason,
+        )
+    finally:
+        with worktrees:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(base_repo), "worktree", "remove", "--force", str(task_tree)],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            shutil.rmtree(task_tree, ignore_errors=True)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(base_repo), "worktree", "prune"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+
+def _record_shard_task_outcome(
+    *,
+    shard_id: int,
+    task: Mapping[str, Any],
+    outcome: _TaskOutcome,
+    cpu_class: str,
+    art_tar: tarfile.TarFile,
+    shard_artifact_bytes: int,
+    shard_artifact_files: int,
+) -> tuple[dict[str, Any], int, int, bool]:
+    """Assemble one task's durable verdict dict and archive its bounded artifacts into `art_tar`."""
+    idx = int(task["idx"])
+    tail = "\n".join(outcome.output.splitlines()[-120:])
+    if outcome.lost_reason is not None:
+        print(f"=== shard {shard_id} idx={idx} {task['name']} LOST ({outcome.elapsed:.1f} s)", flush=True)
+        if tail:
+            print(tail, flush=True)
+        return (
+            {
+                "exit": None,
+                "lost": True,
+                "seconds": outcome.elapsed,
+                "tail": tail,
+                "cpu_class": cpu_class,
+                "rows": None,
+                "artifacts": [],
+                "artifact_files": {},
+                "artifacts_complete": False,
+                "timed_out": False,
+                "oom_killed": False,
+                "cpu_seconds": None,
+            },
+            shard_artifact_bytes,
+            shard_artifact_files,
+            False,
+        )
+    rows_obj = None
+    if outcome.out_file.is_file():
+        try:
+            rows_obj = json.loads(outcome.out_file.read_text())
+        except ValueError:
+            rows_obj = None
+    pending_files, artifact_ok, task_bytes = (
+        _collect_task_artifacts(
+            outcome.task_art,
+            shard_artifact_bytes=shard_artifact_bytes,
+            shard_artifact_files=shard_artifact_files,
+        )
+        if outcome.task_art.is_dir()
+        else ([], True, 0)
+    )
+    artifact_files: dict[str, dict[str, Any]] = {}
+    archived_any = False
+    if artifact_ok and pending_files:
+        for rel, raw in pending_files:
+            info = tarfile.TarInfo(name=f"task-{idx}/{rel}")
+            info.size = len(raw)
+            info.mode = 0o644
+            art_tar.addfile(info, io.BytesIO(raw))
+            artifact_files[rel] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        shard_artifact_bytes += task_bytes
+        shard_artifact_files += len(pending_files)
+        archived_any = True
+    rc = outcome.exit_code
+    print(f"=== shard {shard_id} idx={idx} {task['name']} exit={rc} ({outcome.elapsed:.1f} s)", flush=True)
+    if rc != 0 and tail:
+        print(tail, flush=True)
+    return (
+        {
+            "exit": rc,
+            "seconds": outcome.elapsed,
+            "tail": tail,
+            "cpu_class": cpu_class,
+            "rows": rows_obj,
+            "artifacts": sorted(artifact_files),
+            "artifact_files": artifact_files,
+            "artifacts_complete": artifact_ok,
+            "timed_out": outcome.timed_out,
+            "oom_killed": rc in (137, -9),
+            "cpu_seconds": outcome.cpu_seconds,
+        },
+        shard_artifact_bytes,
+        shard_artifact_files,
+        archived_any,
+    )
+
+
+def run_shard(
+    *,
+    base_repo: Path,
+    input_sha: str,
+    shard_id: int,
+    tasks: Sequence[Mapping[str, Any]],
+    mainline: str,
+    runner_tmp: Path,
+    workers: int,
+    cpu_class: str,
+    base_env: Mapping[str, str],
+    rust_handoff_so: Path | None = None,
+    rust_direct_ready: bool = False,
+    task_seconds: float = 1200.0,
+) -> dict[str, dict[str, Any]]:
+    """Run every task of one GHA shard in its own isolated detached worktree, persisting each
+    completed task's verdict and bounded artifacts independently so a sibling's worktree setup
+    or launch failure marks only that task `lost` instead of discarding completed siblings."""
+    out_dir = runner_tmp / "shard-out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    art_tar_path = out_dir / f"shard-{shard_id}-artifacts.tar.gz"
+    venv_links = {p.name: p.resolve(strict=True) for p in base_repo.glob(".venv*")}
+    fetched_src = base_repo / "tests" / "fixtures" / "fetched"
+    base_src_caches = sorted((base_repo / "src").rglob("__pycache__")) if (base_repo / "src").is_dir() else []
+    worktrees = threading.Lock()
+
+    tasks_out: dict[str, dict[str, Any]] = {}
+    shard_artifact_bytes = 0
+    shard_artifact_files = 0
+    archived_any = False
+    with concurrent.futures.ThreadPoolExecutor(max(1, workers)) as pool:
+        futures = [
+            pool.submit(
+                _run_one_shard_task,
+                task,
+                base_repo=base_repo,
+                input_sha=input_sha,
+                mainline=mainline,
+                runner_tmp=runner_tmp,
+                base_env=base_env,
+                venv_links=venv_links,
+                fetched_src=fetched_src,
+                base_src_caches=base_src_caches,
+                worktrees=worktrees,
+                rust_handoff_so=rust_handoff_so,
+                rust_direct_ready=rust_direct_ready,
+                task_seconds=task_seconds,
+            )
+            for task in tasks
+        ]
+        with tarfile.open(art_tar_path, "w:gz") as art_tar:
+            for task, future in zip(tasks, futures, strict=True):
+                entry, shard_artifact_bytes, shard_artifact_files, added = _record_shard_task_outcome(
+                    shard_id=shard_id,
+                    task=task,
+                    outcome=future.result(),
+                    cpu_class=cpu_class,
+                    art_tar=art_tar,
+                    shard_artifact_bytes=shard_artifact_bytes,
+                    shard_artifact_files=shard_artifact_files,
+                )
+                tasks_out[str(int(task["idx"]))] = entry
+                archived_any = archived_any or added
+
+    if not archived_any:
+        art_tar_path.unlink(missing_ok=True)
+    part = out_dir / f"shard-{shard_id}.json.part"
+    part.write_text(json.dumps(tasks_out, indent=1) + "\n")
+    part.replace(out_dir / f"shard-{shard_id}.json")
+    return tasks_out
 
 
 if __name__ == "__main__":
