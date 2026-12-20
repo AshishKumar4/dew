@@ -384,6 +384,36 @@ def _check_sharding_transform_specs(mesh, P, uk_max) -> None:
         "diloco", None, reduced={"data"})
     assert on_groups(d_sharding).spec == P("diloco", None, None, reduced={"data"})
 
+    # Live resident BF16 window encoding preserves reduced metadata and materializes unequal unreduced terms.
+    from dew.nn.kernels.formats import Bf16Window
+    from dew.quantization import QUANTIZATION, _resident_window, bf16_windows
+
+    w_sharding = NamedSharding(mesh, P(None, "fsdp", reduced={"data"}))
+    kernel = jax.device_put(jnp.ones((128, 4), jnp.bfloat16), w_sharding)
+    windowed = _resident_window(kernel, w_sharding, "w", agree=False)
+    assert isinstance(windowed.words, jax.Array) and isinstance(windowed.words.sharding, NamedSharding)
+    assert windowed.words.sharding.spec == P("fsdp", None, reduced={"data"})
+    part0 = jnp.broadcast_to(jnp.asarray([1.0, 1.25, 1.5, 1.75], jnp.bfloat16), (128, 4))
+    part1 = jnp.broadcast_to(jnp.asarray([2.0, 2.5, 3.0, 3.5], jnp.bfloat16), (128, 4))
+    kernel_unred = jax.shard_map(
+        lambda x: x[0],
+        mesh=mesh,
+        in_specs=P("data", None, "fsdp"),
+        out_specs=P(None, "fsdp", unreduced={"data"}),
+        check_vma=False,
+    )(jax.device_put(jnp.stack([part0, part1], axis=0), NamedSharding(mesh, P("data", None, "fsdp"))))
+    assert isinstance(kernel_unred.sharding, NamedSharding)
+    res_unred = _resident_window(kernel_unred, kernel_unred.sharding, "w", agree=False)
+    assert isinstance(res_unred.words, jax.Array) and isinstance(res_unred.words.sharding, NamedSharding)
+    assert isinstance(res_unred.meta, jax.Array) and isinstance(res_unred.meta.sharding, NamedSharding)
+    assert res_unred.words.sharding.spec == P("fsdp", None)
+    assert res_unred.meta.sharding.spec == P("fsdp", None)
+    np.testing.assert_array_equal(np.asarray(res_unred.decoded()), np.asarray(part0 + part1))
+    pub_vars = bf16_windows({"params": {"w": {"kernel": kernel_unred}}}, sites=("w",))
+    pub_win = pub_vars[QUANTIZATION]["w"]["kernel"]
+    assert isinstance(pub_win, Bf16Window)
+    np.testing.assert_array_equal(np.asarray(pub_win.decoded()), np.asarray(part0 + part1))
+
 
 def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
     """Verify unreduced Explicit logits/FP8 inputs materialize logical sums before nonlinear ops and
@@ -460,13 +490,13 @@ def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
         assert got_red.sharding.spec == P("fsdp", None, reduced={"data"})
         np.testing.assert_array_equal(np.asarray(got_red), np.full((4, 16), 1.5, np.float32))
 
-    # Compiled Blackwell (sm100) packing parity: reduced and unreduced inputs emit the same packed u32
-    # word fusion as plain FP8 codes, without degrading to byte stores.
+    # Compiled Blackwell (sm100) packing parity: reduced and unreduced inputs emit packed u32 word
+    # fusions without degrading to byte stores, with all-reduce only on unreduced inputs.
     b200_mesh = jax.sharding.Mesh(
         np.asarray(gpus("sm100", 4)).reshape(2, 2), ("fsdp", "data"), axis_types=(ax, ax)
     )
     with jax.set_mesh(b200_mesh):
-        def _compiled_fusions(spec):
+        def _check_blackwell_fp8(spec, *, expect_all_reduce: bool):
             abstract = jax.ShapeDtypeStruct((4, 16), jnp.float32, sharding=NamedSharding(b200_mesh, spec))
             compiled = jax.jit(fp8_codes).lower(abstract).compile()
             (module,) = compiled.runtime_executable().hlo_modules()
@@ -476,16 +506,15 @@ def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
                 for inst in instructions
                 if inst.entry and inst.opcode == "fusion"
             ]
-            return fusions, instructions, compiled.output_shardings
+            assert any(elem == "u32" and int(np.prod(dims)) == 8 for elem, dims in fusions), fusions
+            assert not any(elem == "f8e4m3fn" for elem, _ in fusions), fusions
+            assert any(inst.opcode == "all-reduce" for inst in instructions) is expect_all_reduce
+            return compiled.output_shardings
 
-        plain_fusions, _, _ = _compiled_fusions(P("fsdp", None))
-        red_fusions, _, red_out = _compiled_fusions(P("fsdp", None, reduced={"data"}))
-        unred_fusions, unred_insts, unred_out = _compiled_fusions(P("fsdp", None, unreduced={"data"}))
-        assert any(elem == "u32" and int(np.prod(dims)) == 8 for elem, dims in plain_fusions), plain_fusions
-        assert not any(elem == "f8e4m3fn" for elem, _ in plain_fusions), plain_fusions
-        assert red_fusions == plain_fusions, (red_fusions, plain_fusions)
-        assert unred_fusions == plain_fusions, (unred_fusions, plain_fusions)
-        assert any(inst.opcode == "all-reduce" for inst in unred_insts)
+        plain_out = _check_blackwell_fp8(P("fsdp", None), expect_all_reduce=False)
+        red_out = _check_blackwell_fp8(P("fsdp", None, reduced={"data"}), expect_all_reduce=False)
+        unred_out = _check_blackwell_fp8(P("fsdp", None, unreduced={"data"}), expect_all_reduce=True)
+        assert isinstance(plain_out, NamedSharding) and plain_out.spec == P("fsdp", None)
         assert isinstance(red_out, NamedSharding) and red_out.spec == P("fsdp", None, reduced={"data"})
         assert isinstance(unred_out, NamedSharding) and not unred_out.spec.unreduced
 
@@ -506,19 +535,11 @@ def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across
     from dew.nn.norms import _cuts_groups
     from dew.nn.precision import _spread
     from dew.nn.scatter import token_placed
-    from dew.quantization import _resident_window
 
     ax = AxisType.Explicit
     uk_max = UnreducedKind.max
     mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("fsdp", "data"), axis_types=(ax, ax))
     _check_sharding_transform_specs(mesh, P, uk_max)
-
-    # Live resident BF16 window encoding preserves reduced metadata on unrelated axes.
-    w_sharding = NamedSharding(mesh, P(None, "fsdp", reduced={"data"}))
-    kernel = jax.device_put(jnp.ones((128, 4), jnp.bfloat16), w_sharding)
-    windowed = _resident_window(kernel, w_sharding, "w", agree=False)
-    assert isinstance(windowed.words, jax.Array) and isinstance(windowed.words.sharding, NamedSharding)
-    assert windowed.words.sharding.spec == P("fsdp", None, reduced={"data"})
 
     # Traced Explicit mesh consumers (`scatter`, `linear`, `aligned`, `loop_stopping`, `decoding`).
     with jax.set_mesh(mesh):

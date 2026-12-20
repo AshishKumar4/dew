@@ -648,7 +648,10 @@ def _window(kernel: jax.Array | np.ndarray, site: str):
     from jax.sharding import NamedSharding
 
     from dew.nn.kernels.formats import Bf16Window
+    from dew.nn.sharding import sums_taken
 
+    if isinstance(kernel, jax.Array):
+        kernel = sums_taken(kernel)
     if (isinstance(kernel, jax.Array) and jax.process_count() > 1
             and isinstance(sharding := kernel.sharding, NamedSharding)):
         processes = {device.process_index for device in sharding.device_set}
@@ -673,8 +676,11 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     from dew._coordination import agreed
     from dew.nn.kernels.formats import Bf16Window, window_planes
     from dew.nn.kernels.templates.gemm.packed import WINDOW
-    from dew.nn.sharding import spec_partitions, with_partitions
+    from dew.nn.sharding import spec_partitions, sums_taken, with_partitions
 
+    kernel = sums_taken(kernel)
+    if isinstance(kernel.sharding, NamedSharding):
+        sharding = kernel.sharding
     depth, width = kernel.shape
     rows, columns = spec_partitions(sharding.spec, 2)[:2]
     # The depth's partition's size: a named axis of one device leaves each column whole.
