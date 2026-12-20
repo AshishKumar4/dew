@@ -356,7 +356,7 @@ class MosaicTgmm(_Mosaic):
         ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
         # The rows' bytes their prologue's side tiles' too (`_rows_bytes`: a parted prologue's ranges).
-        itemsizes = (_rows_bytes(ba), ba.arguments['cotangent'].dtype.itemsize)
+        itemsizes = (_rows_bytes(ba), jax.dtypes.itemsize_bits(ba.arguments['cotangent'].dtype) / 8)
         step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
                                     terms=mosaic_gpu.formed_terms(self._formed(ba)),
                                     gathered_dtypes=self._gathered_dtypes(ba), gathered_steps=True)
@@ -372,7 +372,7 @@ class MosaicTgmm(_Mosaic):
         part = (tile.share, pricing.tile_columns(tile, family))
         hooks = effective_hooks(ba)
         dtype = jnp.dtype(ba.arguments['out_dtype'])
-        columns = mosaic_tgmm.read_out_columns(family, tile, dtype, hooks.after())
+        columns = mosaic_tgmm.gradient_read_columns(family, tile, dtype, hooks.after())
         loaded = pricing.read_out_seconds(tile, family, target, read=columns, stored=dtype.itemsize)
         finishing = pricing.finishing_seconds(_hook_work(hooks, 'epilogue', family), groups * depth * width,
                                               target)

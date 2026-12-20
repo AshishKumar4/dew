@@ -242,6 +242,10 @@ def _chain_cells() -> tuple[Cell, ...]:
     """Compare the fused value and gradients with the projections apart on each recipe's GPU."""
     at_run = "bitwise output and gradient comparisons need the compiled chain and separate projections to run"
     return (
+        *(Cell(f"the pair's grouped {recipe} gradient holds check 1 with an empty group",
+               functools.partial(gemm_tcgen05.paired_block_gradient_holds_check_1, recipe), "sm100",
+               native={"launch": "tcgen05 tcgen05.pair", "format": recipe, "pass": "grouped gradient"})
+          for recipe in ("mxfp8", "nvfp4")),
         *(Cell(f"a blockwise GELU chain holds Check 1 with exact gradients: {rows} rows",
                functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
                                  interpret=False), "sm90",
@@ -517,10 +521,6 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
                      "replicated, a slot of two tiles of rows sliced whole",
                native={"launch": "tcgen05 tcgen05.pair", "format": "mxfp8", "tile": name})
           for name, tile in gemm_tcgen05.MX_PAIRS.items()),
-        *(Cell(f"the pair's grouped {recipe} gradient holds check 1 with an empty group",
-               functools.partial(gemm_tcgen05.paired_block_gradient_holds_check_1, recipe), "sm100",
-               native={"launch": "tcgen05 tcgen05.pair", "format": recipe, "pass": "grouped gradient"})
-          for recipe in ("mxfp8", "nvfp4")),
         *_chain_cells(),
         *(Cell(f"a pair's partial extents hold check 1: {rows}x{depth}x{width}{' transposed' * transposed}",
                functools.partial(gemm_tcgen05.a_pairs_partial_extents_hold_check_1_on_blackwell, rows, depth,

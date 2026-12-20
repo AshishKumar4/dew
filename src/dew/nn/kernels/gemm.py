@@ -1772,13 +1772,7 @@ def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax
     return product
 
 
-def _summed(acc: jax.Array) -> jax.Array:
-    """A product's scaled sums as they are (`SUMMED`)."""
-    return acc
-
-
-SUMMED = ColumnLocal(_summed, rows_local=True)
-"""`nvfp4_block_product`'s epilogue: its scaled sums as they are, each column's and each row's its own."""
+SUMMED = ColumnLocal(jnp.asarray, rows_local=True)
 
 
 def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax.Array, *,

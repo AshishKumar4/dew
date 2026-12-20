@@ -2271,8 +2271,9 @@ def test_a_tcgen05_family_turned_to_a_count_is_one_family_and_lays_row_tiled_sca
     block-scale slot of two tiles of rows (a 256-column pair product's matrix scales, an MXFP8 step's four
     scales a row) takes its two tiles' columns, twice a one-tile slot's, within tensor memory
     (`stream_tensor_columns`, the slot a slice of whole tiles of rows); one two tiles of scale columns wide
-    too (an NVFP4 step's eight scales a row), which the pinned JAX's tensor-memory refs slice by rows no
-    more, more than all of tensor memory, so no tile is derived holding one."""
+    too (an NVFP4 step's eight scales a row), which the JAX fork's tensor-memory refs slice by rows at their
+    row stride, its tiles' columns again, twice the narrow slot's (row 17868: refused, more than all of
+    tensor memory, it kept a B300's NVFP4 product to one CTA's 128 columns)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     pair = mosaic_sm100.PAIR
@@ -2285,7 +2286,8 @@ def test_a_tcgen05_family_turned_to_a_count_is_one_family_and_lays_row_tiled_sca
         single = one.stream_tensor_columns({"rows": ((1, 1, 32, 16), scales)}, 5)
         double = one.stream_tensor_columns({"matrix": ((2, 1, 32, 16), scales)}, 5)
         assert (double, double <= columns) == (2 * single, True), (single, double, columns)
-        assert one.stream_tensor_columns({"matrix": ((2, 2, 32, 16), scales)}, 5) > columns
+        wide = one.stream_tensor_columns({"matrix": ((2, 2, 32, 16), scales)}, 5)
+        assert (wide, wide <= columns) == (2 * double, True), (double, wide, columns)
 
 
 def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_not():

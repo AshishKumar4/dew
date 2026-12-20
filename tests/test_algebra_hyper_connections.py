@@ -995,9 +995,9 @@ def _check_gated_read_sm103(make_step, mode: str, hc: int, width: int, rank: int
 def test_a_gated_heads_projection_exposes_the_values_its_pullback_reads():
     """A head has no injection. Its down projection can absorb the cast of the scaled gate while
     the reverse of the up projection consumes that cast. Both launches must agree on the saved value."""
-    import dew
     from kernel_compile import compiling_for
 
+    import dew
     from dew.nn.hyper_connections import GatedResidual, HyperConnections
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
@@ -1009,7 +1009,7 @@ def test_a_gated_heads_projection_exposes_the_values_its_pullback_reads():
     params = jax.eval_shape(site.init, jax.random.key(0), streams)
 
     def step(params, x, dy):
-        read, pull = jax.vjp(lambda p, s: site.apply(p, s).read, params, x)
+        read, pull = jax.vjp(lambda p, s: site.apply(p, s)[0], params, x)
         return read, pull(dy)
 
     dy = jax.ShapeDtypeStruct((1, 8192, 2048), jnp.bfloat16)

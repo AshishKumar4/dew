@@ -407,7 +407,7 @@ def _stored_chunks(family: mosaic.Family, summed, store: Callable, place: tuple,
                    sides_at: Callable | None = None, columns: int | None = None) -> None:
     """Dew: a `tgmm` tile's columns stored as its family reads them out (`chunks`: a register home's whole,
     tensor memory's a chunk at a time, `columns` of them where its epilogue's read-out narrows it,
-    `read_out_columns`), each at its column (`store(value, place)`), through `epilogue` where given
+    `gradient_read_columns`), each at its column (`store(value, place)`), through `epilogue` where given
     (`tgmm`'s), beside its side tiles' same columns where it reads any (`sides_at(start, columns)`,
     `_side_tiles`)."""
     row_start, first_row, stored, column, *ladder = place
@@ -445,7 +445,7 @@ def _side_tiles(family: mosaic.Family, sides: tuple, wg, origins: dict, group, r
     return at
 
 
-def read_out_columns(family: mosaic.Family, tiles: Tiles, dtype, epilogue) -> int | None:
+def gradient_read_columns(family: mosaic.Family, tiles: Tiles, dtype, epilogue) -> int | None:
     """Dew: the columns a `tgmm` tile's epilogue reads its accumulator out at (`hooks.read_out`: a
     column-local hook's narrower staging's on tensor memory), the one read-out its pricing, its traced
     epilogue and its register model read (row 17765: a B300's hook run on 64 columns its plan sized at
@@ -573,7 +573,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
             awaits, finish = _tgmm_finishing(
                 family, tiles, (side_gmems[len(prologue_operands):], side_smems, side_barriers), m=m,
                 o_gmems=o_gmems, partials=None if tail is None else (workspace, ready, pairs), beside=beside,
-                epilogue=epilogue, read=read_out_columns(family, tiles, out_dtype, epilogue[0]))
+                epilogue=epilogue, read=gradient_read_columns(family, tiles, out_dtype, epilogue[0]))
             walks = (walk.slots,) if tail is None else (tail.segments, pairs)
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
@@ -706,7 +706,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     beside its side tiles (`sides`: their refs, staging and barriers, `_side_tiles`; none beside, taken as
     `awaited` hands them where its walk copied them, or loaded by a tail tile's combiner,
     `_tgmm_finishing`), an empty group's too; each a chunk of `read` columns at a time where its epilogue's
-    read-out narrows its issuer's (`read_out_columns`)."""
+    read-out narrows its issuer's (`gradient_read_columns`)."""
     finish, side_axes = epilogue
     gmems, smems, barriers = sides
     sides = tuple(zip(gmems, side_axes, smems, barriers, strict=True))

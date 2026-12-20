@@ -89,15 +89,15 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     return cost.repeated(work, 1 / (rows * columns))
 
 
-def _rows_bytes(ba) -> int:
+def _rows_bytes(ba) -> float:
     """The bytes an element of a call's rows moves from device memory: its tokens' and each of its
     prologue's side tiles' along its rows and depth (a parted prologue's further ranges, a gated one's other
     half), loaded beside them a step at a time; a side vector's a share of a row's, priced none."""
     from .templates.axes import held as held_axes
 
     sides = zip(ba.arguments.get('prologue_operands', ()), ba.arguments['hooks'].prologue_axes, strict=True)
-    return jnp.dtype(ba.arguments['tokens'].dtype).itemsize + sum(
-        jnp.dtype(side.dtype).itemsize for side, side_axes in sides if len(held_axes(side_axes)) > 1)
+    return jax.dtypes.itemsize_bits(ba.arguments['tokens'].dtype) / 8 + sum(
+        jax.dtypes.itemsize_bits(side.dtype) / 8 for side, side_axes in sides if len(held_axes(side_axes)) > 1)
 
 
 def _epilogue_sides(ba) -> tuple:
@@ -949,8 +949,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # 514 us a call on the pair's 128 x 128, 317 on one CTA's 128 x 512), the pair's of a tie (row 17349).
         apart = call.arguments.get('beside') or call.arguments.get('chained')
         tabled = self._gathered(ba) is not None or ba.arguments.get('scatter') is not None
+        # A pair doubles the accumulator width, possibly leaving only one turn beside its scales.
+        # Price that lost overlap against a single CTA's walk instead of taking the first legal pair.
         ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
-                  if tabled and not apart else None)
+                  if (tabled or self.BLOCK_SCALED) and not apart else None)
         for layouts in self._groups(ba, target):
             tiles = []
             for tried in derivation.paired_first(layouts, rows, narrower=True):
@@ -1128,6 +1130,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _admits(self, ba, config, target):
         return self.candidate(ba, config, target) and self.dense_hook_geometry(ba, config, target)
+
+    def lacks_hook_span(self, ba, target):
+        """Whether the hook alone keeps an otherwise legal tile from covering the call."""
+        from .templates.gemm.locality import needs_whole_axes
+
+        if not needs_whole_axes(ba.arguments['hooks']) or not self._capable(ba, target):
+            return False
+        tile = self._derived(ba, target, candidate=self.candidate)
+        return tile is not None and self._held(ba, tile, target, self.candidate)
 
     def dense_hook_geometry(self, ba, config, target):
         """`_GroupedLaunch.dense_hook_geometry` of a launch whose fragments run its hooks' programs: a hook
@@ -2066,7 +2077,7 @@ class MosaicGmm(_Mosaic):
         rows' bytes their prologue's side tiles' too (`_rows_bytes`: a parted prologue's further ranges)."""
         from .templates.gemm import pricing
 
-        rows, matrix = _rows_bytes(ba), jnp.dtype(ba.arguments['kernel'].dtype).itemsize
+        rows, matrix = _rows_bytes(ba), jax.dtypes.itemsize_bits(ba.arguments['kernel'].dtype) / 8
         if (count := self._formed(ba)) is not None:
             return (rows, 2 * count), (pricing.Decoded(0, 1), None)
         return ((matrix, rows) if tile.swapped else (rows, matrix)), (None, None)
