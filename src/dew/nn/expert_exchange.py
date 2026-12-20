@@ -95,14 +95,22 @@ def wired_rows(recipe: str, rows: jax.Array) -> Wired:
                                  axis=-1), recipe)
 
 
+def wire_unpacked(payload: jax.Array, depth: int) -> formats.MxFp8:
+    """Unpack an MXFP8 wire payload (`wired_rows('mxfp8', ...).payload`, `[rows, depth + depth // 32]` uint8)
+    into typed `MxFp8(codes, scales)` without decoding to floating point (row 17855)."""
+    codes = jax.lax.bitcast_convert_type(payload[:, :depth], jnp.float8_e4m3fn)
+    scales = jax.lax.bitcast_convert_type(payload[:, depth:], jnp.float8_e8m0fnu)
+    return formats.MxFp8(codes, scales)
+
+
 def wire_decoded(recipe: str, payload: jax.Array, depth: int, dtype: Dtype) -> jax.Array:
     """Rows of `depth` values from their `recipe` quantization's bytes (`wired_rows`'s `payload`), each code
     times its scale in `dtype`: exact, an E4M3 code times a power of two being held by any float of eight
     exponent bits wherever it is normal there; a row of zero bytes zero."""
+    if recipe == 'mxfp8':
+        return wire_unpacked(payload, depth).decoded(dtype)
     codes = jax.lax.bitcast_convert_type(payload[:, :depth], jnp.float8_e4m3fn)
     held = payload[:, depth:]
-    if recipe == 'mxfp8':
-        return formats.MxFp8(codes, jax.lax.bitcast_convert_type(held, jnp.float8_e8m0fnu)).decoded(dtype)
     scales = jax.lax.bitcast_convert_type(held.reshape(held.shape[0], held.shape[1] // 4, 4), jnp.float32)
     blocks = codes.astype(jnp.float32).reshape(codes.shape[0], scales.shape[1], -1) * scales[..., None]
     return blocks.reshape(codes.shape).astype(dtype)
@@ -331,17 +339,80 @@ def _largest(first: tuple[jax.Array, ...], second: tuple[jax.Array, ...]) -> tup
     return tuple(jnp.maximum(one, other) for one, other in zip(first, second, strict=True))
 
 
+def _mx_landed_aval(landing_rows: int, depth: int) -> formats.MxFp8:
+    """Abstract `MxFp8` operand for `landing_rows` landed rows of `depth` features (`wire_unpacked`)."""
+    wire_width = depth + depth // formats.formats_of.MXFP8.depth
+    return jax.eval_shape(lambda buf: wire_unpacked(buf, depth),
+                          jax.ShapeDtypeStruct((landing_rows, wire_width), jnp.uint8))
+
+
+def _round_exchange(projected: Callable, held, send: jax.Array, leaves: list, wide: list,
+                    sent: Runs, received: Runs, held_runs, *, landing_rows: int, updates: int | None,
+                    return_into: jax.Array | None = None, slots: int = 0,
+                    wired_send: Wired | None = None, wire_mxfp8: bool = False
+                    ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """One exchange round shared by `wired_round` and `overflow_rounds`: sends rows into `landing_rows`,
+    projects where they landed, and returns into `return_into` (or a fresh `[slots, width]` buffer when
+    None). Under `wire_mxfp8` with `wired_send`, unpacks typed `MxFp8(codes, scales)` directly into
+    `projected` without decoding to floating point (row 17855)."""
+    if wired_send is not None and wire_mxfp8:
+        landed = _ragged(
+            wired_send.payload,
+            jnp.zeros((landing_rows, wired_send.payload.shape[1]), wired_send.payload.dtype),
+            sent, received, updates=updates)
+        arrived = wire_unpacked(landed, send.shape[-1])
+        rows, observed = projected(held, arrived, leaves, wide, held_runs)
+        target = jnp.zeros((slots, rows.shape[-1]), rows.dtype) if return_into is None else return_into
+        return _ragged(rows, target, received, sent, updates=updates), observed
+    arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                         updates=updates, wired=wired_send)
+    rows, observed = projected(held, arrived, leaves, wide, held_runs)
+    target = jnp.zeros((slots, rows.shape[-1]), rows.dtype) if return_into is None else return_into
+    return _exchanged(rows, target, received, sent, updates=updates), observed
+
+
+def wired_round(projected: Callable, send: jax.Array, wired: Wired,
+                leaves: list, wide: list, sent: Runs, received: Runs, held_runs, *,
+                landing_rows: int, slots: int, updates: int | None
+                ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Single-round wired MXFP8 exchange and projection (`moe._rounds`, row 17855): where no derivative is
+    taken, moves `wired.payload` over `_ragged`, unpacks typed `MxFp8(codes, scales)` without decoding to
+    float, and feeds `projected` directly into the first MXFP8 product; under any derivative, exchanges plain
+    `send` through `_exchanged` and `projected` (`differentiated_meaning=True`)."""
+    arrived_aval = jax.ShapeDtypeStruct((landing_rows, send.shape[-1]), send.dtype)
+    plain_proj, plain_held, _, _ = _staged(projected, arrived_aval, leaves, wide, held_runs)
+    wired_proj, wired_held, _, _ = _staged(
+        projected, _mx_landed_aval(landing_rows, send.shape[-1]), leaves, wide, held_runs)
+
+    def value(send, payload, leaves, wide, sent, received, held_runs, plain_held, wired_held):
+        del plain_held
+        return _round_exchange(wired_proj, wired_held, send, leaves, wide, sent, received, held_runs,
+                               landing_rows=landing_rows, updates=updates, slots=slots,
+                               wired_send=Wired(payload, wired.recipe), wire_mxfp8=True)
+
+    def meaning(send, payload, leaves, wide, sent, received, held_runs, plain_held, wired_held):
+        del payload, wired_held
+        return _round_exchange(plain_proj, plain_held, send, leaves, wide, sent, received, held_runs,
+                               landing_rows=landing_rows, updates=updates, slots=slots)
+
+    call = bind(Statement("test_a_wired_expert_exchange_holds_every_order", meaning=meaning),
+                Realization(value, differentiated_meaning=True))
+    return call(send, wired.payload, leaves, wide, sent, received, held_runs, plain_held, wired_held)
+
+
 def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array],
                     rounds: jax.Array, leaves: list, wide: list, *,
                     slots: int, landing_rows: int, most_rounds: int, share: int, updates: int | None,
-                    wire: str | None = None, wire_dtype: Dtype | None = None
+                    wire: str | None = None, wire_dtype: Dtype | None = None,
+                    wire_mxfp8: bool = False
                     ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """An exchange's rounds (`moe._rounds`) folded into one total and largest magnitudes, as one bound loop
     over every round the routing takes (`0 .. rounds - 1`, of `most_rounds` it may take): each round's runs
     from its start (`runs_of`), its rows of `routed()` sent over them (under `wire`, where no derivative is
-    taken, as the wire's quantization of them) into `landing_rows` rows, projected there
-    (`projected(rows, leaves, wide, runs)`: its rows and their largest magnitudes) and sent back into the
-    total.
+    taken, as the wire's quantization of them; under MXFP8 with `wire_mxfp8=True`, unpacked directly into
+    typed `MxFp8(codes, scales)` without decoding to float, row 17855) into `landing_rows` rows, projected
+    there (`projected(rows, leaves, wide, runs)`: its rows and their largest magnitudes) and sent back into
+    the total.
 
     Unifying round 0 with any overflowing rounds inside one bound loop avoids duplicating the entire
     exchange/projection HLO per layer and keeps both the `[slots, width]` send buffer and `[slots, width]`
@@ -358,6 +429,11 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
     arrived_aval = send_aval.update(shape=(landing_rows, send_aval.shape[-1]))
     projecting, projected_held, proj_avals, proj_tree = _staged(
         projected, arrived_aval, leaves, wide, runs_out[2])
+    wired_proj = None
+    wired_held: list = []
+    if wire == 'mxfp8' and wire_mxfp8:
+        wired_proj, wired_held, _, _ = _staged(
+            projected, _mx_landed_aval(landing_rows, send_aval.shape[-1]), leaves, wide, runs_out[2])
     rows_aval, observed_avals = jax.tree.unflatten(proj_tree, proj_avals)
     assert isinstance(rows_aval, ShapedArray)
     out_width, out_dtype = rows_aval.shape[-1], rows_aval.dtype
@@ -369,14 +445,21 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
         return total, observed
 
     def folded(wired_send: Wired | None, index, total, observed, send, leaves, wide, runs_held,
-               projected_held):
+               projected_held, wired_held):
         sent, received, runs_read = runs(runs_held, index * share)
-        arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
-                             updates=updates, wired=wired_send)
-        rows, more = projecting(projected_held, arrived, leaves, wide, runs_read)
-        return _exchanged(rows, total, received, sent, updates=updates), _largest(observed, more)
+        if wired_send is not None and wired_proj is not None:
+            returned, more = _round_exchange(
+                wired_proj, wired_held, send, leaves, wide, sent, received, runs_read,
+                landing_rows=landing_rows, updates=updates, return_into=total,
+                wired_send=wired_send, wire_mxfp8=True)
+        else:
+            returned, more = _round_exchange(
+                projecting, projected_held, send, leaves, wide, sent, received, runs_read,
+                landing_rows=landing_rows, updates=updates, return_into=total,
+                wired_send=wired_send, wire_mxfp8=False)
+        return returned, _largest(observed, more)
 
-    def looped(rounds, leaves, wide, runs_held, projected_held, rebuilt_held, *, use_wire: bool):
+    def looped(rounds, leaves, wide, runs_held, projected_held, rebuilt_held, wired_held, *, use_wire: bool):
         send = rebuilt(rebuilt_held)
         wired_send = None if not use_wire or wire is None else wired_rows(
             wire, send if wire_dtype is None else send.astype(wire_dtype))
@@ -384,20 +467,21 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
         def round_of(carry):
             index, total, observed = carry
             return index + 1, *folded(wired_send, index, total, observed, send, leaves, wide,
-                                      runs_held, projected_held)
+                                      runs_held, projected_held, wired_held)
 
         total, observed = initial_carry(send)
         _, total, observed = jax.lax.while_loop(lambda carry: carry[0] < rounds, round_of,
                                                 (jnp.int32(0), total, observed))
         return total, observed
 
-    def value(rounds, leaves, wide, runs_held, projected_held, rebuilt_held):
-        return looped(rounds, leaves, wide, runs_held, projected_held, rebuilt_held, use_wire=True)
+    def value(rounds, leaves, wide, runs_held, projected_held, rebuilt_held, wired_held):
+        return looped(rounds, leaves, wide, runs_held, projected_held, rebuilt_held, wired_held,
+                      use_wire=True)
 
     def forward(*operands):
         return looped(*operands, use_wire=False), ()
 
-    def meaning(rounds, leaves, wide, runs_held, projected_held, rebuilt_held):
+    def meaning(rounds, leaves, wide, runs_held, projected_held, rebuilt_held, wired_held):
         send = rebuilt(rebuilt_held)
 
         def round_at(index, carry):
@@ -406,7 +490,8 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
 
             def taken(carry):
                 total, observed = carry
-                return folded(None, index, total, observed, send, leaves, wide, runs_held, projected_held)
+                return folded(None, index, total, observed, send, leaves, wide, runs_held, projected_held,
+                              wired_held)
 
             return jax.lax.cond(index < rounds, taken, lambda carry: carry, carry)
 
@@ -415,7 +500,7 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
     stages = _Rounds(runs, projecting, rebuilt, landing_rows, share, updates)
     loop = bind(Statement("test_an_overflowing_expert_exchange_holds_every_order", meaning=meaning),
                 Realization(value, forward=forward, pulled=functools.partial(_overflow_pulled, stages)))
-    return loop(rounds, leaves, wide, runs_held, projected_held, rebuilt_held)
+    return loop(rounds, leaves, wide, runs_held, projected_held, rebuilt_held, wired_held)
 
 
 class _Rounds(NamedTuple):
@@ -438,7 +523,7 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     back into `rebuilt_held`."""
     del saved
     runs, projecting, rebuilt, landing_rows, share, updates = stages
-    rounds, leaves, wide, runs_held, projected_held, rebuilt_held = operands
+    rounds, leaves, wide, runs_held, projected_held, rebuilt_held, _wired_held = operands
     send, pull_send = jax.vjp(rebuilt, rebuilt_held)
     # A copy read through its master (`compute_read`) takes no derivative, its master's in its place.
     unread = jax.tree.map(lambda master: varying_like(jnp.zeros(master.shape, master.dtype), master), wide)
@@ -479,7 +564,7 @@ def _overflow_pulled(stages: _Rounds, saved, operands, cotangent, live) -> tuple
     d_leaves, d_wide, d_projected = formed(sums)
     (d_rebuilt,) = pull_send(d_send)
     held_still = [jax.tree.map(zero_from_primal, operand) for operand in operands]
-    cotangents = (held_still[0], d_leaves, d_wide, held_still[3], d_projected, d_rebuilt)
+    cotangents = (held_still[0], d_leaves, d_wide, held_still[3], d_projected, d_rebuilt, held_still[6])
     flat = jax.tree.leaves(cotangents)
     return tuple(flat[index] for index in live)
 
