@@ -661,7 +661,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - id: download-shards
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
           pattern: lint-shard-${{ inputs.nonce }}-*
           path: ${{ runner.temp }}/shards
@@ -672,6 +674,7 @@ jobs:
           INPUT_BASE: ${{ inputs.base }}
           INPUT_NONCE: ${{ inputs.nonce }}
           EXPECTED_JSON: ${{ needs.lint-plan.outputs.expected }}
+          DOWNLOAD_OUTCOME: ${{ steps.download-shards.outcome }}
           RUST_SOURCE: ${{ needs.lint-plan.outputs.rust_source }}
           RUST_REJECTED: ${{ needs.lint-plan.outputs.rust_rejected }}
         shell: bash
@@ -682,9 +685,10 @@ jobs:
           from pathlib import Path
 
           expected = json.loads(os.environ.get("EXPECTED_JSON") or "[]")
+          download_outcome = os.environ.get("DOWNLOAD_OUTCOME", "")
           shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
           outcomes = {}
-          if shards_dir.is_dir():
+          if download_outcome == "success" and shards_dir.is_dir():
               for path in sorted(shards_dir.glob("*.json")):
                   data = json.loads(path.read_text())
                   if isinstance(data, list):
@@ -703,7 +707,7 @@ jobs:
           # A proven red is the commit's whatever else went unjudged, as the fleet's lint grades it.
           if failed:
               conclusion = "failure"
-          elif not expected or missing or unjudged:
+          elif download_outcome != "success" or not expected or missing or unjudged:
               conclusion = "infra"
           else:
               conclusion = "success"
@@ -723,8 +727,8 @@ jobs:
           out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
           print(
-              f"lint-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} "
-              f"failed={failed} rust_source={rust_source} rust_rejected={rust_rejected}"
+              f"lint-finalize: conclusion={conclusion} download={download_outcome} expected={len(expected)} "
+              f"missing={missing} failed={failed} rust_source={rust_source} rust_rejected={rust_rejected}"
           )
           PY
       - uses: actions/upload-artifact@v4
@@ -1274,7 +1278,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - id: download-shards
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
           pattern: test-shard-${{ inputs.nonce }}-*
           path: ${{ runner.temp }}/shards
@@ -1285,6 +1291,7 @@ jobs:
           INPUT_BASE: ${{ inputs.base }}
           INPUT_NONCE: ${{ inputs.nonce }}
           EXPECTED_JSON: ${{ needs.shards-plan.outputs.expected }}
+          DOWNLOAD_OUTCOME: ${{ steps.download-shards.outcome }}
           RUST_SOURCE: ${{ needs.shards-plan.outputs.rust_source }}
           RUST_REJECTED: ${{ needs.shards-plan.outputs.rust_rejected }}
         shell: bash
@@ -1295,11 +1302,12 @@ jobs:
           from pathlib import Path
 
           expected = [int(i) for i in json.loads(os.environ.get("EXPECTED_JSON") or "[]")]
+          download_outcome = os.environ.get("DOWNLOAD_OUTCOME", "")
           shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
           out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
           out_dir.mkdir(parents=True, exist_ok=True)
           tasks = {}
-          if shards_dir.is_dir():
+          if download_outcome == "success" and shards_dir.is_dir():
             for path in sorted(shards_dir.glob("*.json")):
               tasks.update(json.loads(path.read_text()))
             # Publish bounded per-shard artifact bundles unchanged; the receipt reader verifies
@@ -1310,7 +1318,7 @@ jobs:
 
           missing = [i for i in expected if str(i) not in tasks]
           failed = [i for i in expected if str(i) in tasks and tasks[str(i)].get("exit") != 0]
-          if not expected or missing:
+          if download_outcome != "success" or not expected or missing:
             conclusion = "infra"
           elif failed:
             conclusion = "failure"
@@ -1332,8 +1340,8 @@ jobs:
           }
           (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
           print(
-            f"shards-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} "
-            f"failed={failed} rust_source={rust_source} rust_rejected={rust_rejected}"
+            f"shards-finalize: conclusion={conclusion} download={download_outcome} expected={len(expected)} "
+            f"missing={missing} failed={failed} rust_source={rust_source} rust_rejected={rust_rejected}"
           )
           PY
       - uses: actions/upload-artifact@v4
