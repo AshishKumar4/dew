@@ -485,27 +485,86 @@ def _assert_deadline_floor_and_scoped_plan(ci, tmp_path):
         for e in ci.plan(480.0, deadline_rows)
         if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
     ]
-    # Over-budget 900 s shard #2/3 is never retained at ~340 s, and recut count/prices match the worker's
-    # canonical `session.planned` membership (8 singletons, zero empty shards, every hot test isolated).
+    # Unattributed 900 s shard #2/3 recuts to canonical 8 singletons (isolating tests 3..5) while keeping
+    # the unresolved 900 s floor on those 3 overlapping singletons so `told_over_cap` surfaces them (19048).
     nodes_8 = [f"tests/test_setup_cold.py::test_{index}" for index in range(8)]
     planned_members = ci.session.planned("tests/test_setup_cold.py", nodes_8, [18.75] * 8, len(deadline_cut))
     assert len(deadline_cut) == 8 and all(len(members) == 1 for members in planned_members)
-    assert all(weight <= ci.session.WALL_CAP * ci.session.WALL_FILL for _, weight in deadline_cut)
-    assert max(weight for _, weight in deadline_cut[3:6]) > max(weight for _, weight in deadline_cut[:3])
-    # Partial history missing #3/3 still carries the observed 900 s #2/3 floor through imputation.
+    assert all(weight >= 900.0 for _, weight in deadline_cut[3:6])
+    clean_shards = [*deadline_cut[:3], *deadline_cut[6:]]
+    assert all(weight <= ci.session.WALL_CAP * ci.session.WALL_FILL for _, weight in clean_shards)
+    # With real per-unit `pytest_work` attribution, balanced hot units prove safe singletons (<= 675 s),
+    # while a single 800 s offender keeps >= 900 s only on its own singleton (row 19048).
+    balanced_attr = {
+        **deadline_rows,
+        "pytest_work": {f"3.12:0:tests/test_setup_cold.py::test_{idx}": 200.0 for idx in range(3, 6)},
+    }
+    balanced_cut = [
+        (e["split"], e["weight"])
+        for e in ci.plan(480.0, balanced_attr)
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(balanced_cut) == 8
+    assert all(weight <= ci.session.WALL_CAP * ci.session.WALL_FILL for _, weight in balanced_cut)
+    skewed_attr = {
+        **deadline_rows,
+        "pytest_work": {
+            "3.12:0:tests/test_setup_cold.py::test_3": 20.0,
+            "3.12:0:tests/test_setup_cold.py::test_4": 20.0,
+            "3.12:0:tests/test_setup_cold.py::test_5": 800.0,
+        },
+    }
+    skewed_cut = [
+        (e["split"], e["weight"])
+        for e in ci.plan(480.0, skewed_attr)
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(skewed_cut) == 8 and skewed_cut[5][1] >= 900.0
+    assert all(weight <= ci.session.WALL_CAP * ci.session.WALL_FILL for _, weight in skewed_cut[:5])
+    # Partial history missing #3/3 carries the 900 s #2/3 floor both alone and beside an older 450 s
+    # whole-file timing in `files` (rows 19033, 19049).
     partial_deadline = {
         "rows": {
             "3.12:tests/test_setup_cold.py#1/3": 50.0,
             "3.12:tests/test_setup_cold.py#2/3": 900.0,
         },
     }
-    partial_cut = [
-        (e["split"], e["weight"])
-        for e in ci.plan(480.0, partial_deadline)
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert len(partial_cut) == 8
-    assert all(weight <= ci.session.WALL_CAP * ci.session.WALL_FILL for _, weight in partial_cut)
+    for timing_case in (
+        partial_deadline,
+        {**partial_deadline, "files": {"3.12:tests/test_setup_cold.py": 450.0}},
+    ):
+        partial_cut = [
+            (e["split"], e["weight"])
+            for e in ci.plan(480.0, timing_case)
+            if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+        ]
+        assert len(partial_cut) == 8 and all(weight >= 900.0 for _, weight in partial_cut[3:6])
+    _assert_fine_and_unrecorded_deadlines(ci, tmp_path)
+
+
+def _assert_fine_and_unrecorded_deadlines(ci, tmp_path) -> None:
+    """Verify unrecorded node durations, indivisible cuts, and fine-cut deadline coarsening."""
+    # When no standing node durations exist, observed 50/900/50 shard weights stay intact (row 19050).
+    written(tmp_path, {"test_unrecorded_deadline.py": "def test_a(): pass\ndef test_b(): pass\n"})
+    try:
+        unrecorded_cut = [
+            (e["split"], e["weight"])
+            for e in ci.plan(
+                480.0,
+                {
+                    "rows": {
+                        "3.12:tests/test_unrecorded_deadline.py#1/3": 50.0,
+                        "3.12:tests/test_unrecorded_deadline.py#2/3": 900.0,
+                        "3.12:tests/test_unrecorded_deadline.py#3/3": 50.0,
+                    },
+                },
+                selected=("3.12", ["tests/test_unrecorded_deadline.py"]),
+            )
+            if e["python"] == "3.12" and e["tests"] == "tests/test_unrecorded_deadline.py"
+        ]
+        assert unrecorded_cut == [("1/3", 50.0), ("2/3", 900.0), ("3/3", 50.0)]
+    finally:
+        (tmp_path / "tests/test_unrecorded_deadline.py").unlink(missing_ok=True)
     # With 3 indivisible units matching the 3-way cut, recutting cannot improve on 3 and #2/3 keeps 900 s.
     written(tmp_path, {
         "test_three_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(3)),
