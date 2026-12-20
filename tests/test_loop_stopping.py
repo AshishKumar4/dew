@@ -437,6 +437,18 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
         assert not refusals.misses()
     compact_ag = [name for name, inst in hlo_instructions(compact_exe).items() if inst.op == "all-gather"]
     assert not compact_ag, compact_ag
+    # Whole-row `_blocks_repacked` uses the nonnegative permutation directly with no clamp or all-true mask.
+    from dew.nn.backbones.loop_stopping import _blocks_repacked, repacked
+
+    with jax.set_mesh(b300_mesh):
+        plan_spec = jax.eval_shape(lambda lp: repacked(lp, None, 1, ("data",)), looping_spec)
+        sharded_source = jax.ShapeDtypeStruct(
+            plan_spec.source.shape, plan_spec.source.dtype,
+            sharding=NamedSharding(b300_mesh, PartitionSpec("data", None, None)))
+        plan_spec = plan_spec._replace(source=sharded_source)
+        blk_jaxpr = jax.make_jaxpr(lambda b, p: _blocks_repacked(b, p, 1))(blocks_spec, plan_spec).jaxpr
+    blk_prims = {eqn.primitive for eqn in blk_jaxpr.eqns}
+    assert not (blk_prims & {jax.lax.max_p, jax.lax.ge_p}), blk_prims
 
     b300_loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_at="block",
                      exit_threshold=0.5)
