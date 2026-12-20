@@ -623,15 +623,15 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
         assert len(legal_blocks) >= 2, (merge_mode, legal_blocks)
         merge_seen: list[tuple[int, float, float, float]] = []
 
-        def _record_merge(target, family, launches, physics_seconds, **kwargs):
+        def _record_merge(target, family, launches, physics_seconds, *, _seen=merge_seen, **kwargs):
             if family == "rows":
-                merge_seen.extend(
+                _seen.extend(
                     (int(feat["programs"]), feat["live_regs"], feat["warps"], physics_seconds)
                     for feat in launches)
             return real_cal(target, family, launches, physics_seconds, **kwargs)
 
-        def scope():
-            return contextlib.nullcontext() if merge_mode is None else generation.chosen(merge=merge_mode)
+        def scope(_mode=merge_mode):
+            return contextlib.nullcontext() if _mode is None else generation.chosen(merge=_mode)
 
         with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(facts, "calibrated_seconds", _record_merge)
@@ -653,7 +653,8 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
         with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(
                 facts, "calibrated_seconds",
-                lambda _t, _f, ls, s, **_kw: s * (4.0 if ls[0]["programs"] == raw_programs else 0.25),
+                lambda _t, _f, ls, s, _rp=raw_programs, **_kw: s * (
+                    4.0 if ls[0]["programs"] == _rp else 0.25),
             )
             merged._PLANNED.clear()
             flipped_block, _, _ = merged._planned_block(m_launch, gh200, merge=merge_mode)
