@@ -39,6 +39,7 @@ from dew import _cache, _records
 from dew._rime.facts import (
     ISSUED_UNITS,
     Chain,
+    NativeQuote,
     Stated,
     Unpriced,
     Work,
@@ -2456,15 +2457,6 @@ def launched_kernels(jaxpr: jax_core.Jaxpr) -> list[tuple[jax_core.JaxprEqn, Lau
                 eqns=[equation]))):
             return None
     return found
-
-
-class NativeQuote(NamedTuple):
-    """Single canonical analytical quote and residual feature inputs for a sequence of emitted native
-    launches on a GPU target (`quote_launches`)."""
-
-    seconds: float
-    launches: "tuple[LaunchFeatureDict, ...]"
-    per_kernel: tuple[tuple[str, float], ...]
 
 
 def quote_launches(

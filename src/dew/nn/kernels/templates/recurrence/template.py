@@ -550,13 +550,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
                        training: bool) -> float | None:
         """The call at `tiles` priced on `target`: its forward alone's launches (at `Tiles.forward` where it
         takes its own), or with `training` the forward its fast backward keeps and that backward's, priced
-        through `emission.quote_launches` and calibrated by `cost.calibrated_seconds` when Layer 2 GBDT is
+        through `emission.quote_launches` and calibrated via `NativeQuote.calibrated` when Layer 2 GBDT is
         active for the target SKU and recurrence family. None where emission counts a launch's work in
         none."""
         quote = self._quoted(ba, tiles, target, training=training)
         if quote is None:
             return None
-        return cost.calibrated_seconds(target, "recurrence", quote.launches, quote.seconds)
+        return quote.calibrated(target, self.resolved_calibration_family)
 
     def _quoted(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
                 training: bool):
@@ -592,12 +592,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         a forward alone's apart, `mainloop.named`), a name's launches summed; None where its emission counts
         a launch's work in none."""
         quote = self._quoted(ba, tiles, target, training=training)
-        if quote is None:
-            return None
-        prices: dict[str, float] = collections.defaultdict(float)
-        for name, seconds in quote.per_kernel:
-            prices[name] += seconds
-        return dict(prices)
+        return None if quote is None else quote.by_kernel()
 
     @staticmethod
     def launched() -> targets.GpuTarget:
@@ -1021,27 +1016,19 @@ class Mosaic(base.Template[mainloop.Tiles]):
         def quoted(at: mainloop.Tiles, training: bool):
             return self._quoted(ba, at, target, training=training) if held(at, training) else None
 
-        def by_kernel(quote) -> dict[str, float]:
-            grouped: dict[str, float] = collections.defaultdict(float)
-            for name, seconds in quote.per_kernel:
-                grouped[name] += seconds
-            return dict(grouped)
-
-        def calibrated(quote) -> float:
-            return cost.calibrated_seconds(target, "recurrence", quote.launches, quote.seconds)
-
+        family = self.resolved_calibration_family
         joined = tiles
         for training in (True, False) if _trains_form(ba) else (False,):
             if (own_quote := quoted(tiles, training)) is None:
                 continue
-            own = by_kernel(own_quote)
+            own = own_quote.by_kernel()
             cheaper: dict[str, tuple[float, str]] = {}
             for other in others:
                 # Its walks on the issuer their candidate staged them on (`Issuers.walks`, `derived`).
                 trial = _issuing(tiles, mainloop.Issuers(every=other), training=training)
                 if (trial_quote := quoted(trial, training)) is None:
                     continue
-                for name, seconds in by_kernel(trial_quote).items():
+                for name, seconds in trial_quote.by_kernel().items():
                     if seconds < min(own.get(name, 0.0), cheaper.get(name, (math.inf,))[0]):
                         cheaper[name] = seconds, other
             if not cheaper:
@@ -1049,7 +1036,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             chosen = _issuing(joined, mainloop.Issuers(tuple(sorted(
                 (name, issuer) for name, (_, issuer) in cheaper.items()))), training=training)
             if (chosen_quote := quoted(chosen, training)) is not None and (
-                calibrated(chosen_quote) < calibrated(own_quote)
+                chosen_quote.calibrated(target, family) < own_quote.calibrated(target, family)
             ):
                 joined = chosen
         return tiles if joined is tiles or _refused_kernels(self, ba, joined, target) else joined

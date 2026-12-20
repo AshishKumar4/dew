@@ -870,6 +870,9 @@ impl ResidualCalibrator {
                 ensemble.members.clone(),
             )?;
         }
+        // Normalize once at construction (both fresh fits and restored legacy bundles): a splitless
+        // constant ensemble cannot rank candidates by features and stays Layer 1.
+        let gbdt = gbdt.filter(GbdtEnsemble::has_learned_splits);
         let backoff = compute_backoff_variances(global_bias, &sku_cells, &family_cells, &pair_cells);
         Ok(Self {
             global_bias,
@@ -1723,6 +1726,47 @@ mod tests {
             ResidualCalibrator::fit(&fallback_only, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
         assert!(fallback_cal.gbdt.is_none());
         assert!(!fallback_cal.gbdt_active_for(Some("b200"), Some("rows")));
+
+        // Eight identical feature-bearing rows cannot satisfy min_samples_leaf=8 per side,
+        // so construction declines splitless ensembles on both fit and restore.
+        let identical: Vec<ResidualObservation> = vec![feat_obs[0].clone(); 8];
+        let splitless_cal = ResidualCalibrator::fit(&identical, 1.0, 3.0, 3.0, 5.0, 4.0).unwrap();
+        assert!(splitless_cal.gbdt.is_none());
+        assert!(!splitless_cal.gbdt_active_for(Some("b200"), Some("gemm")));
+        let leaf_only = GbdtEnsemble::from_parts(
+            crate::gbdt::RESIDUAL_FEATURE_COUNT,
+            0.01,
+            -0.5,
+            0.5,
+            vec![crate::gbdt::GbdtMember {
+                base_score: 0.0,
+                trees: vec![crate::gbdt::RegressionTree {
+                    nodes: vec![crate::gbdt::TreeNode {
+                        feature: 0,
+                        left: 0,
+                        right: 0,
+                        value: 0.0,
+                    }],
+                }],
+            }],
+        )
+        .unwrap();
+        let restored = ResidualCalibrator::from_cells_with_gbdt(
+            0.0,
+            0.01,
+            8,
+            -0.5,
+            0.5,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([(("b200".into(), "gemm".into()), 8)]),
+            8,
+            Some(leaf_only),
+        )
+        .unwrap();
+        assert!(restored.gbdt.is_none());
+        assert!(!restored.gbdt_active_for(Some("b200"), Some("gemm")));
 
         // Sparse cell (< 8 rows) and unseen SKU: gate is strictly OFF -> identical to Layer 1.
         let sparse_l1 = gated_cal.predict(1.0e-4, Some("b200"), Some("recurrence")).unwrap();

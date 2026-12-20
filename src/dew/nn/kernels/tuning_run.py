@@ -241,17 +241,50 @@ def _normalized_row(row: _CalibrationRow) -> _CalibrationRow:
 class _Calibration:
     """A GPU model's calibration of Dew's prices over a process's tuning runs: seeded by Dew's shipped
     pre-calibrated Layer 2 GBDT `baseline` (`facts.default_calibrator`, omitted when tokamax's cache is
-    ignored), with local store and sweep rows (`_stored_rows`, `measured`) taking over a family once it
-    holds `CALIBRATED` local measurements (fitting Layer 2 GBDT locally when feature rows are present)."""
+    ignored), with local store and sweep rows (`_stored_rows`, `measured`) taking over a family once native
+    fitting activates Layer 2 with real splits (and matches shipped cell coverage on pre-calibrated cells)."""
 
     def __init__(self, rows: list[_CalibrationRow], *, baseline: cost.ResidualCalibrator | None = None):
         self.rows = [_normalized_row(row) for row in rows]
         self.baseline = baseline
         self._fitted: cost.ResidualCalibrator | None = None
+        self._support: dict[tuple[str, str], tuple[int, tuple[float, ...], tuple[float, ...]] | None] = {}
 
     def counted(self, family: str) -> int:
         """The configs of `family` measured locally beside their prices."""
         return sum(row[1] == family for row in self.rows)
+
+    def _local_support(
+        self, sku: str, family: str
+    ) -> tuple[int, tuple[float, ...], tuple[float, ...]] | None:
+        """`(distinct_count, min_features, max_features)` of locally measured feature vectors for
+        `(sku, family)`, or `None` when none exist."""
+        key = (sku, family)
+        if key not in self._support:
+            vectors = [
+                tuple(row[4])
+                for row in self.rows
+                if row[0] == sku and row[1] == family and len(row) == 5 and row[4] is not None
+            ]
+            if not vectors:
+                self._support[key] = None
+            else:
+                width = len(vectors[0])
+                lo = tuple(min(vec[i] for vec in vectors) for i in range(width))
+                hi = tuple(max(vec[i] for vec in vectors) for i in range(width))
+                self._support[key] = (len(set(vectors)), lo, hi)
+        return self._support[key]
+
+    def _within_local_support(
+        self, sku: str, family: str, features: tuple[float, ...] | None, *, min_distinct: int
+    ) -> bool:
+        """Whether `(sku, family)` has at least `min_distinct` distinct local feature vectors and
+        `features` lies within their coordinate bounding box (preventing local tree extrapolation)."""
+        support = self._local_support(sku, family)
+        if support is None or support[0] < min_distinct or features is None:
+            return False
+        _, lo, hi = support
+        return len(features) == len(lo) and all(a <= x <= b for a, x, b in zip(lo, features, hi, strict=True))
 
     def fitted(self) -> cost.ResidualCalibrator:
         """The calibration of its local rows; `baseline` or pure physics where none is measured locally."""
@@ -266,21 +299,33 @@ class _Calibration:
                 self._fitted = cost.ResidualCalibrator.pure_physics()
         return self._fitted
 
-    def calibrator_for(self, sku: str, family: str) -> cost.ResidualCalibrator | None:
-        """Active calibrator for `(sku, family)`: prefers local Layer 2 GBDT once local feature rows activate
-        it, never downgrades an active shipped Layer 2 GBDT to local Layer 1 alone, otherwise falls back to
-        local Layer 1 (`>= CALIBRATED` local family rows) or shipped Layer 1 (`>= CALIBRATED` pair rows)."""
+    def calibrator_for(
+        self, sku: str, family: str, *, features: tuple[float, ...] | None = None
+    ) -> tuple[cost.ResidualCalibrator, bool] | None:
+        """`(calibrator, use_features)` for `(sku, family)` at candidate `features`: uses local Layer 2
+        only once local fitting activates Layer 2 with real splits, distinct local feature coverage meets
+        threshold (`shipped_count` on pre-calibrated cells, else `CALIBRATED`), and `features` lies within
+        local feature support; retains shipped Layer 2 outside local support, and falls back to local
+        Layer 1 (`use_features=False`) on unshipped cells when local feature support is insufficient."""
         local_fitted = self.fitted() if self.counted(family) >= CALIBRATED else None
+        shipped_active = self.baseline is not None and self.baseline.gbdt_active_for(sku=sku, family=family)
         if local_fitted is not None and local_fitted.gbdt_active_for(sku=sku, family=family):
-            return local_fitted
-        if self.baseline is not None and self.baseline.gbdt_active_for(sku=sku, family=family):
-            return self.baseline
+            min_distinct = (
+                max(CALIBRATED, self.baseline.feature_cell_counts.get((sku, family), 0))
+                if shipped_active and self.baseline is not None
+                else CALIBRATED
+            )
+            if self._within_local_support(sku, family, features, min_distinct=min_distinct):
+                return local_fitted, True
+        if shipped_active:
+            assert self.baseline is not None
+            return self.baseline, True
         if local_fitted is not None:
-            return local_fitted
+            return local_fitted, False
         if self.baseline is not None:
             pair = self.baseline.pair_cells.get((sku, family))
             if pair is not None and pair[2] >= CALIBRATED:
-                return self.baseline
+                return self.baseline, False
         return None
 
     def measured(self, rows: Sequence[_CalibrationRow]) -> None:
@@ -288,6 +333,7 @@ class _Calibration:
         if rows:
             self.rows = [*self.rows, *(_normalized_row(row) for row in rows)]
             self._fitted = None
+            self._support.clear()
 
 
 _CALIBRATIONS: dict[tuple[str, bool], _Calibration] = {}
@@ -311,14 +357,40 @@ def _calibration(kind: str) -> _Calibration:
     return held
 
 
+@functools.cache
+def _calibration_code_of(op_type: type[KernelOp]) -> str:
+    """Content digest tying stored calibration timings to both `op_type`'s native lowering code and
+    the analytical quote engine (`emission` + `_rime`), excluding stale observations after kernel
+    implementation changes while leaving stored picks readable."""
+    from dew import _code
+
+    roots: list[str] = ["dew.nn.kernels.templates.emission"]
+    for base in op_type.__mro__:
+        if base.__module__.startswith("dew."):
+            roots.append(base.__module__)
+            break
+    return _code.code_digest(*roots)
+
+
+def _calibration_code(op: KernelOp) -> str:
+    return _calibration_code_of(type(op))
+
+
 def _stored_rows(kind: str) -> list[_CalibrationRow]:
     """Every config the stores of GPUs of `kind` hold measured beside its price (`_benchmarks`'
-    `priced_seconds`), a calibration row each (`_measured_row`)."""
+    `priced_seconds`) whose native program and quote provenance still match the live op (`_measured_row`)."""
     from dew.nn.kernels.pick_store import _stored_picks
 
-    return [row for (op, _), picks in _stored_picks(kind).items() if isinstance(op, KernelOp)
-            for timings in picks.values() for _, timing in timings._ran()
-            if (row := _measured_row(kind, _family(op), timing)) is not None]
+    return [
+        row
+        for (op, _), picks in _stored_picks(kind).items()
+        if isinstance(op, KernelOp)
+        for code in (_calibration_code(op),)
+        for timings in picks.values()
+        for _, timing in timings._ran()
+        if (row := _measured_row(kind, op.resolved_calibration_family, timing, expected_code=code))
+        is not None
+    ]
 
 
 PRICE_VERSION = 3
@@ -347,11 +419,20 @@ def _valid_features(raw: JSON) -> tuple[float, ...] | None:
     return tuple(values)
 
 
-def _measured_row(kind: str, family: str, timing: tokamax.BenchmarkData) -> _CalibrationRow | None:
+def _measured_row(
+    kind: str,
+    family: str,
+    timing: tokamax.BenchmarkData,
+    *,
+    expected_code: str,
+) -> _CalibrationRow | None:
     """A measured pure-native config's calibration row, `(sku, family, priced seconds, median measured
-    seconds[, residual_features])`; None where unpriced, predating `PRICE_VERSION`, or mixed with non-native
-    XLA replay work (`xla_seconds > 0`, whose device time is not on the native residual basis)."""
+    seconds[, residual_features])`; None where unpriced, predating `PRICE_VERSION`, missing or mismatched
+    against required `expected_code` (stale native program or quote revision), or mixed with non-native XLA
+    replay work (`xla_seconds > 0`, whose device time is not on the native residual basis)."""
     if timing.metadata.get("price_version") != PRICE_VERSION:
+        return None
+    if timing.metadata.get("calibration_code") != expected_code:
         return None
     xla_seconds = timing.metadata.get("xla_seconds")
     if isinstance(xla_seconds, (int, float)) and not isinstance(xla_seconds, bool) and xla_seconds > 0:
@@ -366,12 +447,6 @@ def _measured_row(kind: str, family: str, timing: tokamax.BenchmarkData) -> _Cal
     if features is not None:
         return sku, family, priced, measured, features
     return sku, family, priced, measured
-
-
-def _family(op: KernelOp) -> str:
-    """The canonical kernel family a calibration groups a launch's prices by (`'gemm'`, `'attention'`,
-    `'recurrence'`, `'rows'`, falling back to its module name for custom test ops)."""
-    return op.calibration_family or type(op).__module__.rsplit(".", 1)[-1]
 
 
 NVML_CLOCK_SM = 1
@@ -645,16 +720,23 @@ def _priced(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> _P
 
 
 def _estimate_priced(
-    fitted: cost.ResidualCalibrator, price: _Priced, sku: str, family: str
+    fitted: cost.ResidualCalibrator,
+    price: _Priced,
+    sku: str,
+    family: str,
+    *,
+    use_features: bool = True,
 ) -> cost.ResidualEstimate:
-    """Calibrated runtime distribution for `price`, applying Layer 2 GBDT features on native launches and
-    moment-matching additive non-native XLA replay work without distorting it by native residual bias."""
+    """Calibrated runtime distribution for `price`, applying Layer 2 GBDT features on native launches when
+    `use_features=True` and moment-matching additive non-native XLA replay work without distorting it by
+    native residual bias."""
     from dew._rime import facts as cost
 
     if price.xla_seconds == 0.0 or price.native_seconds <= 0.0:
-        feats = price.features if price.xla_seconds == 0.0 else None
+        feats = price.features if (use_features and price.xla_seconds == 0.0) else None
         return fitted.predict(price.seconds, sku=sku, family=family, features=feats)
-    native = fitted.predict(price.native_seconds, sku=sku, family=family, features=price.features)
+    native_feats = price.features if use_features else None
+    native = fitted.predict(price.native_seconds, sku=sku, family=family, features=native_feats)
     mean = native.mu_seconds + price.xla_seconds
     log_var = math.log1p((native.sigma_seconds / mean) ** 2)
     return cost.ResidualEstimate.from_lognormal(
@@ -673,14 +755,17 @@ def _ranked(space: Sequence[Hashable], prices: Mapping[Hashable, _Priced | None]
     sku = _sku(kind)
     priced_at = [at for at, config in enumerate(space) if prices.get(config) is not None]
     unpriced_at = [at for at, config in enumerate(space) if prices.get(config) is None]
-    fitted = calibration.calibrator_for(sku, family)
-    if not space or not priced_at or fitted is None:
+    if not space or not priced_at:
         return list(space), len(space)
     estimates = []
     for at in priced_at:
         entry = prices[space[at]]
         assert entry is not None
-        estimates.append(_estimate_priced(fitted, entry, sku, family))
+        resolved = calibration.calibrator_for(sku, family, features=entry.features)
+        if resolved is None:
+            return list(space), len(space)
+        fitted, use_features = resolved
+        estimates.append(_estimate_priced(fitted, entry, sku, family, use_features=use_features))
     chosen = cost.select_candidates(estimates, min_prob_best=LIKELY)
     regret = {priced_at[i]: chosen.expected_regret[i] for i in range(len(priced_at))}
     kept_priced = {priced_at[i] for i in chosen.shortlist} | {
@@ -763,7 +848,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     replays = tuning_evidence.bound_replays(admission) if admission is not None else None
     placed = calls[0].placed if calls else Placement.current()
     device = get_default_device()
-    kind, family, read_clock = device.device_kind, _family(op), _clock_reader(device)
+    kind, family, read_clock = device.device_kind, op.resolved_calibration_family, _clock_reader(device)
 
     def compiled(config):
         # A pulled op's call timed as reverse mode runs it, as certification compiles it: backward's kernels
@@ -852,10 +937,13 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
         _log.info("%s's sweep stopped at a held profiler (%s): %d configs read", type(op).__name__, error,
                   len(read))
     evidence = {} if admission is None else admission.programs
-    measured = _benchmarks(read, evidence, prices, clocks)
+    cal_code = _calibration_code(op)
+    measured = _benchmarks(read, evidence, prices, clocks, calibration_code=cal_code)
     # Each config measured beside its price, this process's calibration's from its next sweep.
-    _calibration(kind).measured([row for timing in measured.values()
-                                 if (row := _measured_row(kind, family, timing)) is not None])
+    _calibration(kind).measured([
+        row for timing in measured.values()
+        if (row := _measured_row(kind, family, timing, expected_code=cal_code)) is not None
+    ])
     return Timings({**timings, **measured})
 
 
@@ -881,12 +969,14 @@ def _measuring(read: Mapping, timings: dict, timed_on: Callable, timing: Callabl
 
 def _benchmarks(read: Mapping, programs: Mapping,
                 prices: Mapping[Hashable, _Priced | None] | None = None,
-                clocks: Mapping | None = None) -> dict[Hashable, tokamax.BenchmarkData]:
+                clocks: Mapping | None = None,
+                *,
+                calibration_code: str | None = None) -> dict[Hashable, tokamax.BenchmarkData]:
     """The configs `_measured` timed, each run's time the sum of its own kernels' (`DeviceTime.behind`),
     the kernels it ran named in its metadata (`kernels`: a pulled op's backward among them), and Dew's price
-    of it where it prices it (`priced_seconds`, optional `xla_seconds` or `residual_features`, the
-    calibration's rows, `_measured_row`) and the median SM clock NVML read as each of its runs returned
-    (`sm_clock_after_mhz`, a post-run observation)."""
+    of it where it prices it (`priced_seconds`, optional `xla_seconds` or `residual_features`, and
+    `calibration_code` provenance for `_measured_row`) and the median SM clock NVML read as each of its runs
+    returned (`sm_clock_after_mhz`, a post-run observation)."""
     prices, clocks = prices or {}, clocks or {}
     built: dict[Hashable, tokamax.BenchmarkData] = {}
     for config, (runs, lowering, compiled_ms) in read.items():
@@ -896,6 +986,8 @@ def _benchmarks(read: Mapping, programs: Mapping,
         if (entry := prices.get(config)) is not None:
             metadata["priced_seconds"] = float(entry.seconds)
             metadata["price_version"] = PRICE_VERSION
+            if calibration_code is not None:
+                metadata["calibration_code"] = calibration_code
             if entry.xla_seconds > 0.0:
                 metadata["xla_seconds"] = float(entry.xla_seconds)
             elif entry.features is not None:

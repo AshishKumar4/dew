@@ -529,6 +529,11 @@ class KernelOp(tokamax.Op):
     HOOKS: ClassVar[tuple[str, ...]] = ()
     calibration_family: ClassVar[str | None] = None
     TILE_HOOK: ClassVar[str | None] = None
+
+    @property
+    def resolved_calibration_family(self) -> str:
+        """Canonical cost-model calibration family for this op (explicit class declaration or module stem)."""
+        return self.calibration_family or type(self).__module__.rsplit(".", 1)[-1]
     """Hook whose actual candidate program (not just its lookup fingerprint) determines timing reuse."""
 
     def candidate_dependent(self) -> bool:
