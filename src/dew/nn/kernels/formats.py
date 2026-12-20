@@ -464,7 +464,7 @@ def scale_extents(operand) -> tuple[int, int]:
     """A block-scaled operand's rows and scales a row (`scales_in_rows`' `extents`; an `NvFp4Block`'s, else
     an MX one's, `MxFp8` or its `Laid`): its codes' rows and their depth in its blocks."""
     *_, rows, depth = operand.codes.shape
-    return rows, depth // (formats_of.NVFP4 if isinstance(operand, NvFp4Block) else formats_of.MXFP8).depth
+    return rows, depth // formats_of.block_format(operand.codes.dtype).depth
 
 
 def _row_scales(operand) -> jax.Array:
@@ -627,7 +627,7 @@ class MxFp8:
     @staticmethod
     def laid(x, *, transpose: bool = False) -> "Laid":
         """`quantized`'s operand of `x` abstract: its codes and scales as shapes and dtypes alone, what a
-        product's selector weighs before any quantization runs (`gemm.mxfp8_takes`)."""
+        product's selector weighs before any quantization runs (`gemm.scaled_plan`)."""
         return Laid.of(x, jnp.float8_e4m3fn, transpose=transpose)
 
     @classmethod

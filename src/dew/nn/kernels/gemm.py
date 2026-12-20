@@ -58,7 +58,7 @@ from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import combined, formats, generation, selection, targets, xla_products
-from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
+from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import (
     Transposed,
     XlaConfig,
@@ -1476,7 +1476,7 @@ def _blocks_summed(lhs_t, rhs_t, group_blocks, row_scales, column_scales) -> jax
 
 def _block_scaled_op(choice: generation.Choice, product: str, *,
                      planned_kind: str = 'capability') -> selection.Op[ScaledCase]:
-    """A block-scaled product's selector (`_block_scaled`): the template's products scaling each block in
+    """A block-scaled product's selector (`ScaledPlan`): the template's products scaling each block in
     the instruction wherever it plans a tile (a family whose products take block scales, tcgen05's on
     Blackwell, whole 128s of rows, columns and depth: B300 receipts timed it faster than the decoded product
     at the MLP projections and on par at every other shape timed), tried first as any call's; else the
@@ -1505,7 +1505,7 @@ a handoff)."""
 
 def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_dtype,
                   interpret_on_cpu: bool = False, gather: jax.Array | None = None,
-                  decoded=jnp.float32, taken: Taken[_Scaled] | None = None) -> jax.Array:
+                  decoded=jnp.float32) -> jax.Array:
     """Each group's rows of `lhs` (`[rows, depth]`) times its matrix of `matrices` (`[groups, width, depth]`,
     K-major), both MXFP8 (`MxFp8`): each value its code times its 32 depths' scale, every product exact in
     fp32, summed in fp32 and rounded once to `out_dtype` (row 4519). Group `g` holds `group_blocks[g]` whole
@@ -1513,54 +1513,15 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
     the template on Blackwell's block-scaled tensor cores wherever it plans a tile (`mosaic_gpu.gmm`'s
     `mx_scales`), else the decoded operands' product in XLA. `gather`, int32 `[rows]`, makes the rows `lhs`'s
     rows at its entries (`gemm`'s `gather`, a mixture of experts' tokens): their codes read where they lie,
-    their scales by the same table (`_block_scaled`). `decoded`, the dtype XLA's arm decodes the values in:
+    their scales by the same table (`ScaledPlan`). `decoded`, the dtype XLA's arm decodes the values in:
     bfloat16 where the codes were quantized from 16-bit values, each exact in it
     (`projections.mxfp8_projection`'s), float32 for any other operand (a least scale's subnormal codes lie
     below bfloat16's least subnormal)."""
     # Rounded where the sums are: the launch stores `out_dtype`, no fp32 product written and read again.
-    (out,) = _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, gather,
-                           dtypes=(jnp.dtype(out_dtype),), decoded=decoded, taken=taken)
+    plan = scaled_plan(lhs, matrices, group_blocks, interpret=interpret_on_cpu, gather=gather,
+                       dtypes=(out_dtype,))
+    (out,) = plan(lhs, matrices, group_blocks, decoded=decoded)
     return out
-
-
-class Taken[P](NamedTuple):
-    """A block-scaled call its selector decided for the template from its operands' shapes alone
-    (`mxfp8_takes`): the prepared call and route, published where the call runs."""
-
-    prepared: P
-    route: generation.Route
-
-    @property
-    def tiled(self) -> bool:
-        return self.route.kernel == "mosaic"
-
-
-def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array | jax.ShapeDtypeStruct, *,
-                out_dtype, whole: bool, epilogue: Hook | None = None, out_dtypes: tuple = (),
-                out_forms: tuple | None = None, dense: bool = False,
-                interpret_on_cpu: bool = False, op: selection.Op[ScaledCase] = MXFP8
-                ) -> Taken[_Scaled] | None:
-    """`mxfp8_product` into `out_dtype` on operands laid as `lhs` and `matrices` (their codes and scales
-    abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources), as its selector `op`
-    decides it (`MXFP8`; the blockwise FP8 recipe's `BLOCKWISE_MX`), published nowhere: the decision
-    (`Taken`, which the product's `taken` runs, its route `op`'s) where it runs the template, else None. A
-    caller forms its operands' codes only on the route that reads them, its other route's operands its own
-    (`projections._mx_backward`'s dequantized kernel gradient)."""
-    finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
-    scaled = _scaled(lhs, matrices, group_blocks, interpret_on_cpu, epilogue=finish, sides=tiles,
-                     dtypes=tuple(map(jnp.dtype, out_dtypes or (out_dtype,))), out_forms=out_forms,
-                     dense=dense, whole=whole)
-    route = selection.decided(op, scaled.case)
-    return Taken(scaled, route) if route.kernel == 'mosaic' else None
-
-
-def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, op: selection.Op, *,
-                                whole: bool, out_dtype=jnp.float32, dense: bool = False,
-                                interpret_on_cpu: bool = False) -> Callable | None:
-    """Bind an unhooked gradient on abstract operands. Only the two quantized operands remain to
-    be supplied, so the launch keeps the exact output, placement and hook the selector weighed."""
-    route, run = gradient_plan(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense)
-    return run if route.kernel == 'mosaic' else None
 
 
 def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *, decoded=jnp.bfloat16,
@@ -1592,17 +1553,17 @@ def _run_gradient(lhs, rhs, group_blocks, launch, case, route, interpret_on_cpu,
             hooks.epilogue, summed, values, hooks.epilogue_axes).astype(stored))
 
     def mosaic(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes_arg, *values, interpret):
-        tiled = (_in_tiles(lhs_scales, lhs.tiled), _in_tiles(rhs_scales, rhs.tiled))
+        tiled = (_in_tiles(lhs, lhs_scales), _in_tiles(rhs, rhs_scales))
         groups = sizes if isinstance(sizes, np.ndarray) else sizes_arg
         return launch(lhs_codes.T, rhs_codes.T, groups, (), None, (), values, out_dtype=stored.name,
                       interpret=interpret, mx_scales=tiled, hooks=hooks)
 
-    # Either route's decoded product a protected span the algebra pass keeps whole (`_block_scaled`'s).
+    # Either route's decoded product a protected span the algebra pass keeps whole (`ScaledPlan`'s).
     kept = marked(Protected(), portable)
     return _scaled_run(generation.published(route), case, mosaic, kept, interpret_on_cpu, *operands)
 
 
-def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_dtype, dense: bool,
+def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_dtype, dense: bool = False,
                   epilogue: Hook = NO_HOOK, decoded=jnp.bfloat16) -> tuple:
     """Select and bind a gradient from the same code and scale layouts, hook and side operands."""
     from dew.nn.kernels import grouped_quantized
@@ -1614,12 +1575,11 @@ def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_
                 else jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32))
 
     def bound():
-        specs = [(_abstract(each.scales)[0], each.tiled) for each in (lhs, rhs)]
         codes = (jax.ShapeDtypeStruct(each.codes.shape[::-1], each.codes.dtype) for each in (lhs, rhs))
         return launch.bind(
             *codes, schedule, (), None, (), _abstract(*sides),
             hooks=hooks, out_dtype=jnp.dtype(out_dtype).name, interpret=interpret, dense=dense,
-            mx_scales=tuple(_in_tiles(*each) for each in specs))
+            mx_scales=tuple(_in_tiles(v, _abstract(v.scales)[0]) for v in (lhs, rhs)))
 
     case = _scaled_case(launch, bound, whole=whole and launched_whole(*sides))
     route = selection.decided(op, case)
@@ -1628,144 +1588,118 @@ def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_
                                     out_dtype=out_dtype, decoded=decoded, hooks=hooks, sides=sides)
 
 
-def _in_tiles(scales, tiled: bool):
-    """Block scales (an array or spec) in the tiles the template's products read, padded to whole ones: as
-    they lie where a quantization wrote them there (`tiled`, `MxFp8.tiled`), else laid out
-    (`formats.scales_in_tiles`)."""
-    return scales if tiled else formats.scales_in_tiles(scales)
+def _in_tiles(operand, scales, tables=()):
+    """The launch's scale layout for abstract and concrete calls. A gather reads scales
+    by the same row table as codes, then lays out the result in whole tiles."""
+    if not tables:
+        return scales if operand.tiled else formats.scales_in_tiles(scales)
+    (table,) = tables
+    rows = formats.scales_in_rows(scales, formats.scale_extents(operand)) if operand.tiled else scales
+    picked = (jax.ShapeDtypeStruct((table.shape[0], *rows.shape[1:]), rows.dtype)
+              if isinstance(table, jax.ShapeDtypeStruct) else rows[table])
+    return formats.scales_in_tiles(picked)
 
 
-def _gathered_scales(scales, tiled: bool, table, extents: tuple[int, int]):
-    """A gathered call's block scales: `table`'s rows of the rows' scales read in rows wherever they lie
-    (`formats.scales_in_rows`, the rows' own `extents`), an array or, `table` a spec, a spec."""
-    rows = formats.scales_in_rows(scales, extents) if tiled else scales
-    return (jax.ShapeDtypeStruct((table.shape[0], *rows.shape[1:]), rows.dtype)
-            if isinstance(table, jax.ShapeDtypeStruct) else rows[table])
-
-
-class _Scaled(NamedTuple):
-    """A block-scaled call's launch, its hooks, stored dtype, row tables and output forms, and the case its
-    selector weighs (`_scaled`)."""
+class ScaledPlan(NamedTuple):
+    """A block-scaled contraction bound and selected once, before its operands choose their layout."""
 
     launch: grouped_quantized.MosaicMxGmm
     hooks: Hooks
-    stored: str
+    dtypes: tuple
     tables: tuple
-    out_forms: tuple | None
     case: ScaledCase
+    route: generation.Route
+    dense: bool
+    interpret: bool
+
+    @property
+    def tiled(self) -> bool:
+        return self.route.kernel == "mosaic"
+
+    def __call__(self, lhs, matrices, group_blocks, *, decoded=jnp.bfloat16, tiles=(), scalars=()):
+        """Run the chosen product with the actual codes, scales and epilogue operands. The
+        NVFP4 tensor scales follow the side tiles, spread over rows as the launch expects."""
+        launch, hooks, dtypes, tables, case, route, dense, interpret = self
+        sides = tiles
+        if isinstance(lhs, NvFp4Block):
+            rows = tables[0].shape if tables else lhs.codes.shape[:1]
+            sides += tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
+                           for scale in (lhs.scale, matrices.scale, *scalars))
+        operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
+
+        def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
+            gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
+            sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
+            lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
+            mat_val = dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales).decoded(decoded)
+            values = lhs_val if not gather_arg else lhs_val[gather_arg[0]]
+            summed = xla_products.xla_ragged_dot(values, jnp.swapaxes(mat_val, 1, 2), sizes,
+                                                 precision=jax.lax.Precision.DEFAULT,
+                                                 preferred_element_type=jnp.float32)
+            return _finished(summed, side_args, hooks.epilogue, dtypes, hooks.out_forms)
+
+        def mosaic(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest, interpret):
+            gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
+            sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
+            scales = (_in_tiles(lhs, lhs_scales, gather_arg), _in_tiles(matrices, mat_scales))
+            out = launch(lhs_codes, mat_codes, sizes, (), side_args, None, None, *gather_arg,
+                         out_dtype=dtypes[0].name, trans_rhs=True, interpret=interpret, scales=scales,
+                         hooks=hooks, dense=dense)
+            return (out,) if hooks.epilogue is None else tuple(out)
+
+        # Protect the decoded dot so fusion cannot reroute it to the declined template.
+        kept = marked(Protected(), portable)
+        return _scaled_run(generation.published(route), case, mosaic, kept, interpret, *operands)
 
 
-def _scaled(lhs, matrices, group_blocks: jax.Array | jax.ShapeDtypeStruct, interpret: bool,
-            gather: jax.Array | None = None, *, epilogue: Callable | None = None, sides: tuple = (),
-            side_axes: tuple = (), dtypes: tuple = (jnp.dtype(jnp.float32),), out_forms: tuple | None = None,
-            dense: bool = False, whole: bool) -> _Scaled:
-    """`_block_scaled`'s call as its selector weighs it, from its operands' shapes alone (`lhs` and
-    `matrices` arrays or `MxFp8.laid`'s abstract ones), placed `whole`."""
+def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, whole: bool | None = None,
+                op: selection.Op = MXFP8, epilogue: Hook | None = None, scalars: int = 0,
+                forms: tuple | None = None, dense: bool = False, gather=None) -> ScaledPlan:
+    """Bind concrete or abstract (`Laid`) codes and scales. The caller supplies the placement of
+    the source operands. The selected route is published only if the caller runs this product."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicMxGmm()
-    tables = (() if gather is None else (gather_rows(gather),))
-    out_forms = quantized.forms_of(out_forms, dtypes) or None
-    hooks = NO_HOOKS if epilogue is None else Hooks(
-        epilogue=epilogue, epilogue_axes=side_axes or (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides),
-        out_dtypes=tuple(dtype.name for dtype in dtypes),
-        out_forms=out_forms)
-    stored = dtypes[0].name
-    # Gathered rows' block scales are the table's rows of the rows' own (`_gathered_scales`), planned from
-    # their shapes alone so gathers and tiling run only in the chosen branch.
-    rows_scales = ((_abstract(lhs.scales)[0], lhs.tiled) if gather is None
-                   else (_gathered_scales(_abstract(lhs.scales)[0], lhs.tiled, _abstract(*tables)[0],
-                                          formats.scale_extents(lhs)), False))
-    specs = (rows_scales, (_abstract(matrices.scales)[0], matrices.tiled))
+    tables = () if gather is None else (gather_rows(gather),)
+    dtypes = tuple(map(jnp.dtype, dtypes))
+    if op is NVFP4_BLOCK_OP:
+        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, 2 + scalars)
+        rows = tables[0].shape if tables else lhs.codes.shape[:1]
+        sides = tiles + (jax.ShapeDtypeStruct(rows, jnp.float32),) * (2 + scalars)
+    else:
+        finish, sides = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
+        axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(sides)
+    hooks = NO_HOOKS if finish is None else Hooks(
+        epilogue=finish, epilogue_axes=axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
+        out_forms=quantized.forms_of(forms, dtypes) or None)
     sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
-    scales_spec = tuple(_in_tiles(*each) for each in specs)
     codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
     tables_spec = _abstract(*tables)
 
     def bound():
-        # The launch bound to the call's specs alone, where the selector weighs the template.
+        rows, bank = _abstract(lhs.scales, matrices.scales)
+        scales = (_in_tiles(lhs, rows, tables_spec), _in_tiles(matrices, bank))
         return launch.bind(*codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec,
-                           out_dtype=stored, trans_rhs=True, interpret=interpret, scales=scales_spec,
+                           out_dtype=dtypes[0].name, trans_rhs=True, interpret=interpret, scales=scales,
                            hooks=hooks, dense=dense)
 
-    return _Scaled(launch, hooks, stored, tables, out_forms, _scaled_case(launch, bound, whole=whole))
+    if whole is None:
+        whole = launched_whole(lhs, matrices, group_blocks, *tables, *sides)
+    case = _scaled_case(launch, bound, whole=whole)
+    return ScaledPlan(launch, hooks, dtypes, tables, case, selection.decided(op, case), dense, interpret)
 
 
 def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
                    out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
-                   decoded=jnp.float32, apart: Callable[[], tuple] | None = None,
-                   taken: Taken[_Scaled] | None = None) -> tuple[jax.Array, ...]:
+                   decoded=jnp.float32) -> tuple[jax.Array, ...]:
     """`mxfp8_product`'s fp32 sums through `epilogue`, its several outputs in `out_dtypes` stored as
     `out_forms` states, as `blockwise_fp8_finished`'s: the template's epilogue on Blackwell's block-scaled
     tensor cores, XLA's the same function of its sums (a next product's rows quantized from them,
     `quantized.QuantizedRows`), its side tiles (`sides.finished`) taken after the sums. `dense` and
-    `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s; `apart`, `_block_scaled`'s."""
-    finish, tiles = hook_sides.finished(epilogue)
-    return _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, epilogue=finish, sides=tiles,
-                         dtypes=tuple(map(jnp.dtype, out_dtypes)), out_forms=out_forms, taken=taken,
-                         dense=dense, decoded=decoded, apart=apart)
-
-
-def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, interpret: bool,
-                  gather: jax.Array | None = None, *, epilogue: Callable | None = None, sides: tuple = (),
-                  side_axes: tuple = (), dtypes: tuple = (jnp.dtype(jnp.float32),),
-                  out_forms: tuple | None = None, dense: bool = False, decoded=jnp.float32,
-                  apart: Callable[[], tuple] | None = None,
-                  taken: Taken[_Scaled] | None = None) -> tuple[jax.Array, ...]:
-    """A block-scaled grouped product summed in fp32 (`mxfp8_product`'s, `nvfp4_block_product`'s): `op`
-    selects the template on Blackwell's block-scaled tensor cores (`mosaic_gpu.gmm`'s `mx_scales`, the
-    operands' `codes` and their block `scales`, `product.block_format`'s) wherever it plans a tile, else
-    the operands' block-scaled values decoded in `decoded`, summed as XLA sums fp32 products: bfloat16 where
-    each value is exact in it, a 16-bit product (no float32 launch, which a B300 ran only on Ampere's MMA), or
-    float32, each exact in TF32, so DEFAULT's products are exact either way. Gathered rows (`gather`) are
-    the template's gather (tcgen05's load warp's, row 1376) and their block scales the same table's rows of
-    `lhs.scales`, gathered as every call's scales are laid out anew for the products
-    (`mosaic_sm100.scales_tiled`), a sixteenth or a thirty-second of the rows' bytes (row 4851). Its outputs a
-    tuple: the sums alone, or with `epilogue` its outputs in `dtypes` and `out_forms` through the launch's
-    epilogue of its `sides` (each at its `side_axes`; `nvfp4_block_finished`), XLA's the same function of its
-    sums (`_finished`). `apart`, where given, a caller's same outputs from its products apart, each on its
-    own route: an epilogue's call the template plans no tile for runs it. `taken`, the call's decision from
-    its operands' shapes (`mxfp8_takes`), run as decided. A `Gather`'s rows are read as a plain table's
-    (`Gather.rows`, formed in XLA): its rows' block scales are that table's rows of theirs."""
-    tables = (() if gather is None else (gather_rows(gather),))
-    operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
-    launch, hooks, stored, tables, out_forms, case = (taken.prepared if taken is not None else _scaled(
-        lhs, matrices, group_blocks, interpret, gather, epilogue=epilogue, sides=sides, side_axes=side_axes,
-        dtypes=dtypes, out_forms=out_forms, dense=dense, whole=launched_whole(*operands)))
-
-    def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
-        gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
-        sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-        lhs_val = dataclasses.replace(lhs, codes=lhs_codes, scales=lhs_scales).decoded(decoded)
-        mat_val = dataclasses.replace(matrices, codes=mat_codes, scales=mat_scales).decoded(decoded)
-        values = lhs_val if not gather_arg else lhs_val[gather_arg[0]]
-        summed = xla_products.xla_ragged_dot(values, jnp.swapaxes(mat_val, 1, 2), sizes,
-                                             precision=jax.lax.Precision.DEFAULT,
-                                             preferred_element_type=jnp.float32)
-        return _finished(summed, side_args, epilogue, dtypes, out_forms)
-
-    def mosaic(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest, interpret):
-        gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
-        sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-        rows_sc = (_in_tiles(lhs_scales, lhs.tiled) if not gather_arg
-                   else formats.scales_in_tiles(_gathered_scales(lhs_scales, lhs.tiled, gather_arg[0],
-                                                                 formats.scale_extents(lhs))))
-        scales = (rows_sc, _in_tiles(mat_scales, matrices.tiled))
-        out = launch(lhs_codes, mat_codes, sizes, (), side_args, None, None, *gather_arg, out_dtype=stored,
-                     trans_rhs=True, interpret=interpret, scales=scales, hooks=hooks, dense=dense)
-        return (out,) if epilogue is None else tuple(out)
-
-    route = taken.route if taken is not None else selection.decided(op, case)
-    if apart is not None and route.kernel != 'mosaic':
-        # An epilogue's call the template does not take, where its caller has the products apart: theirs,
-        # each on its own route, in place of XLA's decoded product and the epilogue after it
-        # (`projections._mx_chain_value`); the decision reported by the routes apart alone.
-        return apart()
-    # XLA's product, as the selector chose it or as another platform runs the launch's dispatch: a protected
-    # span the algebra pass keeps whole, which would otherwise hand its bare decoded dot to the grouped
-    # template the selector did not choose.
-    return _scaled_run(generation.published(route), case, mosaic, marked(Protected(), portable), interpret,
-                       *operands)
+    `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s."""
+    plan = scaled_plan(lhs, matrices, group_blocks, interpret=interpret_on_cpu, dtypes=out_dtypes,
+                       epilogue=epilogue, forms=out_forms, dense=dense)
+    return plan(lhs, matrices, group_blocks, decoded=decoded, tiles=tuple(s.value for s in epilogue.sides))
 
 
 NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 product")
@@ -1773,8 +1707,7 @@ NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 produ
 
 
 def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax.Array, *, out_dtype,
-                        interpret_on_cpu: bool = False, gather: jax.Array | None = None,
-                        taken: Taken[_Scaled] | None = None) -> jax.Array:
+                        interpret_on_cpu: bool = False, gather: jax.Array | None = None) -> jax.Array:
     """Each group's rows of `lhs` (`[rows, depth]`) times its matrix of `matrices` (`[groups, width,
     depth]`, K-major), both NVFP4 (`NvFp4Block`): each code times its sixteen depths' scale, every product
     exact in fp32, summed in fp32, times both tensor scales, rounded once to `out_dtype`. Group `g` holds
@@ -1785,30 +1718,17 @@ def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax
     operands' product in XLA; `gather` as `mxfp8_product`'s."""
     (product,) = nvfp4_block_finished(lhs, matrices, group_blocks, epilogue=SUMMED,
                                       out_dtypes=(out_dtype,), interpret_on_cpu=interpret_on_cpu,
-                                      gather=gather, taken=taken)
+                                      gather=gather)
     return product
 
 
 SUMMED = Hook(ColumnLocal(jnp.asarray, rows_local=True))
 
 
-def nvfp4_plan(lhs: Laid, matrices: Laid, group_blocks, *, whole: bool, interpret: bool,
-               dtypes: tuple, epilogue: Hook = SUMMED, scalars: int = 0, forms=None, dense=False):
-    """Decide the actual consumer before either operand writes its scales."""
-    emit, tiles, axes = quantized.nvfp4_finish(epilogue, 2 + scalars)
-    vectors = (jax.ShapeDtypeStruct(lhs.codes.shape[:1], jnp.float32),) * (2 + scalars)
-    scaled = _scaled(lhs, matrices, group_blocks, interpret, epilogue=emit, side_axes=axes,
-                     sides=(*tiles, *vectors), dtypes=tuple(map(jnp.dtype, dtypes)), out_forms=forms,
-                     dense=dense, whole=whole)
-    return Taken(scaled, selection.decided(NVFP4_BLOCK_OP, scaled.case))
-
-
 def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax.Array, *,
                          epilogue: Hook, out_dtypes: tuple, epilogue_scalars: tuple = (),
                          out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
-                         gather: jax.Array | None = None,
-                         apart: Callable[[], tuple] | None = None,
-                         taken: Taken[_Scaled] | None = None) -> tuple[jax.Array, ...]:
+                         gather: jax.Array | None = None) -> tuple[jax.Array, ...]:
     """`nvfp4_block_product`'s fp32 sums times both tensor scales (`twice_scaled`) through `epilogue`, its
     several outputs in `out_dtypes`: the template's epilogue on Blackwell's block-scaled tensor cores, its
     sums scaled there before any function of them, XLA's the same function of its sums (a next product's
@@ -1820,17 +1740,14 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     there, carried as a vector over the rows (the launch's side of one value a row: a
     register a thread where a thread holds a row, tcgen05's, where a vector over the columns held a chunk's
     64 and spilled). `dense`: its one group covers every row, which a
-    transposed form's stores need (`quantized.forms_refusal`). `gather`, `mxfp8_product`'s; `apart`,
-    `_block_scaled`'s. Each NVFP4 value (a code's at most two significant bits times its E4M3 scale, 2^-10 to
+    transposed form's stores need (`quantized.forms_refusal`). `gather`, `mxfp8_product`'s.
+    Each NVFP4 value (a code's at most two significant bits times its E4M3 scale, 2^-10 to
     2688) is exact in bfloat16, its decoded product's dtype in XLA."""
-    rows = lhs.codes.shape[:1] if gather is None else gather.shape
-    vectors = tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scalar), rows)
-                    for scalar in (lhs.scale, matrices.scale, *epilogue_scalars))
-    emit, tiles, side_axes = quantized.nvfp4_finish(epilogue, len(vectors))
-    return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, gather, epilogue=emit,
-                         decoded=jnp.bfloat16, sides=(*tiles, *vectors), side_axes=side_axes,
-                         dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
-                         dense=dense, apart=apart, taken=taken)
+    plan = scaled_plan(lhs, matrices, group_blocks, interpret=interpret_on_cpu, dtypes=out_dtypes,
+                       op=NVFP4_BLOCK_OP, gather=gather, epilogue=epilogue, forms=out_forms, dense=dense,
+                       scalars=len(epilogue_scalars))
+    return plan(lhs, matrices, group_blocks, tiles=tuple(s.value for s in epilogue.sides),
+                scalars=epilogue_scalars)
 
 
 @combined.through

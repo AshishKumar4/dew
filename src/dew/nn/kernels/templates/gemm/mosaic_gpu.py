@@ -1591,7 +1591,7 @@ def _mx_refused(mx_scales, tiles: Tiles, family: mosaic.Family, *, transpose_rhs
     """Dew: `gmm`'s refusal of a block-scaled product (`mx_scales`: the rows' and the matrices' scales, one
     every block of depths, `product.block_format`'s, tiled as `tcgen05.scales_layout` lays them out, `[rows /
     128, scale tiles, 32, 16]` and `[groups, width / 128, scale tiles, 32, 16]`, the rows' in the product's
-    row order, a gathered product's its tokens' at the table (the caller's gather, `gemm._block_scaled`, row
+    row order, a gathered product's its tokens' at the table (the caller's gather, `gemm.ScaledPlan`, row
     4851); FP8 or E2M1 rows times a K-major matrix of theirs, each block of each scaled in the products,
     `mosaic.Issuer.scaled_products`) it does not take: but on a family whose products take block scales, its
     matrix K-major, with no prologue, paired matrix, packed matrix, step scales, transposed rows, exact sums
