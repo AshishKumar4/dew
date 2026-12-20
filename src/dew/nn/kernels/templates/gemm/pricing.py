@@ -567,12 +567,12 @@ def gather_load(block, dtype, family, target, *, right: bool) -> tuple[bool, flo
     """Compare issue time for TMA gathers and aligned warp copies in one step.
     A warp owns complete eight-row tiles. In the vector layout every lane
     copies 16 bytes, and no lane can reach into another warp's rows."""
-    from dew.nn.kernels.templates import gathered, mosaic_sm100, swizzling
+    from dew.nn.kernels.templates import gathered, swizzling
 
     height, width = block
-    swizzle = family.right_swizzle(dtype, width) if right else gathered.swizzled(block, dtype)
-    if isinstance(family, mosaic_sm100.Tcgen05Rings64):
-        swizzle = min(swizzle, mosaic_sm100.halves_swizzle(dtype, *block))
+    stated = family.right_swizzle(dtype, width) if right else None
+    layout = family.stream_swizzle(block, dtype, stated)
+    swizzle = gathered.swizzled(block, dtype) if layout is None else layout
     span = swizzling.swizzle_columns(dtype, swizzle)
     count = height // GATHER_ROWS * -(-width // span)
     gather = target.gather_latency

@@ -854,11 +854,12 @@ def _check_gated_read_extras(step, typed, b300, hc: int, width: int, rank: int, 
     from dew.nn.numerics import Numerics
 
     wide_dim = hc * width
-    with compiling_for("sm103", b300), generation.chosen(gemm_epilogue="xla"), nn.logical_axis_rules(
-            DEFAULT_RULES):
-        xla_low = dew.jit(step).trace(*typed).lower()
-        xla_calls = [call.name.split("__")[0] for call in kernel_calls(xla_low, unrun=True)]
-    assert "gated_read_reverse" not in xla_calls, xla_calls
+    with compiling_for("sm103", b300), nn.logical_axis_rules(DEFAULT_RULES):
+        for choice in ("gemm_epilogue", "gated_read"):
+            with generation.chosen(**{choice: "xla"}):
+                xla_low = dew.jit(step).trace(*typed).lower()
+                xla_calls = [call.name for call in kernel_calls(xla_low, unrun=True)]
+            assert not any(name.startswith("gated_read_") for name in xla_calls), xla_calls
 
     x_spec = jax.ShapeDtypeStruct((2, 32, wide_dim), bf16)
     log_jaxpr = jax.make_jaxpr(lambda x, dy: jax.vjp(activations.logistic, x)[1](dy))(x_spec, x_spec)

@@ -636,12 +636,14 @@ def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_li
                         for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]
 
 
-def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores():
+@pytest.mark.parametrize("passes", [1, 2])
+def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(passes):
     from kernel_compile import compiling_for
 
     import dew
     from dew.nn.kernels.lowered import kernel_launches
     from dew.nn.moe import ExpertMLP
+    from dew.nn.sharding import gathered_over
 
     tokens, experts, depth, hidden = 8192, 256, 2048, 512
     layer = ExpertMLP(num_experts=experts, hidden_features=hidden, out_features=depth,
@@ -650,19 +652,29 @@ def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores():
     weights = jax.ShapeDtypeStruct((tokens, 8), jnp.float32)
     routes = jax.ShapeDtypeStruct((tokens, 8), jnp.int32)
     params = jax.eval_shape(layer.init, jax.random.key(0), x, weights, routes)["params"]
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", passes), ("fsdp",),
+                             axis_types=(jax.sharding.AxisType.Explicit,))
+    split = P("fsdp")
 
     def step(p, x, w, ids, dy):
         def call(p, x, w):
-            return layer.apply({"params": p}, x, w, ids)
+            p = jax.tree.map(lambda a: gathered_over(a, split, {"fsdp"}, dtype=x.dtype), p)
+            for _ in range(passes):
+                x = layer.apply({"params": p}, x, w, ids)
+            return x
         y, pull = jax.vjp(call, p, x, w)
         return y, pull(dy)
 
-    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", 1), ("data",))
-    with compiling_for("sm103", mesh), jax.default_matmul_precision("tensorfloat32"):
-        trained = dew.jit(step).lower(params, x, weights, routes, x)
-    banks = [entry for c, _ in kernel_launches(trained) if c.name.startswith("dew_tgmm")
-             for entry in c.signature[1]]
-    assert sorted(banks) == sorted([(v.shape, "f32") for v in jax.tree.leaves(params)])
+    args = jax.tree.map(lambda v: v.update(sharding=NamedSharding(mesh, split)),
+                        (params, x, weights, routes, x))
+    with jax.set_mesh(mesh), compiling_for("sm103", mesh), jax.default_matmul_precision("tensorfloat32"):
+        trained = dew.jit(step).trace(*args).lower(lowering_platforms=("cuda",))
+    banks = [entry for c, count in kernel_launches(trained) if c.name.startswith("dew_tgmm")
+             for _ in range(int(count)) for entry in c.signature[1]]
+    # A completed gradient is written in place. Repeated passes leave
+    # their partials compact for the sum, which widens as it reads.
+    stored = "f32" if passes == 1 else "bf16"
+    assert sorted(banks) == sorted([(v.shape, stored) for v in jax.tree.leaves(params)] * passes)
 
 
 def test_an_expert_layers_down_projection_reads_each_tokens_cotangent_where_it_lies():

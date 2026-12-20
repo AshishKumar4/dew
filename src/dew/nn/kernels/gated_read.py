@@ -112,8 +112,8 @@ def read(up, streams, ways: int, portable, *, axes=None):
     options = {"size": ways, "forms": generation.numerics().forms, "interpret": generation.backend() != "gpu"}
 
     def forward(streams, up):
-        result, = _GATED_ROWS(norms._by_rows(up), norms._by_rows(streams), **options)
-        return result.reshape(*up.shape[:-1], up.shape[-1] // ways), ()
+        mean, = _GATED_ROWS(norms._by_rows(up), norms._by_rows(streams), **options)
+        return mean.reshape(*up.shape[:-1], up.shape[-1] // ways), ()
 
     def backward(saved, operands, gradient, *, hook=None, stored_as=()):
         streams, up = operands
@@ -180,7 +180,8 @@ def _contiguous(up, streams, gradient, sides, *, ways: int, hook, stored_as, for
             return cotangents
         extra = values[2 * ways + 1:]
         columns = tuple(extra[i:i + ways] for i in range(0, len(extra), ways))
-        fused = formed_rows.streams_consumed(hook, False, cotangents[ways:], columns, streams.dtype)
+        fused = formed_rows.streams_consumed(hook, parted=False, dstreams=cotangents[ways:],
+                                             held=columns, dtype=streams.dtype)
         return (*cotangents[:ways], *(tile for group in fused for tile in group))
 
     def run(*values):

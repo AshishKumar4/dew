@@ -43,9 +43,11 @@ from dew.nn.programs import equations, live as live_equations, ordered_reshape, 
 
 
 def _reverse_supported() -> bool:
-    """Whether `gated_read.read_reverse` launches natively (or interpreted under an assumed GPU)."""
+    """Whether the chosen stream read admits a native or interpreted reverse launch."""
     from dew.nn.kernels import gated_read as kernel_gated_read
 
+    if generation.kernel_named(generation.Choice.GATED_READ) == "xla":
+        return False
     assumed = generation.assumption()
     return (assumed is not None and assumed.interpreted) or kernel_gated_read.native_supported()
 
@@ -807,8 +809,6 @@ def _admitted(prod: _Producer, *, mapped: shards.Shards | None = None,
     from dew.nn.kernels import fused_gemm, gemm
     from dew.nn.kernels.selection import KernelRefused, select
 
-    if not _reverse_supported():
-        return False
     if select(fused_gemm.EPILOGUE, fused_gemm.Tiling((prod.ways, prod.width))).kernel != "fused":
         return False
     if prod.forward_read is None:

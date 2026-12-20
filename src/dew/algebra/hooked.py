@@ -47,7 +47,7 @@ from jax.sharding import PartitionSpec
 from dew.algebra import forms, parted, terms, views
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, plain_call, spread_scalar, stages_bound
 from dew.nn.derivative_kinds import KernelGlue, marked_call_p
-from dew.nn.programs import entrywise, shape_of
+from dew.nn.programs import entrywise, narrower, shape_of
 
 LIVE = 3
 """The place among a pullback's arguments of its live leaves (`pulled(saved, operands, cotangent, live)`),
@@ -584,6 +584,13 @@ def _finish_region(index: Index, place: int, pullback: _Reached, places: tuple[i
                    formed_key: tuple) -> Written | None:
     """Shared fence splice, acyclicity scheduling, barrier wrapping, and `Written` construction."""
     place_set = set(places)
+    # A final bank gradient already owns its wider result buffer. A
+    # temporary lives across the other bank stores and any further
+    # passes until its sum or reduce-scatter. Let that reader widen
+    # the tile instead of doubling every live partial.
+    if pullback.matrix and any(var not in index.escaping and narrower(
+            forms.aval(pullback.first).dtype, forms.aval(var).dtype) for var in kept):
+        return None
     tied = (() if tie is None else tuple(
         var for var in tie.equation.outvars
         if var not in viewed_all
