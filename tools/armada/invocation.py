@@ -18,9 +18,9 @@ WHOLE_HARNESS = ("tools/armada/invocation.py", "tools/armada/child_groups.py", "
 """The harness every test process runs from its start, which every row's key holds whole (ci.py's `SHARED`):
 how it is started, its process group, its recorder and plugins."""
 MIRRORED = ("tools/armada/prepares.py", *(f"tools/armada/session.py::{unit}" for unit in (
-    "<module>", "_beside", "entry", "warm_cold", "peak", "cost", "costs", "declared_marks", "declared",
-    "drawn_from", "site_name", "unit_seconds", "cut", "planned", "bound", "standing", "own", "cut_record",
-    "starts", "milliseconds", "groups", "entries", "moved_peak", "heavy_files", "sized")))
+    "<module>", "_beside", "entry", "warm_cold", "peak", "peak_scoped", "cost", "costs", "declared_marks",
+    "declared", "drawn_from", "site_name", "unit_seconds", "cut", "planned", "bound", "standing", "own",
+    "cut_record", "starts", "milliseconds", "groups", "entries", "moved_peak", "heavy_files", "sized")))
 """The harness code a test process runs whose decision a row's key already holds, so a change to it keys no
 row (followed.py's `recorded`): the plan's weights and cut of a split file, which the group's key holds as
 its members (run_keys.py's `members`, cut by this same code at the plan), and a dry prepare's cut, which its

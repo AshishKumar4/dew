@@ -954,11 +954,10 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
     """Resolve each of `files` once under `python` from one parsed `CutHistory` map into one whole-file
     projection and one optional `ResolvedCut`, resolving heavier observed shard deadlines across every
     baseline path (whole, complete, and all-partial) without using a timeout pace to impute siblings."""
-    grouped = ci.grouped_rows(timings.get("rows", {}))
-    histories = {name: ci.cuts.history(grouped.get((python, name), {})) for name in files}
-    timed = ci.measured_weights(files, timings, python, histories=histories)
+    histories = ci.cut_histories(files, timings, python)
+    timed = ci.measured_weights(files, timings, python, histories)
     misses = [name for name, item in timed.items() if item is None]
-    guessed = ci.estimated(misses, timings, python, recorded.units, histories=histories) if misses else {}
+    guessed = ci.estimated(misses, recorded.units, histories) if misses else {}
     if guessed:
         print(f"plan: {python}: {len(guessed)} files weighed by estimate, no measure of theirs whole: "
               + json.dumps({name: [round(each.seconds), each.cut, each.imputed]
@@ -1007,8 +1006,9 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
         )
         if obs is not None:
             if cut_rec is not None and units:
-                base_setup = ci.cuts.cut_setup(
-                    units, cut_rec.seconds, cut_rec.shards, measured_tests=cut_rec.basis,
+                base_setup = ci.cuts.baseline_setup(
+                    ci.session, units, cut_rec.seconds, cut_rec.shards,
+                    measured_tests=cut_rec.basis, measured_shards=cut_rec.shard_times,
                 )
                 proj_seconds = sum(units) + obs.cut * base_setup
             elif whole is not None:
@@ -1129,7 +1129,7 @@ def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], tim
     names."""
     files = list(rows)
     row_times = timings.get("rows", {})
-    measured = ci.measured_weights(files, timings, python)
+    measured = ci.measured_weights(files, timings, python, ci.cut_histories(files, timings, python))
     command = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
                "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
                "--cache={cache}", "--processes=1"]

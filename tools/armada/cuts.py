@@ -34,20 +34,25 @@ def _observed_prior(
     tests: list[float],
     raw_prior: list[range],
     setup: float,
+    keep_limit: float,
     measured_shards: Mapping[int, float] | None,
-) -> tuple[list[range], list[float], list[float], list[tuple[range, float]]]:
+) -> tuple[list[range], list[float], list[float], list[tuple[range, float]], float | None]:
     """For a prior multi-shard cut's `raw_prior` ranges (preserving 1-based indices across empty
     trailing ranges after test deletions), return `(non_empty_runs, est_weights, obs_weights,
-    indexed_observations)` where each non-empty run's observed weight is `max(est, obs)`."""
+    indexed_observations, orphaned_deadline)` where `orphaned_deadline` captures any over-budget
+    observation whose historical index now maps to an empty or out-of-range shard."""
     runs: list[range] = []
     est_weights: list[float] = []
     obs_weights: list[float] = []
     observed: list[tuple[range, float]] = []
+    orphaned: list[float] = []
     for index, run in enumerate(raw_prior, start=1):
+        obs = measured_shards.get(index) if measured_shards else None
         if not run:
+            if obs is not None and obs > keep_limit:
+                orphaned.append(obs)
             continue
         est = sum(tests[run.start:run.stop]) + setup
-        obs = measured_shards.get(index) if measured_shards else None
         runs.append(run)
         est_weights.append(est)
         if obs is not None:
@@ -55,7 +60,11 @@ def _observed_prior(
             obs_weights.append(max(est, obs))
         else:
             obs_weights.append(est)
-    return runs, est_weights, obs_weights, observed
+    if measured_shards:
+        for index, obs in measured_shards.items():
+            if (index < 1 or index > len(raw_prior)) and obs > keep_limit:
+                orphaned.append(obs)
+    return runs, est_weights, obs_weights, observed, max(orphaned, default=None)
 
 
 def _coarse_floor(run: range, observed: list[tuple[range, float]]) -> float:
@@ -130,26 +139,41 @@ def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float
     return [CutGroup(seconds / count)] * count
 
 
-def _prior_setup(tests: list[float], seconds: float, cut: int, keep_limit: float, basis: float,
-                 raw_prior: list[range], measured_tests: float | None,
-                 measured_shards: Mapping[int, float] | None) -> float:
-    """Per-group setup derived from non-deadline shards when a cut mixes normal and timed-out shards,
-    otherwise `cut_setup` against `basis`."""
+def baseline_setup(session, tests: list[float], seconds: float, cut: int, *,
+                   limit: float | None = None, measured_tests: float | None = None,
+                   measured_shards: Mapping[int, float] | None = None,
+                   raw_prior: list[range] | None = None) -> float:
+    """Reusable per-group setup derived from non-over-budget shard observations when a cut mixes normal
+    and over-budget shards, otherwise `cut_setup` against `measured_tests` (shared by `split_plan` and
+    cross-cut baseline projection in `planning.file_weights`)."""
+    cap = session.WALL_CAP * session.WALL_FILL if limit is None else limit
     if cut > 1 and measured_shards and measured_tests is None:
+        prior = session.groups(tests, cut) if raw_prior is None else raw_prior
         normal = [
             (obs, sum(tests[run.start:run.stop]))
-            for idx, run in enumerate(raw_prior, start=1)
-            if run and (obs := measured_shards.get(idx)) is not None and obs <= keep_limit
+            for idx, run in enumerate(prior, start=1)
+            if run and (obs := measured_shards.get(idx)) is not None and obs <= cap
         ]
-        if normal and any(obs > keep_limit for obs in measured_shards.values()):
+        if normal and any(obs > cap for obs in measured_shards.values()):
             return max(sum(obs - work for obs, work in normal), 0.0) / len(normal)
-    return cut_setup(tests, seconds, cut, measured_tests=basis)
+    return cut_setup(tests, seconds, cut, measured_tests=measured_tests)
+
+
+def _with_orphan(groups: list[CutGroup], orphaned_deadline: float | None) -> list[CutGroup]:
+    """Attach a file-scope `orphaned_deadline` when a deletion emptied an over-budget shard's range."""
+    if orphaned_deadline is None:
+        return groups
+    return [
+        CutGroup(g.weight, max(g.unresolved_deadline or 0.0, orphaned_deadline))
+        for g in groups
+    ]
 
 
 def _finer_groups(tests: list[float], runs: list[range], setup: float, keep_limit: float,
-                  observed: list[tuple[range, float]]) -> list[CutGroup]:
+                  observed: list[tuple[range, float]],
+                  orphaned_deadline: float | None = None) -> list[CutGroup]:
     """Build finer-recut groups preserving contained floors on additive weights and attaching non-additive
-    `unresolved_deadline` provenance whenever an over-cap observed shard is split across multiple groups."""
+    `unresolved_deadline` provenance whenever an over-cap observed shard is split or orphaned."""
     groups: list[CutGroup] = []
     for run in runs:
         if not run:
@@ -166,7 +190,7 @@ def _finer_groups(tests: list[float], runs: list[range], setup: float, keep_limi
             default=None,
         )
         groups.append(CutGroup(max(est, contained), unresolved))
-    return groups
+    return _with_orphan(groups, orphaned_deadline)
 
 
 def split_plan(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
@@ -176,21 +200,24 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
     provenance) for a file that took `seconds` as `cut` groups. Retains the cut while its heaviest observed
     group fits `_keep_limit`, preserves observed floors when unattributed timeouts cannot be improved by
     recutting, and carries `unresolved_deadline` provenance when recorded weights drive a finer recut across
-    an over-cap observed shard."""
+    an over-cap observed shard or when test deletion empties a historical over-cap shard range."""
     keep_limit = _keep_limit(session, target)
     test_total = sum(tests)
     if test_total <= 0:
         return _split_unrecorded(seconds, target, cut, keep_limit, measured_shards)
     basis = test_total if measured_tests is None else measured_tests
     raw_prior = session.groups(tests, cut) if cut > 1 else []
-    setup = _prior_setup(tests, seconds, cut, keep_limit, basis, raw_prior, measured_tests, measured_shards)
+    setup = baseline_setup(
+        session, tests, seconds, cut, limit=keep_limit,
+        measured_tests=measured_tests, measured_shards=measured_shards, raw_prior=raw_prior,
+    )
     total = (
         max(seconds, test_total + cut * setup)
         if measured_tests is not None and basis < test_total
         else seconds
     )
-    prior_runs, est_prior, obs_prior, observed = _observed_prior(
-        tests, raw_prior, setup, measured_shards if cut > 1 else None,
+    prior_runs, est_prior, obs_prior, observed, orphaned = _observed_prior(
+        tests, raw_prior, setup, keep_limit, measured_shards if cut > 1 else None,
     )
     needed = math.ceil(session.KEPT * total / target)
     if cut > 2 * needed:
@@ -199,15 +226,15 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
             max(total * sum(tests[run.start:run.stop]) / test_total, _coarse_floor(run, observed))
             for run in coarse_runs
         ]
-        if coarse_weights and (not observed or max(coarse_weights) <= keep_limit):
+        if coarse_weights and orphaned is None and (not observed or max(coarse_weights) <= keep_limit):
             return [CutGroup(weight) for weight in coarse_weights]
     if prior_runs and (max(obs_prior) <= keep_limit or max(est_prior) <= keep_limit):
-        return [CutGroup(weight) for weight in obs_prior]
+        return _with_orphan([CutGroup(weight) for weight in obs_prior], orphaned)
     room = min(max(target - setup, target / 2), max(session.WALL_CAP - setup, 0.0))
     count = len(session.starts(session.milliseconds(tests), round(room * 1000)))
     if prior_runs and count <= len(prior_runs):
-        return [CutGroup(weight) for weight in obs_prior]
-    return _finer_groups(tests, session.groups(tests, count), setup, keep_limit, observed)
+        return _with_orphan([CutGroup(weight) for weight in obs_prior], orphaned)
+    return _finer_groups(tests, session.groups(tests, count), setup, keep_limit, observed, orphaned)
 
 
 def split(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
@@ -258,19 +285,20 @@ def _imputed_for(session, count: int, held: Mapping[int, float], tests: list[flo
     their = sum(recorded[index - 1] for index in normal) if recorded else 0.0
     pace = sum(normal.values()) / their if their > 0 else None
     middle = statistics.median(normal.values()) if normal else 0.0
-    missing = [index for index in range(1, count + 1) if index not in held]
-    if not normal and recorded:
-        baseline_seconds = sum(recorded)
-    else:
-        imputed = [
-            (recorded[index - 1] * pace if pace is not None else (recorded[index - 1] if recorded else middle))
-            for index in missing
-        ]
-        baseline_seconds = sum(held.values()) + sum(imputed)
+    missing = count - len(held)
+    # Build baseline total strictly from non-over-budget evidence so timeout observations never inflate
+    # reusable setup projected onto siblings or finer cuts (while `heaviest` & `shard_times` retain them).
+    baseline_parts = [
+        normal[index] if index in normal else (
+            recorded[index - 1] * pace if pace is not None
+            else (recorded[index - 1] if recorded else middle)
+        )
+        for index in range(1, count + 1)
+    ]
     return Imputed(
-        baseline_seconds,
+        sum(baseline_parts),
         count,
-        len(missing),
+        missing,
         max(held.values()),
         dict(held) if count > 1 else None,
     )
