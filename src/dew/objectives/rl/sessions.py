@@ -935,14 +935,14 @@ def packed_coordinates(batch: Mapping[str, object], stop: int | None = None) -> 
     """A packed batch's layout as the model reads it (`Coordinates`), its slots before `stop`: its
     documents and positions, and the documents its shared prompts' chains continue where `pack` shared
     them (`FORK_PARENTS_KEY`)."""
-    segments = jnp.asarray(batch[SEGMENT_IDS_KEY], jnp.int32)[:, :stop]
+    from dew.nn.scatter import slice_sequence
+
+    segments = slice_sequence(jnp.asarray(batch[SEGMENT_IDS_KEY], jnp.int32), None, stop)
+    positions = slice_sequence(jnp.asarray(batch[POSITIONS_KEY], jnp.int32), None, stop)
     if FORK_PARENTS_KEY not in batch:
-        return coordinates(segments.shape, segments=segments,
-                           positions=jnp.asarray(batch[POSITIONS_KEY], jnp.int32)[:, :stop])
+        return coordinates(segments.shape, segments=segments, positions=positions)
     parents = jnp.asarray(batch[FORK_PARENTS_KEY], jnp.int32)
-    laid = coordinates(segments.shape, segments=segments,
-                       positions=jnp.asarray(batch[POSITIONS_KEY], jnp.int32)[:, :stop],
-                       max_segments=parents.shape[1])
+    laid = coordinates(segments.shape, segments=segments, positions=positions, max_segments=parents.shape[1])
     # A shared prompt's chains each continue it, a prompt continuing nothing: at most half a row's documents
     # are continued (`Forks.held`).
     return replace(laid, forks=Forks(parents, depth=1, held=max(parents.shape[1] // 2, 1)))

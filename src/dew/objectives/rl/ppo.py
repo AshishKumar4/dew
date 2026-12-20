@@ -360,15 +360,18 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         """The critic's values and what that same forward sowed into the `opened` collections (the step's
         `Step.sown`: its attention logit maxima, its watched activations), at the run's `progress` where the
         critic reads it."""
+        from dew.nn.scatter import slice_sequence
+
         ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
+        inputs = slice_sequence(ids, None, -1)
         # The rollout's packed columns laid out once (`Coordinates`), the layout the backbone reads, its
         # groups' shared prompts among them (`packed_coordinates`).
         laid = packed_coordinates(batch, -1)
         with component("critic"), planned_gathering(gathered=False):
-            values = self.critic.apply(part(variables, "critic"), ids[:, :-1], coordinates=laid,
+            values = self.critic.apply(part(variables, "critic"), inputs, coordinates=laid,
                                        mutable=list(opened) or False, **progressed(self.critic, progress))
         values, sown = values if opened else (values, {})
-        if not isinstance(values, jax.Array) or values.shape != ids[:, :-1].shape:
+        if not isinstance(values, jax.Array) or values.shape != inputs.shape:
             raise ValueError("PPO critic must return one scalar value per input position")
         # Each action's value its prefix's, read at its predecessor's slot as a token's score is
         # (`_target_predecessors`): a branch's first action follows its shared prompt's last token, not the

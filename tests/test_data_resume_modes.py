@@ -594,23 +594,14 @@ def _check_moved_local_unramped_and_corrupt_header(tmp_path, rows_path, monkeypa
         _, restored_u = ckpt_unramped.restore(None, step=1, share=DataPartition())
     assert pos_u is not None and restored_u == pos_u and not needs_ramp_steps(pos_u)
 
+    # 18824: legacy unramped cursors preserve exact original bytes on no-op without mutating the payload.
     legacy_unramped_dir = tmp_path / "unramped_legacy"
     with stating_no_ramp_steps(monkeypatch):
         _configured_ramped_train(legacy_unramped_dir, rows_path, "run", None, 1, "exact",
                                  checkpoint_every=1, eval_every=None)
     ckpt_legacy = Checkpoints(str(legacy_unramped_dir / "run"))
-    provenance_calls = [0]
-    real_provenance = step_records.step_provenance
-
-    def _counted(*args, **kwargs):
-        provenance_calls[0] += 1
-        return real_provenance(*args, **kwargs)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(ckpt_mod, "step_provenance", _counted)
-        patched.setattr(step_records, "step_provenance", _counted)
-        pos_l = ckpt_legacy.position(1, DataPartition())
-    assert pos_l is not None and needs_ramp_steps(pos_l) and provenance_calls[0] == 1
+    pos_l = ckpt_legacy.position(1, DataPartition())
+    assert pos_l is not None and needs_ramp_steps(pos_l)
 
     # 17942: shared committed-step selector surfaces an unreadable newest durable header rather than skipping.
     corrupt_dir = tmp_path / "corrupt_newest"

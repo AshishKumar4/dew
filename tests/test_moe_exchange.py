@@ -572,8 +572,14 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
     class _RecipeProject:
         accepts_mxfp8 = recipe == "mxfp8"
 
+        def __init__(self, expected_mx: bool | None = None):
+            self.expected_mx = expected_mx
+
         def __call__(self, rows, sizes, ids, banks):
             del ids
+            if self.expected_mx is not None:
+                assert isinstance(rows, formats.MxFp8) is self.expected_mx, (
+                    f"expected MxFp8={self.expected_mx}, got {type(rows).__name__}")
             with projection_role("experts"):
                 out = projections.recipe_projection(rows, banks, sizes, out_dtype=x.dtype)
             assert out is not None, "the recipe takes the experts"
@@ -581,11 +587,17 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
 
     project = _RecipeProject()
 
-    def dispatched(x, indices, banks, weights, *, wire, capacity):
-        common = {"num_experts": 8, "shards": 4, "output_dtype": x.dtype, "capacity": capacity, "wire": wire}
-        if exchange == "rows":
-            return _exchange_shard(project, x, indices, banks, weights.astype(x.dtype), **common)[0]
-        return _exchange_combined(project, x, indices, banks, weights, **common)[0]
+    def make_dispatched(proj):
+        def dispatched(x, indices, banks, weights, *, wire, capacity):
+            common = {"num_experts": 8, "shards": 4, "output_dtype": x.dtype, "capacity": capacity,
+                      "wire": wire}
+            if exchange == "rows":
+                return _exchange_shard(proj, x, indices, banks, weights.astype(x.dtype), **common)[0]
+            return _exchange_combined(proj, x, indices, banks, weights, **common)[0]
+
+        return dispatched
+
+    dispatched = make_dispatched(project)
 
     placed = jax.sharding.NamedSharding(mesh, P("expert"))
     given = [jax.device_put(value, placed) for value in (indices, weights, cotangent)]
@@ -598,6 +610,142 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
         for capacity in (None, 2):
             _check_wired_capacity(dispatched, mesh=mesh, placed=placed, given=given, banks=banks,
                                   x=x, landed=landed, recipe=recipe, capacity=capacity)
+            if recipe == "mxfp8":
+                # Row 18808: stage only the chosen wired or plain arm rather than tracing both eagerly.
+                mx_only = jax.jit(jax.shard_map(
+                    functools.partial(make_dispatched(_RecipeProject(expected_mx=True)), wire="mxfp8",
+                                      capacity=capacity),
+                    mesh=mesh, in_specs=P("expert"), out_specs=P("expert"), check_vma=False))
+                plain_map = jax.shard_map(
+                    functools.partial(make_dispatched(_RecipeProject(expected_mx=False)), wire="mxfp8",
+                                      capacity=capacity),
+                    mesh=mesh, in_specs=P("expert"), out_specs=P("expert"), check_vma=False)
+                plain_only = jax.jit(jax.grad(
+                    lambda r, b, fn=plain_map: jnp.sum(fn(r, given[0], b, given[1]).astype(jnp.float32)),
+                    argnums=(0, 1)))
+                x_sh, b_sh = jax.device_put(x, placed), jax.device_put(banks, placed)
+                mx_only(x_sh, given[0], b_sh, given[1])
+                plain_only(x_sh, b_sh)
+    if recipe == "mxfp8" and exchange == "rows":
+        _check_pipelined_overflow_closure_gain()
+
+
+def _check_pipelined_overflow_closure_gain() -> None:
+    """Row 18801: public `expert_dispatch` on `MeshSpec(stage=2, expert=2)` (taking the direct pipelined path
+    at `moe.py:1481-1484`) with multi-round overflow lifts an arbitrary closed-over trainable `gain` via
+    `_staged` and differentiates `(x, bank, gain)` identically to the unsharded loop."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.moe import expert_dispatch
+    from dew.training import MeshSpec
+
+    pipe_mesh = MeshSpec(stage=2, expert=2).build(jax.devices()[:4])
+    rng = np.random.default_rng(18801)
+    # 8 tokens x top-2 routed overwhelmingly to expert 0 so `most > share` triggers `overflow_rounds`.
+    x_raw = jnp.asarray(rng.normal(size=(8, 16)) * 0.25, jnp.float32)
+    idx_raw = jnp.zeros((8, 2), jnp.int32).at[7, 1].set(3)
+    bank_raw = jnp.asarray(rng.normal(size=(4, 16, 16)) * 0.25, jnp.float32)
+    gain_raw = jnp.asarray(rng.uniform(0.5, 1.5, size=(16,)), jnp.float32)
+    cot_raw = jnp.asarray(rng.normal(size=(8, 2, 16)) * 0.2, jnp.float32)
+
+    def ref_loss(x_in, bank_in, gain_in):
+        # Gather expert matrices per slot: `[8, 2, 16, 16]`, project, and scale by captured `gain_in`.
+        out = jnp.einsum("td,tkde->tke", x_in, bank_in[idx_raw]) * gain_in
+        return jnp.sum(out * cot_raw)
+
+    def piped_loss(x_in, bank_in, gain_in, idx_in, cot_in):
+        def project(rows, _sizes, expert_ids, params):
+            (cur_bank,) = params
+            local_ids = jnp.clip(expert_ids % cur_bank.shape[0], 0, cur_bank.shape[0] - 1)
+            return jnp.einsum("nd,nde->ne", rows, cur_bank[local_ids]) * gain_in, ()
+
+        out, _ = expert_dispatch(
+            project, x_in, idx_in, (bank_in,), (("exp", "embed", "mlp"),),
+            num_experts=4, dispatch="exchange", output_dtype=jnp.float32)
+        return jnp.sum(out * cot_in)
+
+    ref_val, ref_grads = jax.jit(jax.value_and_grad(ref_loss, argnums=(0, 1, 2)))(
+        x_raw, bank_raw, gain_raw)
+    with jax.set_mesh(pipe_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        x_sh = jax.device_put(x_raw, NamedSharding(pipe_mesh, P("expert", None)))
+        idx_sh = jax.device_put(idx_raw, NamedSharding(pipe_mesh, P("expert", None)))
+        cot_sh = jax.device_put(cot_raw, NamedSharding(pipe_mesh, P("expert", None, None)))
+        bank_sh = jax.device_put(bank_raw, NamedSharding(pipe_mesh, P("expert", None, None)))
+        gain_sh = jax.device_put(gain_raw, NamedSharding(pipe_mesh, P()))
+        got_val, got_grads = jax.jit(jax.value_and_grad(piped_loss, argnums=(0, 1, 2)))(
+            x_sh, bank_sh, gain_sh, idx_sh, cot_sh)
+    assert_rows_near(np.asarray([[got_val]], np.float64), np.asarray([[ref_val]], np.float64),
+                     "pipelined overflow closed-over gain value", scaled=1e-5)
+    got_gain = np.asarray(got_grads[2], np.float64).reshape(1, -1)
+    with pytest.raises(AssertionError):
+        assert_rows_near(np.zeros_like(got_gain), got_gain, "nonzero closed-over gain grad", scaled=1e-3)
+    for got, ref in zip(got_grads, ref_grads, strict=True):
+        g, r = np.asarray(got, np.float64), np.asarray(ref, np.float64)
+        assert_rows_near(g.reshape(-1, g.shape[-1]), r.reshape(-1, r.shape[-1]),
+                         "pipelined overflow closed-over gain grad", scaled=1e-5)
+    _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng)
+
+
+def _check_warmed_jit_mxfp8_raw_only_gain(pipe_mesh, idx_raw, rng) -> None:
+    """Row 18808: an MXFP8-aware custom `expert_dispatch` projection (`accepts_mxfp8=True`) whose typed
+    `MxFp8` arm reads no `gain` while its raw-row arm multiplies by closed-over trainable `gain`
+    differentiates cleanly through warmed `jax.grad(jax.jit(loss))` on `MeshSpec(stage=2, expert=2)`."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import formats
+    from dew.nn.moe import expert_dispatch
+
+    x_mx = jnp.asarray(rng.normal(size=(8, 32)) * 0.25, jnp.bfloat16)
+    bank_mx = jnp.asarray(rng.normal(size=(4, 32, 32)) * 0.25, jnp.bfloat16)
+    gain_mx = jnp.asarray(rng.uniform(0.5, 1.5, size=(32,)), jnp.float32)
+    cot_mx = jnp.asarray(rng.normal(size=(8, 2, 32)) * 0.2, jnp.bfloat16)
+
+    def ref_loss(x_in, bank_in, gain_in):
+        out = (jnp.einsum("td,tkde->tke", x_in, bank_in[idx_raw]).astype(jnp.float32)
+               * gain_in).astype(jnp.bfloat16)
+        return jnp.sum(out.astype(jnp.float32) * cot_mx.astype(jnp.float32))
+
+    def piped_mxfp8_loss(x_in, bank_in, gain_in, idx_in, cot_in):
+        class MxAwareProject:
+            accepts_mxfp8 = True
+
+            def __call__(self, rows, _sizes, expert_ids, params):
+                (cur_bank,) = params
+                local_ids = jnp.clip(expert_ids % cur_bank.shape[0], 0, cur_bank.shape[0] - 1)
+                if isinstance(rows, formats.MxFp8):
+                    return jnp.einsum("nd,nde->ne", rows.decoded(jnp.bfloat16),
+                                      cur_bank[local_ids]).astype(jnp.bfloat16), ()
+                return (jnp.einsum("nd,nde->ne", rows, cur_bank[local_ids]).astype(jnp.float32)
+                        * gain_in).astype(jnp.bfloat16), ()
+
+        out, _ = expert_dispatch(
+            MxAwareProject(), x_in, idx_in, (bank_in,), (("exp", "embed", "mlp"),),
+            num_experts=4, dispatch="exchange", output_dtype=jnp.bfloat16, wire="mxfp8")
+        return jnp.sum(out.astype(jnp.float32) * cot_in.astype(jnp.float32))
+
+    ref_grads = jax.jit(jax.grad(ref_loss, argnums=(0, 1, 2)))(x_mx, bank_mx, gain_mx)
+    with jax.set_mesh(pipe_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        x_sh = jax.device_put(x_mx, NamedSharding(pipe_mesh, P("expert", None)))
+        idx_sh = jax.device_put(idx_raw, NamedSharding(pipe_mesh, P("expert", None)))
+        cot_sh = jax.device_put(cot_mx, NamedSharding(pipe_mesh, P("expert", None, None)))
+        bank_sh = jax.device_put(bank_mx, NamedSharding(pipe_mesh, P("expert", None, None)))
+        gain_sh = jax.device_put(gain_mx, NamedSharding(pipe_mesh, P()))
+        warmed = jax.jit(piped_mxfp8_loss)
+        _ = warmed(x_sh, bank_sh, gain_sh, idx_sh, cot_sh)
+        got_grads = jax.grad(warmed, argnums=(0, 1, 2))(x_sh, bank_sh, gain_sh, idx_sh, cot_sh)
+    got_gain = np.asarray(got_grads[2], np.float64).reshape(1, -1)
+    with pytest.raises(AssertionError):
+        assert_rows_near(np.zeros_like(got_gain), got_gain, "nonzero warmed MXFP8 gain grad", scaled=1e-3)
+    for got, ref in zip(got_grads, ref_grads, strict=True):
+        g, r = np.asarray(got, np.float64), np.asarray(ref, np.float64)
+        assert_rows_near(g.reshape(-1, g.shape[-1]), r.reshape(-1, r.shape[-1]),
+                         "warmed JIT MXFP8 raw-only gain grad", scaled=1e-2)
 
 
 def _hlo_exchange_programs(seen) -> list[tuple[str, set[str]]]:

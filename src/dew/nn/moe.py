@@ -378,20 +378,24 @@ def sequence_router_moments(scores: jax.Array, indices: jax.Array, valid: jax.Ar
                             documents: jax.Array | None = None, *,
                             max_segments: int | None = None) -> RouterMoments:
     """Each document's router moments over its real queries."""
+    from dew.nn.scatter import sum_sequence
+
     rows, length, experts = scores.shape
     scores = scores.astype(at_least_fp32(scores.dtype))
     segments = (1 if documents is None else length) if max_segments is None else max_segments
     documents = jnp.ones((rows, length), jnp.int32) if documents is None else documents
-    owners = jnp.where(valid & (documents != 0), documents - 1, segments)
 
-    def moments(row_scores, row_indices, row_valid, row_owners):
+    def moments(row_scores, row_indices, row_valid, row_docs):
+        row_owners = jnp.where(row_valid & (row_docs != 0), row_docs - 1, segments)
         summed = jax.ops.segment_sum(jnp.where(row_valid[:, None], row_scores, 0), row_owners, segments)
         counts = jnp.zeros((segments, experts), scores.dtype).at[row_owners[:, None], row_indices].add(
             row_valid[:, None].astype(scores.dtype), mode="drop")
         positions = jax.ops.segment_sum(row_valid.astype(scores.dtype), row_owners, segments)
-        return RouterMoments(summed, counts, positions, indices.shape[-1])
+        return summed, counts, positions
 
-    return jax.vmap(moments)(scores, indices, valid, owners)
+    summed, counts, positions = sum_sequence(
+        lambda s, i, v, d: jax.vmap(moments)(s, i, v, d), scores, indices, valid, documents)
+    return RouterMoments(summed, counts, positions, indices.shape[-1])
 
 
 def sequence_router_losses(scores: jax.Array, indices: jax.Array, alpha: float) -> jax.Array:
@@ -1882,12 +1886,14 @@ def _exchange_shard[Parameters](
         landed = _landed(counts, start, share)
         return landed.sent, landed.received, (landed.groups, landed.grouped)
 
+    expert_dtype = experts.dtype
+
     def projected(received: jax.Array | formats.MxFp8, parameters,
                   landed: tuple[jax.Array, jax.Array]) -> Projected:
         # A round's rows projected where they landed, in rows of the projection's own width (a value expert's
         # need not be its input's); the padding past the groups is sent back nowhere.
         groups, grouped = landed
-        expert_ids = grouped.astype(experts.dtype)
+        expert_ids = grouped.astype(expert_dtype)
         if isinstance(received, formats.MxFp8):
             assert isinstance(project, AcceptsMxFp8)
             computed, observed = project(received, groups, expert_ids, parameters)
@@ -1912,9 +1918,9 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     cast while keeping `send` in its original dtype for differentiated transport and leaving explicit wires
     with `wire_dtype=None` unrounded): each round's runs from its start (`runs_of(start)`, the runs it sends
     and receives and what its projection reads of them), its rows landing in `landing_rows` rows and
-    projected there (`projected(rows, parameters, runs)`, its rows and their largest magnitudes), the
-    parameters read wide (`_read_wide`); a round `share` rows a pair of devices, as many as the most rows a
-    pair holds (`most`: a device's every slot to one shard, or what a capacity lets it keep) may take, each
+    projected there (`projected(rows, parameters, runs)`, its rows and their largest magnitudes),
+    the parameters read wide (`_read_wide`); a round `share` rows a pair of devices, as many as the most rows
+    a pair holds (`most`: a device's every slot to one shard, or what a capacity lets it keep) may take, each
     past the first taken where the routing needs it (`rounds`, every device's alike, from the gathered
     table). Each round's rows go back over its runs into the rounds' total (`_exchanged`, into rows no other
     round writes), and their largest magnitudes are kept. The rounds past the first run as one bound loop
@@ -1992,9 +1998,10 @@ def _exchange_combined[Parameters](
     moves, updates = exchange_updates(share, shards), exchange_updates(share + reach - 1, num_experts)
     me = jax.lax.axis_index(EXPERT_AXIS)
 
-    def runs_of(start: int | jax.Array) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array, jax.Array]]:
+    def runs_of(start: int | jax.Array
+                ) -> tuple[Runs, Runs, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]]:
         """A round's runs: each of its pairs' token row to its peer, from the round's table, with that
-        table, where each peer's rows land and the pairs before the round."""
+        table, where each peer's rows land, the pairs before the round, and slot routing indices."""
         now = start // share
         sending = jnp.bincount(paired.peer, (paired.round == now).astype(jnp.int32), length=shards + 1)
         before = jnp.bincount(paired.peer, (paired.round < now).astype(jnp.int32), length=shards + 1)
@@ -2010,20 +2017,22 @@ def _exchange_combined[Parameters](
         lands = jnp.cumsum(sizes, axis=0) - sizes
         sent = Runs(starts[me], sizes[me], lands[me])
         received = Runs(lands[:, me], sizes[:, me], starts[:, me])
-        return sent, received, (table, lands, before)
+        return sent, received, (table, lands, before, peer, index)
 
-    def projected(rows: jax.Array | formats.MxFp8, parameters,
-                  runs: tuple[jax.Array, jax.Array, jax.Array]) -> Projected:
-        """A round's pairs' slots, their places and weights sent by expert, projected from the rows their
-        pairs landed at (`runs_of`), each pair's slots summed in at least fp32 and rounded to the output
-        dtype."""
-        table, lands, before = runs
+    expert_dtype = experts.dtype
+
+    def projected(rows: jax.Array | formats.MxFp8, params_and_weights,
+                  runs: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]) -> Projected:
+        """Project a round's landed pairs' slots and sum each pair's weighted slots in at least fp32."""
+        cur_parameters, cur_weights = params_and_weights
+        cur_me = jax.lax.axis_index(EXPERT_AXIS)
+        table, lands, before, cur_peer, cur_index = runs
         landed = _landed(table[:, 2 * shards:-1], 0, share + reach - 1, table[:, -1])
-        place = _ragged(lands[me, peer] + index - before[peer], jnp.zeros((held,), jnp.int32), landed.sent,
-                        landed.received, updates=updates)
-        weight = _exchanged(weights, jnp.zeros((held,), weights.dtype), landed.sent, landed.received,
+        place = _ragged(lands[cur_me, cur_peer] + cur_index - before[cur_peer], jnp.zeros((held,), jnp.int32),
+                        landed.sent, landed.received, updates=updates)
+        weight = _exchanged(cur_weights, jnp.zeros((held,), cur_weights.dtype), landed.sent, landed.received,
                             updates=updates)
-        grouped = landed.grouped.astype(experts.dtype)
+        grouped = landed.grouped.astype(expert_dtype)
         real = jnp.arange(held, dtype=jnp.int32) < jnp.sum(landed.groups)
         # Each landed row's slots, sorted by row, at most `reach` a row: a row past its slots reads the
         # padding slot past the round's (`held`), whose projection no sum reads and which weighs nothing.
@@ -2038,10 +2047,10 @@ def _exchange_combined[Parameters](
         if isinstance(rows, formats.MxFp8):
             assert isinstance(project, AcceptsMxFp8)
             slotted = formats.MxFp8(rows.codes[slot_index], rows.scales[slot_index])
-            computed, observed = project(slotted, landed.groups, expert_ids, parameters)
+            computed, observed = project(slotted, landed.groups, expert_ids, cur_parameters)
         else:
             computed, observed = project(_routes(rows, slot_index, within), landed.groups, expert_ids,
-                                         parameters)
+                                         cur_parameters)
         # Each landed row's slots summed, their reverse read at the slots' rows (no scatter): the padding slot
         # and a slot past the groups of no row.
         sums = _slot_sums(computed.astype(jnp.promote_types(computed.dtype, output_dtype)),
@@ -2050,8 +2059,8 @@ def _exchange_combined[Parameters](
                           jnp.where(within < held, within, held + 1))
         return sums.astype(output_dtype), observed
 
-    returned, observed = _rounds(runs_of, projected, routed, parameters, rounds, share=share, most=most,
-                                 slots=slots, landing_rows=landing, updates=moves, wire=wire,
+    returned, observed = _rounds(runs_of, projected, routed, (parameters, weights), rounds, share=share,
+                                 most=most, slots=slots, landing_rows=landing, updates=moves, wire=wire,
                                  wire_dtype=wire_dtype,
                                  wired_mxfp8=isinstance(project, AcceptsMxFp8) and project.accepts_mxfp8)
     # Each token's pairs' sums after its initial term, a slot leading no pair weighing nothing.

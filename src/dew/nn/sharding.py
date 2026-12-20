@@ -2041,4 +2041,61 @@ def with_unstacked_axes(tree, count: int):
     return tree
 
 
+def pack_axes(axes: tuple[str, ...]) -> str | tuple[str, ...] | None:
+    """Compact an Explicit axis tuple into a `PartitionSpec` entry (`None`, `'axis'`, or `('a', 'b')`)."""
+    return None if not axes else (axes[0] if len(axes) == 1 else axes)
+
+
+def aligned_leading(
+    s_parts: tuple, c_parts: tuple, lead: int, explicit: set[str],
+) -> tuple[tuple, tuple]:
+    """Compute a valid shared Explicit placement for `lead` leading dimensions of two operands, reserving
+    trailing `s_parts[lead:]` axes and tracking used mesh axes across the entire spec so no mesh axis is ever
+    assigned twice (rows 17804, 18806)."""
+    used: set[str] = {a for part in s_parts[lead:] for a in mesh_axes(part)}
+    s_lead_axes = [mesh_axes(s_parts[i]) for i in range(lead)]
+    s_reserved = used | {a for axes in s_lead_axes for a in axes}
+    aligned_list: list[str | tuple[str, ...] | None] = []
+    for i in range(lead):
+        if any(a in explicit for a in s_lead_axes[i]):
+            picked = tuple(a for a in s_lead_axes[i] if a not in used)
+        else:
+            c_exp = tuple(a for a in mesh_axes(c_parts[i])
+                          if a in explicit and a not in s_reserved and a not in used)
+            picked = c_exp if c_exp else tuple(a for a in s_lead_axes[i] if a not in used)
+        used.update(picked)
+        aligned_list.append(pack_axes(picked))
+    aligned = tuple(aligned_list)
+    reserved_tail = ({a for part in aligned for a in mesh_axes(part)}
+                     | {a for part in s_parts[lead:] for a in mesh_axes(part)})
+    c_tail = tuple(pack_axes(tuple(a for a in mesh_axes(p) if a not in reserved_tail))
+                   for p in c_parts[lead:])
+    return aligned, c_tail
+
+
+def coplace_leading(states: jax.Array, chosen: jax.Array, explicit: set[str],
+                    lead: int | None = None) -> tuple[jax.Array, jax.Array]:
+    """Align `states` and `chosen` on their `lead` shared leading dimensions (default `states.ndim - 1`)
+    without assigning any mesh axis twice so `shard_map` sees matching local shapes even when one operand
+    was replicated or split on another Explicit axis."""
+    s_placed = explicit_placement(jax.typeof(states))
+    c_placed = explicit_placement(jax.typeof(chosen))
+    placed = s_placed or c_placed
+    if placed is None:
+        return states, chosen
+    shared = states.ndim - 1 if lead is None else lead
+    s_parts = (None,) * states.ndim if s_placed is None else spec_partitions(s_placed.spec, states.ndim)
+    c_parts = (None,) * chosen.ndim if c_placed is None else spec_partitions(c_placed.spec, chosen.ndim)
+    aligned, c_tail = aligned_leading(s_parts, c_parts, shared, explicit)
+    if s_parts[:shared] != aligned:
+        new_s = (with_partitions(s_placed.spec, (*aligned, *s_parts[shared:]))
+                 if s_placed is not None else jax.sharding.PartitionSpec(*aligned, *s_parts[shared:]))
+        states = jax.sharding.reshard(states, jax.sharding.NamedSharding(placed.mesh, new_s))
+    if c_parts != (*aligned, *c_tail):
+        new_c = (with_partitions(c_placed.spec, (*aligned, *c_tail))
+                 if c_placed is not None else jax.sharding.PartitionSpec(*aligned, *c_tail))
+        chosen = jax.sharding.reshard(chosen, jax.sharding.NamedSharding(placed.mesh, new_c))
+    return states, chosen
+
+
 __all__ = ["ADAPTER_RANK", "RESIDUAL", "Link", "Schedule", "layers_of"]

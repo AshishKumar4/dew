@@ -489,18 +489,17 @@ type ProvenanceSource = StepProvenance | Callable[[], StepProvenance | None] | N
 
 
 def _with_run_ramp(saved: bytes, provenance: ProvenanceSource) -> bytes:
-    """Backfill legacy `ramp_steps` from attested generation provenance when a pre-train cursor lacks it."""
+    """Backfill legacy `ramp_steps` from attested generation provenance in a single cursor pass, resolving
+    `provenance` lazily only when a pre-train cursor holds an unannotated rampable plan (row 18824)."""
     if provenance is None:
         return saved
-    from dew.data.ramp import needs_ramp_steps, ramp_held
+    from dew.data.ramp import ramp_held
 
-    if not needs_ramp_steps(saved):
-        return saved
-    resolved = provenance() if callable(provenance) else provenance
-    if resolved is None:
-        return saved
-    raw = _step_ramp_record(resolved)
-    return saved if raw is None else ramp_held(saved, raw)
+    def record_source() -> Mapping[str, object] | None:
+        resolved = provenance() if callable(provenance) else provenance
+        return None if resolved is None else _step_ramp_record(resolved)
+
+    return ramp_held(saved, record_source)
 
 
 def read_position(table: dict, where: str, share: DataPartition, *,
