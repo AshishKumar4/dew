@@ -1140,10 +1140,12 @@ def eval_avals(fn: Callable, *args):
     """Abstract outputs of `fn(*args)` as `ShapeDtypeStruct`s, preserving Explicit `sharding` on mixed
     Auto/Explicit meshes (where `jax.eval_shape` drops sharding whenever any axis is Auto) and Manual
     varying axes (`manual_axis_type`)."""
+    from jax.core import ShapedArray
+
     closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*args)
     structs = [
         jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat)
-        if isinstance(aval, jax.core.ShapedArray) else aval
+        if isinstance(aval, ShapedArray) else aval
         for aval in closed.out_avals
     ]
     return jax.tree.unflatten(jax.tree.structure(out_shape), structs)
