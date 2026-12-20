@@ -227,6 +227,38 @@ def quantize_mxfp8_epilogue():
     return BlockCodec(_mxfp8_quantize_epilogue, 32)
 
 
+def blockwise_tile(values: jax.Array, encode: Callable) -> tuple[jax.Array, jax.Array]:
+    """Encode one full block per row, retaining the scale as a vector until the consumer stores it.
+    Mosaic writes the E4M3 codes as bytes, a block map as native E4M3."""
+    from dew.nn.fake_quant import fp8_block_scale
+
+    peak = jnp.max(magnitude_words(values), axis=1)
+    scales = fp8_block_scale(jax.lax.bitcast_convert_type(peak, values.dtype))
+    inverse = jax.lax.broadcast_in_dim(_reciprocal(scales), values.shape, (0,))
+    return encode(values * inverse), scales
+
+
+def nvfp4_finish(epilogue, vectors: int):
+    """Scale the accumulator by the operands' tensor scales before applying the consumer. The
+    same hook and side axes bind the preview on abstract codes and the executed product."""
+    from dew.nn.kernels.templates.gemm import sides as hook_sides
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, column_local
+    from dew.nn.precision import twice_scaled
+
+    finish, tiles = hook_sides.finished(epilogue)
+    count = len(tiles)
+
+    def scaled(acc, *sides):
+        wide = [jax.lax.broadcast_in_dim(vector, acc.shape, (0,)) for vector in sides[count:]]
+        return finish(twice_scaled(acc, *wide[:2]), *sides[:count], *wide[2:])
+
+    emit = (dataclasses.replace(finish, scale_vectors_after=count) if isinstance(finish, QuantizedRows)
+            else ColumnLocal(scaled, rows_local=isinstance(finish, ColumnLocal) and finish.rows_local)
+            if column_local(finish) else scaled)
+    axes = (hook_sides.LAUNCH_AXES['epilogue'],) * count + (('rows',),) * vectors
+    return emit, tiles, axes
+
+
 def _blockwise_fp8_quantized(values: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`values` (`[rows, cols]`, `cols % SCALE_DEPTH == 0`, fp32: the bf16 or fp32 values a recipe quantizes)
     as E4M3 codes a 1 x `SCALE_DEPTH` tile at a time and each tile's power-of-two scale (fp32, broadcast over
@@ -237,12 +269,8 @@ def _blockwise_fp8_quantized(values: jax.Array) -> tuple[jax.Array, jax.Array]:
     from dew.nn.fake_quant import fp8_block_scale
 
     if values.shape[1] == product_formats.SCALE_DEPTH:
-        # A single block per row. Keep the scale and its reciprocal as row vectors until
-        # the multiply and the store, including on tensor-memory consumers.
-        peak = jnp.max(magnitude_words(values), axis=1)
-        row = fp8_block_scale(jax.lax.bitcast_convert_type(peak, values.dtype))
-        inverse = jax.lax.broadcast_in_dim(_reciprocal(row), values.shape, (0,))
-        return encode_tile(values * inverse, bits.E4M3), jax.lax.broadcast_in_dim(row, values.shape, (0,))
+        codes, row = blockwise_tile(values, lambda tile: encode_tile(tile, bits.E4M3))
+        return codes, jax.lax.broadcast_in_dim(row, values.shape, (0,))
     scale = fp8_block_scale(_block_max(values, product_formats.SCALE_DEPTH))
     return encode_tile(values * _reciprocal(scale), bits.E4M3), scale
 
@@ -480,7 +508,8 @@ def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
 
     kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None
     if (not isinstance(kind, derivative_kinds.Quantized) or kind.transposed or kind.masked
-            or kind.rounded is not None or kind.tiled or (kind.format == "nvfp4") != kind.scaled):
+            or kind.rounded is not None or kind.tiled or kind.slices
+            or (kind.format == "nvfp4") != kind.scaled):
         return None
     values, *scales = (getattr(var.aval, "shape", None) for var in equation.invars)
     if (values != tuple(shape) or len(shape) != 2 or kind.block != _ROWS_CODECS[kind.format][1]

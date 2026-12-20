@@ -234,12 +234,37 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
     picks = jnp.asarray(rng.integers(0, 384, 512), jnp.int32)
     in_rows = formats.scales_in_rows(held.scales, formats.scale_extents(held))
     picked = dataclasses.replace(held, codes=held.codes[picks], scales=in_rows[picks], tiled=False)
+
+    def planned(lhs, table):
+        layouts = (formats.Laid.of(v.codes, v.codes.dtype, transpose=False) for v in (lhs, matrices))
+        plan = gemm.scaled_plan(*layouts, blocks, interpret=True, dtypes=(jnp.float32,), whole=True,
+                                gather=table)
+        return plan(lhs, matrices)[0]
+
     for kernel in ("mosaic", "xla"):
         with generation.assumed("sm100"), generation.chosen(**{choice: kernel}):
             got, expected = (jax.jit(lambda lhs, table: product(lhs, matrices, blocks, out_dtype=jnp.float32,
                                                                 interpret_on_cpu=True, gather=table))(*each)
                              for each in ((held, picks), (picked, None)))
+            np.testing.assert_array_equal(np.asarray(jax.jit(planned)(held, picks)), np.asarray(expected))
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+
+
+@COMPILES_ON_CPU
+@lowers("sm103")
+def test_a_gathered_nvfp4_expert_bank_reads_whole_bytes_at_every_depth_step():
+    """The TMA gather must prove an even column after broadcasting each step across the warp."""
+    from kernel_compile import lowered_for
+
+    def project(x, w, blocks, picks):
+        rows, bank = (formats.NvFp4Block.quantized(v, tiled=True) for v in (x, w))
+        return gemm.nvfp4_block_product(rows, bank, blocks, out_dtype=x.dtype, gather=picks)
+
+    inputs = (jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256, 512, 2048), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256,), jnp.int32), jax.ShapeDtypeStruct((65536,), jnp.int32))
+    with generation.chosen(nvfp4_block="mosaic"):
+        lowered_for(project, inputs, "sm103").compile()
 
 
 def _walked(name: str, tiles: tiling.Tiles):

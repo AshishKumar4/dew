@@ -248,6 +248,6 @@ def transposed_mainloop(call: Transposed, lhs, rhs, group_sizes, prologue_arrays
                                                            precision)
     product = functools.partial(
         jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=CONTRACTED_ROWS, precision=multiplied,
-        out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1))))
+        out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1)), group_sizes))
     return stored_through(call.epilogue, accumulated(product, rows, columns, group_sizes,
                                                      preferred_element_type=wide), call.out_dtype, stored)

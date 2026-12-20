@@ -146,7 +146,7 @@ def test_a_degenerate_call_is_xlas(edge, form, dense, gpu):
 
 def _accumulated(rows, bank, sizes):
     """`precision.accumulated` as `xla_products.ragged_product` binds it."""
-    return precision.accumulated(xla_products.ragged_product(rows, bank), rows, bank, sizes)
+    return precision.accumulated(xla_products.ragged_product(rows, bank, sizes), rows, bank, sizes)
 
 
 def _batched(rows, bank, sizes):

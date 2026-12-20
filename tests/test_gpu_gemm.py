@@ -265,7 +265,7 @@ def _chain_cells() -> tuple[Cell, ...]:
         *(Cell(f"the pair's grouped {recipe} gradient holds check 1 with an empty group",
                functools.partial(gemm_tcgen05.paired_block_gradient_holds_check_1, recipe), "sm100",
                native={"launch": "tcgen05 tcgen05.pair", "format": recipe, "pass": "grouped gradient"})
-          for recipe in ("mxfp8", "nvfp4")),
+          for recipe in ("mxfp8", "nvfp4", "nvfp4_sliced")),
         *(Cell(f"a blockwise GELU chain on {chip} holds Check 1 with exact gradients: {rows} rows",
                functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
                                  interpret=False, chip=chip), chip,

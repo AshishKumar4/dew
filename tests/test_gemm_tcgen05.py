@@ -1827,16 +1827,23 @@ def _paired_block_gradient(recipe: str):
                else (formats.NvFp4Block, gemm.NVFP4_BLOCK_OP))
     tile = MX_PAIRS["128 x 128, one turn"]
     blocks = np.asarray([1, 0, 3], np.int32)
+    orders = ((0, 0, 1), (0, 1, 0)) if recipe == "nvfp4_sliced" else ((), ())
+    counts = blocks * (len(orders[0]) or 1)
+
+    def operands(x, dy, *, tiled):
+        for value, order in zip((x, dy), orders, strict=True):
+            options = {"slices": order} if order else {}
+            yield fmt.quantized(value, transpose=True, tiled=tiled, **options)
 
     def product(x, dy):
-        values = (fmt.quantized(v, transpose=True, tiled=True) for v in (x, dy))
         pin = {grouped_quantized.MosaicMxTgmm: tile}
         with generation.chosen(**{op.choice: "mosaic"}), tuning.pinned(pin):
-            return gemm.block_scaled_gradient(*values, blocks, op)
+            return gemm.block_scaled_gradient(*operands(x, dy, tiled=True), counts, op)
 
     def reference(x, dy, wide=jnp.float32):
-        left, right = (fmt.quantized(v, transpose=True).decoded(wide) for v in (x, dy))
-        edges = np.cumsum(blocks) * 128
+        with generation.chosen(mx_quantize="xla", nvfp4_quantize="xla"):
+            left, right = (v.decoded(wide) for v in operands(x, dy, tiled=False))
+        edges = np.cumsum(counts) * 128
         return jnp.stack([jnp.dot(left[:, start:end], right[:, start:end].T, precision="highest")
                           for start, end in zip((0, *edges[:-1]), edges, strict=True)])
 
@@ -1844,7 +1851,7 @@ def _paired_block_gradient(recipe: str):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4", "nvfp4_sliced"])
 def test_a_paired_gradient_reads_both_column_scale_tiles_without_spilling(recipe):
     from kernel_compile import lowered_for
 

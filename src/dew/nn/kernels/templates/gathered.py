@@ -156,14 +156,14 @@ class Committed(Ring):
         slot = rings.opaque(turn.slot)
         self.free(turn, slot)
         tokens, rows = view
-        height, width = self.block
+        height, _ = self.block
         [depth] = rows.rest
         bytes_ = swizzled(self.block, tokens.dtype)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
         splat = plgpu.Layout.WG_SPLAT(())
         table, remaining = _entry_window(rows, height)
         operands = (tokens, table, self.smem.at[slot], self.full.at[pl.ds(slot, 1)],
-                    jnp.asarray(depth * width, jnp.int32), remaining)
+                    jnp.asarray(depth, jnp.int32), remaining)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), splat, splat)
         # A grouped tile's live rows alone gathered (`rings.Rows.live`; a pair's every row, its leader
         # expecting both CTAs' bytes).
@@ -533,7 +533,7 @@ class Gathers:
     """`Committed.load`'s body: one producer load warp's copies (`share`: its index among them, their count):
     row `r` of `slot` (`[height, width]`, 8-row tiles at `swizzle` bytes) row `rows[r]` of `source` (the
     tokens, whole: TMA's descriptor is of a kernel argument, its extents the source's own, so any count of
-    rows, a decode step's 63 tokens too) from `column`, each of its tiles (`tiles`) by
+    rows, a decode step's 63 tokens too) at depth step `depth`, each of its tiles (`tiles`) by
     two four-row gathers (`LaunchContext.async_copy`'s gather, indices `TMA_INDICES_4_LAYOUT`: every thread
     holds them, the warp's first thread issues); the first warp's first thread arrives once at `barrier`
     expecting every warp's tiles' bytes (`expects`). Other warps' copies may land before it, the tx-count
@@ -579,7 +579,7 @@ class Gathers:
         """The tiles of a step's `count` the warp issues (`warp_tiles`)."""
         return warp_tiles(self.share, count)
 
-    def __call__(self, ctx, source, rows, slot, barrier, column, remaining, *rest) -> None:
+    def __call__(self, ctx, source, rows, slot, barrier, depth, remaining, *rest) -> None:
         # The step's live rows where bounded, a pair's leader flag (`Committed.load`), then the step's entries
         # where read ahead.
         live, rest = (splat_value(rest[0]), rest[1:]) if self.bounded else (None, rest)
@@ -606,8 +606,10 @@ class Gathers:
             mgpu_nvvm.mbarrier_arrive_expect_tx(tracked.get_ptr(), total, predicate=self.arrives(leads))
         else:
             tracked.arrive(predicate=self.arrives(leads))
-        # The step's column as the warp holds it uniformly, as its rows' entries are (`_entries`).
-        start = mgpu_arith.index_cast(index, across.lane_value(splat_value(column), 0))
+        # Broadcast the step before multiplying by its width. A shuffle of the column would
+        # hide the byte alignment that a TMA gather of sub-byte elements must prove.
+        step = mgpu_arith.index_cast(index, across.lane_value(splat_value(depth), 0))
+        start = mgpu_arith.muli(step, mgpu_utils.c(width, index))
         issuer = mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP)
         tiles = list(self.tiles(shape[0]))
         held = Held.read(ahead) if self.ahead else None

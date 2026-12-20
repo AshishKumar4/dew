@@ -202,6 +202,17 @@ def test_an_nvfp4_block_products_tensor_scales_are_its_launchs_epilogue():
     apart = np.asarray(twice_scaled(summed, lhs.scale, matrices.scale).astype(jnp.bfloat16))
     np.testing.assert_array_equal(native.view(np.uint16), apart.view(np.uint16))
 
+    def bound(x, bank, floor=None):
+        finish = None if floor is None else Hook(jnp.maximum, (Side(floor, ("rows", "columns")),))
+        plan = gemm.scaled_plan(x, bank, blocks, interpret=False, dtypes=(jnp.float32,), epilogue=finish)
+        return plan()[0]
+
+    value = twice_scaled(summed, lhs.scale, matrices.scale)
+    with generation.chosen(nvfp4_block="xla", mxfp8="xla"):
+        np.testing.assert_array_equal(jax.jit(bound)(lhs, matrices), value)
+        # A pointwise floor exercises every side entry without fusing an add into the last scale.
+        np.testing.assert_array_equal(jax.jit(bound)(lhs, matrices, -value), jnp.abs(value))
+
     def gradient(kernel):
         x = lhs.decoded(jnp.bfloat16)
         dy = matrices.decoded(jnp.bfloat16)[0]
@@ -1291,6 +1302,18 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
             jax.eval_shape(lambda x: quantize(x, own.scale), x)
         assert [(each.choice, each.kernel) for each in found] == [
             ("nvfp4_quantize", "pallas" if mx_quantize.takes_launch(gpu) else "xla")], (gpu, found)
+    # The scale is still the whole-tensor reduction, including its derivative. The packed codes
+    # and tiled scales are constants for differentiation.
+    def peak(x):
+        return quantize(x, live=jnp.int32(40), slices=(0, 0, 1)).scale
+
+    with generation.chosen(nvfp4_quantize="xla"):
+        expected = jax.jit(jax.grad(peak))(x)
+    with generation.assumed("sm103"), generation.routes() as routes:
+        observed = jax.jit(jax.grad(peak))(x)
+    assert any(r.choice == "nvfp4_quantize" and r.kernel == "pallas" for r in routes)
+    assert np.count_nonzero(np.asarray(expected)) == 1
+    np.testing.assert_array_equal(observed, expected)
 
 
 def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
@@ -1326,6 +1349,18 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
             for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                 np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
 
+    source = jnp.asarray(np.random.default_rng(17606).normal(size=(128, 256)), jnp.float32)
+    for forms, transpose in itertools.product((ACCURATE, Numerics()), (False, True)):
+        order = (0, 1, 0) if transpose else (0, 0, 1)
+        options = {"transpose": transpose, "live": jnp.int32(109), "tiled": True, "slices": order}
+        with generation.run_precision(forms):
+            with generation.chosen(nvfp4_quantize="xla"):
+                want = formats.NvFp4Block.quantized(source, **options)
+            codes, scales = nvfp4_quantize.launch(source, want.scale, interpret=interpret, **options)
+        got = formats.NvFp4Block.packed(codes, scales, want.scale, tiled=True)
+        for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
+            np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
+
 
 @COMPILES_ON_CPU
 def test_a_b200s_nvfp4_quantize_launch_rounds_its_codes_a_pair_an_instruction():
@@ -1333,11 +1368,41 @@ def test_a_b200s_nvfp4_quantize_launch_rounds_its_codes_a_pair_an_instruction():
     `cvt.rn.satfinite.e2m1x2.f32` a pair (`nvfp4_quantize._paired`), blocked along either axis: its inline
     PTX assembles for sm_100a."""
     from dew.nn.kernels import nvfp4_quantize
+    from dew.nn.kernels.templates import assembled
 
     source = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
-    for transpose in (False, True):
-        lowered_for(lambda x, transpose=transpose: nvfp4_quantize.launch(
-            x, jnp.float32(0.5), transpose=transpose, interpret=False), (source,), "sm100").compile()
+    for transpose, order in itertools.product((False, True), ((), (0, 0, 1))):
+        step = functools.partial(nvfp4_quantize.launch, tensor=np.float32(0.5), transpose=transpose,
+                                 slices=order, tiled=True, interpret=False)
+        executable = lowered_for(step, (source,), "sm100").compile()
+        [launch] = assembled.binaries(executable, named=("nvfp4_quantize",))
+        assert not launch.frame and not launch.spills
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("sliced", [False, True])
+def test_nvfp4_scales_follow_the_product_that_reads_them(sliced):
+    """A split bank leaves both operands' scales in rows. The whole product reads tensor-core tiles."""
+    from dew.nn import derivative_kinds, programs
+
+    devices = generation.compile_only_gpus("sm103", 2)
+    mesh = jax.sharding.Mesh(np.asarray(devices), ("tensor",), axis_types=(AxisType.Explicit,))
+
+    whole = PartitionSpec()
+
+    def spec(shape, placement=whole, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, placement))
+
+    step = functools.partial(projections.nvfp4_projection, out_dtype=jnp.bfloat16, sliced=sliced)
+    for split in (True, False):
+        columns = PartitionSpec(None, "tensor" if split else None)
+        operands = spec((1024, 512)), spec((512, 1024), columns), spec((1,), dtype=jnp.int32)
+        with jax.default_device(devices[0]), generation.assumed("sm103"), generation.routes() as routes:
+            graph = jax.make_jaxpr(step)(*operands)
+        [kernel] = [r.kernel for r in routes if r.choice == generation.Choice.NVFP4_BLOCK]
+        layouts = [kind.tiled for eq in programs.equations(graph.jaxpr)
+                   if isinstance(kind := eq.params.get("kind"), derivative_kinds.Quantized)]
+        assert (kernel, layouts) == (("xla", [False, False]) if split else ("mosaic", [True, True]))
 
 
 def _projected(x, w, scale, cotangent=None):

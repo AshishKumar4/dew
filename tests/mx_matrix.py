@@ -134,8 +134,9 @@ def an_mxfp8_product_is_on_par(case: tuple[str, ...]) -> None:
                         lambda seed: _operands(combination, seed), "-".join(case), seeds=SEEDS,
                         truth_fn=_truth(format_, groups))
     ran_alone(routes, (FORMATS[format_][0], "mosaic"), CHOICES)
-    if format_ == "mxfp8" and mx_quantize.takes_launch(combination["generation"]):
-        assert ("mx_quantize", "pallas") in {(found.choice, found.kernel) for found in routes}, routes
+    if mx_quantize.takes_launch(combination["generation"]):
+        codec = "mx_quantize" if format_ == "mxfp8" else "nvfp4_quantize"
+        assert (codec, "pallas") in {(found.choice, found.kernel) for found in routes}, routes
 
 
 def mx_values(x: jax.Array) -> jax.Array:
@@ -148,8 +149,22 @@ def mx_values(x: jax.Array) -> jax.Array:
 def nvfp4_values(x: jax.Array) -> jax.Array:
     """`x` quantized to NVFP4 along its last axis (`formats.NvFp4Block`), its values, the tensor scale too, at
     `x`'s width: a float64 truth's exact, float32's rounded once."""
-    operand, wide = formats.NvFp4Block.quantized(x), at_least_fp32(x.dtype)
+    with generation.chosen(nvfp4_quantize="xla"):
+        operand, wide = formats.NvFp4Block.quantized(x), at_least_fp32(x.dtype)
     return operand.decoded(wide) * operand.scale.astype(wide)
+
+
+def nvfp4_slices(x):
+    """Quantize the operand and its residual separately at the same tensor scale."""
+    with generation.chosen(nvfp4_quantize="xla"):
+        first = formats.NvFp4Block.quantized(x)
+        wide = at_least_fp32(x.dtype)
+        value = first.decoded(wide) * first.scale.astype(wide)
+        residual = formats.NvFp4Block.quantized(x.astype(wide) - value, first.scale)
+    return value, residual.decoded(wide) * residual.scale.astype(wide)
+
+
+QUANTIZERS = {"mxfp8": mx_values, "nvfp4": nvfp4_values, "nvfp4_sliced": nvfp4_slices}
 
 
 def recipe_truth(group_blocks, wide=jnp.float64, quantized=mx_values) -> callable:
@@ -160,22 +175,36 @@ def recipe_truth(group_blocks, wide=jnp.float64, quantized=mx_values) -> callabl
     and the cotangent along the tokens for the matrices'."""
     starts = np.cumsum([0, *(128 * np.asarray(group_blocks))])
 
-    def decoded(values):
-        return quantized(values).astype(wide)
+    def product(op, lhs, rhs):
+        left, right = quantized(lhs), quantized(rhs)
+
+        def apply(x, w):
+            return op(x.astype(wide), jnp.swapaxes(w, -1, -2).astype(wide))
+
+        if isinstance(left, tuple):
+            a, b = left
+            c, d = right
+            return apply(a, c) + apply(a, d) + apply(b, c)
+        return apply(left, right)
+
+    def by_group(x, w):
+        return grouped(group_blocks, x, w)
+
+    def matrices(rows, cotangents):
+        return jnp.stack([rows[:, first:last] @ cotangents[first:last]
+                          for first, last in itertools.pairwise(starts)])
 
     @jax.custom_vjp
     def run(x, w):
-        return grouped(group_blocks, decoded(x), jnp.swapaxes(decoded(jnp.swapaxes(w, 1, 2)), 1, 2))
+        return product(by_group, x, jnp.swapaxes(w, 1, 2))
 
     def forward(x, w):
         return run(x, w), (x, w)
 
     def backward(residuals, cotangent):
         x, w = residuals
-        d_x = grouped(group_blocks, decoded(cotangent), jnp.swapaxes(decoded(w), 1, 2))
-        rows, cotangents = decoded(x.T).T, decoded(cotangent.T).T
-        d_w = jnp.stack([rows[first:last].T @ cotangents[first:last]
-                         for first, last in itertools.pairwise(starts)])
+        d_x = product(by_group, cotangent, w)
+        d_w = product(matrices, x.T, cotangent.T)
         return d_x.astype(x.dtype), d_w.astype(w.dtype)
 
     run.defvjp(forward, backward)

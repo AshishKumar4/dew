@@ -212,6 +212,9 @@ def _blocked(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     stays one."""
     blocks, axis = formats._source_blocks(x, MXFP8.depth, transpose=False)
     scaled, stored = formats.mxfp8_normalized(blocks, axis, jnp.float32)
-    saturated = jnp.where(scaled > 0, E4M3_MAX, -E4M3_MAX)
-    scaled = jnp.where(jnp.abs(scaled) > E4M3_MAX, saturated, scaled)
-    return scaled.astype(jnp.float8_e4m3fn), stored
+    return e4m3(scaled), stored
+
+
+def e4m3(values: jax.Array) -> jax.Array:
+    """Saturating E4M3 conversion for a block map, including its NVFP4 block scales."""
+    return jnp.clip(values, -E4M3_MAX, E4M3_MAX).astype(jnp.float8_e4m3fn)

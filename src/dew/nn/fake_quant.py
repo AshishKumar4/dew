@@ -135,7 +135,7 @@ def fp8_scaled_blocks(x, block: int):
 
     x = sums_taken(x)
     blocks = x.astype(at_least_fp32(x.dtype)).reshape(*x.shape[:-1], -1, block)
-    return blocks, fp8_block_scale(largest_magnitude(blocks, -1, keepdims=True))
+    return blocks, bitwise(lambda local: fp8_block_scale(largest_magnitude(local, -1, keepdims=True)), blocks)
 
 
 def fp8_codes(values, *, transposed: bool = False, stored: bool = False):

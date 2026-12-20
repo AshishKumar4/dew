@@ -229,6 +229,7 @@ class Quantized:
     its values first rounded in-register to the dtype `rounded` names where given (a wider master's values in
     the compute dtype, `precision.rounded_operand`'s, rounded where the quantization reads them); its scales
     written in the tcgen05 tile order a template product reads (`mosaic_sm100.scales_tiled`) where `tiled`.
+    With `slices`, the indices of the successive residual quantizations each block stores, in order.
     A fusion pass takes it as a product's quantizing epilogue (`templates.gemm.quantized.quantize_stage`);
     inlined, it lowers to its body."""
     format: str
@@ -238,6 +239,7 @@ class Quantized:
     masked: bool = False
     rounded: str | None = None
     tiled: bool = False
+    slices: tuple[int, ...] = ()
 
 
 type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued | Taken
