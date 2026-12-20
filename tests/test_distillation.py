@@ -995,6 +995,28 @@ class _ShadowedNumericsDistillation(DistillationObjective):
         self.numerics = numerics
 
 
+class _StudentOwnNumerics(_ResumedStudent):
+    """Module-level student objective subclass saving its own `numerics` field under `student`."""
+
+    def __init__(self, model, token_count, *, numerics: str = "fresh-student", **kw):
+        super().__init__(model, token_count, **kw)
+        self.numerics = numerics
+
+    def resumed(self, training):
+        import copy
+
+        if not isinstance(training, dict) or training.get("numerics") != "student-saved":
+            return self
+        variant = copy.copy(self)
+        variant.numerics = "student-saved"
+        variant._student_scale = 2.0
+        return variant
+
+    def resumed_training(self, training):
+        assert isinstance(training, dict) and training.get("numerics") == "student-saved", training
+        return {"numerics": training["numerics"]}
+
+
 def _check_resumed_student_handoff(tmp_path, tiny: CausalTransformer, batch: dict) -> None:
     """A student whose own `resumed` hook changes its loss, enables `passes_progress`, and updates `ema`
     has every wrapper capability rebound by plain `DistillationObjective` on producing and receiving
@@ -1067,6 +1089,30 @@ def _check_resumed_student_handoff(tmp_path, tiny: CausalTransformer, batch: dic
     finally:
         _PROGRESS_ACTIVE[0] = False
     assert shadowed_loss == 4.0 * fresh_w_loss, (fresh_w_loss, shadowed_loss)
+
+    # A student subclass saving its own `numerics` field under `student` must keep that saved value even when
+    # the trainer writes a top-level `numerics` dict and the wrapper also defines `numerics`.
+    colliding = _ShadowedNumericsDistillation(
+        _StudentOwnNumerics(tiny.clone(), 8, numerics="student-saved", ema_decay=None),
+        LMObjective(tiny.clone(), 8, ema_decay=None), alpha=0.0)
+    colliding_dir = tmp_path / "colliding_student"
+    Trainer(colliding, optax.sgd(0.0), key=jax.random.key(0),
+            checkpoints=Checkpoints(str(colliding_dir))).fit(fixed(batch), steps=1, checkpoint_every=1,
+                                                             log_every=100)
+    resumed_colliding = _ShadowedNumericsDistillation(
+        _StudentOwnNumerics(tiny.clone(), 8, numerics="fresh-student", ema_decay=None),
+        LMObjective(tiny.clone(), 8, ema_decay=None), alpha=0.0)
+    col_prod = Trainer(resumed_colliding, optax.sgd(0.0), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(colliding_dir)))
+    col_state, _, _ = col_prod.place()
+    col_state_cold, _, _ = col_prod.place()
+    col_fresh_state, _, _ = Trainer(resumed_colliding, optax.sgd(0.0), key=jax.random.key(0)).place()
+    col_cold = Trainer(resumed_colliding, optax.sgd(0.0), key=jax.random.key(0))
+    col_fresh_loss = float(col_cold.compile(col_fresh_state, batch)(col_fresh_state, batch)[1])
+    col_prod_loss = float(col_prod.compile(col_state, batch)(col_state, batch)[1])
+    col_cold_loss = float(col_cold.compile(col_state_cold, batch)(col_state_cold, batch)[1])
+    assert col_prod_loss == 2.0 * col_fresh_loss and col_cold_loss == 2.0 * col_fresh_loss, (
+        col_fresh_loss, col_prod_loss, col_cold_loss)
 
 
 def _check_looped_resumed_ahead(tmp_path, numerics, tokens, one_row, unnamed) -> None:
