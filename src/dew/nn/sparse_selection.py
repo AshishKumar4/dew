@@ -283,78 +283,24 @@ rows in shared memory."""
 
 
 def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
-    """`top_k_keys` of scores `[R, T]` on the kernel: single-tile rows (`<= TOP_K_TILE`) and rows whose
-    tiled stage fits in shared memory (`rows.stages_row_tiles`) read `scores` and `keep` directly and form
-    order keys on first load without a standalone `int32` key tensor; wider unstaged rows form order keys
-    once before walking tiles."""
+    """`top_k_keys` of scores `[R, T]` on the toolkit radix walk (`rows.radix_top_k`, row 17946): single-tile
+    rows (`<= TOP_K_TILE`) and rows whose tiled stage fits in shared memory (`rows.stages_row_tiles`) read
+    `scores` and `keep` directly and form order keys on first load without a standalone `int32` key tensor;
+    wider unstaged rows form order keys once before walking tiles."""
     from dew.nn.kernels.templates import rows
 
     entries = scores.shape[1]
-    if entries <= TOP_K_TILE:
-        return _top_k_rows(scores.astype(at_least_fp32(scores.dtype)), keep, top_k=top_k)
-    if rows.stages_row_tiles(entries, tile=TOP_K_TILE, dtype=jnp.int32, radix=True):
-        return _top_k_tiled(scores.astype(at_least_fp32(scores.dtype)), keep, top_k=top_k)
-    return _top_k_tiled(_order_keys(scores, keep), top_k=top_k)
-
-
-def _top_k_tiled(values, keep=None, *, top_k: int) -> jax.Array:
-    """`top_k_keys` over `TOP_K_TILE`-entry tiles (`rows.map_row_tiles`, staged in shared memory on Pass 0
-    where the row fits): four 8-bit shared-memory histogram passes (`Row.radix_count`, `Row.radix_pick`)
-    find the k-th largest key and its tie quota directly, then one integer tie-prefix pass
-    (`Row.radix_tie_mask`) emits the `int8` mask across tiles. No sort."""
-    from dew.nn.kernels.templates import rows, scan
-
     least = jnp.iinfo(jnp.int32).min
-
-    def choose(row, tiles):
-        count = tiles.count
-        row.radix_zero()
-        prefix, rem = jnp.int32(0), jnp.int32(top_k)
-        for index, shift in enumerate(scan.RADIX_SHIFTS):
-            staging = index == 0
-
-            def accumulate(at, _, prefix=prefix, shift=shift, staging=staging):
-                row.radix_count(tiles.load(at, staging=staging), prefix, shift)
-
-            jax.lax.fori_loop(0, count, accumulate, None)
-            prefix, rem = row.radix_pick(prefix, rem, shift, zero_next=shift > 0)
-
-        def tie(at, before):
-            mask, past = row.radix_tie_mask(tiles.load(at), prefix, rem, before, mask_least=True)
-            tiles.store(at, mask)
-            return past
-
-        jax.lax.fori_loop(0, count, tie, jnp.int32(0))
-
-    beside = () if keep is None else ((keep.astype(jnp.int8), 0),)
-    form = None if keep is None else (lambda s, k: _order_keys(s, k != 0))
-    return rows.map_row_tiles(values, choose, tile=TOP_K_TILE, out_dtype=jnp.int8, name="top_k_mask",
-                              pad=least if keep is None else 0, radix=True, beside=beside, form=form,
-                              stage_dtype=jnp.int32, held=2, scalars=24)
-
-
-def _top_k_rows(values, keep=None, *, top_k: int) -> jax.Array:
-    """`top_k_keys` of single-tile rows (`<= TOP_K_TILE`, purely in registers via `rows.map_rows`, ~40 regs);
-    wider rows delegate to `_top_k_tiled` so register pressure stays around ~48 regs."""
-    from dew.nn.kernels.templates import outputs, rows
-
-    if values.shape[1] > TOP_K_TILE:
-        return _top_k_tiled(values, keep, top_k=top_k)
-    least = jnp.iinfo(jnp.int32).min
-
-    def choose(row, held, *allowed):
-        if allowed:
-            held = _order_keys(held, allowed[0] != 0)
-        return (row.radix_top_k(held, top_k, mask_least=bool(allowed)),)
-
-    def out_type(padded):
-        return (outputs.output(jnp.int8, outputs.axis(padded, 0), outputs.axis(padded, 1)),)
-
-    beside = () if keep is None else ((keep.astype(jnp.int8), 0),)
-    (chosen,) = rows.map_rows(values, choose, out_type=out_type, name="top_k_mask",
-                              pad=least if keep is None else 0, radix=True, beside=beside, held=2,
-                              scalars=24)
-    return chosen[:, :values.shape[1]]
+    inline = entries <= TOP_K_TILE or rows.stages_row_tiles(entries, tile=TOP_K_TILE, dtype=jnp.int32,
+                                                            radix=True)
+    if inline:
+        return rows.radix_top_k(
+            scores.astype(at_least_fp32(scores.dtype)), top_k, tile=TOP_K_TILE, pad=0, name="top_k_mask",
+            beside=((keep.astype(jnp.int8), 0),), form=lambda s, k: _order_keys(s, k != 0),
+            mask_least=True, stage_dtype=jnp.int32, held=2, scalars=24)
+    return rows.radix_top_k(
+        _order_keys(scores, keep), top_k, tile=TOP_K_TILE, pad=least, name="top_k_mask",
+        mask_least=True, stage_dtype=jnp.int32, held=2, scalars=24)
 
 
 def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:

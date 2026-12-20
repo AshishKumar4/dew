@@ -183,9 +183,9 @@ def _prologue_registers(template: _Mosaic, ba, config: tiling.Tiles, target=None
 def _epilogue_registers(template: _Mosaic, ba, config: tiling.Tiles, stored: tuple, target=None) -> int:
     """The epilogue's values beyond the mainloop's held set, delegated to `pricing.epilogue_registers`
     (row 11982)."""
-    from .templates.axes import held as held_axes, run_index
+    from .templates.axes import held as held_axes, is_whole, run_index
     from .templates.gemm import pricing, quantized
-    from .templates.gemm.hooks import epilogue_live_registers, read_out
+    from .templates.gemm.hooks import epilogue_live_registers, held_entries, read_out
 
     hooks = ba.arguments['hooks']
     family = pricing.family_of(config, template._operand_dtype(ba), target)
@@ -199,17 +199,27 @@ def _epilogue_registers(template: _Mosaic, ba, config: tiling.Tiles, stored: tup
     sliced = (hooked.columns if hooked.columns is not None and _reads_out_narrow(family, columns)
               else columns)
     # A column side's slice and a row side's rows, each held beside the chunk while the hook runs (an adapted
-    # read's six sources' row weights and scales, uncounted, spilled 304 bytes at a modelled 253 registers).
-    sides = tuple(zip(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes, strict=True))
-    vectors = sum(family.column_registers(sliced, side.dtype) for side, axes in sides
-                  if held_axes(axes) == ('columns',))
-    vectors += sum(family.row_registers(config.share, side.dtype) for side, axes in sides
-                   if held_axes(axes) == ('rows',))
+    # read's six sources' row weights and scales, uncounted, spilled 304 bytes at a modelled 253 registers); a
+    # side held whole along a leading axis its entries the hook holds at once (`held_entries`).
+    sides = tuple((side, axes) for side, axes in zip(ba.arguments.get('epilogue_operands', ()),
+                                                     hooks.epilogue_axes, strict=True)
+                  if not any(map(is_whole, axes)))
+
+    def registers(side, axes, *, whole: bool = False) -> int:
+        # A whole side's tile entry a thread's columns of its row, as a column's (a side's own tile one of
+        # the others, `tiles`).
+        held = held_axes(axes)
+        if held == ('rows',):
+            return family.row_registers(config.share, side.dtype)
+        columned = held == ('columns',) or (whole and 'columns' in held)
+        return family.column_registers(sliced, side.dtype) if columned else 0
+
+    vectors = sum(registers(side, axes) for side, axes in sides)
+    vectors += held_entries(hooks, family, config, out_dtypes, target,
+                            lambda entry, axes: registers(entry, axes, whole=True))
     vectors += family.column_registers(columns, jnp.float32) if hooks.accumulators > 1 else 0
     # A `runs` side's runs together one tile (`axes.run_axis`: each a `runs`-th of its columns).
-    tiles = tuple(side.dtype for side, axes in zip(ba.arguments.get('epilogue_operands', ()),
-                                                   hooks.epilogue_axes, strict=True)
-                  if len(held_axes(axes)) > 1 and run_index(axes) == 0)
+    tiles = tuple(side.dtype for side, axes in sides if len(held_axes(axes)) > 1 and run_index(axes) == 0)
     traced = epilogue_live_registers(hooks, family, config, out_dtypes, target)
     # A reduced or summed output's write masks the slices a block's columns touch, a chunk at a time.
     staged = quantized.outputs((config.share, columns), out_dtypes, forms, family.sliced_columns)

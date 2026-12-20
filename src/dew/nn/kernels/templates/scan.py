@@ -143,6 +143,37 @@ def _hist_jax(u: jax.Array, pref: jax.Array, shift: int) -> jax.Array:
     return jnp.zeros((RADIX_BINS,), jnp.int32).at[digits].add(active.astype(jnp.int32))
 
 
+def _tie_mask_jax(u: jax.Array, pref: jax.Array, room: jax.Array, before: jax.Array, *,
+                  mask_least: bool) -> tuple[jax.Array, jax.Array]:
+    """Emit one tile's `int8` selection mask and updated tie cursor in JAX (`interpret=True`)."""
+    above, tied = u > pref, u == pref
+    counts = tied.astype(jnp.int32)
+    ahead = before + jnp.cumsum(counts) - counts
+    past = before + jnp.sum(counts, dtype=jnp.int32)
+    taken = above | (tied & (ahead < room))
+    if mask_least:
+        taken = taken & (u != jnp.uint32(0))
+    return taken.astype(jnp.int8), past
+
+
+def _radix_passes[P, R, Out](
+    initial_prefix: P, initial_rem: R, *,
+    zero: Callable[[], None],
+    count: Callable[[P, int, bool], None],
+    pick: Callable[[P, R, int, bool], tuple[P, R]],
+    emit: Callable[[P, R], Out],
+) -> Out:
+    """Single radix selection pass scheduler shared by single-tile register-resident (`_radix_top_k`,
+    `radix_top_k`) and multi-tile (`radix_select_tiles`) walks (row 17946): clears the histogram, walks
+    `RADIX_SHIFTS` MSB-to-LSB with `zero_next = shift > 0`, then emits the tie-broken selection mask."""
+    zero()
+    prefix, rem = initial_prefix, initial_rem
+    for index, shift in enumerate(RADIX_SHIFTS):
+        count(prefix, shift, index == 0)
+        prefix, rem = pick(prefix, rem, shift, shift > 0)
+    return emit(prefix, rem)
+
+
 def radix_top_k(held: jax.Array, top_k: int, exchanged, *, mask_least: bool = False,
                 interpret: bool = False) -> jax.Array:
     """The `int8` `[T]` top-`k` selection mask of signed 32-bit order keys `held` in `blocked(T)`'s layout,
@@ -151,18 +182,18 @@ def radix_top_k(held: jax.Array, top_k: int, exchanged, *, mask_least: bool = Fa
     `mask_least`, entries at `INT32_MIN` (forbidden entries and padding) are never selected."""
     if interpret:
         u = _unsigned_order_jax(held)
-        pref = jnp.uint32(0)
-        rem = jnp.int32(top_k)
-        for shift in RADIX_SHIFTS:
-            chosen, rem = _pick_bin_jax(_hist_jax(u, pref, shift), rem)
-            pref = pref | (chosen.astype(jnp.uint32) << jnp.uint32(shift))
-        above, tied = u > pref, u == pref
-        counts = tied.astype(jnp.int32)
-        ahead = jnp.cumsum(counts) - counts
-        taken = above | (tied & (ahead < rem))
-        if mask_least:
-            taken = taken & (u != jnp.uint32(0))
-        return taken.astype(jnp.int8)
+        hist: list[jax.Array] = []
+
+        def count(pref, shift: int, _staging: bool) -> None:
+            hist[:] = [_hist_jax(u, pref, shift)]
+
+        def pick(pref, rem, shift: int, _zero_next: bool):
+            chosen, next_rem = _pick_bin_jax(hist[0], rem)
+            return pref | (chosen.astype(jnp.uint32) << jnp.uint32(shift)), next_rem
+
+        return _radix_passes(
+            jnp.uint32(0), jnp.int32(top_k), zero=lambda: None, count=count, pick=pick,
+            emit=lambda pref, rem: _tie_mask_jax(u, pref, rem, jnp.int32(0), mask_least=mask_least)[0])
     layout = blocked(held.shape[0])
     selected: Callable[..., jax.Array] = plgpu.inline_mgpu(
         arg_types=(layout, plgpu.RefType()),
@@ -171,7 +202,35 @@ def radix_top_k(held: jax.Array, top_k: int, exchanged, *, mask_least: bool = Fa
     return selected(held, exchanged)
 
 
-def radix_zero(exchanged, *, interpret: bool = False) -> None:
+def radix_select_tiles(tiles, top_k: int, exchanged, *, mask_least: bool = False,
+                       interpret: bool = False) -> None:
+    """Walk multi-tile row `tiles` through the shared radix pass scheduler (`_radix_passes`), writing each
+    tile's `int8` top-`k` mask via `tiles.store` with tie counts carried across tiles (row 17946)."""
+    def count(prefix, shift: int, staging: bool) -> None:
+        jax.lax.fori_loop(
+            0, tiles.count,
+            lambda at, _, p=prefix, s=shift, st=staging: _radix_count(
+                tiles.load(at, staging=st), p, s, exchanged, interpret=interpret),
+            None)
+
+    def emit(prefix, rem) -> None:
+        def tie(at, before):
+            mask, past = _radix_tie_mask(tiles.load(at), prefix, rem, before, exchanged,
+                                         mask_least=mask_least, interpret=interpret)
+            tiles.store(at, mask)
+            return past
+
+        jax.lax.fori_loop(0, tiles.count, tie, jnp.int32(0))
+
+    _radix_passes(
+        jnp.int32(0), jnp.int32(top_k),
+        zero=lambda: _radix_zero(exchanged, interpret=interpret),
+        count=count,
+        pick=lambda p, r, s, zn: _radix_pick(p, r, s, exchanged, zero_next=zn, interpret=interpret),
+        emit=emit)
+
+
+def _radix_zero(exchanged, *, interpret: bool = False) -> None:
     """Clear the 256 shared-memory histogram bins in `exchanged` (`radix_scratch`) and synchronize."""
     if interpret:
         exchanged[:RADIX_BINS] = jnp.zeros((RADIX_BINS,), jnp.int32)
@@ -179,10 +238,10 @@ def radix_zero(exchanged, *, interpret: bool = False) -> None:
     plgpu.inline_mgpu(arg_types=(plgpu.RefType(),), return_type=())(RadixZero())(exchanged)
 
 
-def radix_count(held: jax.Array, prefix: jax.Array, shift: int, exchanged, *,
-                interpret: bool = False) -> None:
+def _radix_count(held: jax.Array, prefix: jax.Array, shift: int, exchanged, *,
+                 interpret: bool = False) -> None:
     """Accumulate `held`'s byte-`shift` digits (matching unsigned `prefix` above `shift + 8`) into `exchanged`
-    with no trailing barrier, so a tiled row sums all tiles into one histogram before `radix_pick`."""
+    with no trailing barrier, so a tiled row sums all tiles into one histogram before `_radix_pick`."""
     if interpret:
         u = _unsigned_order_jax(held)
         pref = jax.lax.bitcast_convert_type(prefix, jnp.uint32)
@@ -193,8 +252,8 @@ def radix_count(held: jax.Array, prefix: jax.Array, shift: int, exchanged, *,
         RadixCount(shift))(held, prefix, exchanged)
 
 
-def radix_pick(prefix: jax.Array, rem: jax.Array, shift: int, exchanged, *, zero_next: bool,
-               interpret: bool = False) -> tuple[jax.Array, jax.Array]:
+def _radix_pick(prefix: jax.Array, rem: jax.Array, shift: int, exchanged, *, zero_next: bool,
+                interpret: bool = False) -> tuple[jax.Array, jax.Array]:
     """Choose the next 8-bit digit of the k-th key from `exchanged`, returning `(next_prefix, new_rem)` as
     `int32` scalars and optionally zeroing the histogram for the next pass before the exit barrier."""
     if interpret:
@@ -212,21 +271,13 @@ def radix_pick(prefix: jax.Array, rem: jax.Array, shift: int, exchanged, *, zero
     return picked(prefix, rem, exchanged)
 
 
-def radix_tie_mask(held: jax.Array, prefix: jax.Array, room: jax.Array, before: jax.Array, exchanged, *,
-                   mask_least: bool = False, interpret: bool = False) -> tuple[jax.Array, jax.Array]:
+def _radix_tie_mask(held: jax.Array, prefix: jax.Array, room: jax.Array, before: jax.Array, exchanged, *,
+                    mask_least: bool = False, interpret: bool = False) -> tuple[jax.Array, jax.Array]:
     """Emit the `int8` `[T]` selection mask for one tile of signed 32-bit order keys `held` against unsigned
     threshold `prefix`, tie quota `room` and prior tie count `before`, returning `(mask, past_before)`."""
     if interpret:
-        u = _unsigned_order_jax(held)
-        pref = jax.lax.bitcast_convert_type(prefix, jnp.uint32)
-        above, tied = u > pref, u == pref
-        counts = tied.astype(jnp.int32)
-        ahead = before + jnp.cumsum(counts) - counts
-        past = before + jnp.sum(counts, dtype=jnp.int32)
-        taken = above | (tied & (ahead < room))
-        if mask_least:
-            taken = taken & (u != jnp.uint32(0))
-        return taken.astype(jnp.int8), past
+        return _tie_mask_jax(_unsigned_order_jax(held), jax.lax.bitcast_convert_type(prefix, jnp.uint32),
+                             room, before, mask_least=mask_least)
     layout, scalar = blocked(held.shape[0]), plgpu.Layout.WG_SPLAT(())
     emitted: Callable[..., tuple[jax.Array, jax.Array]] = plgpu.inline_mgpu(
         arg_types=(layout, scalar, scalar, scalar, plgpu.RefType()),
@@ -453,23 +504,28 @@ def _emit_tie_mask(u_keys: Sequence[ir.Value], layout, prefix: ir.Value, room: i
 
 
 def _radix_top_k(held: fa.FragmentedArray, top_k: int, exchanged, mask_least: bool) -> fa.FragmentedArray:
-    """`radix_top_k` in Mosaic GPU's terms: four 8-bit SMEM histogram passes plus one integer tie-prefix pass
-    in registers, holding only the thread's keys and scalar state."""
+    """`radix_top_k` in Mosaic GPU's terms: single-tile register-resident specialization driven by the shared
+    `_radix_passes` scheduler."""
     tid = native.warpgroup_thread()
     lane = arith.remui(tid, native.i32(WARP))
     warp = arith.divui(tid, native.i32(WARP))
     u_keys = _unsigned_keys(held)
-    _zero_hist(exchanged, tid)
-    utils.warpgroup_barrier()
-    prefix, rem = native.i32(0), native.i32(top_k)
-    for shift in RADIX_SHIFTS:
-        _accumulate_hist(u_keys, prefix, shift, exchanged, lane)
-        chosen, rem = _select_bin(exchanged, rem, tid, lane, warp, zero_next=shift > 0)
+
+    def zero() -> None:
+        _zero_hist(exchanged, tid)
+        utils.warpgroup_barrier()
+
+    def pick(prefix, rem, shift: int, zero_next: bool):
+        chosen, next_rem = _select_bin(exchanged, rem, tid, lane, warp, zero_next=zero_next)
         shifted = arith.shli(chosen, native.i32(shift)) if shift else chosen
-        prefix = arith.ori(prefix, shifted)
-    mask, _ = _emit_tie_mask(u_keys, held.layout, prefix, rem, native.i32(0), exchanged, lane, warp,
-                             mask_least, sync_after=False)
-    return mask
+        return arith.ori(prefix, shifted), next_rem
+
+    return _radix_passes(
+        native.i32(0), native.i32(top_k), zero=zero,
+        count=lambda prefix, shift, _: _accumulate_hist(u_keys, prefix, shift, exchanged, lane),
+        pick=pick,
+        emit=lambda prefix, rem: _emit_tie_mask(u_keys, held.layout, prefix, rem, native.i32(0), exchanged,
+                                                lane, warp, mask_least, sync_after=False)[0])
 
 
 def log_scratch():

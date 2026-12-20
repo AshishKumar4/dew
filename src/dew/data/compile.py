@@ -1904,11 +1904,14 @@ def _training_plan(
 
     dealt = ramp_steps_label(partition.ramp)
     if partition.ramp and "balance" not in plan.rules:
-        plan = dataclasses.replace(plan, derived={**plan.derived, RAMP_STEPS: dealt})
+        plan = dataclasses.replace(plan, derived={**plan.derived, RAMP_STEPS: dealt}, ramp_stated=True)
     elif partition.ramp:
         from dew.data.balance import DELIVERED, delivers
         delivered = {"balance_order": DELIVERED} if delivers(pipeline) else {}
-        plan = dataclasses.replace(plan, derived={**plan.derived, "balance_steps": dealt, **delivered})
+        plan = dataclasses.replace(plan, derived={**plan.derived, "balance_steps": dealt, **delivered},
+                                   ramp_stated=True)
+    else:
+        plan = dataclasses.replace(plan, ramp_stated=True)
     if build.global_order:
         return plan
     # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position

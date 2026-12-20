@@ -852,6 +852,20 @@ def marking_progress(out: Path) -> None:
     jax.monitoring.register_event_duration_secs_listener(marked)
 
 
+def join_pool(rank: int, processes: int, coordinator: str, output: Path, *,
+              initialization_timeout: int = 30) -> None:
+    """Join a multi-process CPU test pool and mark JAX progress milestones on `output` so `pool_reports`
+    only aborts genuinely stalled ranks and never kills a slow working rank mid-compile."""
+    if processes > 1:
+        import jax
+
+        jax.distributed.initialize(
+            coordinator_address=coordinator, num_processes=processes,
+            process_id=rank, local_device_ids=[0], initialization_timeout=initialization_timeout,
+        )
+    marking_progress(output)
+
+
 class Waited:
     """A pool's ranks waited on for one request, each by a deadline of its own, `timeout` seconds from the
     request or from its own last milestone (`progress_of` its `outs`), so a rank stalled fails the pool
@@ -955,7 +969,8 @@ def run_pools(*pools: tuple[str | Path, Path, int, Mapping], timeout: float = 60
         return [[next(reports) for _ in outs] for outs in launched]
 
 
-def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float) -> list[dict]:
+def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float,
+                 *, on_armed: Callable[[], None] | None = None) -> list[dict]:
     """Each of `pool`'s workers' report, written to its place in `outs`, in their order, once all have ended:
     the first to exit non-zero fails the pool at once, with its output, and one still running with no
     milestone of its own for `timeout` seconds (`Waited`) aborts the pool for its stacks (`stuck`), a slow
@@ -963,6 +978,8 @@ def pool_reports(pool: Sequence[Worker], outs: Sequence[Path], timeout: float) -
     later worker hold the pool for its own `timeout` past an earlier one's, and an early failure wait behind
     an earlier worker still running."""
     waited = Waited(outs, timeout)
+    if on_armed is not None:
+        on_armed()
     while True:
         exits = [process.poll() for process in pool]
         failed = next((index for index, code in enumerate(exits) if code), None)

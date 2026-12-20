@@ -709,48 +709,7 @@ def _check_gated_read_dtypes(b300, hc: int, width: int, rank: int, bf16) -> None
         nm_calls = [call.name.split("__")[0]
                     for call in kernel_calls(dew.jit(narrow_mean_f32).trace(*nm_specs).lower(), unrun=True)]
     assert "gated_read_reverse" in nm_calls, nm_calls
-
-    # Row 17898: forward-only generic narrowed fusion (with no VJP, so `gated_read.rewritten` is absent)
-    # runs `fusion.narrowed_epilogue` through `MosaicGmm(wide.Narrowed)`, accumulating eight bf16 streams
-    # wide and rounding once to bf16 before dividing (0.12890625 on [2, 1/128 x 7], never left-folded 0.125).
-    from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm import wide
-
-    hc8, g_rows, g_width, g_rank = 8, 256, 256, 128
-
-    def generic_narrow8(g, w, streams):
-        up = jax.lax.dot_general(g, w, (((2,), (0,)), ((), ())),
-                                 preferred_element_type=jnp.float32).astype(bf16)
-        gated = activations.logistic(up).reshape(*up.shape[:-1], hc8, g_width) * streams
-        return jax.lax.reduce_sum(gated, (2,)) / bf16(hc8)
-
-    rng8 = np.random.default_rng(17898)
-    g8 = jnp.asarray(rng8.uniform(-0.5, 0.5, (1, g_rows, g_rank)), bf16).at[:, 0, :].set(bf16(0.0))
-    w8 = jnp.asarray(rng8.uniform(-0.1, 0.1, (g_rank, hc8 * g_width)), bf16)
-    s8_streams = (jnp.asarray(rng8.uniform(-1.0, 1.0, (1, g_rows, hc8, g_width)), bf16)
-                  .at[:, 0, :, :].set(bf16(1.0 / 128.0)).at[:, 0, 0, :].set(bf16(2.0)))
-    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
-          tuning.seen() as generic_launches):
-        got8 = dew.jit(generic_narrow8)(g8, w8, s8_streams)
-    narrowed_launches = [
-        launch for launch in generic_launches
-        if isinstance(launch.op, grouped_matmul.MosaicGmm)
-        and any(getattr(form, "narrowed", 0) == wide.run_columns(hc8)
-                for form in getattr(launch.arguments.arguments.get("hooks"), "out_forms", None) or ())
-    ]
-    assert narrowed_launches, [
-        (type(launch.op).__name__, getattr(launch.arguments.arguments.get("hooks"), "out_forms", None))
-        for launch in generic_launches
-    ]
-    up8_ref = (np.asarray(g8, np.float32) @ np.asarray(w8, np.float32)).astype(bf16)
-    gate8_ref = np.asarray(activations.logistic(jnp.asarray(up8_ref))).reshape(1, g_rows, hc8, g_width)
-    terms8_ref = (jnp.asarray(gate8_ref, bf16) * s8_streams).astype(jnp.float32)
-    ref8 = jnp.sum(terms8_ref, axis=2).astype(bf16) / bf16(hc8)
-    np.testing.assert_array_equal(np.asarray(got8[:, 0, :], np.float32),
-                                  np.full((1, g_width), 0.12890625, np.float32))
-    assert_rows_near(np.asarray(got8, np.float64).reshape(-1, g_width),
-                     np.asarray(ref8, np.float64).reshape(-1, g_width),
-                     "generic 8-stream narrowed fusion", scaled=2e-2)
+    _check_narrowed_forward_sm103(b300, hc, width, rank, bf16, nm_streams)
 
     def wide_mean_f32(gates, w_up, normed, d_read_bf16):
         out, pull = jax.vjp(lambda g, w, n: jnp.mean(gated_prod(g, w, n), axis=-2, dtype=jnp.float32),
@@ -771,6 +730,111 @@ def _check_gated_read_dtypes(b300, hc: int, width: int, rank: int, bf16) -> None
         wm_calls = [call.name.split("__")[0]
                     for call in kernel_calls(dew.jit(wide_mean_f32).trace(*wm_specs).lower(), unrun=True)]
     assert "gated_read_reverse" in wm_calls, wm_calls
+
+
+def _check_narrowed_forward_sm103(b300, hc: int, width: int, rank: int, bf16, nm_streams) -> None:
+    """Verify generic 8-stream `fusion.narrowed_epilogue` wide accumulation, zero-spill compiled `sm103`
+    unsharded and Explicit row-sharded forward launches (rows 17898, 17918), and FP8 sum promotion safety
+    via `at_least_fp32` (row 17917)."""
+    import numpy as np
+    from jax.sharding import AxisType, Mesh, NamedSharding
+    from kernel_compile import compiling_for
+    from reference_error import assert_rows_near
+
+    import dew
+    from dew.nn import activations
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled, kernel_names, refusals
+    from dew.nn.kernels.templates.gemm import wide
+
+    hc8, g_rows, g_width, g_rank = 8, 256, 256, 128
+
+    def generic_narrow(g, w, streams):
+        up = jax.lax.dot_general(g, w, (((2,), (0,)), ((), ())),
+                                 preferred_element_type=jnp.float32).astype(bf16)
+        ways = streams.shape[2]
+        gated = activations.logistic(up).reshape(*up.shape[:-1], ways, streams.shape[-1]) * streams
+        return jax.lax.reduce_sum(gated, (2,)) / bf16(ways)
+
+    rng8 = np.random.default_rng(17898)
+    g8 = jnp.asarray(rng8.uniform(-0.5, 0.5, (1, g_rows, g_rank)), bf16).at[:, 0, :].set(bf16(0.0))
+    w8 = jnp.asarray(rng8.uniform(-0.1, 0.1, (g_rank, hc8 * g_width)), bf16)
+    s8_streams = (jnp.asarray(rng8.uniform(-1.0, 1.0, (1, g_rows, hc8, g_width)), bf16)
+                  .at[:, 0, :, :].set(bf16(1.0 / 128.0)).at[:, 0, 0, :].set(bf16(2.0)))
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as generic_launches):
+        got8 = dew.jit(generic_narrow)(g8, w8, s8_streams)
+    narrowed_launches = [
+        launch for launch in generic_launches
+        if isinstance(launch.op, grouped_matmul.MosaicGmm)
+        and any(getattr(form, "narrowed", 0) == wide.run_columns(hc8)
+                for form in getattr(launch.arguments.arguments.get("hooks"), "out_forms", None) or ())
+    ]
+    assert narrowed_launches, [
+        (type(launch.op).__name__, getattr(launch.arguments.arguments.get("hooks"), "out_forms", None))
+        for launch in generic_launches
+    ]
+    up8_ref = (np.asarray(g8, np.float32) @ np.asarray(w8, np.float32)).astype(bf16)
+    gate8_ref = np.asarray(activations.logistic(jnp.asarray(up8_ref))).reshape(1, g_rows, hc8, g_width)
+    terms8_ref = (jnp.asarray(gate8_ref, bf16) * s8_streams).astype(jnp.float32)
+    ref8 = jnp.sum(terms8_ref, axis=2).astype(bf16) / bf16(hc8)
+    np.testing.assert_array_equal(np.asarray(got8[:, 0, :], np.float32),
+                                  np.full((1, g_width), 0.12890625, np.float32))
+    assert_rows_near(np.asarray(got8, np.float64).reshape(-1, g_width),
+                     np.asarray(ref8, np.float64).reshape(-1, g_width),
+                     "generic 8-stream narrowed fusion", scaled=2e-2)
+
+    # Compile-only Blackwell `sm103` check for generic narrowed forward (4-stream, matching tcgen05's
+    # 64-column read-out / 32B TMA row granularity) unsharded and Explicit row-sharded.
+    b300_2 = Mesh(compile_only_gpus("sm103", 2), ("data",), axis_types=(AxisType.Explicit,))
+    sm103_rows, sm103_width = 4096, 1024
+    for sm103_mesh, sharded in ((b300, False), (b300_2, True)):
+        rows_s = NamedSharding(sm103_mesh, P("data") if sharded else P())
+        rep_s = NamedSharding(sm103_mesh, P())
+        batch_n = 2 if sharded else 1
+        specs4 = (jax.ShapeDtypeStruct((batch_n, sm103_rows, g_rank), bf16, sharding=rows_s),
+                  jax.ShapeDtypeStruct((g_rank, hc * sm103_width), bf16, sharding=rep_s),
+                  jax.ShapeDtypeStruct((batch_n, sm103_rows, hc, sm103_width), bf16, sharding=rows_s))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(compiling_for("sm103", sm103_mesh))
+            if sharded:
+                stack.enter_context(jax.set_mesh(sm103_mesh))
+            stack.enter_context(generation.chosen(grouped_matmul="mosaic"))
+            stack.enter_context(refusals.scope())
+            lowered4 = dew.jit(generic_narrow).trace(*specs4).lower()
+            calls4 = kernel_calls(lowered4, unrun=True)
+            narrowed_calls = [
+                call for call in calls4
+                if kernel_names.kernel_of(call.name)[0] == "dew_gmm"
+                and any(shape == (sm103_rows, sm103_width) for shape, _ in call.signature[1])
+                and not any(shape == (sm103_rows, hc * sm103_width) for shape, _ in call.signature[1])
+            ]
+            assert narrowed_calls, (sharded, [(c.name, c.signature[1]) for c in calls4])
+            exe4 = lowered4.compile()
+            assert not refusals.misses()
+            wanted = {(kernel_names.kernel_of(call.name)[0], call.launch) for call in narrowed_calls}
+            gmm_bins = [(b.kernel, b.launch, b.registers, b.frame, b.spills)
+                        for b in assembled.binaries(exe4) if (b.kernel, b.launch) in wanted]
+        assert gmm_bins and not [entry for entry in gmm_bins if entry[3] or entry[4]], (sharded, gmm_bins)
+
+    def fp8_narrow_sum(g, w, streams):
+        up = jax.lax.dot_general(g, w, (((2,), (0,)), ((), ())),
+                                 preferred_element_type=jnp.float32).astype(bf16)
+        gated = (activations.logistic(up).reshape(*up.shape[:-1], hc, width) * streams).astype(
+            jnp.float8_e4m3fn)
+        return jax.lax.reduce_sum(gated, (2,)).astype(jnp.float32)
+
+    wide_dim = hc * width
+    fp8_args = (jnp.ones((1, 8, rank), bf16), jnp.full((rank, wide_dim), 1.0 / rank, bf16),
+                nm_streams.reshape(1, 8, hc, width))
+    with generation.assumed("sm90", interpreted=True):
+        fp8_got = dew.jit(fp8_narrow_sum)(*fp8_args)
+        fp8_ref = jax.jit(fp8_narrow_sum)(*fp8_args)
+    assert_rows_near(np.asarray(fp8_got, np.float64).reshape(-1, width),
+                     np.asarray(fp8_ref, np.float64).reshape(-1, width),
+                     "fp8 narrowed sum", scaled=2e-2)
 
 
 def _check_gated_read_extras(step, typed, b300, hc: int, width: int, rank: int, bf16) -> None:
@@ -864,9 +928,10 @@ def _check_gated_read_sm103(make_step, mode: str, hc: int, width: int, rank: int
     from dew.nn import hyper_connections
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import assembled, refusals
+    from dew.nn.kernels.templates import assembled, kernel_names, refusals
     from dew.nn.sharding import placing
-    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import _arrays, hlo_module
 
     aot_width, aot_rank = 256, 128
     aot_spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=aot_rank, head="gated")
@@ -891,16 +956,39 @@ def _check_gated_read_sm103(make_step, mode: str, hc: int, width: int, rank: int
             stack.enter_context(placing(Layout(min_shard=1)))
         stack.enter_context(refusals.scope())
         lowered = dew.jit(aot_step).trace(*typed).lower()
-        calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)]
+        found_calls = kernel_calls(lowered, unrun=True)
         exe = lowered.compile()
         assert not refusals.misses()
-        bins = [(b.kernel.split("__")[0], b.frame) for b in assembled.binaries(exe)]
-    assert "gated_read_reverse" in calls, calls
-    assert not [(k, f) for k, f in bins if k == "gated_read_reverse" and f], bins
+        binaries = assembled.binaries(exe, named=("gated_read_reverse",))
+    local_rows = 32 if sharded else 64
+    rev_keys = {kernel_names.kernel_of(c.name)[0] for c in found_calls
+                if kernel_names.kernel_of(c.name)[0] == "gated_read_reverse"}
+    assert rev_keys, [c.name for c in found_calls]
+    rev_bins = [b for b in binaries if b.kernel == "gated_read_reverse"]
+    assert rev_bins and not [b for b in rev_bins if b.frame or b.spills], rev_bins
+    assert kernel_names.kernel_of("my_model__read") == ("my_model__read", None, None)
+    assert kernel_names.kernel_of("my_model__read__2") == ("my_model__read", None, "2")
+    gmm_bins = [b for b in binaries if b.kernel == "dew_gmm"]
+    assert gmm_bins and not [b for b in gmm_bins if b.frame or b.spills], gmm_bins
+    if mode != "remat":
+        narrow_keys = {
+            (kernel_names.kernel_of(c.name)[0], c.launch) for c in found_calls
+            if kernel_names.kernel_of(c.name)[0] == "dew_gmm"
+            and any(shape == (local_rows, aot_width) for shape, _ in c.signature[1])
+        }
+        assert narrow_keys, [(c.name, c.signature[1]) for c in found_calls]
+        narrow_bins = [b for b in gmm_bins if (b.kernel, b.launch) in narrow_keys]
+        assert narrow_bins, (narrow_keys, gmm_bins)
     wide_dim = hc * aot_width
-    f32_slopes = [name for name, inst in hlo_instructions(exe).items()
-                  if any("f32[" in s and f",{wide_dim}]" in s for s in inst.shapes)
-                  and inst.op in ("fusion", "multiply", "logistic", "exponential")]
+    module = hlo_module(exe)
+    assert module is not None
+    f32_slopes = [
+        (inst.name, inst.opcode, elem, dims)
+        for inst in hlo.instructions(module)
+        if inst.entry and inst.opcode in ("fusion", "multiply", "logistic", "exponential")
+        for elem, dims, _ in _arrays(inst.proto.shape)
+        if elem == "f32" and dims and math.prod(dims) == local_rows * wide_dim
+    ]
     assert not f32_slopes, f32_slopes
     if mode == "unsharded":
         _check_gated_read_extras(aot_step, typed, b300, hc, width, rank, bf16)

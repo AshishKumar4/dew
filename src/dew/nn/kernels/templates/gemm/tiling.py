@@ -57,7 +57,10 @@ class Tiles:
     products then wait for, where tensor memory holds the tile's columns at one turn alone, as CUTLASS's
     block-scaled 256-wide tiles take one accumulator stage; None, its family's); and the steps a block-scaled
     product's scale ring holds a slot of (`scale_span`, `mosaic.Family.spanned`: its rows' and matrix's scale
-    tiles of that many steps loaded by one copy each, row 16429; one, a step's)."""
+    tiles of that many steps loaded by one copy each, row 16429; one, a step's); and the stagings a consumer
+    holds of each epilogue side operand it stages a read-out chunk at a time (`side_slots`,
+    `allocations.side_plan`: at two, each next chunk's copied into one as the last one's is read out of the
+    other, row 17914; one, each chunk's copied as it is read out)."""
     block_m: int
     block_n: int
     block_k: int
@@ -75,6 +78,7 @@ class Tiles:
     staging: tuple[int, int] | None = None
     turns: int | None = None
     scale_span: int = 1
+    side_slots: int = 1
 
     @property
     def sharing(self) -> int:
@@ -108,6 +112,8 @@ class Tiles:
                              "(`mosaic.Family.turned`)")
         if family.spanned(self.scale_span, (self.block_m, self.block_n)) is None:
             raise ValueError(f"{self}: a scale span its bundle takes (`mosaic.Family.spanned`)")
+        if self.side_slots not in (1, 2):
+            raise ValueError(f"{self}: one or two stagings of a side operand staged a chunk at a time")
         if not family.holds_columns(self.block_n):
             # Every tile a launch derives, a pin or a stored pick states, or a direct call takes.
             raise ValueError(f"{self}: no wider than its bundle issues a tile (`Issuer.holds_columns`)")

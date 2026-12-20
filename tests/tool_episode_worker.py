@@ -14,9 +14,9 @@ import numpy as np
 def main() -> None:
     rank, processes = int(sys.argv[1]), int(sys.argv[2])
     coordinator, output, mode = sys.argv[3], Path(sys.argv[4]), sys.argv[5]
-    if processes > 1:
-        jax.distributed.initialize(coordinator_address=coordinator, num_processes=processes,
-                                   process_id=rank, local_device_ids=[0], initialization_timeout=30)
+    from process_support import join_pool
+
+    join_pool(rank, processes, coordinator, output)
     from episode_support import Harness, SquareSession, build, episode_scheduler
 
     from dew.collective import collective_host

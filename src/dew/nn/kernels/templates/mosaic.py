@@ -822,15 +822,19 @@ class Transport[Allocated, Opened](abc.ABC):
         allocation (a GPU's barriers, a TPU's DMA semaphores)."""
         return plgpu.Barrier(num_barriers=count)
 
-    def staging(self, name: str, shaped, consumers: int) -> dict:
+    def staging(self, name: str, shaped, consumers: int, slots: int | Sequence[int] = 1) -> dict:
         """The scoped allocations of each consumer's staging of each operand a tile reads whole (`shaped`:
         its tile's shape and its operand), one for each of a launch's `consumers`, in the memory a program
         stages in (`staged_memory`), and the completion of its load (`loaded`'s barriers), as
-        `{name}_smems` and `{name}_barriers`."""
+        `{name}_smems` and `{name}_barriers`; at several `slots` (every operand's, or each one's in turn),
+        each consumer's that many of an operand (its staging's second axis), one filling while another is
+        read, and a barrier for each (a consumer's `slots` in a row)."""
         shaped = list(shaped)
-        return {f'{name}_smems': [self.staged_memory((consumers, *shape), gmem.dtype)
-                                  for shape, gmem in shaped],
-                f'{name}_barriers': [self.load_barriers(consumers) for _ in shaped]}
+        counts = [slots] * len(shaped) if isinstance(slots, int) else list(slots)
+        held = [(consumers,) if count == 1 else (consumers, count) for count in counts]
+        return {f'{name}_smems': [self.staged_memory((*each, *shape), gmem.dtype)
+                                  for each, (shape, gmem) in zip(held, shaped, strict=True)],
+                f'{name}_barriers': [self.load_barriers(consumers * count) for count in counts]}
 
     def staged_memory(self, shape: tuple[int, ...], dtype, swizzle: int | None = None):
         """A scoped allocation of `shape` in the memory a program stages tiles in: a GPU's shared memory, its

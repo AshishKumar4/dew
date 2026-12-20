@@ -36,6 +36,7 @@ class Product:
     compute: jnp.dtype
     promoted: bool
     refusal: str | None
+    precision: jax.lax.PrecisionLike = None
 
 
 class BlockFormat(NamedTuple):
@@ -86,7 +87,7 @@ def declared(compute: Dtype, precision: jax.lax.PrecisionLike, *, outputs: tuple
     compute = jnp.dtype(compute)
     above = not asks_default_precision(precision, configured=True, dtype=compute)
     return Product(compute, formed or eight(compute) or promoted(above=above, outputs=outputs),
-                   _refusal(compute, operands, above and not formed, precision))
+                   _refusal(compute, operands, above and not formed, precision), precision)
 
 
 def promoted(*, above: bool, outputs: tuple) -> bool:

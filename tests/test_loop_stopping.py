@@ -2,6 +2,7 @@
 each of its documents, and each later pass run over the documents still looping alone, each at its own slots,
 repacked into the fewest rows of its device's (`compacted`)."""
 
+import contextlib
 import dataclasses
 import itertools
 
@@ -156,84 +157,168 @@ def test_a_compacted_pass_routes_each_document_as_its_own_row_does(routed):
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_stops_rows_an_explicit_axis_places_loop_on_within_each_device():
-    """A looped decoder of two passes scoring whole rows (no packed documents) at a threshold one row alone is
-    unsure at, its rows placed on two devices by an Explicit axis no logical rule names
-    (`PartitionSpec('tokens')` beside the rules' own axes, a mixed mesh): its later pass gathers the rows
-    still looping within each device (`group_axes`, `compacted`), runs them and scatters them back, a row
-    of each device's, two rows where one would hold them on a single device (row 17632: such rows were
-    repacked across the devices); its logits those of the call running every pass over every row
-    (`compactable`). One exit read, the first, which no switch skips."""
+@pytest.mark.parametrize("mode", ["custom explicit axis", "explicit data right padded block routed"])
+def test_a_stops_rows_an_explicit_axis_places_loop_on_within_each_device(mode):
+    """A looped decoder of two passes scoring whole rows (no packed documents) at a threshold leaving
+    part of each device's rows unsure, placed on two devices by an Explicit axis no logical rule names
+    (`PartitionSpec('tokens')` beside the rules' own axes, a mixed mesh) or by `MeshSpec(data=2,
+    explicit=('data',))` with right-padded single-document rows and block routing (`exit_at='block'`):
+    its later pass gathers the rows still looping within each device (`group_axes`, `Repack.gathered_rows`,
+    `compacted`), runs them and scatters them back, narrowing the batch to each shard's looping rows; its
+    logits and chosen passes match the call running every pass over every row (`compactable`)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.mesh import DEFAULT_RULES, MESH_AXES
+    from dew.training import MeshSpec
 
-    loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_threshold=0.5)
-    looped = tiny(num_layers=4, dtype="float32", loop=loop)
+    block_routed = mode == "explicit data right padded block routed"
+    loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row",
+                exit_at="block" if block_routed else "coda", exit_threshold=0.5)
+    looped = tiny(num_layers=4, dtype="float32", loop=loop,
+                  **({"mixture": ROUTED["block routing"][0]} if block_routed else {}))
     ids = jnp.asarray(np.random.default_rng(0x17632).integers(0, VOCAB, (ROWS, 2 * DOCUMENT)), jnp.int32)
-    drawn = nn.unbox(looped.init(jax.random.key(0), ids))
+    real = (np.arange(2 * DOCUMENT)[None, :] < np.asarray([2 * DOCUMENT - 1, 2 * DOCUMENT - 3,
+                                                           2 * DOCUMENT - 2, 2 * DOCUMENT - 4])[:, None]
+            if block_routed else np.ones((ROWS, 2 * DOCUMENT), bool))
+    laid = coordinates(valid=jnp.asarray(real), right_padded=True) if block_routed else None
+    drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=laid))
     gate = np.random.default_rng(0x17633).normal(0, 2.0, (looped.emb_features + 1,))
     variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
-    _, sown = looped.apply(variables, ids, mutable=[EXITS])
-    chances = np.sort(1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[:, 0, 0])))
-    # The one row least sure of its first exit runs the second pass, the rest stop at the first.
-    looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=float(chances[:2].mean())))
-    mesh = jax.make_mesh((1,) * len(MESH_AXES) + (2,), (*MESH_AXES, "tokens"),
-                         axis_types=(AxisType.Auto,) * len(MESH_AXES) + (AxisType.Explicit,),
-                         devices=jax.devices()[:2])
-    placed = jax.device_put(ids, NamedSharding(mesh, PartitionSpec("tokens")))
+    _, sown = looped.apply(variables, ids, coordinates=laid, mutable=[EXITS])
+    chances = 1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[:, 0, 0]))
+    if block_routed:
+        # Place one low-chance and one high-chance row on each data shard so both shards compact 2 -> 1.
+        order = np.argsort(chances)
+        arranged = np.asarray([order[0], order[3], order[1], order[2]])
+        ids = ids[arranged]
+        real = real[arranged]
+        laid = coordinates(valid=jnp.asarray(real), right_padded=True)
+        threshold = float((chances[order[1]] + chances[order[2]]) / 2)
+        mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:2])
+        split = NamedSharding(mesh, PartitionSpec("data"))
+    else:
+        # The one row least sure of its first exit runs the second pass, the rest stop at the first.
+        threshold = float(np.sort(chances)[:2].mean())
+        mesh = jax.make_mesh((1,) * len(MESH_AXES) + (2,), (*MESH_AXES, "tokens"),
+                             axis_types=(AxisType.Auto,) * len(MESH_AXES) + (AxisType.Explicit,),
+                             devices=jax.devices()[:2])
+        split = NamedSharding(mesh, PartitionSpec("tokens"))
+    looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=threshold))
+    placed = jax.device_put(ids, split)
+    placed_laid = (None if laid is None else jax.tree.map(
+        lambda leaf: jax.device_put(leaf, split) if jnp.shape(leaf) == ids.shape else leaf, laid))
 
-    def scored(opened):
-        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            return jax.jit(lambda values, ids: looped.apply(values, ids, mutable=opened))(variables, placed)
+    def scored(opened, *, with_mesh: bool = True):
+        context = jax.set_mesh(mesh) if with_mesh else contextlib.nullcontext()
+        with context, nn.logical_axis_rules(DEFAULT_RULES):
+            return jax.jit(lambda values, ids, coords: looped.apply(
+                values, ids, coordinates=coords, mutable=opened))(variables, placed, placed_laid)
 
-    (logits, compacted), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
+    (logits, compacted), (whole, full_sown) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
     (ran,) = compacted[EXIT_PASSES]["widths"]
     assert np.asarray(ran).tolist() == [2], np.asarray(ran)
-    np.testing.assert_array_equal(np.asarray(logits), np.asarray(whole))
+    np.testing.assert_array_equal(np.asarray(compacted[EXIT_PASSES]["chosen"][0])[real],
+                                  np.asarray(full_sown[EXIT_PASSES]["chosen"][0])[real])
+    np.testing.assert_array_equal(np.asarray(logits)[real], np.asarray(whole)[real])
+    if block_routed:
+        # Also verify a meshless Explicit call (no `jax.set_mesh`) resolves `group_axes` from the typed mesh,
+        # and that `expert_dispatch` resolves an Explicit expert axis from the operand's typed mesh for both
+        # `dispatch="auto"` and explicit `dispatch="exchange"`.
+        meshless_logits, meshless_sown = scored([EXIT_PASSES], with_mesh=False)
+        (meshless_ran,) = meshless_sown[EXIT_PASSES]["widths"]
+        assert np.asarray(meshless_ran).tolist() == [2], np.asarray(meshless_ran)
+        np.testing.assert_array_equal(np.asarray(meshless_sown[EXIT_PASSES]["chosen"][0])[real],
+                                      np.asarray(full_sown[EXIT_PASSES]["chosen"][0])[real])
+        np.testing.assert_array_equal(np.asarray(meshless_logits)[real], np.asarray(whole)[real])
+        from dew.nn import moe as moe_mod
+        from dew.telemetry.instrumentation import hlo_instructions
+
+        ep_mesh = MeshSpec(expert=2, explicit=("expert",)).build(jax.devices()[:2])
+        ep_tokens = jax.device_put(
+            jnp.ones((2, 4, 8), jnp.float32), NamedSharding(ep_mesh, PartitionSpec("expert", None, None)))
+        ep_indices = jax.device_put(
+            jnp.asarray([[[0], [1], [2], [3]], [[3], [2], [1], [0]]], jnp.int32),
+            NamedSharding(ep_mesh, PartitionSpec("expert", None, None)))
+        ep_weights = jax.device_put(
+            jnp.ones((4, 8, 8), jnp.float32), NamedSharding(ep_mesh, PartitionSpec("expert", None, None)))
+
+        def project_ep(rows, groups, experts, params):
+            del groups, experts, params
+            return rows, ()
+
+        for dispatch_mode in ("auto", "exchange"):
+            def ep_call(x, routed, weights, *, mode=dispatch_mode):
+                return moe_mod.expert_dispatch(
+                    project_ep, x, routed, (weights,), (("experts", "embed", "embed"),), num_experts=4,
+                    dispatch=mode, output_dtype=jnp.float32)
+
+            with jax.set_mesh(ep_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+                ref_out, _ = jax.jit(ep_call)(ep_tokens, ep_indices, ep_weights)
+            with nn.logical_axis_rules(DEFAULT_RULES):
+                meshless_fn = jax.jit(ep_call)
+                compiled_ep = meshless_fn.lower(ep_tokens, ep_indices, ep_weights).compile()
+                got_out, _ = compiled_ep(ep_tokens, ep_indices, ep_weights)
+            ep_ops = {inst.op for inst in hlo_instructions(compiled_ep).values()}
+            assert ep_ops & {"all-to-all", "ragged-all-to-all"}, (dispatch_mode, ep_ops)
+            np.testing.assert_array_equal(np.asarray(got_out), np.asarray(ref_out))
 
 
 @pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("call", ["packed", "right padded", "right padded and block routed"])
+@pytest.mark.parametrize("call", ["packed", "right padded", "right padded and block routed",
+                                  "whole rows right padded and block routed"])
 def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_documents_whole(call):
-    """A looped decoder stopping by token over packed rows of two documents each, its tokens and segments
-    placed over an Explicit data axis of two and an Explicit sequence axis of two (`PartitionSpec('data',
-    'sequence')`), at a threshold leaving some documents looping: its later pass plans each row's documents
-    from its whole row (`repacked`), its groups the data axis's devices, running in the rows they repack into,
-    fewer than the rows holding them, and its logits are those of the call running every pass over every
-    row, at every real token; so too a call padding each document's last token
-    on the right (`Coordinates.right_padded`), its layers routing by blocks (`Mixture.routing_block`) or not,
-    whose runs and blocks the plan and the routers read along each row (row 17681: the plan's map left the
-    slot axis split over the sequence axis and flattened it into the rows it sorted)."""
+    """A looped decoder stopping over rows placed on an Explicit data axis of two and an Explicit sequence
+    axis of two (`PartitionSpec('data', 'sequence')`), at a threshold leaving some documents or whole rows
+    looping: its later pass plans each row's documents whole (`repacked`) or gathers whole rows in place
+    (`Repack.gathered_rows`) preserving slot placement, running in fewer rows than held, and its logits and
+    chosen passes match the call running every pass over every row at every real token; including
+    right-padded rows (`Coordinates.right_padded`) and block routing (`Mixture.routing_block`)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.mesh import DEFAULT_RULES, MESH_AXES
 
-    loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_threshold=0.5)
+    whole_rows = call.startswith("whole rows")
+    loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True,
+                exit_by="row" if whole_rows else "token",
+                exit_at="block" if whole_rows else "coda", exit_threshold=0.5)
     looped = tiny(num_layers=4, dtype="float32", loop=loop,
                   **({"mixture": ROUTED["block routing"][0]} if "block routed" in call else {}))
-    # Each data-axis group's two rows hold its two documents in either order, so the one whose first pass is
-    # less sure loops on at disjoint slots of its rows: they repack into one row.
-    first, second = np.random.default_rng(0x17681).integers(0, VOCAB, (2, ROWS // 2, DOCUMENT))
-    ids = jnp.asarray(np.stack([np.concatenate(pair, axis=-1) for pair in ((first, second), (second, first))],
-                               axis=1).reshape(ROWS, 2 * DOCUMENT), jnp.int32)
-    segments = jnp.asarray([[1] * DOCUMENT + [2] * DOCUMENT] * ROWS, jnp.int32)
-    padded = call.startswith("right padded")
-    real = jnp.broadcast_to(jnp.arange(2 * DOCUMENT) % DOCUMENT < DOCUMENT - padded, ids.shape)
-    padding = {"valid": real, "right_padded": True} if padded else {}
-    packed = coordinates(segments=segments, max_segments=2, **padding)
+    if whole_rows:
+        ids = jnp.asarray(np.random.default_rng(0x17951).integers(0, VOCAB, (ROWS, 2 * DOCUMENT)), jnp.int32)
+        real = jnp.asarray(np.arange(2 * DOCUMENT)[None, :] < np.asarray(
+            [2 * DOCUMENT - 1, 2 * DOCUMENT - 3, 2 * DOCUMENT - 2, 2 * DOCUMENT - 4])[:, None])
+        packed = coordinates(valid=real, right_padded=True)
+    else:
+        # Each data-axis group's two rows hold its two documents in either order, so the one whose first pass
+        # is less sure loops on at disjoint slots of its rows: they repack into one row.
+        first, second = np.random.default_rng(0x17681).integers(0, VOCAB, (2, ROWS // 2, DOCUMENT))
+        ids = jnp.asarray(np.stack([np.concatenate(pair, axis=-1)
+                                    for pair in ((first, second), (second, first))],
+                                   axis=1).reshape(ROWS, 2 * DOCUMENT), jnp.int32)
+        segments = jnp.asarray([[1] * DOCUMENT + [2] * DOCUMENT] * ROWS, jnp.int32)
+        padded = call.startswith("right padded")
+        real = jnp.broadcast_to(jnp.arange(2 * DOCUMENT) % DOCUMENT < DOCUMENT - padded, ids.shape)
+        padding = {"valid": real, "right_padded": True} if padded else {}
+        packed = coordinates(segments=segments, max_segments=2, **padding)
     drawn = nn.unbox(looped.init(jax.random.key(0), ids, coordinates=packed))
     gate = np.random.default_rng(0x17682).normal(0, 2.0, (looped.emb_features + 1,))
     variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
         "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
     _, sown = looped.apply(variables, ids, coordinates=packed, mutable=[EXITS])
-    # A document loops on while any real token of it is unsure: its least chance to exit at its first pass.
     chances = 1 / (1 + np.exp(-np.asarray(sown[EXITS]["logits"][0], np.float64)[..., 0]))
-    least = np.where(np.asarray(real), chances, np.inf).reshape(ROWS, 2, DOCUMENT).min(axis=-1)
-    compacting = _compacting(least, 2)
-    assert compacting is not None, least
-    threshold, expected = compacting
+    if whole_rows:
+        order = np.argsort(chances[:, 0])
+        arranged = np.asarray([order[0], order[3], order[1], order[2]])
+        ids, real = ids[arranged], real[arranged]
+        packed = coordinates(valid=real, right_padded=True)
+        threshold, expected = float((chances[order[1], 0] + chances[order[2], 0]) / 2), 2
+    else:
+        # A document loops on while any real token is unsure: its least chance to exit on pass one.
+        least = np.where(np.asarray(real), chances, np.inf).reshape(ROWS, 2, DOCUMENT).min(axis=-1)
+        compacting = _compacting(least, 2)
+        assert compacting is not None, least
+        threshold, expected = compacting
     looped = looped.clone(loop=dataclasses.replace(loop, exit_threshold=threshold))
     explicit = {"data", "sequence"}
     mesh = jax.make_mesh(tuple(2 if axis in explicit else 1 for axis in MESH_AXES), MESH_AXES,
@@ -252,11 +337,148 @@ def test_a_packed_stop_over_explicit_data_and_sequence_axes_plans_each_rows_docu
         with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
             return jax.jit(call)(variables, placed, laid)
 
-    (logits, compacted), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
+    (logits, compacted), (whole, full_sown) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
     (ran,) = compacted[EXIT_PASSES]["widths"]
     assert int(np.asarray(ran)[0]) == expected, (np.asarray(ran), expected)
+    np.testing.assert_array_equal(np.asarray(compacted[EXIT_PASSES]["chosen"][0])[np.asarray(real)],
+                                  np.asarray(full_sown[EXIT_PASSES]["chosen"][0])[np.asarray(real)])
     # A padding slot's state no output reads.
     np.testing.assert_array_equal(np.asarray(logits)[np.asarray(real)], np.asarray(whole)[np.asarray(real)])
+    if whole_rows:
+        _check_whole_row_compaction_sm103_hlo()
+
+
+class _WholeRowCompacted(nn.Module):
+    """Minimal Flax module exercising whole-row `compacted` gather and scatter over an Explicit split,
+    consuming both gathered activations and gathered `blocks`/`valid` metadata in the returned output."""
+
+    @nn.compact
+    def __call__(self, x, looping, blocks, valid):
+        from dew.nn.backbones.loop_stopping import compacted, repacked
+        from dew.nn.inputs import AttentionMetadata
+
+        plan = repacked(looping, None, 1, ("data",))
+        laid = coordinates(valid=valid, right_padded=True)
+        meta = AttentionMetadata(coordinates=laid, blocks=blocks)
+
+        def body(_m, carry, ops):
+            _, held_meta = ops
+            assert held_meta.blocks is not None and held_meta.coordinates is not None
+            assert held_meta.coordinates.valid is not None
+            scale = jnp.where(held_meta.coordinates.valid, held_meta.blocks.astype(carry.dtype), 0.0)
+            return carry + scale[..., None], None
+
+        return compacted(body, self, x, (x, meta), plan, x.shape[1])[0]
+
+
+def _compaction_branch_ops(exe) -> list[tuple[int, int]]:
+    """Return `(all_gathers, pallas_calls)` for each branch of the inner compaction `conditional`."""
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import hlo_module
+
+    mod = hlo_module(exe)
+    assert mod is not None
+    by_comp: dict[str, list[hlo.Instruction]] = {}
+    for inst in hlo.instructions(mod):
+        by_comp.setdefault(inst.computation, []).append(inst)
+
+    def subtree_ops(comp_name: str) -> tuple[int, int]:
+        ag = pallas = 0
+        seen: set[str] = set()
+        stack = [comp_name]
+        while stack:
+            name = stack.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            for inst in by_comp.get(name, ()):
+                if inst.opcode == "all-gather":
+                    ag += 1
+                elif inst.opcode == "custom-call" and inst.custom_call_target == "mosaic_gpu_v2":
+                    pallas += 1
+                stack.extend(inst.called)
+        return ag, pallas
+
+    for insts in by_comp.values():
+        for inst in insts:
+            if inst.opcode == "conditional" and len(inst.called) == 2:
+                counts = [subtree_ops(branch) for branch in inst.called]
+                if all(pallas > 0 for _, pallas in counts):
+                    return counts
+    raise AssertionError("no compacted two-branch conditional executing fused kernels found in HLO")
+
+
+def _check_whole_row_compaction_sm103_hlo() -> None:
+    """Compile whole-row compaction over Explicit `('data', 'sequence')` on `sm103` and verify zero
+    all-gathers from whole-row gather/scatter plus branch-matched communication and spill-free fused
+    `dew_gmm` execution on the full block-routed right-padded model."""
+    from jax.sharding import NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.distributed.placement import unboxed
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.templates import assembled, refusals
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    b300_mesh = MeshSpec(sequence=2, explicit=("data", "sequence")).build(
+        compile_only_gpus("sm103", 4))
+    split_2d = NamedSharding(b300_mesh, PartitionSpec("data", "sequence"))
+    split_3d = NamedSharding(b300_mesh, PartitionSpec("data", "sequence", None))
+
+    x_spec = jax.ShapeDtypeStruct((ROWS, 2 * DOCUMENT, 128), jnp.bfloat16, sharding=split_3d)
+    looping_spec = jax.ShapeDtypeStruct((ROWS, 2 * DOCUMENT), jnp.bool_, sharding=split_2d)
+    blocks_spec = jax.ShapeDtypeStruct((ROWS, 2 * DOCUMENT), jnp.int32, sharding=split_2d)
+    valid_spec = jax.ShapeDtypeStruct((ROWS, 2 * DOCUMENT), jnp.bool_, sharding=split_2d)
+    with compiling_for("sm103", b300_mesh), jax.set_mesh(b300_mesh), refusals.scope():
+        compact_exe = jax.jit(lambda x, lp, blk, val: _WholeRowCompacted().apply({}, x, lp, blk, val)).lower(
+            x_spec, looping_spec, blocks_spec, valid_spec).compile()
+        assert not refusals.misses()
+    compact_ag = [name for name, inst in hlo_instructions(compact_exe).items() if inst.op == "all-gather"]
+    assert not compact_ag, compact_ag
+    # Whole-row `_blocks_repacked` uses the nonnegative permutation directly with no clamp or all-true mask.
+    from dew.nn.backbones.loop_stopping import _blocks_repacked, repacked
+
+    with jax.set_mesh(b300_mesh):
+        plan_spec = jax.eval_shape(lambda lp: repacked(lp, None, 1, ("data",)), looping_spec)
+        sharded_source = jax.ShapeDtypeStruct(
+            plan_spec.source.shape, plan_spec.source.dtype,
+            sharding=NamedSharding(b300_mesh, PartitionSpec("data", None, None)))
+        plan_spec = plan_spec._replace(source=sharded_source)
+        blk_jaxpr = jax.make_jaxpr(lambda b, p: _blocks_repacked(b, p, 1))(blocks_spec, plan_spec).jaxpr
+    blk_prims = {eqn.primitive for eqn in blk_jaxpr.eqns}
+    assert not (blk_prims & {jax.lax.max_p, jax.lax.ge_p}), blk_prims
+
+    b300_loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_at="block",
+                     exit_threshold=0.5)
+    b300_mix = Mixture(experts=4, top_k=1, routing_block=4, block_experts=1, expert_features=128)
+    b300_model = tiny(num_layers=4, emb_features=128, mlp_features=256, num_heads=2, head_dim=64,
+                      max_seq_len=128, dtype="bfloat16", loop=b300_loop, mixture=b300_mix)
+    ids_spec = jax.ShapeDtypeStruct((ROWS, 128), jnp.int32, sharding=split_2d)
+    val_spec = jax.ShapeDtypeStruct((ROWS, 128), jnp.bool_, sharding=split_2d)
+    replicated = NamedSharding(b300_mesh, PartitionSpec())
+
+    def init_call(key, ids, val):
+        return b300_model.init(key, ids, coordinates=coordinates(valid=val, right_padded=True))
+
+    def apply_call(values, ids, val):
+        return b300_model.apply(values, ids, coordinates=coordinates(valid=val, right_padded=True),
+                                mutable=[EXIT_PASSES])
+
+    with compiling_for("sm103", b300_mesh), jax.set_mesh(b300_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        raw_specs = unboxed(jax.eval_shape(init_call, jax.eval_shape(jax.random.key, 0), ids_spec, val_spec))
+        var_specs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=replicated),
+                                 raw_specs)
+        with refusals.scope():
+            compacted_exe = jax.jit(apply_call).lower(var_specs, ids_spec, val_spec).compile()
+            assert not refusals.misses()
+    (full_ag, full_pallas), (narrow_ag, narrow_pallas) = _compaction_branch_ops(compacted_exe)
+    assert narrow_ag <= full_ag, ((full_ag, full_pallas), (narrow_ag, narrow_pallas))
+    assert narrow_pallas == full_pallas and narrow_pallas > 0, (full_pallas, narrow_pallas)
+    binaries = assembled.binaries(compacted_exe)
+    assert any("dew_gmm" in b.kernel for b in binaries), binaries
+    assert not any(b.spills or b.frame for b in binaries), binaries
 
 
 def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import orbax.checkpoint as ocp
 from etils import epath
@@ -52,6 +52,19 @@ def _held_payloads(step_directory: str) -> tuple[str, ...]:
     if (path / PROJECTED).exists():
         return tuple(_records.strings(json.loads((path / PROJECTED).read_text()), PROJECTED))
     return tuple(name for name in (*ROLES, ONE_ITEM) if (path / name).is_dir())
+
+
+def roles_held(payloads: Sequence[str],
+               custom: Mapping[str, object] | Callable[[], Mapping[str, object]]) -> frozenset[str]:
+    """The readers a step's items serve (`ROLES`): explicit split payload names directly without reading
+    step metadata; for a single-item (`ONE_ITEM`) step, evaluates `custom` only when needed to distinguish
+    `weights_only` and `profiles`; an unread step as a whole one."""
+    if payloads and ONE_ITEM not in payloads:
+        return frozenset(payloads)
+    meta = (custom() if callable(custom) else custom) if payloads else {}
+    if meta.get("weights_only"):
+        return frozenset({MODEL})
+    return frozenset({MODEL, RESUME, *((PROFILES,) if meta.get("profiles") is not None else ())})
 
 
 def _payload_of(tree: str) -> str:

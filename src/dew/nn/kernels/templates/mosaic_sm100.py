@@ -790,11 +790,12 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         # it, after the chunk before it is stored: read all at once, every load was in flight together and a
         # thread held the tile's whole row, ptxas's least spill-free cap 144 at 128 columns and 208 at 192
         # where a chunk's model holds 112 (the compile gate's caps scan, EM-least). Fewer where its hook
-        # takes fewer (`columns`, `gemm.pricing.hook_chunk`: a narrower stated staging's), never more.
+        # takes fewer (`columns`, `gemm.pricing.hook_chunk`: a narrower stated staging's), never more; a
+        # width no whole number of them its last chunk the rest (`stores.column_spans`: a 160-wide tile's 64,
+        # 64 and 32, row 17930).
         width = accumulators[0].shape[1]
-        columns = self._read_columns(width, columns)
-        for first in range(0, width, columns):
-            yield first, tuple(self.read(acc, first=first, columns=columns) for acc in accumulators)
+        for first, span in stores.column_spans(width, self._read_columns(width, columns)):
+            yield first, tuple(self.read(acc, first=first, columns=span) for acc in accumulators)
 
     def rolled_chunks(self, accumulators: tuple, columns: int | None = None) -> tuple[int, int] | None:
         # Tensor memory read at a traced column (`column_span`, a multiple of the chunk's: Mosaic GPU's view
@@ -1051,23 +1052,22 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         if not isinstance(summed, Accumulator):
             return None
         width = summed.shape[1]
-        span = self.chunk_columns(width)
+        spans = stores.column_spans(width, self.chunk_columns(width))
 
         def left(refs, at) -> None:
-            for column in range(0, width, span):
+            for column, span in spans:
                 chunk = self.read(summed, first=column, columns=span)
                 plgpu.wait_load_tmem()
                 plgpu.store(refs.at[at, :, pl.ds(column, span)], chunk, optimized=False)
 
         def merged() -> None:
-            def read(refs, at, column):
+            def read(refs, at, column, span):
                 return plgpu.load(refs.at[at, :, pl.ds(column, span)], layout=STORED, optimized=False)
 
-            for column in range(0, width, span):
+            for column, span in spans:
                 running = lax.fori_loop(
-                    first + 1, gathered,
-                    lambda other, running, column=column: combine(running, read(partials, other, column)),
-                    read(opening, opened, column))
+                    first + 1, gathered, lambda other, running, column=column, span=span: combine(
+                        running, read(partials, other, column, span)), read(opening, opened, column, span))
                 self.write(summed, running, first=column)
             plgpu.commit_tmem()
             store(summed)
@@ -1503,8 +1503,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         first by `scale(start, columns, partial)` where given, every load done and every store visible once
         it returns (`persist`'s `summed`)."""
         for partial, total in zip(partials, totals, strict=True):
-            span = self.chunk_columns(total.shape[1])
-            for start in range(0, total.shape[1], span):
+            for start, span in stores.column_spans(total.shape[1], self.chunk_columns(total.shape[1])):
                 part = plgpu.async_load_tmem(column_span(partial.ref, start, span), layout=STORED)
                 part = part if scale is None else scale(start, span, part)
                 into = column_span(total.ref, start, span)

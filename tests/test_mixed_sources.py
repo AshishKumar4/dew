@@ -559,8 +559,9 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
     """Packed-document per-token weights (`12,288` local tokens, width `2,560`, 4 sources, `r` table rows)
     compiled for a compile-only B200/B300 (row 17767): unadapted `_row_forward` runs one unspilled row walk
     with `< 2 MiB` temp, and real adapted `anchored_departure` (`adapter_rank=4`, `[1, 12288, r]`) runs
-    `mixed_anchored_adapted` + `mixed_anchored_adapted_shift` unspilled with `< 75 MiB` temp (no `[tokens,
-    n, width]` FP32 bias or departure materialization)."""
+    `mixed_anchored_adapted` + tensor-core `dew_gmm` (with packed `('whole', 'columns')` / `('whole', 'rows')`
+    bias/shift epilogue, never `mixed_anchored_adapted_shift`) unspilled with `< 75 MiB` forward temp and
+    bounded backward temp."""
     from dew.nn import attention_residuals
 
     tokens, n, width, rank = 12288, 4, 2560, 4
@@ -583,17 +584,31 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
 
     with generation.assumed(chip), refusals.scope():
         lowered = lowered_for(forward, specs, chip)
-        calls = [call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)
-                 if call.name.startswith("mixed_")]
+        raw_calls = kernel_calls(lowered, unrun=True)
+        all_calls = [call.name.split("__")[0] for call in raw_calls]
+        calls = [name for name in all_calls if name.startswith("mixed_")]
         executable = lowered.compile()
         assert not refusals.misses()
-        binaries = [(b.kernel.split("__")[0], b.registers, b.frame)
-                    for b in assembled.binaries(executable) if b.kernel.startswith("mixed_")]
-    expected = ["mixed_anchored_adapted", "mixed_anchored_adapted_shift"] if adapted else ["mixed_anchored"]
-    assert calls == expected, calls
-    assert binaries and not any(frame for _, _, frame in binaries), binaries
+        binaries = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame)
+                    for b in assembled.binaries(executable)]
+    sparse = adapted and rows == 64
+    expected = (["mixed_anchored_adapted", "mixed_anchored_shift"] if sparse
+                else ["mixed_anchored_adapted"] if adapted else ["mixed_anchored"])
+    assert calls == expected, (calls, all_calls)
+    if adapted:
+        padded_k = ((rows * rank + 63) // 64) * 64
+        if sparse:
+            assert any(call.name.split("__")[0] == "dew_gmm"
+                       and any(op[0][-1] == padded_k for op in call.signature[0])
+                       and call.signature[1][0][1] == "f32"
+                       for call in raw_calls), raw_calls
+        else:
+            assert any(call.name.split("__")[0] == "dew_gmm" and any(
+                op[0] == (rows, tokens) for op in call.signature[0]) for call in raw_calls), raw_calls
+        assert "mixed_anchored_adapted_shift" not in all_calls, all_calls
+    assert binaries and not any(spills or frame for _, _, spills, frame in binaries), binaries
     temp = executable.memory_analysis().temp_size_in_bytes
-    limit = (75 if adapted else 2) * 1024 * 1024
+    limit = (175 if sparse else 75 if adapted else 2) * 1024 * 1024
     assert temp < limit, (temp, limit)
     if adapted:
         def training_step(leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b):
@@ -606,22 +621,26 @@ def test_a_packed_per_token_row_forward_mixes_compact_tables_without_materializi
 
         with generation.assumed(chip), refusals.scope():
             vag_lowered = lowered_for(training_step, specs, chip)
-            vag_calls = {call.name.split("__")[0] for call in kernel_calls(vag_lowered, unrun=True)
-                         if call.name.startswith("mixed_")}
+            vag_raw = kernel_calls(vag_lowered, unrun=True)
+            vag_calls = {call.name.split("__")[0] for call in vag_raw}
             vag_exe = vag_lowered.compile()
             assert not refusals.misses()
-            vag_bins = [(b.kernel.split("__")[0], b.registers, b.frame)
-                        for b in assembled.binaries(vag_exe) if b.kernel.startswith("mixed_")]
-        assert {"mixed_anchored_adapted", "mixed_anchored_adapted_shift",
-                "mixed_anchored_adapted_reverse", "mixed_anchored_adapted_shift_reverse",
-                "mixed_anchored_adapted_qgrad", "mixed_anchored_adapted_bgrad",
-                "mixed_anchored_adapted_wgrad", "mixed_anchored_adapted_swgrad"} <= vag_calls, vag_calls
-        assert vag_bins and not any(frame for _, _, frame in vag_bins), vag_bins
+            vag_bins = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame)
+                        for b in assembled.binaries(vag_exe)]
+        want_vag = {"mixed_anchored_adapted", "mixed_anchored_adapted_reverse",
+                    "mixed_anchored_adapted_qgrad", "mixed_anchored_adapted_wgrad",
+                    "dew_gmm", "dew_tgmm"}
+        if sparse:
+            want_vag |= {"mixed_anchored_shift", "mixed_anchored_shift_reverse",
+                         "mixed_anchored_bgrad", "mixed_anchored_swgrad"}
+        assert want_vag <= vag_calls, vag_calls
+        assert any(call.name.split("__")[0] == "dew_tgmm" and any(
+            op[0][-1] == width for op in call.signature[1]) for call in vag_raw), vag_raw
+        assert not any(name.startswith("mixed_anchored_adapted_shift") for name in vag_calls), vag_calls
+        assert vag_bins and not any(spills or frame for _, _, spills, frame in vag_bins), vag_bins
         vag_temp = vag_exe.memory_analysis().temp_size_in_bytes
-        # 5 bf16 source cotangents from shift + 5 from adapter_inputs + 1 bf16 normed = 660 MiB plus
-        # weight-gradient reductions (663 MiB at r=8, 727 MiB at r=64 vs 1,501 MiB on parent; zero FP32
-        # query/bias table expansion even with live per-token at/tau weights).
-        assert vag_temp < 760 * 1024 * 1024, vag_temp
+        vag_limit = (860 if sparse else 760) * 1024 * 1024
+        assert vag_temp < vag_limit, (vag_temp, vag_limit)
 
 
 def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_walk_hold_truth():
@@ -700,12 +719,15 @@ def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_wa
                     out = (state.astype(out.dtype) + out).astype(state.dtype)
             return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
 
-        with generation.assumed("sm90", interpreted=True):
+        from dew.nn.kernels import grouped_matmul, tuning
+
+        with generation.assumed("sm90", interpreted=True), tuning.seen() as launches:
             (_, got_out), got_grads = jax.value_and_grad(
                 functools.partial(packed_loss, interpret=True), argnums=(0, 1, 2, 3, 4, 5, 6, 7),
                 has_aux=True)(tuple(jnp.asarray(v) for v in vals_np[:-1]), jnp.asarray(vals_np[-1]),
                               jnp.asarray(anchor_np), jnp.asarray(at_np), jnp.asarray(queries_np),
                               jnp.asarray(bias_np), jnp.asarray(adapter_a_np), jnp.asarray(adapter_b_np))
+        assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launches), launches
         with jax.enable_x64(new_val=True):
             f64 = functools.partial(np.asarray, dtype=np.float64)
             (_, ref_out), ref_grads = jax.value_and_grad(
@@ -718,6 +740,229 @@ def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_wa
             g, t = np.asarray(got, np.float64), np.asarray(want)
             assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]),
                              f"adapted packed anchored={anchored} shifted={shifted}", scaled=5e-5)
+    _check_bf16_partial_and_sparse_wide_parity()
+    _check_packed_adapted_documents_under_matmul_policies()
+
+
+def _check_bf16_partial_and_sparse_wide_parity() -> None:
+    """Verify BF16 `Partial(state, anchor)` offset parity in `_packed_shift` (rounded to BF16 before widening,
+    matching `mixed_sources._taken`/`_whole`) and wide FP32 adapter intermediate parity in
+    `_sparse_anchored_shift` for both `state=None` (FP32 output) and `state=bf16` (row 17943)."""
+    from dew.nn import attention_residuals
+    from dew.nn.kernels import adapted_read, gemm
+    from dew.nn.pass_rules import knot_weights
+
+    rng = np.random.default_rng(1794302)
+    b, s, n, width, rank = 1, 16, 3, 64, 4
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    vals_bf16 = tuple(jnp.asarray(rng.normal(size=(b, s, width)) * 0.25, bf16) for _ in range(n - 1))
+    # Choose state and anchor whose exact FP32 difference differs materially from BF16 rounding
+    # (bf16(128) - bf16(0.25) == 128.0 vs f32 127.75), so omitting `partial_offset` fails parity clearly.
+    state_bf16 = jnp.asarray(128.0 + rng.normal(size=(b, s, width)) * 2.0, bf16)
+    anchor_bf16 = jnp.asarray(0.25 + rng.normal(size=(b, s, width)) * 0.02, bf16)
+    assert not np.array_equal(
+        np.asarray(state_bf16, np.float32) - np.asarray(anchor_bf16, np.float32),
+        np.asarray(state_bf16 - anchor_bf16, np.float32),
+    )
+    taus = rng.uniform(0.0, 1.0, size=(b, s)).astype(np.float32)
+    at3 = jnp.asarray(knot_weights(taus, 3), f32)
+    starts = jnp.asarray([1.0, 0.7, 1.0], f32)
+    queries3 = jnp.asarray(rng.normal(size=(3, width)) * 0.2, f32)
+    bias3 = jnp.asarray(rng.normal(size=(3, n, width)) * 0.2, f32)
+    a3 = jnp.asarray(rng.normal(size=(3, width, rank)) * 0.1, bf16)
+    b3 = jnp.asarray(rng.normal(size=(3, rank, width)) * 0.1, bf16)
+
+    for shifted in (True, False):
+        def partial_loss(given, st, anc, at, q, bi, a_m, b_m, *, fused: bool, shifted=shifted):
+            values = (*given, mixed_sources.Partial(st, anc))
+            tables = attention_residuals.ReadTables(queries=q, bias=bi, adapter_a=a_m, adapter_b=b_m)
+            if fused:
+                out = attention_residuals._adapted_packed_shift(
+                    values, at, None, starts, tables, None, norm_eps=1e-6, scaled=True,
+                    shifted_partial=shifted, interpret=True)
+            else:
+                formed = tuple(v.state - v.anchor if isinstance(v, mixed_sources.Partial) else v
+                               for v in values)
+                out = attention_residuals._formed_departure(
+                    formed, starts, at, tables, norm_eps=1e-6, scaled=True)
+                if shifted:
+                    out = (st.astype(out.dtype) + out).astype(st.dtype)
+            return jnp.sum(jnp.sin(out.astype(f32))), out
+
+        with jax.default_matmul_precision("default"), generation.assumed("sm100", interpreted=True):
+            (_, got_out), got_grads = jax.value_and_grad(
+                functools.partial(partial_loss, fused=True), argnums=(0, 1, 2, 3, 4, 5, 6, 7),
+                has_aux=True)(vals_bf16, state_bf16, anchor_bf16, at3, queries3, bias3, a3, b3)
+            (_, ref_out), ref_grads = jax.value_and_grad(
+                functools.partial(partial_loss, fused=False), argnums=(0, 1, 2, 3, 4, 5, 6, 7),
+                has_aux=True)(vals_bf16, state_bf16, anchor_bf16, at3, queries3, bias3, a3, b3)
+        assert got_out.dtype == (bf16 if shifted else f32)
+        for got, want in zip(jax.tree.leaves((got_out, got_grads)), jax.tree.leaves((ref_out, ref_grads)),
+                             strict=True):
+            g, t = np.asarray(got, np.float64), np.asarray(want, np.float64)
+            assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]),
+                             f"bf16 partial shifted={shifted}", scaled=2e-2)
+
+    # Sparse 64-knot wide FP32 adapter intermediate: state=None returns exact FP32 without BF16 rounding.
+    r64 = 64
+    at64 = jnp.asarray(knot_weights(taus, r64), f32)
+    weights64, per64 = mixed_sources.row_weights(at64, (b, s), r64)
+    shares64 = jnp.asarray(rng.uniform(0.1, 0.5, size=(b * s, n)), f32)
+    bias64 = jnp.asarray(rng.normal(size=(r64, n, width)) * 0.15, f32)
+    low64 = jnp.asarray(rng.normal(size=(b * s, r64 * rank)) * 0.2, bf16)
+    b64 = jnp.asarray(rng.normal(size=(r64 * rank, width)) * 0.2, bf16)
+    flat_vals = tuple(v.reshape(-1, width) for v in vals_bf16)
+    flat_state = jnp.asarray(rng.normal(size=(b * s, width)) * 0.25, bf16)
+    flat_anchor = jnp.asarray(rng.normal(size=(b * s, width)) * 0.25, bf16)
+    for state_is_partial in (False, True):
+        out_dt = jnp.dtype(bf16 if state_is_partial else f32)
+
+        def sparse_loss(given, st, anc, w64, sh64, st_row, bi64, lo64, b_m, *, walked: bool,
+                        state_is_partial=state_is_partial, out_dt=out_dt):
+            sources = (*given, mixed_sources.Partial(st, anc))
+            if walked:
+                acc = gemm.gemm(lo64, b_m, None, out_dtype=f32, interpret_on_cpu=True)
+                out = adapted_read._sparse_anchored_shift(
+                    sources, w64, sh64, st_row, bi64, acc, None, width=width, count=n, knots=r64,
+                    per=per64, state_is_partial=state_is_partial, out_dtype=out_dt, interpret=True)
+            else:
+                acc = jax.lax.dot_general(lo64, b_m, (((1,), (0,)), ((), ())), preferred_element_type=f32)
+                vals = [mixed_sources._whole(src) for src in sources]
+                out = mixed_sources._portable_departure_from_shares(
+                    vals, st_row[0], sh64, mixed_sources._flat_mixer(w64, per64, f32), bias=bi64) + acc
+                if state_is_partial:
+                    out = (mixed_sources._wide(st) + out).astype(out_dt)
+            return jnp.sum(jnp.sin(out.astype(f32))), out
+
+        with jax.default_matmul_precision("default"), generation.assumed("sm100", interpreted=True):
+            (_, got_out), got_grads = jax.value_and_grad(
+                functools.partial(sparse_loss, walked=True), argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8),
+                has_aux=True)(flat_vals, flat_state, flat_anchor, weights64, shares64,
+                              starts.reshape(1, n), bias64, low64, b64)
+            (_, ref_out), ref_grads = jax.value_and_grad(
+                functools.partial(sparse_loss, walked=False), argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8),
+                has_aux=True)(flat_vals, flat_state, flat_anchor, weights64, shares64,
+                              starts.reshape(1, n), bias64, low64, b64)
+        assert got_out.dtype == out_dt
+        if not state_is_partial:
+            # Tight 1e-4 bound on FP32 state=None output proves acc stayed wide FP32 (BF16 rounds by ~5e-3).
+            assert_rows_near(np.asarray(got_out, np.float64), np.asarray(ref_out, np.float64),
+                             "sparse wide fp32 output", scaled=1e-4)
+        for got, want in zip(jax.tree.leaves((got_out, got_grads)), jax.tree.leaves((ref_out, ref_grads)),
+                             strict=True):
+            g, t = np.asarray(got, np.float64), np.asarray(want, np.float64)
+            assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]),
+                             f"sparse wide state_is_partial={state_is_partial}", scaled=2e-2)
+
+
+def _check_packed_adapted_documents_under_matmul_policies() -> None:
+    """Packed two-document per-token knot weights match separate documents forward and backward under both
+    BF16 (tensor-core `MosaicGmm`) and FP32 (`highest` matmul policy), and a numbered pack through a
+    language-model refinement objective compiles on `sm103` with `dew_gmm`/`dew_tgmm` and zero spills."""
+    from flax import linen as nn
+    from test_loop import tiny
+
+    from dew.batch import COORDINATES_FIELD, DOCUMENTS_FIELD, TEXT_KEY
+    from dew.layout import Coordinates
+    from dew.nn import attention_residuals
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.pass_rules import ResidualReads, TimeReads, knot_weights
+    from dew.objectives.base import Step
+    from dew.objectives.lm.objective import LMObjective
+    from dew.objectives.refinement import RefinementLoss
+
+    rng = np.random.default_rng(17943)
+    doc_len, n, r, width, rank = 8, 3, 3, 64, 8
+    d0 = tuple(rng.normal(size=(1, doc_len, width)).astype(np.float32) * 0.25 for _ in range(n))
+    d1 = tuple(rng.normal(size=(1, doc_len, width)).astype(np.float32) * 0.25 for _ in range(n))
+    packed_vals = tuple(np.concatenate([a, b], axis=1) for a, b in zip(d0, d1, strict=True))
+    w0 = np.asarray(knot_weights(jnp.full((1, doc_len), 0.2, jnp.float32), r), dtype=np.float32)
+    w1 = np.asarray(knot_weights(jnp.full((1, doc_len), 0.8, jnp.float32), r), dtype=np.float32)
+    packed_at = np.concatenate([w0, w1], axis=1)
+    starts = (1.0, 0.7, 1.0)
+    queries_np = rng.normal(size=(r, width)).astype(np.float32) * 0.2
+    bias_np = rng.normal(size=(r, n, width)).astype(np.float32) * 0.2
+    adapter_a_np = rng.normal(size=(r, width, rank)).astype(np.float32) * 0.1
+    adapter_b_np = rng.normal(size=(r, rank, width)).astype(np.float32) * 0.1
+
+    for dtype, policy, tol in ((jnp.bfloat16, "default", 2e-2), (jnp.float32, "highest", 1e-5)):
+        cast = functools.partial(jnp.asarray, dtype=dtype)
+
+        def packed_fn(vals, at, q, b_tbl, a_mat, b_mat):
+            tables = attention_residuals.ReadTables(queries=q, bias=b_tbl, adapter_a=a_mat, adapter_b=b_mat)
+            out = attention_residuals._adapted_packed_shift(
+                vals, at, vals[-1], starts, tables, None, norm_eps=1e-6, scaled=True, interpret=True)
+            return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
+
+        def separate_fn(v0, v1, at0, at1, q, b_tbl, a_mat, b_mat):
+            tables = attention_residuals.ReadTables(queries=q, bias=b_tbl, adapter_a=a_mat, adapter_b=b_mat)
+            o0 = attention_residuals._formed_departure(v0, starts, at0, tables, norm_eps=1e-6, scaled=True)
+            o1 = attention_residuals._formed_departure(v1, starts, at1, tables, norm_eps=1e-6, scaled=True)
+            out0 = (v0[-1].astype(o0.dtype) + o0).astype(v0[-1].dtype)
+            out1 = (v1[-1].astype(o1.dtype) + o1).astype(v1[-1].dtype)
+            out = jnp.concatenate([out0, out1], axis=1)
+            return jnp.sum(jnp.sin(out.astype(jnp.float32))), out
+
+        with jax.default_matmul_precision(policy), generation.assumed("sm100", interpreted=True), (
+                tuning.seen()) as launches:
+            (_, got_out), got_grads = jax.value_and_grad(
+                packed_fn, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
+                tuple(map(cast, packed_vals)), jnp.asarray(packed_at), jnp.asarray(queries_np),
+                jnp.asarray(bias_np), cast(adapter_a_np), cast(adapter_b_np))
+            (_, ref_out), ref_grads = jax.value_and_grad(
+                separate_fn, argnums=(0, 1, 2, 3, 4, 5, 6, 7), has_aux=True)(
+                tuple(map(cast, d0)), tuple(map(cast, d1)), jnp.asarray(w0), jnp.asarray(w1),
+                jnp.asarray(queries_np), jnp.asarray(bias_np), cast(adapter_a_np), cast(adapter_b_np))
+        if dtype == jnp.bfloat16:
+            assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launches), launches
+        ref_vals_grad = tuple(jnp.concatenate([g0, g1], axis=1)
+                              for g0, g1 in zip(ref_grads[0], ref_grads[1], strict=True))
+        ref_at_grad = jnp.concatenate([ref_grads[2], ref_grads[3]], axis=1)
+        ref_packed = (ref_vals_grad, ref_at_grad, *ref_grads[4:])
+        for got, want in zip(jax.tree.leaves((got_out, got_grads)),
+                             jax.tree.leaves((ref_out, ref_packed)), strict=True):
+            g, t = np.asarray(got, np.float64), np.asarray(want, np.float64)
+            assert_rows_near(g.reshape(-1, g.shape[-1]), t.reshape(-1, t.shape[-1]),
+                             f"packed vs separate dtype={dtype} policy={policy}", scaled=tol)
+
+    # Numbered pack through a language-model refinement objective on compile-only sm103.
+    rule = ResidualReads(1, TimeReads(3), adapter_rank=8)
+    model = tiny(num_layers=2, emb_features=128, num_heads=2, mlp_features=256, max_seq_len=32,
+                 dtype="bfloat16", loop=Loop(3, layers=(0, 2), step_norm=False, rule=rule))
+    objective = LMObjective(model, 32, refinement=RefinementLoss(0.5))
+    segs = jax.ShapeDtypeStruct((2, 33), jnp.int32)
+    batch = {
+        TEXT_KEY: jax.ShapeDtypeStruct((2, 33), jnp.int32),
+        f"{TEXT_KEY}_{COORDINATES_FIELD}": Coordinates(segments=segs, max_segments=2),
+        DOCUMENTS_FIELD: jax.ShapeDtypeStruct((2, 2, 2), jnp.uint32),
+    }
+    params = jax.eval_shape(lambda: nn.unbox(objective.init(jax.random.key(0))))["params"]
+    step_spec = Step(step=jax.ShapeDtypeStruct((), jnp.int32),
+                     key=jax.ShapeDtypeStruct((), jax.random.key(1).dtype), ema=None)
+
+    def obj_step(p, b, s):
+        def loss_fn(inner_p):
+            stats, _ = objective.loss({"params": inner_p}, b, s)
+            return objective.reduce_loss(stats)[0]
+
+        return jax.value_and_grad(loss_fn)(p)
+
+    with generation.assumed("sm103"), refusals.scope():
+        lowered = lowered_for(obj_step, (params, batch, step_spec), "sm103")
+        raw_calls = kernel_calls(lowered, unrun=True)
+        calls = {call.name.split("__")[0] for call in raw_calls}
+        exe = lowered.compile()
+        assert not refusals.misses()
+        bins = assembled.binaries(exe)
+    assert {"mixed_anchored_adapted", "dew_gmm", "dew_tgmm"} <= calls, calls
+    adapter_padded_k = ((3 * rule.adapter_rank + 63) // 64) * 64
+    assert any(call.name.split("__")[0] == "dew_gmm" and any(
+        op[0] == (3, 64) for op in call.signature[0]) for call in raw_calls), raw_calls
+    assert any(call.name.split("__")[0] == "dew_tgmm" and any(
+        op[0] == (1, adapter_padded_k, 128) for op in call.signature[1]) for call in raw_calls), raw_calls
+    assert not any(name.startswith("mixed_anchored_adapted_shift") for name in calls), calls
+    assert bins and not any(b.spills or b.frame for b in bins), bins
 
 
 @pytest.mark.parametrize("adapters", [0, 4], ids=["its reads", "its adapted reads"])

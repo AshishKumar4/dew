@@ -1864,11 +1864,11 @@ def narrowed_epilogue(plan: NarrowedRead, sides: Sequence, *, saved: bool, retur
     from dew.nn.kernels.templates.axes import RUNS
     from dew.nn.kernels.templates.gemm import wide
     from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.precision import at_least_fp32
 
     final, count = plan.final, len(plan.sides)
     sum_dtype = forms.aval(plan.total.outvars[0]).dtype
-    wide_dtype = (jnp.promote_types(sum_dtype, jnp.float32) if jnp.issubdtype(sum_dtype, jnp.floating)
-                  else sum_dtype)
+    wide_dtype = at_least_fp32(sum_dtype) if jnp.issubdtype(sum_dtype, jnp.floating) else sum_dtype
 
     def combine(*tiles):
         parts, rows = tiles[:plan.ways], tiles[plan.ways:]

@@ -45,7 +45,7 @@ def _local_contraction(lhs, lhs_axis: int, rhs, rhs_axis: int) -> bool:
     for operand, axis in ((lhs, lhs_axis), (rhs, rhs_axis)):
         meshes.append(jax.typeof(operand).sharding.mesh)
         placed = explicit_spec(operand)
-        if placed is not None and axis < len(placed.spec) and placed.spec[axis] is not None:
+        if placed is not None and axis < len(placed.spec) and placed.spec.partitions[axis] is not None:
             return False
     return not any(mesh.shape[axis] > 1 for mesh in meshes for axis in mesh.auto_axes)
 
@@ -60,13 +60,13 @@ def _local_extent(operand, contracted: int) -> int:
     for axis, size in enumerate(operand.shape):
         if axis == contracted:
             continue
-        entry = None if placed is None or axis >= len(placed.spec) else placed.spec[axis]
+        entry = None if placed is None or axis >= len(placed.spec) else placed.spec.partitions[axis]
         names = () if entry is None else (entry,) if isinstance(entry, str) else tuple(entry)
         extent *= size // math.prod(mesh.shape[name] for name in names)
     return extent
 
 
-def direct_dtype(lhs, lhs_axis: int, rhs, rhs_axis: int, out_dtype, precision: PrecisionLike, wide):
+def direct_dtype(lhs, lhs_axis: int, rhs, rhs_axis: int, out_dtype, precision: jax.lax.PrecisionLike, wide):
     """Output dtype for a primal-only CUDA dense XLA dot (`xla_mainloop`, `_gemm_t`, row 12898): bfloat16
     directly, XLA's own dense bf16 dot (Dense's, the reference's arithmetic), where both operands
     and the output are bfloat16, neither the call nor `jax_default_matmul_precision` asks for an explicit dot

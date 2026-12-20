@@ -32,6 +32,8 @@ from .sharding import (
     manual_map,
     placed_on_mesh,
     rows_taken,
+    spec_partitions,
+    typed_mesh,
     whole_spec,
 )
 
@@ -58,19 +60,20 @@ def _table_rows(table: jax.Array, ids: jax.Array, dtype: Dtype) -> jax.Array:
     axis splitting the ids, the rows are placed as the ids are (`rows_taken`);
     where the rows outweigh twice a device's shard of the vocabulary, each
     device takes them from its own shard (`_taken_apart`)."""
-    rows = math.prod(ids.shape) * table.shape[-1] * jnp.dtype(dtype).itemsize
-    vocabulary = _vocabulary_apart(rows, ids, table)
-    if vocabulary is None:
-        return rows_taken(table, ids).astype(dtype)
-    return _taken_apart(table, ids, jnp.dtype(dtype), vocabulary)
+    with typed_mesh(table), typed_mesh(ids):
+        rows = math.prod(ids.shape) * table.shape[-1] * jnp.dtype(dtype).itemsize
+        vocabulary = _vocabulary_apart(rows, ids, table)
+        if vocabulary is None:
+            return rows_taken(table, ids).astype(dtype)
+        return _taken_apart(table, ids, jnp.dtype(dtype), vocabulary)
 
 
 def _table_axes(table: jax.Array) -> tuple[tuple[str, ...], jax.sharding.PartitionSpec]:
     """`table`'s vocabulary axes on dimension 0 and payload placement on dimensions 1.., taking Explicit
     axes strictly from `table`'s typed placement and Auto axes against remaining per-dimension capacity."""
     names = ("vocab", "embed", *(None,) * max(0, table.ndim - 2))[:table.ndim]
-    spec = placed_on_mesh(table, names)
-    return mesh_axes(spec[0]), jax.sharding.PartitionSpec(*spec[1:])
+    parts = spec_partitions(placed_on_mesh(table, names), table.ndim)
+    return mesh_axes(parts[0]), jax.sharding.PartitionSpec(*parts[1:])
 
 
 def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
@@ -113,8 +116,10 @@ def _taken_apart(table: jax.Array, ids: jax.Array, dtype: jnp.dtype,
             return jax.lax.psum_scatter(rows, vocabulary, scatter_dimension=0, tiled=True)
         return jax.lax.psum(rows, vocabulary)
 
-    rows = jax.sharding.PartitionSpec((*first, *vocabulary) if scattered else placed[0], *placed[1:], *tail)
-    table_spec = jax.sharding.PartitionSpec(vocabulary, *tail)
+    placed_parts, tail_parts = spec_partitions(placed), spec_partitions(tail)
+    rows = jax.sharding.PartitionSpec((*first, *vocabulary) if scattered else placed_parts[0],
+                                      *placed_parts[1:], *tail_parts)
+    table_spec = jax.sharding.PartitionSpec(vocabulary, *tail_parts)
     return manual_map(local, in_specs=(table_spec, placed), out_specs=rows)(table, ids)
 
 
@@ -194,20 +199,21 @@ def _table_rows_backward(saved: tuple[jax.Array, jax.Array], operands: tuple, co
     untouched = jax.custom_derivatives.zero_from_primal(ids)
     if 0 not in live:
         return tuple(untouched for _ in live)
-    # The gradient adds each token's cotangent to its row, its rows gathered first as their bytes and the
-    # table's decide (`_gathering`).
-    gathered = _gathering(cotangent, ids, table)
-    if gathered is not None:
-        cotangent, ids = gathered(cotangent), gathered(ids)
-    rows = cotangent.astype(table.dtype)
-    placed = explicit_spec(ids) or explicit_spec(table)
-    if placed is None:
-        gradient = jnp.zeros_like(table).at[ids].add(rows)
-    else:
-        # Each device scatters its own rows and the sums are added across the axis, the gradient placed as
-        # the table is (a vocabulary an Explicit axis splits, row 17804).
-        summed = jax.sharding.NamedSharding(placed.mesh, jax.typeof(table).sharding.spec)
-        gradient = jnp.zeros_like(table).at[ids].add(rows, out_sharding=summed)
+    with typed_mesh(table), typed_mesh(ids):
+        # The gradient adds each token's cotangent to its row, its rows gathered first as their bytes and the
+        # table's decide (`_gathering`).
+        gathered = _gathering(cotangent, ids, table)
+        if gathered is not None:
+            cotangent, ids = gathered(cotangent), gathered(ids)
+        rows = cotangent.astype(table.dtype)
+        placed = explicit_spec(ids) or explicit_spec(table)
+        if placed is None:
+            gradient = jnp.zeros_like(table).at[ids].add(rows)
+        else:
+            # Each device scatters its own rows and the sums are added across the axis, the gradient placed as
+            # the table is (a vocabulary an Explicit axis splits, row 17804).
+            summed = jax.sharding.NamedSharding(placed.mesh, jax.typeof(table).sharding.spec)
+            gradient = jnp.zeros_like(table).at[ids].add(rows, out_sharding=summed)
     return tuple(gradient if index == 0 else untouched for index in live)
 
 

@@ -179,7 +179,7 @@ def _placed(value: jax.Array, sharding: jax.sharding.NamedSharding, anchor=None)
             return jax.device_put(value, jax.sharding.NamedSharding(mesh, sharding.spec))
         with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
             return jax.sharding.reshard(value, sharding.spec)
-    if held.mesh.explicit_axes and any(entry is not None for entry in held.spec):
+    if held.mesh.explicit_axes and any(entry is not None for entry in held.spec.partitions):
         with jax.sharding.use_abstract_mesh(held.mesh.abstract_mesh):
             return jax.sharding.reshard(value, jax.sharding.PartitionSpec())
     return value

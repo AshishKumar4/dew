@@ -410,6 +410,202 @@ def test_a_mapped_pullback_returning_its_flat_result_beside_its_view_stores_both
     assert epilogues == {sequence}, launches
     for got, expected in zip(jax.tree.leaves(hooked), jax.tree.leaves(written), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    if explicit_replicated:
+        _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32)
+
+
+def _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32) -> None:
+    """`algebra.hooked` and `sharding` handle Explicit `PartitionSpec`s carrying non-empty `unreduced` or
+    `reduced` axes without raising on `*spec` unpacking (row 17929): semantically local pre-reduction casts
+    on `unreduced` outputs hook while keeping post-reduction ops outside the reduction, `reduced` outputs
+    and their `reduced` side operands fuse cleanly, and `sharding` helpers preserve `unreduced`, `reduced`,
+    and `unreduced_kind`."""
+    import dew
+    from dew.nn import sharding
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    P = jax.sharding.PartitionSpec
+    keys = jax.random.split(jax.random.key(17929), 4)
+    rows, depth, width = 128, 128, 192
+    x = jax.device_put(jax.random.normal(keys[0], (rows, depth), bf16),
+                       jax.sharding.NamedSharding(mesh, P("data", None)))
+    w = jax.device_put((jax.random.normal(keys[1], (depth, width)) / depth ** 0.5).astype(bf16),
+                       jax.sharding.NamedSharding(mesh, P()))
+    dy = jax.device_put(jax.random.normal(keys[2], (rows, width), bf16),
+                        jax.sharding.NamedSharding(mesh, P("data", None)))
+    bias_raw = jax.random.normal(keys[3], (depth, width), f32)
+    bias_rep = jax.device_put(bias_raw, jax.sharding.NamedSharding(mesh, P()))
+    bias_red = jax.device_put(bias_raw, jax.sharding.NamedSharding(mesh, P(None, None, reduced={"data"})))
+
+    def dw_pull(x_s, w_s, dy_s):
+        _, pull = jax.vjp(lambda weight: gemm.gemm(x_s, weight, out_dtype=bf16, interpret_on_cpu=True), w_s)
+        return pull(dy_s)[0]
+
+    unreduced_dw = jax.shard_map(dw_pull, in_specs=(P("data", None), P(), P("data", None)),
+                                 out_specs=P(None, None, unreduced={"data"}), axis_names={"data"},
+                                 check_vma=False)
+    reduced_dw = jax.shard_map(dw_pull, in_specs=(P(), P(), P()),
+                               out_specs=P(None, None, reduced={"data"}), axis_names={"data"},
+                               check_vma=False)
+    reduce_dw = jax.shard_map(
+        lambda a: jax.lax.psum(a, "data"),
+        in_specs=P(None, None, unreduced={"data"}),
+        out_specs=P(),
+        axis_names={"data"},
+        check_vma=False,
+    )
+
+    def unreduced_step(x_a, w_a, dy_a, bias_a):
+        dw = unreduced_dw(x_a, w_a, dy_a)
+        # Pre-psum bf16->f32 cast stays local to each shard and hooks onto the unreduced output;
+        # the post-psum bias add must stay strictly after the reduction (never added once per shard).
+        return reduce_dw(dw.astype(f32)) + bias_a
+
+    def reduced_step(x_a, w_a, dy_a, bias_a):
+        return (reduced_dw(x_a, w_a, dy_a).astype(f32) + bias_a).astype(bf16)
+
+    x_rep = jax.device_put(np.asarray(x), jax.sharding.NamedSharding(mesh, P()))
+    dy_rep = jax.device_put(np.asarray(dy), jax.sharding.NamedSharding(mesh, P()))
+    chosen = generation.chosen(grouped_matmul="mosaic")
+    with generation.assumed("sm90", interpreted=True), chosen, jax.set_mesh(mesh):
+        ref_unred = jax.jit(unreduced_step)(x, w, dy, bias_rep)
+        with tuning.seen() as unred_launches:
+            got_unred = dew.jit(unreduced_step)(x, w, dy, bias_rep)
+        unred_hooked = [each for each in unred_launches if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                        and each.arguments.arguments["hooks"].epilogue is not None]
+        assert unred_hooked and all(
+            jnp.dtype(each.arguments.arguments["out_dtype"]) == jnp.dtype(f32)
+            and not each.arguments.arguments.get("epilogue_operands")
+            for each in unred_hooked), unred_launches
+        np.testing.assert_array_equal(np.asarray(got_unred), np.asarray(ref_unred))
+
+        ref_red = jax.jit(reduced_step)(x_rep, w, dy_rep, bias_red)
+        with tuning.seen() as red_launches:
+            got_red = dew.jit(reduced_step)(x_rep, w, dy_rep, bias_red)
+        red_hooked = [each for each in red_launches if isinstance(each.op, grouped_matmul.MosaicTgmm)
+                      and each.arguments.arguments["hooks"].epilogue is not None]
+        assert red_hooked and any(
+            len(each.arguments.arguments.get("epilogue_operands", ())) == 1
+            for each in red_hooked), red_launches
+        np.testing.assert_array_equal(np.asarray(got_red), np.asarray(ref_red))
+
+    assert sharding.spec_partitions(P("seq", unreduced={"data"}), 3) == ("seq", None, None)
+    assert sharding.spec_partitions(P(None, "seq", reduced={"data"}), 2) == (None, "seq")
+    _check_sharding_reduction_metadata_preserved(f32)
+
+
+def _check_sharding_reduction_metadata_preserved(f32) -> None:
+    """`leading_row`, `whole_along`, `on_shards`, and `gathered_over` preserve `reduced`, `unreduced`, and
+    `unreduced_kind` on unrelated axes when updating Explicit `PartitionSpec` partitions (row 17929)."""
+    from dew.nn import sharding
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    P = jax.sharding.PartitionSpec
+    ax = jax.sharding.AxisType.Explicit
+    uk_max = jax.sharding.UnreducedKind.max
+    mesh2x2 = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 4)).reshape(2, 2), ("seq", "data"),
+                                axis_types=(ax, ax))
+    mesh3 = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 8)).reshape(2, 2, 2),
+                              ("fsdp", "seq", "data"), axis_types=(ax, ax, ax))
+    with jax.set_mesh(mesh2x2):
+        max_spec = P("seq", None, unreduced={"data"}, unreduced_kind=uk_max)
+        stacked_spec = P(None, "seq", None, unreduced={"data"}, unreduced_kind=uk_max)
+        a_max = jax.ShapeDtypeStruct((4, 8), f32, sharding=jax.sharding.NamedSharding(mesh2x2, max_spec))
+        a_stacked = jax.ShapeDtypeStruct((2, 4, 8), f32,
+                                         sharding=jax.sharding.NamedSharding(mesh2x2, stacked_spec))
+        lead_out = jax.eval_shape(lambda v: sharding.leading_row(v, (0,)), a_stacked)
+        assert lead_out.sharding.spec == max_spec, lead_out
+        whole_out = jax.eval_shape(lambda v: sharding.whole_along(v, 0), a_max)
+        assert whole_out.sharding.spec == P(None, None, unreduced={"data"}, unreduced_kind=uk_max), whole_out
+        shards_out = jax.eval_shape(lambda v: sharding.on_shards(lambda s: s, max_spec, (v,)), a_max)
+        assert shards_out.sharding.spec == max_spec, shards_out
+    with jax.set_mesh(mesh3):
+        w_spec = P(("fsdp", "seq"), None, unreduced={"data"}, unreduced_kind=uk_max)
+        w_arr = jax.ShapeDtypeStruct((8, 8), f32, sharding=jax.sharding.NamedSharding(mesh3, w_spec))
+        gath_out = jax.eval_shape(lambda v: sharding.gathered_over(v, w_spec, "fsdp"), w_arr)
+        assert gath_out.sharding.spec == P("seq", None, reduced={"fsdp"}, unreduced={"data"},
+                                           unreduced_kind=uk_max), gath_out
+    _check_reduced_spec_consumers(f32, mesh2x2, uk_max)
+
+
+def _check_reduced_spec_consumers(f32, mesh2x2, uk_max) -> None:
+    """Algebra, attention, recurrence, and Mamba spec readers handle `PartitionSpec` with non-empty
+    `reduced`/`unreduced` via `spec_partitions`/`with_partitions` without crashing or dropping reduction
+    metadata on unrelated axes (row 17983)."""
+    from dew.algebra import fusion, leaves
+    from dew.nn import attention_masks, scatter
+    from dew.nn.kernels import recurrence_chunk, recurrence_inner
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.mixers import mamba
+
+    P = jax.sharding.PartitionSpec
+    NS = jax.sharding.NamedSharding
+    auto, exp = jax.sharding.AxisType.Auto, jax.sharding.AxisType.Explicit
+    mixed_mesh = jax.sharding.Mesh(np.asarray(compile_only_gpus("sm90", 8)).reshape(2, 2, 2),
+                                   ("auto_ax", "seq", "data"), axis_types=(auto, exp, exp))
+    with jax.set_mesh(mixed_mesh):
+        # 1. algebra/leaves._stated_spec preserves reduced metadata and refuses unreduced specs cleanly on
+        # both operand types and Auto sharding_constraint producers.
+        red2 = P("seq", None, reduced={"data"})
+        a_red2 = jax.ShapeDtypeStruct((4, 8), f32, sharding=NS(mixed_mesh, red2))
+        closed_red = jax.make_jaxpr(lambda v: v)(a_red2)
+        assert leaves._stated_spec(
+            fusion.Index(closed_red.jaxpr), closed_red.jaxpr.invars[0], mixed_mesh
+        ) == P("seq", reduced={"data"})
+        unred2 = P("seq", None, unreduced={"data"}, unreduced_kind=uk_max)
+        a_unred2 = jax.ShapeDtypeStruct((4, 8), f32, sharding=NS(mixed_mesh, unred2))
+        closed_unred = jax.make_jaxpr(lambda v: v)(a_unred2)
+        assert leaves._stated_spec(
+            fusion.Index(closed_unred.jaxpr), closed_unred.jaxpr.invars[0], mixed_mesh) is None
+        a_red_auto = jax.ShapeDtypeStruct(
+            (4, 8), f32, sharding=NS(mixed_mesh, P(None, None, reduced={"data"})))
+        closed_c = jax.make_jaxpr(
+            lambda v: jax.lax.with_sharding_constraint(v, NS(mixed_mesh, P("auto_ax", None)))
+        )(a_red_auto)
+        assert leaves._stated_spec(
+            fusion.Index(closed_c.jaxpr), closed_c.jaxpr.outvars[0], mixed_mesh
+        ) == P("auto_ax", reduced={"data"})
+
+    with jax.set_mesh(mesh2x2):
+        # 2. attention_masks.whole_beside gathers query's sequence split while preserving reduced metadata.
+        q_spec = P(None, "seq", None, None, reduced={"data"})
+        q_arr = jax.ShapeDtypeStruct((2, 4, 2, 4), f32, sharding=NS(mesh2x2, q_spec))
+        k_arr = jax.ShapeDtypeStruct((2, 4, 2, 4), f32, sharding=NS(mesh2x2, q_spec))
+        whole_k = jax.eval_shape(lambda q, k: attention_masks.whole_beside(q, k), q_arr, k_arr)
+        assert whole_k.sharding.spec == P(None, None, None, None, reduced={"data"}), whole_k
+
+        # 3. recurrence_chunk._mapped_alike and _rows_local preserve reduced metadata without spec indexing.
+        rec_spec = P("seq", None, None, None, reduced={"data"})
+        rec_arr = jax.ShapeDtypeStruct((2, 2, 2, 4), f32, sharding=NS(mesh2x2, rec_spec))
+        rep_arr = jax.ShapeDtypeStruct((2, 2, 2, 4), f32, sharding=NS(mesh2x2, P()))
+        mapped_red, mapped_rep = jax.eval_shape(
+            lambda a, b: recurrence_chunk._mapped_alike((a, b)), rec_arr, rep_arr)
+        assert mapped_red.sharding.spec == rec_spec, mapped_red
+        assert mapped_rep.sharding.spec == P("seq", None, None, None), mapped_rep
+        row_out = jax.eval_shape(
+            lambda a: recurrence_chunk._rows_local(lambda x, y: x, a)(a, a), rec_arr)
+        assert row_out.sharding.spec == rec_spec, row_out
+
+        # 4. recurrence_inner.placed_alike preserves reduced metadata on operands.
+        aff_arr = jax.ShapeDtypeStruct((2, 1, 4), f32, sharding=NS(mesh2x2, P()))
+        (aff_out,), (op_red, op_rep) = jax.eval_shape(
+            lambda af, a, b: recurrence_inner.placed_alike((af,), a, b), aff_arr, rec_arr, rep_arr)
+        assert aff_out.sharding.spec == P(None, None, None), aff_out
+        assert op_red.sharding.spec == rec_spec and op_rep.sharding.spec == P("seq", None, None, None)
+
+        # 5. mamba._readout aligns C's spread with reduced states without raw spec unpacking.
+        c_spec = P("seq", None, None, reduced={"data"})
+        st_arr = jax.ShapeDtypeStruct((2, 4, 4, 2), f32, sharding=NS(mesh2x2, rec_spec))
+        c_arr = jax.ShapeDtypeStruct((2, 4, 2), f32, sharding=NS(mesh2x2, c_spec))
+        read_out = jax.eval_shape(lambda st, c: mamba._readout(4, st, c), st_arr, c_arr)
+        assert read_out.sharding.spec == P("seq", None, None), read_out
+
+        # 6. scatter.token_placed preserves reduced metadata on values.
+        like3 = jax.ShapeDtypeStruct((2, 4, 4), f32, sharding=NS(mesh2x2, P("seq", None, None)))
+        val3 = jax.ShapeDtypeStruct(
+            (2, 4, 4), f32, sharding=NS(mesh2x2, P(None, None, None, reduced={"data"})))
+        placed3 = jax.eval_shape(lambda v, like: scatter.token_placed(v, like), val3, like3)
+        assert placed3.sharding.spec == P("seq", None, None, reduced={"data"}), placed3
 
 
 def test_a_square_products_consumer_of_both_its_gradients_stays_outside_its_input_gradients_hook():
@@ -813,3 +1009,160 @@ def test_partially_frozen_side_by_side_live_cohorts_and_xla_metadata_consumers()
         lambda op: op.name if frontend_attributes(op).get("no_contract") == "1" else None,
     )
     assert "stablehlo.convert" in marked_ops, marked_ops
+
+
+def _interpolated(acc, tables, weights, shares, *values):
+    """An epilogue reading packed tables held whole (`axes.WHOLE_AXIS`): each source's table each row's
+    interpolation of its knots' (`tables[knot * sources + source]`, a value a column, weighed by
+    `weights[knot]`, a value a row), times its share (`shares[source]`) of its value tile, added to the
+    product: an adapted read's bias term (row 17943), each held side the tuple of its entries."""
+    sources = len(values)
+    out = acc
+    for source, value in enumerate(values):
+        mixed = sum(weight[:, None] * tables[knot * sources + source][None, :]
+                    for knot, weight in enumerate(weights))
+        out = out + shares[source][:, None] * (1.0 + mixed) * value
+    return out
+
+
+def _entries_joined(acc, tables, more):
+    """A hook reading two whole sides' entries as one tuple (`tables + more`), each entry weighted by its
+    place in it: their entries handed as arrays, their sum raises."""
+    return acc + sum((place + 1) * entry for place, entry in enumerate(tables + more))
+
+
+def _interpolation_drawn(seed: int, *, depth: int = 64, scaled: bool = False) -> tuple:
+    """An interpolation's operands (`_interpolated`'s), small integers: 256 rows of `depth` into 256
+    columns, its packed tables of three knots of two sources, each row's knot weights and sources' shares (a
+    row's scale `[rows, 1]` beside them where `scaled`, `_scaled_interpolated`'s), its sources' values, and a
+    cotangent of its output."""
+    rows, width, knots, sources = 256, 256, 3, 2
+    draw = np.random.default_rng(seed)
+
+    def drawn(low, high, shape):
+        return jnp.asarray(draw.integers(low, high, shape), jnp.float32)
+
+    x = drawn(-2, 3, (rows, depth)).astype(jnp.bfloat16)
+    w = drawn(-2, 3, (depth, width)).astype(jnp.bfloat16)
+    sides = (drawn(-2, 3, (knots * sources, width)), drawn(0, 3, (knots, rows)),
+             drawn(-2, 3, (sources, rows)), *((drawn(1, 3, (rows, 1)),) if scaled else ()),
+             *(drawn(-3, 4, (rows, width)) for _ in range(sources)))
+    return x, w, sides, drawn(-2, 3, (rows, width))
+
+
+def _interpolation_plain(x, w, fn):
+    """The plain program of `fn` (`_interpolated`'s or `_scaled_interpolated`'s) on `x @ w`, its packed
+    sides' entries as tuples."""
+    def plain(tables, weights, shares, *rest):
+        acc = jnp.dot(x.astype(jnp.float32), w.astype(jnp.float32))
+        return fn(acc, tuple(tables), tuple(weights), tuple(shares), *rest)
+
+    return plain
+
+
+def _interpolation_pulled(fn, sides: tuple, cotangent) -> tuple:
+    """`fn`'s output at `sides` and its pullback of `cotangent`."""
+    out, pull = jax.vjp(fn, *sides)
+    return out, pull(cotangent)
+
+
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
+def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate_as_their_slices(
+        generation_name):
+    """A product's epilogue reading an interpolation's packed tables (`[knots * sources, columns]` on
+    `('whole', 'columns')`) and each row's knot weights and sources' shares (`[knots, rows]`,
+    `[sources, rows]` on `('whole', 'rows')`), each staged whole beside its tile (`axes.WHOLE_AXIS`) and
+    taken entry by entry (`axes.entries`) by a hook declaring each row and column its own: its launch,
+    interpreted on the GPU named (a B200's tile read out in two chunks, its tables in two stagings,
+    `Tiles.side_slots`), stores exactly the plain program's output of these small integers, and its
+    gradients of the tables, weights, shares and values are the plain program's, each entry's cotangent its
+    slice's."""
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    x, w, sides, cotangent = _interpolation_drawn(17972)
+    pinned = {} if generation_name != "sm100" else {
+        grouped_matmul.MosaicGmm: tiling.Tiles(128, 128, 64, 2, 1, family="tcgen05", side_slots=2)}
+
+    def dew(tables, weights, shares, *values):
+        hook = Hook(ColumnLocal(_interpolated, rows_local=True), (
+            Side(tables, ("whole", "columns")), Side(weights, ("whole", "rows")),
+            Side(shares, ("whole", "rows")), *(Side(value, ("rows", "columns")) for value in values)))
+        with generation.chosen(grouped_matmul="mosaic"), tuning.pinned(pinned):
+            return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with generation.assumed(generation_name), tuning.seen() as launches:
+        got = _interpolation_pulled(dew, sides, cotangent)
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm) for each in launches), launches
+    want = _interpolation_pulled(_interpolation_plain(x, w, _interpolated), sides, cotangent)
+    for found, expected in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+    with pytest.raises(ValueError):
+        gemm.gemm(x, w, None, epilogue=Hook(_interpolated, (Side(sides[1].T, ("rows", "whole")),)),
+                  out_dtype=jnp.float32)
+
+
+def _scaled_interpolated(acc, tables, weights, shares, scale, *values):
+    """`_interpolated` scaled by a row's value of an ordinary side of a dimension of one (`[rows, 1]`)."""
+    return _interpolated(acc, tables, weights, shares, *values) * scale
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("case", ["its tables split on a mesh axis", "no depth",
+                                  "beside a side of a dimension of one"])
+def test_whole_sides_reach_every_route_as_their_entries(case):
+    """The interpolation of `_interpolated` (row 17972's review): its packed tables placed split on an
+    Explicit axis along their whole axis, its entries taken off one gather of it on XLA's program and its
+    derivatives (`sharding.whole_along`, where indexing the split axis raised); a call of no depth, its hook
+    on zero accumulators joining two whole sides' entries into one tuple (`_entries_joined`), handed them as
+    every route hands them (`axes.entries`), where a launch's outputs of no depth handed the arrays; or a
+    declared hook beside an ordinary side of a dimension of one (`[rows, 1]` on `('rows', None)`), bound as
+    declared on a B200's launch, interpreted, that dimension given back as one (`locality._ones_restored`),
+    where its broadcast refused the whole side. Each exactly the plain program's, its gradients too."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.templates.gemm import mosaic_gpu, tiling
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    scaled = case == "beside a side of a dimension of one"
+    x, w, sides, cotangent = _interpolation_drawn(17973, depth=0 if case == "no depth" else 64, scaled=scaled)
+    fn = _scaled_interpolated if scaled else _interpolated
+    axes_of = (("whole", "columns"), ("whole", "rows"), ("whole", "rows"),
+               *((("rows", None),) if scaled else ()), ("rows", "columns"), ("rows", "columns"))
+
+    def dew(*operands, fn=fn, axes_of=axes_of):
+        hook = Hook(ColumnLocal(fn, rows_local=True), tuple(map(Side, operands, axes_of)))
+        return gemm.gemm(x, w, None, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    want = _interpolation_pulled(_interpolation_plain(x, w, fn), sides, cotangent)
+    if case == "its tables split on a mesh axis":
+        mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
+        with jax.set_mesh(mesh), generation.assumed("sm100"), generation.chosen(grouped_matmul="xla"):
+            split = jax.device_put(sides[0], NamedSharding(mesh, PartitionSpec("fsdp", None)))
+            got = _interpolation_pulled(jax.jit(dew), (split, *sides[1:]), cotangent)
+    elif case == "no depth":
+        # XLA's program (a call of no depth launches no tile, `grouped_matmul`'s `extents`), and a launch's
+        # own outputs of no depth (`mosaic_gpu._no_depth_outputs`): its hook's on zero accumulators, the
+        # tables' six entries and the shares' two (their rows as many as the columns) joined.
+        joined, joined_axes = (sides[0], sides[2]), (("whole", "columns"), ("whole", "columns"))
+        joined_dew = functools.partial(dew, fn=_entries_joined, axes_of=joined_axes)
+
+        def joined_plain(tables, more):
+            zeros = jnp.zeros((x.shape[0], w.shape[1]), jnp.float32)
+            return _entries_joined(zeros, tuple(tables), tuple(more))
+
+        want = _interpolation_pulled(joined_plain, joined, cotangent)
+        with generation.assumed("sm100"):
+            got = _interpolation_pulled(joined_dew, joined, cotangent)
+            launched = mosaic_gpu.gmm(
+                x, w[None], jnp.asarray([x.shape[0]], jnp.int32), tiles=tiling.Tiles(128, 128, 64, 2, 1,
+                                                                                    family="tcgen05"),
+                transpose_rhs=False, out_dtype=jnp.float32, multiprocessors=148, dense=True, interpret=True,
+                epilogue=_entries_joined, epilogue_operands=joined, epilogue_axes=joined_axes)
+        np.testing.assert_array_equal(np.asarray(launched), np.asarray(want[0]))
+    else:
+        with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+            got = _interpolation_pulled(dew, sides, cotangent)
+    for found, expected in zip(jax.tree.leaves(got), jax.tree.leaves(want), strict=True):
+        np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))

@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.kernels.templates import axes as side_axes_of
-from dew.nn.kernels.templates.axes import GROUPS, RUNS
+from dew.nn.kernels.templates.axes import GROUPS, RUNS, WHOLE_AXIS
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 LAUNCH_AXES = {'prologue': ('rows', 'depth'), 'epilogue': ('rows', 'columns')}
@@ -31,7 +31,11 @@ def split(sides: tuple[Side, ...], hook: str,
     """A hook's side operands' arrays and their axes (`hooks.Side`), each checked: one axis per dimension,
     each a launch axis the hook's operands follow, `groups` beside no rows (one value a group of the call's,
     a dense product's one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch
-    axis; an epilogue's `runs` its runs' axis between its rows and its columns (`axes.RUNS`)."""
+    axis; an epilogue's `runs` its runs' axis between its rows and its columns (`axes.RUNS`); an epilogue's
+    `whole` its leading axis held whole before its launch axes, its hook taking it entry by entry
+    (`axes.WHOLE_AXIS`, a hook declaring each row and column its own, `ColumnLocal(rows_local=True)`),
+    beside no groups, runs or dimension of one: each entry a launch's side tile laid whole after the last,
+    as its copy stages it."""
     groups = 1 if group_sizes is None else group_sizes.shape[0]
     arrays, axes_of = [], []
     for side in sides:
@@ -39,7 +43,12 @@ def split(sides: tuple[Side, ...], hook: str,
         if RUNS in axes and (hook != 'epilogue' or axes != ('rows', RUNS, 'columns')):
             raise ValueError(f"a side operand's runs lie between an epilogue's rows and columns "
                              f"('rows', {RUNS!r}, 'columns'), not {hook} axes {axes}")
-        named = [axis for axis in axes if axis not in (None, GROUPS, RUNS)]
+        if WHOLE_AXIS in axes and (hook != 'epilogue' or axes[0] != WHOLE_AXIS
+                                   or axes.count(WHOLE_AXIS) != 1
+                                   or any(axis in (None, GROUPS, RUNS) for axis in axes)):
+            raise ValueError(f"a side operand's axis held whole ({WHOLE_AXIS!r}) is an epilogue's leading "
+                             f"one, beside no groups, runs or dimension of one, not {hook} axes {axes}")
+        named = [axis for axis in axes if axis not in (None, GROUPS, RUNS, WHOLE_AXIS)]
         if (len(axes) != array.ndim or not named or any(axis not in LAUNCH_AXES[hook] for axis in named)
                 or any(extent != 1 for axis, extent in zip(axes, array.shape, strict=True) if axis is None)):
             raise ValueError(f"a {hook} side operand of shape {array.shape} does not take axes {axes}: one "
@@ -56,16 +65,19 @@ def split(sides: tuple[Side, ...], hook: str,
 
 def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tuple:
     """The side operands as XLA's program reads them: a `groups` axis as `rows` rows, each its group's
-    value (`axes.at_rows`), a `runs` axis as each run's slice in their order (`axes.RUNS`), every other
-    operand as it is."""
+    value (`axes.at_rows`), a `runs` axis as each run's slice in their order (`axes.RUNS`), a `whole` axis
+    as the tuple of its entries its hook takes (`axes.entries`), every other operand as it is: what the
+    hook's derivatives differentiate too, each entry's cotangent its slice's."""
     read = []
     for array, axes in zip(arrays, axes_of, strict=True):
         if RUNS in axes:
             at = axes.index(RUNS)
             read.extend(jax.lax.index_in_dim(array, run, at, keepdims=False)
                         for run in range(array.shape[at]))
+        elif GROUPS in axes:
+            read.append(side_axes_of.at_rows(array, axes, group_sizes, rows))
         else:
-            read.append(side_axes_of.at_rows(array, axes, group_sizes, rows) if GROUPS in axes else array)
+            read.append(side_axes_of.entries(array, axes))
     return tuple(read)
 
 
@@ -74,9 +86,14 @@ def launchable(arrays: tuple, axes_of: tuple) -> tuple[tuple, tuple, tuple]:
     positions of them, which the launch gives the hook back (`Hooks`); a `runs` side its runs flattened
     (`[rows, runs * columns]`, a view), one of the launch's sides a run along the run's own column axis
     (`axes.run_axis`), each reading the one array, as XLA's program reads each run (`rows`); an abstract
-    operand's (`jax.ShapeDtypeStruct`, a pricing's stand-in) its shape so laid."""
+    operand's (`jax.ShapeDtypeStruct`, a pricing's stand-in) its shape so laid; a `whole` axis named with
+    its extent (`axes.whole_axis`), which the launch's readers of its tile's shape take there."""
     expanded = []
     for array, axes in zip(arrays, axes_of, strict=True):
+        if WHOLE_AXIS in axes:
+            at = axes.index(WHOLE_AXIS)
+            expanded.append((array, (*axes[:at], side_axes_of.whole_axis(array.shape[at]), *axes[at + 1:])))
+            continue
         if RUNS not in axes:
             expanded.append((array, axes))
             continue
@@ -98,6 +115,22 @@ def _squeezed(array, where: tuple[int, ...]):
         kept = tuple(extent for at, extent in enumerate(array.shape) if at not in where)
         return jax.ShapeDtypeStruct(kept, array.dtype)
     return jnp.squeeze(array, where)
+
+
+def whole_refusal(axes_of: tuple, family) -> str | None:
+    """Why a launch on `family` reads none of its epilogue's sides on `axes_of` held whole along their
+    leading axis (`axes.whole_axis`): one asynchronous copy stages each with its tile (`ring_family`'s TMA,
+    `mosaic.Family.copy_extent`; none elsewhere: mma.sync's copies go through registers, a TPU's its own),
+    its whole extent at most one copy's. None where it reads none."""
+    for axes in axes_of:
+        extent = side_axes_of.whole_of(axes[0]) if axes else None
+        if extent is None:
+            continue
+        if family.copy_extent is None:
+            return f"{family.name} stages no side held whole by one copy"
+        if extent > family.copy_extent:
+            return f"a side held whole along {extent} entries passes one copy's {family.copy_extent}"
+    return None
 
 
 def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:

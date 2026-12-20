@@ -854,15 +854,16 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import (
         _parts_launched,
-        columns_mapped,
+        cells_mapped,
         part_counts,
         product_dtype,
         transposed_hooks,
     )
 
-    # A mesh splitting its matrices' columns alone (an Explicit tensor axis's: the cotangent and an epilogue's
-    # side of them), each device's columns its own launch over the rows whole (`columns_mapped`).
-    if (mapped := columns_mapped(functools.partial(
+    # A mesh splitting the gradient's rows or columns alone (an Explicit FSDP axis's on the rows' columns, a
+    # tensor axis's on the cotangent's, an epilogue's sides of them), each device's cells its own launch over
+    # the rows whole (`cells_mapped`).
+    if (mapped := cells_mapped(functools.partial(
             _gemm_t, prologue=prologue, prologue_axes=prologue_axes, out_dtype=out_dtype, precision=precision,
             interpret_on_cpu=interpret_on_cpu), lhs, rhs, group_sizes,
             (prologue, prologue_arrays, prologue_axes), gather, epilogue, epilogue_sides, out_dtype=out_dtype,
@@ -2441,8 +2442,9 @@ def _reads_accumulators(vjp: tuple, count: int) -> bool:
 
 
 def _epilogue_vjp(epilogue, count: int, acc: jax.ShapeDtypeStruct, sides: tuple):
-    """The epilogue's VJP as a program of its `count` accumulators (each `acc`), its side operands and its
-    outputs' cotangents, and the cotangents' variables in it."""
+    """The epilogue's VJP as a program of its `count` accumulators (each `acc`), its side operands (a side
+    held whole the tuple of its entries, `axes.entries`: as many variables) and its outputs' cotangents, and
+    the cotangents' variables in it."""
     tupled = functools.partial(_tupled, epilogue)
 
     def pulled(accs, sides, cotangents):
@@ -2451,7 +2453,7 @@ def _epilogue_vjp(epilogue, count: int, acc: jax.ShapeDtypeStruct, sides: tuple)
     accs = (acc,) * count
     outs = jax.eval_shape(tupled, *accs, *sides)
     closed = jax.make_jaxpr(pulled)(accs, sides, outs)
-    return closed, list(closed.jaxpr.invars[count + len(sides):])
+    return closed, list(closed.jaxpr.invars[count + len(jax.tree.leaves(sides)):])
 
 
 def _tupled(hook, *args) -> tuple:

@@ -39,7 +39,7 @@ from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
-from ..sharding import placed_for_map, resharded_as, rows_on_mesh, whole_along
+from ..sharding import placed_for_map, placed_zeros, resharded_as, rows_on_mesh, typed_mesh, whole_along
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -332,14 +332,19 @@ class Stopping:
 def _unread_logits(logit: jax.Array, steps: int) -> jax.Array:
     """Every exit before a loop's last of `steps` unread (`NEVER_EXITS`), `[steps - 1, *logit.shape]`, placed
     as an exit's gate logit `logit` is."""
-    return jnp.broadcast_to(jnp.full_like(logit, NEVER_EXITS), (steps - 1, *logit.shape))
+    placed = explicit_placement(jax.typeof(logit))
+    out = None if placed is None else NamedSharding(
+        placed.mesh, placed.spec.update(partitions=(None, *placed.spec.partitions)))
+    return placed_zeros((steps - 1, *logit.shape), logit.dtype, out, logit) + jnp.asarray(
+        NEVER_EXITS, logit.dtype)
 
 
 def every_token(x: jax.Array, rows: int = 0) -> jax.Array:
     """Every token of `x` real `[B, S]`, its rows and tokens its dimensions `rows` and `rows + 1`, placed as
     `x` places them: a whole mask beside rows an Explicit axis places would meet them in each operation."""
     index = tuple(slice(None) if axis in (rows, rows + 1) else 0 for axis in range(x.ndim))
-    return jnp.ones_like(x[index], bool)
+    sliced = x[index]
+    return ~placed_zeros(sliced.shape, bool, explicit_placement(jax.typeof(sliced)), sliced)
 
 
 def _held_pass(module, carry):
@@ -405,15 +410,8 @@ def _coordinates(node) -> bool:
     """Whether `node` is a call's token coordinates (`dew.layout.Coordinates`), whose arrays are its rows'
     own (its tokens' fields `[B, S]`, its documents' `firsts` and forks' parents `[B, D]`, each numbered
     within its row) but for positions every row shares (`[S]`, `Coordinates.places`): `compacted` gathers
-    them by row (`_coordinates_of_rows`)."""
+    them by row (`Repack.gathered_rows`)."""
     return isinstance(node, Coordinates)
-
-
-def _coordinates_of_rows(coordinates: Coordinates, picked: jax.Array) -> Coordinates:
-    """`coordinates` of the rows `picked`: each array of a row a field (two axes or more) gathered by row,
-    the positions every row shares (one axis, `[S]`) kept."""
-    return jax.tree.map(lambda array: jnp.asarray(array)[picked] if jnp.ndim(array) >= 2 else array,
-                        coordinates)
 
 
 def _buckets(batch: int) -> list[int]:
@@ -495,7 +493,8 @@ def document_any(values: jax.Array, heads: jax.Array | None) -> jax.Array:
     def row(values, heads):
         return jnp.zeros(length, bool).at[jnp.where(values, heads, length)].set(True, mode="drop")[heads]
 
-    return jax.vmap(row)(whole_along(values, 1), heads)
+    with typed_mesh(values):
+        return jax.vmap(row)(whole_along(values, 1), heads)
 
 
 def document_mean(values: jax.Array, real: jax.Array, heads: jax.Array) -> jax.Array:
@@ -510,8 +509,9 @@ def document_mean(values: jax.Array, real: jax.Array, heads: jax.Array) -> jax.A
         return sums[..., heads, :] / jnp.maximum(counts[heads], 1)[:, None]
 
     rows = values.ndim - 3
-    return jax.vmap(row, in_axes=(rows, 0, 0), out_axes=rows)(whole_along(values, rows + 1),
-                                                               whole_along(real, 1), heads)
+    with typed_mesh(values):
+        return jax.vmap(row, in_axes=(rows, 0, 0), out_axes=rows)(whole_along(values, rows + 1),
+                                                                   whole_along(real, 1), heads)
 
 
 def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Array | None) -> jax.Array:
@@ -536,18 +536,30 @@ def gate_logit(model, output: jax.Array, valid: jax.Array | None, heads: jax.Arr
     return jnp.broadcast_to(model.early_exit_gate(pooled.astype(output.dtype)), (*output.shape[:-1], 1))
 
 
+def _stopping_mesh(array: jax.Array) -> jax.sharding.AbstractMesh:
+    """The abstract mesh governing a stopping pass over `array`: the ambient mesh where set, else the
+    Explicit mesh placing `array`'s type (so a meshless Explicit call resolves the same group axes)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if not mesh.empty:
+        return mesh
+    placed = explicit_placement(jax.typeof(array))
+    return mesh if placed is None else placed.mesh.abstract_mesh
+
+
 def group_axes(rows: jax.Array) -> tuple[str, ...]:
-    """The mesh axes in context that split a call's rows (the leading axis of `rows`, its stream or any
-    array of its rows `[B, S, ...]`) into the groups a compacted pass repacks apart, each group one device's
-    rows, so no document moves between devices: as the call lays its rows on the mesh (`rows_on_mesh`), the
-    Explicit axes its type places them on (whatever axis it names, row 17632: a row axis no logical rule
-    names left every document free to move between the devices) and the Auto axes the logical rules split
-    the rows those leave a device over (row 17659: two rows an Explicit axis of two placed beside an Auto data
-    axis of two, which the rows' whole count was split over, split unevenly, so neither grouped them); none
-    where none splits them."""
-    if jax.sharding.get_abstract_mesh().empty:
+    """The mesh axes in context (or on `rows`'s typed Explicit mesh) that split a call's rows (the leading
+    axis of `rows`, its stream or any array of its rows `[B, S, ...]`) into the groups a compacted pass
+    repacks apart, each group one device's rows, so no document moves between devices: as the call lays its
+    rows on the mesh (`rows_on_mesh`), the Explicit axes its type places them on (whatever axis it names,
+    row 17632: a row axis no logical rule names left every document free to move between the devices) and
+    the Auto axes the logical rules split the rows those leave a device over (row 17659: two rows an Explicit
+    axis of two placed beside an Auto data axis of two, which the rows' whole count was split over, split
+    unevenly, so neither grouped them); none where none splits them."""
+    mesh = _stopping_mesh(rows)
+    if mesh.empty:
         return ()
-    return mesh_axes(rows_on_mesh(rows)[0])
+    with jax.sharding.use_abstract_mesh(mesh):
+        return mesh_axes(rows_on_mesh(rows)[0])
 
 
 class Repack(NamedTuple):
@@ -576,14 +588,19 @@ class Repack(NamedTuple):
         """The index of the least of `sizes` holding every group's documents still looping."""
         return _bucket(self.sizes, self.used)
 
-    def picked(self, size: int) -> jax.Array:
-        """Where each compacted row is one source row whole (`heads` None, `_ranked`): the batch row each of a
-        group's first `size` compacted rows is, `[groups * size]`, read beside the plan's groups as they are
-        placed (`_placed_groups`): the one row selector of a whole row's fields, its coordinates' and its
-        blocks' (row 17682: its blocks were gathered and tested slot by slot)."""
+    def gathered_rows(self, values, size: int) -> jax.Array:
+        """Where each compacted row is one source row whole (`heads` None, `_ranked`): `values` `[B, ...]`
+        gathered into each group's first `size` compacted rows `[groups * size, ...]`, one group at a time
+        over the plan's placement (`_placed_groups`), keeping every trailing axis's Explicit placement (such
+        as a sequence split) intact: the one whole-row gather for activations, coordinates and blocks."""
         groups, rows, _ = self.source.shape
-        firsts = _placed_groups(jnp.arange(groups)[:, None] * rows, self.source)
-        return (firsts + jnp.maximum(self.source[:, :size, 0], 0)).reshape(-1)
+        array = jnp.asarray(values)
+        if array.shape[0] == 1 and groups * rows > 1:
+            array = jnp.broadcast_to(array, (groups * rows, *array.shape[1:]))
+        grouped = _placed_groups(array.reshape(groups, rows, *array.shape[1:]), self.source)
+        with typed_mesh(grouped):
+            picked = jax.vmap(lambda held, index: held[index])(grouped, self.source[:, :size, 0])
+        return picked.reshape(groups * size, *array.shape[1:])
 
     @property
     def capacities(self) -> tuple[int, ...]:
@@ -615,8 +632,9 @@ class Repack(NamedTuple):
         slots = jnp.arange(length)
         grouped = _placed_groups(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
                                  self.source)
-        picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(whole_along(grouped, 2),
-                                                                                   self.source[:, :size])
+        with typed_mesh(grouped):
+            picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(
+                whole_along(grouped, 2), self.source[:, :size])
         return picked.reshape(groups * size, length, *picked.shape[3:])
 
     def runs(self, trimmed: jax.Array | None) -> jax.Array:
@@ -644,7 +662,7 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, axes: tuple[
     (`_runs_begun`): where none does (a named FlashAttention's whose source rows' runs alone pass it), every
     row runs as it is."""
     batch, length = looping.shape
-    mesh = jax.sharding.get_abstract_mesh()
+    mesh = _stopping_mesh(looping)
     groups = math.prod(mesh.shape[axis] for axis in axes)
     rows = batch // groups
     if heads is None:
@@ -711,8 +729,11 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, axes: tuple[
         # slot axis it left split was flattened into the rows it sorted).
         auto = frozenset(mesh.auto_axes)
         whole = kept_axes(jax.sharding.PartitionSpec(axes, None), lambda axis: axis not in auto)
-        operands = placed_for_map((spec,) * 3, resharded_as(whole, operands), axes)
-    source, placed, used = placing(*operands)
+        with jax.sharding.use_abstract_mesh(mesh):
+            operands = placed_for_map((spec,) * 3, resharded_as(whole, operands), axes)
+            source, placed, used = placing(*operands)
+    else:
+        source, placed, used = placing(*operands)
     plan = Repack(source, placed, jnp.max(used), heads, cap)
     capacities = plan.capacities
     fitted = jnp.sum(jnp.asarray(capacities) < plan.runs(trimmed))
@@ -773,16 +794,28 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     def gathered(leaf, size: int, axis: int = 0) -> jax.Array:
         # An activation of the compacted rows, split along their slots as the call's are (`_slots_as`).
         moved = jnp.moveaxis(jnp.asarray(leaf), (axis, axis + 1), (0, 1))
-        return jnp.moveaxis(_slots_as(plan.gathered(moved, size), moved), (0, 1), (axis, axis + 1))
+        taken = (plan.gathered_rows(moved, size) if plan.heads is None
+                 else _slots_as(plan.gathered(moved, size), moved))
+        return jnp.moveaxis(taken, (0, 1), (axis, axis + 1))
 
     def scattered(full, part, size: int, axis: int = 0) -> jax.Array:
+        if plan.heads is None:
+            def back_rows(held, ran, placed):
+                took = ran[jnp.clip(placed, 0, size - 1)]
+                return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 1)), took, held)
+
+            with typed_mesh(plan.placed):
+                return ungrouped(jax.vmap(back_rows)(grouped(full, axis, rows), grouped(part, axis, size),
+                                                     plan.placed[:, :, 0]), axis)
+
         def back(held, ran, placed):
             took = ran[jnp.clip(placed, 0, size - 1), slots]
             return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 2)), took, held)
 
         # A compacted row's slot read from its rows whole along their slots, as `Repack.gathered` reads them.
         ran = whole_along(grouped(part, axis, size), 2)
-        return ungrouped(jax.vmap(back)(grouped(full, axis, rows), ran, plan.placed), axis)
+        with typed_mesh(plan.placed):
+            return ungrouped(jax.vmap(back)(grouped(full, axis, rows), ran, plan.placed), axis)
 
     def taken(tree, size: int, capacity: int | None):
         def row_of(leaf):
@@ -857,11 +890,12 @@ def _slots_as(rows: jax.Array, like: jax.Array) -> jax.Array:
     held, own = explicit_placement(jax.typeof(like)), explicit_placement(jax.typeof(rows))
     if held is None or own is None:
         return rows
-    split = (*held.spec, None, None)[1]
+    split = (*held.spec.partitions, None, None)[1]
     if split is None:
         return rows
-    entries = (*own.spec, *(None,) * rows.ndim)[:rows.ndim]
-    return jax.sharding.reshard(rows, jax.sharding.PartitionSpec(entries[0], split, *entries[2:]))
+    entries = (*own.spec.partitions, *(None,) * rows.ndim)[:rows.ndim]
+    return jax.sharding.reshard(
+        rows, NamedSharding(own.mesh, own.spec.update(partitions=(entries[0], split, *entries[2:]))))
 
 
 def _placed_groups(grouped: jax.Array, like: jax.Array) -> jax.Array:
@@ -875,7 +909,8 @@ def _placed_groups(grouped: jax.Array, like: jax.Array) -> jax.Array:
     own = (*held.spec.partitions, *(None,) * grouped.ndim)[:grouped.ndim]
     if mesh_axes(own[0]) == mesh_axes(lead):
         return grouped
-    return jax.sharding.reshard(grouped, jax.sharding.PartitionSpec(lead, *own[1:]))
+    return jax.sharding.reshard(
+        grouped, NamedSharding(target.mesh, held.spec.update(partitions=(lead, *own[1:]))))
 
 
 def _numbers_blocks(node) -> bool:
@@ -896,10 +931,11 @@ def _blocks_repacked(blocks: jax.Array, plan: Repack, size: int) -> jax.Array:
     them (row 17661: numbered again, by a sort of every row's slots, to the same numbers)."""
     groups, rows, length = plan.source.shape
     batch = groups * rows
-    held = (plan.source[:, :size] >= 0).reshape(groups * size, length)
     if plan.heads is None:
-        # Each compacted row one source row whole: its row taken whole (`Repack.picked`, row 17682).
-        return jnp.where(held, jnp.broadcast_to(blocks, (batch, length))[plan.picked(size)], -1)
+        # Each compacted row is one source row whole (`Repack.gathered_rows`): `plan.source` holds a
+        # nonnegative permutation, so no slot is missing.
+        return plan.gathered_rows(jnp.broadcast_to(blocks, (batch, length)), size)
+    held = (plan.source[:, :size] >= 0).reshape(groups * size, length)
     source = plan.gathered(jnp.broadcast_to(blocks, (batch, length)), size)
     owner = jnp.broadcast_to(jnp.arange(batch, dtype=jnp.int32)[:, None], (batch, length))
     return _ranked_keys(jnp.where(held & (source >= 0), plan.gathered(owner, size) * length + source, -1))
@@ -912,8 +948,10 @@ def _ranked_keys(keys: jax.Array) -> jax.Array:
     ordered = jnp.take_along_axis(keys, order, axis=1)
     ranks = jnp.cumsum(_run_starts(ordered) & (ordered >= 0), axis=1, dtype=jnp.int32) - 1
     # A row at a time, its rows placed as they lie (row 17640).
-    numbered = jax.vmap(lambda order, ranks: jnp.zeros_like(ranks).at[order].set(ranks, unique_indices=True))(
-        order, ranks)
+    with typed_mesh(keys):
+        numbered = jax.vmap(
+            lambda order, ranks: jnp.zeros_like(ranks).at[order].set(ranks, unique_indices=True)
+        )(order, ranks)
     return jnp.where(keys >= 0, numbered, -1)
 
 
@@ -926,7 +964,7 @@ def _run_starts(values: jax.Array) -> jax.Array:
 def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, capacity: int | None
                           ) -> Coordinates:
     """`coordinates` of a compacted pass's `size` rows a group (`compacted`): each row its one unit, its
-    row's gathered (`_coordinates_of_rows`); documents repacked, each compacted row's own at its slots, and
+    row's gathered (`Repack.gathered_rows`); documents repacked, each compacted row's own at its slots, and
     each run of no document's slots a document of its own, isolated as a packed row's padding is, so a call
     the caller marked no tokens of runs as packed rows run (no mask of the valid tokens: a fused packed
     attention takes them, row 17536's review); a right-padded call's (`Coordinates.right_padded`) padding,
@@ -935,7 +973,8 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, cap
     (`dew.layout.coordinates`) to `capacity` (`Repack.capacities`); positions every row shares (`[S]`)
     kept by slot, a row's gathered."""
     if plan.heads is None:
-        return _coordinates_of_rows(coordinates, plan.picked(size))
+        return jax.tree.map(lambda array: plan.gathered_rows(array, size) if jnp.ndim(array) >= 2 else array,
+                            coordinates)
     groups = plan.source.shape[0]
     padded = coordinates.right_padded and coordinates.valid is not None
     begun = _runs_begun(plan, size, coordinates.valid if padded else None)

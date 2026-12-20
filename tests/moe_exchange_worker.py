@@ -20,10 +20,10 @@ from dew.training import MeshSpec
 
 def main() -> None:
     rank, coordinator, output = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-    jax.distributed.initialize(coordinator_address=coordinator, num_processes=2,
-                               process_id=rank, local_device_ids=[0], initialization_timeout=30)
     from moe_support import objective, routing_case
+    from process_support import join_pool
 
+    join_pool(rank, 2, coordinator, output)
     mesh = MeshSpec(expert=2).build()
     split = NamedSharding(mesh, P('expert'))
     replicated = NamedSharding(mesh, P())

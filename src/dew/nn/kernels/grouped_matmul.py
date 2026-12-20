@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import math
 from collections.abc import Callable, Iterator
 from typing import NamedTuple
 
@@ -39,6 +40,7 @@ from .grouped_cells import (
     BEHIND,
     CUTLASS_FORWARD,
     MEASURED,
+    NARROW_TGMM_CELLS,
     REFERENCE,
     SCOREBOARDS,
     TEMPLATE,
@@ -90,6 +92,10 @@ class GroupedCase:
     side by side (`beside`) or products chained (`chained`), which Mosaic GPU's launch alone takes."""
     groups: int = 1
     """Its group sizes' count (`gmm_call`'s and `tgmm_call`'s third argument), a dense call's one."""
+    stated: tuple = dataclasses.field(default=((), {}), compare=False, repr=False)
+    """The arguments and options its call was bound from (`gmm_call`'s, `tgmm_call`'s), which its launch
+    takes as stated where the route hands its epilogue off (`_output_launch`): the one statement of the call
+    its bindings and its launch read (`case_launch`)."""
 
     @property
     def gathered(self) -> bool:
@@ -199,6 +205,141 @@ FP32_MEASURED = _Need('fp32', lambda case: not (
 """Keeps the launches off the fp32 product of one group of the generations that measured it behind XLA's
 (`FP32_ALONE`), which XLA's takes."""
 
+def _side_free_tgmm(case: GroupedCase):
+    """`(op, ba, target, memory_rate)` when `case` is an eligible side-free, prologue-free dense
+    `MosaicTgmm` kernel gradient on a GPU with memory/SM rates; None otherwise."""
+    if (case.kind.made is not Made.KERNEL_GRADIENT or not case.kind.dense or case.kind.fp8
+            or case.kind.promoted or case.kind.gathered or case.paired):
+        return None
+    target = case.call.target
+    if (targets.tpu(target) or target.memory_rate is None or not target.memory_rate
+            or not target.multiprocessors):
+        return None
+    bound = case.call.bound.get(MosaicGmm.name)
+    if bound is None:
+        return None
+    op, ba = bound
+    if not isinstance(op, MosaicTgmm):
+        return None
+    hooks = ba.arguments['hooks']
+    if (hooks.prologue is not None or ba.arguments.get('beside')
+            or ba.arguments.get('epilogue_operands')):
+        return None
+    return op, ba, target, target.memory_rate
+
+
+def _narrow_tgmm_measured(case: GroupedCase, target: targets.GpuTarget, ba) -> bool:
+    """Whether an already-eligible side-free `case` (`_side_free_tgmm`) matches a measured cell by
+    generation, extents, rows, input dtype, output dtype, and consumer form
+    (`grouped_cells.NARROW_TGMM_CELLS`, row 17916)."""
+    out_dtype = jnp.dtype(ba.arguments['out_dtype'])
+    epilogue = ba.arguments['hooks'].epilogue
+    rows, depth, width = case.extents
+    dtype, stored = jnp.dtype(case.product.compute).name, out_dtype.name
+    candidates = [timed for gen, timed in NARROW_TGMM_CELLS
+                  if gen == target.generation and (timed.epilogue is None) == (epilogue is None)
+                  and (depth, width) in timed.matrices and timed.fewest <= rows <= timed.most
+                  and dtype == timed.dtype and timed.stored == stored]
+    if not candidates:
+        return False
+    if epilogue is None:
+        return True
+    from . import fused_gemm
+    from .grouped_cells import SUMS
+
+    form = fused_gemm.stated_epilogue(
+        lambda _, acc: epilogue(acc).astype(out_dtype), (), jax.ShapeDtypeStruct(*SUMS))
+    return any(timed.holds((depth, width), rows, dtype, stored=stored, epilogue=form)
+               for timed in candidates)
+
+
+def _tgmm_region(case: GroupedCase, verified=None):
+    """`(region, target)` for a padded memory-bound dense kernel gradient (`fused_gemm.Region`), pricing
+    Mosaic's padded walk + alignment pad/slice passes against XLA's unpadded portable dot
+    (`gemm_xla.direct_dtype`) + `gemm_xla.stored_through` epilogue/cast fusion; None when ineligible."""
+    checked = _side_free_tgmm(case) if verified is None else verified
+    if checked is None:
+        return None
+    op, ba, target, memory_rate = checked
+    assert isinstance(op, MosaicTgmm)
+    hooks = ba.arguments['hooks']
+    families = op._families(ba, target)
+    tile = op.eligible_tile(ba, target) if families else None
+    if tile is None:
+        return None
+    extents, whole = op._whole_extents(ba, families[0])
+    if not whole or whole == extents:
+        return None
+    walk = op._priced(ba, tile, target)
+    derived = op._walk_seconds(ba, tile, target)
+    if walk is None or math.isinf(derived):
+        return None
+    from dew.nn.precision import at_least_fp32
+
+    from . import fused_gemm, gemm_xla
+    from .templates.gemm import pricing
+    from .templates.gemm.hooks import hook_forms
+
+    tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']
+    rows, depth, width = case.extents
+    tok_sz = jnp.dtype(tokens.dtype).itemsize
+    cot_sz = jnp.dtype(cotangent.dtype).itemsize
+    out_dtype = jnp.dtype(ba.arguments['out_dtype'])
+    out_sz = out_dtype.itemsize
+    epilogue = hooks.epilogue
+    wide = at_least_fp32(case.product.compute)
+    direct = not ba.arguments['interpret'] and not targets.tpu(target)
+    dot_dtype = jnp.dtype(
+        gemm_xla.direct_dtype(tokens, 0, cotangent, 0, out_dtype, case.product.precision, wide)
+        if direct and epilogue is None else wide)
+    operand_bytes = float(rows * (depth * tok_sz + width * cot_sz))
+    dot_hbm_s = (operand_bytes + depth * width * dot_dtype.itemsize) / memory_rate
+    family = op.launch_family(ba, tile, target)
+    step_flops = 2 * tile.block_m * pricing.tile_columns(tile, family) * tile.block_k
+    achievable_rate = walk.multiprocessors * step_flops / walk.step_seconds
+    # Only memory-bound unpadded calls qualify; compute-bound shapes stay on Mosaic.
+    if dot_hbm_s < 2 * rows * depth * width / achievable_rate:
+        return None
+    if epilogue is not None or dot_dtype != out_dtype:
+        consumers = jax.make_jaxpr(
+            lambda sums: gemm_xla.stored_through(epilogue, sums[None], out_dtype)[0]
+        )(jax.ShapeDtypeStruct((depth, width), dot_dtype)).jaxpr
+    else:
+        consumers = None
+    whole_depth, whole_width = whole['depth'], whole['width']
+    extra_passes = tuple(float(moved) for moved in (
+        rows * (depth + whole_depth) * tok_sz if whole_depth != depth else 0,
+        rows * (width + whole_width) * cot_sz if whole_width != width else 0,
+        (whole_depth * whole_width + depth * width) * out_sz,
+    ) if moved)
+    return fused_gemm.Region(
+        rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
+        precision=case.product.precision, operand_bytes=operand_bytes, consumers=consumers,
+        captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
+        launches=(derived, None), extra_passes=extra_passes), target
+
+
+def _preferred_grouped(case: GroupedCase) -> str | None:
+    """Prefer XLA for measured padded memory-bound dense kernel gradients
+    (`grouped_cells.NARROW_TGMM_CELLS`, matched by output dtype and consumer form) when `fused_gemm.priced`
+    prices Mosaic's full region past `generation.PARITY` of XLA's unpadded portable region (row 17916).
+    Unmeasured cells/consumers, aligned shapes, compute-bound shapes, other generations, and explicit kernel
+    selections stay on Mosaic."""
+    verified = _side_free_tgmm(case)
+    if verified is None or not _narrow_tgmm_measured(case, verified[2], verified[1]):
+        return None
+    built = _tgmm_region(case, verified)
+    if built is None:
+        return None
+    from . import fused_gemm
+
+    region, target = built
+    mosaic_region_s, xla_region_s, _ = fused_gemm.priced(region, target)
+    if mosaic_region_s is None or xla_region_s is None:
+        return None
+    return XLA.name if mosaic_region_s > xla_region_s * generation.PARITY else None
+
+
 IMPLEMENTATIONS = ((MosaicGmm(), MosaicTgmm()), (CutlassGmm(), CutlassTgmm()))
 """Grouped implementations in `GROUPED` order: `(gmm, tgmm)` pairs."""
 
@@ -285,7 +426,7 @@ call the template cannot run (its legality) takes the next route in `GROUPED`'s 
 this list."""
 
 GROUPED: selection.Op[GroupedCase] = selection.Op(generation.Choice.GROUPED_MATMUL, (
-    MOSAIC, CUTLASS, PRODUCTS_APART, XLA), declared=DECLARED)
+    MOSAIC, CUTLASS, PRODUCTS_APART, XLA), preferred=_preferred_grouped, declared=DECLARED)
 """The grouped selector, in a fixed order, the template first: Mosaic GPU's launch
 where it takes the call, the TPU's launch on a TPU, else XLA's program, but a
 declared cell runs its old route (`DECLARED`); CUTLASS's launches on their declared cells and by name
@@ -375,7 +516,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None,
-                       groups=groups)
+                       groups=groups, stated=(arguments, options))
 
 
 def _compound(call) -> tuple[str, tuple] | None:
@@ -464,14 +605,26 @@ def _output_launch(call, route, arguments, options
         if ba.arguments.get('joined') is not None or ba.arguments.get('chained'):
             return dataclasses.replace(route, kernel='xla', refusal=why), XLA
         return dataclasses.replace(route, kernel=APART.name, refusal=why), APART
-    # Both emitters already store the epilogue of a zero accumulator past the groups.
-    hooks = options['hooks']
-    if checked is not ba.arguments['hooks'].epilogue:
-        # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`).
-        hooks = dataclasses.replace(hooks, epilogue=checked, epilogue_broadcast=())
-    # The restricted launch reads its own exact pin, keyed by the program it emits (row 15303).
-    options = {**options, 'hooks': hooks}
-    return route, functools.partial(implementation, *arguments, **options)
+    # Both emitters already store the epilogue of a zero accumulator past the groups. The bound call runs as
+    # bound where its epilogue is the restriction already (`_bound_launch`).
+    if checked is ba.arguments['hooks'].epilogue:
+        return route, _bound_launch(implementation, ba)
+    # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`); the restricted
+    # launch reads its own exact pin, keyed by the program it emits (row 15303).
+    hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
+    return route, functools.partial(implementation, *arguments, **{**options, 'hooks': hooks})
+
+
+def _bound_launch(implementation, ba) -> Callable:
+    """The launch running `implementation` on its binding `ba` as bound, its hooks prepared once and its
+    launch observed (`KernelOp.run_bound`), where calling the op binds and prepares them again; an op a
+    gradient's trace runs pulled (`KernelOp.moded`) binds the call as its own."""
+    def launch():
+        if (op := implementation.moded()) is not implementation:
+            return op(*ba.args, **ba.kwargs)
+        return tuning.one_call(implementation.run_bound)(ba)
+
+    return launch
 
 
 def _hands_off(call) -> bool:
@@ -485,20 +638,28 @@ def _hands_off(call) -> bool:
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, visible_epilogue: bool = False):
-    """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it,
-    ready to call, `APART` where a paired call runs apart or its epilogue after its products, `XLA` where the
-    hook needs the complete call
-    with its original row tables, or None where the usual transport retry or XLA program takes it:
-    on the call's target, a CPU process's own (whose
-    kernels run nowhere, so XLA's program takes every call and a kernel `generation.chosen` names raises)
-    or the GPU it states (`generation.assumed`). Every branch insists on a named kernel. `selected`, the
-    route a caller's own selection of this call found unreported (a reverse pass's one launch for several
-    products, `gemm_route._one_launch`): taken and reported as it is, the call selected once (row 8735)."""
-    case = grouped_case(launches, arguments, options, product=product, whole=whole)
-    selected = _chosen(case, whole=whole, selected=selected)
+    """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it
+    (`case_launch`, its case bound here)."""
+    return case_launch(grouped_case(launches, arguments, options, product=product, whole=whole),
+                       selected=selected, visible_epilogue=visible_epilogue)
+
+
+def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
+                visible_epilogue: bool = False):
+    """The launch that runs the call bound as `case` (`grouped_case`, a caller's one binding of it:
+    `gemm_route.kernel_gradients_beside`'s, whose route and admission read it too; its arguments and
+    options as stated, `GroupedCase.stated`) as `GROUPED` selects it, ready to call, `APART` where a paired
+    call runs apart or its epilogue after its products, `XLA` where the hook needs the complete call with
+    its original row tables, or None where the usual transport retry or XLA program takes it: on the call's
+    target, a CPU process's own (whose kernels run nowhere, so XLA's program takes every call and a kernel
+    `generation.chosen` names raises) or the GPU it states (`generation.assumed`). Every branch insists on
+    a named kernel. `selected`, the route a caller's own selection of this call found unreported (a reverse
+    pass's one launch for several products, `gemm_route._one_launch`): taken and reported as it is, the
+    call selected once (row 8735)."""
+    selected = _chosen(case, selected=selected)
     finish = None
     if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
-        selected, finish = _output_launch(case.call, selected, arguments, options)
+        selected, finish = _output_launch(case.call, selected, *case.stated)
     route = generation.published(selected)
     collected, bare = _cache.KERNEL_WEIGHED.value, _cache.KERNEL_BARE.value
     if collected is not None or bare is not None:
@@ -519,28 +680,25 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
         # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
         untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)
         return XLA if untiled else None
-    implementation, bound = case.call.bound[route.kernel]
-    return functools.partial(implementation, *bound.args, **bound.kwargs)
+    return _bound_launch(*case.call.bound[route.kernel])
 
 
-def _chosen(case: GroupedCase, *, whole: bool, selected: generation.Route | None) -> generation.Route:
-    """`launched`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it found
-    it unless it names a launch its operands' placement refuses (`whole`; a preview of their shapes alone,
-    row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
-    if selected is None or (not whole and selected.kernel not in ('xla', APART.name)) or (
+def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generation.Route:
+    """`case_launch`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it
+    found it unless it names a launch its operands' placement refuses (`GroupedCase.whole`; a preview of
+    their shapes alone, row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
+    if selected is None or (not case.whole and selected.kernel not in ('xla', APART.name)) or (
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
         return selection.decided(GROUPED, case)
     return selected
 
 
-def takes_launch(launches, arguments, options, *, product: Product, whole: bool,
-                 selected: generation.Route | None = None) -> bool:
-    """Whether `launched` runs the call on a template's own launch, its epilogue in it (never apart, XLA's
-    program or an epilogue handed off whole), decided as `launched` decides it but unreported: nothing
-    published, weighed or bound, so a caller's admission before it runs (a hooked call's,
-    `gemm_route.kernel_gradients_beside`) counts no launch the call never makes."""
-    case = grouped_case(launches, arguments, options, product=product, whole=whole)
-    chosen = _chosen(case, whole=whole, selected=selected)
+def takes_launch(case: GroupedCase, *, selected: generation.Route | None = None) -> bool:
+    """Whether `case_launch` runs the call bound as `case` on a template's own launch, its epilogue in it
+    (never apart, XLA's program or an epilogue handed off whole), decided as `case_launch` decides it but
+    unreported: nothing published, weighed or bound, so a caller's admission before it runs (a hooked
+    call's, `gemm_route.kernel_gradients_beside`) counts no launch the call never makes."""
+    chosen = _chosen(case, selected=selected)
     handed = chosen.kernel == MosaicGmm.name and _hands_off(case.call)
     return chosen.kernel in case.call.bound and not handed
 

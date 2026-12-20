@@ -157,10 +157,13 @@ class Binary:
         return self if model is None else dataclasses.replace(self, modelled=model.registers)
 
 
-def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False) -> list[Binary]:
+def binaries(executable: jax.stages.Compiled, *, decoded: bool = False, spills: bool = False,
+             named: Collection[str] = ()) -> list[Binary]:
     """Read cubins from the executable, including cache hits. Decode SASS on demand, or just the
-    spilling roles needed to select a replacement configuration."""
-    return decoded_entries(carried_entries(executable_thunks(executable)), decoded=decoded, spills=spills)
+    spilling roles needed to select a replacement configuration. Unmarked Triton kernels without
+    `LAUNCH_SUFFIX` are included only when their base name is listed in `named`."""
+    return decoded_entries(carried_entries(executable_thunks(executable), named=named),
+                           decoded=decoded, spills=spills)
 
 
 def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]]:
@@ -173,16 +176,19 @@ def executable_thunks(executable: jax.stages.Compiled) -> list[tuple[str, bytes]
     return runtime.carried_thunks()
 
 
-def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes]]:
+def carried_entries(thunks: list[tuple[str, bytes]], *,
+                    named: Collection[str] = ()) -> list[tuple[Binary, bytes]]:
     """Every Mosaic GPU and Pallas-Triton kernel binary in `thunks` (`executable_thunks`) undecoded, paired
     with its raw cubin ELF, so a caller decodes the same extracted payloads (`decoded_entry`) without
-    re-serializing or re-parsing thunks."""
+    re-serializing or re-parsing thunks. Unmarked Triton kernels without `LAUNCH_SUFFIX` are kept only when
+    their base name appears in `named`."""
     found: list[tuple[Binary, bytes]] = []
     for name, proto in thunks:
         fields = proto_fields(proto)
         if MOSAIC_TARGET in proto or ELF in proto:
             found.extend(_mosaic_entries(proto, fields))
-        if (kernel := _custom_kernel(name, fields)) is not None and LAUNCH_SUFFIX.search(kernel[0]):
+        if ((kernel := _custom_kernel(name, fields)) is not None
+                and (LAUNCH_SUFFIX.search(kernel[0]) or kernel_of(kernel[0])[0] in named)):
             name, elf, shared = kernel
             found.append((dataclasses.replace(binary_of(name, elf, kind="triton"), shared=shared), elf))
     return found

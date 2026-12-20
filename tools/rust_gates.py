@@ -40,11 +40,16 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMON = ("rust", "rust-toolchain.toml", "tools/rust_toolchain.sh", "tools/rust_gates.py")
-"""What every gate's verdict rests on: the crates, their toolchain and its install, and this file."""
-SCRIPTS = {"test": (), "miri": ("tools/miri.sh",), "lean": ("tools/aeneas_lean.sh",),
+_RI_SPEC = importlib.util.spec_from_file_location("rust_inputs", ROOT / "tools/rust_inputs.py")
+assert _RI_SPEC is not None and _RI_SPEC.loader is not None
+rust_inputs = importlib.util.module_from_spec(_RI_SPEC)
+_RI_SPEC.loader.exec_module(rust_inputs)
+COMMON = rust_inputs.GATE_CARGO_COMMON
+"""What every Cargo gate's verdict rests on (tools/rust_inputs.py): Cargo crates (excluding rust/lean),
+toolchain, licenses/highs-LICENSE, and gate tooling."""
+SCRIPTS = {"test": (), "miri": ("tools/miri.sh",), "lean": (*rust_inputs.LEAN_PATHS, "tools/aeneas_lean.sh"),
            "kani": ("tools/kani.sh",)}
-"""Each gate's own tool script, which its key reads beside `COMMON`."""
+"""Each gate's own inputs and tool script read beside `COMMON`."""
 VERDICTS = Path(os.environ.get("DEW_RUST_VERDICTS", Path.home() / ".cache/dew/rust-verdicts"))
 """This machine's green keys, a file each."""
 STORE = "rust-gates"
@@ -79,20 +84,24 @@ KANI_SECONDS = 50 * 60
 """A Kani shard's time, its build and every harness of its share: within train CI's hour for the job."""
 
 
-def described(root: Path, paths: Sequence[str]) -> bytes:
+def described(root: Path, paths: Sequence[str], *, include_lean: bool = False) -> bytes:
     """`paths` as git reads them in the checkout at `root`: their index entries (path, mode, blob), the change
     the working tree makes to them, and each untracked file's path and bytes."""
     def git(*args: str) -> bytes:
         return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True).stdout
 
-    others = git("ls-files", "-z", "--others", "--exclude-standard", "--", *paths).split(b"\0")
-    return (git("ls-files", "-s", "--", *paths) + git("diff", "HEAD", "--binary", "--", *paths)
+    specs = rust_inputs.git_cargo_pathspecs(tuple(paths), include_lean=include_lean)
+    others = git("ls-files", "-z", "--others", "--exclude-standard", "--", *specs).split(b"\0")
+    return (git("ls-files", "-s", "--", *specs) + git("diff", "HEAD", "--binary", "--", *specs)
             + b"".join(name + b"\0" + (root / os.fsdecode(name)).read_bytes() for name in others if name))
 
 
 def key(root: Path, args: Sequence[str]) -> str:
     """The key of the gate `args` names (`main`'s arguments, subcommand first) in the checkout at `root`."""
-    digest = hashlib.sha256(described(root, (*COMMON, *SCRIPTS[args[0]])))
+    gate = args[0]
+    digest = hashlib.sha256(
+        described(root, (*COMMON, *SCRIPTS[gate]), include_lean=(gate == "lean"))
+    )
     digest.update(json.dumps([*args, platform.machine()]).encode())
     return digest.hexdigest()[:32]
 

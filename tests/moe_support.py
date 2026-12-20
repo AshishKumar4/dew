@@ -55,11 +55,12 @@ def exchange_worker(script, out, processes, process_id, coordinator):
 
 def assert_exchange_across_processes(worker: Path, tmp_path: Path, bound: float) -> None:
     """`worker` (a script beside the tests) run in two real CPU processes (`exchange_worker`):
-    each reports two processes, and every error it measured against its one-process reference
-    within `bound`."""
-    from process_support import run_pool
+    each marks progress milestones while working, reports two processes, and keeps every error it
+    measured against its one-process reference within `bound`."""
+    from process_support import progress_of, run_pool
 
-    for report in run_pool(worker, tmp_path, 2, timeout=120, start=exchange_worker):
+    for rank, report in enumerate(run_pool(worker, tmp_path, 2, timeout=120, start=exchange_worker)):
+        assert progress_of(tmp_path / f"process{rank}.json").exists()
         assert report['processes'] == 2
         for errors in report['errors'].values():
             assert max(errors) < bound, errors

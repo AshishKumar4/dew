@@ -41,11 +41,10 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.extend import core as jcore
 from jax.sharding import PartitionSpec
 
-from dew.algebra import forms, parted, views
+from dew.algebra import forms, parted, terms, views
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, plain_call, spread_scalar, stages_bound
 from dew.nn.derivative_kinds import KernelGlue, marked_call_p
 from dew.nn.programs import entrywise, shape_of
@@ -367,13 +366,15 @@ def _formed_at(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int,
     split along its rows alone (`[*rows, parts, columns]`), each device forming its own; None otherwise."""
     from jax._src import shard_map
 
+    from dew.nn.sharding import spec_partitions
+
     if formed is None or body.invars.count(formed) != 1 or formed in body.outvars:
         return None
     if any(formed in each.invars for at, each in enumerate(body.eqns) if at != place):
         return None
     at = body.invars.index(formed)
-    past = tuple(equation.params["in_specs"][at])[len(shape_of(formed)) - 2:] if (
-        equation.primitive is shard_map.shard_map_p) else ()
+    past = (spec_partitions(equation.params["in_specs"][at])[len(shape_of(formed)) - 2:]
+            if equation.primitive is shard_map.shard_map_p else ())
     return None if any(entry is not None for entry in past) else at
 
 
@@ -639,10 +640,13 @@ def _region_together(index: Index, place: int, pullback: _Reached,
     kept = tuple(each.kept[0] for each in planned)
     if len({forms.aval(var).dtype for var in kept}) != 1:
         return None
-    sigs = tuple(_chain_signature(first, each.hooked, each.stored[0])
-                 for first, each in zip(firsts, planned, strict=True))
-    if any(sig is None for sig in sigs) or len(set(sigs)) != 1:
+    first_cell = _cell_program(firsts[0], planned[0].hooked, planned[0].stored[0])
+    if first_cell is None:
         return None
+    for first, each in zip(firsts[1:], planned[1:], strict=True):
+        other = _cell_program(first, each.hooked, each.stored[0])
+        if other is None or not terms.same_closed_program(first_cell, other):
+            return None
     viewed_all: dict[jcore.Var, jcore.Var] = {}
     fenced_all: set[jcore.Var] = set()
     made_all: set[jcore.Var] = set()
@@ -656,52 +660,18 @@ def _region_together(index: Index, place: int, pullback: _Reached,
                           viewed_all, fenced_all, made_all, call, (), ())
 
 
-def _chain_signature(first: jcore.Var, equations: Sequence[jcore.JaxprEqn],
-                     output: jcore.Var) -> tuple | None:
-    """Shape-independent structural signature of a planned side-free plain entrywise chain from `first` to
-    `output`, inlining `plain_call` bodies and normalizing scalar spreads; None if any equation is dead."""
+def _cell_program(first: jcore.Var, equations: Sequence[jcore.JaxprEqn],
+                  output: jcore.Var) -> jcore.Jaxpr | None:
+    """Normalize a planned side-free plain entrywise chain into a 1x1 cell `Jaxpr` via
+    `stages_bound`, preserving equation context (`xla_metadata`, compute configs); None if any equation is
+    dead."""
     needed = {output}
     for equation in reversed(equations):
         if not any(var in needed for var in equation.outvars):
             return None
         needed.update(var for var in equation.invars if isinstance(var, jcore.Var))
-    steps: list[tuple] = []
-    next_id = [1]
-
-    def atom_key(atom, env: dict[jcore.Var, tuple]) -> tuple:
-        if isinstance(atom, jcore.Literal):
-            aval = forms.aval(atom)
-            return ("lit", str(aval.dtype), bool(aval.weak_type),
-                    np.asarray(atom.val, dtype=aval.dtype).tobytes())
-        return env[atom]
-
-    def walk(eqns: Sequence[jcore.JaxprEqn], env: dict[jcore.Var, tuple]) -> bool:
-        for equation in eqns:
-            in_keys = tuple(atom_key(atom, env) for atom in equation.invars)
-            if (body := plain_call(equation)) is not None:
-                inner = dict(zip(body.invars, in_keys, strict=True))
-                if not walk(body.eqns, inner):
-                    return False
-                for out_var, body_out in zip(equation.outvars, body.outvars, strict=True):
-                    env[out_var] = atom_key(body_out, inner)
-            elif spread_scalar(equation):
-                steps.append(("spread_scalar", in_keys))
-                env[equation.outvars[0]] = ("var", next_id[0])
-                next_id[0] += 1
-            else:
-                params = tuple(sorted((name, value) for name, value in equation.params.items()
-                                      if name != "sharding"))
-                out_dtypes = tuple(str(forms.aval(var).dtype) for var in equation.outvars)
-                steps.append((equation.primitive, in_keys, params, out_dtypes))
-                for out_var in equation.outvars:
-                    env[out_var] = ("var", next_id[0])
-                    next_id[0] += 1
-        return True
-
-    env: dict[jcore.Var, tuple] = {first: ("var", 0)}
-    if not walk(equations, env):
-        return None
-    return (str(forms.aval(first).dtype), tuple(steps), env[output])
+    cell = jax.ShapeDtypeStruct((1, 1), forms.aval(first).dtype)
+    return jax.make_jaxpr(lambda x: stages_bound(equations, {first: x}, (1, 1))[output])(cell)
 
 
 def _hooked_on(index: Index, place: int, pullback: _Reached, held: set[int], *,
@@ -1131,6 +1101,47 @@ def _parted_hook(chain: Sequence[jcore.JaxprEqn], first: jcore.Var, outputs: Seq
     return Hook(fn, tuple(laid))
 
 
+def _held_map_specs(params: Mapping, outs: tuple[int, ...], chain: Sequence[jcore.JaxprEqn],
+                    first: jcore.Var, sides: Sequence[_Side], outputs: Sequence[jcore.Var],
+                    formed: _Parted | None, operand: parted.Forming | None, formed_at: int | None,
+                    viewing: bool, extra_values: Sequence) -> tuple[list, tuple, tuple]:
+    """Build `(specs, split, stored)` for `_held_call`'s `shard_map`, preserving reduction metadata."""
+    from dew.nn import sharding
+    from dew.nn.sharding import spec_partitions
+
+    specs = list(params["in_specs"])
+    if len(outs) != 1:
+        return specs, (), tuple(params["out_specs"][out] for out in outs)
+    spec = params["out_specs"][outs[0]]
+    entries = spec_partitions(spec, len(shape_of(first)))
+    manual = params["newly_manual_axes"]
+
+    def side_spec(value, parts: tuple) -> PartitionSpec:
+        raw = sharding.explicit_placement(jax.typeof(value)) if isinstance(value, jax.Array) else None
+        return PartitionSpec(*parts) if raw is None else sharding.mapped_part(raw.spec, manual).update(
+            partitions=parts)
+
+    split_list = [side_spec(value, tuple(None if dim is None else entries[dim] for dim in (
+        side.in_view if viewing and side.in_view is not None else side.spans)))
+        for side, value in zip(sides, extra_values[:len(sides)], strict=True)]
+    at = len(sides)
+    for forming in (() if formed is None else formed.formed):
+        for var in forming.sides:
+            parts = (*entries[:forming.rows], *(None,) * (len(shape_of(var)) - forming.rows))
+            split_list.append(side_spec(extra_values[at], parts))
+            at += 1
+    if operand is not None and formed_at is not None:
+        rows = spec_partitions(specs.pop(formed_at), operand.rows)[:operand.rows]
+        for var in operand.sides:
+            parts = (*rows, *(None,) * (len(shape_of(var)) - operand.rows))
+            split_list.append(side_spec(extra_values[at], parts))
+            at += 1
+    led = spec.update(partitions=entries[:len(shape_of(first)) - 2])
+    summed = {equation.outvars[0] for equation in chain if _summed(equation, shape_of(first)) is not None}
+    stored = tuple(led if var in summed else spec for var in outputs)
+    return specs, tuple(split_list), stored
+
+
 def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _Reached,
                paths: Sequence[tuple[tuple[jcore.JaxprEqn, int], ...]], outs: tuple[int, ...],
                formed_at: int | None, chain: Sequence[jcore.JaxprEqn], first: jcore.Var,
@@ -1210,32 +1221,13 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
 
     if equation.primitive is not shard_map.shard_map_p:
         return local(*values)
+    from dew.nn import sharding
+
     params = equation.params
     others = tuple(each for index, each in enumerate(params["out_specs"]) if index not in out_set)
-    specs = list(params["in_specs"])
-    if len(outs) == 1:
-        spec = params["out_specs"][outs[0]]
-        entries = (*spec, *(None,) * (len(shape_of(first)) - len(spec)))
-        split: tuple = tuple(PartitionSpec(*(None if dim is None else entries[dim] for dim in (
-            side.in_view if viewing and side.in_view is not None else side.spans))) for side in sides)
-        # Each formed side's region's sides split by their rows, as the result's are; the operand's as it was.
-        split += tuple(PartitionSpec(*entries[:forming.rows], *(None,) * (len(shape_of(var)) - forming.rows))
-                       for forming in (() if formed is None else formed.formed) for var in forming.sides)
-        if operand is not None and formed_at is not None:
-            rows = (*specs.pop(formed_at), *(None,) * operand.rows)[:operand.rows]
-            split += tuple(PartitionSpec(*rows, *(None,) * (len(shape_of(var)) - operand.rows))
-                           for var in operand.sides)
-        # A sum along a row (`_summed`) split by its rows alone, as the result's are; every other output (the
-        # result's or its rows' view's, `_viewed`) as the result is.
-        led = PartitionSpec(*entries[:len(shape_of(first)) - 2])
-        summed = {equation.outvars[0] for equation in chain if _summed(equation, shape_of(first)) is not None}
-        stored = tuple(led if var in summed else spec for var in outputs)
-    else:
-        split = ()
-        stored = tuple(params["out_specs"][out] for out in outs)
+    specs, split, stored = _held_map_specs(
+        params, outs, chain, first, sides, outputs, formed, operand, formed_at, viewing, values[count:])
     if split:
-        from dew.nn import sharding
-
         mesh = params["mesh"]
         abstract = mesh if isinstance(mesh, jax.sharding.AbstractMesh) else mesh.abstract_mesh
         with jax.sharding.use_abstract_mesh(abstract):
