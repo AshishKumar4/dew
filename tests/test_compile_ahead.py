@@ -1143,6 +1143,8 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
 
     # Row 18993: content-addressed `--xla_gpu_per_fusion_autotune_cache_dir` digest ignores mtime and detects
     # equal-length content replacements.
+    from dew.nn.kernels.templates import compiling
+
     cache_a = tmp_path / "autotune_a"
     cache_b = tmp_path / "autotune_b"
     cache_a.mkdir()
@@ -1150,15 +1152,16 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     (cache_a / "fusion.pb").write_bytes(b"pick-aaaa")
     (cache_b / "fusion.pb").write_bytes(b"pick-aaaa")
     os.utime(cache_b / "fusion.pb", (1_700_000_000, 1_700_000_000))
-    with pytest.MonkeyPatch.context() as mp:
+    tuned_gpus = gpus("sm80")
+    with compiling.for_devices(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("XLA_FLAGS", f"--xla_gpu_per_fusion_autotune_cache_dir={cache_a}")
-        dig_a = autotune_digest(cpu_devices)
+        dig_a = autotune_digest(tuned_gpus)
         mp.setenv("XLA_FLAGS", f"--xla_gpu_per_fusion_autotune_cache_dir={cache_b}")
-        dig_b = autotune_digest(cpu_devices)
+        dig_b = autotune_digest(tuned_gpus)
         assert dig_a == dig_b
         (cache_b / "fusion.pb").write_bytes(b"pick-bbbb")
         os.utime(cache_b / "fusion.pb", (1_700_000_000, 1_700_000_000))
-        dig_c = autotune_digest(cpu_devices)
+        dig_c = autotune_digest(tuned_gpus)
         assert dig_c != dig_b
 
     # Row 19029: `TrainerConfig.resumes()` respects `resume='never'` / `resume='require'`, and

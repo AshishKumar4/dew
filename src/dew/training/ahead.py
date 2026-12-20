@@ -604,9 +604,10 @@ class AheadOfTime:
 
 
 def autotune_digest(devices: Sequence) -> str:
-    """Digest of autotune state affecting compiled executables: `compiling.autotuned(devices)` plus any
+    """Digest of autotune state affecting compiled executables: GPU `compiling.autotuned(devices)` plus any
     loaded autotune results file or per-fusion autotune cache directory from `XLA_FLAGS` (row 18761)."""
-    tuned = compiling.autotuned(devices)
+    found = list(devices)
+    tuned = bool(found) and found[0].platform == "gpu" and compiling.autotuned(found)
     parts: list[object] = [tuned]
     if not tuned:
         return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
