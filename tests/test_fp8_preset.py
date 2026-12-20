@@ -711,6 +711,20 @@ def test_a_recipes_scales_are_computed_on_the_sum_of_partial_weights():
             for a, b in zip(jax.jit(read)(x, operand), logical, strict=True):
                 np.testing.assert_array_equal(a, b)
 
+    # Lower the same partial weight on two Blackwell devices. The portable recipe also packs
+    # its codes before they enter the sub-byte layout, even across the mesh's block reshapes.
+    from kernel_compile import compiling_for
+
+    gpu = Mesh(np.asarray(generation.compile_only_gpus("sm103", 2)), ("tensor",),
+               axis_types=(AxisType.Explicit,))
+    with compiling_for("sm103", gpu), jax.set_mesh(gpu):
+        inputs = (jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(gpu, spec))
+                  for shape, dtype, spec in (((1024, 512), jnp.bfloat16, P()),
+                                             ((512, 1024), jnp.bfloat16, P(unreduced={"tensor"})),
+                                             ((1,), jnp.int32, P())))
+        step = functools.partial(projections.nvfp4_projection, sliced=True, out_dtype=jnp.bfloat16)
+        jax.jit(step).lower(*inputs).compile()
+
 
 @pytest.mark.parametrize(("role", "recipe"), [("experts", recipe) for recipe in RECIPE_NUMERICS]
                          + [("mlp", next(iter(RECIPE_NUMERICS)))])

@@ -835,25 +835,27 @@ class NvFp4Block:
                 return cls.packed(codes, _laid(scales, tiled, whole), scale, tiled=tiled)
             blocks, axis = _source_blocks(live_rows(x, live), formats_of.NVFP4.depth, transpose)
             blocks = blocks.astype(at_least_fp32(x.dtype))
-            values, scales, scale = bits.nvfp4_blocks(blocks, axis, tensor_scale)
+            codes, scales, scale = bits.nvfp4_blocks(blocks, axis, tensor_scale, encoded=True)
             shape = list(x.shape)
             if slices:
-                terms = [(values, scales)]
+                terms = [(codes, scales)]
                 for _ in range(max(slices)):
+                    values = bits.decoded(codes, bits.E2M1)
                     decoded = values * jnp.expand_dims(scales.astype(blocks.dtype), axis)
                     blocks = residual_slice(blocks, decoded, scale)
-                    values, scales, _ = bits.nvfp4_blocks(blocks, axis, scale)
-                    terms.append((values, scales))
+                    codes, scales, _ = bits.nvfp4_blocks(blocks, axis, scale, encoded=True)
+                    terms.append((codes, scales))
                 shape[axis - 1] *= len(slices)
                 scale_shape = list(scales.shape)
                 scale_shape[axis - 1] *= len(slices)
-                values = jnp.stack([terms[i][0] for i in slices], axis=axis)
+                codes = jnp.stack([terms[i][0] for i in slices], axis=axis)
                 scales = jnp.stack([terms[i][1] for i in slices], axis=axis).reshape(scale_shape)
-            values = values.reshape(shape)
+            codes = codes.reshape(shape)
             if transpose:
-                values, scales = values.swapaxes(-1, -2), scales.swapaxes(-1, -2)
-            return cls(values.astype(jnp.float4_e2m1fn), scales_in_tiles(scales) if tiled else scales, scale,
-                       tiled)
+                codes, scales = codes.swapaxes(-1, -2), scales.swapaxes(-1, -2)
+            # Complete every layout change on full-width codes before viewing the bytes as E2M1.
+            return cls.packed(nvfp4_quantize.packed(codes), scales_in_tiles(scales) if tiled else scales,
+                              scale, tiled=tiled)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
         kind = derivative_kinds.Quantized("nvfp4", formats_of.NVFP4.depth, transpose,

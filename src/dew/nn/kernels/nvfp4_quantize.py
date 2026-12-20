@@ -85,7 +85,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
             pairs = _paired(scaled.reshape(across, -1), converts)
         else:
             codes, scales, _ = bits.nvfp4_blocks(blocks, 2, scale, encoded=True, over=over, candidate=_e4m3)
-            pairs = _packed(codes.reshape(across, -1))
+            pairs = packed(codes.reshape(across, -1))
         return pairs, jax.lax.bitcast_convert_type(scales, jnp.uint8)
 
     def coded(values, scale):
@@ -117,7 +117,7 @@ def _paired(values: jax.Array, converts: bool) -> jax.Array:
     pair where the launch `converts`, else by `bits.e2m1_codes`' integer rounding, the same codes. A pair's
     words are its columns' bits, read apart by an integer sum (a float one rounds a negative zero away)."""
     if not converts:
-        return _packed(bits.e2m1_codes(values))
+        return packed(bits.e2m1_codes(values))
     from jax.experimental.pallas import triton as pltriton
 
     across, along = values.shape
@@ -133,11 +133,11 @@ def _paired(values: jax.Array, converts: bool) -> jax.Array:
     return pairs.astype(jnp.uint8)
 
 
-def _packed(codes: jax.Array) -> jax.Array:
-    """E2M1 `codes` (uint32 a code, `[rows, columns]`) two a byte, the even column's in the low nibble."""
-    across, along = codes.shape
-    shifts = jax.lax.broadcasted_iota(jnp.uint32, (across, along // 2, 2), 2) * jnp.uint32(4)
-    return jnp.sum(codes.reshape(across, along // 2, 2) << shifts, axis=2).astype(jnp.uint8)
+def packed(codes: jax.Array) -> jax.Array:
+    """E2M1 `codes` (uint32 a code, `[..., depth]`) two a byte, the even column's in the low nibble."""
+    shape = (*codes.shape[:-1], codes.shape[-1] // 2, 2)
+    shifts = jax.lax.broadcasted_iota(jnp.uint32, shape, len(shape) - 1) * jnp.uint32(4)
+    return jnp.sum(codes.reshape(shape) << shifts, axis=-1).astype(jnp.uint8)
 
 
 def _e4m3(ratio: jax.Array) -> jax.Array:
