@@ -462,8 +462,8 @@ def forward_price_work(
                              if (out := output_avals.get(at)) is not None else aval)
                         for at, (buf, aval) in buffers.items()}
                     launched = emission.launched_from(counted, stated_s, programs_s, buffers_s, mosaic=True)
-                    updated = dataclasses.replace(
-                        base_emitted, work=launched.work, programs=programs_s * cluster_size,
+                    updated = base_emitted._replace(
+                        work=launched.work, programs=programs_s * cluster_size,
                         warps=launched.warps, live=launched.live)
                     priced_launches.append(ForwardLaunchWork(updated, held, named))
                 return tuple(priced_launches)

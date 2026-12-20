@@ -630,8 +630,10 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
                     for feat in launches)
             return real_cal(target, family, launches, physics_seconds, **kwargs)
 
-        scope = contextlib.nullcontext() if merge_mode is None else generation.chosen(merge=merge_mode)
-        with pytest.MonkeyPatch.context() as mp, scope:
+        def scope():
+            return contextlib.nullcontext() if merge_mode is None else generation.chosen(merge=merge_mode)
+
+        with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(facts, "calibrated_seconds", _record_merge)
             merged._PLANNED.clear()
             _, m_work, m_grid = merged._planned_block(m_launch, gh200, merge=merge_mode)
@@ -644,11 +646,11 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
         assert chosen_seen[3] == raw_merge, (merge_mode, chosen_seen, raw_merge)
         assert cal_merge is not None and cal_merge > 0.0 and cal_merge != raw_merge, (
             merge_mode, cal_merge, raw_merge)
-        with pytest.MonkeyPatch.context() as mp, scope:
+        with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(facts, "calibrated_seconds", lambda _t, _f, _l, s, **_kw: s)
             merged._PLANNED.clear()
             raw_block, _, raw_programs = merged._planned_block(m_launch, gh200, merge=merge_mode)
-        with pytest.MonkeyPatch.context() as mp, scope:
+        with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(
                 facts, "calibrated_seconds",
                 lambda _t, _f, ls, s, **_kw: s * (4.0 if ls[0]["programs"] == raw_programs else 0.25),
