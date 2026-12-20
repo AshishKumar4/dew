@@ -1621,13 +1621,19 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
 
     # Row 18988: `rows`-family Mosaic `KernelOp` (`RmsForward`) produces real Layer 2 features and active
     # calibration on `gh200` through a real priced launch, and `merged.priced_launch` quotes `rows` too.
+    import numpy as np
+
     from dew.nn import programs
     from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.templates import attention_algebra, merged
 
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
-    x_s = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
-    scale_s = jax.ShapeDtypeStruct((2048,), jnp.bfloat16)
+    gh200_dev = compile_only_gpus("sm90", 1)[0]
+    gh200_sh = jax.sharding.NamedSharding(
+        jax.sharding.Mesh(np.asarray([gh200_dev]), ("x",)), jax.sharding.PartitionSpec())
+    x_s = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16, sharding=gh200_sh)
+    scale_s = jax.ShapeDtypeStruct((2048,), jnp.bfloat16, sharding=gh200_sh)
     with generation.assumed(gh200):
         with tuning.seen() as seen_rows:
             jax.eval_shape(
