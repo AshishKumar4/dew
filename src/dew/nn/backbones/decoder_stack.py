@@ -925,24 +925,10 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # than every merge site's `[B, S, blocks, D]` one held live to the pass's end (row 11713); every
             # run a pass's bank reaches is one of these, its message blocks' among them (row 11821).
             x, prior_bank = formed_together(x, prior_bank)
-        inputs = None if per_layer_input is None else per_layer_input.span(first, count)
         periodic = isinstance(run, PipelineStage)
-        store = kv_store if count == 1 or specs[first].kv_shared else None
-        if periodic:
-            store = None
-            if inputs is not None:
-                # The layer axis `[B, S, L, ...]`, split into repeats of the period `[B, S, L / period,
-                # period, ...]`, scans over the repeats.
-                period = len(run.specs)
-                inputs = jax.tree.map(lambda leaf, period=period: leaf.reshape(
-                    *leaf.shape[:2], leaf.shape[2] // period, period, *leaf.shape[3:]), inputs)
-
-        read_rows = (prior_bank.rows(first, count) if isinstance(prior_bank, ReadBank | PeriodReads) or (
-            isinstance(prior_bank, SpanReads) and prior_bank.parameters is not None) else None)
-        if periodic and read_rows is not None:
-            period = len(run.specs)
-            read_rows = jax.tree.map(lambda leaf, width=period: leaf.reshape(
-                -1, width, *leaf.shape[1:]), read_rows)
+        inputs, store, read_rows = _run_inputs_and_rows(
+            run, specs[first], first, count, periodic=periodic, kv_store=kv_store,
+            per_layer_input=per_layer_input, prior_bank=prior_bank)
 
         def step(layer, carry, per_layer_input, store, *, row=None, bank=prior_bank):
             # A provider writes its keys and values into the store it is given; inside a lifted
@@ -1020,6 +1006,24 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                                  fetching=fetching, train=train, decode=decode, remat=remat,
                                  read_rows=read_rows)
     return x
+
+
+def _run_inputs_and_rows(run, first_spec: LayerSpec, first: int, count: int, *, periodic: bool,
+                         kv_store, per_layer_input, prior_bank):
+    """Prepare per-layer inputs, KV store, and residual-read rows for one scanned or singleton run."""
+    inputs = None if per_layer_input is None else per_layer_input.span(first, count)
+    store = None if periodic else (kv_store if count == 1 or first_spec.kv_shared else None)
+    if periodic and inputs is not None:
+        period = len(run.specs)
+        inputs = jax.tree.map(lambda leaf, period=period: leaf.reshape(
+            *leaf.shape[:2], leaf.shape[2] // period, period, *leaf.shape[3:]), inputs)
+    read_rows = (prior_bank.rows(first, count) if isinstance(prior_bank, ReadBank | PeriodReads) or (
+        isinstance(prior_bank, SpanReads) and prior_bank.parameters is not None) else None)
+    if periodic and read_rows is not None:
+        period = len(run.specs)
+        read_rows = jax.tree.map(lambda leaf, width=period: leaf.reshape(
+            -1, width, *leaf.shape[1:]), read_rows)
+    return inputs, store, read_rows
 
 
 def _first_read_row(prior_bank, read_rows):

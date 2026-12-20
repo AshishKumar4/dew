@@ -44,10 +44,9 @@ from typing import Any, Literal, NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax.core.scope import PRNGSequenceFilter
 from flax import linen as nn
 from flax.core import lift
-from flax.core.scope import DenyList, intersect_filters, is_filter_empty
+from flax.core.scope import DenyList, PRNGSequenceFilter, intersect_filters, is_filter_empty
 from flax.linen.transforms import lift_direct_transform
 
 from dew import _cache, _records
@@ -2052,7 +2051,7 @@ class _Passes:
             or (scope is not None and not is_filter_empty(intersect_filters(scope.mutable, broadcast))))
         split_rngs: dict[PRNGSequenceFilter, bool]
         if self.pass_rngs is not None and scope is not None:
-            split_rngs = {name: False for name in scope.rngs}
+            split_rngs = dict.fromkeys(scope.rngs, False)
         else:
             split_rngs = {'params': False, 'dropout': True}
         scan = nn.scan(later, variable_axes={stacked: 0}, variable_carry='cache' if shared else False,
