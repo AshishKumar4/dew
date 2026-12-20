@@ -1207,6 +1207,7 @@ def _check_b200_serving_preserves_split_pick() -> None:
                 tuned_cached = serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
                 assert tuned_cached is not untuned_exe
                 decode_program.released()
+                _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
                 planned_calls.clear()
                 serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
                 assert planned_calls and all(
