@@ -457,7 +457,76 @@ def _assert_one_setup_and_emulated_pricing(ci, tmp_path) -> None:
     emulated = ci.planning.emulated_entries(
         "3.12", emulated_rows, {"rows": {"3.12:tests/test_setup_cold.py#@users": 700.0}}, {},
     )
-    assert len(emulated) == 1 and emulated[0]["weight"] == 700.0
+    # Missing planned component gets EMULATED_SECONDS (600 s) on top of the measured 700 s users process.
+    assert len(emulated) == 1 and emulated[0]["weight"] == 700.0 + ci.planning.EMULATED_SECONDS
+    emulated_missing_users = ci.planning.emulated_entries(
+        "3.12", emulated_rows, {"rows": {"3.12:tests/test_setup_cold.py": 200.0}}, {},
+    )
+    assert len(emulated_missing_users) == 1
+    assert emulated_missing_users[0]["weight"] == 200.0 + ci.planning.EMULATED_SECONDS
+    _assert_deadline_floor_and_scoped_plan(ci, tmp_path)
+
+
+def _assert_deadline_floor_and_scoped_plan(ci, tmp_path):
+    """Heaviest observed shard floors both whole-file projection and single-task recuts; scoped plans ignore
+    unrelated malformed siblings even when previously timed."""
+    deadline_rows = {
+        "rows": {
+            "3.12:tests/test_setup_cold.py#1/3": 50.0,
+            "3.12:tests/test_setup_cold.py#2/3": 900.0,
+            "3.12:tests/test_setup_cold.py#3/3": 50.0,
+        },
+    }
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"tests/test_setup_cold.py::test_{index}": [18.75, None, 0] for index in range(8)
+    }))
+    deadline_cut = [
+        (e["split"], e["weight"])
+        for e in ci.plan(480.0, deadline_rows)
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(deadline_cut) >= 3
+    written(tmp_path, {
+        "test_grouped_deadline.py": (
+            "import pytest\n"
+            + "".join(
+                f"@pytest.mark.shared_setup('one')\ndef test_{index}():\n    pass\n"
+                for index in range(8)
+            )
+        ),
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        **{f"tests/test_setup_cold.py::test_{index}": [18.75, None, 0] for index in range(8)},
+        **{f"tests/test_grouped_deadline.py::test_{index}": [18.75, None, 0] for index in range(8)},
+        "tests/test_broken_setup.py::test_x": [10.0, None, 0],
+    }))
+    written(tmp_path, {
+        "test_broken_setup.py": (
+            "import pytest\npytestmark = pytest.mark.shared_setup(123)\ndef test_x(): pass\n"
+        ),
+    })
+    try:
+        collapsed = [
+            (e["split"], e["weight"])
+            for e in ci.plan(
+                480.0,
+                {
+                    "rows": {
+                        "3.12:tests/test_grouped_deadline.py#1/3": 50.0,
+                        "3.12:tests/test_grouped_deadline.py#2/3": 900.0,
+                        "3.12:tests/test_grouped_deadline.py#3/3": 50.0,
+                    },
+                },
+                selected=("3.12", ["tests/test_grouped_deadline.py"]),
+            )
+            if e["python"] == "3.12" and e["tests"] == "tests/test_grouped_deadline.py"
+        ]
+        assert len(collapsed) == 1 and collapsed[0][0] == "" and collapsed[0][1] >= 900.0
+        scoped = ci.plan(650.0, {}, selected=("3.12", ["tests/test_setup_cold.py"]))
+        assert [e["tests"] for e in scoped] == ["tests/test_setup_cold.py"]
+    finally:
+        (tmp_path / "tests/test_broken_setup.py").unlink(missing_ok=True)
+        (tmp_path / "tests/test_grouped_deadline.py").unlink(missing_ok=True)
 
 
 def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(ci, tmp_path):

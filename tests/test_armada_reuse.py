@@ -80,6 +80,28 @@ def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_unifo
     ci.task("3.12", [cpu_file], "", out, 120)
     same, = json.loads(out.read_text())["rows"]
     assert same["exitCode"] == 0 and same["cached"]
+    # Real ci.py task records post-deselection cpu_eligible/device_only on fresh and reused rows (row 18996).
+    mix_file = "tests/test_skip_elig.py"
+    written(tmp_path, {
+        "test_skip_elig.py": (
+            "import pytest\n"
+            "def test_ok(): pass\n"
+            "def test_skip_cpu(): pytest.skip('needs 8 devices')\n"
+            "@pytest.mark.gpu\n"
+            "def test_skip_gpu(): pytest.skip('gpu only')\n"
+        ),
+    })
+    ci.task("3.12", [mix_file], "", out, 120)
+    fresh_mix, = json.loads(out.read_text())["rows"]
+    want_cpu = [f"{mix_file}::test_ok", f"{mix_file}::test_skip_cpu"]
+    want_dev = [f"{mix_file}::test_skip_gpu"]
+    assert not fresh_mix.get("cached") and fresh_mix["cpu_eligible"] == want_cpu
+    assert fresh_mix["device_only"] == want_dev
+    assert fresh_mix["skipped"] == [f"{mix_file}::test_skip_cpu", f"{mix_file}::test_skip_gpu"]
+    ci.task("3.12", [mix_file], "", out, 120)
+    cached_mix, = json.loads(out.read_text())["rows"]
+    assert cached_mix["cached"] and cached_mix["cpu_eligible"] == want_cpu
+    assert cached_mix["device_only"] == want_dev and cached_mix["skipped"] == fresh_mix["skipped"]
 
 
 def planned_checkout(ci, root: Path, monkeypatch, cache_worker,

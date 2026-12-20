@@ -480,12 +480,30 @@ def epochs_first(python: str, tests: list[str], group: str, common: str, network
 @dataclasses.dataclass
 class Processes:
     """A task's pytest runs (`ran_in_processes`): its last's `watched_pytest` result, each earlier one's
-    reported cases and output, how many ran, and what its first selected (recycle.py's `SELECTED`)."""
+    reported cases and output, how many ran, what its first selected (recycle.py's `SELECTED`), and its
+    first segment's post-deselection skip eligibility (`DEW_ELIGIBILITY`)."""
     last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict]
     earlier: list[ET.Element]
     outputs: list[str]
     segments: int
     first_selected: list[str]
+    first_elig: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+_ELIGIBILITY_PLUGIN = (
+    "import json, os\n"
+    "def pytest_collection_finish(session):\n"
+    "    by_file = {}\n"
+    "    for item in session.items:\n"
+    "        name = item.nodeid.split('::', 1)[0]\n"
+    "        bucket = by_file.setdefault(name, {'cpu_eligible': [], 'device_only': []})\n"
+    "        key = 'device_only' if (item.get_closest_marker('gpu') or item.get_closest_marker('tpu')) "
+    "else 'cpu_eligible'\n"
+    "        bucket[key].append(item.nodeid)\n"
+    "    out = {k: {m: sorted(v) for m, v in b.items()} for k, b in by_file.items()}\n"
+    "    with open(os.environ['DEW_ELIGIBILITY'], 'w') as fh:\n"
+    "        json.dump(out, fh)\n"
+)
 
 
 RECORDS = "DEW_RECORDS"
@@ -522,9 +540,13 @@ def ran_in_processes(base: list[str], resumes: bool,
     python, tests, group = named
     # A resuming task's, or a dry prepare's, tests set aside as they pass; a dry prepare's run past a recycle.
     sets_aside = resumes or recycle_at is not None
-    command = [*base, *(["-p", "progress"] if sets_aside else []),
+    (root / "dew_eligibility.py").write_text(_ELIGIBILITY_PLUGIN)
+    elig_file = root / "eligibility.json"
+    command = [*base, "-p", "dew_eligibility", *(["-p", "progress"] if sets_aside else []),
                *(["-p", "recycle"] if recycle_at is not None else [])]
     environment = environment_of(aside if sets_aside else None)
+    py_path = os.pathsep.join(filter(None, [str(root), environment.get("PYTHONPATH")]))
+    environment = {**environment, "DEW_ELIGIBILITY": str(elig_file), "PYTHONPATH": py_path}
     recycled, selected = root / "recycled", root / "recycle-selected.json"
     if recycle_at is not None:
         environment = {**environment, ci.recycle.RECYCLE_AT: str(recycle_at),
@@ -533,11 +555,12 @@ def ran_in_processes(base: list[str], resumes: bool,
     outputs: list[str] = []
     last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict] | None = None
     first_selected: list[str] = []
+    first_elig: dict[str, Any] = {}
     recycles = 0
     before = ci.untracked() if recycle_at is not None else set()
     while True:
         # Each process's own sidecars: none an earlier one left reads as this one's.
-        for sidecar in (recycled, report, pid, collection):
+        for sidecar in (recycled, report, pid, collection, elig_file):
             sidecar.unlink(missing_ok=True)
         # What is left of the task's end, read once as its pytest starts.
         if (left := ends - time.monotonic()) <= 0:
@@ -555,6 +578,7 @@ def ran_in_processes(base: list[str], resumes: bool,
         returncode, output, expired = last[0], last[1], last[2]
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
+            first_elig = ci.read_json(elig_file) or {}
         done, _ = ci.reported_cases(report)
         stopped = recycled.read_text() if recycled.is_file() else None
         if (expired or stopped is None or returncode != ci.INTERRUPTED
@@ -568,7 +592,7 @@ def ran_in_processes(base: list[str], resumes: bool,
     # Its last's result, its output every process's.
     returncode, output, expired, dump, opened, wrote, evidence = last
     last = (returncode, "\n".join([*outputs, output]), expired, dump, opened, wrote, evidence)
-    return ci.Processes(last, earlier, outputs, recycles + 1, first_selected)
+    return ci.Processes(last, earlier, outputs, recycles + 1, first_selected, first_elig)
 
 
 def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element],
@@ -593,16 +617,27 @@ def graded_across(name: str, red: list[str], failed: list, own: list[ET.Element]
     return red_before + red, failed_before + failed, before + own
 
 
-def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float]) -> dict:
+def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float],
+              collection_info: Mapping[str, Any] = MappingProxyType({})) -> dict:
     """Row `name`'s tests, each by its node with its seconds (`tests`): its cases `own`, a run past a
     recycle's earlier ones among them (`graded_across`), and the tests a recalled attempt passed, which it
-    set aside (`progress.resumed`); and those of them pytest skipped (`skipped`), by which a lane's runner
-    tells a file whose every test skipped (a GPU file on a CPU host) from one that ran (dew-ops run_tests,
-    row 14313)."""
-    return {"tests": {**{node: seconds for node, seconds in done_before.items()
-                         if ci.grading.holds(name, node)},
-                      **{ci.grading.node_of(case): float(case.get("time") or 0) for case in own}},
-            "skipped": sorted({ci.grading.node_of(case) for case in own if case.find("skipped") is not None})}
+    set aside (`progress.resumed`); those of them pytest skipped (`skipped`); and the post-deselection
+    `cpu_eligible`/`device_only` node IDs recorded during collection so fresh and cached rows alike carry
+    skip eligibility without re-collecting (rows 14313, 18996)."""
+    out: dict[str, Any] = {
+        "tests": {**{node: seconds for node, seconds in done_before.items()
+                     if ci.grading.holds(name, node)},
+                  **{ci.grading.node_of(case): float(case.get("time") or 0) for case in own}},
+        "skipped": sorted({ci.grading.node_of(case) for case in own if case.find("skipped") is not None}),
+    }
+    if "cpu_eligible" in collection_info or "device_only" in collection_info:
+        out["cpu_eligible"] = sorted(
+            node for node in collection_info.get("cpu_eligible", ()) if ci.grading.holds(name, node)
+        )
+        out["device_only"] = sorted(
+            node for node in collection_info.get("device_only", ()) if ci.grading.holds(name, node)
+        )
+    return out
 
 
 def tested(python: str, tests: list[str], split: str, out: Path, deadline: float, cache: str, grace: float,
@@ -665,6 +700,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     # How collection found each file: a file with no row is green only where every test it holds was set aside
     # by the selection, as pytest reported it (executed.py); a run that wrote no report greens nothing.
     counts = ci.read_json(collection) or {}
+    elig_counts = processes.first_elig
     ran = []
     stood = ci.followed.visited(ci.followed.log_events(log)) if expired or not reported else []
     # The file its tests were in where it stopped; a process of one file stalled before any test, that file.
@@ -681,38 +717,25 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     # collection and visits its own: a GPU lane runs each such row in a task of its own (`lane_units`).
     for name in tests:
         own = [case for case in terminal if ci.grading.of(case, name)]
-        red, failed, cause = ci.grading.graded(name, own, terminal, counts.get(ci.grading.owning(name), {}),
+        owner = ci.grading.owning(name)
+        red, failed, cause = ci.grading.graded(name, own, terminal, counts.get(owner, {}),
                                                reported, returncode, deadline if expired else None,
                                                running, pid.is_file(), running)
         if processes.segments > 1:
             red, failed, own = ci.graded_across(name, red, failed, own, processes, done_before)
-        # A file that never started in a task that ran out of time has no seconds (`deadline_shares`): its
-        # row is `unobserved`, and armada weighs no plan by it.
-        unobserved = name not in shares
-        seconds = shares.get(name, 0.0)
-        # armada times a file at the sum of its rows' timings, a split file's groups together, each
-        # Python's apart; a check-1 site's judge apart from its file, its pooling no part of the file's tasks.
+        unobserved, seconds = name not in shares, shares.get(name, 0.0)
         ran.append({"name": ci.row(python, name, group), "exitCode": 1 if red else 0, "seconds": seconds,
-                    # A stall's stacks whole, then the end of what pytest wrote; a red's capture and its
-                    # stall's or signal's record among its artifacts (`watched_pytest`).
                     "output": "\n".join(red + ([dump[:12000]] if dump else [])
                                             + ([output[-12000:]] if red else [])),
-                              **(evidence if red else {}),
-                              # Its first failed test's exception as pytest gave it ("RuntimeError: ...").
-                              **({"first_failure": failed[0][2].get("message") or ""} if failed else {}),
-                    # Where the task ran out of time, a file that never started: no seconds to time it by.
-                              **({"unobserved": True} if unobserved else {}),
-                    # A pytest a signal ended, its file's red whole: the signal, for whoever it routes to.
-                              **({"signal": -returncode} if red and not expired and returncode is not None
-                                 and returncode < 0 else {}),
-                              **ci.row_tests(name, own, done_before),
-                    # The tests that missed a shared store, a program or derivation (`grading.compiled_cold`),
-                    # an earlier attempt's among them (`progress.resumed`): their seconds are a cold run's,
-                              # which the durations record keeps apart (`folded_entries`).
-                              **({"cold": cold} if (cold := sorted(set(ci.grading.compiled_cold(own)) | {
-                         node for node in cold_before if ci.grading.holds(name, node)})) else {}),
+                    **(evidence if red else {}),
+                    **({"first_failure": failed[0][2].get("message") or ""} if failed else {}),
+                    **({"unobserved": True} if unobserved else {}),
+                    **({"signal": -returncode} if red and not expired and returncode is not None
+                       and returncode < 0 else {}),
+                    **ci.row_tests(name, own, done_before, elig_counts.get(owner, {})),
+                    **({"cold": cold} if (cold := sorted(set(ci.grading.compiled_cold(own)) | {
+                        node for node in cold_before if ci.grading.holds(name, node)})) else {}),
                     "ynn_switched": ci.grading.ynn_switched(own), "cells": ci.grading.flow_cells(own),
-                    # The task's resident peak, its tests' bound of their memory (`task_peak`).
                     **({"peak": peak} if peak is not None else {}),
                     **judging(python, name, site, ci.row(python, name, group if site or variant.startswith(
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
