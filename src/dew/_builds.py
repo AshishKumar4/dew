@@ -198,21 +198,14 @@ def _tpu_plugin_loaded() -> bool:
 
 
 def _tpu_registered_build() -> str | None:
-    """Registered plugin build (`xla_bridge.plugin_build` / `_backend_factories['tpu'].build`) of
-    JAX's `'tpu'` backend, without initializing a new backend."""
+    """Registered plugin build (`_backend_factories['tpu'].build`) of JAX's `'tpu'` backend,
+    independent of whether a client is attached."""
     import importlib
     import importlib.util
 
     if importlib.util.find_spec("jax._src.xla_bridge") is None:
         return None
     xla_bridge = importlib.import_module("jax._src.xla_bridge")
-    backends = vars(xla_bridge).get("_backends")
-    client = backends.get("tpu") if isinstance(backends, dict) else None
-    plugin_build = vars(xla_bridge).get("plugin_build")
-    if client is not None and callable(plugin_build):
-        raw = plugin_build(client)
-        if raw:
-            return str(raw)
     factories = vars(xla_bridge).get("_backend_factories")
     registration = factories.get("tpu") if isinstance(factories, dict) else None
     if registration is not None and registration.build:
