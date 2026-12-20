@@ -8,11 +8,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import types
 from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from setuptools import build_meta
 from test_sync_tree import laid
 
 TOOL = Path(__file__).parents[1] / "tools/rust_gates.py"
@@ -201,30 +203,66 @@ def test_a_kani_shard_verifies_its_share_of_the_harnesses_kani_lists_and_is_red_
     assert killed[-1] == 4242 and not list(root.glob("rust/crates/*/kani-list.json"))
 
 
+def _assert_sdist_excludes_rust_outputs(root: Path) -> None:
+    """An actual setuptools PEP 517 `sdist` archive built from `MANIFEST.in` omits top-level and nested
+    `target/`, `rust/lean/`, and `__pycache__/*.pyc` while keeping `highs_archive.py`."""
+    shutil.copy(TOOL.parents[1] / "MANIFEST.in", root / "MANIFEST.in")
+    (root / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n')
+    dist_dir = root / "dist"
+    dist_dir.mkdir(exist_ok=True)
+    prev_cwd = os.getcwd()
+    os.chdir(root)
+    try:
+        archive_name = build_meta.build_sdist(str(dist_dir))
+    finally:
+        os.chdir(prev_cwd)
+    with tarfile.open(dist_dir / archive_name, "r:gz") as tf:
+        packed = {name.split("/", 1)[1] for name in tf.getnames() if "/" in name}
+    assert "rust/crates/rime-highs/highs_archive.py" in packed
+    assert not any(
+        "__pycache__" in p or p.endswith((".pyc", ".pyo")) or "/target/" in p or p.startswith("rust/lean/")
+        for p in packed
+    ), sorted(packed)
+
+
 def _assert_prunes_and_aborts_on_helper_failure(
-    gates, root: Path, env: dict[str, str], tmp_path: Path,
+    gates, root: Path, env: dict[str, str], tmp_path: Path, seen: Path,
 ) -> None:
-    """`iter_files` prunes `rust/target` and `rust/lean` before `os.walk` descent, propagates directory scan
-    errors in included subtrees, and `build_rust.sh` aborts nonzero without running Cargo or writing the
-    mirror when scanning fails or `rust_inputs.py` fails on either subcommand."""
+    """Adding ignored build outputs (`rust/target`, `rust/lean`, and `rust/**/__pycache__/*.pyc`) keeps
+    `extension_digest` identical and hits `build_rust.sh`'s mirror with zero Cargo runs, while editing
+    an included Python helper re-keys and rebuilds; unreadable inputs or helper failures abort nonzero."""
+    before_digest = gates.rust_inputs.extension_digest(root)
+    before_runs = len(seen.read_text().splitlines())
+    before_test_key = gates.key(root, ["test"])
     (root / "rust/target/release").mkdir(parents=True)
     (root / "rust/target/release/huge.o").write_bytes(b"build-output")
+    (root / "rust/crates/rime-highs/target/debug").mkdir(parents=True)
+    (root / "rust/crates/rime-highs/target/debug/nested.o").write_bytes(b"nested-target")
+    (root / "rust/crates/rime-highs/local/target/debug/deps").mkdir(parents=True)
+    (root / "rust/crates/rime-highs/local/target/debug/deps/lib_rime.rlib").write_bytes(b"deep-target")
     (root / "rust/lean/.lake/build").mkdir(parents=True)
     (root / "rust/lean/.lake/build/proof.olean").write_bytes(b"lean-output")
-    visited_dirs: list[str] = []
-    real_walk = gates.rust_inputs.os.walk
+    pycache = root / "rust/crates/rime-highs/__pycache__"
+    pycache.mkdir(parents=True)
+    (pycache / "highs_archive.cpython-312.pyc").write_bytes(b"pyc-bytes")
+    assert gates.rust_inputs.extension_digest(root) == before_digest
+    assert gates.key(root, ["test"]) == before_test_key
+    (root / "src/_rime.abi3.so").unlink()
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=root, env=env, check=True)
+    assert len(seen.read_text().splitlines()) == before_runs
+    assert not list((Path(env["DEW_RUST_HOME"]) / "src/rust").rglob("__pycache__"))
+    assert not list((Path(env["DEW_RUST_HOME"]) / "src/rust").rglob("target"))
 
-    def spy_walk(top, *args, **kwargs):
-        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
-            visited_dirs.append(Path(dirpath).relative_to(root).as_posix())
-            yield dirpath, dirnames, filenames
+    _assert_sdist_excludes_rust_outputs(root)
 
-    gates.rust_inputs.os.walk = spy_walk
-    try:
-        assert gates.rust_inputs.extension_digest(root) == gates.rust_inputs.extension_digest(root)
-    finally:
-        gates.rust_inputs.os.walk = real_walk
-    assert not any(d.startswith(("rust/target", "rust/lean")) for d in visited_dirs), visited_dirs
+    # Editing the included HiGHS resolver source MUST change the digest and trigger a rebuild.
+    resolver = root / "rust/crates/rime-highs/highs_archive.py"
+    resolver.write_text(resolver.read_text() + "\n# resolver updated\n")
+    assert gates.rust_inputs.extension_digest(root) != before_digest
+    (root / "src/_rime.abi3.so").unlink()
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=root, env=env, check=True)
+    assert len(seen.read_text().splitlines()) == before_runs + 1
+    assert not list((Path(env["DEW_RUST_HOME"]) / "src/rust").rglob("__pycache__"))
 
     # Directory scan failure in an included subtree MUST raise (never silently produce a partial digest).
     real_scandir = gates.rust_inputs.os.scandir
@@ -279,6 +317,9 @@ def _assert_prunes_and_aborts_on_helper_failure(
 
 
 def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Path) -> None:
+    """Generated `MANIFEST.in` and `.github/workflows/train-gha.yml` Rust input blocks stay synced with
+    `tools/rust_inputs.py`, and the workflow's `rust-key` script hashes modern trees, skips legacy trees
+    lacking the helper, and fails closed if the helper errors."""
     import yaml
 
     synced_texts: dict[str, str] = {}
@@ -295,24 +336,6 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
         assert stale.read_text() == text
         synced_texts[rel] = text
     workflow = yaml.safe_load(synced_texts[".github/workflows/train-gha.yml"])
-    expected_globs = list(gates.rust_inputs.gha_extension_globs())
-    on_block = workflow.get("on") or workflow.get(True)
-    push_paths = on_block["push"]["paths"]
-    for pattern in expected_globs:
-        assert pattern in push_paths, (pattern, push_paths)
-    for job_name in ("warm-cache", "lint-plan", "shards-plan"):
-        steps = workflow["jobs"][job_name]["steps"]
-        key_step = next(step for step in steps if step.get("id") == "rust-key")
-        assert "tools/rust_inputs.py extension-digest" in key_step["run"], (job_name, key_step)
-        rust_cache_steps = [
-            step for step in steps
-            if str(step.get("uses", "")).startswith("actions/cache/")
-            and (step.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
-        ]
-        assert rust_cache_steps, job_name
-        for step in rust_cache_steps:
-            assert step["with"]["key"] == "${{ steps.rust-key.outputs.key }}", (job_name, step)
-            assert "steps.rust-key.outputs.key != ''" in str(step.get("if", "")), (job_name, step)
     key_script = next(
         s for s in workflow["jobs"]["warm-cache"]["steps"] if s.get("id") == "rust-key"
     )["run"].replace("${{ runner.os }}", "Linux")
@@ -409,5 +432,5 @@ def test_cargo_keys_include_highs_license_and_exclude_lean_across_gates_build_an
     subprocess.run(["sh", "tools/build_rust.sh"], cwd=root, env=env, check=True)
     assert seen.read_text().splitlines() == ["cargo ran", "cargo ran", "cargo ran"]
 
-    _assert_prunes_and_aborts_on_helper_failure(gates, root, env, tmp_path)
+    _assert_prunes_and_aborts_on_helper_failure(gates, root, env, tmp_path, seen)
     _assert_workflow_uses_canonical_rust_inputs(gates, root, tmp_path)

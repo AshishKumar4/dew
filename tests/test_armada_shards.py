@@ -1453,20 +1453,35 @@ worker.wait()
     assert _reaped(burner_stat), "the expired task's separate-session grandchild was not reaped"
 
 
-def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(tmp_path):
+def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(tmp_path, monkeypatch):
     """When the inner helper stalls (SIGSTOP before its inner timer fires) or dies externally (SIGKILL with
     a live separate-session descendant), the outer per-task subreaper scope kills/adopts and reaps every
-    generation through ECHILD, reports `cpu_seconds=None`, and preserves `-9` on external SIGKILL."""
+    generation through ECHILD, reports `cpu_seconds=None`, and preserves `-9` on external SIGKILL; missing
+    payload executables and helper fork failures raise `PayloadLaunchError` cleanly."""
     import concurrent.futures
     import contextlib
+    import errno
     import os
     import signal
 
     shard_task = load("shard_task", "tools/armada")
-    missing_rc, _, missing_timed_out, missing_cpu = shard_task.ran(
-        [str(tmp_path / "does-not-exist-binary")], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0,
-    )
-    assert missing_rc != 0 and not missing_timed_out and missing_cpu is None
+    with pytest.raises(shard_task.PayloadLaunchError):
+        shard_task.ran(
+            [str(tmp_path / "does-not-exist-binary")], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0,
+        )
+
+    # Helper creation failure (`os.fork` raising OSError) emits explicit `launch_failed` status.
+    status_r, status_w = os.pipe()
+    ctrl_r, ctrl_w = os.pipe()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(shard_task.os, "fork", lambda: (_ for _ in ()).throw(OSError(errno.EAGAIN, "busy")))
+            assert shard_task._scope_main(10.0, status_w, ctrl_r, ["true"]) == 0
+        meta = shard_task._read_pipe_json(status_r)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(ctrl_w)
+    assert meta.get("launch_failed") is True and meta.get("returncode") is None
 
     for mode in ("stall", "sigkill"):
         case_dir = tmp_path / mode

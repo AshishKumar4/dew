@@ -342,11 +342,11 @@ while [ "$pinned" -eq 0 ]; do
 
   # The checkout's sources into the kept source directory, a file rewritten only where its bytes differ
   # (an unchanged file keeps its time there), so cargo's fingerprints see only what changed.
-  sync_except=$(python3 "$tools/rust_inputs.py" sync-except)
-  [ -n "$sync_except" ] || { echo "build_rust.sh: failed to resolve sync exclusions" >&2; exit 1; }
+  sync_args=$(python3 "$tools/rust_inputs.py" sync-args)
+  [ -n "$sync_args" ] || { echo "build_rust.sh: failed to resolve sync exclusions" >&2; exit 1; }
   set --
-  for sub in $sync_except; do
-    set -- "$@" --except "$sub"
+  for arg in $sync_args; do
+    set -- "$@" "$arg"
   done
   python3 "$tools/sync_tree.py" rust "$home/src/rust" "$@"
   if [ -f rust-toolchain.toml ]; then
