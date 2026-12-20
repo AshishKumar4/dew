@@ -864,14 +864,17 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
 
 def _measured_basis(timings: dict, python: str, name: str, cut: int, recorded) -> float | None:
     """The recorded test-work sum on the same warm/cold basis as `name`'s prior measured `cut` rows:
-    None when every prior row of the cut is marked cold in `timings['cold_rows']` (or the file has no
-    cold/warm gap), else the sum over each group's cold or warm unit weights matching its own tag."""
+    None when every prior row of the cut is marked cold in `timings['cold_rows']` (or `'cold_files'`
+    for a whole-file `timings['files']` measure), else the sum over each group's cold or warm unit
+    weights matching its own tag."""
     if name not in recorded.warm_units:
         return None
     cold_rows = set(timings.get("cold_rows", ()))
     warm = recorded.warm_units[name]
     if cut <= 1:
-        return None if ci.row(python, name, "") in cold_rows else sum(warm)
+        key = ci.row(python, name, "")
+        cold_whole = set(timings.get("cold_files", ())) if key in timings.get("files", {}) else cold_rows
+        return None if key in cold_whole else sum(warm)
     cold = recorded.units[name]
     groups = [run for run in ci.session.groups(cold, cut) if run]
     if len(groups) != cut:

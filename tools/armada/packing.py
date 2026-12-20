@@ -180,13 +180,12 @@ def at_commit(commit: str, name: str) -> bytes | None:
 
 def borrowed(timings: dict, python: str) -> dict:
     """`timings` with each file's and row's time `python` has none of taken from another Python's
-    (the most of theirs), carrying `cold_rows` provenance from the winning donor row: secondary Pythons
-    run every file only on the census, and a file weighed by its tests' least recorded times instead is
-    dispatched late by armada's longest-first order."""
-    cold_rows = set(timings.get("cold_rows", ()))
-    borrowed_cold = set(cold_rows)
-
-    def filled(times: dict) -> dict:
+    (the most of theirs), carrying `cold_rows`/`cold_files` provenance separately from the winning donor
+    key: secondary Pythons run every file only on the census, and a file weighed by its tests' least
+    recorded times instead is dispatched late by armada's longest-first order."""
+    def filled(times: dict, cold_key: str) -> tuple[dict, list[str]]:
+        cold_source = set(timings.get(cold_key, ()))
+        borrowed_cold = set(cold_source)
         others: dict[str, tuple[float, str]] = {}
         # A map task's seconds are its own Python's, under its task's name (`site_task`).
         for name, seconds in times.items():
@@ -199,17 +198,17 @@ def borrowed(timings: dict, python: str) -> dict:
                 if prev is None or seconds > prev[0]:
                     others[target] = (seconds, name)
         for target, (_, donor) in others.items():
-            if donor in cold_rows:
+            if donor in cold_source:
                 borrowed_cold.add(target)
-        return {**times, **{target: seconds for target, (seconds, _) in others.items()}}
+        return {**times, **{target: seconds for target, (seconds, _) in others.items()}}, sorted(borrowed_cold)
 
-    updated = {
-        **timings,
-        "files": filled(timings.get("files", {})),
-        "rows": filled(timings.get("rows", {})),
-    }
-    if borrowed_cold:
-        updated["cold_rows"] = sorted(borrowed_cold)
+    files, cold_files = filled(timings.get("files", {}), "cold_files")
+    rows, cold_rows = filled(timings.get("rows", {}), "cold_rows")
+    updated = {**timings, "files": files, "rows": rows}
+    if cold_files:
+        updated["cold_files"] = cold_files
+    if cold_rows:
+        updated["cold_rows"] = cold_rows
     return updated
 
 

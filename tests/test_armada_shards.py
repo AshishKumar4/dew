@@ -372,6 +372,17 @@ def _assert_cold_setup_and_census_cuts(ci, tmp_path) -> None:
         if e["python"] == "3.14" and e["tests"] == "tests/test_setup_cold.py"
     ]
     assert census_314 == setup_warm
+    # A warm whole-file `files` timing stays on the warm basis even when `cold_rows` holds a cold whole row,
+    # while a `cold_files` tag keeps the whole-file timing on the cold basis across census borrowing too.
+    whole_cold = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {
+            "files": {"3.12:tests/test_setup_cold.py": 1290.0},
+            "cold_files": ["3.12:tests/test_setup_cold.py"],
+        }, census=True)
+        if e["python"] == "3.14" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(whole_cold) == 2 and all(weight == 645.0 for _, weight in whole_cold)
 
 
 def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(ci, tmp_path):
