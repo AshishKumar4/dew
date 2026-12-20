@@ -724,14 +724,11 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
         members.extend(nodes)
         complete = complete and bool(nodes)
         whole = files.get(ci.row(python, name, ""))
-        row_time = timings.get("rows", {}).get(ci.row(python, name, group)) if group else None
         if not group and whole is not None:
             # The record of named nodes can lag collection; the whole file's measured cost includes new nodes.
             parts.append(whole)
         elif nodes and all(prefix + n in work for n in nodes):
             parts.append(sum(work[prefix + n] for n in nodes))
-        elif row_time is not None:
-            parts.append(row_time)
         elif whole is not None:
             parts.append(whole / (int(group.split("/")[1]) if group else 1))
         else:
@@ -787,10 +784,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         files = ([name for name in every if name not in on_emulated] if python == ci.PYTHONS[0] or census
                  else [name for name in every if name in ci.NEWEST_FILES])
         timings = ci.borrowed(timings, python)
-        timed, guessed = file_weights(files, timings, python, recorded)
+        timed, guessed, cut_info = file_weights(files, timings, python, recorded)
         # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
         # its own; a file one group holds runs whole, alone, under its own row.
-        groups = file_groups(timed, min(target, budget), recorded, timings, python, guessed)
+        groups = file_groups(timed, min(target, budget), recorded, timings, python, guessed, cut_info)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
         marked = {name: shards[name] for name in files if name in shards}
         rows_of = [(name, "") for name in timed if name not in groups] + [
@@ -897,12 +894,13 @@ def _measured_basis(
 
 
 def file_weights(files: list[str], timings: dict, python: str, recorded
-                 ) -> tuple[dict[str, float | None], dict[str, "Imputed"]]:
+                 ) -> tuple[dict[str, float | None], dict[str, "Imputed"],
+                            dict[str, tuple[tuple[float, int], float | None]]]:
     """Each of `files`' seconds under `python`, as the fleet measured it (`measured_weights`), else as
-    estimated (`estimated`), floored at its recorded cold total plus any warm-measured setup where standing
-    non-site tests carry cold entries (`recorded.cold_floors`, `recorded.warm_units`), None where neither;
-    and those estimated, each named on stderr as an estimate with its cut and how many of its groups were
-    imputed, never taken for a measure."""
+    estimated (`estimated`), projected to a one-setup whole-file run floored at its recorded cold total
+    plus per-group setup (`cuts.cut_setup`) where standing non-site tests carry cold entries
+    (`recorded.cold_floors`, `recorded.warm_units`), None where neither; those estimated; and each
+    row-measured split cut's `(measured, basis)` carried directly into `file_groups` without re-deriving."""
     timed = ci.measured_weights(files, timings, python)
     guessed = ci.estimated([name for name, item in timed.items() if item is None], timings, python,
                            recorded.units)
@@ -914,6 +912,7 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
         **{name: None if item is None else item.seconds for name, item in timed.items()},
         **{name: each.seconds for name, each in guessed.items()},
     }
+    cut_info: dict[str, tuple[tuple[float, int], float | None]] = {}
     if recorded.cold_floors:
         floored: dict[str, float | None] = {}
         for name, seconds in merged.items():
@@ -922,31 +921,46 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                     basis = _measured_basis(
                         timings, python, name, measured_item.cut, recorded, source=measured_item.source,
                     )
-                    extra = max(seconds - basis, 0.0) / measured_item.cut if basis is not None else 0.0
-                    floored[name] = max(seconds, recorded.cold_floors[name] + extra)
+                    if measured_item.source == "rows" and measured_item.cut > 1:
+                        cut_info[name] = ((measured_item.seconds, measured_item.cut), basis)
+                    if basis is not None:
+                        setup = ci.cuts.cut_setup(
+                            recorded.units[name], seconds, measured_item.cut, measured_tests=basis,
+                        )
+                        whole_seconds = seconds - (measured_item.cut - 1) * setup
+                        floored[name] = max(whole_seconds, recorded.cold_floors[name] + setup)
+                    elif measured_item.cut > 1:
+                        setup = ci.cuts.cut_setup(recorded.units[name], seconds, measured_item.cut)
+                        whole_seconds = seconds - (measured_item.cut - 1) * setup
+                        floored[name] = max(whole_seconds, recorded.cold_floors[name])
+                    else:
+                        floored[name] = max(seconds, recorded.cold_floors[name])
                 else:
                     floored[name] = max(seconds, recorded.cold_floors[name])
             else:
                 floored[name] = seconds
         merged = floored
-    return merged, guessed
+    return merged, guessed, cut_info
 
 
 def file_groups(timed: Mapping[str, float | None], held: float, recorded,
-                timings: dict, python: str, guessed: Mapping[str, "Imputed"]
+                timings: dict, python: str, guessed: Mapping[str, "Imputed"],
+                cut_info: Mapping[str, tuple[tuple[float, int], float | None]] | None = None
                 ) -> dict[str, list[tuple[str, float]]]:
     """Each file of `timed` heavier than `held` seconds by the groups it is cut into (`cuts.weighed`), each
     a row of its own: its group's name (`G/N`, none where one group holds it) and weight, from the cut its
-    rows measured (deriving setup on the warm basis when prior rows ran warm before adding cold test
-    weights), else the cut its estimate imputed the rest of (`guessed`, `estimated`), which it keeps where
-    its groups still fit, so the groups that ran keep their rows. A file one group holds runs whole, alone,
-    under its own row, and is not here."""
+    rows measured (reusing `cut_info` derived in `file_weights` when available), else the cut its estimate
+    imputed the rest of (`guessed`, `estimated`), which it keeps where its groups still fit, so the groups
+    that ran keep their rows. A file one group holds runs whole, alone, under its own row, and is not here."""
     groups = {}
     for name, seconds in timed.items():
         if seconds is not None and seconds > held:
-            measured = ci.measured_cut(timings, python, name)
-            basis = (_measured_basis(timings, python, name, measured[1], recorded)
-                     if measured is not None and measured[1] > 1 else None)
+            if cut_info is not None and name in cut_info:
+                measured, basis = cut_info[name]
+            else:
+                measured = ci.measured_cut(timings, python, name)
+                basis = (_measured_basis(timings, python, name, measured[1], recorded)
+                         if measured is not None and measured[1] > 1 else None)
             if measured is None and (guess := guessed.get(name)) is not None and guess.cut is not None:
                 measured = (guess.seconds, guess.cut)
             elif measured is not None and measured[1] == 1:
@@ -1039,15 +1053,24 @@ def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], tim
     (`gpu`), one such task a GPU. Its rows are the lane's of the file, which no other task of the plan
     names."""
     files = list(rows)
+    row_times = timings.get("rows", {})
     measured = ci.measured_weights(files, timings, python)
     command = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
                "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
                "--cache={cache}", "--processes=1"]
-    return [{"name": f"{python}-emulated-{index}", "python": python, "tests": name, "split": "",
-             "rows": [ci.row(python, *row) for row in rows[name]],
-             "weight": (item.seconds if (item := measured.get(name)) is not None else None) or EMULATED_SECONDS,
-             "gpu": 1, "size": EMULATED_SIZE, "command": command, **stamped}
-            for index, name in enumerate(files, start=1)]
+    entries = []
+    for index, name in enumerate(files, start=1):
+        component_rows = [ci.row(python, *row) for row in rows[name]]
+        component_times = [row_times.get(key) for key in component_rows]
+        if component_times and all(value is not None for value in component_times):
+            weight = sum(float(value) for value in component_times if value is not None)
+        else:
+            item = measured.get(name)
+            weight = item.seconds if item is not None else EMULATED_SECONDS
+        entries.append({"name": f"{python}-emulated-{index}", "python": python, "tests": name, "split": "",
+                        "rows": component_rows, "weight": weight or EMULATED_SECONDS,
+                        "gpu": 1, "size": EMULATED_SIZE, "command": command, **stamped})
+    return entries
 """The cache policies whose tasks run alike what they run (`keyed`): a cold plan's rows are looked up as
 under 'on' and none is kept, so each task runs the rows 'on' would run had it kept none."""
 

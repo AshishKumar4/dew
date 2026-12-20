@@ -416,6 +416,28 @@ def _assert_cold_setup_and_census_cuts(ci, tmp_path) -> None:
         if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
     ]
     assert mixed_whole == [("", 670.0)]
+    # One-setup whole-file projection (15 s warm / 50 s cold -> 400 s cold tests; prior halves 260 s warm
+    # and 400 s cold -> 200 s setup each, 660 s cut total): whole-file cold run prices at 600 s <= 650 s
+    # target (not max(660, 600)), staying whole instead of paying setup twice.
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"tests/test_setup_cold.py::test_{index}": [15.0, 50.0, 0] for index in range(8)
+    }))
+    one_setup_timings = {
+        "rows": {"3.12:tests/test_setup_cold.py#1/2": 260.0, "3.12:tests/test_setup_cold.py#2/2": 400.0},
+        "cold_rows": ["3.12:tests/test_setup_cold.py#2/2"],
+    }
+    one_setup_whole = [
+        (e["split"], e["weight"])
+        for e in ci.plan(650.0, one_setup_timings)
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert one_setup_whole == [("", 600.0)]
+    one_setup_split = [
+        (e["split"], e["weight"])
+        for e in ci.plan(550.0, one_setup_timings)
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert one_setup_split == [("1/2", 400.0), ("2/2", 400.0)]
 
 
 def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(ci, tmp_path):
