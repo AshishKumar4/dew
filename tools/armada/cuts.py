@@ -30,21 +30,61 @@ def cut_setup(tests: list[float], seconds: float, cut: int, *,
     return max(seconds - basis, 0.0) / cut
 
 
+def _effective_units(
+    tests: list[float],
+    prior_runs: list[range],
+    setup: float,
+    measured_shards: Mapping[int, float] | None,
+) -> tuple[list[float], bool]:
+    """Per-unit lower-bound seconds for `tests` and whether any prior observed shard exceeded its
+    recorded estimate plus `setup`. Excess time inside an observed prior shard is spread over its
+    units so every canonical candidate group containing those units prices at least what was observed,
+    preserving 1-based shard indices even when trailing ranges become empty after test deletions."""
+    effective = list(tests)
+    any_excess = False
+    if not measured_shards or not prior_runs:
+        return effective, False
+    for index, run in enumerate(prior_runs, start=1):
+        if not run:
+            continue
+        obs = measured_shards.get(index)
+        if obs is None:
+            continue
+        recorded_run = sum(tests[run.start:run.stop])
+        if round(obs * 1000) > round((recorded_run + setup) * 1000):
+            any_excess = True
+            target_work = max(obs - setup, recorded_run)
+            if recorded_run > 0:
+                factor = target_work / recorded_run
+                for unit in range(run.start, run.stop):
+                    effective[unit] = tests[unit] * factor
+            else:
+                share = target_work / (run.stop - run.start)
+                for unit in range(run.start, run.stop):
+                    effective[unit] = share
+    return effective, any_excess
+
+
 def split(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
-          measured_tests: float | None = None) -> list[float]:
+          measured_tests: float | None = None,
+          measured_shards: Mapping[int, float] | None = None) -> list[float]:
     """The weights of the groups a file that took `seconds` as `cut` groups runs as. Of those
     seconds, what its recorded tests on the same warm/cold basis (`measured_tests`, else `sum(tests)`)
     leave is what each group paid besides its tests (its module's fixtures, imports and compiles, which
     a test's least recorded time does not hold), so each group weighs its `tests` plus that setup. The
-    file is cut (`session.groups`) into the fewest runs whose tests fit what the setup leaves of `target`,
-    at least half of it, capped at `WALL_CAP - setup`, so a file whose setup is most of a group is not
-    cut into slivers that each pay it again while still staying within the wall cap; a heavier test runs
-    alone. Counting the setup once a group, rather than scaling every test by the file's total, keeps a
-    file from being cut finer each run for the setup its last cut added. A file keeps the cut it ran as
-    while that cut's heaviest group, setup included, stays within `_keep_limit` and it is no finer than
-    twice what its seconds need, `KEPT` of the target left to each group (`needed`). This avoids unstable
-    boundaries when per-process setup varies. A file with no recorded time runs as equal counts of its
-    tests."""
+    file is cut (`session.groups` over unscaled `tests`, matching `split.py` and `run_keys.members`)
+    into the fewest runs whose tests fit what the setup leaves of `target`, at least half of it,
+    capped at `WALL_CAP - setup`, so a file whose setup is most of a group is not cut into slivers
+    that each pay it again while still staying within the wall cap; a heavier test runs alone.
+    Counting the setup once a group, rather than scaling every test by the file's total, keeps a file
+    from being cut finer each run for the setup its last cut added. A file keeps the cut it ran as
+    while that cut's heaviest group (applying `measured_shards` when provided, complete or partial),
+    setup included, stays within `_keep_limit` and it is no finer than twice what its seconds need,
+    `KEPT` of the target left to each group (`needed`), provided coarsening does not exceed
+    `_keep_limit` against observed shard floors. When an observed shard exceeds `_keep_limit`, every
+    candidate count is priced strictly on the worker's canonical `session.groups(tests, count)`
+    boundaries using observed unit lower bounds; if no legal recut improves on `cut`, the retained
+    cut preserves each shard's observed duration so over-budget shards stay visible."""
     test_total = sum(tests)
     if test_total <= 0:
         count = math.ceil(seconds / target)
@@ -52,25 +92,56 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
     basis = test_total if measured_tests is None else measured_tests
     setup = cut_setup(tests, seconds, cut, measured_tests=basis)
     total = max(seconds, test_total + cut * setup) if measured_tests is not None and basis < test_total else seconds
-    # The groups its measured seconds need, each planned within the target by `KEPT`: a group runs its
-    # tests at the fleet's pace, not the record's, which splits them (tests/test_step_memory.py, measured
-    # as 16 groups of 95 to 297 s, was cut afresh at the bare target into 7 of 473 s by its record, which
-    # ran 450 to 1,016 s; its 1/7 ran 5 cases at 185 s each, 924 s).
+    keep_limit = _keep_limit(session, target)
+    raw_prior = session.groups(tests, cut) if cut > 1 else []
+    prior_runs = [run for run in raw_prior if run]
+    effective, any_excess = _effective_units(tests, raw_prior, setup, measured_shards if cut > 1 else None)
+
+    def canonical_weights(count: int) -> list[float]:
+        return [sum(effective[run.start:run.stop]) + setup
+                for run in session.groups(tests, count) if run]
+
     needed = math.ceil(session.KEPT * total / target)
     if cut > 2 * needed:
-        # Cut finer than twice what its measured seconds need: as the fewest groups the target holds, each
-        # its share of those seconds by its tests' record, every group of the old cut having paid its setup
-        # again and the fleet's tests running at their own pace, not the record's (829caf4ff's cold suite:
-        # 3,401 groups ran a median 26 to 70 s against a 240 s target, each re-paying imports and compiles).
-        return [total * sum(tests[run.start:run.stop]) / test_total
-                for run in session.groups(tests, needed) if run]
-    heaviest = max(sum(tests[run.start:run.stop]) for run in session.groups(tests, cut)) if cut > 1 else None
-    if heaviest is not None and heaviest + setup <= _keep_limit(session, target):
-        count = cut
-    else:
+        coarse_runs = [run for run in session.groups(tests, needed) if run]
+        if not any_excess:
+            return [total * sum(tests[run.start:run.stop]) / test_total for run in coarse_runs]
+        coarse_weights = [
+            max(total * sum(tests[run.start:run.stop]) / test_total,
+                sum(effective[run.start:run.stop]) + setup)
+            for run in coarse_runs
+        ]
+        if coarse_weights and max(coarse_weights) <= keep_limit:
+            return coarse_weights
+    prior_weights = [sum(effective[run.start:run.stop]) + setup for run in prior_runs]
+    if prior_weights and max(prior_weights) <= keep_limit:
+        return prior_weights
+    if not any_excess:
         room = min(max(target - setup, target / 2), max(session.WALL_CAP - setup, 0.0))
         count = len(session.starts(session.milliseconds(tests), round(room * 1000)))
-    return [sum(tests[run.start:run.stop]) + setup for run in session.groups(tests, count) if run]
+        return [sum(tests[run.start:run.stop]) + setup for run in session.groups(tests, count) if run]
+    recut_target = min(target, session.WALL_CAP * session.WALL_FILL)
+    keep_fit: list[float] | None = None
+    best_weights: list[float] | None = None
+    best_max = math.inf
+    seen_counts: set[int] = set()
+    for candidate in range(1, len(tests) + 1):
+        weights = canonical_weights(candidate)
+        if not weights or len(weights) in seen_counts:
+            continue
+        seen_counts.add(len(weights))
+        heaviest = max(weights)
+        if heaviest <= recut_target:
+            return weights
+        if keep_fit is None and heaviest <= keep_limit:
+            keep_fit = weights
+        if heaviest < best_max or (heaviest == best_max and len(weights) == len(prior_runs)):
+            best_max = heaviest
+            best_weights = weights
+    if keep_fit is not None:
+        return keep_fit
+    assert best_weights is not None
+    return best_weights
 
 
 
@@ -102,12 +173,14 @@ def measured_cut(groups: Mapping[str, float]) -> tuple[float, int] | None:
 class Imputed(NamedTuple):
     """A file's estimated seconds where no run measured every group of one cut of it (`imputed_cut`, ci.py's
     `estimated`): the cut its estimate is of (None where it is its tests' record alone), how many of that
-    cut's groups no run measured (each imputed), and the heaviest measured group's seconds if any."""
+    cut's groups no run measured (each imputed), the heaviest measured group's seconds if any, and the
+    known 1-indexed shard durations for that cut."""
 
     seconds: float
     cut: int | None
     imputed: int
     heaviest: float | None = None
+    shard_times: Mapping[int, float] | None = None
 
 
 def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imputed | None:
@@ -133,14 +206,22 @@ def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imp
     middle = statistics.median(held.values())
     missing = [index for index in range(1, count + 1) if index not in held]
     imputed = [recorded[index - 1] * pace if pace is not None else middle for index in missing]
-    return Imputed(sum(held.values()) + sum(imputed), count, len(missing), max(held.values()))
+    return Imputed(
+        sum(held.values()) + sum(imputed),
+        count,
+        len(missing),
+        max(held.values()),
+        dict(held) if count > 1 else None,
+    )
 
 
 def weighed(session, tests: list[float], seconds: float, target: float,
-            measured: tuple[float, int] | None, *, measured_tests: float | None = None) -> list[float]:
+            measured: tuple[float, int] | None, *, measured_tests: float | None = None,
+            measured_shards: Mapping[int, float] | None = None) -> list[float]:
     """The weights of the groups the plan runs a file as, from its recorded `tests`: cut from the seconds and
     the cut its rows were `measured` at (`measured_cut`, `split`), deriving per-group setup against
-    `measured_tests` when the prior cut was timed on a different warm/cold basis. Where no run measured it at
+    `measured_tests` when the prior cut was timed on a different warm/cold basis and applying
+    `measured_shards` to retained-cut admission. Where no run measured it at
     a cut of two groups or more, from the `seconds` it is estimated or measured whole at (ci.py's `weights`),
     spread over its tests as one group that paid nothing besides: an estimate's excess over the record is no
     one group's setup, and taken for one, every group the file was then cut into paid it again (2026-11-12:
@@ -151,7 +232,8 @@ def weighed(session, tests: list[float], seconds: float, target: float,
     cut into groups each weighed past the cap (test_recurrence_forked_gate: one whole run of 1,690 s over a
     record of 809 s, nine groups of 932 to 996 s)."""
     if measured is not None and measured[1] > 1:
-        return split(session, tests, measured[0], target, measured[1], measured_tests=measured_tests)
+        return split(session, tests, measured[0], target, measured[1],
+                     measured_tests=measured_tests, measured_shards=measured_shards)
     seconds = seconds if measured is None else measured[0]
     total = sum(tests)
     return split(session, [each * seconds / total for each in tests] if total > 0 else tests, seconds, target)
