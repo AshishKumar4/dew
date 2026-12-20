@@ -86,6 +86,7 @@ from .sharding import (
     manual_map,
     on_shards,
     placed_on_mesh,
+    reductions_dropped,
     rows_like,
     sequence_heads,
     sequence_shards,
@@ -100,9 +101,21 @@ Pieces = Sequence[tuple[int, int | None]]
 """`causal_conv1d`'s `parts`: each piece's width and the head its l2 norm runs over, or None."""
 
 
+def _conv_normalized[T](tree: T) -> T:
+    """Resolve `unreduced` sums and drop Explicit `reduced` metadata at shared convolution ingress before
+    zero-padding, stream concatenation, and gathers (rows 18819, 19013)."""
+    return reductions_dropped(sums_taken(tree))
+
+
 @overload
 def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, segments=None,
                   parts: None = None, dtype=None) -> jax.Array: ...
+
+
+def _conv_normalized[T](tree: T) -> T:
+    """Resolve `unreduced` sums and drop Explicit `reduced` metadata at shared convolution ingress before
+    zero-padding, stream concatenation, and gathers (rows 18819, 19013)."""
+    return reductions_dropped(sums_taken(tree))
 
 
 @overload
@@ -147,14 +160,13 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     take an fsdp run's convs too; a mesh splitting the time or channel axis
     leaves the conv to XLA's partitioner.
     """
-    # Resolve partial activation sums before zero-padding and nonlinear activation so both the row-sharded
-    # `manual_map` path and `xla_conv1d` see the true sum and keep the genuine row split (row 18819).
     x = sums_taken(x)
     dtype = x.dtype if dtype is None else jnp.dtype(dtype)
     rows = _row_split(x)
     if rows is not None:
         out = _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, rows)
     else:
+        x = reductions_dropped(x)
         pieces = ((x.shape[-1], None),) if parts is None else tuple(parts)
         case = short_conv.ConvCase(placed=_template_runs(), whole=not automatic_axes(), shape=x.shape,
                                    dtype=jnp.dtype(x.dtype), out=dtype, taps=kernel.shape[-1], parts=pieces)
@@ -229,9 +241,7 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
     `documents` `[B, S]` numbers each token's document from 1 (0 on padding) and `valid` marks the real
     tokens, each document's a run of them: a call over forks, each document convolving after its chain's
     last `K - 1` tokens (`forked_conv`). XLA's arithmetic, `xla_conv1d`'s."""
-    # Resolve partial activation sums before zero-padding and nonlinear activation so both the row-sharded
-    # `manual_map` path and `xla_conv1d` see the true sum and keep the genuine row split (row 18819).
-    x = sums_taken(x)
+    x, held = _conv_normalized((x, held))
     dtype = x.dtype if dtype is None else jnp.dtype(dtype)
     batch, length, _ = x.shape
     taps_count = kernel.shape[1]
@@ -323,6 +333,7 @@ def held_conv1d(x, kernel, valid, held=None, *, bias=None, segments=None, right_
     Qwen3.5-0.8B gated delta net's decode step took 338 against 57 us, 170
     against 41 with bf16 parameters (CUPTI); at 8 rows the projection is a
     GEMM and the barrier changes nothing."""
+    x, held = _conv_normalized((x, held))
     if held is not None:
         x = jax.lax.optimization_barrier(x)
     width = kernel.shape[-1] - 1
@@ -426,6 +437,7 @@ def conv_windows(x, kernel_size: int, valid, held=None, *, segments=None, right_
     or with `each` the one after each token (`stream_histories`):
     `held_conv1d`'s stream (`_stream`), so a padding slot, a gap, another packed document's input and the
     held history read as its convolution reads them, a padding slot's window zero."""
+    x, held = _conv_normalized((x, held))
     width = kernel_size - 1
     length = x.shape[1]
     read = _stream(x, width, valid, held, segments, right_padded=right_padded)

@@ -33,9 +33,10 @@ from dew.data.preferences import (
 )
 from dew.inputs import Field, InputSpec
 from dew.layout import Coordinates, Forks, coordinates
+from dew.mesh import anchor_mesh_scope, explicit_placement, mesh_axes, spec_partitions, sums_taken
 from dew.nn.inspection import watched_positions
 from dew.nn.scatter import slice_sequence
-from dew.nn.sharding import whole_along
+from dew.nn.sharding import placed_alike, reductions_dropped, whole_along
 from dew.objectives.base import Aux, EMASpec, Objective, Pooled
 from dew.objectives.routing import ExpertBalance
 from dew.rl.surrogate import preference_logsigmoid_terms
@@ -94,31 +95,115 @@ def pair_numbers(batch, halved: bool = False) -> tuple[jax.Array, int]:
     return jnp.where(real, (jnp.cumsum(opened) - opened)[:, None] + local, 0), count
 
 
-def _halves(values: jax.Array, batch, scored: jax.Array, halved: bool) -> tuple[jax.Array, jax.Array,
-                                                                                 jax.Array]:
-    """Each of the batch's pairs' chosen and rejected sums of the per-target `values` `[B, W - 1]` (the
-    token at `t + 1`'s at `t`) over its completion tokens the scorer scores (`_completions`), and each
-    pair's weight, the window's it opens in (`Objective.row_weights`), 0 for a number no pair takes; each
-    `[P]`, a pair by its number (`pair_numbers`, `halved`)."""
-    numbers, count = pair_numbers(batch, halved)
+def _row_pair_sums(values: jax.Array, chosen: jax.Array, rejected: jax.Array,
+                   targets: jax.Array, pairs: int) -> tuple[jax.Array, jax.Array]:
+    """Sum per-token `values` into `[R, pairs]` chosen/rejected pair totals row-locally, combining only
+    compact `[R_local, pairs]` partials across Explicit sequence shards without gathering `[R, W]`
+    across row or sequence axes (row 18992)."""
+    values = reductions_dropped(sums_taken(values))
+    values, chosen, rejected, targets = placed_alike((values, chosen, rejected, targets))
+
+    def local_rows(v, cm, rm, t):
+        def one_row(vr, cr, rr, tr):
+            c = jax.ops.segment_sum(jnp.where(cr, vr, 0), jnp.where(cr, tr, 0), num_segments=pairs + 1)[1:]
+            r = jax.ops.segment_sum(jnp.where(rr, vr, 0), jnp.where(rr, tr, 0), num_segments=pairs + 1)[1:]
+            return c, r
+
+        return jax.vmap(one_row)(v, cm, rm, t)
+
+    placed = explicit_placement(jax.typeof(values))
+    if placed is None:
+        return local_rows(values, chosen, rejected, targets)
+    row_part, seq_part = spec_partitions(placed.spec, 2)
+    exp = frozenset(placed.mesh.explicit_axes) - frozenset(placed.mesh.manual_axes)
+    row_exp = tuple(a for a in mesh_axes(row_part) if a in exp)
+    seq_exp = tuple(a for a in mesh_axes(seq_part) if a in exp)
+    axes = frozenset((*row_exp, *seq_exp))
+    if not axes:
+        return local_rows(values, chosen, rejected, targets)
+    row_spec = row_exp[0] if len(row_exp) == 1 else (row_exp or None)
+    seq_spec = seq_exp[0] if len(seq_exp) == 1 else (seq_exp or None)
+    in_spec = jax.sharding.PartitionSpec(row_spec, seq_spec)
+    out_spec = jax.sharding.PartitionSpec(row_spec, None)
+
+    def mapped(v, cm, rm, t):
+        c, r = local_rows(v, cm, rm, t)
+        if seq_exp:
+            axis_name = seq_exp[0] if len(seq_exp) == 1 else seq_exp
+            c = jax.lax.psum(c, axis_name)
+            r = jax.lax.psum(r, axis_name)
+        return c, r
+
+    with anchor_mesh_scope(values)[0]:
+        return jax.shard_map(
+            mapped, mesh=placed.mesh, axis_names=axes,
+            in_specs=(in_spec, in_spec, in_spec, in_spec),
+            out_specs=(out_spec, out_spec), check_vma=False,
+        )(values, chosen, rejected, targets)
+
+
+def _row_pair_present(pair_ids: jax.Array, pairs: int) -> jax.Array:
+    """Boolean `[R, pairs]` mask of pairs present in each row without gathering `[R, W]` across Explicit
+    row or sequence shards (row 18992)."""
+    def local_counts(ids):
+        return jax.vmap(
+            lambda pr: jax.ops.segment_sum((pr > 0).astype(jnp.int32), pr, num_segments=pairs + 1)[1:]
+        )(ids)
+
+    placed = explicit_placement(jax.typeof(pair_ids))
+    if placed is None:
+        return local_counts(pair_ids) > 0
+    row_part, seq_part = spec_partitions(placed.spec, 2)
+    exp = frozenset(placed.mesh.explicit_axes) - frozenset(placed.mesh.manual_axes)
+    row_exp = tuple(a for a in mesh_axes(row_part) if a in exp)
+    seq_exp = tuple(a for a in mesh_axes(seq_part) if a in exp)
+    axes = frozenset((*row_exp, *seq_exp))
+    if not axes:
+        return local_counts(pair_ids) > 0
+    row_spec = row_exp[0] if len(row_exp) == 1 else (row_exp or None)
+    seq_spec = seq_exp[0] if len(seq_exp) == 1 else (seq_exp or None)
+    in_spec = jax.sharding.PartitionSpec(row_spec, seq_spec)
+    out_spec = jax.sharding.PartitionSpec(row_spec, None)
+
+    def mapped(ids):
+        counts = local_counts(ids)
+        if seq_exp:
+            axis_name = seq_exp[0] if len(seq_exp) == 1 else seq_exp
+            counts = jax.lax.psum(counts, axis_name)
+        return counts
+
+    with anchor_mesh_scope(pair_ids)[0]:
+        counts = jax.shard_map(
+            mapped, mesh=placed.mesh, axis_names=axes,
+            in_specs=(in_spec,), out_specs=out_spec, check_vma=False,
+        )(pair_ids)
+    return counts > 0
+
+
+def _halves(values: jax.Array, batch, scored: jax.Array, halved: bool,
+            pairs: int | None = None) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Row-local per-pair chosen/rejected sums and weights (`[R, P]` or `[B, 1]` when `halved`), keeping
+    rows sharded on Explicit row axes and combining only compact per-pair partials across sequence shards
+    (row 18992)."""
     chosen_marks, rejected_marks = _completions(batch, scored)
-    targets = numbers[:, 1:]
-
-    def summed(weights, held):
-        # A value outside the half's completion counts nothing, a NaN there neither.
-        w = whole_along(whole_along(weights, 1), 0)
-        h = whole_along(whole_along(held, 1), 0)
-        kept = jnp.where(w, h, 0).reshape(-1)
-        return jax.ops.segment_sum(kept, jnp.where(w, targets, 0).reshape(-1),
-                                   num_segments=count + 1)[1:]
-
-    weights = whole_along(Objective.row_weights(batch, numbers.shape[0]).astype(values.dtype), 0)
-    # A pair's weight is the window's it opens in, found by index: a number no pair takes has none.
-    held = jnp.broadcast_to(jnp.arange(numbers.shape[0], dtype=jnp.int32)[:, None], numbers.shape)
-    first = jax.ops.segment_min(held.reshape(-1), numbers.reshape(-1), num_segments=count + 1)[1:]
-    taken = first < numbers.shape[0]
-    weight = jnp.where(taken, weights[jnp.where(taken, first, 0)], 0)
-    return summed(chosen_marks, values), summed(rejected_marks, values), weight
+    pair_ids = jnp.asarray(batch[PAIRS_KEY], jnp.int32)
+    if halved:
+        values = reductions_dropped(sums_taken(values))
+        values, chosen_marks, rejected_marks = placed_alike((values, chosen_marks, rejected_marks))
+        chosen_row = jnp.sum(jnp.where(chosen_marks, values, 0), axis=1)
+        rejected_row = jnp.sum(jnp.where(rejected_marks, values, 0), axis=1)
+        chosen = chosen_row.reshape(-1, 2).sum(axis=1, keepdims=True)
+        rejected = rejected_row.reshape(-1, 2).sum(axis=1, keepdims=True)
+        row_has_pair = jnp.sum((pair_ids > 0).astype(jnp.int32), axis=1) > 0
+        taken = jnp.any(row_has_pair.reshape(-1, 2), axis=1, keepdims=True)
+        row_w = Objective.row_weights(batch, pair_ids.shape[0]).astype(values.dtype).reshape(-1, 2)[:, :1]
+        return chosen, rejected, jnp.where(taken, row_w, 0)
+    per_row = max(pair_ids.shape[1] // 2, 1) if pairs is None else max(pairs, 1)
+    targets = slice_sequence(pair_ids, 1)
+    chosen, rejected = _row_pair_sums(values, chosen_marks, rejected_marks, targets, per_row)
+    taken = _row_pair_present(pair_ids, per_row)
+    row_w = Objective.row_weights(batch, pair_ids.shape[0]).astype(values.dtype)[:, None]
+    return chosen, rejected, jnp.where(taken, row_w, 0)
 
 
 class DPOObjective(TokenScorer):
@@ -248,19 +333,21 @@ class DPOObjective(TokenScorer):
                                        loop_passes=passes, amax=step.amax)
         reference = self.token_scores(step.ema, ids, coordinates=laid, progress=self.progress(step),
                                       loop_passes=passes)
-        policy_chosen, policy_rejected, weights = _halves(-policy.losses, batch, policy.weights, self.halved)
-        ref_chosen, ref_rejected, _ = _halves(-reference.losses, batch, policy.weights, self.halved)
-        ones = jnp.ones((*weights.shape, 1), policy_chosen.dtype)
+        policy_chosen, policy_rejected, weights = _halves(
+            -policy.losses, batch, policy.weights, self.halved, self.pairs)
+        ref_chosen, ref_rejected, _ = _halves(
+            -reference.losses, batch, policy.weights, self.halved, self.pairs)
+        ones = jnp.ones((*weights.shape, 1), dtype=weights.dtype)
         terms, (pair_chosen, pair_rejected) = preference_logsigmoid_terms(
-            policy_chosen[..., None], policy_rejected[..., None], ref_chosen[..., None],
-            ref_rejected[..., None], ones, ones, self.beta)
-        # The batch's pairs, a row of them, each weighed by its window's weight (`_halves`).
-        counted = weights.astype(terms.dtype)[None]
-        accuracy = self.accuracy((pair_chosen > pair_rejected).astype(jnp.float32)[None], {}, counted)
-        statistics = self.row_mean(terms[None], {}, weights=counted)
+            policy_chosen[..., None], policy_rejected[..., None],
+            ref_chosen[..., None], ref_rejected[..., None], ones, ones, self.beta)
+        # Each row's pairs remain sharded on axis 0; `row_mean` and `accuracy` reduce additive stats.
+        counted = weights.astype(terms.dtype)
+        accuracy = self.accuracy((pair_chosen > pair_rejected).astype(jnp.float32), {}, counted)
+        statistics = self.row_mean(terms, {}, weights=counted)
         reported: dict[str, jax.Array | Pooled] = {
-            "rewards/chosen": self.row_mean(pair_chosen[None], {}, weights=counted),
-            "rewards/rejected": self.row_mean(pair_rejected[None], {}, weights=counted),
+            "rewards/chosen": self.row_mean(pair_chosen, {}, weights=counted),
+            "rewards/rejected": self.row_mean(pair_rejected, {}, weights=counted),
             "accuracy": accuracy,
         }
         effects = None

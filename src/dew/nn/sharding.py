@@ -77,6 +77,7 @@ from dew.mesh import (
     spec_partitions,
     summed_over as _summed_over,
     sums_taken,
+    whole_along,
     with_partitions,
 )
 from dew.nn.derivative_kinds import KernelGlue
@@ -539,6 +540,13 @@ def split_positions(x: jax.Array, head_shape: tuple[int, int],
     return jax.tree.map(lambda out: out[:, :length], project(keyed, valued))
 
 
+def _newly_manual_axes(mesh: jax.sharding.AbstractMesh) -> frozenset[str]:
+    """Mesh axes not already manual or owned by an enclosing Explicit `vmap` (`explicit_mesh_axis_names`),
+    matching JAX's `shard_map` axis legality (row 19016)."""
+    owned = jax_core.get_axis_env().explicit_mesh_axis_names
+    return frozenset(axis for axis in mesh.axis_names if axis not in mesh.manual_axes and axis not in owned)
+
+
 def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs,
                                      out_specs) -> Callable[Arguments, Result]:
     """`local` in a `shard_map` over every axis the context leaves automatic.
@@ -572,7 +580,7 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
     against its replicated type).
     """
     mesh = jax.sharding.get_abstract_mesh()
-    manual = {axis for axis in mesh.axis_names if axis not in mesh.manual_axes}
+    manual = _newly_manual_axes(mesh)
     if not manual:
         return local
     mapped = jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
@@ -683,7 +691,8 @@ def shard_shapes(operands: Sequence[jax.Array | jax.ShapeDtypeStruct], specs
     the axes its spec names (`jax.sharding.NamedSharding.shard_shape`), whole off a mesh or where the
     context holds every axis manual already."""
     mesh = jax.sharding.get_abstract_mesh()
-    manual = [axis for axis in mesh.axis_names if axis not in mesh.manual_axes]
+    newly = _newly_manual_axes(mesh)
+    manual = [axis for axis in mesh.axis_names if axis in newly]
     if not manual:
         return tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in operands)
     # The axes the map holds manual alone: an axis an outer map holds manual already is no shard here, and a
@@ -1188,8 +1197,7 @@ def leading_row(stacked, index: tuple[int, ...]):
         return stacked[index]
     raw = explicit_placement(jax.typeof(stacked))
     assert raw is not None
-    past = raw.spec.update(partitions=spec_partitions(placed.spec)[len(index):])
-    return stacked.at[index].get(out_sharding=jax.sharding.NamedSharding(placed.mesh, past))
+    return stacked.at[index].get(out_sharding=drop_leading(raw, len(index)))
 
 
 def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding | None:
@@ -1206,30 +1214,6 @@ def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding
         return None
     padded = spec_partitions(sharding.spec, x.ndim + trailing)
     return jax.sharding.NamedSharding(sharding.mesh, jax.sharding.PartitionSpec(*padded))
-
-
-def whole_along(x: jax.Array, axis: int, onto: int | None = None) -> jax.Array:
-    """`x` with its dimension `axis` whole on each device where an Explicit axis splits it, its other
-    dimensions placed as they were: the one reshard that makes a dimension whole, a local attention's
-    sequence (`dew.nn.local_attention`) and a packed projection's gate-and-up pair
-    (`dew.nn.activations.packed_gated_product`) alike (row 12224). The mesh axes that split `axis` move onto
-    dimension `onto`, after those splitting it already, where together they divide it (one all-to-all, each
-    device keeping its share of the work, row 12225), else are gathered."""
-    placed = explicit_spec(x)
-    if placed is None:
-        return x
-    entries = list(spec_partitions(placed.spec))
-    if entries[axis] is None:
-        return x
-    moved, entries[axis] = mesh_axes(entries[axis]), None
-    if onto is not None:
-        joined = (*mesh_axes(entries[onto]), *moved)
-        if x.shape[onto] % math.prod(placed.mesh.shape[name] for name in joined) == 0:
-            entries[onto] = joined[0] if len(joined) == 1 else joined
-    raw = explicit_placement(jax.typeof(x))
-    assert raw is not None
-    return jax.sharding.reshard(x, jax.sharding.NamedSharding(
-        placed.mesh, raw.spec.update(partitions=tuple(entries))))
 
 
 def placed_alike(operands: Sequence[jax.Array], whole: Collection[int] = (), *,
@@ -1696,11 +1680,12 @@ def computed_from(struct: jax.ShapeDtypeStruct, *operands) -> jax.ShapeDtypeStru
 
 
 def automatic_axes() -> tuple[str, ...]:
-    """The axes of the context's mesh larger than one device that no
-    `shard_map` holds manual: those over which XLA's partitioner, not a
-    kernel, would split an operand."""
+    """The axes of the context's mesh larger than one device that neither a
+    `shard_map` nor an enclosing Explicit `vmap` holds: those over which XLA's
+    partitioner, not a kernel, would split an operand (row 19016)."""
     mesh = jax.sharding.get_abstract_mesh()
-    return tuple(name for name in mesh.axis_names if mesh.shape[name] > 1 and name not in mesh.manual_axes)
+    newly = _newly_manual_axes(mesh)
+    return tuple(name for name in mesh.axis_names if mesh.shape[name] > 1 and name in newly)
 
 
 def per_shard(kernel: str) -> None:

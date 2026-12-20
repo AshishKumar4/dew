@@ -601,10 +601,15 @@ class SampledCalls:
         self.owners = (np.asarray(packed[SESSION_INDEX_KEY])[self.sampled],
                        np.asarray(packed[CALL_INDEX_KEY])[self.sampled])
 
-    def penalties(self, sessions: Sequence[Session], reference: np.ndarray, weight: float):
-        """Sum the proximal/reference log-ratio per call in float64 (RLOO, eq. 3)."""
+    def sampled_ratios(self, reference: np.ndarray) -> np.ndarray:
+        """Proximal/reference log-ratio at sampled positions in float64, computed once per batch (19005)."""
         old = np.asarray(self.packed[OLD_LOG_PROBS_KEY])[self.sampled].astype(np.float64)
-        ratios = old - np.asarray(reference)[self.sampled].astype(np.float64)
+        return old - np.asarray(reference)[self.sampled].astype(np.float64)
+
+    def penalties(self, sessions: Sequence[Session], reference: np.ndarray, weight: float, *,
+                  ratios: np.ndarray | None = None):
+        """Sum the proximal/reference log-ratio per call in float64 (RLOO, eq. 3)."""
+        ratios = self.sampled_ratios(reference) if ratios is None else ratios
         calls = max((len(session.calls) for session in sessions), default=0)
         summed = np.zeros((len(sessions), calls), np.float64)
         np.add.at(summed, self.owners, ratios)
@@ -810,7 +815,7 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
          support_capacity: int | None = None, overlong: tuple[int, int] | None = None,
          shaping: Mapping[int, Sequence[float]] | None = None,
          whitening: tuple[float, float] | None = None, share: bool = False,
-         centered: bool = False) -> dict[str, np.ndarray]:
+         centered: bool = False, estimate: bool = True) -> dict[str, np.ndarray]:
     """Strictly merge each trained session's calls, then pack the chains into `[rows, width]`.
 
     A call joins the chain of the call before it only when its prompt ids
@@ -857,8 +862,8 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
         raise ValueError("a packed row holds at least two ids")
     if rows is not None and (type(rows) is not int or rows < 1):
         raise ValueError("rows is a positive integer, or None for as many as the chains need")
-    values = advantages(sessions, estimator, truncation=truncation, credit=credit, overlong=overlong,
-                        shaping=shaping, whitening=whitening)
+    values = (advantages(sessions, estimator, truncation=truncation, credit=credit, overlong=overlong,
+                         shaping=shaping, whitening=whitening) if estimate else None)
     built = _built(sessions, width, truncation)
     trainable = np.zeros(len(sessions), np.int64)
     for chain in built:
@@ -893,7 +898,8 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
         versions[row, columns] = chain.versions
         session_index[row, columns] = chain.session
         call_index[row, columns] = chain.calls
-        advantage[row, columns] = values[chain.session][_owners(chain)]
+        if values is not None:
+            advantage[row, columns] = values[chain.session][_owners(chain)]
         weights[row, columns] = sampled / max(int(trainable[chain.session]), 1)
         session = sessions[chain.session]
         for call, first, count in chain.members:

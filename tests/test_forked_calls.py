@@ -593,10 +593,13 @@ def _check_forked_gathered_and_targets_placement(
                          np.asarray(gathered_sh).reshape(-1, VOCAB),
                          f"{mixer} explicit unreduced forked gather", scaled=1e-5)
 
-        # Odd pack width `W=9`: next-token values `[P, 8, V]` stay validly split on `sequence=2`
-        # without padding to indivisible width 9.
+        # Row 19012: odd pack width `W=9` needs multiple windows per block; supply distinct finite scores for
+        # EVERY packed window `[P, 8, V]` and verify against an independent numpy slot oracle beside `split_3d`.
         odd_pack = ForkedRows.pack([row[:9] for row in rows], 9, length=9, blocks=2)
-        odd_vals_np = np.asarray(logits)[:odd_pack.tokens.shape[0], :8]
+        odd_windows = odd_pack.tokens.shape[0]
+        assert odd_windows > np.asarray(logits).shape[0]
+        odd_vals_np = np.random.default_rng(19012).standard_normal(
+            (odd_windows, 8, VOCAB)).astype(np.float32)
         odd_placed = dataclasses.replace(
             odd_pack, index=jax.device_put(jnp.asarray(odd_pack.index), split_rows))
         odd_sh = jax.device_put(odd_vals_np, split_3d)
@@ -605,9 +608,29 @@ def _check_forked_gathered_and_targets_placement(
         assert targets_sh.sharding.spec == split_3d.spec, targets_sh.sharding
         _check_empty_and_replicated_unreduced_fork_targets(
             mesh, even_pack, logits_np, gathered_sh, rows, mixer)
-    targets_ref = odd_pack.targets(jnp.asarray(odd_vals_np))
-    assert_rows_near(np.asarray(targets_sh).reshape(-1, VOCAB),
-                     np.asarray(targets_ref).reshape(-1, VOCAB),
+    targets_np = np.asarray(targets_sh)
+    assert np.all(np.isfinite(targets_np)), "odd-width forked targets must be finite"
+    # Independent slot oracle: map each real token slot directly from `odd_pack.index` (per block) into
+    # `odd_vals_np`.
+    idx_np = np.asarray(odd_pack.index)
+    odd_rows, odd_len = idx_np.shape
+    odd_width = odd_pack.tokens.shape[1]
+    rows_per_block = odd_rows // odd_pack.blocks
+    wins_per_block = odd_windows // odd_pack.blocks
+    oracle = np.zeros((odd_rows, odd_len - 1, VOCAB), dtype=np.float32)
+    for r in range(odd_rows):
+        block_win = (r // rows_per_block) * wins_per_block
+        for c in range(odd_len - 1):
+            flat = int(idx_np[r, c + 1])
+            if flat >= 0:
+                local_win, pos = divmod(flat, odd_width)
+                if pos > 0:
+                    oracle[r, c] = odd_vals_np[block_win + local_win, pos - 1]
+    targets_ref = np.asarray(odd_pack.targets(jnp.asarray(odd_vals_np)))
+    assert np.all(np.isfinite(targets_ref))
+    assert_rows_near(targets_np.reshape(-1, VOCAB), oracle.reshape(-1, VOCAB),
+                     f"{mixer} explicit odd-width forked targets vs slot oracle", scaled=1e-5)
+    assert_rows_near(targets_np.reshape(-1, VOCAB), targets_ref.reshape(-1, VOCAB),
                      f"{mixer} explicit sequence-sharded odd-width forked targets", scaled=1e-5)
 
 

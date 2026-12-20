@@ -341,15 +341,15 @@ class Synchronous:
 
     lag = 0
 
-    def __init__(self, collector: Collector, rescores: bool = False):
-        """`rescores` where the step's objective reads its proximal policy elsewhere than the collected
-        calls' raw likelihoods (its ratio at another `sampling_temperature`), so the packed rows are
-        rescored under it at the step's weights (`scored_rows`); False where those likelihoods are the
-        proximal policy's, drawn from the variables and the objective the step trains, so
-        `old_log_probs` are those and no rescoring forward runs."""
+    def __init__(self, collector: Collector):
+        """Synchronous collection draws from the step's live variables; whether packed rows are rescored
+        is resolved per call from the live actor objective (`rescores_for`; row 18991)."""
         self.collector = collector
-        self.rescores = rescores
         self._serial = 0
+
+    def rescores_for(self, actor: GRPOObjective | None) -> bool:
+        """Whether `actor` reads its proximal policy elsewhere than the collected raw likelihoods."""
+        return False if actor is None else _rescores(actor)
 
     @property
     def width(self) -> int:
@@ -575,6 +575,11 @@ class Asynchronous:
         while live := pending():
             wait(live, return_when=FIRST_COMPLETED)
 
+    def rescores_for(self, actor: GRPOObjective | None) -> bool:
+        """Asynchronous lagged draws always rescore under the trainer's current policy."""
+        del actor
+        return True
+
     rescores = True
     """The packed rows are rescored under the step's objective at its weights (`scored_rows`): a lagged
     collection's calls drew from earlier weights, so their likelihoods are the behavior policy's."""
@@ -681,7 +686,7 @@ class RolloutScheduler:
                  credit: str = "session", support_capacity: int | None = None,
                  log: Callable[[SchedulerRecord], None] | None = None, varied: bool = False,
                  overlong: tuple[int, int] | None = None, generation_batches: int = 1,
-                 scorer: Scorer | None = None):
+                 scorer: Scorer | None = None, estimates_advantages: bool = True):
         for name, value, least in (("groups", groups, 2), ("oversample", oversample, 0),
                                    ("generation_batches", generation_batches, 1)):
             if type(value) is not int or value < least:
@@ -709,6 +714,7 @@ class RolloutScheduler:
                              "refused against, or collect through a PolicyCollector, which draws from each "
                              "step's own")
         self.scorer = scorer
+        self.estimates_advantages = estimates_advantages
         self.metrics: dict[str, float] = {}
         self._branch: str | None = None
         self._owned: tuple[Callable[[], None], ...] = ()
@@ -751,7 +757,7 @@ class RolloutScheduler:
         collection's are, so its unchanged weights give a ratio of 1."""
         collector = PolicyCollector(objective, reward, decode, max_new_tokens,
                                     Sampling() if sampling is None else sampling)
-        return cls(Synchronous(collector, rescores=_rescores(objective)),
+        return cls(Synchronous(collector),
                    tasks=prompt_tasks, groups=groups, estimator=estimator, truncation=truncation, log=log,
                    varied=varied, overlong=overlong, admit=admit, generation_batches=generation_batches,
                    scorer=objective)
@@ -839,7 +845,7 @@ class RolloutScheduler:
         cache = PagedKV(layout=layout) if layout is not None and layout.page_size is not None else None
         collector = EpisodeCollector(policy, environment, verifier, max_prompt_tokens, max_new_tokens,
                                      max_turns, sampling, record, journal, cache=cache)
-        return cls(Synchronous(collector, rescores=_rescores(objective)), groups=groups, credit=credit,
+        return cls(Synchronous(collector), groups=groups, credit=credit,
                    log=log, scorer=objective)
 
     @property
@@ -1075,9 +1081,11 @@ class RolloutScheduler:
                              "its stream (further=), and this call was handed none")
         self._own_policy(objective)
         actor, subtree = _rollout_actor(objective)
-        if self.acquisition.rescores and actor is None:
+        rescores = self.acquisition.rescores_for(actor)
+        if rescores and actor is None:
             raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
                             f"{type(objective).__name__}")
+        share = (actor.shares_prefixes(train=True) if actor is not None else self.share)
         # The reward pays the step's objective's reference penalty where it states one: the rule the trainer
         # reads to copy the reference onto the devices the call samples on (`reads_reference`).
         penalized = reads_reference(objective)
@@ -1094,15 +1102,19 @@ class RolloutScheduler:
             mesh, entries, snapshot, partition, acquiring, further)
         sampling = partition.reader == 0
         mine = rollouts if sampling else []
-        # Rewards that pay the reference penalty are known once the packed rows are scored (`_penalized`).
+        # Estimate advantages once: skip during pack when `_penalized` or an outer estimator (PPO GAE)
+        # owns the final advantages (row 19005).
+        estimate_at_pack = self.estimates_advantages and not penalized
         whitening = (self._whitening(mesh, mine, None)
-                     if self.estimator == "global" and not penalized else None)
+                     if self.estimator == "global" and estimate_at_pack else None)
         # A share's packing that fails (a support past its capacity) fails every process, not one.
         packed = _within(mesh, "rollout packing",
-                         lambda: self._packed(entries[0], rollouts, whitening=whitening) if sampling else {})
+                         lambda: self._packed(entries[0], rollouts, whitening=whitening,
+                                              rescores=rescores, share=share,
+                                              estimate=estimate_at_pack) if sampling else {})
         if mesh is not None:
             packed = first_reader_batch(mesh, agreed_records(packed, self.support_capacity))
-        if self.acquisition.rescores and actor is not None:
+        if rescores and actor is not None:
             # At the updates the step's loss reads its policy at (`Objective.progress`).
             packed[OLD_LOG_PROBS_KEY] = scored_rows(actor, state.variables, packed, Progress(state.updates),
                                                     subtree=subtree)
@@ -1208,21 +1220,24 @@ class RolloutScheduler:
         # At the progress the proximal column is read at, so the penalty is nil where the weights are alike.
         reference = scored_rows(objective, frozen, packed, Progress(state.updates), subtree=subtree)
         calls = None if rollouts is None else SampledCalls(packed)
-        shaping = None if calls is None else calls.penalties(rollouts or (), reference, objective.reward_kl)
-        whitening = self._whitening(mesh, rollouts or [], shaping) if self.estimator == "global" else None
+        ratios = None if calls is None else calls.sampled_ratios(reference)
+        shaping = (None if calls is None or not self.estimates_advantages
+                   else calls.penalties(rollouts or (), reference, objective.reward_kl, ratios=ratios))
+        whitening = (self._whitening(mesh, rollouts or [], shaping)
+                     if self.estimates_advantages and self.estimator == "global" else None)
 
         def priced() -> dict[str, np.ndarray]:
-            if calls is None or rollouts is None:
+            if calls is None or rollouts is None or ratios is None:
                 return packed
-            values = advantages(rollouts, self.estimator, truncation=self.truncation, credit=self.credit,
-                                overlong=self.overlong, shaping=shaping, whitening=whitening)
-            updated = {**packed, ADVANTAGES_KEY: calls.placed(values)}
+            updated = dict(packed)
+            if self.estimates_advantages:
+                values = advantages(rollouts, self.estimator, truncation=self.truncation,
+                                    credit=self.credit, overlong=self.overlong, shaping=shaping,
+                                    whitening=whitening)
+                updated[ADVANTAGES_KEY] = calls.placed(values)
             if TOKEN_REWARDS_KEY in packed:
                 rewards = np.array(packed[TOKEN_REWARDS_KEY], np.float32, copy=True)
-                old = np.asarray(packed[OLD_LOG_PROBS_KEY], np.float64)
-                ref = np.asarray(reference, np.float64)
-                rewards[calls.sampled] -= (objective.reward_kl * (old[calls.sampled] - ref[calls.sampled])
-                                           ).astype(np.float32)
+                rewards[calls.sampled] -= (objective.reward_kl * ratios).astype(np.float32)
                 updated[TOKEN_REWARDS_KEY] = rewards
             return updated
 
@@ -1230,18 +1245,20 @@ class RolloutScheduler:
         return packed if mesh is None else first_reader_batch(mesh, packed)
 
     def _packed(self, entry: _Entry, rollouts: Sequence[Session], *,
-                whitening: tuple[float, float] | None = None) -> dict[str, np.ndarray]:
+                whitening: tuple[float, float] | None = None,
+                rescores: bool | None = None, share: bool | None = None,
+                estimate: bool = True) -> dict[str, np.ndarray]:
         """The admitted rollouts packed into this call's rows, with the proximal likelihoods the
         calls recorded where the acquisition drew them from the step's variables."""
         packed = pack(rollouts, self.acquisition.width,
                       rows=self.acquisition.rows(len(entry.tasks), self.groups),
                       estimator=self.estimator, truncation=self.truncation, credit=self.credit,
                       support_capacity=self.support_capacity, overlong=self.overlong, whitening=whitening,
-                      share=self.share)
+                      share=self.share if share is None else share, estimate=estimate)
         if entry.passes is not None:
             # Every row at the count its groups drew at, which its scoring and its step's microbatches read.
             packed[LOOP_PASSES] = np.full(rows_of(packed), entry.passes, np.int32)
-        if not self.acquisition.rescores:
+        if not (self.acquisition.rescores_for(None) if rescores is None else rescores):
             packed[OLD_LOG_PROBS_KEY] = sampled_values(
                 packed, lambda index, call: _recorded(rollouts[index], call))
         return packed

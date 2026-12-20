@@ -834,11 +834,105 @@ def _check_unconstrained_and_norm_anchor_scope(mesh, mesh1, P, ax, uk_max, rng, 
     assert isinstance(out_b.sharding, NamedSharding) and out_b.sharding.mesh == mesh_b
     np.testing.assert_array_equal(np.asarray(out_b), np.asarray(x_b) + 1.0)
 
-    # 4. Shared metadata-preserving rank & reduction transforms (rows 18807, 18823).
+    # 4. Shared metadata-preserving rank & reduction transforms (rows 18807, 18823, 19015).
     u_spec = P("fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
     assert with_partitions(u_spec, ("fsdp", None), over=("fsdp",)) == P("fsdp", None)
     s_u = NamedSharding(mesh, u_spec)
     assert drop_leading(prefix_whole(s_u, 2), 2).spec == u_spec
+    _check_explicit_conv_slice_and_vmap_seams(P)
+
+
+def _check_explicit_conv_slice_and_vmap_seams(P) -> None:
+    """Rows 19013-19016: reduced-metadata conv ingress on mixed 3D Explicit meshes, direct divisible
+    sequence slicing, shared `leading_row`/`drop_leading` rank transforms, and Explicit vmap over
+    `causal_conv1d` without passing vmap-owned axes into `manual_map`."""
+    from jax.sharding import NamedSharding
+
+    from dew.distributed.placement import MeshSpec
+    from dew.mesh import slice_sequence
+    from dew.nn.inputs import ModelInputs
+    from dew.nn.linear import causal_conv1d, entered_conv1d, held_conv1d
+    from dew.nn.sharding import drop_leading, leading_row
+
+    # Row 19013: `P('fsdp', None, 'tensor', reduced={'sequence'})` into portable `causal_conv1d`,
+    # `held_conv1d`, and `entered_conv1d` on an 8-device Explicit mesh.
+    mesh3 = MeshSpec(fsdp=2, tensor=2, sequence=2, explicit=("fsdp", "tensor", "sequence")).build(
+        jax.devices()[:8])
+    rng = np.random.default_rng(19013)
+    x_np = rng.standard_normal((2, 6, 4)).astype(np.float32)
+    k_np = rng.standard_normal((4, 3)).astype(np.float32)
+    h_np = rng.standard_normal((2, 2, 4)).astype(np.float32)
+    docs_np = np.ones((2, 6), np.int32)
+    valid_np = np.ones((2, 6), bool)
+    ent_np = np.ones((2, 1), np.int32)
+    eh_np = h_np[:, None, :, :]
+
+    ref_c = np.asarray(causal_conv1d(jnp.asarray(x_np), jnp.asarray(k_np)))
+    ref_h, ref_hs = held_conv1d(jnp.asarray(x_np), jnp.asarray(k_np), jnp.asarray(valid_np),
+                                jnp.asarray(h_np), right_padded=True)
+    ref_e = np.asarray(entered_conv1d(jnp.asarray(x_np), jnp.asarray(k_np), jnp.asarray(valid_np),
+                                      jnp.asarray(docs_np), jnp.asarray(eh_np), jnp.asarray(ent_np)))
+
+    sh_x = jax.device_put(jnp.asarray(x_np), NamedSharding(mesh3, P("fsdp", None, "tensor")))
+    sh_k = jax.device_put(jnp.asarray(k_np), NamedSharding(mesh3, P("tensor", None)))
+    sh_h = jax.device_put(jnp.asarray(h_np), NamedSharding(mesh3, P("fsdp", None, "tensor")))
+    sh_eh = jax.device_put(jnp.asarray(eh_np), NamedSharding(mesh3, P("fsdp", None, None, "tensor")))
+    sh_v = jax.device_put(jnp.asarray(valid_np), NamedSharding(mesh3, P("fsdp", None)))
+    sh_d = jax.device_put(jnp.asarray(docs_np), NamedSharding(mesh3, P("fsdp", None)))
+    sh_ent = jax.device_put(jnp.asarray(ent_np), NamedSharding(mesh3, P("fsdp", None)))
+
+    with jax.set_mesh(mesh3):
+        def _tag_reduced(arr):
+            sp = jax.typeof(arr).sharding.spec
+            return jax.sharding.reshard(arr, NamedSharding(mesh3, sp.update(reduced={"sequence"})))
+
+        got_c = jax.jit(lambda x, k: causal_conv1d(_tag_reduced(x), k))(sh_x, sh_k)
+        got_h, got_hs = jax.jit(
+            lambda x, k, v, h: held_conv1d(_tag_reduced(x), k, v, _tag_reduced(h), right_padded=True)
+        )(sh_x, sh_k, sh_v, sh_h)
+        got_e = jax.jit(
+            lambda x, k, v, d, eh, en: entered_conv1d(_tag_reduced(x), k, v, d, _tag_reduced(eh), en)
+        )(sh_x, sh_k, sh_v, sh_d, sh_eh, sh_ent)
+    np.testing.assert_allclose(np.asarray(got_c), ref_c, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_h), np.asarray(ref_h), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_hs), np.asarray(ref_hs), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_e), ref_e, rtol=1e-5, atol=1e-5)
+
+    # Row 19014: divisible `ModelInputs.slice_tokens` / `slice_sequence` preserves Explicit `sequence=2`
+    # directly without gathering (indivisible slices still fall back via `whole_along`).
+    seq_mesh = MeshSpec(fsdp=2, sequence=2, explicit=("fsdp", "sequence")).build(jax.devices()[:4])
+    tok_sh = jax.device_put(jnp.arange(16, dtype=jnp.int32).reshape(2, 8),
+                            NamedSharding(seq_mesh, P("fsdp", "sequence")))
+    with jax.set_mesh(seq_mesh):
+        mi = ModelInputs(tokens=tok_sh)
+        div_sliced = jax.jit(lambda m: m.slice_tokens(stop=4))(mi)
+        shifted_div = jax.jit(lambda t: slice_sequence(t, 1, 5))(tok_sh)
+        indiv = jax.jit(lambda t: slice_sequence(t, 0, 3))(tok_sh)
+        div_hlo = jax.jit(lambda t: slice_sequence(t, 0, 4)).lower(tok_sh).compile().as_text()
+    assert div_sliced.tokens.sharding.spec == P("fsdp", "sequence")
+    assert shifted_div.sharding.spec == P("fsdp", "sequence")
+    assert indiv.sharding.spec == P("fsdp", None)
+    assert "all-gather" not in div_hlo, div_hlo
+    np.testing.assert_array_equal(np.asarray(div_sliced.tokens), np.arange(16).reshape(2, 8)[:, :4])
+    np.testing.assert_array_equal(np.asarray(shifted_div), np.arange(16).reshape(2, 8)[:, 1:5])
+    np.testing.assert_array_equal(np.asarray(indiv), np.arange(16).reshape(2, 8)[:, :3])
+
+    # Row 19015 + 19016: `leading_row` routes placement through `drop_leading`, and vmapping
+    # `causal_conv1d` over an Explicit `stage` axis never passes vmap-owned `stage` into `manual_map`.
+    stage_mesh = MeshSpec(stage=2, fsdp=2, explicit=("stage", "fsdp")).build(jax.devices()[:4])
+    bank_np = rng.standard_normal((2, 2, 4, 4)).astype(np.float32)
+    kern_np = rng.standard_normal((2, 4, 3)).astype(np.float32)
+    bank_sh = jax.device_put(jnp.asarray(bank_np), NamedSharding(stage_mesh, P("stage", "fsdp", None, None)))
+    kern_sh = jax.device_put(jnp.asarray(kern_np), NamedSharding(stage_mesh, P("stage", None, None)))
+    with jax.set_mesh(stage_mesh):
+        row0 = jax.jit(lambda b: leading_row(b, (0,)))(bank_sh)
+        assert row0.sharding.spec == drop_leading(NamedSharding(stage_mesh, P("stage", "fsdp", None, None)), 1).spec
+        vmapped = jax.jit(
+            jax.vmap(causal_conv1d, in_axes=(0, 0), out_axes=0, spmd_axis_name="stage")
+        )(bank_sh, kern_sh)
+    ref_vmap = np.stack([np.asarray(causal_conv1d(jnp.asarray(bank_np[i]), jnp.asarray(kern_np[i])))
+                         for i in range(2)], axis=0)
+    np.testing.assert_allclose(np.asarray(vmapped), ref_vmap, rtol=1e-5, atol=1e-5)
 
 
 def _check_spread_and_quant_unreduced(mesh, P) -> None:

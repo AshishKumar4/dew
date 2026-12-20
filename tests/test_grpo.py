@@ -280,9 +280,45 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
     for proximal, scored in seen:
         np.testing.assert_array_equal(proximal, scored)
 
-    # Row 17805: PPOObjective's actor sampling_temperature and reward_kl flow through PPORollout /
-    # RolloutScheduler: PPORollout rescores old_log_probs at the actor's temperature and wires the reference
-    # KL penalty into token_rewards before GAE.
+    # Row 18991: `Synchronous` resolves rescoring dynamically from the live actor objective rather than
+    # freezing construction-time `sampling_temperature` (so a collector built at 1.0 still rescores when
+    # invoked under a 0.7 live objective, and vice versa).
+    from dew.objectives.rl import scheduler as sched_mod, sessions as sessions_mod
+
+    plain_obj = GRPOObjective(TinyHead(vocab_size=vocab), 8 + 4 - 1, sampling_temperature=1.0)
+    plain_sched = collected(plain_obj)
+    tr_temp = Trainer(tempered, optax.sgd(0.0), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+    st_temp, _, _ = tr_temp.place()
+    first_prompt = next(iter(data))
+    live_packed = plain_sched(st_temp, first_prompt, jax.random.key(11), objective=tempered)
+    np.testing.assert_array_equal(
+        np.asarray(live_packed[OLD_LOG_PROBS_KEY]),
+        scored_rows(tempered, st_temp.variables, live_packed, Progress(st_temp.updates)))
+
+    # Row 19005: penalized GRPO runs `advantages` once (never discarding a pre-penalty pack estimate), and
+    # PPO runs `advantages` zero times (GAE alone owns PPO advantages) while keeping exact float64 parity.
+    kl_grpo = GRPOObjective(TinyHead(vocab_size=vocab), 8 + 4 - 1, sampling_temperature=0.7, reward_kl=0.5)
+    tr_kl = Trainer(kl_grpo, optax.sgd(0.0), key=jax.random.key(0),
+                    advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+    st_kl, _, _ = tr_kl.place()
+    kl_sched = collected(kl_grpo)
+    adv_calls = 0
+    real_adv = sessions_mod.advantages
+
+    def count_adv(*args, **kwargs):
+        nonlocal adv_calls
+        adv_calls += 1
+        return real_adv(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sessions_mod, "advantages", count_adv)
+        mp.setattr(sched_mod, "advantages", count_adv)
+        kl_sched(st_kl, first_prompt, jax.random.key(12), objective=kl_grpo)
+    assert adv_calls == 1, adv_calls
+
+    # Row 17805 + 19005: PPOObjective's actor sampling_temperature and reward_kl flow through PPORollout /
+    # RolloutScheduler without running GRPO advantage estimation (`adv_calls == 0`).
     from episode_support import build_ppo
 
     from dew.objectives.rl.ppo import RETURNS_KEY, PPOObjective
@@ -295,7 +331,12 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
     assert kl_rollout.reads_reference(ppo_kl.objective)
     plain_state, _, _ = ppo_plain.place()
     task_batch = {"task_id": np.asarray([31, 32], np.int32)}
-    ppo_packed = plain_rollout(plain_state, task_batch, jax.random.key(5), objective=ppo_plain.objective)
+    adv_calls = 0
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sessions_mod, "advantages", count_adv)
+        mp.setattr(sched_mod, "advantages", count_adv)
+        ppo_packed = plain_rollout(plain_state, task_batch, jax.random.key(5), objective=ppo_plain.objective)
+    assert adv_calls == 0, adv_calls
     rescored = scored_rows(ppo_plain.objective.actor, plain_state.variables, ppo_packed,
                            Progress(plain_state.updates), subtree="policy")
     np.testing.assert_array_equal(np.asarray(ppo_packed[OLD_LOG_PROBS_KEY]), rescored)
@@ -310,7 +351,12 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
     diverged_params = {**kl_state.variables["params"], "policy": shifted_policy}
     diverged = dataclasses.replace(kl_state, variables={**kl_state.variables, "params": diverged_params})
     unpenalized_batch = plain_rollout(diverged, task_batch, jax.random.key(5), objective=ppo_plain.objective)
-    penalized_batch = kl_rollout(diverged, task_batch, jax.random.key(5), objective=ppo_kl.objective)
+    adv_calls = 0
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sessions_mod, "advantages", count_adv)
+        mp.setattr(sched_mod, "advantages", count_adv)
+        penalized_batch = kl_rollout(diverged, task_batch, jax.random.key(5), objective=ppo_kl.objective)
+    assert adv_calls == 0, adv_calls
     ref_lp = scored_rows(ppo_kl.objective.actor, diverged.averaged, penalized_batch,
                          Progress(diverged.updates), subtree="policy")
     sampled_mask = np.asarray(penalized_batch[RESPONSE_MASK_KEY]) > 0
