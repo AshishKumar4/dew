@@ -269,7 +269,7 @@ def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, 
 
 
 def _tgmm_region(case: GroupedCase, *, checked=None):
-    """`(region, target)` for a padded memory-bound dense kernel gradient (`fused_gemm.Region`), pricing
+    """A padded memory-bound dense gradient's region and whether XLA fits its temporary bytes, pricing
     Mosaic's padded walk + alignment pad/slice passes against XLA's unpadded portable dot
     (`gemm_xla.direct_dtype`) + `gemm_xla.stored_through` epilogue/cast fusion; None when ineligible."""
     checked = _side_free_tgmm(case) if checked is None else checked
@@ -317,31 +317,33 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     dot_dtype = jnp.dtype(
         gemm_xla.direct_dtype(tokens, 0, cotangent, 0, out_dtype, case.product.precision, wide)
         if direct and epilogue is None else wide)
+    dot_bytes = depth * width * dot_dtype.itemsize
     operand_bytes = float(rows * (depth * tok_sz + width * cot_sz))
-    dot_hbm_s = (operand_bytes + depth * width * dot_dtype.itemsize) / memory_rate
+    dot_hbm_s = (operand_bytes + dot_bytes) / memory_rate
     family = op.launch_family(ba, tile, target)
     step_flops = 2 * tile.block_m * pricing.tile_columns(tile, family) * tile.block_k
     achievable_rate = walk.multiprocessors * step_flops / walk.step_seconds
     # Only memory-bound unpadded calls qualify; compute-bound shapes stay on Mosaic.
     if dot_hbm_s < 2 * rows * depth * width / achievable_rate:
         return None
-    dot_bytes = depth * width * dot_dtype.itemsize
     partial, aligned = _xla_gradient_scratch(rows, depth, width, dot_bytes, walk.multiprocessors)
+    if not partial and min(depth, width) == 1:
+        # A vector dot can instead lower to a multiply followed by a reduction
+        # (`gemm_xla.direct_dtype`). Bound the live products between the two.
+        partial = rows * dot_bytes
+    merged = epilogue is not None or dot_dtype != out_dtype
+    staged = rows * whole_depth * tok_sz if depth != whole_depth else 0
+    staged += rows * whole_width * cot_sz if width != whole_width else 0
+    slice_size = jnp.dtype(jnp.float32).itemsize if tile.splits > 1 else out_sz
+    staged += whole_depth * whole_width * tile.splits * slice_size
     xla_walk = None
     if partial:
-        staged = rows * whole_depth * tok_sz if depth != whole_depth else 0
-        staged += rows * whole_width * cot_sz if width != whole_width else 0
-        slice_size = jnp.dtype(jnp.float32).itemsize if tile.splits > 1 else out_sz
-        staged += whole_depth * whole_width * tile.splits * slice_size
-        if partial + aligned > staged:
-            return None
         # XLA stores fp32 partials and reads them for the reduction. A trailing
         # conversion or hook shares that reduction and its output store.
-        merged = epilogue is not None or dot_dtype != out_dtype
         extra = partial + aligned - (dot_bytes if merged else 0)
         launches = 1 + int(not merged) + 2 * bool(aligned)
         xla_walk = dot_hbm_s + 2 * extra / memory_rate + launches * (target.launch_seconds or 0.0)
-    if epilogue is not None or dot_dtype != out_dtype:
+    if merged:
         consumers = jax.make_jaxpr(
             lambda sums: gemm_xla.stored_through(epilogue, sums[None], out_dtype)[0]
         )(jax.ShapeDtypeStruct((depth, width), dot_dtype)).jaxpr
@@ -355,11 +357,13 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
         rows * (width + whole_width) * cot_sz if whole_width != width else 0,
         (whole_depth * whole_width + depth * width) * out_sz if trim else 0,
     ) if moved)
-    return fused_gemm.Region(
+    region = fused_gemm.Region(
         rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
         precision=case.product.precision, operand_bytes=operand_bytes, consumers=consumers,
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
-        launches=(walk.seconds(tile.splits), xla_walk), extra_passes=extra_passes), target
+        launches=(walk.seconds(tile.splits), xla_walk), extra_passes=extra_passes)
+    temporary = partial + aligned if partial else dot_bytes if merged else 0
+    return region, temporary <= staged
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
@@ -391,7 +395,9 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     from . import fused_gemm
     from .templates.gemm.hooks import consumer_form
 
-    region, target = built
+    region, fits = built
+    if not fits:
+        return None
     if has_epilogue and not isinstance(stated, StatedEpilogue) and region.consumers is not None:
         form = consumer_form(programs.flattened(region.consumers)[0], 0)
         if form not in forms:

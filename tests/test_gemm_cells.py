@@ -390,8 +390,8 @@ def _check_narrow_kernel_gradient_pricing() -> None:
         assert rounded_built[0].consumers is not None
         out_aval = rounded_built[0].consumers.outvars[0].aval
         assert isinstance(out_aval, ShapedArray) and out_aval.dtype == f32
-        _, bare_xla, _ = fused_gemm.priced(*bare_built)
-        _, rounded_xla, _ = fused_gemm.priced(*rounded_built)
+        _, bare_xla, _ = fused_gemm.priced(bare_built[0], generation.gpu_target())
+        _, rounded_xla, _ = fused_gemm.priced(rounded_built[0], generation.gpu_target())
         assert bare_xla is not None and rounded_xla is not None and rounded_xla > bare_xla
     _check_narrow_dw_lowerings()
 
@@ -465,8 +465,10 @@ def _check_narrow_dw_lowerings() -> None:
 
         # Reversing the orientation can leave the template unsplit. The unpadded
         # dot's split reduction then holds more memory than the padded launch.
-        inputs = tuple(jax.ShapeDtypeStruct((12288, n), bf16) for n in (16, 8192))
-        for stored in (bf16, f32):
+        # A vector reduction can also materialize all its products in fp32.
+        for rows, depth, width, stored in ((12288, 16, 8192, bf16), (12288, 16, 8192, f32),
+                                           (2048, 1, 4096, bf16)):
+            inputs = tuple(jax.ShapeDtypeStruct((rows, n), bf16) for n in (depth, width))
             gradient = functools.partial(gemm.gemm_t, group_sizes=None, out_dtype=stored)
             with generation.chosen(grouped_matmul="mosaic"):
                 padded = jax.jit(gradient).trace(*inputs).lower().compile().memory_analysis()
