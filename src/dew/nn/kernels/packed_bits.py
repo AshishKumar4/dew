@@ -70,6 +70,7 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
             block_keys = block * (WORDS * 32) + jnp.arange(WORDS * 32)
             k_within = block_keys < words * 32
             k_ids = triton.load(ids[1].at[row, block_keys], mask=k_within, other=0)
+            assert own_id is not None
             q_vec = own_id[:, 0]
             q_live, k_live = held & (q_vec != 0), k_within & (k_ids != 0)
             hi = jnp.int32(jnp.iinfo(jnp.int32).max)

@@ -1638,7 +1638,7 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
         with tuning.seen() as seen_rows:
             jax.eval_shape(
                 lambda x, s: norm_swiglu.rms_norm(
-                    x, s, 1e-6, jnp.bfloat16, False, False, lambda a, b: a * b),
+                    x, s, 1e-6, jnp.bfloat16, offset=False, after_cast=False, portable=lambda a, b: a * b),
                 x_s, scale_s,
             )
         rows_op, rows_ba = seen_rows[0].launch
