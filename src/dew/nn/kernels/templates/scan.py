@@ -1024,6 +1024,155 @@ def _grouped_summed(x: fa.FragmentedArray, group: int):
                               _layout=x.layout, _is_signed=None)
 
 
+def tiled_vector(ref, height: int, *, interpret: bool = False) -> jax.Array:
+    """Load 1D `ref` `[width]` tiled `height` times into `blocked(height * width)` FP32 registers."""
+    width = ref.shape[0]
+    total = height * width
+    if interpret:
+        return jnp.tile(ref[:].astype(jnp.float32), height)
+    layout = blocked(total)
+    loaded: Callable[..., jax.Array] = plgpu.inline_mgpu(
+        arg_types=(plgpu.RefType(),),
+        return_type=plgpu.ShapeDtypeStruct((total,), jnp.dtype(jnp.float32), layout=layout),
+    )(TiledVector(height, width))
+    return loaded(ref)
+
+
+@dataclasses.dataclass(frozen=True)
+class TiledVector:
+    """`tiled_vector`'s body (`plgpu.inline_mgpu`'s)."""
+
+    height: int
+    width: int
+
+    def __call__(self, ctx, ref):
+        del ctx
+        total = self.height * self.width
+        vec = total // THREADS
+        group = THREADS // self.height
+        f32 = ir.F32Type.get()
+        lane = arith.remui(native.warpgroup_thread(), native.i32(group))
+        base = arith.muli(lane, native.i32(vec))
+        vals = []
+        for i in range(vec):
+            elem = memref.load(ref, native.indexed(arith.addi(base, native.i32(i))))
+            vals.append(elem if elem.type == f32 else arith.extf(f32, elem))
+        packed = vector.from_elements(ir.VectorType.get((vec,), f32), vals)
+        return fa.FragmentedArray(_registers=np.array([packed], dtype=object),
+                                  _layout=fa.WGStridedFragLayout(shape=(total,), vec_size=vec),
+                                  _is_signed=None)
+
+
+def grouped_load_scalars(ref, row_block, height: int, total: int, *, interpret: bool = False) -> jax.Array:
+    """Read `height` FP32 scalars `ref[row_block, :]` broadcast to each group's slice of `blocked(total)`."""
+    if interpret:
+        return jnp.repeat(ref[row_block, :].astype(jnp.float32), total // height)
+    layout, scalar = blocked(total), plgpu.Layout.WG_SPLAT(())
+    loaded: Callable[..., jax.Array] = plgpu.inline_mgpu(
+        arg_types=(plgpu.RefType(), scalar),
+        return_type=plgpu.ShapeDtypeStruct((total,), jnp.dtype(jnp.float32), layout=layout),
+    )(GroupedLoadScalars(height, total))
+    return loaded(ref, jnp.asarray(row_block, jnp.int32))
+
+
+@dataclasses.dataclass(frozen=True)
+class GroupedLoadScalars:
+    """`grouped_load_scalars`' body (`plgpu.inline_mgpu`'s)."""
+
+    height: int
+    total: int
+
+    def __call__(self, ctx, ref, row_block):
+        del ctx
+        vec = self.total // THREADS
+        group = THREADS // self.height
+        f32 = ir.F32Type.get()
+        g = arith.divui(native.warpgroup_thread(), native.i32(group))
+        val = memref.load(ref, native.indexed(row_block.registers.item(), g))
+        if val.type != f32:
+            val = arith.extf(f32, val)
+        spread = vector.broadcast(ir.VectorType.get((vec,), f32), val)
+        return fa.FragmentedArray(_registers=np.array([spread], dtype=object),
+                                  _layout=fa.WGStridedFragLayout(shape=(self.total,), vec_size=vec),
+                                  _is_signed=None)
+
+
+def grouped_store_scalars(ref, row_block, values: jax.Array, height: int, *,
+                          interpret: bool = False) -> None:
+    """Store each group's scalar value from `blocked(height * width)` `values` into `ref[row_block, g]`."""
+    if interpret:
+        ref[row_block, :] = values[::values.shape[0] // height].astype(ref.dtype)
+        return
+    scalar = plgpu.Layout.WG_SPLAT(())
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(), scalar, blocked(values.shape[0])), return_type=())(
+        GroupedStoreScalars(height))(ref, jnp.asarray(row_block, jnp.int32), values.astype(jnp.float32))
+
+
+@dataclasses.dataclass(frozen=True)
+class GroupedStoreScalars:
+    """`grouped_store_scalars`' body (`plgpu.inline_mgpu`'s)."""
+
+    height: int
+
+    def __call__(self, ctx, ref, row_block, values) -> None:
+        del ctx
+        group = THREADS // self.height
+        tid = native.warpgroup_thread()
+        g = arith.divui(tid, native.i32(group))
+        lead = arith.cmpi(arith.CmpIPredicate.eq, arith.remui(tid, native.i32(group)), native.i32(0))
+        val = vector.extract(values.registers.flat[0], [], [0])
+        with utils.when(lead):
+            memref.store(val, ref, native.indexed(row_block.registers.item(), g))
+
+
+def grouped_reduce_partial(values: jax.Array, smem, dest, index, height: int, width: int, *,
+                           interpret: bool = False) -> None:
+    """Reduce `blocked(height * width)` FP32 accumulators across `height` groups into `dest[index, :width]`."""
+    if interpret:
+        dest[index, :] = values.reshape(height, width).sum(axis=0)
+        return
+    scalar = plgpu.Layout.WG_SPLAT(())
+    plgpu.inline_mgpu(
+        arg_types=(blocked(height * width), plgpu.RefType(), plgpu.RefType(), scalar),
+        return_type=(),
+    )(GroupedReducePartial(height, width))(values, smem, dest, jnp.asarray(index, jnp.int32))
+
+
+@dataclasses.dataclass(frozen=True)
+class GroupedReducePartial:
+    """`grouped_reduce_partial`'s body (`plgpu.inline_mgpu`'s)."""
+
+    height: int
+    width: int
+
+    def __call__(self, ctx, values, smem, dest, index) -> None:
+        del ctx
+        total = self.height * self.width
+        vec = total // THREADS
+        tid = native.warpgroup_thread()
+        first = arith.muli(tid, native.i32(vec))
+        [held] = values.registers.flat
+        for i in range(vec):
+            at = native.indexed(arith.addi(first, native.i32(i)))
+            memref.store(vector.extract(held, [], [i]), smem, at)
+        utils.warpgroup_barrier()
+        idx = index.registers.item()
+
+        def finish(col):
+            acc = memref.load(smem, native.indexed(col))
+            for row in range(1, self.height):
+                at = arith.addi(col, native.i32(row * self.width))
+                acc = arith.addf(acc, memref.load(smem, native.indexed(at)))
+            memref.store(acc, dest, native.indexed(idx, col))
+
+        if self.width < THREADS:
+            with utils.when(arith.cmpi(arith.CmpIPredicate.ult, tid, native.i32(self.width))):
+                finish(tid)
+        else:
+            for start in range(0, self.width, THREADS):
+                finish(arith.addi(tid, native.i32(start)))
+
+
 def inverse_norm(values: jax.Array, eps: float, exchanged, *, group: int | None = None,
                  interpret: bool = False) -> jax.Array:
     """`1 / sqrt(sum(values^2) + eps)` of a block's `values` (`summed`'s), the l2 norm's scale, its root and

@@ -1118,7 +1118,18 @@ def test_a_b300s_kernel_gradient_charges_its_side_reads_once():
     (updated, _), (plain, _) = walks
     sides = cost.stored(*shapes[2:]) / target.memory_rate
     assert updated.awaited > 0 and not updated.awaited_early, updated
-    assert sides <= updated.seconds(1) - plain.seconds(1) <= 4 / 3 * sides, (updated, plain, sides)
+    # Compare at equal read-out latency. The update loads 32 columns where the bare tile
+    # loads 64, paying twice the fixed fence latency even before the side reads.
+    matched = dataclasses.replace(plain, loaded=updated.loaded)
+    assert sides <= updated.seconds(1) - matched.seconds(1) <= 4 / 3 * sides, (updated, plain, sides)
+    assert updated.seconds(1) > matched.seconds(1) > plain.seconds(1)
+    # Split products write bare fp32 partials before the update consumes the combined sum.
+    # Their read-out overhead grows with the number of waves, independently of the hook.
+    def overhead(walk, splits):
+        return walk.seconds(splits) - dataclasses.replace(walk, partial_load=0).seconds(splits)
+
+    assert overhead(updated, 4) > overhead(updated, 2) > 0
+    assert overhead(updated, 4) == pytest.approx(overhead(plain, 4))
 
 
 def _adapted_shift(sources: int, *, named: bool = True):

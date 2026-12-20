@@ -1596,6 +1596,7 @@ def test_a_products_placement_keeps_a_later_dimensions_other_axes():
 
     from dew.nn import sharding
     from dew.nn.kernels import xla_products
+    from dew.nn.kernels.templates.gemm import sides
 
     mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 2, 2), ("fsdp", "tensor", "data"),
                 axis_types=(AxisType.Explicit,) * 3)
@@ -1606,6 +1607,15 @@ def test_a_products_placement_keeps_a_later_dimensions_other_axes():
                                         PartitionSpec("data", ("fsdp", "tensor"))))
         ragged = xla_products.ragged_placement((None, (x, 1), (dy, 1)))
         _, _, dense = sharding.contracted_alike(lhs, rhs, (((1,), (0,)), ((), ())))
+        # A local update may pass its side through before reduction. Matching the gradient's
+        # tile placements must preserve the pending reduction, including its kind.
+        spec = PartitionSpec(None, "fsdp", None, unreduced={"data"},
+                             unreduced_kind=jax.sharding.UnreducedKind.max)
+        side = jax.ShapeDtypeStruct((2, 64, 64), jnp.float32, sharding=NamedSharding(mesh, spec))
+        sums = jax.ShapeDtypeStruct(side.shape, side.dtype, sharding=ragged)
+        result = jax.eval_shape(lambda g, v: sides.gradient_epilogue(
+            lambda _, tile: tile, g, (v,), (sides.GRADIENT_AXES,)), sums, side)
+        assert result.sharding.spec == spec.update(partitions=ragged.spec.partitions)
     assert ragged.spec.partitions == (None, "fsdp", "tensor"), ragged
     assert dense.spec.partitions == ("fsdp", "tensor"), dense
 

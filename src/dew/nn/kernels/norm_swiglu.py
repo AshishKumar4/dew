@@ -728,6 +728,11 @@ def _laid_streams(x, formed_sides: tuple, formed, collapse) -> tuple[tuple, tupl
     return (x, *formed_sides), made.roles, jnp.dtype(made.dtype), (formed, 1 + len(formed_sides))
 
 
+def _col(value, target):
+    """A scalar a row, already spread across its lanes on a grouped warp."""
+    return value if value.ndim == target.ndim else value[:, None]
+
+
 @tuning.lowered_once(('row_block', 'warps', 'epsilon', 'dtype', 'offset', 'stored', 'after_cast',
                       'inverse_rounded', 'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first',
                       'rounded', 'formed'))
@@ -773,13 +778,10 @@ def _forward_rows(x, branch, scale, gate, inject=None, collapse=None, formed_sid
         mean = total * (1.0 / width)
         inverse = jax.lax.rsqrt(mean + epsilon)
         if weight is not None:
-            weight = _offset(weight, offset, stored, interpret)[None, :]
-            # A rounded form's weight in the output's dtype, as the normalized rows it multiplies there.
+            weight = _offset(weight, offset, stored, interpret)
             weight = _round(weight, out, interpret) if rounded else weight
         gate = None if gate_first else gate
-        # The gate multiplies the weighted norm in fp32, before the one cast; a rounded form's weighted norm
-        # rounds to the output's dtype first, as its product in that dtype does.
-        multiplier = _rounded_inverse(inverse, inverse_rounded, out, interpret)[:, None]
+        multiplier = _col(_rounded_inverse(inverse, inverse_rounded, out, interpret), x)
         rounding = (functools.partial(_round, dtype=out, interpret=interpret)
                     if (after_cast or rounded) and weight is not None else None)
         y = rms_weighted(x, multiplier, weight=weight, rounded=rounding, weight_first=weight_first,
@@ -795,7 +797,7 @@ def _forward_rows(x, branch, scale, gate, inject=None, collapse=None, formed_sid
     y, stream, mean_square = rows.reduce_rows(
         (*sources, branch, gate, inject, collapse), terms, finish, name="rms_norm_forward",
         dtypes=(out, None if branch is None and collapse is None else stream_dtype), interpret=interpret,
-        weight=scale, row_block=row_block, warps=warps,
+        weight=scale, grouped=True, row_block=row_block, warps=warps,
         mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret), parts=parts,
         parted=() if collapse is None else (*first, None, None, None, "values"), formed=engine)
     return y, stream, mean_square
@@ -841,13 +843,12 @@ def _reverse_terms(x, dy, gate, mean_square, weight, mask, *, narrow, after_cast
     inverse = jax.lax.rsqrt(mean_square)
     # The rounded inverse multiplies the input; the rounding passes its cotangent on unchanged.
     multiplier = _rounded_inverse(inverse, inverse_rounded, narrow, interpret)
-    normalized = x * multiplier[:, None]
+    mul = _col(multiplier, x)
+    normalized = x * mul
     if after_cast:
         normalized = _round(normalized, narrow, interpret)
     if epilogue is not None:
-        # The activation's cotangent at the forward's own pre-activation norm (`rms_weighted`, as it
-        # associated and rounded it), the rest of the reverse the norm's.
-        product = rms_weighted(x, multiplier[:, None], weight=weight[None, :] if weighted else None,
+        product = rms_weighted(x, mul, weight=weight if weighted else None,
                                rounded=functools.partial(_round, dtype=narrow, interpret=interpret)
                                if after_cast and weighted else None, weight_first=weight_first)
         # Its derivative forward (an `elementwise` activation's slope at each entry, times the cotangent):
@@ -876,12 +877,13 @@ def _input_cotangent(m, x, multiplier, inverse, mean_square, reduced, narrow, wi
     they do; rsqrt's half in its coefficient and the square's two apart, as XLA's transposes keep them, so
     no product overflows. Else as XLA's square VJP keeps them apart, the reduction of the normalized rows
     over the mean square's own slope (ledger 2692: near fp32's largest the slope underflows)."""
+    mul = _col(multiplier, x)
     if inverse_rounded:
-        direct = _round(m * multiplier[:, None], narrow, interpret)
+        direct = _round(m * mul, narrow, interpret)
         correction = _round(reduced, narrow, interpret) * _rsqrt_slope(inverse, mean_square) * (1.0 / width)
-        return direct + _round((2.0 * x) * correction[:, None], narrow, interpret)
+        return direct + _round((2.0 * x) * _col(correction, x), narrow, interpret)
     correction = reduced * (-0.5 / mean_square) * (1.0 / width)
-    return m * multiplier[:, None] + (2.0 * x) * correction[:, None]
+    return m * mul + (2.0 * x) * _col(correction, x)
 
 
 @tuning.lowered_once(('row_block', 'programs', 'warps', 'offset', 'stored', 'after_cast', 'inverse_rounded',
@@ -953,7 +955,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
         m = dy * weight
         # The input cotangent's row reduction, a product a lane (`_input_cotangent`): `m * x` rounded where
         # `inverse_rounded`, else `m * x * inverse` (normalized, so no product overflows: ledger 2692).
-        summands = (_round(m * x, narrow, interpret) if inverse_rounded else m * (x * inverse[:, None]))
+        summands = (_round(m * x, narrow, interpret) if inverse_rounded else m * (x * _col(inverse, x)))
         return summands, (x, ds, statistic, inverse, multiplier, normalized, m, dy, dgate, first, branch,
                           (streams, collapse) if collapse is not None else None, held)
 
@@ -998,7 +1000,8 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
         (*sources, gate, dy, ds, branch, collapse, *sides), terms, finish, name="rms_norm_backward",
         dtypes=(own, *stored_dtypes, None if gate is None else gate.dtype),
         interpret=interpret, weight=scale, statistics=mean_square, row_block=row_block, warps=warps,
-        programs=programs, mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret),
+        programs=programs, grouped=cotangent is None,
+        mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret),
         along=((rows.Along(jnp.float32, parts), *sums) if collapsed
                else (rows.Along(),) if branch is not None else ()), parts=parts,
         parted=(*first, None, None, None, None, "values", *side_parts) if collapsed else (), formed=engine)
@@ -1139,6 +1142,31 @@ def _row_width(ba) -> int:
     return ba.arguments['x'].shape[1] // (1 if collapse is None else collapse.shape[1])
 
 
+def _norm_walk(ba, *, reverse: bool):
+    """Choose the same row layout in both directions. Packed rows share a vector of weights and
+    reduce within warps. Parts, repeated operands and side reductions need the full row engine."""
+    from dew.nn.kernels.templates import rows
+
+    args = ba.arguments
+    x, scale, interpret = args['x'], args['scale'], args['interpret']
+    width, size = _row_width(ba), x.shape[0]
+    target = generation.interpreted_target() if interpret else generation.gpu_target()
+    period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
+    lowers = rows.warpgroups(target, True) and _warpgroup_lowers(args.get('epilogue'), reverse, interpret)
+    branch = args.get('branch')
+    if (lowers and args.get('collapse') is None and args.get('inject') is None
+            and args.get('cotangent') is None
+            and (branch is None or (not reverse and branch.shape == x.shape))):
+        height = rows.grouped_height(target, size, width, period, x.dtype, mosaic=True)
+        if height is not None:
+            return height, True, period, target
+    block = _row_block(width)
+    whole = rows.whole_programs(target, size, width, period, 1, mosaic=lowers)
+    if whole is not None and (block == 1 or "tcgen05" in target.architecture.issuers):
+        return 1, True, period, target
+    return block, False, period, target
+
+
 @dataclasses.dataclass(frozen=True)
 class RmsForward(_Relieved):
     """The norm's forward launch over `[rows, width]` (`_forward_rows`): the
@@ -1167,26 +1195,10 @@ class RmsForward(_Relieved):
             rounded=rounded, formed=formed), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
-        from dew.nn.kernels.templates import rows as row_engine
-
-        width, interpret = _row_width(ba), ba.arguments['interpret']
-        rows = _row_block(width)
-        # An ungated norm's (a plain one or a stream's seam) one wide row a program on the masked launch at
-        # its own warps (`_row_warps`) where four would take the row engine's warpgroup walk
-        # (`rows.reduce_rows`), which ran slower on an H100 at every wide row timed, the seam's too though
-        # it stages its two sources.
-        ungated = ba.arguments['gate'] is None
-        if not (ungated and rows == 1):
-            return RowsConfig(rows, 4)
-        target = generation.interpreted_target() if interpret else generation.gpu_target()
-        if not row_engine.warpgroups(target, mosaic=True) or not _warpgroup_lowers(
-                ba.arguments.get('epilogue'), reverse=False, interpret=interpret):
-            return RowsConfig(rows, 4)
-        scale = ba.arguments['scale']
-        period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
-        direct = row_engine.whole_programs(
-            target, ba.arguments['x'].shape[0], width, period, 1, mosaic=True) is not None
-        return RowsConfig(rows, _row_warps(width, target if direct else None))
+        block, direct, _, target = _norm_walk(ba, reverse=False)
+        single = direct and block == 1 and ba.arguments["gate"] is None
+        warps = _row_warps(_row_width(ba), target) if single else 4
+        return RowsConfig(block, warps)
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
         return _rows_variants(ba.heuristics_config, _row_width(ba))
@@ -1232,31 +1244,14 @@ class RmsBackward(_Relieved):
             side_parts=tuple(side_parts), formed=formed), None
 
     def _get_heuristics_config(self, ba) -> ReverseConfig:
-        from dew.nn.kernels.templates import rows as row_engine
-
         rows, width = ba.arguments['x'].shape[0], _row_width(ba)
-        block = _row_block(width)
-        scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
-        period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
+        block, direct, period, target = _norm_walk(ba, reverse=True)
         programs = max(1, pl.cdiv(rows, period * block * ROW_BLOCKS))
-        target = generation.interpreted_target() if interpret else generation.gpu_target()
         ungated = ba.arguments['gate'] is None
-        if block == 1:
-            # One row a program the row engine's warpgroup walk takes (`rows.whole_programs`: each row of its
-            # sources staged in shared memory and read once, its tile within its registers at any width): its
-            # programs, at the walk's own four warps (eight are the masked launch's spill relief,
-            # `_relieving`); its hook asked last, the costliest question.
-            whole = row_engine.whole_programs(target, rows, width, period, programs, mosaic=True)
-            if whole is not None and _warpgroup_lowers(ba.arguments.get('epilogue'), reverse=True,
-                                                       interpret=interpret):
-                # An ungated norm's reverse (a stream's own cotangent too) on the masked launch at its own
-                # warps (`_row_warps`), as its forward: the walk ran slower on an H100 at 2560 and 4096 wide,
-                # a stream seam's by a quarter, and spilled at 2048.
-                if ungated and (warps := _row_warps(width, target)) != 4:
-                    return ReverseConfig(1, _resident(programs, warps, period, target), warps)
-                # The walk's one wave, which it derives from the registers and shared memory it holds
-                # (`rows._wave`); a pinned or measured count it launches as stated.
-                return ReverseConfig(1, None, 4)
+        if direct:
+            if block == 1 and ungated and (warps := _row_warps(width, target)) != 4:
+                return ReverseConfig(1, _resident(programs, warps, period, target), warps)
+            return ReverseConfig(block, None, 4)
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of the elements its tile holds (a row
         # padded to a power of two, every element of which a thread holds whatever the mask: a 2560-wide
         # row's tile a 4096-wide one's, a gated 80-wide one's a 128-wide one's), the nearest power of two,

@@ -191,7 +191,8 @@ class Walk:
                target: targets.GpuTarget | None = None,
                partial_bytes: float | None = None, serial: float = 0.0,
                tail: tail_of.Quote | None = None, finishing: float = 0.0, loaded: float = 0.0,
-               awaited: "Awaits | None" = None, copied: float = 0.0) -> "SplitWalk | None":
+               awaited: "Awaits | None" = None, copied: float = 0.0,
+               partial_load: float = 0.0) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -226,7 +227,8 @@ class Walk:
                          self.tiles.warpgroups, awaited=awaits.seconds / step_seconds,
                          awaited_tiles=awaits.tiles, awaited_early=awaits.early,
                          awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=stores,
-                         copied=held * width * copied / bandwidth / step_seconds)
+                         copied=held * width * copied / bandwidth / step_seconds,
+                         partial_load=partial_load / step_seconds)
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -270,7 +272,8 @@ def read_out_seconds(tiles: Tiles, family: mosaic.Family, target, *, stored: flo
     columns = tile_columns(tiles, family)
     if not family.tensor_columns(columns, 1):
         return 0.0
-    chunk = read or family.chunk_columns(columns)
+    native = family.chunk_columns(columns)
+    chunk = native if read is None else min(native, read)
     chunks, values = -(-columns // chunk), tiles.share * columns
     return sum(chunks * latency[0] + values * size * latency[1]
                for latency, size in ((target.tmem_load_latency, 4 * accumulators),
@@ -1141,6 +1144,8 @@ class SplitWalk:
     """Its finish's copies of its side tiles (`awaited_bytes`) as its stored stream reads its sides
     (`stored`'s rate an element of its output), in steps: an overlapped walk's memory stream carries them
     beside its reads and stores, where a serial walk's chain waits on them (`finished`)."""
+    partial_load: float = 0.0
+    """A split's bare fp32 accumulator read and store fences, in steps per consumer tile."""
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1277,7 +1282,17 @@ class SplitWalk:
         waited = self.busiest(splits) * self.serial
         waves = unit_cost.spread(self.output * splits, self.wave)
         saved = self.saved if splits == 1 else 0.0
-        finished = self.finished()
+        if splits > 1:
+            # Each slice emits a bare fp32 partial. Its read-out and fences run once per
+            # partial tile, at the partial launch's residency. XLA runs any hook once, after
+            # combining them, with its sides read from the stream, no tiled copies or TMEM.
+            count = self.stores * splits
+            tiles = unit_cost.busiest_programs(count, self.wave, self.multiprocessors)
+            held = self.wave // self.multiprocessors
+            resident = held if self.target is None else unit_cost.sharing(count, held, self.target)
+            finished = tiles * self.partial_load / (resident * self.consumers) + self.finishing + self.copied
+        else:
+            finished = self.finished()
         overlapped = self.turns >= 2 or self.wave >= 2 * self.multiprocessors
         if not overlapped or waves < 2 or splits > 1:
             return (self.walk(splits) + finished + waited + self.stored + added) * self.step_seconds - saved

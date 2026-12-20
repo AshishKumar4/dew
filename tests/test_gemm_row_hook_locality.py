@@ -79,6 +79,35 @@ def _small_ints(shape, seed: int):
     return jnp.asarray(np.random.default_rng(seed).integers(-3, 4, shape), jnp.bfloat16)
 
 
+def test_a_whole_output_hook_prices_only_the_accumulator_its_launch_stores():
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.templates.gemm.hooks import Hooks
+
+    x, w = _small_ints((256, 128), 3), _small_ints((2, 128, 128), 4)
+    sizes = jnp.asarray([73, 183], jnp.int32)
+
+    def paired(v):
+        return _plus_first_row(v), v - v[-1:]
+
+    def product(a, b):
+        return gemm.gemm(a, b, sizes, epilogue=Hook(paired), out_dtype=jnp.bfloat16,
+                         out_dtypes=(jnp.bfloat16, jnp.float32), interpret_on_cpu=True)
+
+    _as_xlas(product, x, w)
+    with generation.assumed("sm103"):
+        launch, target = grouped_matmul.MosaicGmm(), generation.gpu_target()
+
+        def stored(dtype, hooks):
+            _, args, kwargs = grouped_matmul.gmm_call(
+                x, w, sizes, out_dtype=dtype, hooks=hooks, trans_rhs=False, interpret=False)
+            call = launch.bind(*args, **kwargs)
+            tile = launch.eligible_tile(call, target)
+            return launch._priced(call, tile, target).stored
+
+        assert stored(jnp.bfloat16, Hooks(epilogue=paired, out_dtypes=("bfloat16", "float32"))) == (
+            stored(jnp.float32, Hooks()))
+
+
 @pytest.mark.parametrize("hooked", ["prologue", "epilogue"])
 def test_a_hook_reading_another_row_is_xlas_on_a_named_route(hooked):
     """`gemm.gemm`'s hooks: a tile computing the hook at its own rows (its group's first row rounded down)

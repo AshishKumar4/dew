@@ -392,6 +392,42 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
 
 
+@pytest.mark.parametrize(("width", "gated"), [(64, False), (128, True), (256, False), (6656, False)])
+def test_blackwell_norms_share_rows_within_warps_or_stage_their_partials(width, gated):
+    """The normalized rows, their input gradients and their accumulated scale gradient all
+    use the same row boundaries, including several different rows sharing one warpgroup."""
+    from dew.nn.norms import gated_rms_normalized, rms_normalized
+
+    def step(x, scale, gate, dy, *, implementation="pallas"):
+        def norm(a, w, g):
+            if gated:
+                return gated_rms_normalized(a, g, w, 1e-6, a.dtype, "silu", implementation=implementation)
+            return rms_normalized(a, w, 1e-6, a.dtype, False, False, fp32_statistics=True,
+                                  implementation=implementation)
+
+        y, pull = jax.vjp(norm, x, scale, gate)
+        return y, *pull(dy)
+
+    rng = np.random.default_rng(width)
+    x, gate, dy = (jnp.asarray(rng.integers(-2, 3, (32, width)), jnp.bfloat16) for _ in range(3))
+    args = (x, jnp.asarray(rng.choice([-1, 1], width), jnp.float32), gate, dy)
+    with generation.assumed("sm103", interpreted=True):
+        got = step(*args)
+    with generation.assumed("sm90", interpreted=True):
+        want = step(*args)
+    for actual, ref in zip(got, want, strict=True):
+        np.testing.assert_allclose(np.asarray(actual, np.float32), np.asarray(ref, np.float32),
+                                   rtol=1e-5, atol=1e-5)
+    with generation.assumed("sm103"), refusals.scope():
+        def lower():
+            return lowered_for(step, tuning.shapes(args), "sm103")
+
+        lowered = lower()
+        assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"] * 2
+        binaries = assembled.binaries(compiling.compiled(lowered, relower=lower))
+        assert len(binaries) == 2 and all(not b.spills for b in binaries) and not refusals.misses()
+
+
 def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
     """`rows.whole_programs` states the programs at which the warpgroup's walk takes a reverse's rows, as
     `reduce_rows` takes them: the count asked, whatever it divides (4096 rows at 342 programs), at most a

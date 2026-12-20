@@ -1426,6 +1426,8 @@ def _scaled_case(launch, binding, *, whole: bool) -> ScaledCase:
     """`launch`'s scaled call as its selector reads it (`ScaledCase`), bound by `binding` (None where no
     launch takes it) and its tile planned only where the selector weighs the template; `whole`, whether the
     launch reads its operands whole (`launched_whole`)."""
+    binding = functools.cache(binding)
+
     def handed(tile) -> bool:
         # A scaled launch hands no epilogue off (`HANDED_EPILOGUE`): one no fragment computes runs on XLA's
         # sums (row 15323), as one the launch's fragment cannot span does (row 15063).
@@ -1516,8 +1518,7 @@ def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_d
 
 class Taken[P](NamedTuple):
     """A block-scaled call its selector decided for the template from its operands' shapes alone
-    (`mxfp8_takes`, `block_scaled_gradient_takes`): the prepared call (`_scaled`'s, or the gradient's launch
-    and case) and the route, published where the call runs, so it is neither prepared nor decided twice."""
+    (`mxfp8_takes`): the prepared call and route, published where the call runs."""
 
     prepared: P
     route: generation.Route
@@ -1541,46 +1542,40 @@ def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array | jax.ShapeDt
 
 def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, op: selection.Op, *,
                                 whole: bool, out_dtype=jnp.float32, dense: bool = False,
-                                interpret_on_cpu: bool = False) -> Taken[tuple] | None:
-    """`block_scaled_gradient` on operands laid as `lhs` and `rhs` (their codes and scales abstract,
-    `MxFp8.laid`), placed `whole`, stored in `out_dtype`, `dense` as its, as `op` decides it, published
-    nowhere: its decision where it runs the template (`Taken`, the gradient's `taken`), else None."""
-    prepared = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, whole, out_dtype, dense, NO_HOOKS, ())
-    route = selection.decided(op, prepared[1])
-    return Taken(prepared, route) if route.kernel == 'mosaic' else None
+                                interpret_on_cpu: bool = False) -> Callable | None:
+    """Bind an unhooked gradient on abstract operands. Only the two quantized operands remain to
+    be supplied, so the launch keeps the exact output, placement and hook the selector weighed."""
+    route, run = _gradient_case(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense)
+    return run if route.kernel == 'mosaic' else None
 
 
 def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *, decoded=jnp.bfloat16,
                           out_dtype=jnp.float32, interpret_on_cpu: bool = False,
-                          taken: Taken[tuple] | None = None, dense: bool = False,
-                          epilogue: Hook = NO_HOOK) -> jax.Array:
-    """Each group's rows of `lhs` and of `rhs`, both block-scaled along their rows (`MxFp8`'s or
-    `NvFp4Block`'s `transpose`: codes `[depth, rows]` and `[width, rows]`, each block of rows a scale),
-    contracted over the group's rows: `[groups, depth, width]`, every product exact and summed in fp32, stored
-    in `out_dtype` after `epilogue` (the NVFP4 tensor scales, for example). Group `g` holds
-    `group_blocks[g]` whole 128-row blocks, in order. Its
-    selector `op` (`MXFP8`, `NVFP4_BLOCK_OP`) runs the template's block-scaled kernel gradient on Blackwell's
-    tensor cores (`grouped_quantized.MosaicMxTgmm`) wherever it plans a tile, else the operands decoded in
-    `decoded` (each value exact in bfloat16 where quantized from 16-bit values) and contracted by `gemm_t`: a
-    recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's; `dense`, its one
-    group every row (a launch's stated walk, `tgmm`'s). `taken`, its `block_scaled_gradient_takes`."""
-    sides, axes = hook_sides.gradient_sides(epilogue.sides)
-    hooks = Hooks(epilogue=epilogue.fn, epilogue_axes=axes)
+                          dense: bool = False, epilogue: Hook = NO_HOOK) -> jax.Array:
+    """Contract transposed MXFP8 or NVFP4 operands over each group's 128-row blocks. Return
+    `[groups, depth, width]`, summed in fp32 and stored in `out_dtype` after `epilogue`. A dense
+    call has one group containing every row. Where no block-scaled tile runs, `gemm_t` contracts
+    the operands in `decoded`."""
+    whole = launched_whole(lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks)
+    _, run = _gradient_case(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense,
+                            epilogue, decoded)
+    return run(lhs, rhs)
+
+
+def _run_gradient(lhs, rhs, group_blocks, launch, case, route, interpret_on_cpu, out_dtype, decoded,
+                  hooks, sides):
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, sizes, *sides)
-    launch, case = (taken.prepared if taken is not None
-                    else _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, launched_whole(*operands),
-                                        out_dtype, dense, hooks, sides))
     stored = jnp.dtype(out_dtype)
 
     def portable(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes, *values):
         pairs = ((lhs, lhs_codes, lhs_scales), (rhs, rhs_codes, rhs_scales))
         rows, columns = (dataclasses.replace(each, codes=codes, scales=scales).decoded(decoded).T
                          for each, codes, scales in pairs)
-        summed = gemm_t(rows, columns, sizes, out_dtype=stored if epilogue.fn is None else jnp.float32,
+        summed = gemm_t(rows, columns, sizes, out_dtype=stored if hooks.epilogue is None else jnp.float32,
                         interpret_on_cpu=interpret_on_cpu)
-        return (summed if epilogue.fn is None else
-                hook_sides.gradient_epilogue(epilogue.fn, summed, values, axes).astype(stored))
+        return (summed if hooks.epilogue is None else hook_sides.gradient_epilogue(
+            hooks.epilogue, summed, values, hooks.epilogue_axes).astype(stored))
 
     def mosaic(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes, *values, interpret):
         tiled = (_in_tiles(lhs_scales, lhs.tiled), _in_tiles(rhs_scales, rhs.tiled))
@@ -1589,18 +1584,17 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
 
     # Either route's decoded product a protected span the algebra pass keeps whole (`_block_scaled`'s).
     kept = marked(Protected(), portable)
-    route = taken.route if taken is not None else selection.decided(op, case)
     return _scaled_run(generation.published(route), case, mosaic, kept, interpret_on_cpu, *operands)
 
 
-def _gradient_case(lhs, rhs, group_blocks, interpret: bool, whole: bool, out_dtype, dense: bool,
-                   hooks: Hooks, sides: tuple) -> tuple:
-    """`block_scaled_gradient`'s launch and the case its selector weighs, from its operands' shapes (arrays
-    or `Laid`'s), its output's dtype and its `dense` (its planner's and launch's alike): bound as a kernel
-    gradient states its operands, rows first, their scales in the template's tiles (`_in_tiles`)."""
+def _gradient_case(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_dtype, dense: bool,
+                   epilogue: Hook = NO_HOOK, decoded=jnp.bfloat16) -> tuple:
+    """Select and bind a gradient from the same code and scale layouts, hook and side operands."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicMxTgmm()
+    sides, axes = hook_sides.gradient_sides(epilogue.sides)
+    hooks = Hooks(epilogue=epilogue.fn, epilogue_axes=axes)
 
     def bound():
         specs = [(_abstract(each.scales)[0], each.tiled) for each in (lhs, rhs)]
@@ -1610,7 +1604,11 @@ def _gradient_case(lhs, rhs, group_blocks, interpret: bool, whole: bool, out_dty
             hooks=hooks, out_dtype=jnp.dtype(out_dtype).name, interpret=interpret, dense=dense,
             mx_scales=tuple(_in_tiles(*each) for each in specs))
 
-    return functools.partial(launch, dense=dense), _scaled_case(launch, bound, whole=whole)
+    case = _scaled_case(launch, bound, whole=whole and launched_whole(*sides))
+    route = selection.decided(op, case)
+    return route, functools.partial(_run_gradient, group_blocks=group_blocks, case=case, route=route,
+                                    launch=functools.partial(launch, dense=dense), interpret_on_cpu=interpret,
+                                    out_dtype=out_dtype, decoded=decoded, hooks=hooks, sides=sides)
 
 
 def _in_tiles(scales, tiled: bool):

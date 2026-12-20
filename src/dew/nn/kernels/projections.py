@@ -583,9 +583,7 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
     if grouped is not None:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
         # blocks' (`as_mx`), on the recipe's own route, stored in the matrix's dtype.
-        d_w = block_scaled_gradient(as_mx(rows_t, rows_t_scales, tiled=True),
-                                    as_mx(dy_t, dy_t_scales, tiled=True), group_blocks, BLOCKWISE_MX,
-                                    out_dtype=w.dtype, interpret_on_cpu=interpret, taken=grouped, dense=dense)
+        d_w = grouped(as_mx(rows_t, rows_t_scales, tiled=True), as_mx(dy_t, dy_t_scales, tiled=True))
     else:
         d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
                                             out_dtype=w.dtype, interpret_on_cpu=interpret)
@@ -916,8 +914,7 @@ def _mx_matrix_gradient(x, w, group_blocks, cotangent, interpret) -> jax.Array:
             # to codes along them, their scales in its tiles, run as decided, its sums stored in the matrix's
             # dtype.
             rows, cotangents = (MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, cotangent))
-            d_w = block_scaled_gradient(rows, cotangents, group_blocks, MXFP8, out_dtype=w.dtype,
-                                        interpret_on_cpu=interpret, taken=grouped)
+            d_w = grouped(rows, cotangents)
     if d_w is None:
         d_w = decoded_product(jnp.bfloat16 if one is None else _mx_decoded(x.dtype, cotangent.dtype))
     return as_given(d_w, w)

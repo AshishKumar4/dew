@@ -97,7 +97,7 @@ def _rows_bytes(ba) -> float:
 
     sides = zip(ba.arguments.get('prologue_operands', ()), ba.arguments['hooks'].prologue_axes, strict=True)
     return jax.dtypes.itemsize_bits(ba.arguments['tokens'].dtype) / 8 + sum(
-        jax.dtypes.itemsize_bits(side.dtype) / 8 for side, side_axes in sides if len(held_axes(side_axes)) > 1)
+        jax.dtypes.itemsize_bits(side.dtype) / 8 for side, names in sides if len(held_axes(names)) > 1)
 
 
 def _epilogue_sides(ba) -> tuple:
@@ -2017,7 +2017,8 @@ class MosaicGmm(_Mosaic):
                            multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
-                           tail=tail, finishing=finishing, loaded=loaded, awaited=awaits)
+                           tail=tail, finishing=finishing, loaded=loaded, awaited=awaits,
+                           partial_load=pricing.read_out_seconds(unswapped, family, target, stored=4))
 
     def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
                       outputs: int) -> tuple[float, float]:

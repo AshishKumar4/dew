@@ -157,8 +157,12 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                 # Handed off whole (no fragment computes it): the launch's the bare product, bound and
                 # qualified with no epilogue nor its sides, which the call's whole-output evaluator keeps
                 # (`grouped_matmul._output_launch`, its stated arguments; row 18021).
-                stated = dataclasses.replace(stated, epilogue_axes=(), epilogue_dtypes=(), group_tiles=False)
-                return type(ba)(ba.op, {**ba.arguments, 'hooks': stated, 'epilogue_operands': ()})
+                stated = dataclasses.replace(stated, epilogue_axes=(), epilogue_dtypes=(), group_tiles=False,
+                                             accumulators=1, out_forms=None, out_dtypes=None)
+                bare = {**ba.arguments, 'hooks': stated, 'epilogue_operands': (), 'out_dtype': 'float32'}
+                if bare.get('paired') is not None and bare.get('joined') is None:
+                    bare['paired'] = None
+                return type(ba)(ba.op, bare)
             return type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
         return ba if stated == hooks else type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
 

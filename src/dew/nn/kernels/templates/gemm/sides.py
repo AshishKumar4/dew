@@ -184,15 +184,6 @@ def gradient_sides(sides: tuple[Side, ...]) -> tuple[tuple, tuple]:
     return tuple(side.value for side in sides), tuple(tuple(side.axes) for side in sides)
 
 
-def _whole(arrays: tuple, axes_of: tuple, shape: tuple[int, ...]) -> tuple:
-    """A kernel gradient's epilogue's side operands (`gradient_sides`') each broadcast across the whole
-    gradient of `shape` (`[groups, depth, width]`): as XLA's program and a split's runs read them, where a
-    launch reads each tile's."""
-    return tuple(jnp.broadcast_to(jnp.reshape(array, tuple(
-        array.shape[axes.index(name)] if name in axes else 1 for name in GRADIENT_AXES)), shape)
-        for array, axes in zip(arrays, axes_of, strict=True))
-
-
 def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) -> jax.Array:
     """A kernel gradient's `epilogue` over its whole gradient `sums` (`[groups, depth, width]`) as a launch
     runs it a tile at a time: each group's matrix one tile, its group axis mapped apart (`jax.vmap`), never
@@ -201,18 +192,20 @@ def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) 
     value a row, a column's a column): XLA's program's and a split's runs' sum's one evaluator (row 17735).
     Each side placed on the dimensions it spans as the sums are on an Explicit mesh, so the hook reads them
     alike: a column's scale split on another axis than the sums' columns (row 18017)."""
-    from dew.nn.sharding import explicit_placement, spec_partitions
+    from dew.nn.sharding import explicit_placement, spec_partitions, with_partitions
 
     placed = explicit_placement(jax.typeof(sums))
     laid = []
-    for whole, axes in zip(_whole(arrays, axes_of, sums.shape), axes_of, strict=True):
-        # The tile's dimensions it spans (`tile_dims`), each of the sums' past their group axis.
-        spanned = tile_dims(axes)
-        side = whole[(slice(None), *(slice(None) if dim in spanned else 0 for dim in (0, 1)))]
+    for array, axes in zip(arrays, axes_of, strict=True):
+        dims = (0, *(1 + dim for dim in tile_dims(axes)))
+        shape = tuple(sums.shape[dim] for dim in dims)
+        source = tuple(dims.index(GRADIENT_AXES.index(axis)) for axis in axes)
+        side = jax.lax.broadcast_in_dim(array, shape, source)
         if placed is not None:
             entries = spec_partitions(placed.spec, sums.ndim)
-            side = jax.sharding.reshard(side, jax.sharding.NamedSharding(
-                placed.mesh, jax.sharding.PartitionSpec(entries[0], *(entries[1 + dim] for dim in spanned))))
+            parts = tuple(entries[dim] for dim in dims)
+            spec = with_partitions(jax.typeof(array).sharding.spec, parts)
+            side = jax.sharding.reshard(side, jax.sharding.NamedSharding(placed.mesh, spec))
         laid.append(side)
     return jax.vmap(epilogue)(sums, *laid)
 
