@@ -17,6 +17,106 @@ def _step_by_id(job: dict, step_id: str) -> dict:
     return next(s for s in job["steps"] if s.get("id") == step_id)
 
 
+def _assert_shard_editable_uses_rust_handoff(
+    workflow: dict, tmp_path: Path, install_script: str,
+) -> None:
+    """`shards-run` stages its verified Rust handoff BEFORE `Install locked CPU environments for shard`
+    under its real `if` condition and publishes the four `DEW_RUST_*`/`CARGO_TARGET_DIR` bindings via
+    `GITHUB_ENV`, so both cold venv misses and cached refreshes consume the handoff with zero Cargo."""
+    shards = workflow["jobs"]["shards-run"]
+    stage_step = _step_by_id(shards, "stage-rust-handoff")
+    real_so = ROOT / "src/_rime.abi3.so"
+    assert real_so.is_file() and real_so.stat().st_size > 0
+    repo = tmp_path / "shard-setup-repo"
+    plan_home, shard_home = tmp_path / "plan-setup-home", tmp_path / "shard-setup-home"
+    rtmp = tmp_path / "shard-setup-tmp"
+    for d in (plan_home, shard_home, rtmp):
+        d.mkdir()
+    cargo_log, built_out = tmp_path / "shard-setup-cargo.log", tmp_path / "shard-setup-built"
+    laid(repo, {
+        ".python-version": "3.12\n",
+        "rust/Cargo.toml": "[workspace]\n",
+        "rust/crates/demo/src/lib.rs": "pub fn f() {}\n",
+        "rust-toolchain.toml": '[toolchain]\nchannel = "1.90"\n',
+        "licenses/highs-LICENSE": "MIT\n",
+        "src/demo.py": "VALUE = 1\n",
+        "tools/rust_toolchain.sh": (
+            'echo "cargo-ran" >> "$CARGO_LOG"\n'
+            'if [ "${TRAP_CARGO:-0}" = "1" ]; then exit 99; fi\n'
+            'mkdir -p "$CARGO_TARGET_DIR/release"\n'
+            f'cp {str(real_so)!r} "$CARGO_TARGET_DIR/release/lib_rime.so"\n'
+        ),
+        "tools/armada/install.sh": (
+            '#!/bin/sh\nset -eu\n'
+            'for p in $ARMADA_INSTALL_PYTHONS; do\n'
+            '  mkdir -p ".venv-$p/bin"\n'
+            f'  ln -sf {sys.executable!r} ".venv-$p/bin/python"\n'
+            '  DEW_RUST_DESTINATION="$BUILT_OUT" sh tools/build_rust.sh\n'
+            'done\n'
+        ),
+        "tools/armada/followed.py": "def installed():\n    pass\n",
+        "tools/fetched_fixtures.py": "pass\n",
+    })
+    for name in ("build_rust.sh", "sync_tree.py", "rust_inputs.py"):
+        shutil.copy(ROOT / "tools" / name, repo / "tools" / name)
+    for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
+                ["git", "config", "user.name", "t"], ["git", "add", "."], ["git", "commit", "-qm", "base"]):
+        subprocess.run(cmd, cwd=repo, check=True)
+
+    uv_bin = tmp_path / "shard-uv-bin"
+    uv_bin.mkdir()
+    # Mirror `setup.py`'s Linux `build_ext` invocation during `uv pip install --no-deps -e .`.
+    (uv_bin / "uv").write_text(
+        '#!/bin/sh\nset -eu\nDEW_RUST_DESTINATION="$BUILT_OUT" sh tools/build_rust.sh\n',
+    )
+    (uv_bin / "uv").chmod(0o755)
+    cleared = ("CARGO_TARGET_DIR", "DEW_RUST_KEPT", "DEW_RUST_PREBUILT", "DEW_RUST_HOME", "DEW_RUST_READY")
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k not in cleared},
+        "RUNNER_TEMP": str(rtmp), "PATH": f"{uv_bin}:{os.environ['PATH']}",
+        "CARGO_LOG": str(cargo_log), "BUILT_OUT": str(built_out),
+    }
+
+    # Planner builds in its own separate `plan_home`; shard starts with an empty `shard_home`.
+    plan_pb = tmp_path / "plan-pb"
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=repo, check=True,
+                   env={**base_env, "HOME": str(plan_home), "DEW_RUST_PREBUILT": str(plan_pb)})
+    real_key = next(plan_pb.glob("*/_rime.abi3.so")).parent.name
+    handoff = rtmp / "rust-handoff"
+    handoff.mkdir()
+    shutil.copy2(real_so, handoff / "_rime.abi3.so")
+    (handoff / "prebuilt-key").write_text(real_key + "\n")
+
+    def stage_with_actions_if(rust_artifact: str) -> dict[str, str]:
+        gh_env = rtmp / "github-env"
+        gh_env.write_text("")
+        env = {**base_env, "HOME": str(shard_home), "GITHUB_ENV": str(gh_env), "TRAP_CARGO": "1",
+               "ARMADA_INSTALL_PYTHONS": "3.12", "ARMADA_FIXTURES": "skip"}
+        cond = str(stage_step.get("if") or "").strip()
+        should_run = cond == f"needs.shards-plan.outputs.rust_artifact == {rust_artifact!r}"
+        if should_run:
+            subprocess.run(["bash", "-c", stage_step["run"]], cwd=repo, check=True, env=env)
+        env.update(dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line))
+        return env
+
+    shard_env = stage_with_actions_if("true")
+    for hit_312 in ("", "true"):
+        cargo_log.write_text("")
+        shutil.rmtree(built_out, ignore_errors=True)
+        subprocess.run(["bash", "-c", install_script], cwd=repo, check=True,
+                       env={**shard_env, "HIT_312": hit_312})
+        assert cargo_log.read_text() == ""
+        assert (built_out / "_rime.abi3.so").read_bytes() == real_so.read_bytes()
+
+    # Wrong handoff key fails closed during shard environment setup without invoking Cargo.
+    (handoff / "prebuilt-key").write_text("0" * 32 + "\n")
+    bad_env = stage_with_actions_if("true")
+    cargo_log.write_text("")
+    bad = subprocess.run(["bash", "-c", install_script], cwd=repo, capture_output=True, text=True,
+                         env={**bad_env, "HIT_312": "true"})
+    assert bad.returncode != 0 and cargo_log.read_text() == ""
+
+
 def test_train_gha_prebuilt_venv_cache_install(tmp_path: Path) -> None:
     """`warm-cache`, `lint-shard`, and `shards-run` share exact-key per-Python prebuilt venv caches
     (no prefix `restore-keys`) and one install script that skips `install.sh` on exact same-root hits,
@@ -117,3 +217,4 @@ def test_train_gha_prebuilt_venv_cache_install(tmp_path: Path) -> None:
         "followed",
         "fixtures:fetch --absent",
     ]
+    _assert_shard_editable_uses_rust_handoff(workflow, tmp_path, install_script)

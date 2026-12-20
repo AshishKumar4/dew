@@ -89,6 +89,17 @@ def _assert_shards_workflow_wiring(workflow: dict) -> None:
         if name != "warm-cache":
             assert "permissions" not in job, (name, job.get("permissions"))
 
+    warm_steps = warm_job["steps"]
+    warm_save_rust_idx = next(
+        i for i, s in enumerate(warm_steps)
+        if str(s.get("uses", "")).startswith("actions/cache/save@")
+        and (s.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
+    )
+    warm_pop_idx = next(
+        i for i, s in enumerate(warm_steps) if s.get("name") == "Populate trusted main caches"
+    )
+    assert warm_save_rust_idx < warm_pop_idx
+
     verify_ref = _step_by_id(warm_job, "verify-rust")
     assert _step_by_id(lint_job, "verify-rust") == verify_ref
     assert _step_by_id(plan_job, "verify-rust") == verify_ref
@@ -99,6 +110,7 @@ def _assert_shards_workflow_wiring(workflow: dict) -> None:
         if str(s.get("uses", "")).startswith("actions/cache/restore@")
         and (s.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
     )
+    assert lint_steps[lint_restore_idx].get("if") == "steps.rust-key.outputs.key != ''"
     lint_verify_idx = next(i for i, s in enumerate(lint_steps) if s.get("id") == "verify-rust")
     lint_install_idx = next(
         i for i, s in enumerate(lint_steps) if s.get("name") == "Install locked CPU environment"
@@ -137,10 +149,17 @@ def _assert_shards_workflow_wiring(workflow: dict) -> None:
         and (s.get("with") or {}).get("sparse-checkout") == "tools/armada/capabilities.py"
     )
     cap_step_idx = next(i for i, s in enumerate(run_steps) if s.get("id") == "rust-cap")
+    dl_rust_idx = next(
+        i for i, s in enumerate(run_steps)
+        if s.get("uses", "").startswith("actions/download-artifact@")
+        and (s.get("with") or {}).get("path") == "${{ runner.temp }}/rust-handoff"
+    )
+    stage_idx = next(i for i, s in enumerate(run_steps) if s.get("id") == "stage-rust-handoff")
     install_idx = next(
         i for i, s in enumerate(run_steps) if s.get("name") == "Install locked CPU environments for shard"
     )
-    assert cap_co_idx < cap_step_idx < install_idx
+    tasks_idx = next(i for i, s in enumerate(run_steps) if s.get("name") == "Run shard CPU tasks")
+    assert cap_co_idx < cap_step_idx < dl_rust_idx < stage_idx < install_idx < tasks_idx
 
 
 def _run_plan_steps(
@@ -363,10 +382,14 @@ def _assert_warm_cache_repairs_rejected_hit(
             cargo_log.read_text().splitlines(), would_save,
         )
 
-    # 1. Valid exact hit -> skip delete, build, publish, and save.
+    # 1. Valid exact hit (including sibling `highs/` mirror dir) -> skip delete, build, publish, save.
+    highs_archive = real_entry.parents[1] / "highs/highs-pin.tar.gz"
+    highs_archive.parent.mkdir(parents=True, exist_ok=True)
+    highs_archive.write_bytes(b"pinned-highs-tar")
     v_ok, dels_ok, cargo_ok, save_ok = run_warm_case("true")
     assert v_ok == {"rejected": "", "verified": "true"}
     assert dels_ok == [] and cargo_ok == [] and save_ok is False
+    assert highs_archive.read_bytes() == b"pinned-highs-tar"
 
     # 2. Corrupt exact hit -> delete Actions cache entry, rebuild once, republish verified entry.
     real_entry.write_bytes(b"corrupt-warm-hit")
@@ -694,7 +717,7 @@ def _resolve_rust_cap(
 
 def _assert_historical_home_cache_handoff(
     workflow: dict, tmp_path: Path, legacy_repo: Path, cargo_log: Path, plan_env: dict[str, str],
-    cap_script: str, run_script: str, orig_toolchain: str, shards_payload: str,
+    cap_script: str, stage_script: str, run_script: str, orig_toolchain: str, shards_payload: str,
 ) -> None:
     """Historical home-cache-only pin (ignores DEW_RUST_PREBUILT/DEW_RUST_KEPT, reads only
     `$HOME/.cache/dew/rust-artifacts/<key>/_rime.abi3.so`): valid handoff passes with zero Cargo."""
@@ -740,13 +763,17 @@ def _assert_historical_home_cache_handoff(
     shard_home.mkdir()
     hist_ready = _resolve_rust_cap(cap_script, hist_repo, hist_sha, plan_env, tmp_path / "hist-cap-out")
     assert hist_ready == "false"
+    hist_gh_env = hist_tmp / "hist-github-env"
+    hist_gh_env.write_text("")
+    hist_shard_env = {
+        **plan_env, "HOME": str(shard_home), "RUNNER_TEMP": str(hist_tmp), "GITHUB_ENV": str(hist_gh_env),
+        "INPUT_SHA": hist_sha, "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0",
+        "RUST_ARTIFACT": "true", "RUST_DIRECT_READY": hist_ready, "DEW_SHARD_WORKERS": "1",
+    }
+    subprocess.run(["bash", "-c", stage_script], cwd=hist_repo, check=True, env=hist_shard_env)
+    hist_shard_env.update(_parse_gh_out(hist_gh_env))
     res_hist_ok = subprocess.run(
-        ["bash", "-c", run_script], cwd=hist_repo, capture_output=True, text=True,
-        env={
-            **plan_env, "HOME": str(shard_home), "RUNNER_TEMP": str(hist_tmp), "INPUT_SHA": hist_sha,
-            "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0", "RUST_ARTIFACT": "true",
-            "RUST_DIRECT_READY": hist_ready, "DEW_SHARD_WORKERS": "1",
-        },
+        ["bash", "-c", run_script], cwd=hist_repo, capture_output=True, text=True, env=hist_shard_env,
     )
     assert res_hist_ok.returncode == 0, res_hist_ok.stdout + res_hist_ok.stderr
     assert json.loads((hist_tmp / "shard-out/shard-0.json").read_text())["0"]["exit"] == 0
@@ -761,6 +788,7 @@ def _assert_shards_run_handoff(
     pre-helper shards consume the verified handoff with zero Cargo; missing handoff fails before
     launching tasks and wrong-key legacy handoff fails closed without invoking Cargo."""
     cap_script = next(s for s in workflow["jobs"]["shards-run"]["steps"] if s.get("id") == "rust-cap")["run"]
+    stage_script = _step_by_id(workflow["jobs"]["shards-run"], "stage-rust-handoff")["run"]
     run_script = next(
         s for s in workflow["jobs"]["shards-run"]["steps"] if s.get("name") == "Run shard CPU tasks"
     )["run"]
@@ -775,11 +803,21 @@ def _assert_shards_run_handoff(
 
     def run_shard(target_repo: Path, sha: str, rtmp: Path) -> subprocess.CompletedProcess[str]:
         direct = _resolve_rust_cap(cap_script, target_repo, sha, plan_env, rtmp / "rust-cap.out")
+        shard_home = rtmp / "shard-home"
+        shard_home.mkdir(exist_ok=True)
+        gh_env = rtmp / "shard-github-env"
+        gh_env.write_text("")
         shard_env = {
-            **plan_env, "RUNNER_TEMP": str(rtmp), "INPUT_SHA": sha,
-            "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0",
+            **plan_env, "HOME": str(shard_home), "RUNNER_TEMP": str(rtmp), "GITHUB_ENV": str(gh_env),
+            "INPUT_SHA": sha, "INPUT_SHARDS_JSON": shards_payload, "SHARD_ID": "0",
             "RUST_ARTIFACT": "true", "RUST_DIRECT_READY": direct, "DEW_SHARD_WORKERS": "1",
         }
+        staged = subprocess.run(
+            ["bash", "-c", stage_script], cwd=target_repo, capture_output=True, text=True, env=shard_env,
+        )
+        if staged.returncode != 0:
+            return staged
+        shard_env.update(_parse_gh_out(gh_env))
         return subprocess.run(
             ["bash", "-c", run_script], cwd=target_repo, capture_output=True, text=True, env=shard_env,
         )
@@ -844,7 +882,7 @@ def _assert_shards_run_handoff(
     assert cargo_log.read_text() == ""
 
     _assert_historical_home_cache_handoff(
-        workflow, tmp_path, legacy_repo, cargo_log, plan_env, cap_script, run_script,
+        workflow, tmp_path, legacy_repo, cargo_log, plan_env, cap_script, stage_script, run_script,
         orig_toolchain, shards_payload,
     )
 
