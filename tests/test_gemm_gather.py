@@ -250,6 +250,23 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
+@COMPILES_ON_CPU
+@lowers("sm103")
+def test_a_gathered_nvfp4_expert_bank_reads_whole_bytes_at_every_depth_step():
+    """The TMA gather must prove an even column after broadcasting each step across the warp."""
+    from kernel_compile import lowered_for
+
+    def project(x, w, blocks, picks):
+        rows, bank = (formats.NvFp4Block.quantized(v, tiled=True) for v in (x, w))
+        return gemm.nvfp4_block_product(rows, bank, blocks, out_dtype=x.dtype, gather=picks)
+
+    inputs = (jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256, 512, 2048), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256,), jnp.int32), jax.ShapeDtypeStruct((65536,), jnp.int32))
+    with generation.chosen(nvfp4_block="mosaic"):
+        lowered_for(project, inputs, "sm103").compile()
+
+
 def _walked(name: str, tiles: tiling.Tiles):
     """`mosaic_gpu._walked_rows` of 200 tokens of 128 at `tiles` on `name`'s family."""
     tokens = jnp.zeros((200, 128), jnp.bfloat16)
