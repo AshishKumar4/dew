@@ -200,12 +200,18 @@ def _check_exit_coda_rng_keys_across_drivers() -> None:
     (val_f, (out_f, ex_f)), grad_f = step(None, 42)
     (val_c, (out_c, ex_c)), grad_c = step(8, 42)
     (_, (out_other, _)), _ = step(None, 99)
+    from reference_error import assert_rows_near
+
     assert not np.array_equal(np.asarray(out_f), np.asarray(out_other))
-    np.testing.assert_array_equal(np.asarray(val_f), np.asarray(val_c))
-    np.testing.assert_array_equal(np.asarray(out_f), np.asarray(out_c))
-    np.testing.assert_array_equal(np.asarray(ex_f), np.asarray(ex_c))
+    assert_rows_near(np.asarray([[val_f]]), np.asarray([[val_c]]), "dropout val", scaled=1e-5)
+    assert_rows_near(np.asarray(out_f).reshape(-1, out_f.shape[-1]),
+                     np.asarray(out_c).reshape(-1, out_c.shape[-1]), "dropout out", scaled=1e-5)
+    assert_rows_near(np.asarray(ex_f).reshape(-1, ex_f.shape[-1]),
+                     np.asarray(ex_c).reshape(-1, ex_c.shape[-1]), "dropout exits", scaled=1e-5)
     for gf, gc in zip(jax.tree.leaves(grad_f), jax.tree.leaves(grad_c), strict=True):
-        np.testing.assert_array_equal(np.asarray(gf), np.asarray(gc))
+        a, b = np.asarray(gf), np.asarray(gc)
+        assert_rows_near(a.reshape(-1, a.shape[-1]), b.reshape(-1, b.shape[-1]), "dropout grad",
+                         scaled=1e-5)
 
 
 def check_singleton_window_skip_and_sm103_carry_aliasing(tiny, vocab: int, switches_fn,

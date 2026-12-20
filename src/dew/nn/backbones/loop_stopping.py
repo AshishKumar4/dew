@@ -1137,11 +1137,15 @@ def _shaped_like(value, shape):
 
 
 def eval_avals(fn: Callable, *args):
-    """Abstract outputs of `fn(*args)` as `ShapedArray`s, preserving Explicit `sharding` on mixed
+    """Abstract outputs of `fn(*args)` as `ShapeDtypeStruct`s, preserving Explicit `sharding` on mixed
     Auto/Explicit meshes (where `jax.eval_shape` drops sharding whenever any axis is Auto) and Manual
-    varying axes (`mat`)."""
+    varying axes (`manual_axis_type`)."""
     closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*args)
-    return jax.tree.unflatten(jax.tree.structure(out_shape), closed.out_avals)
+    structs = [
+        jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat)
+        for aval in closed.out_avals
+    ]
+    return jax.tree.unflatten(jax.tree.structure(out_shape), structs)
 
 
 def zero_like(shape) -> jax.Array:

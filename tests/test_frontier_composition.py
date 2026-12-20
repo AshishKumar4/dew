@@ -771,14 +771,14 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
         (_, y), g = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
         return y, g
 
-    # All-Manual `shard_map(check_vma=True)` with `Mixture + ROUTER_COLLECTION + offload`.
+    # All-Manual `shard_map(check_vma=True)` with `Loop(remat=False) + Mixture + ROUTER_COLLECTION`.
     manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
 
     @functools.partial(jax.shard_map, mesh=manual_mesh,
                        in_specs=(P(), P("fsdp"), P("fsdp", None, None)),
                        out_specs=P("fsdp"), check_vma=True)
     def manual_step(v_in, ids_in, c_in):
-        y, g = run_step(m_off, v_in, ids_in, c_in)
+        y, g = run_step(m_save, v_in, ids_in, c_in)
         return jnp.sum(y, axis=(-1, -2)) + sum((jnp.sum(a) for a in jax.tree.leaves(g)),
                                                jnp.asarray(0.0, jnp.float32))
 
