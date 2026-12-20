@@ -911,7 +911,8 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
         for name, seconds in merged.items():
             if seconds is not None and name in recorded.cold_floors:
                 if timed.get(name) is not None:
-                    measured = ci.measured_cut(timings, python, name)
+                    has_whole = ci.row(python, name, "") in timings.get("files", {})
+                    measured = None if has_whole else ci.measured_cut(timings, python, name)
                     cut = measured[1] if measured is not None else 1
                     basis = _measured_basis(timings, python, name, cut, recorded)
                     extra = max(seconds - basis, 0.0) if basis is not None else 0.0
