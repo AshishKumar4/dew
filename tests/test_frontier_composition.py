@@ -692,8 +692,8 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
     loop_cfg = Loop(steps=4, layers=(0, 4), step_norm=False, remat=False, backprop_steps=2,
                     sampler="exp", exits=False, rule=rule)
     common = {
-        "vocab_size": 32, "num_layers": 4, "emb_features": 16, "num_heads": 2, "num_kv_heads": 2,
-        "head_dim": 8, "mlp_features": 32, "max_seq_len": 16, "dtype": "float32",
+        "vocab_size": 32, "num_layers": 4, "emb_features": 32, "num_heads": 4, "num_kv_heads": 2,
+        "head_dim": 8, "mlp_features": 64, "max_seq_len": 16, "dtype": "float32",
         "mixture": Mixture(experts=4, top_k=2), "loop": loop_cfg,
     }
     m_off = CausalTransformer(**common, remat=off_policy)
@@ -751,7 +751,7 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
         dew_path(_eval_fsdp(m_save)),
         _draw_fsdp,
         "composed offloaded loop Explicit FSDP MoE",
-        seeds=4,
+        seeds=8,
         truth_fn=_eval_fsdp(m_f64, wide=True),
     )
 
