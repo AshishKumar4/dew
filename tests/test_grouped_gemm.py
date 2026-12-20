@@ -1558,7 +1558,9 @@ def test_a_ragged_products_portable_route_places_its_output_on_an_explicit_mesh(
             assert all(entry is None for entry in jax.typeof(whole_sum).sharding.spec)
         whole = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
         replicated = jax.jit(products)(jax.device_put(tokens, whole), jax.device_put(cotangent, whole), sizes)
-    for found in (split, replicated):
+    # Only the counts carry the mesh here. Both directions still need an Explicit output placement.
+    counted = jax.jit(products)(tokens, cotangent, jax.device_put(sizes, whole))
+    for found in (split, replicated, counted):
         for got, want in zip(found, expected, strict=True):
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     empty = jax.jit(products)(tokens[:0], cotangent[:0], jnp.zeros((2,), jnp.int32))

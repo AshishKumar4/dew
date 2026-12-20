@@ -205,7 +205,7 @@ def xla_ragged_dot(tokens: jax.Array, kernel: jax.Array, group_sizes: jax.Array,
     grouped = jnp.arange(tokens.shape[0], dtype=index_dtype)[:, None] < jnp.sum(
         group_sizes, dtype=index_dtype
     )
-    product = ragged_product(tokens, kernel, precision=precision)
+    product = ragged_product(tokens, kernel, group_sizes, precision=precision)
     out = accumulated(product, jnp.where(grouped, tokens, 0), kernel, group_sizes,
                       preferred_element_type=preferred_element_type)
     return jnp.where(grouped, out, 0)
@@ -216,16 +216,16 @@ _GROUPED_ROWS = jax.lax.RaggedDotDimensionNumbers(
 """`jax.lax.ragged_dot`'s own: each group's rows of `[rows, depth]` times its `[depth, width]` matrix."""
 
 
-def ragged_product(values: jax.Array, matrices: jax.Array, *,
+def ragged_product(values: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
                    precision: PrecisionLike = None) -> Callable[..., jax.Array]:
     """`jax.lax.ragged_dot_general` bound for `values` times `matrices` (`product(values, matrices,
     group_sizes, preferred_element_type=...)`): its grouped rows, `precision`, and its output placed where an
     Explicit mesh axis places its operands (`ragged_placement`): JAX infers no placement for a ragged dot
     there (row 12401). A partial of the primitive itself, which `precision.accumulated` reads as a ragged
     dot, its group sizes counted, not multiplied (row 12460)."""
+    placed = ragged_placement(((values, 0), (matrices, -1)), group_sizes)
     return functools.partial(jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=_GROUPED_ROWS,
-                             precision=precision,
-                             out_sharding=ragged_placement(((values, 0), (matrices, matrices.ndim - 1))))
+                             precision=precision, out_sharding=placed)
 
 
 def placed_ragged_dot(values: jax.Array, matrices: jax.Array, group_sizes: jax.Array, *,
@@ -234,14 +234,15 @@ def placed_ragged_dot(values: jax.Array, matrices: jax.Array, group_sizes: jax.A
     """`jax.lax.ragged_dot` as written (its one primitive, which a fuser reads as the program's dot), placed
     where an Explicit mesh axis places its operands (`ragged_product`); its zeros where it has no groups
     (`precision.ragged`)."""
-    return ragged(ragged_product(values, matrices, precision=precision), values, matrices, group_sizes,
-                  preferred_element_type=preferred_element_type)
+    product = ragged_product(values, matrices, group_sizes, precision=precision)
+    return ragged(product, values, matrices, group_sizes, preferred_element_type=preferred_element_type)
 
 
-def ragged_placement(sources: tuple) -> jax.sharding.NamedSharding | None:
+def ragged_placement(sources: tuple, group_sizes: jax.Array | None = None
+                     ) -> jax.sharding.NamedSharding | None:
     """Where a ragged product lands where an operand's type places it on a mesh with Explicit axes, split or
-    not (`out_sharding`: JAX infers no placement for a ragged dot, "Explicit sharding inference for
-    ragged_dot_general is not currently implemented"): each output dimension placed as the operand
+    not. JAX infers no placement for a ragged dot. The counts alone can carry the mesh even when
+    neither multiplicand does. Each output dimension is placed as the operand
     dimension it comes from (`sources`, each `(operand, axis)`, or None for one no operand dimension gives: a
     group axis), a contraction's sum whole, a mesh axis placing two dimensions placing the first alone
     (`mesh.placed_once`: a later dimension keeps its other axes); whole on the context's mesh where no
@@ -250,7 +251,8 @@ def ragged_placement(sources: tuple) -> jax.sharding.NamedSharding | None:
     from dew.nn.sharding import explicit_placement
 
     shardings = [None if source is None else explicit_placement(jax.typeof(source[0])) for source in sources]
-    mesh = next((each.mesh for each in shardings if each is not None), None)
+    counts = None if group_sizes is None else explicit_placement(jax.typeof(group_sizes))
+    mesh = next((each.mesh for each in (*shardings, counts) if each is not None), None)
     if mesh is None:
         # Operands no mesh types (a jitted program's constants) under a context mesh with an Explicit axis,
         # which still asks a ragged dot its placement: whole on it.
@@ -306,7 +308,7 @@ def _block_walk(lhs: jax.Array, kernel: jax.Array, group_sizes: jax.Array, depth
     from ..sharding import placed_zeros
 
     rows, groups, width = lhs.shape[0], kernel.shape[0], kernel.shape[2]
-    placed = ragged_placement(((lhs, 0), (kernel, kernel.ndim - 1)))
+    placed = ragged_placement(((lhs, 0), (kernel, -1)), group_sizes)
     # Made where a product of the operands runs (`sharding.placed_zeros`), eagerly too.
     zeros = placed_zeros((rows, width), dtype, placed, lhs, kernel)
 
