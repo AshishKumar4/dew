@@ -139,11 +139,11 @@ def render_workflow_paths(text: str) -> str:
 def render_manifest(text: str) -> str:
     """Rewrite the generated Rust source-package block in `MANIFEST.in` from `EXTENSION_BUILD`,
     `CARGO_EXCLUDED_SUBDIRS`, `CARGO_EXCLUDED_DIR_NAMES`, and `CARGO_EXCLUDED_SUFFIXES` (rows 17987, 18814)."""
+    top_only = tuple(s for s in CARGO_EXCLUDED_SUBDIRS if s not in CARGO_EXCLUDED_DIR_NAMES)
     entries = [
         f"graft {RUST_ROOT}",
-        *(f"prune {RUST_ROOT}/{sub}" for sub in CARGO_EXCLUDED_SUBDIRS),
+        *(f"prune {RUST_ROOT}/{sub}" for sub in top_only),
         *(f"prune {RUST_ROOT}/**/{name}" for name in CARGO_EXCLUDED_DIR_NAMES),
-        *(f"global-exclude {name}/*" for name in CARGO_EXCLUDED_DIR_NAMES),
         "global-exclude " + " ".join(f"*{s}" for s in CARGO_EXCLUDED_SUFFIXES),
         "include " + " ".join((*CARGO_EXTRA_FILES, *EXTENSION_TOOL_FILES)),
     ]

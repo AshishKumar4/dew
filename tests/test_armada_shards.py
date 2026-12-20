@@ -1470,7 +1470,8 @@ def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(
             [str(tmp_path / "does-not-exist-binary")], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0,
         )
 
-    # Helper creation failure (`os.fork` raising OSError) emits explicit `launch_failed` status.
+    # Helper creation failure (`os.fork` raising OSError) emits explicit `launch_failed` status, and
+    # outer wrapper spawn failure (`Popen` raising OSError) leaks zero pipe file descriptors.
     status_r, status_w = os.pipe()
     ctrl_r, ctrl_w = os.pipe()
     try:
@@ -1482,6 +1483,16 @@ def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(
         with contextlib.suppress(OSError):
             os.close(ctrl_w)
     assert meta.get("launch_failed") is True and meta.get("returncode") is None
+
+    before_fds = set(os.listdir("/proc/self/fd"))
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            shard_task.subprocess, "Popen",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EAGAIN, "busy")),
+        )
+        with pytest.raises(OSError):
+            shard_task.ran(["true"], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0)
+    assert set(os.listdir("/proc/self/fd")) == before_fds
 
     for mode in ("stall", "sigkill"):
         case_dir = tmp_path / mode
