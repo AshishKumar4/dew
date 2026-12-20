@@ -92,6 +92,7 @@ from .sharding import (
     spec_partitions,
     typed_mesh,
     whole_along,
+    with_partitions,
 )
 
 Pieces = Sequence[tuple[int, int | None]]
@@ -757,9 +758,18 @@ def forked_scan(convolved, rule, coordinates: Coordinates, start, *, named: bool
         out, _ = rule(gathered, valid=real, starts=begins, state=given, loads=loads, stores=stores,
                       held=forks.held)
     if like_placed is not None and seq_axis is not None:
-        out_spec = like_placed.spec.update(
-            partitions=(row_axis, seq_axis, *(None,) * max(0, out.ndim - 2)))
-        out = jax.sharding.reshard(out, jax.sharding.NamedSharding(like_placed.mesh, out_spec))
+        own = explicit_placement(jax.typeof(out))
+        if own is not None:
+            parts = list(spec_partitions(own.spec, out.ndim))
+            parts[0] = row_axis if parts[0] is None else parts[0]
+            parts[1] = seq_axis
+            out_spec = with_partitions(own.spec, tuple(parts))
+            mesh = own.mesh
+        else:
+            out_spec = like_placed.spec.update(
+                partitions=(row_axis, seq_axis, *(None,) * max(0, out.ndim - 2)))
+            mesh = like_placed.mesh
+        out = jax.sharding.reshard(out, jax.sharding.NamedSharding(mesh, out_spec))
     return recurrence_output(out) if named else out
 
 

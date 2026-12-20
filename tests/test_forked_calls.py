@@ -546,10 +546,13 @@ def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> Non
 
     from dew.distributed.placement import unboxed
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.inputs import AttentionMetadata, MixerCall
     from dew.nn.kernels import generation
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.templates import assembled, refusals
+    from dew.nn.linear import GatedDeltaNet
+    from dew.nn.mixers.lightning import LightningAttention, lightning_slopes
     from dew.telemetry.instrumentation import hlo_instructions
     from dew.training import MeshSpec
 
@@ -563,21 +566,18 @@ def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> Non
 
     b300_width = 256
     b300_shared = ForkedRows.pack(rows, b300_width, blocks=2)
-    b300_fields = (
-        {"linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 64,
-         "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4}
-        if mixer == "gated_delta_net" else {"block_size": 64}
-    )
-    b300_model = CausalTransformer(
-        vocab_size=VOCAB, emb_features=128, num_layers=2, num_heads=2, head_dim=64, mlp_features=256,
-        max_seq_len=b300_width, dtype="bfloat16", layer_types=("linear_attention", "full_attention"),
-        kinds={"linear_attention": {"mixer": {"class": mixer, "fields": b300_fields}}},
+    b300_mixer = (
+        GatedDeltaNet(emb_features=128, num_k_heads=2, num_v_heads=2, head_k_dim=64, head_v_dim=64,
+                      conv_kernel=4, chunk_size=64, dtype=jnp.bfloat16)
+        if mixer == "gated_delta_net" else
+        LightningAttention(emb_features=128, num_heads=2, head_dim=64, slopes=lightning_slopes(2),
+                           layers=2, chunk_size=64, dtype=jnp.bfloat16)
     )
 
     def compile_placed(*, seq_split: bool):
         tok_sharding = split_2d if seq_split else split_rows
-        out_sharding = split_3d if seq_split else unsplit_3d
-        tok_spec = jax.ShapeDtypeStruct(b300_shared.tokens.shape, jnp.int32, sharding=tok_sharding)
+        act_sharding = split_3d if seq_split else unsplit_3d
+        x_spec = jax.ShapeDtypeStruct((*b300_shared.tokens.shape, 128), jnp.bfloat16, sharding=act_sharding)
 
         def spec_leaf(leaf):
             arr = np.asarray(leaf)
@@ -588,41 +588,85 @@ def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> Non
             return leaf
 
         coords_spec = jax.tree.map(spec_leaf, b300_shared.coordinates)
-        weights_spec = jax.ShapeDtypeStruct((*b300_shared.tokens.shape, VOCAB), jnp.bfloat16,
-                                            sharding=out_sharding)
+        weights_spec = jax.ShapeDtypeStruct((*b300_shared.tokens.shape, 128), jnp.bfloat16,
+                                            sharding=act_sharding)
         with compiling_for("sm103", b300_mesh), jax.set_mesh(b300_mesh), nn.logical_axis_rules(DEFAULT_RULES):
-            raw_vars = unboxed(jax.eval_shape(b300_model.init, jax.eval_shape(jax.random.key, 0), tok_spec,
-                                              coordinates=coords_spec))
+            raw_vars = unboxed(jax.eval_shape(
+                lambda key, x, c: b300_mixer.init(
+                    key, x, MixerCall(metadata=AttentionMetadata(coordinates=c),
+                                      depth=jnp.zeros((1, 1), jnp.int32))),
+                jax.eval_shape(jax.random.key, 0), x_spec, coords_spec))
             param_specs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=replicated),
                                        raw_vars["params"])
 
-            def step(params, tokens, coords, weights):
-                def loss(p):
-                    logits = jnp.asarray(b300_model.apply({"params": p}, tokens, coordinates=coords))
-                    return jnp.sum(logits.astype(jnp.float32) * weights.astype(jnp.float32)), logits
+            def step(params, x, coords, weights):
+                call = MixerCall(metadata=AttentionMetadata(coordinates=coords),
+                                 depth=jnp.zeros((1, 1), jnp.int32))
 
-                grads, logits = jax.grad(loss, has_aux=True)(params)
-                return logits, grads
+                def loss(p):
+                    out = jnp.asarray(b300_mixer.apply({"params": p}, x, call))
+                    return jnp.sum(out.astype(jnp.float32) * weights.astype(jnp.float32)), out
+
+                grads, out = jax.grad(loss, has_aux=True)(params)
+                return out, grads
 
             with refusals.scope(), generation.routes() as routes:
-                lowered = jax.jit(step).lower(param_specs, tok_spec, coords_spec, weights_spec)
+                lowered = jax.jit(step).lower(param_specs, x_spec, coords_spec, weights_spec)
                 exe = lowered.compile()
                 assert not refusals.misses()
         recur_routes = [(r.kernel, r.refusal) for r in routes
                         if r.choice == generation.Choice.GATED_DELTA_RULE.value]
         calls = sorted(call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True))
-        all_gathers = [name for name, inst in hlo_instructions(exe).items() if inst.op == "all-gather"]
-        return exe.output_shardings[0], recur_routes, calls, all_gathers, assembled.binaries(exe)
+        insts = hlo_instructions(exe)
+        all_gathers = [name for name, inst in insts.items() if inst.op == "all-gather"]
+        reduce_scatters = [name for name, inst in insts.items() if inst.op == "reduce-scatter"]
+        return (exe.output_shardings[0], recur_routes, calls, all_gathers, reduce_scatters,
+                assembled.binaries(exe))
 
-    unsplit_sharding, unsplit_routes, unsplit_calls, _, _ = compile_placed(seq_split=False)
-    split_sharding, split_routes, split_calls, split_ag, binaries = compile_placed(seq_split=True)
+    unsplit_sharding, unsplit_routes, unsplit_calls, unsplit_ag, unsplit_rs, _ = compile_placed(
+        seq_split=False)
+    split_sharding, split_routes, split_calls, split_ag, split_rs, binaries = compile_placed(seq_split=True)
     assert unsplit_sharding.is_equivalent_to(unsplit_3d, 3), unsplit_sharding
     assert split_sharding.is_equivalent_to(split_3d, 3), split_sharding
     assert split_routes and split_routes == unsplit_routes, (split_routes, unsplit_routes)
     assert all(refusal is None and kernel != "xla" for kernel, refusal in split_routes), split_routes
     assert split_calls and split_calls == unsplit_calls, (split_calls, unsplit_calls)
     assert binaries and not any(binary.spills or binary.frame for binary in binaries), binaries
-    assert split_ag, "Explicit sequence split must gather sequence operands at the forked recurrence boundary"
+    assert not unsplit_ag and not unsplit_rs, (unsplit_ag, unsplit_rs)
+    # Isolated forked mixer gathers only its sequence-split recurrence/conv inputs at the fork boundary.
+    assert 0 < len(split_ag) <= 10, split_ag
+    assert len(split_rs) <= 4, split_rs
+
+    _check_forked_scan_preserves_trailing_shard(b300_shared)
+
+
+def _check_forked_scan_preserves_trailing_shard(b300_shared) -> None:
+    """Restoring `sequence` on `forked_scan`'s output preserves trailing channel/head shards (never
+    replicates them on sequence+tensor/FSDP meshes, row 17966)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.linear import forked_scan
+
+    ch_mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("sequence", "tensor"),
+                   axis_types=(AxisType.Explicit, AxisType.Explicit))
+    seq_ch = NamedSharding(ch_mesh, PartitionSpec(None, "sequence", "tensor"))
+    seq_2d = NamedSharding(ch_mesh, PartitionSpec(None, "sequence"))
+    rep_2d = NamedSharding(ch_mesh, PartitionSpec())
+    tok_shape = b300_shared.tokens.shape
+    with jax.set_mesh(ch_mesh):
+        ch_x = jax.ShapeDtypeStruct((*tok_shape, 8), jnp.bfloat16, sharding=seq_ch)
+        ch_coords = jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct(
+                np.asarray(leaf).shape, np.asarray(leaf).dtype,
+                sharding=seq_2d if np.asarray(leaf).shape == tok_shape else rep_2d)
+            if isinstance(leaf, (np.ndarray, jax.Array)) else leaf,
+            b300_shared.coordinates)
+        ch_start = jax.ShapeDtypeStruct((tok_shape[0], 8), jnp.bfloat16,
+                                        sharding=NamedSharding(ch_mesh, PartitionSpec(None, "tensor")))
+        ch_out = jax.eval_shape(
+            lambda x, c, st: forked_scan(x, lambda g, **_: (g, st), c, st, named=False),
+            ch_x, ch_coords, ch_start)
+    assert ch_out.sharding.spec == PartitionSpec(None, "sequence", "tensor"), ch_out.sharding
 
 
 
