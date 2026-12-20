@@ -439,18 +439,8 @@ def differing_records(saved: JSON, now: JSON, trained: JSON, training: JSON) -> 
                      for differs in _differing(*_computing(saved[name], now[name], name), name)]
     match trained, training:
         case dict(), dict():
-            found += _differing(_normalized_training(trained), _normalized_training(training), "training")
+            found += _differing(trained, training, "training")
     return found
-
-
-def _normalized_training(record: dict[str, JSON]) -> dict[str, JSON]:
-    """Fill historical distillation defaults when comparing a legacy record that predates them."""
-    if "teacher" not in record:
-        return record
-    filled = dict(record)
-    filled.setdefault("ce_gate", "none")
-    filled.setdefault("additive", False)
-    return filled
 
 
 def _computing(before: JSON, after: JSON, name: str) -> tuple[JSON, JSON]:

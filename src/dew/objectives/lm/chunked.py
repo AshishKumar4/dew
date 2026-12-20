@@ -1589,7 +1589,7 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     temperature = temperature.astype(at_least_fp32(temperature.dtype))
 
     def scored(hidden, table, read, excluded, cap, columns, reference_table, *,
-               table_axes=((), ()), ref_axes=((), ())):
+               table_axes=((), ()), ref_axes=((), ()), vocab_group=(), vocab_group_size: int = 1):
         from ._distill_tiled import _tiled_distillation
 
         targets, weights, kept, temperatures, reference = read
@@ -1598,7 +1598,8 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
             hidden, table, targets, weights, kept, temperatures, reference, excluded, cap,
             columns, reference_table[0], reference_table[1], tile=tile, products=products,
             ref_cap=reference_head.softcap, predict=predict, gate=gate, unit_temp=unit_temp,
-            table_axes=table_axes, ref_axes=ref_axes)
+            table_axes=table_axes, ref_axes=ref_axes, vocab_group=vocab_group,
+            vocab_group_size=vocab_group_size)
         losses, top, log_z, *rest = mapped
         return (losses, top if predict else None, log_z, *rest)
 
@@ -1690,10 +1691,16 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
     group, widths = split_by(table)
     other = None if reference is None else split_by(reference[0])
     size = math.prod(mesh.shape[axis] for axis in group)
-    # A whole row is what a reference's head reads (`head_distillation`), so its heads are never split.
-    split = not sums and reference is None and bool(group) and (hidden.size // math.prod(
-        mesh.shape[axis] for axis in axes) * size * hidden.dtype.itemsize
-        < table.size * table.dtype.itemsize)
+    token_shards = math.prod(mesh.shape[axis] for axis in axes)
+    state_bytes = hidden.size * hidden.dtype.itemsize
+    if reference is not None:
+        ref_states = targets[4]
+        state_bytes += ref_states.size * ref_states.dtype.itemsize
+    s_bytes = table.dtype.itemsize if held.narrow is None else jnp.dtype(held.narrow).itemsize
+    ref_bytes = 0 if reference is None else reference[0].size * reference[0].dtype.itemsize
+    table_bytes = table.size * s_bytes + ref_bytes
+    can_split = not sums and bool(group) and (other is None or other[0] == group)
+    split = can_split and (state_bytes // token_shards * size < table_bytes)
     moved = widths if split else (*widths, *group)
     table, narrow = (held.stored, held.narrow) if moved else (table, None)
     if moved:
@@ -1705,6 +1712,16 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
         else None)
 
     def local(hidden, table, targets, excluded, cap, columns, *gathered):
+        if other is not None:
+            (reference_table, reference_columns), = gathered
+            if split:
+                return head(hidden, table, targets, excluded, cap, columns,
+                            (reference_table, reference_columns),
+                            table_axes=((), widths), ref_axes=((), other[1]),
+                            vocab_group=group, vocab_group_size=size)
+            return head(hidden, table, targets, excluded, cap, _gather_columns(columns, group),
+                        (reference_table, _gather_columns(reference_columns, other[0])),
+                        table_axes=(group, widths), ref_axes=other)
         if split:
             return _vocabulary_split(hidden, whole(table, None, ((), widths), narrow)[0], targets, excluded,
                                      cap, columns, group, head, column_logits)
@@ -1712,11 +1729,6 @@ def _sharded_head(mesh, hidden, held: _Table, targets, excluded, cap, columns, h
             got = head(hidden, table, targets, excluded, cap, _gather_columns(columns, group),
                        gather=narrow_gather)
             return (got[0].reshape(1), got[1]) if sums else got
-        if other is not None:
-            (reference_table, reference_columns), = gathered
-            return head(hidden, table, targets, excluded, cap, _gather_columns(columns, group),
-                        (reference_table, _gather_columns(reference_columns, other[0])),
-                        table_axes=(group, widths), ref_axes=other)
         table, columns = whole(table, columns, (group, widths), narrow)
         got = head(hidden, table, targets, excluded, cap, columns)
         return (got[0].reshape(1), got[1]) if sums else got

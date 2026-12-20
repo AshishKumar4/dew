@@ -1387,7 +1387,8 @@ def _check_gated_distill_gate(student_model, teacher_model, student_vars, teache
 def _check_gated_resume_and_aux(student_model, teacher_model, student_vars, teacher_vars, batch) -> None:
     """Verify resume checks in both directions, preserved z_loss under gating, and pass_weights refusal."""
     from dew.data.chat import Role
-    from dew.training.startup import differing_records
+    from dew.objectives.lm.objective import ChunkAdaptation, ProbabilityWeights
+    from dew.training.startup import differing_records, predated
 
     s0 = LMObjective(student_model, SEQ, loss_role=Role.ASSISTANT, ema_decay=None, variables=student_vars)
     t0 = LMObjective(teacher_model, SEQ, loss_role=Role.ASSISTANT, ema_decay=None, variables=teacher_vars)
@@ -1400,11 +1401,33 @@ def _check_gated_resume_and_aux(student_model, teacher_model, student_vars, teac
     assert gated_rec["ce_gate"] == "entropy_top20" and gated_rec["additive"] is True
     assert "student_validation" not in gated_rec
     legacy_rec = {k: v for k, v in def_rec.items() if k not in ("ce_gate", "additive")}
-    assert differing_records(None, None, legacy_rec, def_rec) == []
+    assert differing_records(None, None, predated(legacy_rec, def_rec), def_rec) == []
     assert {"training.ce_gate", "training.additive"}.issubset(
-        differing_records(None, None, legacy_rec, gated_rec))
+        differing_records(None, None, predated(legacy_rec, gated_rec), gated_rec))
     assert {"training.ce_gate", "training.additive"}.issubset(
-        differing_records(None, None, gated_rec, def_rec))
+        differing_records(None, None, predated(gated_rec, def_rec), def_rec))
+
+    # Compose `ce_gate` with `ProbabilityWeights(floor=..., normalized=True)` instead of refusing.
+    tw = ProbabilityWeights(floor=0.1, normalized=True)
+    s_tw = LMObjective(student_model, SEQ, loss_role=Role.ASSISTANT, head_tile=(4, VOCAB),
+                       ema_decay=None, variables=student_vars, token_weights=tw)
+    d_tw = DistillationObjective(s_tw, t0, alpha=0.03, temperature=1.0, ce_gate="entropy_top20",
+                                 additive=True)
+    v_tw = nn.unbox(d_tw.init(jax.random.key(6)))
+    lv_tw, g_tw = jax.value_and_grad(lambda p: d_tw.scalar_loss({**v_tw, "params": p}, batch, step_at(0))[0])(
+        v_tw["params"])
+    assert np.isfinite(float(lv_tw)) and all(np.all(np.isfinite(np.asarray(g))) for g in jax.tree.leaves(g_tw))
+
+    # Reject `val_passes` / `val_primary_pass` on exit-threshold loops and `ChunkAdaptation(layers=...)`.
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+
+    exit_loop = student_model.clone(loop=Loop(steps=3, layers=(0, 2), exit_gate=True, exit_threshold=0.6))
+    with pytest.raises(ValueError):
+        LMObjective(exit_loop, SEQ, val_passes=(1, 2))
+    loop_ok = student_model.clone(loop=Loop(steps=2, layers=(0, 2), step_norm=False))
+    with pytest.raises(ValueError):
+        LMObjective(loop_ok, SEQ, adaptation=ChunkAdaptation(layers=(0,)), val_passes=(1, 2))
 
     s_z = LMObjective(student_model, SEQ, loss_role=Role.ASSISTANT, head_tile=(4, VOCAB),
                       ema_decay=None, variables=student_vars, z_loss=1e-2)
@@ -1421,9 +1444,6 @@ def _check_gated_resume_and_aux(student_model, teacher_model, student_vars, teac
     assert float(lv_z) > float(lv_0)
     assert any(float(jnp.max(jnp.abs(a - b))) > 0.0 for a, b in zip(
         jax.tree.leaves(g_z), jax.tree.leaves(g_0), strict=True))
-
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.pass_rules import ResidualReads, TimeReads
 
     loop_m = student_model.clone(loop=Loop(
         steps=2, layers=(0, 2), step_norm=False, exits=True,
@@ -1509,6 +1529,28 @@ def test_gated_additive_distillation_and_depth_validation():
     np.testing.assert_array_equal(
         np.asarray(prim_scores["val/perplexity"], np.float32),
         np.asarray(scores["val/pass_2/perplexity"], np.float32),
+    )
+
+    # Loss-only validation (`metrics=()`, `evaluate=False`) still emits every requested `val_passes` loss.
+    loss_only = Evaluation.run(
+        s_loop, sv_loop, replayed(lambda _: iter([batch])),
+        key=4, metrics=(), step=0, mesh=mesh1, split="val", loss=True,
+    ).scalars
+    for k_pass in (1, 2, 4):
+        assert f"val/pass_{k_pass}/loss" in loss_only, sorted(loss_only)
+    np.testing.assert_array_equal(
+        np.asarray(loss_only["val/pass_2/loss"], np.float32), p2_loss)
+
+    # Default mixed validation (`student_validation=False`) uses `val_primary_pass` for `validation_loss`.
+    d_mixed = DistillationObjective(
+        s_loop, t_loop, alpha=0.5, temperature=1.0, divergence="full",
+        ce_gate="entropy_top20", additive=True, student_validation=False,
+    )
+    mixed_k2, _ = d_mixed.validation_loss(v_loop, {**batch, LOOP_PASSES: jnp.int32(2)}, step_at(0, key=4))
+    mixed_default, _ = d_mixed.validation_loss(v_loop, batch, step_at(0, key=4))
+    np.testing.assert_array_equal(
+        np.asarray(d_mixed.reduce_loss(mixed_default)[0], np.float32),
+        np.asarray(d_mixed.reduce_loss(mixed_k2)[0], np.float32),
     )
 
 
@@ -1673,18 +1715,99 @@ def test_vocab_tiled_distillation_and_expert_axis_head_gather():
                     assert t_dim not in v.aval.shape, (eqn, [
                         x.aval.shape for x in eqn.invars if isinstance(x.aval, jax_core.ShapedArray)])
 
+    _check_vocab_tiled_jvp_and_token_tile(_run_case, h, w, ref_h_nan, ref_w, rows, pos, vocab)
+
+
+def _check_vocab_tiled_jvp_and_token_tile(run_case, h, w, ref_h_nan, ref_w, rows: int, pos: int,
+                                          vocab: int) -> None:
+    """Forward-mode JVP and `rows > tile[0]` strictly obey `(token_tile, vocab_tile)` without materializing
+    full `[..., vocab]` logits."""
+    import contextlib
+
+    from dew.nn import programs as _programs
+
+    dh = jax.random.normal(jax.random.key(91), h.shape, h.dtype) * 0.1
+    dw = jax.random.normal(jax.random.key(92), w.shape, w.dtype) * 0.1
+
+    def jvp_case(hidden, table, *, tile, wide: bool = False):
+        ctx = jax.enable_x64(new_val=True) if wide else contextlib.nullcontext()
+        with ctx:
+            dt = jnp.float64 if wide else hidden.dtype
+            return jax.jvp(
+                lambda x, y: run_case(
+                    x, y, ref_h_nan.astype(dt), ref_w.astype(dt), tile, "entropy_top20", 1.5, None)[0],
+                (hidden.astype(dt), table.astype(dt)), (dh.astype(dt), dw.astype(dt)),
+            )
+
+    jvp_tiled = jvp_case(h, w, tile=(3, 12))
+    assert_as_exact(
+        as_given(lambda x, y: jvp_case(x, y, tile=(3, 12))),
+        as_given(lambda x, y: jvp_case(x, y, tile=(rows * pos, vocab))),
+        lambda seed: (h * (1.0 + 0.05 * jax.random.normal(jax.random.key(seed + 300), h.shape, h.dtype)),
+                      w * (1.0 + 0.05 * jax.random.normal(jax.random.key(seed + 301), w.shape, w.dtype))),
+        "vocab-tiled JVP with rows > token_tile", seeds=8,
+        truth_fn=as_given(lambda x, y: jvp_case(x, y, tile=(rows * pos, vocab), wide=True)),
+    )
+    assert np.all(np.isfinite(np.asarray(jvp_tiled[1])))
+    jvp_jaxpr = jax.make_jaxpr(lambda x, y: jvp_case(x, y, tile=(3, 12)))(h, w).jaxpr
+    for eqn in _programs.equations(jvp_jaxpr):
+        if eqn.primitive.name == "dot_general":
+            out_shape = eqn.outvars[0].aval.shape
+            assert vocab not in out_shape, (eqn, out_shape)
+            assert all(dim <= 12 for dim in out_shape), (eqn, out_shape)
+
 
 @pytest.mark.mesh(devices=2)
 def test_expert_axis_distillation_gathers_sharded_tables_in_bf16():
-    """On an expert-sharded mesh (`fsdp=1, expert=2`), `_sharded_head` reads `state_spec` and gathers bf16."""
+    """On an expert-sharded mesh (`fsdp=1, expert=2`), `_sharded_head` keeps both tables vocab-sharded when
+    exchanging states is cheaper (short-token regime) and gathers bf16 tables when tokens dominate, plus
+    compiles cleanly for Blackwell `sm103` with narrow collectives and zero full-vocab logits."""
     objective, params, batch = mesh_distillation(tied=False)
     mesh = MeshSpec(expert=2).build(jax.devices()[:2])
-
-    with jax.default_matmul_precision("default"), jax.set_mesh(mesh):
-        traced = jax.make_jaxpr(functools.partial(student_gradient, objective))(
-            *_placed_axis_tree(params, batch, mesh, "expert"))
     bf16, fp32 = jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)
+
+    # 1. Short-token regime (`state_bytes < table_bytes`): tables stay vocab-sharded (zero table gather).
+    with jax.default_matmul_precision("default"), jax.set_mesh(mesh):
+        short_placed = _placed_axis_tree(params, batch, mesh, "expert")
+        traced_short = jax.make_jaxpr(functools.partial(student_gradient, objective))(*short_placed)
+        sh_g = jax.jit(functools.partial(student_gradient, objective))(*short_placed)
+    ref_g = jax.jit(functools.partial(student_gradient, objective))(params, batch)
+    assert collected_dtypes(traced_short.jaxpr, "all_gather", 64 * 32 // 2) == set()
+    assert collected_dtypes(traced_short.jaxpr, "reduce_scatter", 64 * 32 // 2) == set()
+    from reference_error import assert_rows_near
+
+    for a, b in zip(jax.tree.leaves(sh_g), jax.tree.leaves(ref_g), strict=True):
+        arr_a, arr_b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+        a2 = arr_a.reshape(-1, arr_a.shape[-1]) if arr_a.ndim else arr_a.reshape(1, 1)
+        b2 = arr_b.reshape(-1, arr_b.shape[-1]) if arr_b.ndim else arr_b.reshape(1, 1)
+        assert_rows_near(a2, b2, "vocab-split short-token distillation grad", scaled=1e-2)
+
+    # 2. Long-token regime (`state_bytes >= table_bytes`): gathers bf16 tables and reduce-scatters fp32.
+    long_tokens = jnp.tile(batch[TEXT_KEY], (4, 1))
+    long_batch = {TEXT_KEY: long_tokens}
+    with jax.default_matmul_precision("default"), jax.set_mesh(mesh):
+        traced_long = jax.make_jaxpr(functools.partial(student_gradient, objective))(
+            *_placed_axis_tree(params, long_batch, mesh, "expert"))
     for size in (64 * 32 // 2, 64 * 48 // 2):
-        gathered = collected_dtypes(traced.jaxpr, "all_gather", size)
+        gathered = collected_dtypes(traced_long.jaxpr, "all_gather", size)
         assert bf16 in gathered and gathered <= {bf16, fp32}, (size, gathered)
-    assert collected_dtypes(traced.jaxpr, "reduce_scatter", 64 * 32 // 2) == {fp32}
+    assert collected_dtypes(traced_long.jaxpr, "reduce_scatter", 64 * 32 // 2) == {fp32}
+
+    # 3. Off-GPU Blackwell `sm103` compiled HLO verification (narrow collectives, no full `[T, V]` logits).
+    from dew.nn.kernels import generation
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    sm103_devs = generation.compile_only_gpus("sm103", 2)
+    sm103_mesh = MeshSpec(fsdp=2).build(sm103_devs)
+    abs_p, abs_b = _placed_axis_tree(
+        jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), params),
+        jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), long_batch),
+        sm103_mesh, "fsdp",
+    )
+    with generation.assumed("sm103"), jax.set_mesh(sm103_mesh):
+        compiled = jax.jit(functools.partial(student_gradient, objective)).lower(abs_p, abs_b).compile()
+    instrs = hlo_instructions(compiled)
+    ag_dtypes = {inst.dtype for inst in instrs.values() if inst.op == "all-gather"}
+    assert "bf16" in ag_dtypes, ag_dtypes
+    analysis = compiled.memory_analysis()
+    assert analysis is not None and analysis.temp_size_in_bytes > 0, analysis

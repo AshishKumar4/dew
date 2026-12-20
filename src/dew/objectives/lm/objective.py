@@ -297,7 +297,8 @@ def with_adaptation_provenance(training: JSON, artifact: JSON) -> JSON:
         out["student"] = {**student, ADAPTATION_WEIGHTED: weighted}
     return out
 
-RECORDED_SINCE: Mapping[str, JSON] = MappingProxyType({"token_weights": None})
+RECORDED_SINCE: Mapping[str, JSON] = MappingProxyType({
+    "token_weights": None, "ce_gate": "none", "additive": False})
 """The settings a token scorer's training record states (`Objective.training_record`) that a record written
 before it states none of, each the value such a run had: its targets' weighting, none
 (`dew.training.startup.predated`)."""
@@ -1853,10 +1854,17 @@ class LMObjective(TokenScorer):
         self.val_passes = tuple(val_passes)
         self.val_primary_pass = val_primary_pass
         if self.val_passes or self.val_primary_pass is not None:
+            from dew.nn.backbones.looping import count_refusal
+
             model_obj: object = self.model
             loop = model_obj.loop if isinstance(model_obj, Looped) else None
             if loop is None:
                 raise ValueError("val_passes and val_primary_pass require a looped model")
+            if (refused := count_refusal(loop)) is not None:
+                raise ValueError(refused)
+            if adaptation is not None and adaptation.layers:
+                raise ValueError("val_passes and val_primary_pass cannot be combined with "
+                                 "ChunkAdaptation(layers=...)")
             if self.val_passes and (
                 len(set(self.val_passes)) != len(self.val_passes)
                 or any(isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= loop.steps
@@ -2335,6 +2343,22 @@ class LMObjective(TokenScorer):
 
     def validation_loss(self, variables: Variables, batch: Batch, step: Step):
         return super().validation_loss(variables, self._with_primary_pass(batch), step)
+
+    def _validation_pass_losses(self, params, batch, step: Step):
+        """Score configured `val_passes` depths in loss-only validation without argmax predictions."""
+        def score_depth(depth: jax.Array):
+            return self._scored_loss(params, {**batch, LOOP_PASSES: depth}, step,
+                                     train=False, predict=False)[0]
+
+        main, by_depth, depths = self._map_val_passes(score_depth)
+        return main, PassReports(tuple((by_depth[d], None) for d in depths), depths=depths)
+
+    def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
+                           evaluate: bool):
+        if loss and not evaluate and self.val_passes and not self._warmup:
+            weights = self.evaluation_variables(variables, step)
+            return self.program('val_pass_losses', self._validation_pass_losses)(weights, batch, step)
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
     def _evaluation_scores(self, params, batch, step) -> TokenScores | tuple[TokenScores, PassReports]:
         """The batch's token scores, each pass's beside them where the loss weighs a looped decoder's

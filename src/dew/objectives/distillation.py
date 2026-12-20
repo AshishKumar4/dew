@@ -247,10 +247,9 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             candidate: object = student
             if isinstance(candidate, LMObjective) and (
                 candidate.pass_weights is not None or candidate.exit_entropy is not None
-                or candidate.token_weights is not None
             ):
                 raise ValueError(
-                    "ce_gate cannot be combined with student pass_weights, exit_entropy or token_weights"
+                    "ce_gate cannot be combined with student pass_weights or exit_entropy"
                 )
         if divergence == "selected" and ce_gate in ("entropy_top20", "entropy_full"):
             raise ValueError(f"ce_gate={ce_gate!r} requires full vocabulary logits (divergence='full')")
@@ -681,8 +680,11 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             estimate = self.row_mean(jax.lax.stop_gradient(ratio), batch, weights=scored).total
         anchored = alpha * temperature ** 2 * soft
         student_total = statistics.total
+        student_mass = statistics.mass
         gate_metrics: dict[str, jax.Array | Pooled] = {}
         if self.ce_gate != "none":
+            from dew.objectives.lm.objective import LMObjective
+
             if student.distilled is not None and student.distilled.gate is not None:
                 gate = student.distilled.gate.astype(dtype)
             elif self.ce_gate == "probability":
@@ -690,14 +692,23 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             else:
                 assert student.logits is not None
                 gate = categorical.token_gate(student.logits, student.losses, self.ce_gate)
-            gated_ce = self.row_mean(student.losses, batch, weights=weights * gate).total
-            raw_ce = aux.pooled.get("ce")
-            raw_ce_total = (raw_ce.total if isinstance(raw_ce, Ratio)
-                            else self.row_mean(student.losses, batch, weights=weights).total)
-            student_total = gated_ce + (statistics.total - raw_ce_total)
+            gated_weights = weights * gate
+            student_obj: object = self.student
+            if isinstance(student_obj, LMObjective) and student_obj.token_weights is not None:
+                orig_held, _, _, _ = student_obj._targets_weighed(weights, batch, dtype)
+                orig_ce_total = self.row_mean(orig_held(student.losses), batch, weights=weights).total
+                gated_held, _, gated_mass_of, _ = student_obj._targets_weighed(gated_weights, batch, dtype)
+                gated_ce = self.row_mean(gated_held(student.losses), batch, weights=gated_weights).total
+                _, student_mass = gated_mass_of(lambda weigh: weigh(student.losses))
+            else:
+                raw_ce = aux.pooled.get("ce")
+                orig_ce_total = (raw_ce.total if isinstance(raw_ce, Ratio)
+                                 else self.row_mean(student.losses, batch, weights=weights).total)
+                gated_ce = self.row_mean(student.losses, batch, weights=gated_weights).total
+            student_total = gated_ce + (statistics.total - orig_ce_total)
             gate_metrics = {
                 "distill/gate_mean": Ratio(self.row_mean(gate, batch, weights=weights).total, counted),
-                "distill/gated_ce": Ratio(gated_ce, counted),
+                "distill/gated_ce": Ratio(gated_ce, student_mass),
             }
         # The student's own metrics with their statistics, and each term the ratio its mean is over the
         # student's targets, which a split step pools.
@@ -726,11 +737,11 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         if isinstance(routed, RoutedStatistics):
             # The teacher's terms a term of their own over the student's targets' count, beside its loss of
             # its own mass, whatever that is (its targets' probability weights: `ProbabilityWeights`).
-            own = replace(statistics, total=student_scale * student_total)
+            own = replace(statistics, total=student_scale * student_total, mass=student_mass)
             mixed = replace(routed, prediction=own, auxiliary=(*routed.auxiliary, Ratio(anchored, counted)))
         else:
             # One mass, the student's targets' count, for its own loss and the teacher's terms.
-            mixed = replace(routed, total=student_scale * student_total + anchored)
+            mixed = replace(routed, total=student_scale * student_total + anchored, mass=student_mass)
         return mixed, replace(aux, metrics=reported)
 
     def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:
@@ -746,18 +757,26 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         own = self.student_variables({"params": params})["params"]
         return {**params, **self.student.projected(own, updated=updated)}
 
+    def _validation_batch(self, batch: Batch) -> Batch:
+        """Align mixed validation loss with the student's configured primary pass depth."""
+        from dew.objectives.lm.objective import LMObjective
+
+        student_obj: object = self.student
+        return student_obj._with_primary_pass(batch) if isinstance(student_obj, LMObjective) else batch
+
     def validation_loss(self, variables: Variables, batch: Batch, step: Step):
         if self.student_validation:
             return self.student.validation_loss(self.student_variables(variables), batch,
                                                 self._student_step(step))
-        return super().validation_loss(variables, batch, step)
+        return super().validation_loss(variables, self._validation_batch(batch), step)
 
     def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
                            evaluate: bool):
         if self.student_validation:
             return self.student._validation_report(self.student_variables(variables), batch,
                                                    self._student_step(step), loss=loss, evaluate=evaluate)
-        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+        return super()._validation_report(variables, self._validation_batch(batch), step,
+                                          loss=loss, evaluate=evaluate)
 
     def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
         if self.student_validation:
