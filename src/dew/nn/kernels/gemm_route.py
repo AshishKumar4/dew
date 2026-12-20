@@ -297,13 +297,14 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
         return None
     prologued = splits['rows'] is not None and prologue is not None
     bound, formed = None, prologue
+    summed = out_dtype
     if epilogue is not None or prologued:
         # Both hooks as the whole call's launch binds them, each run as bound on each device's cells: its
         # whole program's restriction to a fragment of the whole call's domain, never retraced at a device's
         # share of it (a prologue scaling by its rows' width, which a share's would halve).
-        held = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
-                            jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
-                            out_dtype=out_dtype, precision=precision)
+        held, summed = _bound_whole(lhs, rhs, group_sizes, (prologue, prologue_arrays, prologue_axes),
+                                    jax.tree.unflatten(structure, tables), epilogue, epilogue_sides,
+                                    out_dtype=out_dtype, precision=precision)
         shards = {name: math.prod(mesh.shape[axis] for axis in mesh_axes(split))
                   for name, split in splits.items()}
         if prologued and not _prologue_follows(held, lhs.shape[-1], shards['rows']):
@@ -322,7 +323,7 @@ def _cells_mapped(gradient: Callable, operands: tuple, prologue: tuple, gather: 
         sides, axes_of, _ = (hook_sides.launchable(rest[:prologues], prologue_axes) if formed is not prologue
                              else (rest[:prologues], prologue_axes, ()))
         return gradient(lhs, rhs, group_sizes, prologue=formed, prologue_arrays=sides, prologue_axes=axes_of,
-                        gather=jax.tree.unflatten(structure, held), epilogue=bound,
+                        gather=jax.tree.unflatten(structure, held), epilogue=bound, summed_as=summed,
                         epilogue_sides=(rest[prologues + len(tables):], epilogue_axes))
 
     def placed(place: int, operand) -> jax.sharding.PartitionSpec:
@@ -372,8 +373,8 @@ def transposed_hooks(prologue, lhs, prologue_arrays: tuple, prologue_axes: tuple
 
 
 def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Callable | None,
-                 epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike) -> Hooks:
-    """A kernel gradient's hooks as Mosaic GPU's launch of the whole call binds them (its
+                 epilogue_sides: tuple, *, out_dtype, precision: PrecisionLike) -> tuple[Hooks, jnp.dtype]:
+    """A kernel gradient's hooks and summation dtype before restricting them to a device's cells (its
     `grouped_matmul.tgmm_call`'s bound hooks, `grouped_launch._hooks_stated`: `transposed_hooks`, its
     prologue's ranges the gradient's depth), every operand abstract (its shape and dtype alone: nothing
     formed to bind them): each its whole program's restriction to a fragment unless declared local
@@ -398,7 +399,7 @@ def _bound_whole(lhs, rhs, group_sizes, prologue: tuple, gather, epilogue: Calla
         epilogue_operands=tuple(map(abstract, epilogue_arrays)))
     case = grouped_matmul.grouped_case(*call, product=declared(
         compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype)), whole=False)
-    return case.call.bound[grouped_matmul.MosaicTgmm.name][1].arguments['hooks']
+    return case.call.bound[grouped_matmul.MosaicTgmm.name][1].arguments['hooks'], summed
 
 
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:

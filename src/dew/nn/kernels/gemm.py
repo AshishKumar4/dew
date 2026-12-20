@@ -827,6 +827,11 @@ def _summed_dtype(epilogue: Callable | None, dtype, sides: tuple = (), axes_of: 
     its `sides`' tiles on its axes as every route hands them (`sides.gradient_probe`), else `dtype`."""
     if epilogue is None:
         return dtype
+    # A fused consumer sees the matrix gradient *after* its rounding. Widening that value for
+    # a reduction (or narrowing it for a store) must not change how the product was summed.
+    source = epilogue.hook if isinstance(epilogue, ColumnLocal) else epilogue
+    if isinstance(source, MatrixCotangent):
+        return jnp.dtype(source.dtype)
     return jax.eval_shape(epilogue, *hook_sides.gradient_probe(epilogue, sides, axes_of)).dtype
 
 
@@ -845,7 +850,7 @@ def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tu
 
 def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, out_dtype,
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
-            epilogue: Callable | None = None, epilogue_sides: tuple = ((), ())) -> jax.Array:
+            epilogue: Callable | None = None, epilogue_sides: tuple = ((), ()), summed_as=None) -> jax.Array:
     """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
     whole: in the wider of their dtypes (a wider cotangent never rounded to the rows'), stored through
     `epilogue` where given, beside its side operands and their axes (`epilogue_sides`,
@@ -883,7 +888,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         hooks, sides, (fn, axes, broadcast, parts) = transposed_hooks(
             prologue, lhs, prologue_arrays, prologue_axes, epilogue, epilogue_axes, compute)
         # Promoted and summed as a rounding epilogue stores.
-        summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
+        summed = summed_as or _summed_dtype(epilogue, out_dtype, epilogue_arrays, epilogue_axes)
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
                                    gather=tables if tabled else None, interpret=interpret, dense=dense,
                                    epilogue_operands=epilogue_arrays)
@@ -928,7 +933,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                 return _gemm_t(formed, rhs, group_sizes, None, (), (), out_dtype=out_dtype,
                                precision=precision, interpret_on_cpu=interpret_on_cpu,
                                gather=(None, tables[1]), epilogue=epilogue,
-                               epilogue_sides=(epilogue_arrays, epilogue_axes))
+                               epilogue_sides=(epilogue_arrays, epilogue_axes), summed_as=summed)
             rows, columns = _gathered((lhs, rhs), tables)
             return kernel(rows, columns, group_sizes, prologue_arrays, (None, None), epilogue_arrays,
                           interpret=interpret)
@@ -942,7 +947,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         lambda lf, rf, s, pa, ep, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
                                                     out_dtype=out_dtype, precision=precision,
                                                     interpret_on_cpu=interpret_on_cpu, epilogue=epilogue,
-                                                    epilogue_sides=ep),
+                                                    epilogue_sides=ep, summed_as=summed_as),
         portable, dense=dense, prologue=(prologue, prologue_axes), epilogue_axes=epilogue_axes)
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
     # without linearizing `custom_vmap_p` (row 6104).

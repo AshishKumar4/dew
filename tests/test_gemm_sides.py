@@ -427,12 +427,16 @@ def _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32) -> None:
     P = jax.sharding.PartitionSpec
     keys = jax.random.split(jax.random.key(17929), 4)
     rows, depth, width = 128, 128, 192
-    x = jax.device_put(jax.random.normal(keys[0], (rows, depth), bf16),
-                       jax.sharding.NamedSharding(mesh, P("data", None)))
+
+    def split(key, features):
+        # Exact fp32 sums in any contraction order (128 terms of at most 127² / 64²).
+        # Each shard still rounds to bf16 before the psum, so moving the cast changes the result.
+        value = jax.random.randint(key, (rows, features), -127, 128).astype(bf16) / 64
+        return jax.device_put(value, jax.sharding.NamedSharding(mesh, P("data", None)))
+
+    x, dy = split(keys[0], depth), split(keys[2], width)
     w = jax.device_put((jax.random.normal(keys[1], (depth, width)) / depth ** 0.5).astype(bf16),
                        jax.sharding.NamedSharding(mesh, P()))
-    dy = jax.device_put(jax.random.normal(keys[2], (rows, width), bf16),
-                        jax.sharding.NamedSharding(mesh, P("data", None)))
     bias_raw = jax.random.normal(keys[3], (depth, width), f32)
     bias_rep = jax.device_put(bias_raw, jax.sharding.NamedSharding(mesh, P()))
     bias_red = jax.device_put(bias_raw, jax.sharding.NamedSharding(mesh, P(None, None, reduced={"data"})))
@@ -468,13 +472,17 @@ def _check_unreduced_and_reduced_shard_map_specs(mesh, bf16, f32) -> None:
     dy_rep = jax.device_put(np.asarray(dy), jax.sharding.NamedSharding(mesh, P()))
     chosen = generation.chosen(grouped_matmul="mosaic")
     with generation.assumed("sm90", interpreted=True), chosen, jax.set_mesh(mesh):
-        ref_unred = jax.jit(unreduced_step)(x, w, dy, bias_rep)
+        with tuning.seen() as plain:
+            ref_unred = jax.jit(unreduced_step)(x, w, dy, bias_rep)
+        [summation] = [each.arguments.arguments["exact_sums"] for each in plain
+                       if isinstance(each.op, grouped_matmul.MosaicTgmm)]
         with tuning.seen() as unred_launches:
             got_unred = dew.jit(unreduced_step)(x, w, dy, bias_rep)
         unred_hooked = [each for each in unred_launches if isinstance(each.op, grouped_matmul.MosaicTgmm)
                         and each.arguments.arguments["hooks"].epilogue is not None]
         assert unred_hooked and all(
             jnp.dtype(each.arguments.arguments["out_dtype"]) == jnp.dtype(f32)
+            and each.arguments.arguments["exact_sums"] == summation
             and not each.arguments.arguments.get("epilogue_operands")
             for each in unred_hooked), unred_launches
         np.testing.assert_array_equal(np.asarray(got_unred), np.asarray(ref_unred))
