@@ -80,12 +80,14 @@ def costs(path: Path) -> dict[str, float]:
     return {node: cost(held) for node, held in entries(path).items()}
 
 
-def costs_and_cold(path: Path) -> tuple[dict[str, float], frozenset[str]]:
-    """The durations record at `path` (`DURATIONS`, or a GPU tier's own): each test's cost (`cost`) and the
-    node ids whose entry carries a recorded cold time."""
+def costs_and_warm(path: Path) -> tuple[dict[str, float], dict[str, float], frozenset[str]]:
+    """The durations record at `path` (`DURATIONS`, or a GPU tier's own): each test's cost (`cost`), its
+    recorded warm seconds (`warm_cold`), and the node ids whose entry carries a recorded cold time."""
     raw = entries(path)
+    warm = {node: warm_cold(held)[0] for node, held in raw.items()}
     return (
         {node: cost(held) for node, held in raw.items()},
+        warm,
         frozenset(node for node, held in raw.items() if warm_cold(held)[1] is not None),
     )
 DEADLINE = 1680.0

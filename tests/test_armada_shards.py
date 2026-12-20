@@ -412,10 +412,31 @@ def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(
     ]
     assert wide_cut == [(f"{group}/3", 640.0) for group in range(1, 4)]
 
-    # Replacement cuts must also respect WALL_CAP when setup is high: 650 s setup + 8 x 80 s tests at
-    # target=675 s recuts into 3 groups (<= 890 s) instead of emitting two 970 s groups via target/2.
-    setup_heavy = ci.cuts.split(ci.session, [80.0] * 8, 640.0 + 2 * 650.0, 675.0, cut=2)
-    assert len(setup_heavy) == 3 and max(setup_heavy) <= ci.session.WALL_CAP
+    # Replacement cuts through ci.plan must preserve warm-measured setup when adding cold test weights:
+    # 8 tests at 15 s warm / 80 s cold with two prior warm 710 s groups (650 s setup each) must recut to
+    # 3 groups (<= 890 s <= 900 s WALL_CAP), and the same file already timed cold at 970 s/group (`cold_rows`)
+    # must derive the same 650 s setup without double-counting the cold test delta.
+    written(tmp_path, {
+        "test_setup_cold.py": "".join(f"def test_{index}():\n    pass\n" for index in range(8)),
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
+        {f"tests/test_setup_cold.py::test_{index}": [15.0, 80.0, 0] for index in range(8)}))
+    setup_warm = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {"rows": {"3.12:tests/test_setup_cold.py#1/2": 710.0,
+                                          "3.12:tests/test_setup_cold.py#2/2": 710.0}})
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(setup_warm) == 3 and max(weight for _, weight in setup_warm) <= ci.session.WALL_CAP
+    setup_cold = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {
+            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
+            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
+        })
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert setup_cold == setup_warm
 
 
 def test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates(ci):
