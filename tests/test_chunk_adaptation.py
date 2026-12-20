@@ -605,6 +605,11 @@ def test_probability_weighted_chunk_adaptation_matches_explicit_weighted_update(
         decoded_logits = built.model.apply(variables, tokens[:, :-1])
         assert_computes_the_oracle(np.asarray(decoded_logits[:, window:]), np.asarray(exp_logits1),
                                    "InContextDecoder weighted logits", roundings=10_000)
+        live_logits = objective.policy(variables).model.apply(variables, tokens[:, :-1])
+        unweighted_policy_logits = unweighted.policy(variables).model.apply(variables, tokens[:, :-1])
+        np.testing.assert_array_equal(np.asarray(live_logits), np.asarray(decoded_logits))
+        assert not np.array_equal(np.asarray(live_logits[:, window:]),
+                                  np.asarray(unweighted_policy_logits[:, window:]))
 
 
 def _qwix(pattern: str, calibration: str = "absmax", bwd_qtype: str | None = None, **options

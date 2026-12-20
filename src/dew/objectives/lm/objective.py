@@ -138,7 +138,6 @@ from dew.objectives.lm.adaptation import (
     CARRIED,
     ChunkAdaptation,
     InContext,
-    InContextDecoder,
     _carried_start,
     _carried_update,
     adapted_scores,
@@ -996,6 +995,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             return sampling
         return dataclasses.replace(sampling, eos_token_ids=self.eos_token_ids)
 
+    def _in_context(self) -> InContext | None:
+        return (None if self.adaptation is None
+                else InContext(self.adaptation, self.pad_id, self.token_weights))
+
     def policy(self, params: Variables, sampling: Sampling = _DEFAULT_SAMPLING, progress: Progress = END
                ) -> TextGeneration:
         """Return the model over this training tree as a generation task, under `sampling` (`sampled`), at
@@ -1011,8 +1014,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         refused = self._undrawn()
         if refused is not None:
             raise ValueError(f"{refused}: a generation would read the level it starts with")
-        model = (self.model if self.adaptation is None
-                 else InContextDecoder(self.model, self.adaptation, pad_id=self.pad_id))
+        in_context = self._in_context()
+        model = self.model if in_context is None else in_context.decoder(self.model)
         return TextGeneration(model, params, sampling=self.sampled(sampling), prefix=self.prefix,
                               progress=progress)
 
@@ -1037,12 +1040,12 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         if self._undrawn() is not None:
             return None
         samples = self.samples
+        in_context = self._in_context()
         return TextSettings(seq_len=self.seq_len,
                             max_new_tokens=0 if samples is None else samples.max_new_tokens,
                             sampling=self.sampled(Sampling() if samples is None else samples.sampling),
                             **processor_settings(self.processor), prefix=self.prefix,
-                            adaptation=None if self.adaptation is None else to_record(
-                                InContext(self.adaptation, self.pad_id, self.token_weights), InContext))
+                            adaptation=None if in_context is None else to_record(in_context, InContext))
 
     def _refuse_blocks(self, prepared: ModelInputs, depths: bool) -> None:
         """Refuse a batch's blocks where no trunk layer reads them, where prediction depths would read

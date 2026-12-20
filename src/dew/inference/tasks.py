@@ -2172,12 +2172,10 @@ class TextGeneration(_NativeTextTask):
         `processor`: the previews' policy and budget become its defaults. A live objective
         (`LMObjective.build_task`) and a saved run (`from_saved`) build it alike."""
         if settings.adaptation is not None:
-            from dew.objectives.lm.adaptation import InContext, InContextDecoder
+            from dew.objectives.lm.adaptation import InContext
             from dew.registry import from_record
 
-            in_context = from_record(InContext, settings.adaptation)
-            model = InContextDecoder(model, in_context.adaptation, pad_id=in_context.pad_id,
-                                     token_weights=in_context.token_weights)
+            model = from_record(InContext, settings.adaptation).decoder(model)
         return cls(model, variables, processor, sampling=settings.sampling,
                    max_new_tokens=settings.max_new_tokens or None, prefix=settings.prefix)
 

@@ -138,6 +138,9 @@ def fp8_codes(values, *, transposed: bool = False, stored: bool = False):
     """Saturate and round to E4M3FN. Return bytes for an MX operand or the rounded values
     at the input width. CUDA holds a narrow result across the conversion so excess precision
     cannot delete the rounding. Packing words helps the natural wide path only."""
+    from dew.nn.sharding import sums_taken
+
+    values = sums_taken(values)
     clipped = jnp.clip(values, -E4M3_MAX, E4M3_MAX)
     dtype = jnp.float8_e4m3fn if stored else clipped.dtype
 
@@ -166,30 +169,52 @@ def _held_codes(codes):
     shifts and ors (`algebra.bits.packed`'s, the one packing of codes into words) keep the words its
     output."""
     from dew.algebra.bits import E4M3, packed  # it imports this module's constants
-    from dew.nn.sharding import explicit_placement, explicit_spec, spec_partitions
+    from dew.mesh import spec_axes
+    from dew.nn.sharding import explicit_placement, explicit_spec, spec_partitions, sums_taken
 
+    codes = sums_taken(codes)
     shape = codes.shape
     placed = explicit_spec(codes)
-    raw = explicit_placement(jax.typeof(codes))
     if (
         not shape
         or shape[-1] % E4M3.codes_per_word
         or (placed is not None and spec_partitions(placed.spec, len(shape))[-1] is not None)
-        or (raw is not None and bool(raw.spec.reduced or raw.spec.unreduced))
     ):
-        # A last axis of no whole words, one an Explicit axis splits (its shards' words a reshape of the
-        # split axis JAX may refuse to place, the head review of 38e98e841), or an unreduced/reduced leaf
-        # (bitcast_convert_type has no unreduced/reduced Explicit rule), as codes.
+        # A last axis of no whole words, or one an Explicit axis splits (its shards' words a reshape of the
+        # split axis JAX may refuse to place, the head review of 38e98e841), as codes.
         return jax.lax.optimization_barrier(codes)
-    held = jax.lax.optimization_barrier(packed(jax.lax.bitcast_convert_type(codes, jnp.uint8), E4M3))
-    return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(held, jnp.uint8).reshape(shape),
-                                        jnp.float8_e4m3fn)
+
+    def pack_words(local_codes):
+        held = jax.lax.optimization_barrier(
+            packed(jax.lax.bitcast_convert_type(local_codes, jnp.uint8), E4M3)
+        )
+        return jax.lax.bitcast_convert_type(
+            jax.lax.bitcast_convert_type(held, jnp.uint8).reshape(local_codes.shape),
+            jnp.float8_e4m3fn,
+        )
+
+    raw = explicit_placement(jax.typeof(codes))
+    if raw is not None and raw.spec.reduced:
+        # Preserve `reduced` placement through exact local word packing: JAX's Explicit
+        # bitcast_convert_type lacks a reduced rule, while identical shards pack identically locally.
+        axes = frozenset(spec_axes(raw.spec)) | raw.spec.reduced
+        return jax.shard_map(
+            pack_words,
+            mesh=raw.mesh,
+            in_specs=raw.spec,
+            out_specs=raw.spec,
+            axis_names=axes,
+            check_vma=False,
+        )(codes)
+    return pack_words(codes)
 
 
 def fp4_codes(values):
     """`values` (fp32, a block over its scale) rounded to E2M1, ties to even, clamped to +-6: an FP4
     block's codes (`fp4_rounded`'s under a power-of-two scale, before its scale)."""
-    return _e2m1(jnp.clip(values, -E2M1_MAX, E2M1_MAX))
+    from dew.nn.sharding import sums_taken
+
+    return _e2m1(jnp.clip(sums_taken(values), -E2M1_MAX, E2M1_MAX))
 
 
 def fp8_rounded(x, blocks, scale):

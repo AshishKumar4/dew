@@ -757,6 +757,11 @@ class InContext:
     pad_id: int | None = None
     token_weights: ProbabilityWeights | None = dataclasses.field(default=None, metadata={ADDED: True})
 
+    def decoder(self, model: nn.Module) -> InContextDecoder:
+        """`model` wrapped to step its continuum level in context as this record states."""
+        return InContextDecoder(model, self.adaptation, pad_id=self.pad_id,
+                                token_weights=self.token_weights)
+
 
 IN_CONTEXT = "in_context"
 """The decode cache's entry an adapting decoder keeps its rows' chain in (`InContextDecoder`), beside
