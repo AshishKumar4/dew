@@ -40,9 +40,9 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _streamed,
     _views_of,
     alike_places,
-    approximate,
     dense_estimate,
     estimated,
+    forward_approximable,
     forward_block_plan,
     forward_reduces,
     head_first,
@@ -444,9 +444,10 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
         kinds_of(hooks.query.sides),
         tuple(jnp.dtype(ref.dtype).name for ref in read.hooked.query),
         tuple(ref.shape[-1] if ref.ndim else 0 for ref in read.hooked.query), rewrite_trig=query_trig))
-    spec = dataclasses.replace(spec, approximate=approximate(
-        hooks, (block_q, block_k), value_width, differentiated=False,
-        query=None if query_staged is None else query_staged[0], output=plan.program))
+    spec = dataclasses.replace(spec, approximate=forward_approximable(
+        score_mod=hooks.score.fn, score_params=param_types(hooks.score.sides), tile=(block_q, block_k),
+        query=None if query_staged is None else query_staged[0].jaxpr,
+        output=None if plan.program is None else plan.program.jaxpr))
     pair, steps = consumers * block_q, keys_count // block_k
     codes = fwd._codes_of(key, read.hooked.scales)
     program = _program_of(family, tiles, spec, read, steps, value_width, query.dtype, splits=splits,
