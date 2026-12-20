@@ -57,8 +57,6 @@ from dew.nn.sharding import (
     mapped_part,
     placed_like,
     rows_like,
-    rows_sharding,
-    rows_spec,
     shard_shapes,
     spec_partitions,
     varied_alike,
@@ -1330,31 +1328,34 @@ def _mapped_alike(trees: tuple) -> tuple:
 
 
 def _rows_local(walk, like):
-    """`walk` (`_walk_once`'s, its operands and memories each a row's first) on each device's own rows where
-    an Explicit axis splits the call's (`like`'s, `dew.nn.sharding.rows_spec`), else `walk` itself: a forked
-    walk's scans seed their table, outputs and memories within its rows' map, whole, where the token maps
-    they gather by are split over the rows, a gather JAX refuses to place (row 9690). Every operand is placed
-    as the rows are first, the rest of it whole while preserving untouched-axis reduction metadata
-    (`with_partitions`), and the map checks its varying axes, the walk's carries typed as its operands vary
-    (`varying_like`): a call run eagerly within an unchecked map over another axis JAX refuses, the two
-    maps' check modes apart."""
-    placed = rows_spec(like, 1)
-    row_axis = None if placed is None else spec_partitions(placed.spec, 1)[0]
-    if placed is None or row_axis is None:
+    """`walk` (`_walk_once`'s, its operands and memories led by `(rows, heads)`) on each device's own rows
+    and heads where Explicit axes split `like` (`[B, S, Hv, Dv]`'s axes 0 and 2), else `walk` itself: a
+    forked walk's scans seed their table, outputs and memories within its local map without gathering
+    independent head shards (`tensor`, row 18743) while preserving untouched-axis reduction metadata
+    (`with_partitions`), and checking its varying axes (`varying_like`)."""
+    raw = explicit_placement(jax.typeof(like))
+    if raw is None:
         return walk
-    row_axes = frozenset(mesh_axes(row_axis))
-    like_sharding = rows_sharding(like, like, ndim=1)
-    assert like_sharding is not None
-    out_spec = mapped_part(like_sharding.spec, row_axes)
+    parts = spec_partitions(raw.spec, like.ndim)
+    lead = (parts[0], parts[2])
+    mapped_axes = frozenset((*mesh_axes(lead[0]), *mesh_axes(lead[1])))
+    if not mapped_axes:
+        return walk
+    out_spec = mapped_part(with_partitions(raw.spec, lead), mapped_axes)
 
     def local(operands, walked):
         tree = (operands, walked)
-        shardings = jax.tree.map(lambda x: rows_sharding(x, like) if isinstance(x, jax.Array) else None, tree)
-        in_specs = jax.tree.map(lambda s: P() if s is None else mapped_part(s.spec, row_axes), shardings)
-        mapped = jax.shard_map(walk, mesh=placed.mesh, in_specs=in_specs, out_specs=out_spec,
-                               axis_names=row_axes)
-        return mapped(*jax.tree.map(
-            lambda x, s: x if s is None else jax.sharding.reshard(x, s), tree, shardings))
+
+        def target_sharding(x):
+            own = explicit_placement(jax.typeof(x))
+            spec = P(*lead) if own is None else with_partitions(own.spec, lead)
+            return jax.sharding.NamedSharding(raw.mesh, spec)
+
+        shardings = jax.tree.map(target_sharding, tree)
+        in_specs = jax.tree.map(lambda s: mapped_part(s.spec, mapped_axes), shardings)
+        mapped = jax.shard_map(walk, mesh=raw.mesh, in_specs=in_specs, out_specs=out_spec,
+                               axis_names=mapped_axes)
+        return mapped(*jax.tree.map(jax.sharding.reshard, tree, shardings))
 
     return local
 
