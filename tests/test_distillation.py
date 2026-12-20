@@ -1440,7 +1440,7 @@ def test_gated_additive_distillation_and_depth_validation():
     tiles), protects resume records in both directions, preserves auxiliary student losses, and validates
     student-only explicit `val_passes`, standalone `val_primary_pass`, and `warmed_ahead`."""
     from dew.batch import LOOP_PASSES
-    from dew.data.chat import ROLES_KEY, Role
+    from dew.data.chat import Role
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.kernels.options import collecting, shapes_of
     from dew.nn.pass_rules import ResidualReads, TimeReads
@@ -1518,7 +1518,7 @@ def test_gated_tiled_distillation_matches_unsharded_on_fsdp_mesh():
     execution (verifying `_sharded_head`'s 4-output reference spec and skipped all-masked tile)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
 
-    from dew.data.chat import ROLES_KEY, Role
+    from dew.data.chat import Role
     from dew.nn import categorical
 
     arrays, tokens, roles, batch = _assistant_role_batch()
@@ -1664,12 +1664,14 @@ def test_vocab_tiled_distillation_and_expert_axis_head_gather():
 
     _, ce_pull = jax.vjp(ce_only, h, w)
     bwd_jaxpr = jax.make_jaxpr(ce_pull)(jnp.ones((), jnp.float32))
+    from jax import core as jax_core
+
     for eqn in _programs.equations(bwd_jaxpr.jaxpr):
         if eqn.primitive.name == "dot_general":
             for v in eqn.invars:
-                if isinstance(v.aval, jax.core.ShapedArray):
+                if isinstance(v.aval, jax_core.ShapedArray):
                     assert t_dim not in v.aval.shape, (eqn, [
-                        x.aval.shape for x in eqn.invars if isinstance(x.aval, jax.core.ShapedArray)])
+                        x.aval.shape for x in eqn.invars if isinstance(x.aval, jax_core.ShapedArray)])
 
 
 @pytest.mark.mesh(devices=2)

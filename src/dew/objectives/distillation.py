@@ -244,10 +244,10 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         if ce_gate != "none":
             from dew.objectives.lm.objective import LMObjective
 
-            lm_student = student if isinstance(student, LMObjective) else None
-            if lm_student is not None and (
-                lm_student.pass_weights is not None or lm_student.exit_entropy is not None
-                or lm_student.token_weights is not None
+            candidate: object = student
+            if isinstance(candidate, LMObjective) and (
+                candidate.pass_weights is not None or candidate.exit_entropy is not None
+                or candidate.token_weights is not None
             ):
                 raise ValueError(
                     "ce_gate cannot be combined with student pass_weights, exit_entropy or token_weights"
