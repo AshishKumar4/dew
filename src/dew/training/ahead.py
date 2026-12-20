@@ -607,18 +607,22 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
                      mesh_shape: Mapping[str, int], links: Mapping[str, Link],
                      gathered: int | None, inspection: bool, sampled_passes: bool,
                      staging_sites: Sequence[str], split: int,
-                     rung: Mapping[str, JSON], examples: int | None = None) -> dict[str, JSON] | None:
+                     rung: Mapping[str, JSON], examples: int | None = None,
+                     tpu_compiler: str | None = None) -> dict[str, JSON] | None:
     """Build the validated pre-trace cache key stored on `AheadOfTime` and compared before tracing
     (rows 18761, 18875, 18876). Returns None when `digest` is unestablished or TPU compiler identity is
     unsealable."""
     if digest is None:
         return None
     found = list(devices)
-    tpu_compiler: str | None = None
-    if found and found[0].platform == "tpu":
-        tpu_compiler = tpu_compiler_identity()
+    is_tpu = (bool(found) and found[0].platform == "tpu") or tpu(target)
+    if is_tpu:
+        if tpu_compiler is None:
+            tpu_compiler = tpu_compiler_identity()
         if tpu_compiler is None:
             return None
+    else:
+        tpu_compiler = None
     mesh_record: dict[str, JSON] = {axis: int(size) for axis, size in mesh_shape.items()}
     topology_record: dict[str, JSON] = {
         "generation": target.generation,
@@ -746,20 +750,23 @@ class BuildTarget:
     @staticmethod
     def built(target: GpuTarget, devices: int, memory: int | None = None, *,
               topology: bytes | None = None, chips: str | None = None,
-              device_kind: str | None = None) -> BuildTarget:
+              device_kind: str | None = None, require_tpu_compiler: bool = True) -> BuildTarget:
         """The build for `devices` devices of the GPU `target` (its generation and multiprocessors), each
         holding the `memory` its plan states, over the serialized `topology` of a host's own GPUs where it
         was given one, under this process's JAX, jaxlib, computing XLA flags and host, and for a CUDA GPU
         (one of a compute capability) its CUDA plugin and libraries: the one place a build's environment is
-        read."""
+        read. Publishing a new TPU build requires a verifiable `libtpu` compiler identity (row 18876)."""
         cuda = capability(target.generation) is not None
+        compiler = tpu_compiler_identity() if tpu(target) else None
+        if require_tpu_compiler and tpu(target) and compiler is None:
+            raise ValueError(f"cannot publish a {target.generation} TPU ahead-of-time build without "
+                             "a verifiable libtpu library on disk")
         return BuildTarget(target.generation, target.multiprocessors, devices,
                            importlib.metadata.version("jax"), importlib.metadata.version("jaxlib"),
                            computation_flags(), platform.machine(), memory,
                            plugin=plugin_builds() if cuda else "", libraries=cuda_libraries() if cuda else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
-                           device_kind=device_kind,
-                           tpu_compiler=tpu_compiler_identity() if tpu(target) else None)
+                           device_kind=device_kind, tpu_compiler=compiler)
 
     @staticmethod
     def of(devices: Sequence) -> BuildTarget:
@@ -778,7 +785,7 @@ class BuildTarget:
         own = targets[0]
         # No topology: the attached GPUs' serialization differs call to call (`topology`).
         built = BuildTarget.built(own, len(devices), min(limits, default=None), chips=tpu_chips(devices),
-                                  device_kind=held_kind(devices))
+                                  device_kind=held_kind(devices), require_tpu_compiler=False)
         # A CPU's program is its host's code (`cpu`).
         return dataclasses.replace(built, cpu=host_cpu()) if devices[0].platform == "cpu" else built
 
@@ -2004,6 +2011,9 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     programs = _step_programs(planned, starts, placed_shapes(start.abstract, start.shardings))
     need = programs_need(devices[0], [(compiled_memory(executable), held, built)
                                       for executable, held, built in programs])
+    if tpu(target) and built.tpu_compiler is None:
+        raise ValueError(f"cannot publish a {target.generation} TPU ahead-of-time build without "
+                         "a verifiable libtpu library on disk")
     pretrace_info = trainer._compiler._last_pretrace
     pretrace_key = None
     if pretrace_info is not None:
@@ -2012,7 +2022,8 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
             mesh_shape=trainer.device_mesh.shape, links=trainer._compiler.links(trainer.device_mesh),
             gathered=pretrace_info.gathered, inspection=pretrace_info.inspection,
             sampled_passes=pretrace_info.sampled_passes, staging_sites=pretrace_info.staging_sites,
-            split=planned.split, rung=pretrace_info.rung, examples=pretrace_info.examples)
+            split=planned.split, rung=pretrace_info.rung, examples=pretrace_info.examples,
+            tpu_compiler=built.tpu_compiler)
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
     return AheadOfTime(

@@ -615,6 +615,15 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
             with pytest.raises(ValueError):
                 taking_loaders["startup-a"]()
         mp.setattr(ahead_mod, "tpu_compiler_identity", lambda: None)
+        tpu_target = ahead_mod.device_target(tpu_devices[0])
+        with pytest.raises(ValueError):
+            BuildTarget.built(tpu_target, len(tpu_devices))
+        assert BuildTarget.of(tpu_devices).tpu_compiler is None
+        key_from_stamp = pretrace_key_for(
+            "tpu-digest", target=tpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
+            gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1,
+            rung={}, tpu_compiler=tpu_built_a.tpu_compiler)
+        assert key_from_stamp is not None and key_from_stamp["tpu_compiler"] == "libtpu:build-a"
         assert pretrace_key_for(
             "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
             gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1,
