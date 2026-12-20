@@ -7,8 +7,12 @@ import Dew from, and `dew._devices` asks it at `import dew`.
 
 import contextlib
 import functools
+import logging
 import os
 import re
+from collections.abc import Callable
+
+_log = logging.getLogger(__name__)
 
 CUDA_BUILDS = (("cuda13", 580, (7, 5), 13000), ("cuda12", 525, (5, 2), 12000))
 """JAX's CUDA builds, newest first, each with the least NVIDIA driver major,
@@ -182,48 +186,113 @@ def file_digest(path: str | os.PathLike[str]) -> str:
         return _digest_handle(handle)
 
 
-def _mapped_tpu_entry(maps_path: str | os.PathLike[str]) -> tuple[str, int, int] | str | None:
-    """Return `(path, dev, inode)` for a `libtpu*.so` mapped into this process (`maps_path`), `'deleted'`
-    when the mapped library was unlinked or replaced on disk, or `None` when none is mapped."""
-    if not os.path.isfile(maps_path):
-        return None
-    with open(maps_path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            parts = line.split(None, 5)
-            if len(parts) < 6:
-                continue
-            mapped = parts[5].strip()
-            deleted = mapped.endswith(" (deleted)")
-            raw_path = mapped.removesuffix(" (deleted)") if deleted else mapped
-            base = os.path.basename(raw_path)
-            if not (base.startswith("libtpu") and ".so" in base):
-                continue
-            if deleted:
-                return "deleted"
-            maj, _, minor = parts[3].partition(":")
-            return raw_path, os.makedev(int(maj, 16), int(minor, 16)), int(parts[4])
-    return None
+_GPU_PLUGIN_TOKENS = ("cuda", "rocm", "oneapi", "gpu", "metal")
 
 
-def tpu_compiler_identity(maps_path: str | os.PathLike[str] = "/proc/self/maps") -> str | None:
-    """Content identity of the TPU compiler library loaded by this process (reading the mapped `libtpu*.so`
-    inode from `maps_path` first so a retargeted `TPU_LIBRARY_PATH` symlink cannot stamp timings from an
-    already-loaded client, else resolving `TPU_LIBRARY_PATH` or `libtpu`), or `None` when unsealable."""
+def _tpu_plugin_loaded() -> bool:
+    """Whether JAX has already loaded a TPU PJRT plugin in this process."""
     import importlib
     import importlib.util
 
-    mapped = _mapped_tpu_entry(maps_path)
-    if mapped == "deleted":
+    if importlib.util.find_spec("jaxlib.xla_client") is None:
+        return False
+    xla_client = importlib.import_module("jaxlib.xla_client")
+    checker = vars(xla_client).get("pjrt_plugin_loaded")
+    return bool(callable(checker) and checker("tpu"))
+
+
+@functools.cache
+def _exports_pjrt_api(path: str, dev: int, ino: int) -> bool:
+    """Whether the already-loaded shared object `path` (`(dev, ino)`) exports `GetPjrtApi`, probed without
+    loading new libraries (`os.RTLD_NOLOAD` + POSIX `dlsym`)."""
+    import ctypes
+
+    del dev, ino
+    noload = vars(os).get("RTLD_NOLOAD")
+    if noload is None:
+        return False
+    try:
+        lib = ctypes.CDLL(path, mode=noload)
+    except OSError as exc:
+        _log.debug("RTLD_NOLOAD probe skipped for %s: %s", path, exc)
+        return False
+    proc = ctypes.CDLL(None)
+    dlsym = proc.dlsym
+    dlsym.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    dlsym.restype = ctypes.c_void_p
+    dlclose = proc.dlclose
+    dlclose.argtypes = [ctypes.c_void_p]
+    dlclose.restype = ctypes.c_int
+    try:
+        return bool(dlsym(lib._handle, b"GetPjrtApi"))
+    finally:
+        dlclose(lib._handle)
+
+
+def _loaded_tpu_mapping(
+    maps_path: str | os.PathLike[str],
+    probe: Callable[[str, int, int], bool] = _exports_pjrt_api,
+) -> tuple[str, int, int] | None:
+    """Return `(path, dev, inode)` for the process's loaded TPU PJRT plugin from `maps_path` (identified via
+    `probe` regardless of filename), or `None` when unmapped, deleted, or ambiguous."""
+    try:
+        with open(maps_path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as exc:
+        _log.debug("cannot read process maps %s: %s", maps_path, exc)
         return None
-    if mapped is not None:
-        raw_path, expected_dev, expected_ino = mapped
-        if not os.path.isfile(raw_path):
+    seen: dict[tuple[str, int, int], bool] = {}
+    for line in text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        mapped = parts[5].strip()
+        deleted = mapped.endswith(" (deleted)")
+        raw_path = mapped.removesuffix(" (deleted)") if deleted else mapped
+        base = os.path.basename(raw_path)
+        if ".so" not in base:
+            continue
+        if deleted and base.startswith("libtpu"):
             return None
-        with open(raw_path, "rb") as handle:
-            st = os.fstat(handle.fileno())
-            if (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
-                return None
-            return f"libtpu:{_digest_handle(handle)}"
+        if deleted or any(tok in base.lower() for tok in _GPU_PLUGIN_TOKENS):
+            continue
+        maj, _, minor = parts[3].partition(":")
+        key = (raw_path, os.makedev(int(maj, 16), int(minor, 16)), int(parts[4]))
+        if key not in seen:
+            seen[key] = probe(*key)
+    matches = [key for key, ok in seen.items() if ok]
+    if len(matches) == 1:
+        return matches[0]
+    tpu_named = [key for key in matches if os.path.basename(key[0]).startswith("libtpu")]
+    return tpu_named[0] if len(tpu_named) == 1 else None
+
+
+def tpu_compiler_identity(
+    maps_path: str | os.PathLike[str] = "/proc/self/maps",
+    *,
+    probe: Callable[[str, int, int], bool] = _exports_pjrt_api,
+) -> str | None:
+    """Content identity of the TPU compiler library: when JAX has loaded a TPU PJRT plugin, hash only the
+    verified loaded plugin inode from `maps_path` (never falling back to a possibly retargeted
+    `TPU_LIBRARY_PATH`); otherwise hash the configured `TPU_LIBRARY_PATH` or `libtpu` package library.
+    Returns `None` when unsealable or if the library file disappears."""
+    import importlib
+    import importlib.util
+
+    if _tpu_plugin_loaded():
+        mapped = _loaded_tpu_mapping(maps_path, probe=probe)
+        if mapped is None:
+            return None
+        raw_path, expected_dev, expected_ino = mapped
+        try:
+            with open(raw_path, "rb") as handle:
+                st = os.fstat(handle.fileno())
+                if (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+                    return None
+                return f"libtpu:{_digest_handle(handle)}"
+        except OSError as exc:
+            _log.debug("cannot seal loaded TPU plugin %s: %s", raw_path, exc)
+            return None
     lib_path = os.environ.get("TPU_LIBRARY_PATH")
     if not lib_path and importlib.util.find_spec("libtpu") is not None:
         mod = importlib.import_module("libtpu")
@@ -232,6 +301,10 @@ def tpu_compiler_identity(maps_path: str | os.PathLike[str] = "/proc/self/maps")
             lib_path = str(getter())
         elif mod.__file__:
             lib_path = os.path.join(os.path.dirname(mod.__file__), "libtpu.so")
-    if not lib_path or not os.path.isfile(lib_path):
+    if not lib_path:
         return None
-    return f"libtpu:{file_digest(lib_path)}"
+    try:
+        return f"libtpu:{file_digest(lib_path)}"
+    except OSError as exc:
+        _log.debug("cannot seal configured TPU plugin %s: %s", lib_path, exc)
+        return None
