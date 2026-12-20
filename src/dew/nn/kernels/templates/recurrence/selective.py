@@ -1932,10 +1932,19 @@ class Selective(base.Template[Tiles]):
             planned = emission.resident_of(kernel) if tiles.blocked else held
             return emission.resident_at(kernel, planned, target)
 
-        launched = emission.quote_launches(found, target, resident=resident).calibrated(
-            target, self.resolved_calibration_family
-        )
+        launched = self._price_found(found, target, resident)
         return launched + cost.seconds(self._laid(ba, blocked=tiles.blocked, chunk=tiles.chunk), target)
+
+    def _price_found(self, found, target: targets.GpuTarget, resident: Callable) -> float:
+        """Price emitted scan launches, skipping residual feature construction on inactive cells."""
+        family_name = self.resolved_calibration_family
+        if cost.calibration_active(target, family_name):
+            return emission.quote_launches(found, target, resident=resident).calibrated(target, family_name)
+        return sum(
+            cost.launch_seconds(launch.work, emission.launch_programs(kernel), target,
+                                warps=launch.warps, resident=resident(kernel))
+            for kernel, launch in found
+        )
 
     @staticmethod
     def _laid(ba: tokamax.BoundArguments, *, blocked: bool, chunk: int) -> cost.Work:
@@ -1976,10 +1985,8 @@ class Selective(base.Template[Tiles]):
                                            *_backward_operands(scan, x.dtype, dt.dtype, b.dtype, c.dtype))
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
-        launched = emission.quote_launches(
-            found, target,
-            resident=lambda kernel: emission.resident_at(kernel, tiles.resident, target),
-        ).calibrated(target, self.resolved_calibration_family)
+        launched = self._price_found(
+            found, target, lambda kernel: emission.resident_at(kernel, tiles.resident, target))
         return launched + cost.seconds(self._laid_back(ba, tiles), target)
 
     @staticmethod

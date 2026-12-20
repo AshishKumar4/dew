@@ -951,8 +951,8 @@ class MosaicForward(_Mainloop[Tiles]):
                 ahead=serials and tiles is proxy and self._ahead(ba, proxy, target),
                 query_width=query.shape[-1], value_width=value.shape[-1]) if serials else None)
             per_launch.append((metric.named, cost.launch_seconds(
-                metric.work, metric.programs, target, resident=eff_res,
-                warps=metric.warps if hides else 0.0, serial=serial_sched)))
+                metric.emitted.work, metric.emitted.programs, target, resident=eff_res,
+                warps=metric.emitted.warps if hides else 0.0, serial=serial_sched)))
         return tuple(per_launch), found
 
     def _choose_consumers(self, ba: tokamax.BoundArguments, candidates: list[Tiles], *,
@@ -2045,11 +2045,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                             target=target).products_overlap else cost.Serial()
                       for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
-            unpriced = any(any(any(cost.units(entry.work, at)[1]) for at in rates)
-                           or cost.spanned(entry.work, latency)[1] for entry in found)
+            unpriced = any(any(any(cost.units(entry.emitted.work, at)[1]) for at in rates)
+                           or cost.spanned(entry.emitted.work, latency)[1] for entry in found)
             sched_total = sum(
-                cost.launch_seconds(entry.work, entry.programs, target,
-                                    warps=entry.warps, serial=serial[entry.is_dq],
+                cost.launch_seconds(entry.emitted.work, entry.emitted.programs, target,
+                                    warps=entry.emitted.warps, serial=serial[entry.is_dq],
                                     resident=(residency[entry.is_dq] if entry.held is None
                                               else max(1, min(residency[entry.is_dq], entry.held))))
                 for entry in found)

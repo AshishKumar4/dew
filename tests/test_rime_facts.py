@@ -523,6 +523,30 @@ def _assert_selector_layer2_calibration() -> None:
     assert all(cal != raw and cal > 0.0 for raw, cal in bwd_calls), bwd_calls
 
     fwd_bound = selective.SELECTIVE.bind(*mamba_ops(512), training=False, interpret=True)
+    # Inactive `h100/recurrence` must skip residual feature/quote construction entirely.
+    assert not facts.calibration_active(h100, "recurrence")
+    inactive_quotes, inactive_cals = 0, 0
+
+    def _forbid_sel_quote(launches, target):
+        nonlocal inactive_quotes
+        inactive_quotes += 1
+        return facts.quote_emitted(launches, target)
+
+    def _forbid_sel_cal(target, family, launches, physics_seconds, **kwargs):
+        nonlocal inactive_cals
+        inactive_cals += 1
+        return real_cal(target, family, launches, physics_seconds, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        mp.setattr(facts, "quote_emitted", _forbid_sel_quote)
+        mp.setattr(facts, "calibrated_seconds", _forbid_sel_cal)
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+        base._DERIVED.clear()
+        inactive_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
+    assert inactive_fwd_tiles is not None and inactive_quotes == 0 and inactive_cals == 0, (
+        inactive_fwd_tiles, inactive_quotes, inactive_cals)
+
+    # Explicitly activating `h100/recurrence` routes through `quote_launches` and flips `Tiles.blocked`.
     fwd_seen: list[int] = []
 
     def _spy_fwd_cal(target, family, launches, physics_seconds, **kwargs):
@@ -531,6 +555,7 @@ def _assert_selector_layer2_calibration() -> None:
         return physics_seconds
 
     with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        mp.setattr(facts, "calibration_active", lambda _t, fam: fam == "recurrence")
         mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
         mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
@@ -540,6 +565,7 @@ def _assert_selector_layer2_calibration() -> None:
     assert walk_progs != split_progs, fwd_seen
     target_progs = walk_progs if raw_fwd_tiles.blocked else split_progs
     with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        mp.setattr(facts, "calibration_active", lambda _t, fam: fam == "recurrence")
         mp.setattr(
             facts, "calibrated_seconds",
             lambda _t, fam, ls, s, **_kw: (
@@ -587,41 +613,50 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
     assert quote_calls == 0, quote_calls
     assert b300_price == facts.launch_seconds(b300_work, b300_grid, b300)
 
-    legal_blocks = merged._candidate_blocks(m_launch.call.width, m_launch.slices, mosaic=True)
-    assert len(legal_blocks) >= 2 and facts.calibration_active(gh200, "rows")
-    merge_seen: list[tuple[int, float, float, float]] = []
+    assert facts.calibration_active(gh200, "rows")
+    # Exercise both the default sm90 merge backend (`merge=None` -> Triton) and forced Mosaic
+    # (`merge="mosaic"`), deriving legal candidate blocks for each backend's actual lowering.
+    import contextlib
 
-    def _record_merge(target, family, launches, physics_seconds, **kwargs):
-        if family == "rows":
-            merge_seen.extend(
-                (int(feat["programs"]), feat["live_regs"], feat["warps"], physics_seconds)
-                for feat in launches)
-        return real_cal(target, family, launches, physics_seconds, **kwargs)
+    for merge_mode, uses_mosaic in ((None, merged._uses_mosaic(gh200, None)), ("mosaic", True)):
+        legal_blocks = merged._candidate_blocks(m_launch.call.width, m_launch.slices, mosaic=uses_mosaic)
+        assert len(legal_blocks) >= 2, (merge_mode, legal_blocks)
+        merge_seen: list[tuple[int, float, float, float]] = []
 
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(facts, "calibrated_seconds", _record_merge)
-        merged._PLANNED.clear()
-        _, m_work, m_grid = merged._planned_block(m_launch, gh200, merge=None)
-        cal_merge = merged.priced_launch(m_launch, gh200)
-    assert merge_seen and all(reg > 0.0 and w > 0.0 for _, reg, w, _ in merge_seen), merge_seen
-    chosen_seen = next((entry for entry in merge_seen if entry[0] == m_grid), None)
-    assert chosen_seen is not None, (m_grid, merge_seen)
-    raw_merge = facts.launch_seconds(m_work, m_grid, gh200, resident=1, warps=chosen_seen[2])
-    assert chosen_seen[3] == raw_merge, (chosen_seen, raw_merge)
-    assert cal_merge is not None and cal_merge > 0.0 and cal_merge != raw_merge, (cal_merge, raw_merge)
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(facts, "calibrated_seconds", lambda _t, _f, _l, s, **_kw: s)
-        merged._PLANNED.clear()
-        raw_block, _, raw_programs = merged._planned_block(m_launch, gh200, merge=None)
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(
-            facts, "calibrated_seconds",
-            lambda _t, _f, ls, s, **_kw: s * (4.0 if ls[0]["programs"] == raw_programs else 0.25),
-        )
-        merged._PLANNED.clear()
-        flipped_block, _, _ = merged._planned_block(m_launch, gh200, merge=None)
-    assert flipped_block in legal_blocks and flipped_block != raw_block, (
-        flipped_block, raw_block, legal_blocks)
+        def _record_merge(target, family, launches, physics_seconds, **kwargs):
+            if family == "rows":
+                merge_seen.extend(
+                    (int(feat["programs"]), feat["live_regs"], feat["warps"], physics_seconds)
+                    for feat in launches)
+            return real_cal(target, family, launches, physics_seconds, **kwargs)
+
+        scope = contextlib.nullcontext() if merge_mode is None else generation.chosen(merge=merge_mode)
+        with pytest.MonkeyPatch.context() as mp, scope:
+            mp.setattr(facts, "calibrated_seconds", _record_merge)
+            merged._PLANNED.clear()
+            _, m_work, m_grid = merged._planned_block(m_launch, gh200, merge=merge_mode)
+            cal_merge = merged.priced_launch(m_launch, gh200)
+        assert merge_seen and all(reg > 0.0 and w > 0.0 for _, reg, w, _ in merge_seen), (
+            merge_mode, merge_seen)
+        chosen_seen = next((entry for entry in merge_seen if entry[0] == m_grid), None)
+        assert chosen_seen is not None, (merge_mode, m_grid, merge_seen)
+        raw_merge = facts.launch_seconds(m_work, m_grid, gh200, resident=1, warps=chosen_seen[2])
+        assert chosen_seen[3] == raw_merge, (merge_mode, chosen_seen, raw_merge)
+        assert cal_merge is not None and cal_merge > 0.0 and cal_merge != raw_merge, (
+            merge_mode, cal_merge, raw_merge)
+        with pytest.MonkeyPatch.context() as mp, scope:
+            mp.setattr(facts, "calibrated_seconds", lambda _t, _f, _l, s, **_kw: s)
+            merged._PLANNED.clear()
+            raw_block, _, raw_programs = merged._planned_block(m_launch, gh200, merge=merge_mode)
+        with pytest.MonkeyPatch.context() as mp, scope:
+            mp.setattr(
+                facts, "calibrated_seconds",
+                lambda _t, _f, ls, s, **_kw: s * (4.0 if ls[0]["programs"] == raw_programs else 0.25),
+            )
+            merged._PLANNED.clear()
+            flipped_block, _, _ = merged._planned_block(m_launch, gh200, merge=merge_mode)
+        assert raw_block in legal_blocks and flipped_block in legal_blocks and flipped_block != raw_block, (
+            merge_mode, flipped_block, raw_block, legal_blocks)
     _assert_attention_layer2_calibration(b200, b300, gh200)
 
 

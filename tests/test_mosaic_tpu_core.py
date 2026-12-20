@@ -275,8 +275,8 @@ def test_a_tpu_walk_waits_its_first_blocks_and_its_stores_and_hides_each_block_a
         family = op._named(target.generation, query.dtype, tokens)["mxu"]
         tiles = next(config for config in op.offered(ba, family, target)
                      if (config.block_q, config.block_k, config.columns) == (256, block_k, None))
-        ((work, *_),) = forward_price_work(*op._price_inputs(ba), tiles, target)
-        return max(chain.exposed for chain in work.chains)
+        (entry,) = forward_price_work(*op._price_inputs(ba), tiles, target)
+        return max(chain.exposed for chain in entry.emitted.work.chains)
 
     with generation.assumed("v5e"):
         target = generation.gpu_target()
