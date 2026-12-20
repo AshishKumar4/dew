@@ -13,10 +13,9 @@ import jax
 import jax.numpy as jnp
 
 from dew.algebra import bits
-from dew.nn.fake_quant import E4M3_MAX
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Choice
-from dew.nn.kernels.mx_quantize import QuantizeCase, interpreted, launched, supports, takes_launch
+from dew.nn.kernels.mx_quantize import QuantizeCase, e4m3, interpreted, launched, supports, takes_launch
 from dew.nn.kernels.selection import Kernel, Op
 from dew.nn.kernels.templates.product import NVFP4
 
@@ -81,10 +80,10 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
             # launches of its own beside it on a B200), on a one-entry tensor: Triton's inline PTX takes no
             # scalar operand.
             encode = jnp.max(bits.nvfp4_encode_scale(jnp.full((1,), scale, jnp.float32)))
-            scaled, scales = bits.nvfp4_fast_scaled(blocks, 2, encode, candidate=_e4m3)
+            scaled, scales = bits.nvfp4_fast_scaled(blocks, 2, encode, candidate=e4m3)
             pairs = _paired(scaled.reshape(across, -1), converts)
         else:
-            codes, scales, _ = bits.nvfp4_blocks(blocks, 2, scale, encoded=True, over=over, candidate=_e4m3)
+            codes, scales, _ = bits.nvfp4_blocks(blocks, 2, scale, encoded=True, over=over, candidate=e4m3)
             pairs = packed(codes.reshape(across, -1))
         return pairs, jax.lax.bitcast_convert_type(scales, jnp.uint8)
 
@@ -138,8 +137,3 @@ def packed(codes: jax.Array) -> jax.Array:
     shape = (*codes.shape[:-1], codes.shape[-1] // 2, 2)
     shifts = jax.lax.broadcasted_iota(jnp.uint32, shape, len(shape) - 1) * jnp.uint32(4)
     return jnp.sum(codes.reshape(shape) << shifts, axis=-1).astype(jnp.uint8)
-
-
-def _e4m3(ratio: jax.Array) -> jax.Array:
-    """The E4M3FN code `fake_quant.fp8_codes`' CUDA arm gives: clipped to +-448, rounded to nearest even."""
-    return jnp.clip(ratio, -E4M3_MAX, E4M3_MAX).astype(jnp.float8_e4m3fn)

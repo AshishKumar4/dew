@@ -3,6 +3,7 @@ spill-free compilation (rows 6103, 12136, 12139)."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import jax
@@ -15,7 +16,7 @@ from jax.extend import core as jcore
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from reference_error import as_given, assert_as_exact, with_gradients
 
-from dew.nn.kernels import generation, grouped_matmul, selection, tuning
+from dew.nn.kernels import generation, grouped_matmul, selection, targets, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
 from dew.nn.kernels.templates.gemm.pricing import family_of, tile_columns
 from dew.nn.kernels.templates.gemm.tiling import Tiles
@@ -129,15 +130,28 @@ def test_linear_cross_entropy_compiles_spill_free(gpu: str, tile, with_bias: boo
 
 
 def test_a_heads_walk_reads_its_targets_and_each_bias_tile():
-    tile = Tiles(128, 128, 64, 3, 1, family="tcgen05")
+    # One turn, one program per SM and full waves. With no copy latency the target bytes
+    # still use the same stream bandwidth. Adding a wait costs one latency per wave.
+    tile = Tiles(128, 128, 64, 3, 1, family="tcgen05", turns=1)
     with generation.assumed("sm103"):
         target = generation.gpu_target()
-        quote = functools.partial(linear_ce._walk_seconds, tile, shape=(128, 1024, 256),
-                                  dtype=jnp.bfloat16, target=target, logits=False)
-        plain = quote()
-        assert target.copy_latency is not None
-        assert plain > target.copy_latency[0]
-        assert quote(has_bias=True) > plain
+        assert target.copy_latency and target.multiprocessors and target.memory_rate
+        fixed, _ = target.copy_latency
+
+        def timed(copy):
+            part = dataclasses.replace(target.part or targets.Measured(), copy=copy)
+            clocks = dataclasses.replace(target.clocks, copy=copy)
+            return target.replace(measured={target.device_kind: part}, clocked={target.device_kind: clocks})
+
+        streamed, staged = timed(None), timed((fixed, 0.0))
+        for waves in (1, 3):
+            width = waves * target.multiprocessors * tile.block_n
+            quote = functools.partial(linear_ce._walk_seconds, tile, shape=(tile.share, width, 256),
+                                      dtype=jnp.bfloat16, logits=False)
+            plain = quote(target=staged)
+            assert plain - quote(target=streamed) == pytest.approx(waves * fixed)
+            assert quote(target=staged, has_bias=True) - plain == pytest.approx(
+                width * jnp.dtype(jnp.float32).itemsize / target.memory_rate)
 
 
 @lowers("sm90")

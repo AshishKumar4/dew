@@ -589,13 +589,11 @@ def _mx_scale_bytes(scales, per):
 
 def _blockwise_mx_codes(values):
     """One activation tile in the down product's layout, sharing one scale across four MX blocks."""
-    from dew.nn import fake_quant
-    from dew.nn.kernels.templates.gemm.quantized import _reciprocal
+    from dew.nn.kernels import mx_quantize
+    from dew.nn.kernels.templates.gemm.quantized import blockwise_tile
 
-    blocks, scales = fake_quant.fp8_scaled_blocks(values, SCALE_DEPTH)
-    bound = fake_quant.E4M3_MAX
-    codes = jnp.clip(blocks * _reciprocal(scales), -bound, bound).astype(jnp.float8_e4m3fn)
-    return codes.reshape(values.shape), _mx_scale_bytes(scales[..., 0], 1)
+    codes, scales = blockwise_tile(values.reshape(-1, SCALE_DEPTH), mx_quantize.e4m3)
+    return codes.reshape(values.shape), _mx_scale_bytes(scales.reshape(values.shape[0], -1), 1)
 
 
 def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_blocks, out_dtype, interpret,
