@@ -638,25 +638,15 @@ def _check_adaptation_checkpoint_provenance(tmp_path, seq_len: int, adaptation, 
     assert not np.array_equal(np.asarray(weighted_logits), np.asarray(unweighted_logits))
     sample = {TEXT_KEY: np.asarray(f32_tokens, np.int32)}
 
-    base_dir = tmp_path / "era3"
-    trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(base_dir)))
-    trainer.fit(sample, steps=1, log_every=100, checkpoint_every=1)
-    assert trainer.checkpoints is not None
-    trainer.checkpoints.wait()
-
-    meta = json.loads((base_dir / "1" / "_CHECKPOINT_METADATA").read_text())
+    base_dir, meta = _save_one_step_meta(tmp_path / "era3", obj, sample, mesh)
     assert meta["custom_metadata"]["training"][ADAPTATION_WEIGHTED] is True
     assert meta["custom_metadata"]["artifact"]["adaptation"]["token_weights"] is not None
 
     # 1. Real c6edd-era markerless weighted checkpoint: `training` lacks `ADAPTATION_WEIGHTED`, while
     # `artifact["adaptation"]` carries `token_weights` -> resumes WITH weighted inner adaptation intact.
-    c6edd_dir = tmp_path / "c6edd_weighted"
-    shutil.copytree(base_dir, c6edd_dir)
-    c6edd_meta = json.loads((c6edd_dir / "1" / "_CHECKPOINT_METADATA").read_text())
-    c6edd_meta["custom_metadata"]["training"].pop(ADAPTATION_WEIGHTED)
-    (c6edd_dir / "1" / "_CHECKPOINT_METADATA").write_text(json.dumps(c6edd_meta))
-    c6edd_trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(c6edd_dir)))
-    c6edd_trainer.place()
+    c6edd_trainer = _clone_and_place(
+        base_dir, tmp_path / "c6edd_weighted", obj, mesh,
+        lambda custom: custom["training"].pop(ADAPTATION_WEIGHTED))
     assert isinstance(c6edd_trainer.objective, LMObjective)
     assert c6edd_trainer.objective.training_record()[ADAPTATION_WEIGHTED] is True
     c6edd_logits = c6edd_trainer.objective.policy(f32_vars).model.apply(f32_vars, f32_tokens[:, :-1])
@@ -682,27 +672,302 @@ def _check_adaptation_checkpoint_provenance(tmp_path, seq_len: int, adaptation, 
     assert step2_meta["custom_metadata"]["training"][ADAPTATION_WEIGHTED] is False
     assert step2_meta["custom_metadata"]["artifact"]["adaptation"].get("token_weights") is None
 
-    # 3. Ambiguous markerless undrawn checkpoint (no `InContext` artifact AND no `ADAPTATION_WEIGHTED`) ->
-    # refused cleanly rather than silently guessing, while an explicit-marker undrawn checkpoint resumes.
+    _check_train_only_adaptation_provenance(
+        tmp_path, base_dir, MODEL, seq_len, adaptation, weighing, obj, sample, mesh)
+
+
+def _save_one_step_meta(ckpt_dir, objective, data, mesh):
+    import json
+
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.training import Trainer
+
+    trainer = Trainer(objective, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(ckpt_dir)))
+    trainer.fit(data, steps=1, log_every=100, checkpoint_every=1)
+    assert trainer.checkpoints is not None
+    trainer.checkpoints.wait()
+    return ckpt_dir, json.loads((ckpt_dir / "1" / "_CHECKPOINT_METADATA").read_text())
+
+
+def _clone_and_place(src_dir, dst_dir, objective, mesh, mutate, *, place: bool = True):
+    import json
+    import shutil
+
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.training import Trainer
+
+    shutil.copytree(src_dir, dst_dir)
+    meta_path = dst_dir / "1" / "_CHECKPOINT_METADATA"
+    meta = json.loads(meta_path.read_text())
+    mutate(meta["custom_metadata"])
+    meta_path.write_text(json.dumps(meta))
+    trainer = Trainer(objective, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(dst_dir)))
+    if place:
+        trainer.place()
+    return trainer
+
+
+def _check_train_only_adaptation_provenance(
+    tmp_path, base_dir, model, seq_len: int, adaptation, weights, obj, sample, mesh,
+) -> None:
+    """Row 18849: modern training-only checkpoints (e.g. `loss_role=Role.ASSISTANT`, where `artifact` holds no
+    `InContext`) save `ADAPTATION_WEIGHTED` directly and resume cleanly; markerless training-only checkpoints
+    never guess from Git ancestry (even when `environment["revision"]` carries a commit hash or `clean=False`)
+    and refuse exact resume until explicitly bound via generation-bound `bind_adaptation_weighted`."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.checkpoints._step_records import bind_adaptation_weighted
+    from dew.data.chat import ROLES_KEY, Role
+    from dew.objectives.lm import objective as lm_obj
+    from dew.training import Trainer
+
+    weighted_key = lm_obj.ADAPTATION_WEIGHTED
+    role_obj = lm_obj.LMObjective(model, seq_len, pad_id=0, adaptation=adaptation, token_weights=weights,
+                                  loss_role=Role.ASSISTANT)
+    role_sample = {**sample, ROLES_KEY: np.full(sample[TEXT_KEY].shape, Role.ASSISTANT.value, np.int32)}
+    role_dir, role_meta = _save_one_step_meta(tmp_path / "train_only_role", role_obj, role_sample, mesh)
+    assert role_meta["custom_metadata"]["artifact"] is None or "adaptation" not in (
+        role_meta["custom_metadata"]["artifact"] or {})
+    assert role_meta["custom_metadata"]["training"][weighted_key] is True
+    # Modern training-only checkpoint resumes cleanly with no inference artifact.
+    modern_role = Trainer(role_obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(role_dir)))
+    modern_role.place()
+    assert modern_role.objective.training_record()[weighted_key] is True
+
+    # Row 18947: markerless training-only checkpoints from verified clean published revisions resolve
+    # directly (weighted `c6edd9628db3` -> True, pre-weighting `155e95badca4` -> False).
+    clean_weighted = _clone_and_place(
+        role_dir, tmp_path / "train_only_clean_weighted", role_obj, mesh,
+        lambda custom: (
+            custom["training"].pop(weighted_key),
+            custom.__setitem__("environment", {
+                "revision": "c6edd9628db3deb8659f9e37f4a1a22e3b662c0c", "clean": True})))
+    assert clean_weighted.objective.training_record()[weighted_key] is True
+
+    clean_unweighted = _clone_and_place(
+        role_dir, tmp_path / "train_only_clean_unweighted", role_obj, mesh,
+        lambda custom: (
+            custom["training"].pop(weighted_key),
+            custom.__setitem__("environment", {
+                "revision": "155e95badca45e8922a2e47de73a6941f62341ba", "clean": True})))
+    assert clean_unweighted.objective.training_record()[weighted_key] is False
+
+    # Dirty, unknown, or unversioned markerless checkpoints still refuse until explicitly bound.
+    dirty_dir = tmp_path / "train_only_markerless_dirty"
+    dirty_trainer = _clone_and_place(
+        role_dir, dirty_dir, role_obj, mesh,
+        lambda custom: (custom["training"].pop(weighted_key),
+                        custom.__setitem__("environment", {
+                            "revision": "c6edd9628db3deb8659f9e37f4a1a22e3b662c0c", "clean": False})),
+        place=False)
+    with pytest.raises(ValueError):
+        dirty_trainer.place()
+    bind_adaptation_weighted(str(dirty_dir), 1, weighted=True)
+    bound_true = Trainer(role_obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(dirty_dir)))
+    bound_true.place()
+    assert bound_true.objective.training_record()[weighted_key] is True
+
     ambig_dir = tmp_path / "ambiguous_undrawn"
-    shutil.copytree(base_dir, ambig_dir)
-    ambig_meta = json.loads((ambig_dir / "1" / "_CHECKPOINT_METADATA").read_text())
-    ambig_meta["custom_metadata"]["training"].pop(ADAPTATION_WEIGHTED)
-    ambig_meta["custom_metadata"]["artifact"] = None
-    (ambig_dir / "1" / "_CHECKPOINT_METADATA").write_text(json.dumps(ambig_meta))
-    ambig_trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(ambig_dir)))
+    ambig_trainer = _clone_and_place(
+        base_dir, ambig_dir, obj, mesh,
+        lambda custom: (custom["training"].pop(weighted_key),
+                        custom.__setitem__("artifact", None),
+                        custom.__setitem__("environment", {"revision": "unversioned"})),
+        place=False)
     with pytest.raises(ValueError):
         ambig_trainer.place()
+    bind_adaptation_weighted(str(ambig_dir), 1, weighted=False)
+    migrated_trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(ambig_dir)))
+    migrated_trainer.place()
+    assert migrated_trainer.objective.training_record()[weighted_key] is False
 
-    marked_undrawn_dir = tmp_path / "marked_undrawn"
-    shutil.copytree(base_dir, marked_undrawn_dir)
-    marked_meta = json.loads((marked_undrawn_dir / "1" / "_CHECKPOINT_METADATA").read_text())
-    marked_meta["custom_metadata"]["artifact"] = None
-    (marked_undrawn_dir / "1" / "_CHECKPOINT_METADATA").write_text(json.dumps(marked_meta))
-    marked_trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh,
-                             checkpoints=Checkpoints(str(marked_undrawn_dir)))
-    marked_trainer.place()
-    assert marked_trainer.objective.training_record()[ADAPTATION_WEIGHTED] is True
+    marked_trainer = _clone_and_place(
+        base_dir, tmp_path / "marked_undrawn", obj, mesh,
+        lambda custom: custom.__setitem__("artifact", None))
+    assert marked_trainer.objective.training_record()[weighted_key] is True
+    _check_local_and_coexisting_generation_bindings(tmp_path, role_dir, role_obj, role_sample, mesh,
+                                                    weighted_key)
+
+
+def _check_local_and_coexisting_generation_bindings(
+    tmp_path, role_dir, role_obj, role_sample, mesh, weighted_key: str,
+) -> None:
+    """Row 18849: attest legacy headers without `save` by `commit_timestamp_nsecs` (never descriptive
+    metadata), and preserve coexisting durable/local `(step, generation)` bindings across local tier loss."""
+    import json
+    import shutil
+
+    from dew.checkpoints import Checkpoints
+    from dew.checkpoints._step_records import bind_adaptation_weighted
+    from dew.training import Trainer
+
+    pers_dir, local_dir = tmp_path / "local_pers", tmp_path / "local_tier"
+    shutil.copytree(role_dir, pers_dir)
+    writer_ckpts = Checkpoints(str(pers_dir), local_directory=str(local_dir), local_every=1)
+    Trainer(role_obj, optax.sgd(1e-3), mesh=mesh, checkpoints=writer_ckpts).fit(
+        role_sample, steps=2, checkpoint_every=10)
+    writer_ckpts.wait()
+    local_step = local_dir / "process0" / "2"
+    meta_path = local_step / "_CHECKPOINT_METADATA"
+    local_meta = json.loads(meta_path.read_text())
+    local_meta["custom_metadata"]["training"].pop(weighted_key)
+    local_meta["custom_metadata"].pop("save", None)
+    meta_path.write_text(json.dumps(local_meta))
+    tiered = Checkpoints(str(pers_dir), local_directory=str(local_dir), local_every=1)
+    assert tiered.latest == 2
+    with pytest.raises(ValueError):
+        Trainer(role_obj, optax.sgd(1e-3), mesh=mesh, checkpoints=tiered).place()
+    tiered.bind_adaptation_weighted(2, weighted=True)
+    resumed_local = Trainer(role_obj, optax.sgd(1e-3), mesh=mesh, checkpoints=tiered)
+    resumed_local.place()
+    assert resumed_local.objective.training_record()[weighted_key] is True
+    # Mutating only `commit_timestamp_nsecs` with identical descriptive metadata invalidates the binding.
+    local_meta["commit_timestamp_nsecs"] = int(local_meta["commit_timestamp_nsecs"]) + 1
+    meta_path.write_text(json.dumps(local_meta))
+    with pytest.raises(ValueError):
+        Trainer(role_obj, optax.sgd(1e-3), mesh=mesh,
+                checkpoints=Checkpoints(str(pers_dir), local_directory=str(local_dir),
+                                        local_every=1)).place()
+
+    # Coexisting durable and local markerless checkpoints at step 2 with distinct save IDs: binding local
+    # must NOT erase durable's binding when the local tier is subsequently lost.
+    co_pers, co_local = tmp_path / "co_pers", tmp_path / "co_local"
+    co_ckpts = Checkpoints(str(co_pers), local_directory=str(co_local), local_every=1)
+    Trainer(role_obj, optax.sgd(1e-3), mesh=mesh, checkpoints=co_ckpts).fit(
+        role_sample, steps=2, checkpoint_every=2)
+    co_ckpts.wait()
+    for path, save_id in ((co_pers / "2", "durable-gen-2"), (co_local / "process0" / "2", "local-gen-2")):
+        mp = path / "_CHECKPOINT_METADATA"
+        meta = json.loads(mp.read_text())
+        meta["custom_metadata"]["save"] = save_id
+        meta["custom_metadata"]["training"].pop(weighted_key, None)
+        mp.write_text(json.dumps(meta))
+    bind_adaptation_weighted(str(co_pers), 2, weighted=True)
+    co_tiered = Checkpoints(str(co_pers), local_directory=str(co_local), local_every=1)
+    co_tiered.bind_adaptation_weighted(2, weighted=False)
+    tr_loc = Trainer(role_obj, optax.sgd(1e-3), mesh=mesh, checkpoints=co_tiered)
+    tr_loc.place()
+    assert tr_loc.objective.training_record()[weighted_key] is False
+    shutil.rmtree(co_local)
+    tr_dur = Trainer(role_obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(co_pers)))
+    tr_dur.place()
+    assert tr_dur.objective.training_record()[weighted_key] is True
+    _check_multiproc_local_adaptation_provenance(tmp_path, pers_dir, local_dir, local_meta, weighted_key)
+
+
+def _check_multiproc_local_adaptation_provenance(tmp_path, pers_dir, local_dir, base_meta,
+                                                 weighted_key: str) -> None:
+    """Row 18849: markerless local checkpoints lacking save IDs agree on one canonical pool-wide holder
+    timestamp across all ranks — both when all replicas survive (distinct per-rank Orbax timestamps)
+    and when recovering from surviving holders after rank 0 loses its copy."""
+    import json
+    import shutil
+    from types import SimpleNamespace
+
+    from dew.checkpoints import Checkpoints, _step_records as sr
+
+    mp_pers, mp_local = tmp_path / "mp_pers", tmp_path / "mp_local"
+    shutil.copytree(pers_dir, mp_pers)
+    r0_ns = int(base_meta["commit_timestamp_nsecs"])
+    timestamps = {0: r0_ns, 1: r0_ns + 777, 2: r0_ns + 999}
+    for rank, ts in timestamps.items():
+        dst = mp_local / f"process{rank}" / "2"
+        shutil.copytree(local_dir / "process0" / "2", dst)
+        meta_file = dst / "_CHECKPOINT_METADATA"
+        meta = json.loads(meta_file.read_text())
+        meta["commit_timestamp_nsecs"] = ts
+        meta_file.write_text(json.dumps(meta))
+
+    # Case 1: all replicas present (`pool_size=3`, distinct per-rank Orbax commit timestamps).
+    # Bind once at migration time: every verified holder timestamp is bound (row 19020).
+    ckpts_all = Checkpoints(str(mp_pers), local_directory=str(mp_local), local_every=1)
+    all_ts = [timestamps[0], timestamps[1], timestamps[2]]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sr, "pool_size", lambda: 3)
+        mp.setattr(jax, "process_index", lambda: 0)
+        mp.setattr(Checkpoints, "_local_latest", lambda self, pinned=None: 2)
+        mp.setattr(sr, "from_every_process", lambda val: all_ts if val == r0_ns else [val, val, val])
+        ckpts_all.bind_adaptation_weighted(2, weighted=True)
+    for rank in (0, 1, 2):
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sr, "pool_size", lambda: 3)
+            mp.setattr(jax, "process_index", lambda r=rank: r)
+            mp.setattr(Checkpoints, "_local_latest", lambda self, pinned=None: 2)
+            mp.setattr(sr, "from_every_process",
+                       lambda val: [r0_ns, None, None] if val in (r0_ns, None) else [val, val, val])
+            mp.setattr(sr, "agreed", lambda _what, fn: fn())
+            mp.setattr(sr, "agreed_same", lambda _what, fn: fn())
+            ckpts_rk = Checkpoints(str(mp_pers), local_directory=str(mp_local), local_every=1)
+            assert sr.selected_generation(ckpts_rk, 2)[1] == r0_ns
+            assert ckpts_rk.training(2)[weighted_key] is True
+            with sr.selecting(ckpts_rk):
+                assert sr.selected_generation(ckpts_rk, 2)[1] == r0_ns
+                assert ckpts_rk.training(2)[weighted_key] is True
+
+    # Case 2 (row 19020): delete rank 0's local copy WITHOUT rebinding; surviving ranks `{1, 2}`
+    # recover via rank 1's timestamp (`+777`), which was bound alongside rank 0 at migration time.
+    shutil.rmtree(mp_local / "process0")
+    r1_meta = json.loads((mp_local / "process1" / "2" / "_CHECKPOINT_METADATA").read_text())
+    r1_custom = r1_meta["custom_metadata"]
+    r1_ns = timestamps[1]
+
+    def fake_from_holder(self, holders, read):
+        assert min(holders) == 1
+        if jax.process_index() == 1:
+            return read()
+        if read.__name__ == "held":
+            return {"custom": r1_custom, "commit": r1_ns}
+        return r1_ns
+
+    for rank in (0, 1, 2):
+        rec = SimpleNamespace(step=2, holders=frozenset({1, 2}), lost=(rank == 0))
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sr, "pool_size", lambda: 3)
+            mp.setattr(jax, "process_index", lambda r=rank: r)
+            mp.setattr(Checkpoints, "_local_latest", lambda self, pinned=None: 2)
+            mp.setattr(Checkpoints, "_recovering", lambda self, s, _r=rec: _r if s == 2 else None)
+            mp.setattr(Checkpoints, "_from_holder", fake_from_holder)
+            mp.setattr(Checkpoints, "_step_metadata",
+                       lambda self, s, local=False: SimpleNamespace(custom_metadata=r1_custom))
+            mp.setattr(sr, "agreed", lambda _what, fn: fn())
+            mp.setattr(sr, "agreed_same", lambda _what, fn: fn())
+            mp.setattr(sr, "from_every_process", lambda val: [None, None, None])
+            ck = Checkpoints(str(mp_pers), local_directory=str(mp_local), local_every=1)
+            assert sr.selected_generation(ck, 2)[1] == r1_ns
+            assert ck.training(2)[weighted_key] is True
+            with sr.selecting(ck):
+                assert sr.selected_generation(ck, 2)[1] == r1_ns
+                assert ck.training(2)[weighted_key] is True
+
+    # Case 3: an unbound replacement local generation (`+55555`) is still refused.
+    fresh_ns = r0_ns + 55555
+    fresh_meta = mp_local / "process1" / "2" / "_CHECKPOINT_METADATA"
+    meta_obj = json.loads(fresh_meta.read_text())
+    meta_obj["commit_timestamp_nsecs"] = fresh_ns
+    fresh_meta.write_text(json.dumps(meta_obj))
+    rec_fresh = SimpleNamespace(step=2, holders=frozenset({1, 2}), lost=False)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sr, "pool_size", lambda: 3)
+        mp.setattr(jax, "process_index", lambda: 1)
+        mp.setattr(Checkpoints, "_local_latest", lambda self, pinned=None: 2)
+        mp.setattr(Checkpoints, "_recovering", lambda self, s: rec_fresh if s == 2 else None)
+        mp.setattr(Checkpoints, "_from_holder",
+                   lambda self, holders, read: read() if jax.process_index() == 1 else fresh_ns)
+        mp.setattr(Checkpoints, "_step_metadata",
+                   lambda self, s, local=False: SimpleNamespace(custom_metadata=r1_custom))
+        mp.setattr(sr, "agreed", lambda _what, fn: fn())
+        mp.setattr(sr, "agreed_same", lambda _what, fn: fn())
+        mp.setattr(sr, "from_every_process", lambda val: [None, fresh_ns, timestamps[2]])
+        ck_fresh = Checkpoints(str(mp_pers), local_directory=str(mp_local), local_every=1)
+        assert sr.selected_generation(ck_fresh, 2)[1] == fresh_ns
+        assert sr.bound_adaptation_weighted(
+            str(mp_pers), 2, sr.adaptation_generation_id(r1_custom, fresh_ns)) is None
+        assert weighted_key not in ck_fresh.training(2)
 
 
 def _qwix(pattern: str, calibration: str = "absmax", bwd_qtype: str | None = None, **options

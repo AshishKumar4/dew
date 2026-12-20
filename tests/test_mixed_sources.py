@@ -771,6 +771,137 @@ def _check_width576_sparse_fallback_avoided(training_step, forward, specs, n: in
                and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
                for call in raw576), raw576
     assert bins576 and not any(spills or frame for _, _, spills, frame in bins576), bins576
+    _check_sparse_reverse_single_pass(rows)
+
+
+def _check_sparse_reverse_single_pass(rows: int) -> None:
+    """Row 18799: 6-source, width-2560, 64-knot sparse packed `ResidualReads` reverse emits its tile outputs
+    during the single reduction walk (one `TableMix.fold` in forward and one in reverse, never two in
+    reverse), compiles unspilled on `sm103` with BF16 `dew_tgmm` dB, and matches float64 gradients."""
+    from dew.nn import attention_residuals
+    from dew.nn.kernels.templates import rows as row_templates
+
+    tokens, n, width, rank = 4096, 6, 2560, 8
+    specs_6 = (
+        tuple(jax.ShapeDtypeStruct((1, tokens, width), jnp.bfloat16) for _ in range(n + 1)),
+        jax.ShapeDtypeStruct((1, tokens, rows), jnp.float32),
+        jax.ShapeDtypeStruct((rows, width), jnp.float32),
+        jax.ShapeDtypeStruct((n,), jnp.float32),
+        jax.ShapeDtypeStruct((rows, n, width), jnp.float32),
+        jax.ShapeDtypeStruct((rows, width), jnp.float32),
+        jax.ShapeDtypeStruct((n, width), jnp.float32),
+        jax.ShapeDtypeStruct((rows, width, rank), jnp.bfloat16),
+        jax.ShapeDtypeStruct((rows, rank, width), jnp.bfloat16),
+    )
+
+    def sparse_step(leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b):
+        def loss(leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b):
+            values = (*leaves[:-2], mixed_sources.Partial(leaves[-2], leaves[-1]))
+            tables = attention_residuals.ReadTables(
+                queries=queries, bias=bias, identities=identities, keys=keys,
+                adapter_a=adapter_a, adapter_b=adapter_b)
+            out = attention_residuals.anchored_departure(
+                values, starts, at, tables, norm_eps=1e-6, scaled=True, state=leaves[-2], active_rows=2)
+            return jnp.sum(out.astype(jnp.float32)), out
+
+        return jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5, 6, 7, 8), has_aux=True)(
+            leaves, at, queries, starts, bias, identities, keys, adapter_a, adapter_b)
+
+    rev_fold_calls = 0
+    in_rev_walk = False
+    real_fold = row_templates.TableMix.fold
+    real_row_walk = row_templates.row_walk
+
+    def counting_row_walk(*args, **kwargs):
+        nonlocal in_rev_walk
+        is_rev = kwargs.get("name") == "mixed_anchored_shift_reverse"
+        prev, in_rev_walk = in_rev_walk, in_rev_walk or is_rev
+        try:
+            return real_row_walk(*args, **kwargs)
+        finally:
+            in_rev_walk = prev
+
+    def counting_fold(self, initial, body):
+        nonlocal rev_fold_calls
+        if in_rev_walk:
+            rev_fold_calls += 1
+        return real_fold(self, initial, body)
+
+    with (jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope(),
+          pytest.MonkeyPatch.context() as mp):
+        mp.setattr(row_templates, "row_walk", counting_row_walk)
+        mp.setattr(row_templates.TableMix, "fold", counting_fold)
+        jax.make_jaxpr(sparse_step)(*specs_6)
+    assert rev_fold_calls == 1, (
+        f"expected 1 single-pass reverse TableMix.fold in mixed_anchored_shift_reverse, got {rev_fold_calls}")
+    with jax.default_matmul_precision("default"), generation.assumed("sm103"), refusals.scope():
+        low = lowered_for(sparse_step, specs_6, "sm103")
+        raw = kernel_calls(low, unrun=True)
+        exe = low.compile()
+        assert not refusals.misses()
+        bins = [(b.kernel.split("__")[0], b.registers, b.spills, b.frame) for b in assembled.binaries(exe)]
+    names = {call.name.split("__")[0] for call in raw}
+    assert {"mixed_anchored_shift", "mixed_anchored_shift_reverse", "dew_gmm", "dew_tgmm"} <= names, names
+    assert any(call.name.split("__")[0] == "dew_tgmm"
+               and any(op[0][-1] == width for op in call.signature[1])
+               and call.signature[0][1][1] == "bf16" and call.signature[0][2][1] == "bf16"
+               for call in raw), raw
+    assert bins and not any(spills or frame for _, _, spills, frame in bins), bins
+    # Row 18799: fused single-pass sparse reverse budgets simultaneous reduction sums + emitted outputs
+    # (`_row_walk_vectors(..., fused_outputs=True)`) and skips unused SMEM staging.
+    from dew.nn.kernels import adapted_read
+
+    _, rev_walk = adapted_read._sparse_walk_specs(
+        7, 6, (jnp.bfloat16,) * 7, jnp.bfloat16, extra_state=False)
+    with generation.assumed("sm103"):
+        disjoint_v = row_templates._row_walk_vectors(rev_walk, fused_outputs=False)
+        fused_v = row_templates._row_walk_vectors(rev_walk, fused_outputs=True)
+        fused_plan = row_templates._row_plan(width, rev_walk, kept=6, mosaic=True, fused_outputs=True)
+    assert fused_v > disjoint_v and fused_plan is not None and fused_plan.vectors == fused_v, (
+        fused_v, disjoint_v, fused_plan)
+    assert fused_plan.staged == 0, fused_plan
+    _check_sparse_reverse_parity(n)
+
+
+def _check_sparse_reverse_parity(n: int) -> None:
+    """Composed multi-tile gradient parity (`width=256`, `n` sources with `Partial`, `interpret=True`)."""
+    from dew.nn import attention_residuals
+    from dew.nn.kernels import generation
+    from dew.nn.pass_rules import knot_weights
+
+    rng = np.random.default_rng(18799)
+    small_w, small_r, small_t = 256, 8, 12
+    leaves_np = tuple(rng.normal(size=(1, small_t, small_w)).astype(np.float32) * 0.2 for _ in range(n + 1))
+    at_np = np.asarray(knot_weights(rng.uniform(0.0, 1.0, size=(1, small_t)).astype(np.float32), small_r),
+                       dtype=np.float32)
+    starts_np = rng.uniform(0.5, 1.5, size=(n,)).astype(np.float32)
+    q_np = rng.normal(size=(small_r, small_w)).astype(np.float32) * 0.2
+    bias_np = rng.normal(size=(small_r, n, small_w)).astype(np.float32) * 0.2
+    a_np = rng.normal(size=(small_r, small_w, 4)).astype(np.float32) * 0.1
+    b_np = rng.normal(size=(small_r, 4, small_w)).astype(np.float32) * 0.1
+
+    def composed(leaves, at, queries, starts, bias, a_mat, b_mat):
+        values = (*leaves[:-2], mixed_sources.Partial(leaves[-2], leaves[-1]))
+        tables = attention_residuals.ReadTables(queries=queries, bias=bias, adapter_a=a_mat, adapter_b=b_mat)
+        out = attention_residuals.anchored_departure(
+            values, starts, at, tables, norm_eps=1e-6, scaled=True, state=leaves[-2], active_rows=2)
+        return jnp.sum(jnp.sin(out.astype(jnp.float32)))
+
+    with generation.assumed("sm103", interpreted=True):
+        got_v, got_g = jax.value_and_grad(composed, argnums=(0, 1, 2, 3, 4, 5, 6))(
+            tuple(map(jnp.asarray, leaves_np)), jnp.asarray(at_np), jnp.asarray(q_np),
+            jnp.asarray(starts_np), jnp.asarray(bias_np), jnp.asarray(a_np), jnp.asarray(b_np))
+    with jax.enable_x64(new_val=True):
+        f64 = functools.partial(np.asarray, dtype=np.float64)
+        ref_v, ref_g = jax.value_and_grad(composed, argnums=(0, 1, 2, 3, 4, 5, 6))(
+            tuple(map(f64, leaves_np)), f64(at_np), f64(q_np), f64(starts_np), f64(bias_np), f64(a_np),
+            f64(b_np))
+    assert_rows_near(np.asarray([[got_v]], np.float64), np.asarray([[ref_v]], np.float64),
+                     "single-pass 6-source sparse adapted value", scaled=1e-4)
+    for got, ref in zip(jax.tree.leaves(got_g), jax.tree.leaves(ref_g), strict=True):
+        g, r = np.asarray(got, np.float64), np.asarray(ref)
+        assert_rows_near(g.reshape(-1, g.shape[-1]), r.reshape(-1, r.shape[-1]),
+                         "single-pass 6-source sparse adapted reverse", scaled=1e-4)
 
 
 def test_a_packed_anchored_departure_on_an_explicit_sequence_mesh_and_adapted_walk_hold_truth():

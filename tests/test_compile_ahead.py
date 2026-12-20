@@ -25,6 +25,7 @@ from model_support import TINY_DECODER, attending, memory_limited_to
 from token_support import token_rows
 
 from dew._records import listed, record
+from dew.data.pipeline import DeviceStep
 from dew.nn.kernels.generation import chosen as attended
 from dew.nn.sharding import Link
 from dew.objectives.lm import LMObjective
@@ -209,9 +210,10 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     real_pretrace_admits = AheadOfTime.pretrace_admits
     gpu_trace_calls = 0
 
-    def spy_pretrace_admits(self, key, *, devices, has_sampled):
+    def spy_pretrace_admits(self, key, *, devices, has_sampled, has_prepare=False):
         seen_keys.append(key)
-        return real_pretrace_admits(self, key, devices=devices, has_sampled=has_sampled)
+        return real_pretrace_admits(self, key, devices=devices, has_sampled=has_sampled,
+                                    has_prepare=has_prepare)
 
     def stop_at_load(self, devices):
         raise _ReachedLoad(tuple(devices))
@@ -631,6 +633,257 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
         assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is False
         with pytest.raises(ValueError):
             tpu_ahead.loaded()
+    _check_split_prepare_ahead_and_host_abstract(cpu_target)
+
+
+class _NoopDeviceStep(DeviceStep):
+    """Module-scope `DeviceStep` so `Stepping.step_key` stays keyable for pre-trace AOT admission."""
+
+    def __call__(self, batch):
+        return {**batch, "text": batch["text"]}
+
+
+def _check_split_prepare_ahead_and_host_abstract(cpu_target) -> None:
+    """Rows 18939, 18941, 18949, 18951: verify (1) `split=2` + `DeviceStep` packages, validates, lowers
+    (`lowered_for`), and pre-trace-restores `prepare` via `AheadOfTime.load_pretraced` and dispatches
+    cleanly with 6-arg step + `prepare`; (2) abstract `_host_run` leaves `window_size` abstract."""
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced, compiler as compiler_mod
+    from dew.training._candidates import lowered_for
+    from dew.training.ahead import AheadOfTime, BuildTarget, Executable, _companion_ahead, pretrace_key_for
+
+    def _model():
+        return models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2)
+
+    one_mesh = MeshSpec().build(jax.devices()[:1])
+    toks = {"text": np.ones((4, 8), np.int32)}
+    tr = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=2,
+                 advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    tr.phase_passes.read(((_NoopDeviceStep(),),))
+    st, _, _ = tr.place()
+    with tr._compiler.recording_pretrace():
+        planned = tr._compiled_plan(st, toks, None)
+    assert planned.prepare is not None and tr._compiler._last_pretrace is not None
+    info = tr._compiler._last_pretrace
+    devs = list(one_mesh.devices.flat)
+    links = tr._compiler.links(one_mesh)
+    key = pretrace_key_for(
+        info.digest, target=cpu_target, devices=devs, mesh_shape=one_mesh.shape, links=links,
+        gathered=info.gathered, inspection=info.inspection, sampled_passes=info.sampled_passes,
+        staging_sites=info.staging_sites, split=planned.split, rung=info.rung, examples=info.examples)
+    prep_ahead = _companion_ahead(planned.prepare, planned.options, "a prepare companion")
+    assert prep_ahead is not None
+    ahead_split = AheadOfTime(
+        cpu_target.generation, len(devs), dict(one_mesh.shape), "synthetic-split",
+        Executable.of(planned.executable), flops=tr.step_flops, argument_bytes=0, output_bytes=0,
+        alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(links), target=cpu_target, plan=tr.plan,
+        built=BuildTarget.of(devs), prepare=prep_ahead, pretrace_key=key, copies=())
+    assert ahead_split.pretrace_admits(key, devices=devs, has_sampled=False, has_prepare=True)
+    assert not ahead_split.pretrace_admits(key, devices=devs, has_sampled=False, has_prepare=False)
+    assert not dataclasses.replace(ahead_split, prepare=None).pretrace_admits(
+        key, devices=devs, has_sampled=False, has_prepare=True)
+
+    # Row 18939 + 18941: pre-trace load delegates to `AheadOfTime.load_pretraced`, restores `prepare`,
+    # and runs the 6-arg split step without tracing `candidate_for`.
+    load_pretraced_calls = 0
+
+    def spy_lp(self, *, devices, has_sampled, has_prepare=False, load_exe=None):
+        nonlocal load_pretraced_calls
+        load_pretraced_calls += 1
+        return planned.executable, None, planned.prepare.executable
+
+    runner = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0), split=2,
+                     advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead_split))
+    runner.phase_passes.read(((_NoopDeviceStep(),),))
+    st2, _, _ = runner.place()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(AheadOfTime, "load_pretraced", spy_lp)
+        mp.setattr(AheadOfTime, "derived_for", lambda self, _d: self.target)
+        mp.setattr(compiler_mod, "candidate_for", lambda *a, **kw: (_ for _ in ()).throw(AssertionError()))
+        step_fn = runner.compile(st2, toks)
+    assert load_pretraced_calls == 1
+    assert runner._compiled is not None and runner._compiled.prepare_executable is not None
+    st2_after, *_ = step_fn(st2, toks)
+    assert int(st2_after.step) == 1
+
+    # Row 18949: `lowered_for` includes named `prepare` lowering beside `step`, and `_step_programs` prices
+    # `prepare` with the full resident state external and `built=0`.
+    progs, _ = lowered_for(tr._stepping(), tr.objective, st, toks, "sm100", narrow=True)
+    assert [name for name, _ in progs] == ["step", "prepare"]
+    from dew.distributed.placement import placed_bytes
+    from dew.training.ahead import _step_programs
+
+    assert planned.prepare is not None
+    by_exe = {exe: (held, built) for exe, held, built in _step_programs(planned, {}, st)}
+    prep_held, prep_built = by_exe[planned.prepare.executable]
+    assert prep_built == 0
+    assert prep_held == placed_bytes(st, memory="device") + planned.candidate.held, (prep_held, prep_built)
+    _check_compile_only_prepare_state_residency(_model, one_mesh, toks, st, planned, ahead_split)
+
+    # Row 18951: abstract `_host_run` keeps `window_size` as `ShapeDtypeStruct` (no concrete `device_put`).
+    host_tr = Trainer(LMObjective(_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
+                      accumulation=2,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, host=("variables",))))
+    abs_st = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), st)
+    abs_batch = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), toks)
+    _, held_abs, _ = host_tr._compiler._host_run(
+        host_tr._stepping(), abs_st, abs_batch, one_mesh, lambda x, _s: x)
+    assert isinstance(held_abs.window_size, jax.ShapeDtypeStruct)
+
+
+def _check_compile_only_prepare_state_residency(make_model, one_mesh, toks, st, planned, ahead_split) -> None:
+    """Row 18939: compile-only `FitSearch.fitting` and `Planned.fits` charge persistent `state_resident`
+    against batch-only `prepare` without double-charging attached devices that already hold the state."""
+    from dew._devices import STATED_GPUS, StatedGpu
+    from dew.distributed.placement import placed_bytes
+    from dew.telemetry.instrumentation import CompiledMemory
+    from dew.training import Layout, Trainer, TrainerAdvanced, memory as memory_mod
+    from dew.training.planning import PlanRefused
+
+    state_bytes = placed_bytes(st, memory="device")
+    assert planned.candidate.state_resident == state_bytes and state_bytes > 0
+    kib = 1 << 10
+    prep_temp = 2 * state_bytes
+    limit = 2 * state_bytes + planned.candidate.held + state_bytes // 2
+    # `prepare` alone (`2 * state_bytes + held`) fits `limit` if `state_resident` is omitted, but overflows
+    # once `state_resident` is charged; `step` itself fits `limit` easily so only `prepare` decides refusal.
+    step_mem = CompiledMemory(argument=state_bytes + 4 * kib, output=4 * kib, alias=4 * kib, temp=4 * kib,
+                              generated_code=0)
+    prep_mem = CompiledMemory(argument=4 * kib, output=4 * kib, alias=0, temp=prep_temp, generated_code=0)
+    prep_need = prep_temp + planned.candidate.held
+    assert prep_need + 8 * kib < limit < state_bytes + prep_need
+
+    def synth_mem(exe):
+        in_leaves = len(jax.tree.leaves(exe.in_avals))
+        return prep_mem if in_leaves <= 2 else step_mem
+
+    one_dev = next(iter(one_mesh.devices.flat))
+    co_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
+                    split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1)))
+    co_tr.phase_passes.read(((_NoopDeviceStep(),),))
+    abs_st = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=a.sharding), st)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(STATED_GPUS, one_dev, StatedGpu(memory=limit, share=1.0))
+        mp.setattr(memory_mod, "compiled_memory", synth_mem)
+        with pytest.raises(PlanRefused):
+            co_tr._compiled_plan(abs_st, toks, None)
+        assert not planned.fits(one_mesh, planned.candidate.held, placed=True).fit
+
+    # On an attached device already holding `state_bytes`, `Planned.fits` must NOT double-charge
+    # `state_bytes` for `prepare`, AND must charge ALL `split` prepared outputs (`prepared_live +
+    # prepared_arg`) against `step` since no prepared microbatch exists in live memory yet (row 19021).
+    prep_arg = planned.candidate.prepared_arg
+    assert prep_arg > 0 and planned.candidate.prepared_live == prep_arg
+    attached_limit = state_bytes + prep_temp + planned.candidate.held + 16 * kib
+    attached_pool = {
+        "bytes_limit": attached_limit,
+        "bytes_in_use": state_bytes,
+        "pool_bytes": attached_limit,
+        "largest_free_block_bytes": attached_limit - state_bytes,
+    }
+    assert attached_limit < 2 * state_bytes + prep_temp + planned.candidate.held
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(memory_mod, "compiled_memory", synth_mem)
+        mp.setattr(memory_mod, "device_memory", lambda _dev, _res=0: dict(attached_pool))
+        assert planned.fits(one_mesh, planned.candidate.held, placed=True).fit
+
+    # Tight attached pool that holds 1 prepared microbatch (`prepared_live`) but NOT 2 (`prepared_live +
+    # prepared_arg`): attached `Planned.fits` must refuse, and adding `prep_arg` room must admit (19021).
+    # Keep `tight_step_temp >= 2 * held` so `largest_free_block_bytes >= 2 * beside` under BFC splitting.
+    tight_step_temp = 2 * planned.candidate.held
+    step_tight_mem = CompiledMemory(argument=state_bytes + prep_arg, output=0, alias=0,
+                                    temp=tight_step_temp, generated_code=128)
+    prep_small_mem = CompiledMemory(argument=4 * kib, output=2 * prep_arg, alias=0,
+                                    temp=4 * kib, generated_code=256)
+    base_need = state_bytes + planned.candidate.held + tight_step_temp
+    short_limit = base_need + prep_arg + prep_arg // 2
+    ok_limit = base_need + 2 * prep_arg + kib
+
+    def synth_tight(exe):
+        return prep_small_mem if len(jax.tree.leaves(exe.in_avals)) <= 2 else step_tight_mem
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(memory_mod, "compiled_memory", synth_tight)
+        mp.setattr(memory_mod, "device_memory", lambda _dev, _res=0: {
+            "bytes_limit": short_limit, "bytes_in_use": state_bytes,
+            "pool_bytes": short_limit, "largest_free_block_bytes": short_limit - state_bytes,
+        })
+        assert not planned.fits(one_mesh, planned.candidate.held, placed=True).fit
+        mp.setattr(memory_mod, "device_memory", lambda _dev, _res=0: {
+            "bytes_limit": ok_limit, "bytes_in_use": state_bytes,
+            "pool_bytes": ok_limit, "largest_free_block_bytes": ok_limit - state_bytes,
+        })
+        assert planned.fits(one_mesh, planned.candidate.held, placed=True).fit
+
+    # Row 19023: `FitRun.hold_step` charges `prepare`'s generated code alongside `step` via `inventory()`.
+    from dew.training._fit import FitRun
+    from dew.training.memory import CodeBounded, code_bytes
+    from dew.training.startup import Startup
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(memory_mod, "compiled_memory", synth_tight)
+        expected_code = code_bytes(*(exe for _, exe in planned.inventory()))
+        without_prepare = code_bytes(*(exe for role, exe in planned.inventory() if role != "prepare"))
+        assert expected_code == without_prepare + 128
+        run = FitRun(0.0, Startup(), compiled=CodeBounded(1024))
+        run.hold_step("sig", (lambda *_: None, None), planned.executable, planned, "prog")
+        assert run.compiled.bytes == expected_code, (run.compiled.bytes, expected_code)
+
+    # Row 19024: `pretrace_admit` agrees on the `prepare` companion identity just like `_try_pretrace_ahead`.
+    from dew.training import compiler as compiler_mod
+
+    adm_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
+                     split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead_split))
+    adm_tr.phase_passes.read(((_NoopDeviceStep(),),))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(compiler_mod, "from_every_process", lambda vote: [
+            vote, {"id": {**vote["id"], "prepare": "prog-prep-other"}, "ready": True}])
+        assert adm_tr._compiler.pretrace_admit(adm_tr._stepping(), abs_st, toks, st.variables) is None
+        assert adm_tr._compiler.ahead is None
+
+    # Rows 19022 & 19026: `update_seconds` and `streaming.priced` include `prepare` once per logical step,
+    # and `streaming.streamed` passes `split` to `HostExecution` and admits the `prepare` executable.
+    from dew.nn.kernels import generation
+    from dew.telemetry.instrumentation import StepFlops
+    from dew.training import planning as planning_mod, streaming as streaming_mod
+
+    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    prep_lowered = planned.prepare.lowered
+    assert planned.candidate.program is not None and prep_lowered is not None
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(planning_mod, "roofline",
+                   lambda lowered, _t, _s: 0.25 if lowered is prep_lowered else 1.0)
+        cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered)
+        assert planning_mod.update_seconds(cand_with_prep, 2, h100) == pytest.approx(2.25)
+        mp.setattr(streaming_mod, "step_flops",
+                   lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
+                   else StepFlops(100.0, 100.0))
+        with generation.assumed(h100):
+            with_prep = streaming_mod.priced(planned, jnp.bfloat16)
+            no_prep = streaming_mod.priced(dataclasses.replace(planned, prepare=None), jnp.bfloat16)
+        assert with_prep.compute is not None and no_prep.compute is not None
+        assert with_prep.compute > no_prep.compute
+
+    gpu_mesh = MeshSpec().build(list(generation.compile_only_gpus("sm90", 1, 80 * 2**30)))
+    stream_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=gpu_mesh, key=jax.random.key(0),
+                        split=2, advanced=TrainerAdvanced(layout=Layout(host=streaming_mod.STREAMED)))
+    stream_start = stream_tr._started("never")
+    from dew.distributed.batches import placed_abstract
+
+    abs_gpu_batch = placed_abstract(gpu_mesh, {"text": np.zeros((2, 8), np.int32)})
+    prep_compiled = 0
+    real_compiled_prepare = streaming_mod.HostExecution.compiled_prepare
+
+    def spy_compiled_prepare(self, batch_arg):
+        nonlocal prep_compiled
+        prep_compiled += 1
+        assert self.split == 2 and self._pre_transformed
+        return real_compiled_prepare(self, batch_arg)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(streaming_mod.HostExecution, "compiled_prepare", spy_compiled_prepare)
+        fits_s, _, price_s = streaming_mod.streamed(
+            stream_tr, stream_start, abs_gpu_batch, jnp.bfloat16, (_NoopDeviceStep(),), 0.0)
+    assert fits_s and prep_compiled == 1 and price_s is not None
 
 
 def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> None:

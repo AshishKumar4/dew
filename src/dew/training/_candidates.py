@@ -29,8 +29,16 @@ from dew.batch import CLOSES_WINDOW, Batch, loop_passes_given
 from dew.data.dataset import Stage
 from dew.data.pipeline import DeviceStep
 from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_bytes
-from dew.distributed.placement import Placement, Validation, allocation, device_bytes, placed_shapes
+from dew.distributed.placement import (
+    Placement,
+    Validation,
+    allocation,
+    device_bytes,
+    placed_bytes,
+    placed_shapes,
+)
 from dew.held_updates import holds_back
+from dew.mesh import bound_rules
 from dew.nn.backbones.loop_gathering import planned_gathering
 from dew.nn.kernels.generation import Route, assumed, gpu_mesh
 from dew.nn.kernels.options import (
@@ -57,7 +65,7 @@ from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
-from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs, with_admitted
+from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
 from dew.training.narrow import (
     HandedCopies,
     at_copies,
@@ -75,6 +83,7 @@ from dew.training.stages import StageLocal
 from dew.training.staging import fetched_state
 from dew.training.transaction import (
     COMMIT_FIELDS,
+    Committed,
     PassesProgress,
     Transaction,
     outcome,
@@ -485,21 +494,47 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     def companion(program, *inputs):
         return lambda: program.trace(*inputs).lower(lowering_platforms=platforms)
 
-    sampled = commit = None
+    sampled = commit = prepare = None
+    prep_micro_aval = prep_admitted_aval = None
+    prep_micro_sharding = prep_admitted_sharding = None
+    prepares_apart = bool(stepping.device) and split > 1
+    given = placed_shapes(batch, placement)
+    if prepares_apart:
+        prep_prog = prepare_program(stepping, placement, split)
+        prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given)
+        prep_micro_aval = prep_micros_aval[0]
+        prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
+        prep_admitted_sharding = None if prep_admitted_aval is None else replicated
+        prepare = companion(prep_prog, given)
     if stepping.settings.inspection is not None:
         watched = step_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
-                               placement, replicated, split, sampled=True, once=candidate.once)
+                               placement, replicated, split, sampled=True, once=candidate.once,
+                               prepares_apart=prepares_apart, micro_sharding=prep_micro_sharding,
+                               admitted_sharding=prep_admitted_sharding)
         part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
-        sampled = companion(watched, *apart(candidate.prepared), placed_shapes(batch, placement), part)
+        sampled_args = ((*apart(candidate.prepared), given, prep_micro_aval, part, prep_admitted_aval)
+                        if prepares_apart else (*apart(candidate.prepared), given, part))
+        sampled = companion(watched, *sampled_args)
     if commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split):
         committing = commit_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
                                     replicated, split)
-        # The step returns state, loss, metrics and finiteness first.
+        # The step returns state, loss, metrics, finiteness, accepted, and Committed (`last`).
         loss, finite = (jax.ShapeDtypeStruct(output.shape, output.dtype, sharding=replicated)
                         for output in operator.itemgetter(1, 3)(candidate.lowered.out_info))
-        commit = companion(committing, *apart(candidate.prepared), loss, finite)
+        last_admitted = candidate.lowered.out_info[5].admitted
+        admitted_arg = (None if last_admitted is None
+                        else jax.ShapeDtypeStruct(last_admitted.shape, last_admitted.dtype,
+                                                  sharding=replicated))
+        commit = companion(committing, *apart(candidate.prepared), loss, finite, admitted_arg)
+    state_resident = (
+        0 if mesh is not None or any(
+            isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) and leaf.sharding is None
+            for leaf in jax.tree.leaves(shaped))
+        else placed_bytes(shaped, memory="device")
+    )
     return dataclasses.replace(candidate, resident=resident, arguments=_arguments(candidate, rows, mesh),
-                               sampled=sampled, commit=commit)
+                               sampled=sampled, commit=commit, prepare=prepare,
+                               state_resident=state_resident)
 
 
 def forget(lowered: jax.stages.Lowered) -> None:
@@ -590,17 +625,38 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     made = ([] if prepared.compute is None or holds_copies(state.compute, copies,
                                                            prepared.compute.get(GATHERED_COPY))
             else [prepared.compute])
-    held = built = queued = 0
+    held = built = queued = prepared_live = prepared_arg = 0
     if mesh is None:
         held, built = allocation((made, fresh))
         queued = prefetched_bytes(batch, placement, stepping.shape.prefetch)
-    jitted = step_program(stepping, shapes, copies, shardings, placement, replicated, split, once=once)
-    part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
-    # The batch as shapes with the placement it is read under, whoever lowers it: a lowering over the host
-    # arrays a step compiled ahead reads (`first_step_batch`) and one over the placed arrays a run steps
-    # are two texts of one program (`dew.nn.kernels.options.program_digest`), the types of a helper call's
-    # arguments, their shardings among them, telling its functions apart in the module.
     given = placed_shapes(batch, placement)
+    prepares_apart = bool(stepping.device) and split > 1
+    prep_micro_aval = prep_admitted_aval = None
+    prep_micro_sharding = prep_admitted_sharding = None
+    if prepares_apart:
+        prep_prog = prepare_program(stepping, placement, split)
+        prep_micros_aval, prep_admitted_aval = jax.eval_shape(prep_prog, given)
+        prep_micro_aval = prep_micros_aval[0]
+        prep_micro_sharding = jax.tree.map(lambda leaf: leaf.sharding, prep_micro_aval)
+        prep_admitted_sharding = None if prep_admitted_aval is None else replicated
+        if mesh is None:
+            # Sibling prepared microbatches stay live while one part trains; exclude the active part
+            # already counted in `step_prepared`'s arguments (row 18942).
+            with bound_rules(settings.layout.axis_rules):
+                fallback = batch_shardings(replicated.mesh, prep_micro_aval)
+            placed_micro = jax.tree.map(
+                lambda leaf, sh: leaf if leaf.sharding is not None else jax.ShapeDtypeStruct(
+                    leaf.shape, leaf.dtype, sharding=sh),
+                prep_micro_aval, fallback,
+            )
+            prepared_arg = allocation((placed_micro,))[0]
+            prepared_live = prepared_arg * (split - 1)
+    jitted = step_program(stepping, shapes, copies, shardings, placement, replicated, split, once=once,
+                          prepares_apart=prepares_apart, micro_sharding=prep_micro_sharding,
+                          admitted_sharding=prep_admitted_sharding)
+    part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
+    step_args = ((*apart(prepared), given, prep_micro_aval, part, prep_admitted_aval)
+                 if prepares_apart else (*apart(prepared), given, part))
     # What its updates' joined stacks a plan's release would part hold by count, each trace's summed over
     # its Muon transforms (`newton_schulz.joined_held`), and the product its head took (`head_products`),
     # each trace's; a trace JAX's cache answered notes neither.
@@ -627,7 +683,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
 
     lower = Routed(functools.partial(
         lambda *arguments: noted(lambda: kept_trace(*arguments).lower(lowering_platforms=platforms)),
-        *apart(prepared), given, part))
+        *step_args))
     tuned = settings.tune_kernels and platforms is None
     traced = None
     if tuned:
@@ -636,12 +692,12 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         lowered, kernels = tuning_run.tune(lower, measure=True), lower.report()
     else:
         # The tuner is off: each launch takes its derived config, nothing settled or read.
-        made, found = routed(lambda: noted(lambda: kept_trace(*apart(prepared), given, part)))
+        made, found = routed(lambda: noted(lambda: kept_trace(*step_args)))
         lowered = made.lower(lowering_platforms=platforms)
         kernels = kernel_report(found, lowered)
         traced = _Traced(made, tuple(found))
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
-                          queued=queued, once=once,
+                          queued=queued, prepared_live=prepared_live, prepared_arg=prepared_arg, once=once,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
                           traced=programs[-1] if programs else None, share=_rows_share(given))
     return candidate, traced
@@ -779,10 +835,32 @@ def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
             and pooled_by_mean(shapes[0]) and not holds_back(shardings.opt_state))
 
 
+def prepare_split_batch(device: tuple[DeviceStep, ...], objective, batch: Batch,
+                        split: int) -> tuple[tuple[Batch, ...], jax.Array | None]:
+    """Transform each of `batch`'s `split` microbatches once through `device` and compute one logical
+    step admission verdict across all parts (`Objective.admit_device`, row 18804)."""
+    prepared = tuple(model_inputs(device, microbatch(batch, index, split)) for index in range(split))
+    verdicts = [verdict for micro in prepared if (verdict := objective.admit_device(micro)) is not None]
+    admitted = jnp.all(jnp.stack(verdicts)) if verdicts else None
+    return prepared, admitted
+
+
+def prepare_program(stepping: Stepping, placement, split: int):
+    """Compiled companion transforming `batch` into `(prepared_micros, step_admitted)` once per logical
+    split step (`prepare_split_batch`, row 18804)."""
+    objective = stepping.settings.objective
+    return owned_program(
+        lambda batch: prepare_split_batch(stepping.device, objective, batch, split),
+        in_shardings=(placement,),
+    )
+
+
 def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, copies: dict,
                                   shardings: Placement[TrainState], placement, replicated: NamedSharding,
                                   split: int, sampled: bool = False,
-                                  once: frozenset[tuple[str, ...]] = frozenset()):
+                                  once: frozenset[tuple[str, ...]] = frozenset(), *,
+                                  prepares_apart: bool = False, micro_sharding=None,
+                                  admitted_sharding=None):
     """The step over one of the `split` microbatches of a batch
     (`microbatch`), which counts the step at its last microbatch. It takes the state apart
     (`apart`): the moving state, which it donates and returns advanced, and the frozen tree, which
@@ -798,20 +876,19 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
         refuse_unpassed_progress(settings.objective, passes=isinstance(settings.step, PassesProgress))
         custom = settings.step(settings.objective, settings.optimizer)
 
-        def run(state, batch, part, tokens, closes=None, whole=None):
+        def run(state, batch, part, tokens, closes=None, whole=None, admitted=None):
             advanced, loss, aux = custom(state, batch)
-            return advanced, loss, aux, None
+            if admitted is None:
+                return advanced, loss, aux, None
+            kept = jax.tree.map(lambda new, old: jnp.where(admitted, new, old), advanced, state)
+            return kept, loss, aux, Committed.counted(
+                jnp.zeros((), jnp.bool_), jnp.asarray(0.0, jnp.float32), None, None, admitted=admitted)
 
         body = run
     body = body if settings.diloco is None else settings.diloco.step(body, settings.device_mesh, split)
     moving, frozen = apart(shardings)
 
-    def step(current, held, batch, part):
-        with (newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered),
-              planned_gathering(settings.loop_gathered)):
-            return stepped(current, held, batch, part)
-
-    def stepped(current, held, batch, part):
+    def stepped(current, held, batch, part, pre_micro=None, pre_admitted=None):
         # The body sees every field on the device; the out shardings
         # return the host-resident ones to pinned host memory.
         current = together(current, held)
@@ -819,18 +896,37 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
         whole = model_inputs(stepping.device, batch) if has_batch_stats else None
-        transformed = model_inputs(stepping.device, micro)
-        admitted = settings.objective.admit_device(transformed) if stepping.device else None
+        if prepares_apart:
+            transformed = pre_micro
+            admitted = pre_admitted
+        else:
+            transformed = model_inputs(stepping.device, micro)
+            admitted = settings.objective.admit_device(transformed) if stepping.device else None
         advanced, loss, aux, committed = body(stepping.fetched(current, shardings),
                                               transformed, part, batch_tokens(micro),
-                                              micro.get(CLOSES_WINDOW), whole)
-        aux = with_admitted(aux, admitted)
+                                              micro.get(CLOSES_WINDOW), whole, admitted)
         stepped, *rest = outcome(current, advanced, loss, aux, committed, batch, part == split - 1,
                                  batch_consumed(micro), split=split, part=micro,
                                  passes=loop_passes_given(micro))
         return (apart(stepped)[0], *rest)
 
     returned = (moving, replicated, replicated, replicated, replicated, replicated)
+    if prepares_apart:
+        def step_prepared(current, held, batch, pre_micro, part, pre_admitted):
+            with (newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered),
+                  planned_gathering(settings.loop_gathered)):
+                return stepped(current, held, batch, part, pre_micro, pre_admitted)
+
+        return owned_program(
+            step_prepared,
+            in_shardings=(moving, frozen, placement, micro_sharding, replicated, admitted_sharding),
+            out_shardings=returned, donate_argnums=0)
+
+    def step(current, held, batch, part):
+        with (newton_schulz.released(settings.ns_group), keeping_gathered(settings.gathered),
+              planned_gathering(settings.loop_gathered)):
+            return stepped(current, held, batch, part)
+
     return owned_program(step, in_shardings=(moving, frozen, placement, replicated),
                          out_shardings=returned, donate_argnums=0)
 
@@ -840,38 +936,40 @@ def commit_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
     """The commit of the window a step's `split` microbatches pooled apart (`commits_apart`,
     `Transaction.commit_window`), as the step's program takes the state apart (`step_program`): the moving
     state, which it donates and returns committed, and the frozen tree, which it reads; with the step's last
-    microbatch's loss and finiteness, the step's own after its commit. Its fields resting in host memory are
-    fetched a chunk at a time as the step's commit fetches them (`Transaction.past`)."""
+    microbatch's loss, finiteness, and optional device admission verdict, the step's own after its commit.
+    Its fields resting in host memory are fetched a chunk at a time as the step's commit fetches them
+    (`Transaction.past`)."""
     settings = stepping.settings
     commit = stepping.transaction(shapes, split, separate=True, copies=copies,
                                   shardings=shardings).commit_window
     moving, frozen = apart(shardings)
 
-    def committing(current, held, loss, finite):
+    def committing(current, held, loss, finite, admitted=None):
         with newton_schulz.released(settings.ns_group):
             current = together(current, held)
             fetched = stepping.fetched(current, shardings)
-            advanced, loss, finite, committed = commit(fetched, loss, finite)
+            advanced, loss, finite, committed = commit(fetched, loss, finite, admitted)
             return apart(advanced)[0], loss, finite, committed
 
-    return owned_program(committing, in_shardings=(moving, frozen, replicated, replicated),
+    return owned_program(committing, in_shardings=(moving, frozen, replicated, replicated, replicated),
                          out_shardings=(moving, replicated, replicated, replicated), donate_argnums=0)
 
 
 def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective: Objective[LossT, EffectsT],
                                  state: TrainState, batch: Batch, generation: str | GpuTarget, narrow: bool,
                                  xla_defaults: bool = False
-                                 ) -> tuple[jax.stages.Lowered, jax.stages.CompilerOptions | None]:
-    """The step `compile` builds first, traced as on a GPU of the CUDA `generation` and lowered for one
-    (`dew.training._lowering`) on this process's devices. It traces on an abstract mesh of that GPU's
-    devices, from which JAX's Pallas lowering reads the GPU, at the base rung its trainer put the
-    objective at (`StepCompiler.at_base_rung`), its narrow copies where that rung keeps them (`narrow`), and
-    the plan's first split: a run that does not fit splits its batch or recomputes more, no other kernel.
-    A step whose state the host holds lowers its programs apart (`StepCompiler._lowered_host`). Beside it,
-    the XLA options its plan compiles it under, a compile's limit aside (`unlimited`): the step's own
-    (`step_options`), or at a rung of XLA's defaults (`xla_defaults`) those its modules need alone
-    (`compiler_options`), as `FitSearch.compiled_options` chooses them; a step's fingerprint is its program
-    under them (`dew.training.ahead._fingerprint`)."""
+                                 ) -> tuple[list[tuple[str, jax.stages.Lowered]],
+                                            jax.stages.CompilerOptions | None]:
+    """The step (and optional split `prepare` companion; row 18949) `compile` builds first, traced as on a
+    GPU of the CUDA `generation` and lowered for one (`dew.training._lowering`) on this process's devices.
+    It traces on an abstract mesh of that GPU's devices, from which JAX's Pallas lowering reads the GPU, at
+    the base rung its trainer put the objective at (`StepCompiler.at_base_rung`), its narrow copies where
+    that rung keeps them (`narrow`), and the plan's first split: a run that does not fit splits its batch
+    or recomputes more, no other kernel. A step whose state the host holds lowers its programs apart
+    (`StepCompiler._lowered_host`). Beside it, the XLA options its plan compiles it under, a compile's limit
+    aside (`unlimited`): the step's own (`step_options`), or at a rung of XLA's defaults (`xla_defaults`)
+    those its modules need alone (`compiler_options`), as `FitSearch.compiled_options` chooses them; a
+    step's fingerprint is its program under them (`dew.training.ahead._fingerprint`)."""
     settings = stepping.settings
     mesh = gpu_mesh(settings.device_mesh, generation)
     with assumed(generation), stepping.traced_on(mesh) as schedule, stepping_whole():
@@ -886,4 +984,7 @@ def lowered_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], objective:
         gathered = layer_gathers(objective, variables, mesh.size, copies=candidate.copies)
         options = (compiler_options() or None if xla_defaults
                    else step_options(objective, candidate.micro, variables, mesh, gathered))
-        return candidate.lowered, unlimited(options)
+        programs = [("step", candidate.lowered)]
+        if candidate.prepare is not None:
+            programs.append(("prepare", candidate.prepare()))
+        return programs, unlimited(options)

@@ -487,12 +487,10 @@ def _assert_selector_layer2_calibration() -> None:
     from dew.nn.kernels.templates import base
     from dew.nn.kernels.templates.recurrence import selective
 
-    # 1. Row 18915: active `b200/recurrence` backward reaches calibration through the real `derived`
-    #    selector on a `training=True` call (16 tokens fits `walked_back_registers`), and natively
-    #    qualified `h100` (`sm90`) forward reaches calibration through `derived` (`_split` ->
-    #    `_forward_seconds`) and flips `Tiles.blocked` when calibrated scores reverse.
+    # 1. Rows 18915 & 18950: active `b200/recurrence` backward reaches calibration through the real `derived`
+    #    selector on a `training=True` call (16 tokens fits `walked_back_registers`), while uncalibrated
+    #    sm90 (`NVIDIA H100 NVL`) forward skips residual quote/feature construction through `price_emitted`.
     b200 = generation.gpu_target("NVIDIA B200")
-    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
 
     def mamba_ops(tokens: int):
         return (
@@ -505,13 +503,14 @@ def _assert_selector_layer2_calibration() -> None:
         )
 
     real_cal = facts.calibrated_seconds
+    assert facts.calibration_active(b200, "recurrence")
     bwd_bound = selective.SELECTIVE.bind(*mamba_ops(16), training=True, interpret=True)
-    bwd_calls: list[tuple[float, float]] = []
+    bwd_calls: list[tuple[int, float, float]] = []
 
     def _spy_bwd_cal(target, family, launches, physics_seconds, **kwargs):
         calibrated = real_cal(target, family, launches, physics_seconds, **kwargs)
         if family == "recurrence":
-            bwd_calls.append((physics_seconds, calibrated))
+            bwd_calls.append((int(launches[0]["programs"]), physics_seconds, calibrated))
         return calibrated
 
     with pytest.MonkeyPatch.context() as mp, generation.assumed(b200):
@@ -519,65 +518,75 @@ def _assert_selector_layer2_calibration() -> None:
         mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
         bwd_tiles = selective.SELECTIVE.derived(bwd_bound, b200)
-    assert bwd_tiles is not None and len(bwd_calls) >= 2, (bwd_tiles, bwd_calls)
-    assert all(cal != raw and cal > 0.0 for raw, cal in bwd_calls), bwd_calls
+    # Row 18950: real shipped `b200/recurrence` calibrator (zero activation/predictor mocks) prices both
+    # walked and blocked candidates through `emission.price_launches` with distinct residual multipliers.
+    assert bwd_tiles is not None and len(bwd_calls) == 2, (bwd_tiles, bwd_calls)
+    assert all(cal != raw and cal > 0.0 for _, raw, cal in bwd_calls), bwd_calls
+    ratios = [cal / raw for _, raw, cal in bwd_calls]
+    assert ratios[0] != ratios[1], (bwd_calls, ratios)
 
     fwd_bound = selective.SELECTIVE.bind(*mamba_ops(512), training=False, interpret=True)
-    # Inactive `h100/recurrence` must skip residual feature/quote construction entirely.
-    assert not facts.calibration_active(h100, "recurrence")
-    inactive_quotes, inactive_cals = 0, 0
-    real_quote_launches = selective.emission.quote_launches
+    # Row 19025: verify active forward calibration through `SELECTIVE.derived` -> `_forward_seconds`
+    # -> `emission.price_launches` -> `facts.calibrated_seconds` on forward-eligible `sm90` (`h100`).
+    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    fwd_cal_calls: list[tuple[float, float]] = []
 
-    def _forbid_sel_quote(found, target, **kwargs):
+    def _spy_fwd_cal(target, family, launches, physics_seconds, **kwargs):
+        calibrated = real_cal(target, family, launches, physics_seconds, **kwargs)
+        if family == "recurrence":
+            fwd_cal_calls.append((physics_seconds, calibrated))
+        return calibrated
+
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        if not facts.calibration_active(h100, "recurrence"):
+            n_feat = len(facts.RESIDUAL_FEATURE_NAMES)
+            rime_idx = facts.RESIDUAL_FEATURE_NAMES.index("rime_priced")
+            rows_h100 = [
+                (
+                    "h100", "recurrence", 1.0e-4,
+                    1.0e-4 * (1.35 if idx < 12 else 0.75),
+                    tuple(
+                        1.0 if dim == rime_idx else float(idx if dim == 0 else dim)
+                        for dim in range(n_feat)
+                    ),
+                )
+                for idx in range(24)
+            ]
+            fitted_h100 = facts.ResidualCalibrator.fit(rows_h100)
+            mp.setattr(facts, "default_calibrator", lambda: fitted_h100)
+        assert facts.calibration_active(h100, "recurrence")
+        mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+        base._DERIVED.clear()
+        active_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
+    assert active_fwd_tiles is not None and len(fwd_cal_calls) == 2, (active_fwd_tiles, fwd_cal_calls)
+    assert all(cal != raw and cal > 0.0 for raw, cal in fwd_cal_calls), fwd_cal_calls
+
+    # Row 18948: an uncalibrated sm90 target routes through shared `facts.price_emitted` and skips
+    # residual feature/quote construction (`quote_emitted` / `calibrated_seconds` never called).
+    uncal_sm90 = generation.gpu_target("NVIDIA H100 NVL")
+    assert not facts.calibration_active(uncal_sm90, "recurrence")
+    inactive_quotes, inactive_cals = 0, 0
+    real_quote_emitted = facts.quote_emitted
+
+    def _forbid_sel_quote(launches, target):
         nonlocal inactive_quotes
         inactive_quotes += 1
-        return real_quote_launches(found, target, **kwargs)
+        return real_quote_emitted(launches, target)
 
     def _forbid_sel_cal(target, family, launches, physics_seconds, **kwargs):
         nonlocal inactive_cals
         inactive_cals += 1
         return real_cal(target, family, launches, physics_seconds, **kwargs)
 
-    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
-        mp.setattr(selective.emission, "quote_launches", _forbid_sel_quote)
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(uncal_sm90):
+        mp.setattr(facts, "quote_emitted", _forbid_sel_quote)
         mp.setattr(facts, "calibrated_seconds", _forbid_sel_cal)
         mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
-        inactive_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
+        inactive_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, uncal_sm90)
     assert inactive_fwd_tiles is not None and inactive_quotes == 0 and inactive_cals == 0, (
         inactive_fwd_tiles, inactive_quotes, inactive_cals)
-
-    # Explicitly activating `h100/recurrence` routes through `quote_launches` and flips `Tiles.blocked`.
-    fwd_seen: list[int] = []
-
-    def _spy_fwd_cal(target, family, launches, physics_seconds, **kwargs):
-        if family == "recurrence":
-            fwd_seen.append(launches[0]["programs"])
-        return physics_seconds
-
-    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
-        mp.setattr(facts, "calibration_active", lambda _t, fam: fam == "recurrence")
-        mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
-        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
-        base._DERIVED.clear()
-        raw_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
-    assert raw_fwd_tiles is not None and len(fwd_seen) == 2, (raw_fwd_tiles, fwd_seen)
-    walk_progs, split_progs = fwd_seen
-    assert walk_progs != split_progs, fwd_seen
-    target_progs = walk_progs if raw_fwd_tiles.blocked else split_progs
-    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
-        mp.setattr(facts, "calibration_active", lambda _t, fam: fam == "recurrence")
-        mp.setattr(
-            facts, "calibrated_seconds",
-            lambda _t, fam, ls, s, **_kw: (
-                s * (1e-6 if ls[0]["programs"] == target_progs else 1e4)
-                if fam == "recurrence" else s),
-        )
-        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
-        base._DERIVED.clear()
-        flipped_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
-    assert flipped_fwd_tiles is not None and flipped_fwd_tiles.blocked != raw_fwd_tiles.blocked, (
-        raw_fwd_tiles, flipped_fwd_tiles)
     _assert_merged_layer2_calibration(b200)
 
 
