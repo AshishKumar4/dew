@@ -1225,9 +1225,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if hook_sides.runs_refusal(hooks.epilogue_axes, (*config.issued(family), *(config.staging or ())[:1]),
                                    family):
             return False
-        # Sides held whole along a leading axis (`axes.WHOLE_AXIS`, a product's epilogue's): one copy's each.
-        if hook_sides.whole_refusal(hooks.epilogue_axes, family):
-            return False
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
         vectors = {(self.extents(config, name)[axis], jnp.dtype(side.dtype)) for name, axes_of in sides
                    for side, side_axes in zip(ba.arguments.get(name, ()), axes_of, strict=True)

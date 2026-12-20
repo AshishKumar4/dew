@@ -117,22 +117,6 @@ def _squeezed(array, where: tuple[int, ...]):
     return jnp.squeeze(array, where)
 
 
-def whole_refusal(axes_of: tuple, family) -> str | None:
-    """Why a launch on `family` reads none of its epilogue's sides on `axes_of` held whole along their
-    leading axis (`axes.whole_axis`): one asynchronous copy stages each with its tile (`ring_family`'s TMA,
-    `mosaic.Family.copy_extent`; none elsewhere: mma.sync's copies go through registers, a TPU's its own),
-    its whole extent at most one copy's. None where it reads none."""
-    for axes in axes_of:
-        extent = side_axes_of.whole_of(axes[0]) if axes else None
-        if extent is None:
-            continue
-        if family.copy_extent is None:
-            return f"{family.name} stages no side held whole by one copy"
-        if extent > family.copy_extent:
-            return f"a side held whole along {extent} entries passes one copy's {family.copy_extent}"
-    return None
-
-
 def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:
     """Why a launch on `family` whose epilogue reads `runs` sides (`axes.run_axis`, sides on `axes_of`)
     reads none at tiles whose columns are read out in `pieces` (its tile's, each piece its issuer reads out

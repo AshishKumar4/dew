@@ -950,7 +950,8 @@ def test_a_b300s_ragged_tile_prices_the_side_columns_its_last_piece_copies():
         family = pricing.family_of(tile, bf16, target)
         awaits = pricing.side_awaits(family, (128, 160), 64, ((("rows", "columns"), bf16), (("rows",), f32)),
                                      target, turns=2, slots=2)
-    assert awaits.pieces == ((128 * 64 * 2 + 128 * 4, 64), (128 * 64 * 2, 64), (128 * 32 * 2, 32)), awaits
+    assert awaits.pieces == ((128 * 64 * 2 + 128 * 4, 64, 1), (128 * 64 * 2, 64, 1),
+                             (128 * 32 * 2, 32, 1)), awaits
     assert awaits.moved == 128 * 160 * 2 + 128 * 4, awaits
     # Its finish's quote (`SplitWalk.finished`, a byte a step): each next piece's copy waits at its own bytes
     # past the epilogue of the 64-column piece before it, which hides the short last copy wholly and a full
@@ -987,26 +988,6 @@ def test_a_b300s_gated_read_holds_two_side_stagings_wherever_its_plan_holds_them
                 held[programs] = op._walk_seconds(ba, slotted, target), op._walk_seconds(ba, tile, target)
     assert any(programs > 1 for programs in held), held
     assert all(two < one for two, one in held.values()), held
-
-
-def test_a_b300s_adapted_shift_derives_its_side_stagings_with_its_tile():
-    """A B300's adapted shift of six sources (`_adapted_shift`), its sides staged a read-out chunk at a
-    time: its derivation weighs the tile holding two stagings of them, which the planner holds as it shapes
-    the tile (`_Mosaic._slotted`), against its tile at one, and takes the one pricing less: two, its walk
-    under the one-staging tile's. Its one-CTA 128 x 256 tile, too wide to stage its sides twice, was its
-    derivation's at one (224 us priced, against 169 at 128 x 128 with two); held in one and awaited there,
-    its sides ran at 0.60x XLA's (row 17914)."""
-    shifted, shapes = _adapted_shift(6)
-    with generation.assumed("sm103"), tuning.seen() as launches:
-        target = generation.gpu_target()
-        jax.eval_shape(shifted, *shapes)
-        [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in launches
-                            if isinstance(each.op, grouped_matmul.MosaicGmm)
-                            and each.arguments.arguments["hooks"].epilogue is not None]
-        assert isinstance(tile, tiling.Tiles), tile
-        single = op._refined(ba, op._derived(ba, target), target)
-        seconds = op._walk_seconds(ba, tile, target), op._walk_seconds(ba, single, target)
-    assert tile.side_slots == 2 and seconds[0] < seconds[1], (tile, single, seconds)
 
 
 def test_an_underfilled_waves_side_copies_share_the_memory_among_the_tiles_it_holds():

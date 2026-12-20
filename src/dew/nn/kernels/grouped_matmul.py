@@ -246,8 +246,7 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     if not whole or whole == extents:
         return None
     walk = op._priced(ba, tile, target)
-    derived = op._walk_seconds(ba, tile, target)
-    if walk is None or math.isinf(derived):
+    if walk is None:
         return None
     from dew.nn.precision import at_least_fp32
 
@@ -291,7 +290,7 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
         rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
         precision=case.product.precision, operand_bytes=operand_bytes, consumers=consumers,
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
-        launches=(derived, None), extra_passes=extra_passes), target
+        launches=(walk.seconds(tile.splits), None), extra_passes=extra_passes), target
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:

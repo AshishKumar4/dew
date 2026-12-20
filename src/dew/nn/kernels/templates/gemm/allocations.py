@@ -238,7 +238,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     plan, side_tiles = side_shapes(family, part, read, epilogue_axes)
     sides = family.staging('side', [(shape, typed(side))
                                     for shape, side in zip(side_tiles, epilogue_dtypes, strict=True)],
-                            tiles.warpgroups, plan.slots(tiles.side_slots))
+                            tiles.warpgroups, plan.slots(tiles.side_slots), pieces=plan.copies)
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     shared = packing.shared_decode(tiles, interpret=interpret)
@@ -331,6 +331,20 @@ def side_columns(family: mosaic.Family, columns: int, read: int | None, axes_of:
     return min(read, family.chunk_columns(columns))
 
 
+def side_boxes(family: mosaic.Family, side_axes: tuple) -> tuple:
+    """Selections along a side's leading whole axis. Register loads take one entry
+    in its own vector or tile layout. A tensor map takes as many as its box holds.
+    None denotes a single copy of the entire view."""
+    entries = axes.whole_of(side_axes[0]) if side_axes else None
+    if entries is not None:
+        if not family.copies_vectors:
+            return tuple(range(entries))
+        limit = family.copy_extent
+        if limit is not None and entries > limit:
+            return tuple(slice(i, i + n) for i, n in stores.column_spans(entries, limit))
+    return (None,)
+
+
 class SidePlan(NamedTuple):
     """How a consumer stages its tile's epilogue side operands (`side_plan`): the columns of the tile it
     stages a side along them at a time (`staged`: the tile's where it stages each whole), and whether it
@@ -338,6 +352,7 @@ class SidePlan(NamedTuple):
 
     staged: int
     chunked: tuple[bool, ...]
+    copies: tuple[int, ...]
 
     @property
     def whole(self) -> bool:
@@ -367,7 +382,8 @@ def side_plan(family: mosaic.Family, columns: int, read: int | None, axes_of: tu
     chunk (row 17914's review)."""
     staged = side_columns(family, columns, read, axes_of)
     chunked = tuple(staged < columns and 'columns' in axes.held(side_axes) for side_axes in axes_of)
-    return SidePlan(staged if any(chunked) else columns, chunked)
+    return SidePlan(staged if any(chunked) else columns, chunked,
+                    tuple(len(side_boxes(family, side)) for side in axes_of))
 
 
 def side_shapes(family: mosaic.Family, part: tuple[int, int], read: int | None, axes_of: tuple
