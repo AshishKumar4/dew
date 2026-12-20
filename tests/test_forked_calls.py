@@ -637,36 +637,107 @@ def _check_forked_recurrence_sm103_hlo(mixer: str, rows: list[list[int]]) -> Non
     assert 0 < len(split_ag) <= 10, split_ag
     assert len(split_rs) <= 4, split_rs
 
-    _check_forked_scan_preserves_trailing_shard(b300_shared)
+    if mixer == "gated_delta_net":
+        _check_forked_scan_preserves_trailing_shard(b300_shared)
 
 
 def _check_forked_scan_preserves_trailing_shard(b300_shared) -> None:
-    """Restoring `sequence` on `forked_scan`'s output preserves trailing channel/head shards (never
-    replicates them on sequence+tensor/FSDP meshes, row 17966)."""
-    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    """Real forked gated-delta recurrence (`forked_scan` -> `chunk_gated_delta_rule` -> `_rows_local`) on a
+    3-axis Explicit mesh `P('data', 'sequence', 'tensor', None)` preserves `'tensor'` head sharding across
+    forward and backward without gathering across `'tensor'`, and matches replicated forward+backward values
+    on a live `('data', 'tensor')` CPU mesh (rows 17966, 18743)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for
 
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.recurrence_chunk import chunk_gated_delta_rule
     from dew.nn.linear import forked_scan
+    from dew.telemetry.instrumentation import hlo_instructions
 
-    ch_mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("sequence", "tensor"),
-                   axis_types=(AxisType.Explicit, AxisType.Explicit))
-    seq_ch = NamedSharding(ch_mesh, PartitionSpec(None, "sequence", "tensor"))
-    seq_2d = NamedSharding(ch_mesh, PartitionSpec(None, "sequence"))
-    rep_2d = NamedSharding(ch_mesh, PartitionSpec())
+    def forked_rule(convolved, **kw):
+        q, k, v, g, beta = convolved
+        return chunk_gated_delta_rule(q, k, v, g, beta, **kw, chunk_size=4)
+
+    def run_forked(q, k, v, g, beta, coords, start):
+        return forked_scan((q, k, v, g, beta), forked_rule, coords, start, named=False)
+
+    # 1. 8-device 3-axis Explicit sm103 compile: forward + backward keep P('data', 'sequence', 'tensor', None)
+    # and never emit an all-gather across the 'tensor' head axis (replica pairs {0,1}, {2,3}, {4,5}, {6,7}).
+    mesh3 = Mesh(np.asarray(compile_only_gpus("sm103", 8)).reshape(2, 2, 2),
+                 ("data", "sequence", "tensor"),
+                 axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Explicit))
+    sh4 = NamedSharding(mesh3, P("data", "sequence", "tensor", None))
+    sh3 = NamedSharding(mesh3, P("data", "sequence", "tensor"))
+    sh_state = NamedSharding(mesh3, P("data", "tensor", None, None))
+    sh_2d = NamedSharding(mesh3, P("data", "sequence"))
+    sh_row = NamedSharding(mesh3, P("data", None))
     tok_shape = b300_shared.tokens.shape
-    with jax.set_mesh(ch_mesh):
-        ch_x = jax.ShapeDtypeStruct((*tok_shape, 8), jnp.bfloat16, sharding=seq_ch)
-        ch_coords = jax.tree.map(
-            lambda leaf: jax.ShapeDtypeStruct(
-                np.asarray(leaf).shape, np.asarray(leaf).dtype,
-                sharding=seq_2d if np.asarray(leaf).shape == tok_shape else rep_2d)
-            if isinstance(leaf, (np.ndarray, jax.Array)) else leaf,
-            b300_shared.coordinates)
-        ch_start = jax.ShapeDtypeStruct((tok_shape[0], 8), jnp.bfloat16,
-                                        sharding=NamedSharding(ch_mesh, PartitionSpec(None, "tensor")))
-        ch_out = jax.eval_shape(
-            lambda x, c, st: forked_scan(x, lambda g, **_: (g, st), c, st, named=False),
-            ch_x, ch_coords, ch_start)
-    assert ch_out.sharding.spec == PartitionSpec(None, "sequence", "tensor"), ch_out.sharding
+    coords_spec = jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(
+            np.asarray(leaf).shape, np.asarray(leaf).dtype,
+            sharding=sh_2d if np.asarray(leaf).shape == tok_shape else sh_row)
+        if isinstance(leaf, (np.ndarray, jax.Array)) else leaf,
+        b300_shared.coordinates)
+    q_s = jax.ShapeDtypeStruct((*tok_shape, 4, 8), jnp.bfloat16, sharding=sh4)
+    k_s = jax.ShapeDtypeStruct((*tok_shape, 4, 8), jnp.bfloat16, sharding=sh4)
+    v_s = jax.ShapeDtypeStruct((*tok_shape, 4, 8), jnp.bfloat16, sharding=sh4)
+    g_s = jax.ShapeDtypeStruct((*tok_shape, 4), jnp.float32, sharding=sh3)
+    b_s = jax.ShapeDtypeStruct((*tok_shape, 4), jnp.float32, sharding=sh3)
+    st_s = jax.ShapeDtypeStruct((tok_shape[0], 4, 8, 8), jnp.float32, sharding=sh_state)
+
+    def fwd_bwd(q, k, v, g, beta, coords, start):
+        def loss(q, k, v, g, beta, start):
+            out = run_forked(q, k, v, g, beta, coords, start)
+            return jnp.sum(out.astype(jnp.float32) ** 2), out
+        (_, out), grads = jax.value_and_grad(loss, argnums=(0, 1, 2, 3, 4, 5), has_aux=True)(
+            q, k, v, g, beta, start)
+        return out, grads
+
+    with compiling_for("sm103", mesh3), jax.set_mesh(mesh3):
+        exe = jax.jit(fwd_bwd).lower(q_s, k_s, v_s, g_s, b_s, coords_spec, st_s).compile()
+    out_sh = [sh.spec for sh in jax.tree.leaves(exe.output_shardings)]
+    assert out_sh[0] == P("data", "sequence", "tensor", None), out_sh
+    assert out_sh[1:4] == [P("data", "sequence", "tensor", None)] * 3, out_sh
+    assert out_sh[4:6] == [P("data", "sequence", "tensor")] * 2, out_sh
+    assert out_sh[6] == P("data", "tensor", None, None), out_sh
+    ag_groups = [inst.groups for inst in hlo_instructions(exe).values() if inst.op == "all-gather"]
+    assert ag_groups
+    # Mesh shape (2, 2, 2) = (data, sequence, tensor): sequence-only all-gathers pair stride-2 devices
+    # {(0,2),(1,3),(4,6),(5,7)}, never adjacent tensor-axis pairs or wider device groups.
+    seq_groups = ((0, 2), (1, 3), (4, 6), (5, 7))
+    assert all(groups == seq_groups for groups in ag_groups), ag_groups
+
+    # 2. Live 4-device CPU Explicit ('data', 'tensor') forward + backward parity against replicated.
+    mesh2 = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "tensor"),
+                 axis_types=(AxisType.Explicit, AxisType.Explicit))
+    rng = np.random.default_rng(18743)
+    q = jnp.asarray(rng.normal(size=(*tok_shape, 4, 8)) * 0.2, jnp.float32)
+    k = jnp.asarray(rng.normal(size=(*tok_shape, 4, 8)) * 0.2, jnp.float32)
+    v = jnp.asarray(rng.normal(size=(*tok_shape, 4, 8)) * 0.2, jnp.float32)
+    g = jnp.asarray(-np.abs(rng.normal(size=(*tok_shape, 4))) * 0.1, jnp.float32)
+    beta = jnp.asarray(rng.uniform(0.1, 0.5, size=(*tok_shape, 4)), jnp.float32)
+    start = jnp.asarray(rng.normal(size=(tok_shape[0], 4, 8, 8)) * 0.1, jnp.float32)
+    coords = jax.tree.map(
+        lambda leaf: jnp.asarray(leaf) if isinstance(leaf, (np.ndarray, jax.Array)) else leaf,
+        b300_shared.coordinates)
+    ref_out, ref_grads = jax.jit(fwd_bwd)(q, k, v, g, beta, coords, start)
+    d4 = NamedSharding(mesh2, P("data", None, "tensor", None))
+    d3 = NamedSharding(mesh2, P("data", None, "tensor"))
+    ds = NamedSharding(mesh2, P("data", "tensor", None, None))
+    dc = NamedSharding(mesh2, P("data", None))
+    with jax.set_mesh(mesh2):
+        sh_out, sh_grads = jax.jit(fwd_bwd)(
+            jax.device_put(q, d4), jax.device_put(k, d4), jax.device_put(v, d4),
+            jax.device_put(g, d3), jax.device_put(beta, d3),
+            jax.tree.map(lambda leaf: jax.device_put(leaf, dc) if isinstance(leaf, jax.Array) else leaf,
+                         coords),
+            jax.device_put(start, ds))
+    assert sh_out.sharding.spec == P("data", None, "tensor", None), sh_out.sharding
+    assert_rows_near(np.asarray(sh_out).reshape(-1, 8), np.asarray(ref_out).reshape(-1, 8),
+                     "forked gated_delta_net explicit (data, tensor) out", scaled=1e-4)
+    for idx, (got, want) in enumerate(zip(sh_grads, ref_grads, strict=True)):
+        assert_rows_near(np.asarray(got).reshape(1, -1), np.asarray(want).reshape(1, -1),
+                         f"forked gated_delta_net explicit (data, tensor) grad[{idx}]", scaled=1e-4)
 
 
 
