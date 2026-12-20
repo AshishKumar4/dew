@@ -37,7 +37,7 @@ from .blocks import normal_kernel
 from .flops import projection_flops
 from .gated_mlp import gated_mlp, named_gated_product
 from .joined import plain_denses, projections_of, side_by_side
-from .kernels.generation import Choice
+from .kernels.generation import Choice, kernel_named
 from .kernels.projections import recipe_chain
 from .ngpt import NGPT, normed_hidden
 from .precision import at_least_fp32, float32_dot_general, fp32_sum, scaled, sqrt_or_zero
@@ -250,7 +250,9 @@ class GatedMLP(nn.Module):
                 out = self._down(activation(up), train, gated=False)
             return activation(out) if self.activation_after else out
         # A packed MLP holds no gate_proj apart (`_fusable`): its projections are read past that.
-        if isinstance(activation, str) and self._fusable():
+        # A named gate/up plan owns the two projections. Let side_by_side resolve it before a
+        # recipe chain or a fused MLP can absorb both and change how their input gradients sum.
+        if isinstance(activation, str) and self._fusable() and kernel_named(Choice.GATE_UP) is None:
             projections = self.gate_proj, self.up_proj, self.down_proj
             if self.swiglu_limit is None:
                 chained = self._chained(x, projections, gated_product(activation), train)
