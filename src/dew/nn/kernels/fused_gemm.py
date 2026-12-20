@@ -60,6 +60,7 @@ from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
+from dew.nn.kernels.gemm_xla import as_tuple
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import emission, swizzling
@@ -423,9 +424,9 @@ def _sum_finish(rows: int, width: int, block: int, dtype):
     return jax.make_jaxpr(lambda x: x.sum(axis=0).astype(dtype))(partials).jaxpr
 
 
-def combined_region(hooked, h_tile, plain, p_tile, reverse, generic: bool, weights_dtype, retained,
-                    matrix_live: bool, in_kernel: bool) -> Region:
-    """A combined input gradient and its separate fp32 product, at their selected tiles.
+def consumer_region(hooked, h_tile, plain, p_tile, combination) -> Region:
+    """A product with its prior add, row statistic or route pullback, versus a separate
+    wide product materialized before the consumer, at their selected tiles.
     The slot-weight derivative reduces per-column contributions, stored as block sums on
     the fused arm. Trace the whole consumer at abstract shapes, including its row mask."""
     from dew.nn.kernels import combined
@@ -440,13 +441,30 @@ def combined_region(hooked, h_tile, plain, p_tile, reverse, generic: bool, weigh
     hook = options["hooks"]
     sides = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args[4])
     summed = jnp.dtype(p_bound.arguments["out_dtype"])
-    acc = jax.ShapeDtypeStruct((rows, width), summed)
+    acc = jax.ShapeDtypeStruct((rows, width), at_least_fp32(summed))
     after = hook.after()
+    dtypes = hook.out_dtypes or (bound.arguments["out_dtype"],)
 
     def partial(*args):
-        return quantized.stored_all(after(*args), hook.out_forms, dtypes=hook.out_dtypes)
+        return quantized.stored_all(as_tuple(after(*args)), hook.out_forms, dtypes=dtypes)
 
     program = jax.make_jaxpr(partial)(acc, *sides).jaxpr
+    region = Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
+                    cost.stored(*args[:2]), program, cost.stored(*sides),
+                    rows * width * quantized.output_bytes(dtypes, hook.out_forms),
+                    forms=hook_forms(launch.launch_family(bound, h_tile, target)),
+                    launches=(None if fused is None else fused.seconds(h_tile.splits),
+                              None if bare is None else bare.seconds(p_tile.splits)))
+    if not hook.out_forms:
+        return region
+    finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
+    if combination is None:
+        # The separate RMS reads the rounded output once to reduce it. The
+        # pointwise normalization that follows the reduction is common to both.
+        statistic = jax.make_jaxpr(lambda x: jnp.square(x.astype(jnp.float32)).sum(axis=-1))(
+            acc.update(dtype=summed)).jaxpr
+        return dataclasses.replace(region, finish=finish, separate=statistic)
+    reverse, generic, weights_dtype, retained, matrix_live, in_kernel = combination
     grouped = not options['dense']
     *tiles, scales = sides[:-1] if grouped else sides
     dtype = jnp.dtype(hooked.product.compute)
@@ -469,15 +487,8 @@ def combined_region(hooked, h_tile, plain, p_tile, reverse, generic: bool, weigh
             inside = weighted
         else:
             following.append(weighted)
-    outputs = quantized.output_bytes(hook.out_dtypes, hook.out_forms)
-    finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
-    return Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
-                  cost.stored(*args[:2]), program, cost.stored(*sides), rows * width * outputs,
-                  forms=hook_forms(launch.launch_family(bound, h_tile, target)),
-                  finish=finish, separate=separate, following=tuple(following),
-                  native_reverse=None if generic else row_program, in_gradient=inside,
-                  launches=(None if fused is None else fused.seconds(h_tile.splits),
-                            None if bare is None else bare.seconds(p_tile.splits)))
+    return dataclasses.replace(region, finish=finish, separate=separate, following=tuple(following),
+                               native_reverse=None if generic else row_program, in_gradient=inside)
 
 
 @tuning.one_call

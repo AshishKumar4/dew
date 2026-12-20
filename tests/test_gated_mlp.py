@@ -75,13 +75,23 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     with jax.default_matmul_precision("highest"):
         routes_of(step, rows, choice="gated_mlp")
     assert _paired_price.cache_info().misses == 3
-    # A plain recompute context supplies no retained product: its pair, the projections' own launch, is never
-    # fused, however its walk prices (each derived a hair faster than the last). Training a decoder without
-    # a checkpoint keeps the down projection's input, so its producer can write it.
+    # On Hopper a plain recompute context retains no product, even with a
+    # slightly faster walk. A decoder that saves the down input can emit it.
     walks = itertools.count()
     with (monkeypatch.context() as patched, jax.default_matmul_precision("default"), recomputing(())):
         patched.setattr(fused_gemm, "launch_seconds", lambda *_, **__: 1.0 - 1e-9 * next(walks))
         assert routes_of(step, rows, choice="gated_mlp") == [("gated_mlp", "apart")]
+    # Blackwell can store the rounded gate and up beside their activation. A
+    # policy naming neither must still expose both projection names to outer remat.
+    big = GatedMLP(hidden_features=20480, out_features=6656, activation="swiglu", dtype=jnp.bfloat16)
+    for tokens, route in ((4096, "apart"), (32768, "fused")):
+        inputs = jax.ShapeDtypeStruct((tokens, 6656), jnp.bfloat16)
+        variables = jax.eval_shape(big.init, jax.random.key(0), inputs)
+        with (generation.assumed("sm103"), jax.default_matmul_precision("default"),
+              recomputing(()), generation.routes() as selected):
+            jax.eval_shape(big.apply, variables, inputs)
+        assert [r.kernel for r in selected if r.choice == "gated_mlp"] == [route]
+        assert any(r.choice == "swiglu" for r in selected) == (route == "apart")
     decoder = CausalTransformer(vocab_size=64, num_layers=1, emb_features=depth, mlp_features=hidden,
                                 num_heads=16, head_dim=128, max_seq_len=128, dtype=jnp.bfloat16)
     block, = decoder.counted_blocks()
@@ -90,6 +100,41 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     with generation.assumed("sm103"), jax.default_matmul_precision("default"), generation.routes() as routes:
         jax.eval_shape(lambda p, x: block.apply(p, x, train=True), params, batch)
     assert [r.kernel for r in routes if r.choice == "gated_mlp"] == ["fused"]
+
+
+@COMPILES_ON_CPU
+def test_sandwich_rms_statistics_are_stored_by_both_output_projections():
+    from kernel_compile import lowered_for
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.telemetry import hlo
+
+    depth, hidden, tokens = 2048, 4096, 4096
+    model = CausalTransformer(vocab_size=1024, num_layers=1, emb_features=depth, mlp_features=hidden,
+                              num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
+                              dtype=jnp.bfloat16, sandwich_norms=True)
+    block, = model.counted_blocks()
+    x = jax.ShapeDtypeStruct((1, tokens, depth), jnp.bfloat16)
+    params = jax.eval_shape(block.init, jax.random.key(0), x)
+
+    def train(params, x, dy):
+        y, pull = jax.vjp(lambda p, rows: block.apply(p, rows, train=True), params, x)
+        return y, pull(dy)
+
+    with jax.default_matmul_precision("tensorfloat32"):
+        lowered = lowered_for(train, (params, x, x), "sm103")
+        compiled = lowered.compile()
+    # Both row statistics must survive dead-output elimination and reach the
+    # normalization. Only the two pre-norms still reduce full residual rows.
+    blocks = (depth // fused_gemm.SUMMED.divisor, tokens)
+    module, = hlo.compiled_modules(compiled)
+    partials = [op for op in hlo.instructions(module) if op.entry and op.opcode == "get-tuple-element"
+                and tuple(op.proto.shape.dimensions) == blocks]
+    assert len(partials) == 2
+    assert sum(count for call, count in kernel_launches(lowered)
+               if ((tokens, depth), "bf16") in call.signature[0]
+               and ((tokens,), "f32") in call.signature[1]) == 2
 
 
 @pytest.mark.parametrize("products", [fused_products, wide_products], ids=["paired", "wide"])

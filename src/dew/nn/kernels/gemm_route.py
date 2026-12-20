@@ -23,6 +23,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import combined, generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import (
     _UNBUILT,
+    _added,
     _entrywise,
     _gemm,
     _gemm_call,
@@ -172,13 +173,16 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     `_gemm` runs it (`parts_route`): an fp32 product above the default precision one launch forming its bf16
     parts, or its parts' launches, the hook the last part's (`_gemm`'s `_in_parts`; a wide cotangent's chained
     input gradient, `_input_cotangents`)."""
-    # The separate weighted pullback uses the full accumulator to differentiate the route weights.
-    plain = (jnp.dtype(jnp.float32),) if combined_rows else outs[:1]
+    # The separate paths materialize an accumulator before adding the previous
+    # product or differentiating the route weights. Only the final store rounds.
+    prior = hook is _added
+    plain = (sides[0].dtype,) if prior else (jnp.dtype(jnp.float32),) if combined_rows else outs[:1]
     found = _launched(lhs, rhs, group_sizes, hook, sides, (plain, outs), summed_as, options,
                       side_axes=side_axes)
     if found is None or found[0][0] != found[0][1]:
         return False
-    return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1], combined_rows=combined_rows)
+    return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(
+        *found[1], combined_rows=combined_rows, prior=prior)
 
 
 def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
@@ -623,8 +627,33 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
                       summed_as=(pulled.dtype,), **options))
 
 
+def squares_epilogue(rows, matrix, precision):
+    """Store a projection's rounded rows and their FP32 squared block sums
+    together where their chosen walk beats a second read of the output."""
+    from dew.nn.kernels import fused_gemm
+    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue
+
+    dtype = jnp.dtype(rows.dtype)
+    if matrix.shape[-1] % fused_gemm.SUMMED.divisor or dtype.itemsize > 2:
+        return None
+
+    def squared(acc):
+        out = acc.astype(dtype)
+        return out, jnp.square(out.astype(jnp.float32))
+
+    epilogue = StatedEpilogue(squared, (), out_forms=(None, fused_gemm.SUMMED))
+    options = {"transpose_rhs": False, "precision": precision, "interpret_on_cpu": False, "dense": True,
+               "first": None, "gather": None}
+    dtypes = (dtype, jnp.dtype(jnp.float32))
+    bank = jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)
+    found = _launched(rows, bank, None, epilogue, (), ((dtype,), dtypes), (dtype,), options)
+    if found is None or found[0] != (grouped_matmul.MOSAIC.name,) * 2:
+        return None
+    return epilogue if _keeps_tile(*found[1], statistic=True) else None
+
+
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase, *,
-                combined_rows: Callable | None = None) -> bool:
+                combined_rows: Callable | None = None, prior: bool = False, statistic: bool = False) -> bool:
     """Whether `hooked`'s Mosaic launch keeps `plain`'s family, decode orientation/splits and scheduled wave
     count, and on multi-wave calls its residency and ring depth: pulling a multi-side epilogue into a
     compute-bound GEMM collapses Hopper's 128x256 s4 tile to 128x64 or 128x128 s3, multiplying waves and
@@ -652,13 +681,16 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
             return False
     if not (isinstance(p_tile, tiling.Tiles) and isinstance(h_tile, tiling.Tiles)):
         return False
-    if combined_rows:
+    if combined_rows is not None or prior or statistic:
         from dew.nn.kernels import fused_gemm
 
         with generation.as_target(plain.call.target):
-            region = fused_gemm.combined_region(hooked, h_tile, plain, p_tile, *combined_rows())
+            region = fused_gemm.consumer_region(hooked, h_tile, plain, p_tile,
+                                                None if combined_rows is None else combined_rows())
             if all(each is not None for each in region.launches):
                 return fused_gemm.priced(region, plain.call.target)[2]
+            if statistic:
+                return False
     if h_tile.splits < p_tile.splits:
         return False
     p_waves, p_area = _tile_waves(plain, p_ba, p_tile)

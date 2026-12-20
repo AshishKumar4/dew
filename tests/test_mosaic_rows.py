@@ -382,14 +382,14 @@ def a_row_reduced_over_a_pair_maps_both_halves_by_the_whole_rows_total():
     np.testing.assert_array_equal(np.asarray(stats), whole)
 
 
-@pytest.mark.parametrize("width", [2560, 5120])
+@pytest.mark.parametrize("width", [2560, 5120, 6656])
 def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
-    """A row of 2560 or 5120 columns, which no power-of-two tile of its width divides, walks whole warpgroup
-    tiles that do (512 and 1024 wide, five a row): one Mosaic GPU launch, no masked Triton tile idling part of
-    its lanes (row 16566 C1: Qwen's hidden widths on the row engine)."""
+    """Whole warpgroup rows keep their reduction in registers even with an odd number of vectors."""
     with generation.assumed("sm90"):
         lowered = lowered_for(_totaled, (jax.ShapeDtypeStruct((8, width), jnp.bfloat16),), "sm90")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+    binary, = assembled.binaries(lowered.compile())
+    assert not binary.spills and (binary.shared or 0) < width * jnp.dtype(jnp.bfloat16).itemsize
 
 
 @pytest.mark.parametrize(("chip", "width", "gated"), [
@@ -447,6 +447,29 @@ def test_norms_share_rows_within_warps_or_stage_their_partials(chip, width, gate
         assert len(binaries) == 2 and all(not b.spills for b in binaries) and not refusals.misses()
 
 
+def test_routes_sum_in_fp32_and_store_the_token_dtype_directly():
+    from dew.nn.kernels import routed
+
+    def pull(values, slots):
+        return routed.routes_summed(values, slots, jnp.bfloat16)
+
+    table = jnp.array([[2, 1], [0, 2]], jnp.int32)
+    values = jnp.broadcast_to(jnp.array([2., -255.5, 256.], jnp.float32)[:, None], (3, 128))
+    with generation.assumed("sm103", interpreted=True), generation.chosen(routed_sum="pallas"):
+        got = pull(values, table)
+    expected = jnp.broadcast_to(jnp.array([0.5, 258.], jnp.bfloat16)[:, None], got.shape)
+    np.testing.assert_array_equal(got, expected, strict=True)
+
+    # A nearly full first wave on the B200, then many waves on the B300.
+    for chip, tokens in (("sm100", 144), ("sm103", 8192)):
+        specs = (jax.ShapeDtypeStruct((tokens * 8, 2048), jnp.float32),
+                 jax.ShapeDtypeStruct((tokens, 8), jnp.int32))
+        with generation.routes() as choices:
+            executable = lowered_for(pull, specs, chip).compile()
+        assert [r.kernel for r in choices if r.choice == generation.Choice.ROUTED_SUM] == ["pallas"]
+        assert executable.memory_analysis().temp_size_in_bytes == 0
+
+
 def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
     """`rows.whole_programs` states the programs at which the warpgroup's walk takes a reverse's rows, as
     `reduce_rows` takes them: the count asked, whatever it divides (4096 rows at 342 programs), at most a
@@ -471,14 +494,16 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
     and eight at 4096, where four took the row engine's warpgroup walk, which ran slower on an H100 at both;
     256-wide heads, several rows a program, reduced within each of the four warps."""
     from dew.nn.kernels import norm_swiglu
-    from dew.nn.norms import rms_normalized, stream_rms_normalized
+    from dew.nn.norms import RMSNorm, Squared, rms_normalized
 
     def step(x, branch, scale, cotangent):
         def forward(x, branch, scale):
             if stream:
-                return stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, scale_offset=False,
-                                             scale_after_cast=False, fp32_statistics=True,
-                                             implementation="pallas")
+                # Adding a branch invalidates a projection's saved statistic.
+                # The seam must still read both rows and pull both gradients.
+                saved = jax.lax.stop_gradient(jnp.square(x.astype(jnp.float32)).sum(-1, keepdims=True))
+                layer = RMSNorm(epsilon=1e-6, dtype=jnp.bfloat16, implementation="pallas")
+                return layer.apply({"params": {"scale": scale}}, Squared(x, saved), branch, method=layer.seam)
             return (rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
                                    fp32_statistics=True, implementation="pallas"),)
 

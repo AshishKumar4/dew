@@ -1542,6 +1542,54 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
     return _fused_bias(launched, widened, out_dtype, lhs, rhs, bias)
 
 
+_SQUARES: collections.OrderedDict[Hashable, Held[Callable | None]] = collections.OrderedDict()
+
+
+def squared_product(rows, matrix, name, *, precision, **options):
+    """The checkpointed rows and their sum of squares where that store wins.
+    Else None leaves the caller its ordinary product and norm."""
+    from dew.algebra.fusion import DECISIONS_HELD, choice_context
+    from dew.nn.kernels.gemm_route import squares_epilogue
+    from dew.nn.norms import Squared
+
+    inputs, weight = (jax.ShapeDtypeStruct(v.shape, v.dtype) for v in (rows, matrix))
+    after = _cache.holding(_SQUARES, (inputs, weight, precision, choice_context()),
+                           functools.partial(squares_epilogue, inputs, weight, precision), DECISIONS_HELD)
+    if after is None:
+        return None
+    out, partials = gemm(rows, matrix, epilogue=Hook(after), out_dtype=rows.dtype,
+                         out_dtypes=(rows.dtype, jnp.float32), summed_as=(rows.dtype,),
+                         precision=precision, **options)
+    return Squared(out if name is None else checkpoint_name(out, name),
+                   jax.lax.stop_gradient(partials).sum(axis=0)[:, None])
+
+
+def squared_dense(layer, x, name):
+    """A plain Dense's output with an adjacent norm's statistic. Use the
+    projection's own casts, placement and parameter gather, including its transpose."""
+    from dew.nn.joined import JOIN_SUPPORTS, join_case, prepared
+
+    case = join_case((layer,), x)
+    leaves = case.projections.leaves
+    if (not x.size or leaves is None or not all(rule.holds(case) for rule in JOIN_SUPPORTS)
+            or layer.use_bias or case.projections.recipe or leaves.kernels[0].shape[0] != x.shape[-1]):
+        return None
+    operands = prepared(x, leaves.layers, leaves)
+    inputs, matrix = operands.inputs[0], operands.kernels[0]
+
+    def local(tokens, weight):
+        out = squared_product(tokens.reshape(-1, tokens.shape[-1]), weight, name, precision=layer.precision)
+        return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
+
+    placement = mapped_shards(inputs, (matrix,), (kernel_path(layer),), inputs.dtype, layer.precision)
+    if placement is None:
+        if not launched_whole(inputs, matrix):
+            return None
+        return local(inputs, matrix)
+    split, gathered = placement
+    return on_shards(local, split, (inputs, matrix), gathered=gathered)
+
+
 def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision) -> jax.Array:
     """`lhs @ rhs` with the accepted bias epilogue, its rows `lhs`'s leading axes."""
     out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
