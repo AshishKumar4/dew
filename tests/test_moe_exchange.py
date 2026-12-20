@@ -836,9 +836,18 @@ def test_an_exchange_compiled_for_eight_b300s_holds_as_much_whatever_rounds_it_m
             return x + (out if dispatch == "combined" else jnp.mean(out, axis=1).astype(x.dtype)), None
         return jax.lax.scan(layer, x, (ups, downs))[0]
 
-    def temporaries(capacity: int | None) -> int:
-        mapped = jax.shard_map(functools.partial(stack, capacity=capacity),
-                               in_specs=(P("expert"),) * 3 + (P(None, "expert"),) * 2, out_specs=P("expert"))
+    def compiled_for(capacity: int | None, *, unrolled: bool = False):
+        def run_stack(x, indices, weights, ups, downs):
+            if not unrolled:
+                return stack(x, indices, weights, ups, downs, capacity=capacity)
+            for idx in range(layers):
+                out = exchange(project, x, indices, (ups[idx], downs[idx]), weights, num_experts=experts,
+                               shards=shards, output_dtype=x.dtype, capacity=capacity)[0]
+                x = x + (out if dispatch == "combined" else jnp.mean(out, axis=1).astype(x.dtype))
+            return x
+
+        mapped = jax.shard_map(run_stack, in_specs=(P("expert"),) * 3 + (P(None, "expert"),) * 2,
+                               out_specs=P("expert"))
 
         def loss(x, indices, weights, ups, downs):
             return jnp.sum(jnp.square(mapped(x, indices, weights, ups, downs).astype(jnp.float32)))
@@ -849,12 +858,29 @@ def test_an_exchange_compiled_for_eight_b300s_holds_as_much_whatever_rounds_it_m
                   jax.ShapeDtypeStruct((layers, experts, width, features), jnp.bfloat16),
                   jax.ShapeDtypeStruct((layers, experts, features, width), jnp.bfloat16))
         placed = Expected((("expert", shards),), (P("expert"),) * 3 + (P(None, "expert"),) * 2, frozenset())
-        lowered = lowered_for(jax.grad(loss, argnums=(0, 2, 3, 4)), shapes, "sm103", placed)
-        return lowered.compile().memory_analysis().temp_size_in_bytes
+        return lowered_for(jax.grad(loss, argnums=(0, 2, 3, 4)), shapes, "sm103", placed).compile()
+
+    from dew.telemetry.instrumentation import hlo_instructions
 
     # A capacity of 32 slots an expert keeps a pair of devices to two shares of 128 slots: two rounds at most.
-    every, two = temporaries(None), temporaries(32)
+    every_exe, two_exe = compiled_for(None), compiled_for(32)
+    every, two = every_exe.memory_analysis().temp_size_in_bytes, two_exe.memory_analysis().temp_size_in_bytes
     assert every <= 1.02 * two, (every, two)
+    # Unrolled layers (as in an un-scanned decoder / spanned chunk, row 17915): unified `overflow_rounds`
+    # avoids duplicating round 0 and keeps `[slots, width]` buffers out of cross-layer residuals, while
+    # unrolled small-table `searchsorted` emits zero extra `while` loops over single-round baseline.
+    unrolled_exe = compiled_for(None, unrolled=True)
+    one_round_exe = compiled_for(16, unrolled=True)
+    unrolled_ops = [inst.op for inst in hlo_instructions(unrolled_exe).values()]
+    one_round_ops = [inst.op for inst in hlo_instructions(one_round_exe).values()]
+    extra = layers * (4 if dispatch == "combined" else 3)
+    assert unrolled_ops.count("while") <= one_round_ops.count("while") + extra, (
+        unrolled_ops.count("while"), one_round_ops.count("while"))
+    max_r2a = layers * (10 if dispatch == "combined" else 6)
+    assert unrolled_ops.count("ragged-all-to-all") <= max_r2a, unrolled_ops.count("ragged-all-to-all")
+    one_round_temp = one_round_exe.memory_analysis().temp_size_in_bytes
+    unrolled_temp = unrolled_exe.memory_analysis().temp_size_in_bytes
+    assert unrolled_temp <= 1.05 * one_round_temp, (unrolled_temp, one_round_temp)
 
 
 def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs():
