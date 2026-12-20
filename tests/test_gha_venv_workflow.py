@@ -20,17 +20,14 @@ def _step_by_id(job: dict, step_id: str) -> dict:
 def _assert_shard_editable_uses_rust_handoff(
     workflow: dict, tmp_path: Path, install_script: str,
 ) -> None:
-    """`shards-run` stages its verified Rust handoff BEFORE `Install locked CPU environments for shard`
-    under its real `if` condition and publishes the four `DEW_RUST_*`/`CARGO_TARGET_DIR` bindings via
+    """Both `shards-run` and `lint-shard` stage the verified Rust handoff BEFORE their install step
+    under their real `if` condition and publish the four `DEW_RUST_*`/`CARGO_TARGET_DIR` bindings via
     `GITHUB_ENV`, so both cold venv misses and cached refreshes consume the handoff with zero Cargo."""
-    shards = workflow["jobs"]["shards-run"]
-    stage_step = _step_by_id(shards, "stage-rust-handoff")
     real_so = ROOT / "src/_rime.abi3.so"
     assert real_so.is_file() and real_so.stat().st_size > 0
     repo = tmp_path / "shard-setup-repo"
-    plan_home, shard_home = tmp_path / "plan-setup-home", tmp_path / "shard-setup-home"
-    rtmp = tmp_path / "shard-setup-tmp"
-    for d in (plan_home, shard_home, rtmp):
+    plan_home, rtmp = tmp_path / "plan-setup-home", tmp_path / "shard-setup-tmp"
+    for d in (plan_home, rtmp):
         d.mkdir()
     cargo_log, built_out = tmp_path / "shard-setup-cargo.log", tmp_path / "shard-setup-built"
     laid(repo, {
@@ -77,7 +74,7 @@ def _assert_shard_editable_uses_rust_handoff(
         "CARGO_LOG": str(cargo_log), "BUILT_OUT": str(built_out),
     }
 
-    # Planner builds in its own separate `plan_home`; shard starts with an empty `shard_home`.
+    # Planner builds in its own separate `plan_home`; each shard starts with an empty `shard_home`.
     plan_pb = tmp_path / "plan-pb"
     subprocess.run(["sh", "tools/build_rust.sh"], cwd=repo, check=True,
                    env={**base_env, "HOME": str(plan_home), "DEW_RUST_PREBUILT": str(plan_pb)})
@@ -85,36 +82,42 @@ def _assert_shard_editable_uses_rust_handoff(
     handoff = rtmp / "rust-handoff"
     handoff.mkdir()
     shutil.copy2(real_so, handoff / "_rime.abi3.so")
-    (handoff / "prebuilt-key").write_text(real_key + "\n")
 
-    def stage_with_actions_if(rust_artifact: str) -> dict[str, str]:
-        gh_env = rtmp / "github-env"
-        gh_env.write_text("")
-        env = {**base_env, "HOME": str(shard_home), "GITHUB_ENV": str(gh_env), "TRAP_CARGO": "1",
-               "ARMADA_INSTALL_PYTHONS": "3.12", "ARMADA_FIXTURES": "skip"}
-        cond = str(stage_step.get("if") or "").strip()
-        should_run = cond == f"needs.shards-plan.outputs.rust_artifact == {rust_artifact!r}"
-        if should_run:
-            subprocess.run(["bash", "-c", stage_step["run"]], cwd=repo, check=True, env=env)
-        env.update(dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line))
-        return env
+    for plan_name, shard_name in (("shards-plan", "shards-run"), ("lint-plan", "lint-shard")):
+        stage_step = _step_by_id(workflow["jobs"][shard_name], "stage-rust-handoff")
+        shard_home = tmp_path / f"{shard_name}-setup-home"
+        shard_home.mkdir()
+        (handoff / "prebuilt-key").write_text(real_key + "\n")
 
-    shard_env = stage_with_actions_if("true")
-    for hit_312 in ("", "true"):
+        def stage_with_actions_if(
+            rust_artifact: str, *, _s=stage_step, _p=plan_name, _h=shard_home,
+        ) -> dict[str, str]:
+            gh_env = rtmp / f"{_p}-github-env"
+            gh_env.write_text("")
+            env = {**base_env, "HOME": str(_h), "GITHUB_ENV": str(gh_env), "TRAP_CARGO": "1",
+                   "ARMADA_INSTALL_PYTHONS": "3.12", "ARMADA_FIXTURES": "skip"}
+            cond = str(_s.get("if") or "").strip()
+            assert cond == f"needs.{_p}.outputs.rust_artifact == {rust_artifact!r}", (cond, _p)
+            subprocess.run(["bash", "-c", _s["run"]], cwd=repo, check=True, env=env)
+            env.update(dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line))
+            return env
+
+        shard_env = stage_with_actions_if("true")
+        for hit_312 in ("", "true"):
+            cargo_log.write_text("")
+            shutil.rmtree(built_out, ignore_errors=True)
+            subprocess.run(["bash", "-c", install_script], cwd=repo, check=True,
+                           env={**shard_env, "HIT_312": hit_312})
+            assert cargo_log.read_text() == ""
+            assert (built_out / "_rime.abi3.so").read_bytes() == real_so.read_bytes()
+
+        # Wrong handoff key fails closed during shard environment setup without invoking Cargo.
+        (handoff / "prebuilt-key").write_text("0" * 32 + "\n")
+        bad_env = stage_with_actions_if("true")
         cargo_log.write_text("")
-        shutil.rmtree(built_out, ignore_errors=True)
-        subprocess.run(["bash", "-c", install_script], cwd=repo, check=True,
-                       env={**shard_env, "HIT_312": hit_312})
-        assert cargo_log.read_text() == ""
-        assert (built_out / "_rime.abi3.so").read_bytes() == real_so.read_bytes()
-
-    # Wrong handoff key fails closed during shard environment setup without invoking Cargo.
-    (handoff / "prebuilt-key").write_text("0" * 32 + "\n")
-    bad_env = stage_with_actions_if("true")
-    cargo_log.write_text("")
-    bad = subprocess.run(["bash", "-c", install_script], cwd=repo, capture_output=True, text=True,
-                         env={**bad_env, "HIT_312": "true"})
-    assert bad.returncode != 0 and cargo_log.read_text() == ""
+        bad = subprocess.run(["bash", "-c", install_script], cwd=repo, capture_output=True, text=True,
+                             env={**bad_env, "HIT_312": "true"})
+        assert bad.returncode != 0 and cargo_log.read_text() == ""
 
 
 def test_train_gha_prebuilt_venv_cache_install(tmp_path: Path) -> None:
