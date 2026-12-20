@@ -1232,16 +1232,99 @@ def _assert_unsealed_sweep_and_tpu_provenance(
     _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native)
 
 
+def _build_pjrt_stub(directory, name: str, tag: int) -> str:
+    """Compile a minimal ELF PJRT C API shared library with a distinct GNU build-id for `tag`."""
+    import shutil
+    import subprocess
+
+    compiler = shutil.which("cc")
+    assert compiler is not None, "stand-in PJRT plugins require the host C compiler, cc"
+    source = directory / f"{name}.c"
+    target = directory / f"{name}.so"
+    source.write_text(
+        "#include <stddef.h>\n#include <stdint.h>\n"
+        "struct PjrtApiStub { size_t struct_size; void *ext; size_t ver_size; void *ver_ext; "
+        "int32_t major; int32_t minor; uint64_t pad[256]; };\n"
+        "static const struct PjrtApiStub kApi = {\n"
+        f"    sizeof(struct PjrtApiStub), NULL, 24, NULL, 0, 50, {{ {tag}ULL }},\n"
+        "};\n"
+        "const void *GetPjrtApi(void) { return &kApi; }\n"
+    )
+    subprocess.run(
+        [compiler, "-shared", "-fPIC", "-Wl,--build-id=sha1", "-o", str(target), str(source)],
+        check=True,
+    )
+    return str(target)
+
+
+_TPU_LOADED_PROBE = """
+import json, os, sys, types
+from pathlib import Path
+import jax
+from jax._src import xla_bridge
+from jaxlib import xla_client
+from dew import _builds, _cache
+from dew.nn.kernels import generation, pick_store, tuning, tuning_run
+from test_tuning import _trace_native_gemm
+
+mode, tpu_so, other_so, alt_so, picks_path, build_arg = sys.argv[1:7]
+os.environ.pop("TPU_LIBRARY_PATH", None)
+if other_so:
+    xla_bridge.register_plugin("other_pjrt", library_path=other_so, build="other-9")
+    pre_id = _builds.tpu_compiler_identity()
+    assert pre_id is None or "other-9" not in pre_id
+if build_arg:
+    xla_bridge.register_plugin("tpu", library_path=tpu_so, build=build_arg)
+else:
+    xla_client.load_pjrt_plugin_dynamically("tpu", tpu_so)
+xla_bridge._backends["tpu"] = types.SimpleNamespace(platform_version="PJRT C API\\nlibtpu version 0.1.same")
+jax.default_backend = lambda: "tpu"
+_cache.keeps_picks = lambda: True
+_cache.kernel_picks_path = lambda _kind: picks_path
+
+with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+    timed_small, small_specs, ba = _trace_native_gemm(256, 128, 128)
+    p_native = tuning_run._priced(timed_small, small_specs)
+    cfg = list(ba.autotuning_configs)[0]
+ident = _builds.tpu_compiler_identity()
+code = tuning_run._calibration_code(ba.op)
+assert ident is not None and ident.startswith("tpu-loaded:"), f"unexpected ident: {ident!r}"
+assert code is not None, f"unexpected code: {code!r}"
+if mode == "write":
+    fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
+    with generation.assumed("sm100"):
+        bm = tuning_run._benchmarks({cfg: (fake_run, 1.0, 2.0)}, {}, {cfg: p_native}, calibration_code=code)
+        Path(picks_path).write_text(pick_store.dumps_picks("TPU v5e", [(ba, tuning.Timings(bm))]))
+    assert len(tuning_run._stored_rows("TPU v5e")) == 1
+    # Retargeting TPU_LIBRARY_PATH and replacing the path atomically on disk never alters live identity.
+    os.environ["TPU_LIBRARY_PATH"] = alt_so
+    os.replace(alt_so, tpu_so)
+    assert _builds.tpu_compiler_identity() == ident
+    assert tuning_run._calibration_code(ba.op) == code
+    assert len(tuning_run._stored_rows("TPU v5e")) == 1
+print(json.dumps({
+    "ident": ident,
+    "code": code,
+    "rows": len(tuning_run._stored_rows("TPU v5e")),
+    "picks": len(pick_store._stored_picks("TPU v5e")),
+}))
+"""
+
+
 def _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native) -> None:
-    """Verify configured in-place TPU library invalidation (isolated via `xla_client.pjrt_plugin_loaded`),
-    non-fatal disappearance, and registered `'tpu'` backend provenance independent of unrelated PJRT
-    providers or a retargeted `TPU_LIBRARY_PATH`."""
+    """Verify configured in-place TPU library invalidation and real isolated-process PJRT registration,
+    in-memory ELF build-id sealing, and persisted calibration rejection across builds sharing
+    `platform_version`."""
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
     import types
 
-    from jax._src import xla_bridge
     from jaxlib import xla_client
 
-    from dew import _builds, _cache
+    from dew import _cache
 
     tpu_lib = tmp_path / "libtpu.so"
     tpu_lib.write_bytes(b"libtpu-build-v1")
@@ -1272,24 +1355,39 @@ def _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native) -> None
         # A disappearing configured file is unsealable (`None`), never fatal to a measured sweep.
         tpu_lib.unlink()
         assert tuning_run._calibration_code(ba.op) is None
-        tpu_lib.write_bytes(b"libtpu-retargeted")
 
-        # When JAX has loaded its registered `'tpu'` PJRT plugin, provenance comes strictly from the
-        # registered `'tpu'` backend client — never another PJRT provider or a retargeted env path.
-        mp.setattr(xla_client, "pjrt_plugin_loaded", lambda name: name == "tpu")
-        mp.setattr(
-            xla_bridge, "_backends",
-            {"other_pjrt": types.SimpleNamespace(platform_version="other-provider-v9")},
+    # Exercise real PJRT plugin loading and `register_plugin(..., build=...)` in isolated processes.
+    so_dir = tmp_path / "pjrt_stubs"
+    so_dir.mkdir()
+    tpu_a = _build_pjrt_stub(so_dir, "tpu_a", 1)
+    tpu_a_copy = str(so_dir / "tpu_a_copy.so")
+    shutil.copy2(tpu_a, tpu_a_copy)
+    tpu_b = _build_pjrt_stub(so_dir, "tpu_b", 2)
+    tpu_b_copy = str(so_dir / "tpu_b_copy.so")
+    shutil.copy2(tpu_b, tpu_b_copy)
+    other_so = _build_pjrt_stub(so_dir, "other", 3)
+    loaded_picks = str(tmp_path / "loaded_tpu_picks.json")
+    tests_dir = os.path.dirname(os.path.abspath(__file__))
+    src_dir = os.path.join(os.path.dirname(tests_dir), "src")
+    py_path = os.pathsep.join(filter(None, (src_dir, tests_dir, os.environ.get("PYTHONPATH"))))
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": py_path}
+
+    def _run_probe(mode: str, plugin: str, other: str, alt: str, build: str) -> dict[str, object]:
+        proc = subprocess.run(
+            [sys.executable, "-c", _TPU_LOADED_PROBE, mode, plugin, other, alt, loaded_picks, build],
+            capture_output=True, text=True, check=False, env=env, timeout=120,
         )
-        assert _builds.tpu_compiler_identity() is None
-        mp.setattr(
-            xla_bridge, "_backends",
-            {
-                "other_pjrt": types.SimpleNamespace(platform_version="other-provider-v9"),
-                "tpu": types.SimpleNamespace(platform_version="PJRT C API\nlibtpu version 0.1.a"),
-            },
-        )
-        assert _builds.tpu_compiler_identity() == "tpu-backend:PJRT C API\nlibtpu version 0.1.a"
+        assert proc.returncode == 0, f"probe {mode} failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    res_a = _run_probe("write", tpu_a, other_so, tpu_b_copy, "")
+    res_b = _run_probe("read", tpu_b, "", "", "")
+    res_reg = _run_probe("read", tpu_a_copy, "", "", "custom-build-2")
+    assert res_a["rows"] == 1 and res_a["picks"] == 1 and "elf=" in str(res_a["ident"])
+    assert res_b["code"] != res_a["code"] and res_b["ident"] != res_a["ident"]
+    assert res_b["rows"] == 0 and res_b["picks"] == 1
+    assert "build=custom-build-2" in str(res_reg["ident"])
+    assert res_reg["code"] != res_a["code"] and res_reg["rows"] == 0 and res_reg["picks"] == 1
 
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
