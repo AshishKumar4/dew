@@ -599,7 +599,7 @@ class Repack(NamedTuple):
             array = jnp.broadcast_to(array, (groups * rows, *array.shape[1:]))
         grouped = _placed_groups(array.reshape(groups, rows, *array.shape[1:]), self.source)
         with typed_mesh(grouped):
-            picked = jax.vmap(lambda held, index: held[index])(grouped, self.source[:, :size, 0])
+            picked = jax.vmap(_in_bounds)(grouped, self.source[:, :size, 0])
         return picked.reshape(groups * size, *array.shape[1:])
 
     @property
@@ -633,7 +633,7 @@ class Repack(NamedTuple):
         grouped = _placed_groups(jnp.asarray(values).reshape(groups, rows, length, *jnp.shape(values)[2:]),
                                  self.source)
         with typed_mesh(grouped):
-            picked = jax.vmap(lambda held, source: held[jnp.maximum(source, 0), slots])(
+            picked = jax.vmap(lambda held, source: _in_bounds(held, (jnp.maximum(source, 0), slots)))(
                 whole_along(grouped, 2), self.source[:, :size])
         return picked.reshape(groups * size, length, *picked.shape[3:])
 
@@ -801,7 +801,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     def scattered(full, part, size: int, axis: int = 0) -> jax.Array:
         if plan.heads is None:
             def back_rows(held, ran, placed):
-                took = ran[jnp.clip(placed, 0, size - 1)]
+                took = _in_bounds(ran, jnp.clip(placed, 0, size - 1))
                 return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 1)), took, held)
 
             with typed_mesh(plan.placed):
@@ -809,7 +809,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                                                      plan.placed[:, :, 0]), axis)
 
         def back(held, ran, placed):
-            took = ran[jnp.clip(placed, 0, size - 1), slots]
+            took = _in_bounds(ran, (jnp.clip(placed, 0, size - 1), slots))
             return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 2)), took, held)
 
         # A compacted row's slot read from its rows whole along their slots, as `Repack.gathered` reads them.
@@ -896,6 +896,12 @@ def _slots_as(rows: jax.Array, like: jax.Array) -> jax.Array:
     entries = (*own.spec.partitions, *(None,) * rows.ndim)[:rows.ndim]
     return jax.sharding.reshard(
         rows, NamedSharding(own.mesh, own.spec.update(partitions=(entries[0], split, *entries[2:]))))
+
+
+def _in_bounds(array: jax.Array, index) -> jax.Array:
+    """Read `array[index]` with guaranteed nonnegative in-bounds indices, suppressing JAX's default
+    signed-index wraparound (`wrap_negative_indices=False`, row 18030)."""
+    return array.at[index].get(mode="promise_in_bounds", wrap_negative_indices=False)
 
 
 def _placed_groups(grouped: jax.Array, like: jax.Array) -> jax.Array:
