@@ -28,8 +28,18 @@ def _step_by_id(job: dict, step_id: str) -> dict:
     return next(s for s in job["steps"] if s.get("id") == step_id)
 
 
+def _step_by_name(job: dict, name: str) -> dict:
+    return next(s for s in job["steps"] if s.get("name") == name)
+
+
 def _step_uses(job: dict, prefix: str) -> dict:
     return next(s for s in job["steps"] if str(s.get("uses", "")).startswith(prefix))
+
+
+def _git_commit(repo: Path, msg: str) -> str:
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", msg], cwd=repo, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
 
 def _parse_gh_out(path: Path) -> dict[str, str]:
@@ -131,15 +141,15 @@ def _assert_shards_workflow_wiring(workflow: dict) -> None:
         assert p_job["outputs"]["rust_artifact"] == "${{ steps.rust.outputs.artifact }}"
         assert p_job["outputs"]["rust_source"] == "${{ steps.rust.outputs.source }}"
         assert p_job["outputs"]["rust_rejected"] == "${{ steps.verify-rust.outputs.rejected }}"
-        fin_step = next(s for s in f_job["steps"] if s.get("name") == f_step)
+        fin_dl = _step_uses(f_job, "actions/download-artifact@")
+        assert fin_dl.get("id") == "download-shards" and fin_dl.get("continue-on-error") is True
+        fin_step = _step_by_name(f_job, f_step)
+        assert fin_step["env"]["DOWNLOAD_OUTCOME"] == "${{ steps.download-shards.outcome }}"
         assert fin_step["env"]["RUST_SOURCE"] == f"${{{{ needs.{p_name}.outputs.rust_source }}}}"
         assert fin_step["env"]["RUST_REJECTED"] == f"${{{{ needs.{p_name}.outputs.rust_rejected }}}}"
-        assert any(
-            s.get("uses", "").startswith("actions/upload-artifact@")
-            and (s.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
-            and (s.get("with") or {}).get("path") == "${{ runner.temp }}/rust-handoff"
-            for s in p_job["steps"]
-        )
+        up_step = _step_uses(p_job, "actions/upload-artifact@")
+        assert (up_step.get("with") or {}).get("name") == "rust-artifacts-${{ inputs.nonce }}"
+        assert (up_step.get("with") or {}).get("path") == "${{ runner.temp }}/rust-handoff"
         s_steps = s_job["steps"]
         assert not any(
             str(s.get("uses", "")).startswith("actions/cache/")
@@ -242,9 +252,7 @@ def _run_warm_cache_steps(workflow: dict, repo: Path, env: dict[str, str]) -> No
         cwd=repo, check=True, env={**env, "GITHUB_OUTPUT": str(build_out)},
     )
     b_out = _parse_gh_out(build_out)
-    pub_step = next(
-        s for s in warm_job["steps"] if s.get("name") == "Publish rust/'s extension to Actions cache"
-    )
+    pub_step = _step_by_name(warm_job, "Publish rust/'s extension to Actions cache")
     subprocess.run(
         ["bash", "-c", pub_step["run"]], cwd=repo, check=True,
         env={**env, "BUILT_PREBUILT": b_out.get("prebuilt", ""), "BUILT_KEY": b_out.get("key", "")},
@@ -252,27 +260,30 @@ def _run_warm_cache_steps(workflow: dict, repo: Path, env: dict[str, str]) -> No
 
 
 def _run_finalize_receipt(
-    workflow: dict, tmp_path: Path, tag: str, plan_out: dict[str, str],
+    workflow: dict, tmp_path: Path, tag: str, plan_out: dict[str, str], *,
+    download_outcome: str = "success", partial_shard: dict | None = None,
 ) -> dict:
-    fin_step = next(
-        s for s in workflow["jobs"]["shards-finalize"]["steps"]
-        if s.get("name") == "Assemble shards receipt"
-    )
+    fin_job = workflow["jobs"]["shards-finalize"]
+    dl_step = _step_uses(fin_job, "actions/download-artifact@")
+    fin_step = _step_by_name(fin_job, "Assemble shards receipt")
+    prior_failed = download_outcome != "success" and not dl_step.get("continue-on-error")
+    if not _eval_gh_if(fin_step.get("if"), prior_failed=prior_failed):
+        return {}
     rtmp = tmp_path / f"fin-{tag}"
-    rtmp.mkdir()
-    subprocess.run(
-        ["bash", "-c", fin_step["run"]], check=True,
-        env={
-            **os.environ,
-            "RUNNER_TEMP": str(rtmp),
-            "INPUT_SHA": "a" * 40,
-            "INPUT_BASE": "b" * 40,
-            "INPUT_NONCE": f"nonce-{tag}",
-            "EXPECTED_JSON": "[0]",
-            "RUST_SOURCE": plan_out.get("source", ""),
-            "RUST_REJECTED": plan_out.get("rejected", ""),
-        },
-    )
+    shards_dir = rtmp / "shards"
+    shards_dir.mkdir(parents=True)
+    if partial_shard is not None:
+        (shards_dir / "shard-0.json").write_text(json.dumps(partial_shard))
+        (shards_dir / "shard-0-artifacts.tar.gz").write_bytes(b"partial-tar")
+    env = {
+        **os.environ, "RUNNER_TEMP": str(rtmp), "INPUT_SHA": "a" * 40, "INPUT_BASE": "b" * 40,
+        "INPUT_NONCE": f"nonce-{tag}", "EXPECTED_JSON": "[0]",
+        "RUST_SOURCE": plan_out.get("source", ""), "RUST_REJECTED": plan_out.get("rejected", ""),
+    }
+    if (fin_step.get("env") or {}).get("DOWNLOAD_OUTCOME") == "${{ steps.download-shards.outcome }}":
+        env["DOWNLOAD_OUTCOME"] = download_outcome
+    subprocess.run(["bash", "-c", fin_step["run"]], check=True, env=env)
+    assert download_outcome == "success" or not (rtmp / "receipt/shard-0-artifacts.tar.gz").exists()
     return json.loads((rtmp / "receipt/receipt.json").read_text())
 
 
@@ -301,11 +312,8 @@ def _assert_shards_plan_aborts(
     loader_tmp.mkdir()
     cargo_log.write_text("")
     loader_rc, loader_parsed = _run_plan_steps(
-        workflow, repo,
-        {
-            **plan_env, "PATH": f"{broken_bin}:{plan_env['PATH']}",
-            "RUNNER_TEMP": str(loader_tmp), "GITHUB_OUTPUT": str(loader_out),
-        },
+        workflow, repo, {**plan_env, "PATH": f"{broken_bin}:{plan_env['PATH']}",
+                         "RUNNER_TEMP": str(loader_tmp), "GITHUB_OUTPUT": str(loader_out)},
         check=False,
     )
     assert loader_rc != 0 and loader_parsed == {"rejected": "", "verified": "true"}
@@ -350,14 +358,9 @@ def _assert_warm_cache_repairs_rejected_hit(
     del_step = _step_by_id(warm_job, "delete-rejected-rust")
     verify_step = _step_by_id(warm_job, "verify-rust")
     build_step = _step_by_id(warm_job, "rust-build")
-    pub_step = next(
-        s for s in warm_job["steps"] if s.get("name") == "Publish rust/'s extension to Actions cache"
-    )
-    save_step = next(
-        s for s in warm_job["steps"]
-        if str(s.get("uses", "")).startswith("actions/cache/save@")
-        and (s.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
-    )
+    pub_step = _step_by_name(warm_job, "Publish rust/'s extension to Actions cache")
+    save_step = _step_uses(warm_job, "actions/cache/save@")
+    assert (save_step.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
     gh_bin, gh_log = tmp_path / "warm-gh-bin", tmp_path / "warm-gh.log"
     gh_bin.mkdir()
     (gh_bin / "gh").write_text('#!/bin/sh\necho "$*" >> "$GH_LOG"\n')
@@ -449,9 +452,7 @@ def _assert_lint_collected_handoff(
         "import sys\nassert sys.argv[1:] == ['fetch', '--absent']\n",
     )
     lint_shard = workflow["jobs"]["lint-shard"]
-    dl_step = next(
-        s for s in lint_shard["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")
-    )
+    dl_step = _step_uses(lint_shard, "actions/download-artifact@")
     stage_step = _step_by_id(lint_shard, "stage-rust-handoff")
     collect_py, collect_seen = tmp_path / "collect-python", tmp_path / "collect-seen"
     collect_py.write_text(
@@ -507,7 +508,7 @@ def _assert_lint_rejection_handoff(
     plan_upload = _step_uses(lint_plan, "actions/upload-artifact@")
     shard_upload = _step_uses(lint_shard, "actions/upload-artifact@")
     fin_download = _step_uses(lint_fin, "actions/download-artifact@")
-    lint_fin_step = next(s for s in lint_fin["steps"] if s.get("name") == "Assemble lint receipt")
+    lint_fin_step = _step_by_name(lint_fin, "Assemble lint receipt")
     assert (fin_download.get("with") or {}).get("merge-multiple") is True
     nonce = "nonce-lint"
     shard_art = shard_upload["with"]["name"].replace(
@@ -523,9 +524,13 @@ def _assert_lint_rejection_handoff(
         return {plan_upload["with"]["name"].replace("${{ inputs.nonce }}", nonce): src}
 
     def finalize_lint(
-        tag: str, plan_out: dict[str, str], shard_json: Path | None, *, plan_failed: bool,
+        tag: str, plan_out: dict[str, str], shard_json: Path | None, *,
+        plan_failed: bool, download_outcome: str = "success",
     ) -> dict:
         if not _eval_gh_if(lint_fin.get("if"), mode="lint", prior_failed=plan_failed):
+            return {}
+        prior_failed = download_outcome != "success" and not fin_download.get("continue-on-error")
+        if not _eval_gh_if(lint_fin_step.get("if"), prior_failed=prior_failed):
             return {}
         fin_tmp = tmp_path / f"lint-fin-{tag}"
         dest = Path(fin_download["with"]["path"].replace("${{ runner.temp }}", str(fin_tmp)))
@@ -533,13 +538,12 @@ def _assert_lint_rejection_handoff(
         can_transfer = _eval_gh_if(shard_upload.get("if")) and _eval_gh_if(fin_download.get("if"))
         if shard_json is not None and can_transfer:
             shutil.copy(shard_json, dest / shard_json.name)
-        assert _eval_gh_if(lint_fin_step.get("if"))
-        subprocess.run(
-            ["bash", "-c", lint_fin_step["run"]], check=True,
-            env={**os.environ, "RUNNER_TEMP": str(fin_tmp), "INPUT_SHA": "a" * 40,
-                 "INPUT_BASE": "b" * 40, "INPUT_NONCE": nonce, "EXPECTED_JSON": '["collect-3.12"]',
-                 "RUST_SOURCE": plan_out.get("source", ""), "RUST_REJECTED": plan_out.get("rejected", "")},
-        )
+        env = {**os.environ, "RUNNER_TEMP": str(fin_tmp), "INPUT_SHA": "a" * 40, "INPUT_BASE": "b" * 40,
+               "INPUT_NONCE": nonce, "EXPECTED_JSON": '["collect-3.12"]',
+               "RUST_SOURCE": plan_out.get("source", ""), "RUST_REJECTED": plan_out.get("rejected", "")}
+        if (lint_fin_step.get("env") or {}).get("DOWNLOAD_OUTCOME") == "${{ steps.download-shards.outcome }}":
+            env["DOWNLOAD_OUTCOME"] = download_outcome
+        subprocess.run(["bash", "-c", lint_fin_step["run"]], check=True, env=env)
         return json.loads((fin_tmp / "receipt/receipt.json").read_text())
 
     # 1. Corrupt cache + failed build in `lint-plan`: upload/shards skip; `lint-finalize` runs via always().
@@ -590,6 +594,12 @@ def _assert_lint_rejection_handoff(
     post_gate = finalize_lint("post-gate", ok_out, shard_out, plan_failed=False)
     assert post_gate["conclusion"] == "failure"
     assert post_gate["rust_rejected"] == [f"{real_key}:digest-mismatch"]
+    for bad_outcome in ("failure", ""):
+        dl_fail = finalize_lint(f"dl-{bad_outcome or 'empty'}", ok_out, shard_out,
+                                plan_failed=False, download_outcome=bad_outcome)
+        assert dl_fail["conclusion"] == "infra" and dl_fail["outcomes"] == {}
+        assert dl_fail["missing_gates"] == ["collect-3.12"]
+        assert dl_fail["rust_rejected"] == [f"{real_key}:digest-mismatch"]
 
 
 def _assert_shards_plan_receipt_ingress(
@@ -621,6 +631,15 @@ def _assert_shards_plan_receipt_ingress(
         assert _run_finalize_receipt(workflow, tmp_path, tag, out)["rust_handoff"] == {
             "source": source, "rejected": expected_list,
         }
+        if rejected:
+            for bad_outcome in ("failure", ""):
+                dl_bad = _run_finalize_receipt(
+                    workflow, tmp_path, f"{tag}-dl-{bad_outcome or 'empty'}", out,
+                    download_outcome=bad_outcome, partial_shard={"0": {"exit": 0}},
+                )
+                assert dl_bad["conclusion"] == "infra" and dl_bad["tasks"] == {}
+                assert dl_bad["missing_indices"] == [0]
+                assert dl_bad["rust_handoff"] == {"source": source, "rejected": expected_list}
         assert cargo_log.read_text().splitlines() == expected_cargo
         assert len(sha_log.read_text().splitlines()) == expected_hashes
         handoff = runner_tmp / "rust-handoff"
@@ -788,8 +807,7 @@ def _assert_historical_home_cache_handoff(
         'cp "$kept" "$dest"\n',
     )
     (hist_repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
-    subprocess.run(["git", "add", "-A"], cwd=hist_repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "historical home-cache build"], cwd=hist_repo, check=True)
+    _git_commit(hist_repo, "historical home-cache build")
     hist_home = tmp_path / "hist-plan-home"
     hist_tmp, hist_out = tmp_path / "hist-plan-tmp", tmp_path / "hist-out"
     hist_tmp.mkdir()
@@ -804,9 +822,7 @@ def _assert_historical_home_cache_handoff(
     (hist_repo / "tools/rust_toolchain.sh").write_text(
         'echo "unexpected-hist-cargo" >> "$CARGO_LOG"\nexit 99\n',
     )
-    subprocess.run(["git", "add", "tools/rust_toolchain.sh"], cwd=hist_repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "trap hist cargo"], cwd=hist_repo, check=True)
-    hist_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=hist_repo, text=True).strip()
+    hist_sha = _git_commit(hist_repo, "trap hist cargo")
 
     cargo_log.write_text("")
     shard_home = tmp_path / "hist-shard-home"
@@ -837,15 +853,11 @@ def _assert_shards_run_handoff(
     """Execute the real `shards-run` driver from `train-gha.yml` with Cargo trapped: modern and legacy
     pre-helper shards consume the verified handoff with zero Cargo; missing handoff fails before
     launching tasks and wrong-key legacy handoff fails closed without invoking Cargo."""
-    cap_script = next(s for s in workflow["jobs"]["shards-run"]["steps"] if s.get("id") == "rust-cap")["run"]
+    cap_script = _step_by_id(workflow["jobs"]["shards-run"], "rust-cap")["run"]
     stage_script = _step_by_id(workflow["jobs"]["shards-run"], "stage-rust-handoff")["run"]
-    run_script = next(
-        s for s in workflow["jobs"]["shards-run"]["steps"] if s.get("name") == "Run shard CPU tasks"
-    )["run"]
+    run_script = _step_by_name(workflow["jobs"]["shards-run"], "Run shard CPU tasks")["run"]
     (repo / "tools/rust_toolchain.sh").write_text('echo "unexpected-shard-cargo" >> "$CARGO_LOG"\nexit 99\n')
-    subprocess.run(["git", "add", "tools/rust_toolchain.sh"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "trap cargo on shards"], cwd=repo, check=True)
-    modern_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    modern_sha = _git_commit(repo, "trap cargo on shards")
     shards_payload = base64.b64encode(gzip.compress(json.dumps({
         "mainline": modern_sha,
         "shards": [{"id": 0, "tasks": [{"idx": 0, "name": "t0", "python": "3.12", "tests": "tests/t.py"}]}],
@@ -909,21 +921,17 @@ def _assert_shards_run_handoff(
         'cp "$CARGO_TARGET_DIR/release/lib_rime.so" "$dest"\n',
     )
     (legacy_repo / "tools/rust_toolchain.sh").write_text(orig_toolchain)
-    subprocess.run(["git", "add", "-A"], cwd=legacy_repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "legacy build"], cwd=legacy_repo, check=True)
+    _git_commit(legacy_repo, "legacy build")
     leg_tmp, leg_out = tmp_path / "legacy-plan-tmp", tmp_path / "legacy-plan-out"
     leg_tmp.mkdir()
     _, leg_parsed = _run_plan_steps(
-        workflow, legacy_repo,
-        {**plan_env, "RUNNER_TEMP": str(leg_tmp), "GITHUB_OUTPUT": str(leg_out)},
+        workflow, legacy_repo, {**plan_env, "RUNNER_TEMP": str(leg_tmp), "GITHUB_OUTPUT": str(leg_out)},
     )
     assert leg_parsed["artifact"] == "true"
     (legacy_repo / "tools/rust_toolchain.sh").write_text(
         'echo "unexpected-legacy-cargo" >> "$CARGO_LOG"\nexit 99\n',
     )
-    subprocess.run(["git", "add", "tools/rust_toolchain.sh"], cwd=legacy_repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "trap legacy cargo"], cwd=legacy_repo, check=True)
-    legacy_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=legacy_repo, text=True).strip()
+    legacy_sha = _git_commit(legacy_repo, "trap legacy cargo")
 
     cargo_log.write_text("")
     res_leg_ok = run_shard(legacy_repo, legacy_sha, leg_tmp)
@@ -961,29 +969,26 @@ def _assert_capabilities_parser(tmp_path: Path) -> None:
     def commit_cap(content: str | None, *, symlink_to: Path | None = None) -> str:
         target = cap_repo / "tools/armada/capabilities.json"
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists() or target.is_symlink():
-            target.unlink()
+        target.unlink(missing_ok=True)
         if symlink_to is not None:
             target.symlink_to(symlink_to)
         elif content is not None:
             target.write_text(content)
         else:
             (cap_repo / "README").write_text("base\n")
-        subprocess.run(["git", "add", "-A"], cwd=cap_repo, check=True)
-        subprocess.run(["git", "commit", "-qm", "cap"], cwd=cap_repo, check=True)
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cap_repo, text=True).strip()
+        return _git_commit(cap_repo, "cap")
 
-    assert caps_mod.gang_rust_ready(cap_repo, commit_cap(None)) is False
-    assert caps_mod.gang_rust_ready(cap_repo, commit_cap("{}")) is False
-    assert caps_mod.gang_rust_ready(cap_repo, commit_cap('{"gang_rust_ready": 1}')) is True
-    assert caps_mod.gang_rust_ready(cap_repo, commit_cap('{"gang_rust_ready": 2}')) is False
-    for bad_content in ('{"gang_rust_ready": 1.0}', '{"gang_rust_ready": true}', "{bad"):
-        with pytest.raises(ValueError):
-            caps_mod.gang_rust_ready(cap_repo, commit_cap(bad_content))
+    assert not caps_mod.gang_rust_ready(cap_repo, commit_cap(None))
+    assert not caps_mod.gang_rust_ready(cap_repo, commit_cap("{}"))
+    assert caps_mod.gang_rust_ready(cap_repo, commit_cap('{"gang_rust_ready": 1}'))
+    assert not caps_mod.gang_rust_ready(cap_repo, commit_cap('{"gang_rust_ready": 2}'))
     host_file = tmp_path / "host-caps.json"
     host_file.write_text('{"gang_rust_ready": 1}\n')
-    with pytest.raises(ValueError):
-        caps_mod.gang_rust_ready(cap_repo, commit_cap(None, symlink_to=host_file))
+    for bad in ('{"gang_rust_ready": 1.0}', '{"gang_rust_ready": true}', "{bad", None):
+        with pytest.raises(ValueError):
+            caps_mod.gang_rust_ready(
+                cap_repo, commit_cap(bad, symlink_to=host_file if bad is None else None),
+            )
 
 
 def test_train_gha_rust_cache_ingress_build_and_handoff(tmp_path: Path) -> None:
