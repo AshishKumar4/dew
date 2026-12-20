@@ -160,24 +160,70 @@ def _sized(distribution, file) -> bool:
         return False
 
 
-@functools.cache
-def file_digest(resolved: str, size: int, modified: int) -> str:
-    """The SHA-256 hex digest of `resolved`, cached per `(resolved, size, modified)` so a file rewritten in
-    place is read again."""
+_FILE_DIGESTS: dict[tuple[int, int, int, int], str] = {}
+
+
+def _digest_handle(handle) -> str:
+    """SHA-256 hex digest of an open binary file `handle`, bound to its `(dev, ino, size, mtime_ns)`."""
     import hashlib
 
-    del size, modified
-    with open(resolved, "rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+    st = os.fstat(handle.fileno())
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if (cached := _FILE_DIGESTS.get(key)) is not None:
+        return cached
+    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    _FILE_DIGESTS[key] = digest
+    return digest
 
 
-def tpu_compiler_identity() -> str | None:
-    """Content identity of the loaded TPU compiler library (`TPU_LIBRARY_PATH` or `libtpu`), or `None`
-    when no TPU library file can be resolved on a TPU host (shared by tuning provenance and pre-trace
-    AOT executable admission)."""
+def file_digest(path: str | os.PathLike[str]) -> str:
+    """SHA-256 hex digest of `path`, bound atomically to the opened file's `(dev, ino, size, mtime_ns)`."""
+    with open(path, "rb") as handle:
+        return _digest_handle(handle)
+
+
+def _mapped_tpu_entry(maps_path: str | os.PathLike[str]) -> tuple[str, int, int] | str | None:
+    """Return `(path, dev, inode)` for a `libtpu*.so` mapped into this process (`maps_path`), `'deleted'`
+    when the mapped library was unlinked or replaced on disk, or `None` when none is mapped."""
+    if not os.path.isfile(maps_path):
+        return None
+    with open(maps_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.split(None, 5)
+            if len(parts) < 6:
+                continue
+            mapped = parts[5].strip()
+            deleted = mapped.endswith(" (deleted)")
+            raw_path = mapped.removesuffix(" (deleted)") if deleted else mapped
+            base = os.path.basename(raw_path)
+            if not (base.startswith("libtpu") and ".so" in base):
+                continue
+            if deleted:
+                return "deleted"
+            maj, _, minor = parts[3].partition(":")
+            return raw_path, os.makedev(int(maj, 16), int(minor, 16)), int(parts[4])
+    return None
+
+
+def tpu_compiler_identity(maps_path: str | os.PathLike[str] = "/proc/self/maps") -> str | None:
+    """Content identity of the TPU compiler library loaded by this process (reading the mapped `libtpu*.so`
+    inode from `maps_path` first so a retargeted `TPU_LIBRARY_PATH` symlink cannot stamp timings from an
+    already-loaded client, else resolving `TPU_LIBRARY_PATH` or `libtpu`), or `None` when unsealable."""
     import importlib
     import importlib.util
 
+    mapped = _mapped_tpu_entry(maps_path)
+    if mapped == "deleted":
+        return None
+    if mapped is not None:
+        raw_path, expected_dev, expected_ino = mapped
+        if not os.path.isfile(raw_path):
+            return None
+        with open(raw_path, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+                return None
+            return f"libtpu:{_digest_handle(handle)}"
     lib_path = os.environ.get("TPU_LIBRARY_PATH")
     if not lib_path and importlib.util.find_spec("libtpu") is not None:
         mod = importlib.import_module("libtpu")
@@ -188,6 +234,4 @@ def tpu_compiler_identity() -> str | None:
             lib_path = os.path.join(os.path.dirname(mod.__file__), "libtpu.so")
     if not lib_path or not os.path.isfile(lib_path):
         return None
-    resolved = os.path.realpath(lib_path)
-    st = os.stat(resolved)
-    return f"{os.path.basename(resolved)}:{file_digest(resolved, st.st_size, st.st_mtime_ns)}"
+    return f"libtpu:{file_digest(lib_path)}"

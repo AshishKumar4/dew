@@ -110,11 +110,8 @@ def nvjitlink_libraries() -> list[str] | None:
     paths += re.findall(r"^\s*libnvJitLink\.so\S*\s.*=>\s*(\S+)$", listed, flags=re.M)
     named = []
     for path in dict.fromkeys(paths):
-        resolved = os.path.realpath(path)
         with contextlib.suppress(OSError):
-            held = os.stat(resolved)
-            digest = _builds.file_digest(resolved, held.st_size, held.st_mtime_ns)
-            named.append(f"{Path(path).name}:{digest}")
+            named.append(f"{Path(path).name}:{_builds.file_digest(path)}")
     return named
 
 
