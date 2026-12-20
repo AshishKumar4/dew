@@ -140,7 +140,7 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
             first = op.remaining(ba)
             refusals.refuse_launch(op, ba, first, {"kernel"})
             assert op.remaining(ba) == dataclasses.replace(first, warps=2 * first.warps), op
-            for config in norm_swiglu._relieving(first):
+            for config in op.relief(ba, first):
                 refusals.refuse_launch(op, ba, config, {"kernel"})
             assert not op.keeps(ba, first) and op.keeps(ba, op.remaining(ba)), op
     keys = {kind: dict(ba.autotuning_cache_key) for kind, ba in ops.items()}
@@ -834,7 +834,10 @@ def test_a_calibrated_sweep_keeps_normalized_derived_baseline(admitted):
     kind = "derived-baseline-gpu"
     family = tuning_run._family(op)
     # Price expected baseline dearest (3.0x) so only explicit derived-baseline retention keeps it.
-    priced_by_config = {c: 3.0 if c == expected else 1.0 + 0.01 * i for i, c in enumerate(space)}
+    priced_by_config = {
+        c: tuning_run._Priced(p := (3.0 if c == expected else 1.0 + 0.01 * i), p, 0.0)
+        for i, c in enumerate(space)
+    }
     cal_rows = [(kind, family, 1.0, 1.0 + 0.05 * (k % 3 - 1)) for k in range(tuning_run.CALIBRATED)]
     try:
         tuning_run._calibration(kind).measured(cal_rows)
@@ -939,19 +942,19 @@ def _mosaic_recurrence_replay():
 
 @lowers("sm90")
 def test_a_sweep_prices_a_pulled_launch_by_the_program_it_times():
-    """A pulled launch's price in a sweep (`_timed`, `_price`) is that of the program the sweep times, its
+    """A pulled launch's price in a sweep (`_timed`, `_priced`) is that of the program the sweep times, its
     forward and pullback together (`report.reversed_run`): a gated delta net's recurrence at its derived tiles
     on a compile-only H100 prices dearer pulled than its forward alone, by its backward walks' (row 17604)."""
     with generation.assumed("sm90"):
         mosaic_op, specs, fill, tiles = _mosaic_recurrence_replay()
-        alone, pulled = (tuning_run._price(tuning_run._timed(op, fill, tiles, None), specs)
+        alone, pulled = (tuning_run._priced(tuning_run._timed(op, fill, tiles, None), specs)
                          for op in (mosaic_op, dataclasses.replace(mosaic_op, pulled=True)))
-    assert alone is not None and pulled is not None and pulled > alone, (alone, pulled)
+    assert alone is not None and pulled is not None and pulled.seconds > alone.seconds, (alone, pulled)
 
 
 @lowers("sm90")
 def test_sweep_pricing_includes_xla_padding_and_excludes_unpriceable_replays_from_calibration():
-    """`tuning_run._price` accounts for candidate-dependent XLA padding/casts via `programs.flattened` +
+    """`tuning_run._priced` accounts for candidate-dependent XLA padding/casts via `programs.flattened` +
     `algebra.program.priced` (row 17848): pricing padded replays strictly above plain launches, matching
     `jax.jit`-wrapped pad+cast identically to inline pad+cast, charging an inner padded tensor when it also
     escapes, returning `None` on unpriceable XLA work (`gather`), and versioning `priced_seconds` so legacy
@@ -986,22 +989,24 @@ def test_sweep_pricing_includes_xla_padding_and_excludes_unpriceable_replays_fro
             o, h = plain(*arrays)
             return o[:, jnp.arange(256)], h
 
-        p_plain = tuning_run._price(plain, specs)
-        p_padded = tuning_run._price(padded, specs)
-        p_inline = tuning_run._price(inline_pad_cast, specs)
-        p_wrapped = tuning_run._price(wrapped_pad_cast, specs)
-        p_both = tuning_run._price(escaping_pad_and_cast, specs)
-        p_unpriceable = tuning_run._price(unpriceable, specs)
-    assert p_plain is not None and p_padded is not None and p_padded > p_plain, (p_plain, p_padded)
-    assert p_inline is not None and p_wrapped == p_inline, (p_inline, p_wrapped)
-    assert p_both is not None and p_both > p_wrapped, (p_both, p_wrapped)
+        p_plain = tuning_run._priced(plain, specs)
+        p_padded = tuning_run._priced(padded, specs)
+        p_inline = tuning_run._priced(inline_pad_cast, specs)
+        p_wrapped = tuning_run._priced(wrapped_pad_cast, specs)
+        p_both = tuning_run._priced(escaping_pad_and_cast, specs)
+        p_unpriceable = tuning_run._priced(unpriceable, specs)
+    assert p_plain is not None and p_padded is not None and p_padded.seconds > p_plain.seconds, (
+        p_plain, p_padded)
+    assert p_inline is not None and p_wrapped is not None and p_wrapped.seconds == p_inline.seconds, (
+        p_inline, p_wrapped)
+    assert p_both is not None and p_both.seconds > p_wrapped.seconds, (p_both, p_wrapped)
     assert p_unpriceable is None, p_unpriceable
     legacy = tokamax.BenchmarkData(
         evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
-        metadata={"priced_seconds": p_padded})
+        metadata={"priced_seconds": p_padded.seconds})
     current = tokamax.BenchmarkData(
         evaluation_times_ms=(0.1,), compile_time_ms=1.0, lower_time_ms=1.0,
-        metadata={"priced_seconds": p_padded, "price_version": tuning_run.PRICE_VERSION})
+        metadata={"priced_seconds": p_plain.seconds, "price_version": tuning_run.PRICE_VERSION})
     assert tuning_run._measured_row("H100", "rows", legacy) is None
     assert tuning_run._measured_row("H100", "rows", current) is not None
 
@@ -1012,17 +1017,18 @@ def test_sweep_pricing_includes_xla_padding_and_excludes_unpriceable_replays_fro
 
     g_specs = (jax.ShapeDtypeStruct((256, 128), jnp.bfloat16), jax.ShapeDtypeStruct((128, 128), jnp.bfloat16))
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        p_gemm = tuning_run._price(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16), g_specs)
-        p_gemm_pad = tuning_run._price(
+        p_gemm = tuning_run._priced(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16), g_specs)
+        p_gemm_pad = tuning_run._priced(
             lambda a, b: jnp.pad(gemm.gemm(a, b, out_dtype=jnp.bfloat16), ((0, 128), (0, 0))), g_specs)
-    assert p_gemm is not None and p_gemm_pad is not None and p_gemm_pad > p_gemm, (p_gemm, p_gemm_pad)
+    assert p_gemm is not None and p_gemm_pad is not None and p_gemm_pad.seconds > p_gemm.seconds, (
+        p_gemm, p_gemm_pad)
 
     def unpriced_schedule_xla(a, b):
         return jax.lax.erf_inv(gemm.gemm(a, b, out_dtype=jnp.bfloat16).astype(jnp.float32))
 
     with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
-        p_b200_plain = tuning_run._price(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16), g_specs)
-        p_b200_unpriced = tuning_run._price(unpriced_schedule_xla, g_specs)
+        p_b200_plain = tuning_run._priced(lambda a, b: gemm.gemm(a, b, out_dtype=jnp.bfloat16), g_specs)
+        p_b200_unpriced = tuning_run._priced(unpriced_schedule_xla, g_specs)
     assert p_b200_plain is not None and p_b200_unpriced is None, (p_b200_plain, p_b200_unpriced)
 
 
@@ -1051,3 +1057,148 @@ def test_clock_reader_resolves_pci_bus_via_devices_gpu_place():
     assert reader is not None and reader() == 1830 and seen_bus == [b"0000:12:00.0"], seen_bus
     assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=lambda _: None) is None
     assert tuning_run._clock_reader(device, nvml=_FakeNvml(), place_of=failing_place) is None
+
+
+def _trace_native_gemm(m: int, k: int, n: int):
+    """Trace a direct `MosaicGmm` launch on `sm100` without high-level wrapper XLA ops."""
+    from dew.nn import programs
+    from dew.nn.kernels import gemm, grouped_mosaic
+
+    a = jax.ShapeDtypeStruct((m, k), jnp.bfloat16)
+    b = jax.ShapeDtypeStruct((k, n), jnp.bfloat16)
+    with tuning.seen() as seen_ops:
+        jax.eval_shape(lambda x, y: gemm.gemm(x, y, out_dtype=jnp.bfloat16), a, b)
+    op, ba = seen_ops[0].launch
+    assert isinstance(op, grouped_mosaic.MosaicGmm)
+    tiles = op.derived(ba, generation.gpu_target())
+    assert tiles is not None
+    specs, fill = programs.holes(
+        (ba.args, ba.kwargs),
+        lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
+        is_leaf=lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
+    )
+    timed = tuning_run._timed(op, fill, tiles, None)
+    assert timed is not None
+    return timed, specs
+
+
+def _assert_pick_roundtrip_and_local_takeover(cal, shipped, p_native, p_padded) -> None:
+    """Verify native feature round-trip, XLA replay exclusion, anti-downgrade, and local Layer 2 takeover."""
+    import types
+
+    from dew.nn.kernels.pick_store import _timing, _timing_json
+
+    fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
+    bm = tuning_run._benchmarks({"native": (fake_run, 1.0, 2.0), "padded": (fake_run, 1.0, 2.0)}, {},
+                                {"native": p_native, "padded": p_padded})
+    row_native = tuning_run._measured_row("NVIDIA B200", "gemm", _timing(_timing_json(bm["native"])))
+    assert row_native is not None and len(row_native) == 5 and row_native[0] == "b200"
+    assert tuning_run._measured_row("NVIDIA B200", "gemm", _timing(_timing_json(bm["padded"]))) is None
+
+    # Eight featureless rows never downgrade an active shipped Layer 2 GBDT to Layer 1 alone; eight local
+    # feature rows activate the local Layer 2 GBDT for gemm while keeping shipped baseline for recurrence.
+    cal.measured([("NVIDIA B200", "gemm", p_native.seconds, p_native.seconds * 1.1)] * tuning_run.CALIBRATED)
+    assert cal.calibrator_for("b200", "gemm") is shipped
+    cal.measured([row_native] * tuning_run.CALIBRATED)
+    local_gemm = cal.calibrator_for("b200", "gemm")
+    assert local_gemm is not None and local_gemm is not shipped
+    assert local_gemm.has_gbdt and local_gemm.gbdt_active_for(sku="b200", family="gemm")
+    assert cal.calibrator_for("b200", "recurrence") is shipped
+
+
+@lowers("sm100")
+def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calibrates_recurrence():
+    """Dew's shipped Layer 2 GBDT `ResidualCalibrator` activates on sweep #1 via canonical `(sku, family)`
+    keys, changes shortlist order relative to Layer 1 alone, prunes priced candidates without skipping
+    unpriced ones, preserves shipped GBDT until local feature rows activate Layer 2, keeps mixed XLA replays
+    out of native calibration, and calibrates B200 recurrence tile pricing."""
+    import math
+
+    from test_recurrence_mosaic import resource_operands
+
+    from dew._rime import facts
+    from dew.nn.kernels import grouped_mosaic, norm_swiglu
+    from dew.nn.kernels.templates import attention_mosaic
+    from dew.nn.kernels.templates.recurrence import template as recurrence
+
+    # Canonical family classification covers all four kernel families and cross-module subclasses.
+    class _ForeignRows(norm_swiglu.RmsForward):
+        pass
+
+    assert tuning_run._family(grouped_mosaic.MosaicGmm()) == "gemm"
+    assert tuning_run._family(attention_mosaic.MosaicForward()) == "attention"
+    assert tuning_run._family(recurrence.MOSAIC) == "recurrence"
+    assert tuning_run._family(norm_swiglu.RmsForward()) == "rows"
+    assert tuning_run._family(_ForeignRows()) == "rows"
+
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+        timed_small, small_specs = _trace_native_gemm(256, 128, 128)
+        timed_large, large_specs = _trace_native_gemm(4096, 2048, 2048)
+        p_native = tuning_run._priced(timed_small, small_specs)
+        p_large = tuning_run._priced(timed_large, large_specs)
+        p_padded = tuning_run._priced(
+            lambda *xs: jnp.pad(timed_small(*xs), ((0, 128), (0, 0))), small_specs
+        )
+    assert p_native is not None and p_native.xla_seconds == 0.0
+    assert p_native.features is not None and len(p_native.features) == len(facts.RESIDUAL_FEATURE_NAMES)
+    assert p_large is not None and p_large.xla_seconds == 0.0 and p_large.features is not None
+    assert p_padded is not None and p_padded.xla_seconds > 0.0 and p_padded.seconds > p_native.seconds
+
+    # Fresh calibration for NVIDIA B200 uses the shipped GBDT on sweep #1 and moment-matches XLA replay work.
+    shipped = facts.default_calibrator()
+    cal = tuning_run._Calibration([], baseline=shipped)
+    assert cal.calibrator_for("b200", "gemm") is shipped
+    est_native = tuning_run._estimate_priced(shipped, p_native, "b200", "gemm")
+    est_padded = tuning_run._estimate_priced(shipped, p_padded, "b200", "gemm")
+    assert est_padded.physics_seconds == p_padded.seconds and est_padded.mu_seconds > est_native.mu_seconds
+    assert round(est_padded.mu_seconds / (est_native.mu_seconds + p_padded.xla_seconds), 9) == 1.0
+
+    # Layer 2 GBDT features must change sweep ranking relative to Layer 1 alone (`features=None`).
+    probe_s = 1.0e-4
+    mu_small = shipped.predict(probe_s, sku="b200", family="gemm", features=p_native.features).mu_seconds
+    mu_large = shipped.predict(probe_s, sku="b200", family="gemm", features=p_large.features).mu_seconds
+    assert mu_small != mu_large
+    faster_f, slower_f = (
+        (p_native.features, p_large.features) if mu_small < mu_large
+        else (p_large.features, p_native.features)
+    )
+    base_faster = probe_s * math.sqrt(max(mu_small, mu_large) / min(mu_small, mu_large))
+    ranked_l2, _ = tuning_run._ranked(
+        ["slower", "faster"],
+        {
+            "slower": tuning_run._Priced(probe_s, probe_s, 0.0, slower_f),
+            "faster": tuning_run._Priced(base_faster, base_faster, 0.0, faster_f),
+        },
+        "slower", cal, "NVIDIA B200", "gemm",
+    )
+    ranked_l1, _ = tuning_run._ranked(
+        ["slower", "faster"],
+        {
+            "slower": tuning_run._Priced(probe_s, probe_s, 0.0, None),
+            "faster": tuning_run._Priced(base_faster, base_faster, 0.0, None),
+        },
+        "slower", cal, "NVIDIA B200", "gemm",
+    )
+    assert ranked_l1[0] == "slower" and ranked_l2[0] == "faster", (ranked_l1, ranked_l2)
+
+    # Mixed priced + unpriced spaces keep unpriced and derived candidates while pruning dominated priced ones.
+    slow = tuning_run._Priced(p_native.seconds * 4.0, p_native.native_seconds * 4.0, 0.0, p_native.features)
+    ranked_mix, wanted_mix = tuning_run._ranked(
+        ["fast", "slow", "unpriced"], {"fast": p_native, "slow": slow, "unpriced": None},
+        "fast", cal, "NVIDIA B200", "gemm",
+    )
+    assert wanted_mix == 2 and set(ranked_mix[:wanted_mix]) == {"fast", "unpriced"}
+    assert ranked_mix[-1] == "slow"
+    _assert_pick_roundtrip_and_local_takeover(cal, shipped, p_native, p_padded)
+
+    # B200 recurrence default tile pricing applies the active Layer 2 GBDT cell.
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        bound = recurrence.MOSAIC.bind(*resource_operands("qwen3.5-27b-gdn", jnp.bfloat16, 1, 256), None,
+                                       bound=1.0)
+        tiles = recurrence.MOSAIC.derived(bound, target)
+        assert tiles is not None
+        raw_prices = recurrence.MOSAIC.launch_prices(bound, tiles, target, training=True)
+        calibrated = recurrence.MOSAIC.priced_seconds(bound, tiles, target, training=True)
+    assert raw_prices is not None and calibrated is not None
+    assert calibrated > 0.0 and calibrated != sum(raw_prices.values())

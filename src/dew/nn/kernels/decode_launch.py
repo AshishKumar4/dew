@@ -86,6 +86,7 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
     """`attend_paged`'s launch: programs a row, a key head and a slice."""
 
     config_cls: ClassVar[type[Split]] = Split
+    calibration_family: ClassVar[str | None] = "attention"
 
     ROWS: ClassVar[tuple[str, ...]] = ('query', 'table', 'spans')
 

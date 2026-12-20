@@ -511,6 +511,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
     call's documents (`forked`, `chunked_launch.Forked`), its initial memories its table's given ones."""
 
     name: ClassVar[str] = "mosaic_gpu"
+    calibration_family: ClassVar[str | None] = "recurrence"
     config_cls: ClassVar[type[mainloop.Tiles]] = mainloop.Tiles
     CARRIES_DERIVATIVE: ClassVar[bool] = True
 
@@ -548,26 +549,20 @@ class Mosaic(base.Template[mainloop.Tiles]):
     def priced_seconds(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
                        training: bool) -> float | None:
         """The call at `tiles` priced on `target`: its forward alone's launches (at `Tiles.forward` where it
-        takes its own), or with `training` the forward its fast backward keeps and that backward's, each by
-        the work its emission counts from its traced body (`emission.launched_kernels`, its loops' trips as
-        its walks state them) at the programs a multiprocessor runs of it at once (`cost.launch_seconds`:
-        its residency as its launch was built with it, `emission.resident_of`, as its compile holds it,
-        `emission.resident_at`, and the latency its warps hide by it, Little's law at a warp's issue
-        interval, `cost.latency_bound`), as `selective.Selective` prices its forms. A launch of one program a
-        multiprocessor at a thread's whole registers (a looped launch at a long chunk) hides no latency
-        another program beside it would; its price says so where a rate of the tensor cores does not. Every
-        array of the bound call (its reads, documents, skip, fork and norm operands among them) is an input
-        of the trace, as the call takes it; the training call's gradient is its queries', keys', values',
-        decays' and write gates'. None where its emission counts a launch's work in none."""
-        prices = self.launch_prices(ba, tiles, target, training=training)
-        return None if prices is None else sum(prices.values())
-
-    def launch_prices(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
-                      training: bool) -> dict[str, float] | None:
-        """`priced_seconds`' each launch's, by its kernel's name (`kernel_names.kernel_of`: a forward alone's
-        apart, `mainloop.named`), a name's launches summed; None where its emission counts a launch's work in
+        takes its own), or with `training` the forward its fast backward keeps and that backward's, priced
+        through `emission.quote_launches` and calibrated by `cost.calibrated_seconds` when Layer 2 GBDT is
+        active for the target SKU and recurrence family. None where emission counts a launch's work in
         none."""
-        from dew.nn.kernels.templates import emission, kernel_names, launch_names
+        quote = self._quoted(ba, tiles, target, training=training)
+        if quote is None:
+            return None
+        return cost.calibrated_seconds(target, "recurrence", quote.launches, quote.seconds)
+
+    def _quoted(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
+                training: bool):
+        """Canonical `emission.NativeQuote` for `tiles` on `target`; None where emission counts any launch's
+        work in none."""
+        from dew.nn.kernels.templates import emission, launch_names
 
         joined = tiles.product(training)
         arrays, fill = programs.holes(dict(ba.arguments), lambda leaf: isinstance(leaf, _ARRAYS))
@@ -589,13 +584,19 @@ class Mosaic(base.Template[mainloop.Tiles]):
             traced = priced_trace(product, *shapes)
         if not (counted := emission.launched_kernels(traced.jaxpr)):
             return None
+        return emission.quote_launches(counted, target)
 
+    def launch_prices(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget, *,
+                      training: bool) -> dict[str, float] | None:
+        """`priced_seconds`' each launch's analytical price, by its kernel's name (`kernel_names.kernel_of`:
+        a forward alone's apart, `mainloop.named`), a name's launches summed; None where its emission counts
+        a launch's work in none."""
+        quote = self._quoted(ba, tiles, target, training=training)
+        if quote is None:
+            return None
         prices: dict[str, float] = collections.defaultdict(float)
-        for kernel, launched in counted:
-            resident = emission.resident_at(kernel, emission.resident_of(kernel), target)
-            prices[kernel_names.kernel_of(kernel.params.get("name") or "")[0]] += cost.launch_seconds(
-                launched.work, emission.launch_programs(kernel), target, resident=resident,
-                warps=launched.warps)
+        for name, seconds in quote.per_kernel:
+            prices[name] += seconds
         return dict(prices)
 
     @staticmethod
@@ -1017,26 +1018,39 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return (self._product_holds(ba, at.product(training), target, training=training)
                     and (not training or self._backward_holds(ba, at.product(training), target)))
 
-        def prices(at: mainloop.Tiles, training: bool) -> dict[str, float] | None:
-            return self.launch_prices(ba, at, target, training=training) if held(at, training) else None
+        def quoted(at: mainloop.Tiles, training: bool):
+            return self._quoted(ba, at, target, training=training) if held(at, training) else None
+
+        def by_kernel(quote) -> dict[str, float]:
+            grouped: dict[str, float] = collections.defaultdict(float)
+            for name, seconds in quote.per_kernel:
+                grouped[name] += seconds
+            return dict(grouped)
+
+        def calibrated(quote) -> float:
+            return cost.calibrated_seconds(target, "recurrence", quote.launches, quote.seconds)
 
         joined = tiles
         for training in (True, False) if _trains_form(ba) else (False,):
-            if (own := prices(tiles, training)) is None:
+            if (own_quote := quoted(tiles, training)) is None:
                 continue
+            own = by_kernel(own_quote)
             cheaper: dict[str, tuple[float, str]] = {}
             for other in others:
                 # Its walks on the issuer their candidate staged them on (`Issuers.walks`, `derived`).
                 trial = _issuing(tiles, mainloop.Issuers(every=other), training=training)
-                for name, seconds in (prices(trial, training) or {}).items():
+                if (trial_quote := quoted(trial, training)) is None:
+                    continue
+                for name, seconds in by_kernel(trial_quote).items():
                     if seconds < min(own.get(name, 0.0), cheaper.get(name, (math.inf,))[0]):
                         cheaper[name] = seconds, other
             if not cheaper:
                 continue
             chosen = _issuing(joined, mainloop.Issuers(tuple(sorted(
                 (name, issuer) for name, (_, issuer) in cheaper.items()))), training=training)
-            priced = prices(chosen, training)
-            if priced is not None and sum(priced.values()) < sum(own.values()):
+            if (chosen_quote := quoted(chosen, training)) is not None and (
+                calibrated(chosen_quote) < calibrated(own_quote)
+            ):
                 joined = chosen
         return tiles if joined is tiles or _refused_kernels(self, ba, joined, target) else joined
 

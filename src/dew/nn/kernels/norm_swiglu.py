@@ -1112,18 +1112,14 @@ class _Norm(NamedTuple):
 
 @dataclasses.dataclass(frozen=True)
 class _Relieved(tuning.Relieved[RowsConfig | ReverseConfig]):
-    """A norm launch stepping past its refusals (`tuning.Relieved`) through `_relieving`."""
+    """A norm launch stepping past its refusals (`tuning.Relieved`): twice the warps up to `WARPS`' most,
+    then half the rows down to one."""
+
+    calibration_family: ClassVar[str | None] = "rows"
 
     def relief(self, ba, config: RowsConfig | ReverseConfig) -> tuple[RowsConfig | ReverseConfig, ...]:
         del ba
-        return _relieving(config)
-
-
-def _relieving[C: RowsConfig | ReverseConfig](config: C) -> tuple[C, ...]:
-    """`config`, then each config a spill steps it to in turn: its rows at twice its warps up to `WARPS`'
-    most, each thread a smaller share of a row, the weight gradient's sums in the order `config`'s takes; then
-    half its rows a step down to one. Not its variants (`variants`), which only a tuning run times."""
-    return tuning.relieved(config, ("warps", tuning.twice, WARPS[1]), ("rows", tuning.halved, 1))
+        return tuning.relieved(config, ("warps", tuning.twice, WARPS[1]), ("rows", tuning.halved, 1))
 
 
 def _rows_variants(config: RowsConfig, width: int) -> tuple[RowsConfig, ...]:
@@ -1878,6 +1874,7 @@ class _Rows(tuning.KernelOp):
     row's columns alone (row 12971)."""
 
     config_cls: ClassVar[type[BlockConfig]] = BlockConfig
+    calibration_family: ClassVar[str | None] = "rows"
     revision: int = 2
 
     def _get_heuristics_config(self, ba) -> BlockConfig:

@@ -442,6 +442,23 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
     assert mixed.prob_best[0] == mixed.prob_best[1] and 0 in mixed.shortlist and 1 in mixed.shortlist
 
     _assert_gated_gbdt_calibrator()
+    shipped = facts.default_calibrator()
+    assert shipped.has_gbdt and shipped.global_count >= 400
+    for sku, family in (("b200", "gemm"), ("b200", "recurrence"), ("h100", "gemm"), ("gh200", "gemm"),
+                        ("gh200", "rows")):
+        assert shipped.gbdt_active_for(sku=sku, family=family), (sku, family)
+    assert facts.sku_for_device("NVIDIA B200", pinned_only=True) == "b200"
+    assert facts.sku_for_device("NVIDIA B300 SXM6 AC", pinned_only=True) == "b300"
+    assert facts.sku_for_device("NVIDIA H100 80GB HBM3", pinned_only=True) == "h100"
+    assert facts.sku_for_device("Tesla T4") == "t4"
+    assert facts.sku_for_device("Tesla T4", pinned_only=True) is None
+    assert facts.sku_for_device("unknown-gpu") is None
+    sample_launch = facts.launch_feature_input(
+        facts.Work(flops=4.0e12, device_bytes=16.0e6, shared_bytes=64.0e6), 256, 2, 8.0, (128,)
+    )
+    cal_b200 = facts.calibrated_seconds("NVIDIA B200", "gemm", [sample_launch], 1.0e-4)
+    assert math.isfinite(cal_b200) and cal_b200 > 0.0 and cal_b200 != 1.0e-4
+    assert facts.calibrated_seconds("NVIDIA B300 SXM6 AC", "attention", [sample_launch], 1.0e-4) == 1.0e-4
     b300_summary = facts.sku_bounds_summary("b300")
     assert b300_summary["clock_mhz"] == 2032 and b300_summary["sms"] == 148
     assert b300_summary["pipes"]["MUFU.EX2"] == (148 * 4, 4)

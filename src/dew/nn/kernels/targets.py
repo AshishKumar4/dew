@@ -457,29 +457,21 @@ TARGETS: dict[str, GpuTarget] = {
     gen: GpuTarget._from_handle(handle) for gen, handle in _facts.catalog_targets().items()
 }
 SKU_TARGETS: dict[tuple[str, str], GpuTarget] = {
-    key: GpuTarget._from_handle(handle) for key, handle in _facts.catalog_skus().items()
+    key: GpuTarget._from_handle(handle) for key, handle in _facts.sku_catalog().items()
 }
+_SKU_BY_ID: dict[str, GpuTarget] = {sku_id: target for (sku_id, _isa), target in SKU_TARGETS.items()}
 
 
 def sku_target(identifier: str) -> GpuTarget | None:
     """Resolves a target-qualified SKU directly from the unified Rust `SKU_TARGETS` catalog by
     exact device kind, case-insensitive SKU id, or longest SKU `device_kind` prefix."""
-    for target in SKU_TARGETS.values():
-        if identifier == target.device_kind:
-            return target
-    lowered = identifier.lower()
-    for (sku_id, _isa), target in SKU_TARGETS.items():
-        if lowered == sku_id:
-            return target
-    prefix_matches = [
-        (len(target.device_kind), target)
-        for target in SKU_TARGETS.values()
-        if identifier.startswith(target.device_kind)
-    ]
-    if prefix_matches:
-        best = max(prefix_matches, key=lambda entry: entry[0])[1]
-        return best.replace(device_kind=identifier)
-    return None
+    sku_id = _facts.sku_for_device(identifier)
+    if sku_id is None:
+        return None
+    target = _SKU_BY_ID[sku_id]
+    if identifier == target.device_kind or identifier.lower() == sku_id:
+        return target
+    return target.replace(device_kind=identifier)
 
 
 def tpu(target: GpuTarget) -> bool:

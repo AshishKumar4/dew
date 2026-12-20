@@ -87,6 +87,7 @@ class _Launch(tuning.Relieved[Tiles]):
     blocks, and its tiles (`_picks`)."""
 
     config_cls: ClassVar[type[Tiles]] = Tiles
+    calibration_family: ClassVar[str | None] = "recurrence"
 
     def relief(self, ba, config: Tiles) -> tuple[Tiles, ...]:
         del ba

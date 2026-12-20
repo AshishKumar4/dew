@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import gzip
+import importlib.resources
 import itertools
+import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import _rime
@@ -19,6 +22,8 @@ import _rime
 if TYPE_CHECKING:
     import numpy as np
     from jax.experimental import pallas as pl
+
+    from _rime import LaunchFeatureDict
 
 CUDA_EXPONENTIALS: float = _rime.CUDA_EXPONENTIALS
 INTEGER_PER_CLOCK: float = _rime.INTEGER_PER_CLOCK
@@ -135,6 +140,151 @@ def target_handle_of(value) -> TargetHandle | None:
     if isinstance(value, TargetView) and not type(value).__dictoffset__:
         return value._rime_handle
     return None
+
+
+@functools.cache
+def sku_catalog() -> Mapping[tuple[str, str], TargetHandle]:
+    """Single cached catalog snapshot shared by `targets.SKU_TARGETS` and SKU resolution."""
+    return catalog_skus()
+
+
+@functools.cache
+def _sku_index() -> tuple[tuple[str, str, bool], ...]:
+    """Lightweight `(sku_id, device_kind, has_pinned_facts)` index derived once from `sku_catalog()`."""
+    return tuple(
+        (sku_id, handle.device_kind, any(row[0] == "clockMHz" for row in handle.provenance))
+        for (sku_id, _isa), handle in sku_catalog().items()
+    )
+
+
+@functools.cache
+def sku_for_device(identifier: str, *, pinned_only: bool = False) -> str | None:
+    """Canonical SKU id (`'b200'`, `'h100'`, `'gh200'`, ...) for `identifier`, or `None` if unknown
+    (or lacking pinned hardware facts when `pinned_only=True`)."""
+    entries = _sku_index()
+    matched: tuple[str, bool] | None = None
+    for sku_id, device_kind, pinned in entries:
+        if identifier == device_kind:
+            matched = (sku_id, pinned)
+            break
+    if matched is None:
+        lowered = identifier.lower()
+        for sku_id, _device_kind, pinned in entries:
+            if lowered == sku_id:
+                matched = (sku_id, pinned)
+                break
+    if matched is None:
+        prefix_matches = [
+            (len(device_kind), sku_id, pinned)
+            for sku_id, device_kind, pinned in entries
+            if identifier.startswith(device_kind)
+        ]
+        if prefix_matches:
+            _, sku_id, pinned = max(prefix_matches, key=lambda entry: entry[0])
+            matched = (sku_id, pinned)
+    if matched is None or (pinned_only and not matched[1]):
+        return None
+    return matched[0]
+
+
+def _device_kind_of(target: TargetLike | str) -> str:
+    if isinstance(target, str):
+        return target
+    if isinstance(target, TargetHandle):
+        return target.device_kind
+    return target._rime_handle.device_kind
+
+
+@functools.cache
+def default_calibrator() -> ResidualCalibrator:
+    """Pre-calibrated Layer 2 GBDT `ResidualCalibrator` shipped with Dew."""
+    raw = importlib.resources.files("dew._rime").joinpath("residual_calibrator.json.gz").read_bytes()
+    return ResidualCalibrator.from_dict(json.loads(gzip.decompress(raw)))
+
+
+def launch_feature_input(
+    work: Work,
+    programs: int,
+    resident: int,
+    warps: float,
+    live: Sequence[int] = (),
+    *,
+    shared_bytes_cta: int = 0,
+) -> LaunchFeatureDict:
+    """Canonical per-launch summary dict accepted by `extract_residual_features`."""
+    return {
+        "work": work,
+        "programs": max(1, int(programs)),
+        "resident": max(1, int(resident)),
+        "warps": float(warps),
+        "live_regs": float(max(live)) if live else 0.0,
+        "shared_bytes_cta": int(shared_bytes_cta),
+    }
+
+
+def has_lean_work(work: Work) -> bool:
+    """Whether `work` has any positive resource demand extractable by `extract_residual_features`."""
+    return (
+        work.device_bytes > 0
+        or work.l2_bytes > 0
+        or work.shared_bytes > 0
+        or work.flops > 0
+        or work.tf32_flops > 0
+        or work.fp8_flops > 0
+        or work.nvfp4_flops > 0
+        or work.nvfp4_k96_flops > 0
+        or work.exponentials > 0
+        or work.operations > 0
+        or work.conversions > 0
+        or work.integer_operations > 0
+        or work.integer_multiply_adds > 0
+        or work.shuffles > 0
+        or work.control > 0
+        or work.issue_excess > 0
+    )
+
+
+def extract_quote_features(
+    target: TargetLike | str,
+    launches: Sequence[LaunchFeatureDict],
+    physics_seconds: float,
+    *,
+    sm_clock_mhz: float | None = None,
+) -> tuple[float, ...] | None:
+    """Extract canonical 23-d residual features for a pinned-SKU native quote, or `None` when the
+    target has no pinned hardware facts or zero extractable work."""
+    if physics_seconds <= 0 or not launches:
+        return None
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    if sku is None or not any(has_lean_work(launch["work"]) for launch in launches):
+        return None
+    _, features = extract_residual_features(
+        sku, launches, rime_seconds=physics_seconds, sm_clock_mhz=sm_clock_mhz
+    )
+    return tuple(features)
+
+
+def calibrated_seconds(
+    target: TargetLike | str,
+    family: str,
+    launches: Sequence[LaunchFeatureDict],
+    physics_seconds: float,
+    *,
+    calibrator: ResidualCalibrator | None = None,
+    sm_clock_mhz: float | None = None,
+) -> float:
+    """Calibrated expected runtime in seconds when Layer 2 GBDT is active for `(sku, family)`;
+    returns `physics_seconds` unchanged otherwise (Layer 1 is a monotone per-cell multiplier)."""
+    if physics_seconds <= 0 or not launches:
+        return physics_seconds
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    cal = default_calibrator() if calibrator is None else calibrator
+    if sku is None or not cal.gbdt_active_for(sku=sku, family=family):
+        return physics_seconds
+    features = extract_quote_features(target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz)
+    if features is None:
+        return physics_seconds
+    return cal.predict(physics_seconds, sku=sku, family=family, features=features).mu_seconds
 
 
 @functools.cache

@@ -214,6 +214,7 @@ class TilesTemplate(base.Template[Tiles]):
     TPU budget gating, and eligibility with explicit `target` threading."""
 
     name: ClassVar[str] = "mosaic"
+    calibration_family: ClassVar[str | None] = "gemm"
     ROWS: ClassVar[tuple[str, ...]] = ("x",)
 
     def _operand_dtype(self, ba):

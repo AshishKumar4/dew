@@ -512,6 +512,7 @@ class MergedPadded(tuning.KernelOp):
     block derived by `_planned_block` and certified before its program lowers (`report.certified`)."""
 
     HOOKS: ClassVar[tuple[str, ...]] = ("output_mod",)
+    calibration_family: ClassVar[str | None] = "rows"
 
     units: windows.Units = dataclasses.field(default_factory=windows.Units)
     queries: int = 1

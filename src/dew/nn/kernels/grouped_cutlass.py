@@ -76,6 +76,7 @@ class _Cutlass(_GroupedLaunch[tiling.Tiles]):
     name elsewhere, at the one kernel its build holds for the GPU and output (`tile`, the build's own record
     of it, `cutlass_tile`)."""
     name: ClassVar[str] = 'cutlass'
+    calibration_family: ClassVar[str | None] = "gemm"
     config_cls: ClassVar[type[tiling.Tiles]] = tiling.Tiles
 
     def eligible(self, ba, target) -> bool:
