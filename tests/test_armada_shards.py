@@ -1453,25 +1453,18 @@ worker.wait()
     assert _reaped(burner_stat), "the expired task's separate-session grandchild was not reaped"
 
 
-def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(tmp_path, monkeypatch):
-    """When the inner helper stalls (SIGSTOP before its inner timer fires) or dies externally (SIGKILL with
-    a live separate-session descendant), the outer per-task subreaper scope kills/adopts and reaps every
-    generation through ECHILD, reports `cpu_seconds=None`, and preserves `-9` on external SIGKILL; missing
-    payload executables and helper fork failures raise `PayloadLaunchError` cleanly."""
-    import concurrent.futures
+def _assert_launch_failure_cleanup(shard_task, tmp_path: Path, monkeypatch) -> None:
+    """Missing payloads, helper fork errors, outer wrapper spawn failures, and reader thread start
+    failures all fail explicitly with zero leaked FDs and zero surviving separate-session descendants."""
     import contextlib
     import errno
     import os
-    import signal
 
-    shard_task = load("shard_task", "tools/armada")
     with pytest.raises(shard_task.PayloadLaunchError):
         shard_task.ran(
             [str(tmp_path / "does-not-exist-binary")], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0,
         )
 
-    # Helper creation failure (`os.fork` raising OSError) emits explicit `launch_failed` status, and
-    # outer wrapper spawn failure (`Popen` raising OSError) leaks zero pipe file descriptors.
     status_r, status_w = os.pipe()
     ctrl_r, ctrl_w = os.pipe()
     try:
@@ -1493,6 +1486,59 @@ def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(
         with pytest.raises(OSError):
             shard_task.ran(["true"], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0)
     assert set(os.listdir("/proc/self/fd")) == before_fds
+
+    start_fail_dir = tmp_path / "reader-start-fail"
+    start_fail_dir.mkdir()
+    descendant_pid = start_fail_dir / "descendant_pid"
+    descendant_py = start_fail_dir / "descendant.py"
+    _write_sleeper(descendant_py, descendant_pid)
+    launcher_py = start_fail_dir / "launcher.py"
+    launcher_py.write_text(
+        "import subprocess, sys\n"
+        f"child = subprocess.Popen([sys.executable, {str(descendant_py)!r}], start_new_session=True)\n"
+        "child.wait()\n",
+    )
+    descendant_stat: Path | None = None
+
+    wrapper_pids: list[int] = []
+    real_popen = shard_task.subprocess.Popen
+
+    def track_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        wrapper_pids.append(proc.pid)
+        return proc
+
+    def fail_after_descendant_live(_self) -> None:
+        nonlocal descendant_stat
+        descendant_stat = _published_pid(descendant_pid)
+        assert _live(descendant_stat)
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(shard_task.subprocess, "Popen", track_popen)
+        mp.setattr(shard_task.threading.Thread, "start", fail_after_descendant_live)
+        with pytest.raises(RuntimeError):
+            shard_task.ran(
+                [sys.executable, str(launcher_py)],
+                cwd=str(start_fail_dir), env=dict(os.environ), seconds=10.0,
+            )
+    assert len(wrapper_pids) == 1 and _reaped(Path(f"/proc/{wrapper_pids[0]}/stat"))
+    assert descendant_stat is not None and _reaped(descendant_stat)
+    assert set(os.listdir("/proc/self/fd")) == before_fds
+
+
+def test_a_shards_outer_failsafe_kills_and_reaps_descendants_when_helper_stalls(tmp_path, monkeypatch):
+    """When the inner helper stalls (SIGSTOP before its inner timer fires) or dies externally (SIGKILL with
+    a live separate-session descendant), the outer per-task subreaper scope kills/adopts and reaps every
+    generation through ECHILD, reports `cpu_seconds=None`, and preserves `-9` on external SIGKILL; missing
+    payload executables and helper/reader startup failures clean up FDs and descendants cleanly."""
+    import concurrent.futures
+    import contextlib
+    import os
+    import signal
+
+    shard_task = load("shard_task", "tools/armada")
+    _assert_launch_failure_cleanup(shard_task, tmp_path, monkeypatch)
 
     for mode in ("stall", "sigkill"):
         case_dir = tmp_path / mode

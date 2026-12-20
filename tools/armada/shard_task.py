@@ -361,9 +361,10 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
             lines.append(line)
 
     reader = threading.Thread(target=read, daemon=True)
-    reader.start()
     outer_expired = False
+    reaped = False
     try:
+        reader.start()
         try:
             exited = _wait_exited_unreaped(proc.pid, timeout=seconds + outer_grace)
             if not exited and not _exited_unreaped(proc.pid):
@@ -376,12 +377,26 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
             ctrl_w = -1
         _kill_group(proc.pid)
         _, status, usage = os.wait4(proc.pid, 0)
+        reaped = True
         proc.returncode = os.waitstatus_to_exitcode(status)
         meta = _read_pipe_json(status_r)
         status_r = -1
-    finally:
+    except BaseException:
+        _close_fds(ctrl_w)
+        ctrl_w = -1
+        if not reaped:
+            # Closing `ctrl_w` signals EOF on `ctrl_r` so the outer subreaper scope kills and reaps
+            # separate-session helper/payload descendants before we force-kill the scope itself (`18869`).
+            with contextlib.suppress(OSError):
+                _wait_exited_unreaped(proc.pid, timeout=REAP_GRACE_SECONDS + 5.0)
+            _kill_group(proc.pid)
+            with contextlib.suppress(ChildProcessError, ProcessLookupError, OSError):
+                os.wait4(proc.pid, 0)
         _close_fds(status_r)
-    reader.join(DRAIN_SECONDS)
+        raise
+    finally:
+        if reader.is_alive():
+            reader.join(DRAIN_SECONDS)
     output = "".join(lines)
     if bool(meta.get("launch_failed")) and not outer_expired:
         raise PayloadLaunchError(output.strip() or f"failed to spawn {command[0]!r}")
@@ -636,11 +651,12 @@ def _record_shard_task_outcome(
     task: Mapping[str, Any],
     outcome: _TaskOutcome,
     cpu_class: str,
-    art_tar: tarfile.TarFile,
+    out_dir: Path,
     shard_artifact_bytes: int,
     shard_artifact_files: int,
-) -> tuple[dict[str, Any], int, int, bool]:
-    """Assemble one task's durable verdict dict and archive its bounded artifacts into `art_tar`."""
+) -> tuple[dict[str, Any], int, int]:
+    """Assemble one task's durable verdict dict and atomically publish its closed bounded archive
+    (`shard-<shard>-task-<idx>-artifacts.tar.gz`) BEFORE the caller flushes `shard-<shard>.json`."""
     idx = int(task["idx"])
     if outcome.lost_reason is not None:
         return (
@@ -653,7 +669,6 @@ def _record_shard_task_outcome(
             ),
             shard_artifact_bytes,
             shard_artifact_files,
-            False,
         )
     tail = "\n".join(outcome.output.splitlines()[-120:])
     rows_obj = None
@@ -672,17 +687,23 @@ def _record_shard_task_outcome(
         else ([], True, 0)
     )
     artifact_files: dict[str, dict[str, Any]] = {}
-    archived_any = False
     if artifact_ok and pending_files:
-        for rel, raw in pending_files:
-            info = tarfile.TarInfo(name=f"task-{idx}/{rel}")
-            info.size = len(raw)
-            info.mode = 0o644
-            art_tar.addfile(info, io.BytesIO(raw))
-            artifact_files[rel] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        tar_path = out_dir / f"shard-{shard_id}-task-{idx}-artifacts.tar.gz"
+        tar_part = out_dir / f"shard-{shard_id}-task-{idx}-artifacts.tar.gz.part"
+        try:
+            with tarfile.open(tar_part, "w:gz") as task_tar:
+                for rel, raw in pending_files:
+                    info = tarfile.TarInfo(name=f"task-{idx}/{rel}")
+                    info.size = len(raw)
+                    info.mode = 0o644
+                    task_tar.addfile(info, io.BytesIO(raw))
+                    artifact_files[rel] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+            tar_part.replace(tar_path)
+        except BaseException:
+            tar_part.unlink(missing_ok=True)
+            raise
         shard_artifact_bytes += task_bytes
         shard_artifact_files += len(pending_files)
-        archived_any = True
     rc = outcome.exit_code
     print(f"=== shard {shard_id} idx={idx} {task['name']} exit={rc} ({outcome.elapsed:.1f} s)", flush=True)
     if rc != 0 and tail:
@@ -703,7 +724,6 @@ def _record_shard_task_outcome(
         },
         shard_artifact_bytes,
         shard_artifact_files,
-        archived_any,
     )
 
 
@@ -722,12 +742,11 @@ def run_shard(
     rust_direct_ready: bool = False,
     task_seconds: float = 1200.0,
 ) -> dict[str, dict[str, Any]]:
-    """Run every task of one GHA shard in its own isolated detached worktree, atomically persisting each
-    completed task's verdict as it arrives (`as_completed`) so an interrupted step or sibling setup,
-    launch, or evidence-recording failure never discards already-completed siblings."""
+    """Run every task of one GHA shard in its own isolated detached worktree, atomically committing each
+    completed task's closed artifact archive BEFORE flushing its verdict (`as_completed`) so an
+    interrupted step or sibling failure never leaves an unreadable archive or loses finished siblings."""
     out_dir = runner_tmp / "shard-out"
     out_dir.mkdir(parents=True, exist_ok=True)
-    art_tar_path = out_dir / f"shard-{shard_id}-artifacts.tar.gz"
     venv_links = {p.name: p.resolve(strict=True) for p in base_repo.glob(".venv*")}
     fetched_src = base_repo / "tests" / "fixtures" / "fetched"
     base_src_caches = sorted((base_repo / "src").rglob("__pycache__")) if (base_repo / "src").is_dir() else []
@@ -736,7 +755,6 @@ def run_shard(
     tasks_out: dict[str, dict[str, Any]] = {}
     shard_artifact_bytes = 0
     shard_artifact_files = 0
-    archived_any = False
     with concurrent.futures.ThreadPoolExecutor(max(1, workers)) as pool:
         future_to_task = {
             pool.submit(
@@ -757,34 +775,30 @@ def run_shard(
             ): task
             for task in tasks
         }
-        with tarfile.open(art_tar_path, "w:gz") as art_tar:
-            for future in concurrent.futures.as_completed(future_to_task):
-                task = future_to_task[future]
-                try:
-                    outcome = future.result()
-                    entry, shard_artifact_bytes, shard_artifact_files, added = _record_shard_task_outcome(
-                        shard_id=shard_id,
-                        task=task,
-                        outcome=outcome,
-                        cpu_class=cpu_class,
-                        art_tar=art_tar,
-                        shard_artifact_bytes=shard_artifact_bytes,
-                        shard_artifact_files=shard_artifact_files,
-                    )
-                    archived_any = archived_any or added
-                except Exception as exc:
-                    entry = _lost_verdict(
-                        shard_id=shard_id,
-                        task=task,
-                        cpu_class=cpu_class,
-                        elapsed=0.0,
-                        reason=f"shard task recording failed: {exc!r}",
-                    )
-                tasks_out[str(int(task["idx"]))] = entry
-                _flush_shard_verdicts(out_dir, shard_id, tasks_out)
+        for future in concurrent.futures.as_completed(future_to_task):
+            task = future_to_task[future]
+            try:
+                outcome = future.result()
+                entry, shard_artifact_bytes, shard_artifact_files = _record_shard_task_outcome(
+                    shard_id=shard_id,
+                    task=task,
+                    outcome=outcome,
+                    cpu_class=cpu_class,
+                    out_dir=out_dir,
+                    shard_artifact_bytes=shard_artifact_bytes,
+                    shard_artifact_files=shard_artifact_files,
+                )
+            except Exception as exc:
+                entry = _lost_verdict(
+                    shard_id=shard_id,
+                    task=task,
+                    cpu_class=cpu_class,
+                    elapsed=0.0,
+                    reason=f"shard task recording failed: {exc!r}",
+                )
+            tasks_out[str(int(task["idx"]))] = entry
+            _flush_shard_verdicts(out_dir, shard_id, tasks_out)
 
-    if not archived_any:
-        art_tar_path.unlink(missing_ok=True)
     if not tasks_out:
         _flush_shard_verdicts(out_dir, shard_id, tasks_out)
     return tasks_out
