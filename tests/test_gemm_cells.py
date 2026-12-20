@@ -429,27 +429,30 @@ def test_a_dense_projection_with_a_short_injection_has_no_padded_activation():
 def test_a_narrow_gradient_compares_the_workspace_of_the_configured_split():
     from kernel_compile import compiling_for
 
+    import dew
     from dew.nn.kernels import gemm, options
 
-    def compiled(args, flags):
-        def gradient(x, dy):
-            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
-        return jax.jit(gradient, compiler_options=flags).trace(*args).lower().compile().memory_analysis()
+    def gradient(x, dy):
+        return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
 
     mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", 1), ("data",))
     with compiling_for("sm103", mesh), jax.default_matmul_precision("default"):
         for rows, depth, width, split, triton, winner in (
                 (12288, 16, 8192, 1, True, "xla"), (12288, 16, 8192, 1, False, "mosaic"),
+                (32768, 8192, 4, 256, False, "xla"),
                 (32768, 8192, 4, 256, True, "mosaic")):
             args = tuple(jax.ShapeDtypeStruct((rows, n), jnp.bfloat16) for n in (depth, width))
             flags = {"xla_gpu_experimental_force_split_k": split, "xla_gpu_enable_triton_gemm": triton}
 
-            with options.compiled_with(flags), generation.routes() as selected:
-                auto = compiled(args, flags)
+            with options.compiled_with(flags):
+                program = dew.jit(gradient)
+            with generation.routes() as selected:
+                auto = program.lower(*args).compile().memory_analysis()
             assert [r.kernel for r in selected if r.choice == "grouped_matmul"] == [winner]
             other = "mosaic" if winner == "xla" else "xla"
-            with options.compiled_with(flags), generation.chosen(grouped_matmul=other):
-                assert auto.temp_size_in_bytes < compiled(args, flags).temp_size_in_bytes
+            with generation.chosen(grouped_matmul=other):
+                forced = program.lower(*args).compile().memory_analysis()
+            assert auto.temp_size_in_bytes < forced.temp_size_in_bytes
 
 
 def _check_narrow_dw_lowerings() -> None:

@@ -31,7 +31,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew import _cache, _facts
+from dew import _cache
 from dew._rime.op_work import eight
 
 from . import generation, selection, targets, tuning
@@ -227,27 +227,19 @@ def _side_free_dense(case: GroupedCase):
     return op, ba, target, target.memory_rate
 
 
-@_facts.traced_fact
 def _split_k() -> int | None:
     """OpenXLA's split count for this compile, zero for its cost model.
     None denotes the library path without the Triton GEMM pipeline."""
-    from dew._devices import xla_flag
+    from .options import DISABLED_PASSES, compiler_setting
 
-    from .options import DISABLED_PASSES, compiler_options
-
-    settings = compiler_options()
-
-    def option(name):
-        return settings[name] if name in settings else xla_flag(name)
-
-    triton = option("xla_gpu_enable_triton_gemm")
+    triton = compiler_setting("xla_gpu_enable_triton_gemm")
     if triton is not None and str(triton).lower() in ("false", "0"):
         return None
-    disabled = str(option(DISABLED_PASSES) or "").split(",")
-    enabled = option("xla_enable_hlo_passes_only")
+    disabled = str(compiler_setting(DISABLED_PASSES) or "").split(",")
+    enabled = compiler_setting("xla_enable_hlo_passes_only")
     if "splitk-rewriter" in disabled or (enabled and "splitk-rewriter" not in str(enabled).split(",")):
         return 1
-    return int(option("xla_gpu_experimental_force_split_k") or 0)
+    return int(compiler_setting("xla_gpu_experimental_force_split_k") or 0)
 
 
 def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, processors: int, split: int
@@ -409,8 +401,9 @@ def _padded_region(case: GroupedCase, *, checked=None):
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
         launches=(walk.seconds(tile.splits), xla_walk), extra_passes=tuple(passes))
     temporary = partial + aligned if partial else dot_bytes if merged else 0
-    # Without Triton, cuBLAS reserves scratch beside the result.
-    library = (target.reference_workspace or 0) if split is None else 0
+    # XLA's CublasLtBackend::GetDefaultConfig reserves 4 MiB alongside the
+    # result until autotuning chooses an algorithm with a known workspace.
+    library = 4 << 20 if split is None else 0
     return region, temporary + library <= staged
 
 

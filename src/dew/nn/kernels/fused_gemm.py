@@ -41,7 +41,7 @@ import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -83,7 +83,6 @@ from dew.nn.kernels.templates.gemm import (
 )
 from dew.nn.kernels.templates.gemm.hooks import (
     ColumnLocal,
-    PulledPrologue,
     StatedEpilogue,
     StatedPrologue,
     consumer_form,
@@ -504,7 +503,7 @@ def consumer_region(hooked, h_tile, plain, p_tile, consumer: gemm_route.Consumer
     grouped = not options['dense']
     *tiles, scales = sides[:-1] if grouped else sides
     dtype = jnp.dtype(hooked.product.compute)
-    pull = cast(PulledPrologue, reverse.function)
+    pull = reverse.function
     inputs = tiles if retained is None else [jax.ShapeDtypeStruct(retained.shape, retained.dtype)]
 
     def slots(product, scale, *values):

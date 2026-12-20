@@ -147,11 +147,11 @@ def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept
     if along % MXFP8.depth or not launched(QUANTIZE, hidden, transpose=transpose,
                                             whole=launched_whole(joined)):
         return None
-    whole = tiled and formats._in_whole_tiles(hidden, MXFP8.depth, transpose=transpose)
+    whole = tiled and formats.whole_scale_tiles(hidden, MXFP8.depth, transpose=transpose)
     codes, scales, *values = gated_launch(
         jax.lax.stop_gradient(joined), activation, out_dtype=out_dtype, interpret=interpreted(),
         tiled=whole, kept=kept, codec=codec, transpose=transpose)
-    return codes, formats._laid(scales, tiled, whole), *values
+    return codes, formats.laid_scales(scales, tiled, whole), *values
 
 
 def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, tiled: bool = False,
@@ -172,7 +172,8 @@ def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, t
     dtype = jnp.dtype(out_dtype)
     encode = _coded if codec is None else codec
     if transpose and tile is None:
-        tile = rows.block_shape(MXFP8.depth)[::-1]
+        height, width = rows.block_shape(MXFP8.depth)
+        tile = width, height
 
     def coded(gate, up):
         hidden = activation(gate.astype(dtype), up.astype(dtype)).astype(dtype)

@@ -56,7 +56,7 @@ class Consumer(enum.Enum):
 
 class RoutePull(NamedTuple):
     """The passes that run if the product does not pull back its route weights."""
-    reverse: RowProgram
+    reverse: RowProgram[PulledPrologue]
     generic: bool
     weights_dtype: jnp.dtype
     retained: jax.Array | None

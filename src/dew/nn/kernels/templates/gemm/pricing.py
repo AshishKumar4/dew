@@ -505,7 +505,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     gathers = any(gathered_dtypes) and family.gathers_four_rows
     gather = target.gather_latency if gathers else None
     if gather is not None:
-        staged = (*staged, step_gathers(tiles, gathered_dtypes, steps=gathered_steps) * gather[1])
+        staged = (*staged, step_gathers(tiles, family, gathered_dtypes, steps=gathered_steps) * gather[1])
     return max(products, decode_seconds(tiles, decoded, rates), *staged)
 
 
@@ -564,7 +564,7 @@ GATHER_ROWS = 4
 """The rows one TMA gather instruction copies (`cp.async.bulk.tensor.2d...tile::gather4`)."""
 
 
-def step_gathers(tiles: "Tiles", gathered_dtypes: tuple, *, steps: bool) -> float:
+def step_gathers(tiles: "Tiles", family: mosaic.Family, gathered_dtypes: tuple, *, steps: bool) -> float:
     """The TMA four-row gathers a CTA issues filling a step's gathered blocks of `tiles`, each operand's
     gathered streams of their `gathered_dtypes` (the left's, the right's: a dtype a stream, each stream its
     own block of the operand's, `step_seconds`'; none where ungathered): `GATHER_ROWS` rows an
@@ -577,12 +577,15 @@ def step_gathers(tiles: "Tiles", gathered_dtypes: tuple, *, steps: bool) -> floa
     blocks = (((tiles.block_k, tiles.block_m), (tiles.block_k, tiles.block_n)) if steps
               else ((tiles.block_m, tiles.block_k), (tiles.block_n, tiles.block_k)))
 
-    def gathers(block: tuple[int, int], dtype) -> float:
+    def gathers(index: int, dtype) -> float:
+        block = blocks[index]
         rows, width = block
-        spanned = swizzling.swizzle_columns(dtype, gathered.swizzled(block, dtype))
+        swizzle = (family.right_swizzle(dtype, width) if steps and index == 1 else
+                   gathered.swizzled(block, dtype))
+        spanned = swizzling.swizzle_columns(dtype, swizzle)
         return rows / GATHER_ROWS * -(-width // spanned)
 
-    return float(sum(gathers(block, dtype) for block, streams in zip(blocks, gathered_dtypes, strict=True)
+    return float(sum(gathers(index, dtype) for index, streams in enumerate(gathered_dtypes)
                      for dtype in streams))
 
 

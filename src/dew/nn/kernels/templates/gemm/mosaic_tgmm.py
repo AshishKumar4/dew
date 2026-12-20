@@ -589,12 +589,12 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                                _role_prologue(family, (prologue, prologue_axes, side_gmems),
                                               (fixed_smems, fixed_barriers), (origin, block_k)))))
 
+        layout = _tgmm_gathered(family, typed, allocations.blocks, interpret, ranges,
+                                stepped=scaled and not blocked)
         family.scoped(scope, *allocations.staged,
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared),
-                                             swizzles=None if blocked or not scaled else scales_of.SWIZZLES,
-                                             joined=operand_streams(rewritten),
-                                             **_tgmm_gathered(typed, allocations.blocks, interpret, ranges)))
+                                             joined=operand_streams(rewritten), **layout))
 
     called = (groups, lhs, rhs, *(table for table in tables if table is not None), *beside_operands,
               *(step_scales or ()), *(mx_scales or ()), *prologue_operands, *epilogue_operands)
@@ -918,18 +918,22 @@ def gathered_of(tables: tuple) -> tuple[bool, ...]:
     return tuple(table is not None for table in tables)
 
 
-def _tgmm_gathered(tables: tuple, blocks: dict, interpret, ranges: int = 1) -> dict:
+def _tgmm_gathered(family, tables: tuple, blocks: dict, interpret, ranges: int, *, stepped: bool) -> dict:
     """Dew: a gathered kernel gradient's streams (`family.streams`' arguments, `_gathered`'s for `gmm`): each
     gathered ring (`gathered_rings`: `ring_0` the rows' and their further `ranges`', `ring_1` the
     cotangent's) its producer's gather, or interpreted each of a step's rows its copies
-    (`rings.piece_copies`, at no stated swizzle)."""
+    (`rings.piece_copies` at the same swizzle)."""
     names = gathered_rings(gathered_of(tables), ranges)
-    if not names:
-        return {}
-    if interpret:
-        return {'copies': {name: blocks[name][0][0] * rings.piece_copies(blocks[name][0], blocks[name][1],
-                                                                          None, 1) for name in names}}
-    return {'gathered': names}
+    swizzles = dict(scales_of.SWIZZLES) if stepped else {}
+    if tables[1] is not None and family.gathers_four_rows:
+        # A half-lane MMA reads two independent halves of the right operand.
+        shape, dtype = blocks['ring_1']
+        swizzles['ring_1'] = family.right_swizzle(dtype, shape[-1])
+    if interpret and names:
+        copies = {name: blocks[name][0][0] * rings.piece_copies(*blocks[name], swizzles.get(name), 1)
+                  for name in names}
+        return {'copies': copies, 'swizzles': swizzles or None}
+    return {'gathered': names, 'swizzles': swizzles or None}
 
 
 def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail | None, programs: int,

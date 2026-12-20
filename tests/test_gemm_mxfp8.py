@@ -806,6 +806,9 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
                   if call.name.startswith("mx_gated_quantize")]
     assert any(dtype == "bf16" and n == 2 * up.shape[-1] and coded == (up.shape[-1], m)
                for ((m, n), dtype), (coded, _) in transposed)
+    pull, = [call for call, _ in kernel_launches(trained) if call.name.startswith("prologue_pullback")]
+    assert pull.signature[1] == (pull.signature[0][1],)
+    assert pull.operands[1][-1] == 2 * up.shape[-1]
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))

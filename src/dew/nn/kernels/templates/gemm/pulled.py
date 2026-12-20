@@ -35,7 +35,7 @@ class PulledCase:
     placed: bool
     mapped: bool
     dtypes: frozenset
-    program: RowProgram
+    program: RowProgram[PulledPrologue]
 
 
 PULLED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -62,13 +62,15 @@ launch cannot run it, which a call naming the launch is refused (`selection.Kern
 
 
 def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple, group_sizes, *,
-             interpret_on_cpu: bool = False) -> tuple | None:
+             interpret_on_cpu: bool = False, packed: bool = False) -> tuple | None:
     """`lhs`'s and the side operands' cotangents from the multiplied operand's `d_operand` through the
     prologue's `meaning` rounded to `dtype` (every operand `[rows, depth]`), from the rows' launch where its
     selector takes it (`PULLED`): each in its operand's dtype, a grouped call's unrouted rows (past
     `group_sizes`' sum) zeros; None where XLA's pullback runs. Interpreted where the rows' launches are
     (`routed.interpreted`) or where its call asks `interpret_on_cpu` and the context places it on a CPU
-    (`xla_products.interpreted`), as the call's own launches are."""
+    (`xla_products.interpreted`), as the call's own launches are. With `packed`, the
+    operands are adjacent column ranges of one projection, read and written in
+    that layout. The selector still sees their individual logical shapes."""
     from dew.nn.kernels import routed, xla_products
     from dew.nn.kernels.templates import rows
 
@@ -77,11 +79,13 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     if select(PULLED, case).kernel != 'pallas':
         return None
     active = () if group_sizes is None else (_row_mask(group_sizes, lhs.shape[0]),)
+    parts = (1 + len(sides),) if packed else (1,) * (1 + len(sides))
+    if packed:
+        floating = d_operand, jnp.concatenate((lhs, *sides), axis=-1)
 
     def launch(*operands):
         return _pulled(*operands, transform=case.program,
-                       parts=(1,) * len(floating) + (rows.Scalars(1),) * len(active),
-                       output_parts=(1,) * (1 + len(sides)),
+                       parts=(1, *parts) + (rows.Scalars(1),) * len(active), output_parts=parts,
                        dtypes=tuple(each.dtype for each in floating[1:]),
                        interpret=routed.interpreted() or xla_products.interpreted(interpret_on_cpu))
 
@@ -91,7 +95,7 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     # as its operand is.
     rows_only = jax.sharding.PartitionSpec(spec[0], None)
     return manual_map(launch, (spec,) * len(floating) + (rows_only,) * len(active),
-                      (spec,) * (1 + len(sides)))(*floating, *active)
+                      (spec,) * len(parts))(*floating, *active)
 
 
 def plan(meaning, dtype, floating, group_sizes):

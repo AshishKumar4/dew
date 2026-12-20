@@ -473,17 +473,17 @@ def _row_scales(operand) -> jax.Array:
     return scales_in_rows(operand.scales, scale_extents(operand)) if operand.tiled else operand.scales
 
 
-def _in_whole_tiles(x, block: int, *, transpose: bool, copies: int = 1) -> bool:
+def whole_scale_tiles(x, block: int, *, transpose: bool, copies: int = 1) -> bool:
     """Whether a quantization of `x` (blocks of `block` along its last axis, along its rows where
     `transpose`) lays its scales in whole tiles (`mosaic_sm100.scales_tileable`), which its launch stores as
-    it quantizes them (`rows.map_blocks`' `tiled`); else they are padded to tiles after it (`_laid`)."""
+    it quantizes them (`rows.map_blocks`' `tiled`); else they are padded to tiles after it (`laid_scales`)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     rows, depth = (x.shape[-1], x.shape[-2]) if transpose else x.shape[-2:]
     return mosaic_sm100.scales_tileable(jax.ShapeDtypeStruct((rows, depth // block * copies), jnp.uint8))
 
 
-def _laid(scales, tiled: bool, whole: bool):
+def laid_scales(scales, tiled: bool, whole: bool):
     """A quantize launch's scales as its caller asks for them (`tiled`): as it stored them where they lie in
     whole tiles (`whole`, asked only of tiled scales) or rows are asked for, else in rows and padded to tiles
     now (`scales_in_tiles`)."""
@@ -526,12 +526,12 @@ class MxFp8:
         def quantize(x, live):
             # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes, its
             # scales stored in their tiles where they lie in whole ones.
-            whole = tiled and _in_whole_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
+            whole = tiled and whole_scale_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
             launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded,
                                              tiled=tiled and whole)
             if launched is not None:
                 codes, scales = launched
-                return cls(codes, _laid(scales, tiled, whole), tiled=tiled)
+                return cls(codes, laid_scales(scales, tiled, whole), tiled=tiled)
             return cls._arithmetic(x, transpose=transpose, live=live, rounded_to=rounded, tiled=tiled)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
@@ -818,13 +818,13 @@ class NvFp4Block:
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
             # either forms (the fast ones Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`).
-            whole = tiled and _in_whole_tiles(x, formats_of.NVFP4.depth, transpose=transpose,
+            whole = tiled and whole_scale_tiles(x, formats_of.NVFP4.depth, transpose=transpose,
                                                copies=len(slices) or 1)
             launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live,
                                                 tiled=tiled and whole, slices=slices)
             if launched is not None:
                 codes, scales, scale = launched
-                return cls.packed(codes, _laid(scales, tiled, whole), scale, tiled=tiled)
+                return cls.packed(codes, laid_scales(scales, tiled, whole), scale, tiled=tiled)
             blocks, axis = _source_blocks(live_rows(x, live), formats_of.NVFP4.depth, transpose)
             blocks = blocks.astype(at_least_fp32(x.dtype))
 

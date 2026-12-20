@@ -33,7 +33,7 @@ from jax.experimental.layout import Format, Layout
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
-from dew._devices import deviceless, run_flag
+from dew._devices import deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
 from dew._stated import Unestablished
@@ -52,8 +52,8 @@ if TYPE_CHECKING:
 type Option = bool | int | str
 """An XLA compiler option's value, as `jax.jit(..., compiler_options=)` takes it."""
 
-_COMPILED_WITH: contextvars.ContextVar[tuple[Mapping[str, Option], ...]] = contextvars.ContextVar(
-    "compiled_with", default=())
+_COMPILED_WITH: contextvars.ContextVar[tuple[Mapping[str, Option], ...]] = _cache.elided_at_default(
+    contextvars.ContextVar("compiled_with", default=()))
 """The options `compiled_with` holds open in this context, innermost last."""
 
 
@@ -82,6 +82,13 @@ def compiler_options() -> dict[str, Option]:
 
 DISABLED_PASSES = "xla_disable_hlo_passes"
 """XLA's option naming the passes a program compiles without, a comma-separated list (`merged`)."""
+
+
+@_facts.traced_fact
+def compiler_setting(name: str) -> Option | None:
+    """The option a nested trace inherits from the program compiling it."""
+    value = compiler_options().get(name)
+    return xla_flag(name) if value is None else value
 
 BACKEND_OPTIONS = "xla_backend_extra_options"
 """XLA's option of its backend's own options, a map of comma-separated `key=value` entries (`merged`), as
@@ -936,6 +943,15 @@ class OuterProgram:
         """Its jit, of a callable of its own, past JAX's trace cache (a relowering's, `compiled`)."""
         return jax.jit(_fresh(self.function), **self.arguments)
 
+    @contextlib.contextmanager
+    def _captured_options(self):
+        """Expose this jit's options to its planners, including nested traces.
+        The outer program owns those answers even when lowered in a different scope."""
+        options = self.arguments.get("compiler_options")
+        captured = (options,) if options else ()
+        with _facts.answering(compiler_setting), _records.scoped(_COMPILED_WITH, captured):
+            yield
+
     JITS_HELD = 8
     """The jits it holds, each the one call's it was validated for (`_validated`), the least recently taken
     let go past it."""
@@ -994,7 +1010,8 @@ class OuterProgram:
 
         outermost = not _PASSING.get()
         try:
-            with _records.scoped(_PASSING, value=True):
+            with (self._captured_options() if outermost else contextlib.nullcontext(),
+                  _records.scoped(_PASSING, value=True)):
                 traced = (refusals.settled_trace(traced_by, functools.partial(traced_by, fresh=True))
                           if outermost else traced_by())
                 program = traced.jaxpr
@@ -1079,7 +1096,8 @@ class OuterProgram:
             whole = _PASSING.get()
             return self._held_call(("nested", whole), lambda: self._nested(whole), args, kwargs)
         if not jax_core.trace_state_clean():
-            return self._held_call(("eager",), self._eager, args, kwargs)
+            with self._captured_options():
+                return self._held_call(("eager",), self._eager, args, kwargs)
         if (lowering := _LOWERING.get()) is not None:
             platforms, lowerings = lowering
             traced = self.trace(*args, **kwargs)

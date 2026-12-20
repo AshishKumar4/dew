@@ -851,11 +851,15 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     projection apart forms it. A kept hidden activation (`_chain_forward`'s) the down projection's rows as
     the forward stored them, none formed again."""
     x, w_ins, w_down, group_blocks, products, *hidden = residuals
-    kept = (jnp.arange(x.shape[0]) < live)[:, None]
+    def masked(value):
+        if live == x.shape[0]:
+            return value
+        return jnp.where((jnp.arange(x.shape[0]) < live)[:, None], value, jnp.zeros((), value.dtype))
+
     # The padding's incoming cotangent held out too, whatever the caller gives it.
-    cotangent = jnp.where(kept, cotangent, jnp.zeros((), cotangent.dtype))
-    activated, pulled = jax.vjp(lambda *values: activation(*values).astype(out_dtype), *products)
-    activated = jnp.where(kept, hidden[0] if hidden else activated, jnp.zeros((), activated.dtype))
+    cotangent = masked(cotangent)
+    activated, pull = jax.vjp(lambda *values: activation(*values).astype(out_dtype), *products)
+    activated = masked(hidden[0] if hidden else activated)
     if joined is not None and not hidden:
         # Rematerialize inside the transpose quantizer so no activation or
         # shared fp32 intermediate survives until the activation pullback.
@@ -864,15 +868,19 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     else:
         d_activated, d_w_down, *_ = backward(out_dtype, interpret, (activated, w_down, group_blocks),
                                             cotangent)
-    d_products = tuple(jnp.where(kept, d_product, jnp.zeros((), d_product.dtype))
-                       for d_product in pulled(d_activated))
     if joined is not None:
-        dy = jnp.concatenate(d_products, axis=-1)
+        from dew.nn.kernels.templates.gemm import pulled
+
+        # The grouped chain has already laid every expert's zero rows in
+        # whole blocks. Its gate and up share the projection's layout.
+        packed = pulled.launched(activation, out_dtype, d_activated, products[0], products[1:], None,
+                                 interpret_on_cpu=interpret, packed=True)
+        dy = jnp.concatenate(pull(d_activated), axis=-1) if packed is None else packed[0]
         d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret)
         pieces = d_w if isinstance(d_w, tuple) else jnp.split(d_w, len(w_ins), axis=-1)
         return d_x, tuple(part.astype(w.dtype) for part, w in zip(pieces, w_ins, strict=True)), d_w_down
-    pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks), d_product)
-                   for w_in, d_product in zip(w_ins, d_products, strict=True)]
+    pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks), masked(d_product))
+                   for w_in, d_product in zip(w_ins, pull(d_activated), strict=True)]
     d_x = functools.reduce(jnp.add, [d_rows for d_rows, *_ in pulled_back])
     return d_x, tuple(d_w for _, d_w, *_ in pulled_back), d_w_down
 
