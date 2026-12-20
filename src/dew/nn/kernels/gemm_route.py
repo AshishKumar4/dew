@@ -151,7 +151,7 @@ def _mosaic_seconds(case, target) -> float | None:
 
 
 def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed_as: tuple,
-                  options: dict, *, side_axes: tuple | None = None) -> bool:
+                  options: dict, *, side_axes: tuple | None = None, combined_rows: bool = False) -> bool:
     """Whether `lhs @ rhs` with `hook` its epilogue over `sides` (`_added`'s prior product, a prologue's
     pulled-back tiles) runs on the launch its plain product runs on (`grouped_matmul.GROUPED`'s choice, read
     without reporting it: `selection.selected`) without shrinking a Mosaic launch's derived residency, output
@@ -161,11 +161,13 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     `_gemm` runs it (`parts_route`): an fp32 product above the default precision one launch forming its bf16
     parts, or its parts' launches, the hook the last part's (`_gemm`'s `_in_parts`; a wide cotangent's chained
     input gradient, `_input_cotangents`)."""
-    found = _launched(lhs, rhs, group_sizes, hook, sides, (outs[:1], outs), summed_as, options,
+    # The separate weighted pullback uses the full accumulator to differentiate the route weights.
+    plain = (jnp.dtype(jnp.float32),) if combined_rows else outs[:1]
+    found = _launched(lhs, rhs, group_sizes, hook, sides, (plain, outs), summed_as, options,
                       side_axes=side_axes)
     if found is None or found[0][0] != found[0][1]:
         return False
-    return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1])
+    return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1], combined_rows=combined_rows)
 
 
 def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
@@ -588,13 +590,15 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
     if not options['dense']:
         active = routed_rows(group_sizes, sides[0].shape[0]).astype(jnp.int32)
         sides, axes = (*sides, active), (*axes, ('rows',))
-    if not _keeps_launch(d, matrix, group_sizes, hook, sides, outs, (pulled.dtype,), options, side_axes=axes):
+    if not _keeps_launch(d, matrix, group_sizes, hook, sides, outs, (pulled.dtype,), options,
+                         side_axes=axes, combined_rows=isinstance(pulled, PulledCombined)):
         return None
     return list(_gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, outs, several=True,
                       summed_as=(pulled.dtype,), **options))
 
 
-def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase) -> bool:
+def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase, *,
+                combined_rows: bool = False) -> bool:
     """Whether `hooked`'s Mosaic launch keeps `plain`'s family, decode orientation/splits and scheduled wave
     count, and on multi-wave calls its residency and ring depth: pulling a multi-side epilogue into a
     compute-bound GEMM collapses Hopper's 128x256 s4 tile to 128x64 or 128x128 s3, multiplying waves and
@@ -622,6 +626,27 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
             return False
     if not (isinstance(p_tile, tiling.Tiles) and isinstance(h_tile, tiling.Tiles)):
         return False
+    if combined_rows:
+        # A change of tile can still save a full pass. Apart, the pullback reads the fp32 product
+        # and all its sides and writes the gradients and weighted rows. Fused, only the weight
+        # gradient's block sums need a finishing reduction. Both paths write the final weights.
+        from dew._rime import facts as cost
+        from dew.nn.kernels.templates.gemm import quantized
+
+        target = plain.call.target
+        with generation.as_target(target):
+            bare = p_template._priced(p_ba, p_tile, target)
+            fused = h_template._priced(h_ba, h_tile, target)
+        if bare is not None and fused is not None:
+            hooks = h_ba.arguments['hooks']
+            rows, _, columns = hooked.extents
+            values = rows * columns
+            sides = cost.stored(*h_ba.arguments['epilogue_operands'])
+            writes = quantized.output_bytes(hooks.out_dtypes[:-1], hooks.out_forms[:-1])
+            sums = quantized.output_bytes(hooks.out_dtypes[-1:], hooks.out_forms[-1:])
+            read = jnp.dtype(p_ba.arguments['out_dtype']).itemsize
+            apart = bare.seconds(p_tile.splits) + (sides + values * (read + writes)) / bare.bandwidth
+            return fused.seconds(h_tile.splits) + values * sums / fused.bandwidth <= apart
     if h_tile.splits < p_tile.splits:
         return False
     p_waves, p_area = _tile_waves(plain, p_ba, p_tile)

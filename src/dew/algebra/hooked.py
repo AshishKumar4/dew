@@ -494,7 +494,8 @@ def _discover_chain(index: Index, place: int, first: jcore.Var, others: set[jcor
         out = shape_of(equation.outvars[0]) if equation.outvars else None
         if out is None or out not in (shape, view):
             continue
-        laid = _taken(index, equation, made, blocked, out, shape, scalars=scalars, allow_sides=allow_sides)
+        laid = _taken(index, equation, made, blocked, out, shape, held, scalars=scalars,
+                      allow_sides=allow_sides)
         if laid is None:
             continue
         chain.append(_Step(at, laid))
@@ -705,7 +706,7 @@ def _hooked_on(index: Index, place: int, pullback: _Reached, held: set[int], *,
 
 
 def _taken(index: Index, equation: jcore.JaxprEqn, made: set[jcore.Var], others: set[jcore.Var],
-           out: tuple[int, ...], shape: tuple[int, ...], *, scalars: bool,
+           out: tuple[int, ...], shape: tuple[int, ...], held: set[int], *, scalars: bool,
            allow_sides: bool = True) -> tuple[_Side, ...] | None:
     """The sides of `equation`, reading values a hook `made`, where the hook takes it (`_discover_chain`): of
     no effect and of the shape `out` (the result's `shape` or its rows' view), plain entrywise (`_plain` and
@@ -726,7 +727,7 @@ def _taken(index: Index, equation: jcore.JaxprEqn, made: set[jcore.Var], others:
             continue
         if not allow_sides:
             return None
-        side = None if var in others else _side(index, var, out, shape, scalars=scalars)
+        side = None if var in others else _side(index, var, out, shape, held, scalars=scalars)
         if side is None or side.value in made or side.value in others:
             return None
         sides.append(side)
@@ -765,7 +766,7 @@ def _lifted(index: Index, chain: Sequence[_Step], held: set[int], shape: tuple[i
             if out is None or out not in (shape, view):
                 continue
             readers = {reader for var in equation.outvars for reader in index.readers.get(var, ())}
-            laid = _taken(index, equation, made, others, out, shape, scalars=pullback.scalars)
+            laid = _taken(index, equation, made, others, out, shape, held, scalars=pullback.scalars)
             if (laid is None or not readers <= taken.keys()
                     or any(var in index.escaping for var in equation.outvars)
                     or any(side.dims not in {(), tuple(range(len(out)))} for side in laid)):
@@ -934,8 +935,8 @@ def _named(side: _Side, rows: int) -> tuple[str, ...] | None:
     return None if roles is None else parted.ROLES[roles]
 
 
-def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, ...], *,
-          scalars: bool = False) -> _Side | None:
+def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, ...], claimed: set[int],
+          *, scalars: bool = False) -> _Side | None:
     """`var`, a value a consumer of a pullback's result reads beside it, as a side of the hook (`_Side`): a
     broadcast's operand by the dimensions of the result it spans, any other value by its own dimensions,
     either one's unit dimensions a consumer spreads over the result's dropped as the launch reads it (a gate's
@@ -953,10 +954,10 @@ def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, 
     if len(held) != len(shape) or any(size not in {1, whole}
                                       for size, whole in zip(held, shape, strict=True)):
         return None
-    cast = _made_by(index, var, jax.lax.convert_element_type_p)
+    cast = _made_by(index, var, jax.lax.convert_element_type_p, claimed)
     source = var if cast is None or cast.params.get("sharding") is not None or not isinstance(
         cast.invars[0], jcore.Var) else cast.invars[0]
-    equation = _made_by(index, source, jax.lax.broadcast_in_dim_p)
+    equation = _made_by(index, source, jax.lax.broadcast_in_dim_p, claimed)
     if equation is None or not isinstance(operand := equation.invars[0], jcore.Var) or (
             not shape_of(operand) and not scalars):
         value, dims = source, tuple(range(len(shape)))
@@ -979,10 +980,11 @@ def _side(index: Index, var: jcore.Var, shape: tuple[int, ...], own: tuple[int, 
     return _Side(value, (*based[:start], 0, *based[start + rows:]), var, (start, rows), spans)
 
 
-def _made_by(index: Index, var: jcore.Var, primitive) -> jcore.JaxprEqn | None:
-    """The equation of `primitive` making `var` in `index`'s body, None where another makes it or none."""
+def _made_by(index: Index, var: jcore.Var, primitive, claimed: set[int]) -> jcore.JaxprEqn | None:
+    """Look through a cast or broadcast only while its operand remains in the program. A selected
+    region exposes the result that this hook reads and can keep the operand private to its launch."""
     place = index.producer.get(var)
-    equation = None if place is None else index.jaxpr.eqns[place]
+    equation = None if place is None or place in claimed else index.jaxpr.eqns[place]
     return equation if equation is not None and equation.primitive is primitive else None
 
 

@@ -203,7 +203,7 @@ class Walk:
         its launch takes one (`dense_tail`), whose saving its walk deducts (`SplitWalk.saved`); `finishing`,
         the seconds its epilogue's own work takes over the whole output at its device's rates (a fused loss's
         reduction of every logit), which its consumers issue tile by tile (`SplitWalk.finished`); `loaded`,
-        the seconds a consumer waits on its tile's tensor loads and store fences (`read_out_seconds`); `awaited`,
+        the wait for a tile's tensor loads and store fences (`read_out_seconds`); `awaited`,
         the seconds a tile's consumer waits on its epilogue side tiles' copies past its products and the
         tiles of a program that wait so, every one where None (`side_awaits`); `copied`, the bytes an element
         of its output its finish's copies read of its side tiles (`Awaits.moved`'s, which `stored` leaves

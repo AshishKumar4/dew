@@ -278,7 +278,7 @@ def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_
     with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"):
         quote = fused_gemm.analysis(projected, jax.ShapeDtypeStruct((rows, depth), bf16),
                                     down, jax.ShapeDtypeStruct((depth, width), bf16))
-    assert quote.fused_seconds >= rows * depth * (width // 256) / special, quote
+    assert quote.fused_seconds >= seconds(prologue=formed), quote
 
 
 def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():

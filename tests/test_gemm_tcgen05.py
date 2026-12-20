@@ -1176,7 +1176,7 @@ def _packed_shift(sources: int, knots: int = 3):
                      *(bf16((tokens, width)),) * sources)
 
 
-def _combined_pulled():
+def _combined_pulled(tokens=4096, experts=32):
     """A mixture's down projection of a SwiGLU its prologue (`activations.gated_hook`, the up its side) at a
     B300 step's shapes (4096 tokens of 8 routes over 32 experts, 512 to 2048), its rows weighed and summed
     into their tokens (`combined.Combined`), differentiated: its input gradient's epilogue pulls each slot's
@@ -1185,7 +1185,7 @@ def _combined_pulled():
     from dew.nn.activations import gated_hook
     from dew.nn.kernels.combined import Combined
 
-    tokens, top_k, hidden, width, experts = 4096, 8, 512, 2048, 32
+    top_k, hidden, width = 8, 512, 2048
 
     def loss(gate, up, down, weights, order, table, sizes, cotangent):
         scales = jax.lax.stop_gradient(weights.ravel()[order])
@@ -1257,14 +1257,17 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
     (`pricing.summed_block`), its tile's ptxas registers spill-free (`COMPILED`'s case)."""
     from dew.nn.kernels.templates.gemm import quantized
 
-    gradient, shapes = _combined_pulled()
-    with generation.assumed("sm103"), tuning.seen() as launches:
-        jax.eval_shape(gradient, *shapes)
-    summed = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm) and any(
-        isinstance(form, quantized.Form) and form.summed
-        for form in each.arguments.arguments["hooks"].out_forms or ())]
-    assert summed and all(isinstance(config, tiling.Tiles) and config.family == "tcgen05.pair"
-                          for config in summed), (summed, launches)
+    for tokens, experts in ((4096, 32), (8192, 256)):
+        gradient, shapes = _combined_pulled(tokens, experts)
+        with generation.assumed("sm103"), tuning.seen() as launches:
+            jax.eval_shape(gradient, *shapes)
+        summed = [each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm) and any(
+            isinstance(form, quantized.Form) and form.summed
+            for form in each.arguments.arguments["hooks"].out_forms or ())]
+        assert summed, launches
+        if experts == 32:
+            assert all(isinstance(config, tiling.Tiles) and config.family == "tcgen05.pair"
+                       for config in summed), (summed, launches)
 
 
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, rank: int = 256, interpret: bool = False,
