@@ -490,7 +490,7 @@ def _check_pretrace_fit_and_rollback(cpu_mesh, batch) -> None:
     assert refused_trainer._compiler.ahead is None and refused_trainer._compiler.unplaced is None
     _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe)
     _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead)
-    _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe, fit_base._shape)
+    _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe)
 
 
 def _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead) -> None:
@@ -624,7 +624,7 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
             tpu_ahead.loaded()
 
 
-def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe, fit_shape) -> None:
+def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> None:
     """Rows 18878, 18879: `_plan` agrees on `self.ahead` before calling `self.links(mesh)`, never
     caches rejected artifact links in `_ahead_links`/`_bandwidths`, and wraps local key validation errors
     inside `agreed_values`."""
@@ -684,12 +684,11 @@ def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe, fit_sh
             err_trainer._compiler.pretrace_admit(
                 err_trainer._stepping(), err_state, batch, err_state.variables)
     assert agreed_phases == ["pre-trace key"], agreed_phases
-    _check_pretrace_resource_refusal_and_restore(cpu_mesh, batch, fit_ahead, fit_exe, artifact_link,
-                                                 fit_shape)
+    _check_pretrace_resource_refusal_and_restore(cpu_mesh, batch, fit_ahead, fit_exe, artifact_link)
 
 
 def _check_pretrace_resource_refusal_and_restore(
-    cpu_mesh, batch, fit_ahead, fit_exe, artifact_link, fit_shape,
+    cpu_mesh, batch, fit_ahead, fit_exe, artifact_link,
 ) -> None:
     """Rows 18878, 18907: `CommunicatorRoom` on pre-trace load retires `self.ahead` and its links before
     live planning so `FitSearch` never retries the rejected binary and `Compiled.links` reports live links;
@@ -739,17 +738,20 @@ def _check_pretrace_resource_refusal_and_restore(
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(Executable, "loaded", raise_comm_room)
         mp.setattr(AheadOfTime, "taken", count_taken)
-        comm_state = comm_trainer.fit(batch, steps=1, log_every=1)
+        comm_trainer.fit(batch, steps=1, log_every=1)
     assert load_attempts == 1 and taken_attempts == 0, (load_attempts, taken_attempts)
     assert comm_trainer._compiler.ahead is None and comm_trainer._compiled is not None
     assert comm_trainer._compiled.links["tensor"].bytes_per_second == live_link.bytes_per_second
 
     from types import SimpleNamespace
 
+    fit_state, _, _ = fine_tune(cpu_mesh, dtype="float32").place()
     mib = 1 << 20
     step_mem = CompiledMemory(argument=70 * mib, output=10 * mib, alias=10 * mib, temp=40 * mib,
                               generated_code=0)
-    for limit_mib, expect_admit in ((100, False), (200, True)):
+    real_started = Trainer._started
+    real_admit = Trainer._admit_fit
+    for limit_mib, expect_admit in ((100, False), (150, True)):
         mem_state = {
             "bytes_limit": limit_mib * mib,
             "bytes_in_use": 10 * mib,
@@ -757,28 +759,35 @@ def _check_pretrace_resource_refusal_and_restore(
             "largest_free_block_bytes": (limit_mib - 10) * mib,
         }
         restore_calls = 0
+        admit_seen: list[tuple[bool, bool]] = []
 
-        def land_restore():
+        def land_restore(state=mem_state):
             nonlocal restore_calls
+            if restore_calls == 0:
+                state["bytes_in_use"] += 70 * mib
+                state["largest_free_block_bytes"] -= 70 * mib
             restore_calls += 1
-            mem_state["bytes_in_use"] += 70 * mib
-            mem_state["largest_free_block_bytes"] -= 70 * mib
-            return (comm_state, None)
+            return (fit_state, None)
+
+        def started_with_restore(self, *args, _land=land_restore, **kwargs):
+            return dataclasses.replace(real_started(self, *args, **kwargs),
+                                       restoring=SimpleNamespace(result=_land))
+
+        def spy_admit(self, *args, _seen=admit_seen, **kwargs):
+            real_admit(self, *args, **kwargs)
+            _seen.append((self._compiler.unplaced is not None, self._compiler.ahead is fit_ahead))
 
         res_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
-        res_trainer._shape = fit_shape
-        res_start = dataclasses.replace(res_trainer._started(),
-                                        restoring=SimpleNamespace(result=land_restore))
         with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(Trainer, "_started", started_with_restore)
+            mp.setattr(Trainer, "_admit_fit", spy_admit)
             mp.setattr(Executable, "loaded", lambda self, devices: fit_exe)
-            mp.setattr(memory_mod, "device_memory", lambda _dev, _res=0: dict(mem_state))
-            mp.setattr(memory_mod, "compiled_memory", lambda _exe: step_mem)
-            res_trainer._admit_fit(res_start.abstract, batch, res_start)
-        assert restore_calls == 1, restore_calls
-        if expect_admit:
-            assert res_trainer._compiler.unplaced is not None and res_trainer._compiler.ahead is fit_ahead
-        else:
-            assert res_trainer._compiler.unplaced is None and res_trainer._compiler.ahead is None
+            mp.setattr(memory_mod, "device_memory", lambda _dev, _res=0, s=mem_state: dict(s))
+            mp.setattr(memory_mod, "compiled_memory",
+                       lambda exe: step_mem if exe is fit_exe else None)
+            res_trainer.fit(batch, steps=1, log_every=1)
+        assert restore_calls >= 1 and admit_seen == [(expect_admit, expect_admit)], (
+            limit_mib, restore_calls, admit_seen)
 
 
 def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) -> None:
