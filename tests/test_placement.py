@@ -393,6 +393,7 @@ def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
     from dew.nn.fake_quant import fp8_codes
     from dew.sampling.decoding import _vocabulary_axes, nucleus_kept, top_k_kept, top_k_top_p_kept
     from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import _element
 
     with jax.set_mesh(mesh):
         # Live multi-device Explicit sampling over vocabulary split + reduced data axis.
@@ -460,29 +461,30 @@ def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
         np.testing.assert_array_equal(np.asarray(got_red), np.full((4, 16), 1.5, np.float32))
 
     # Compiled Blackwell (sm100) packing parity: reduced and unreduced inputs emit the same packed u32
-    # opt-barrier words as plain FP8 codes, without degrading to byte stores.
+    # word fusion as plain FP8 codes, without degrading to byte stores.
     b200_mesh = jax.sharding.Mesh(
         np.asarray(gpus("sm100", 4)).reshape(2, 2), ("fsdp", "data"), axis_types=(ax, ax)
     )
     with jax.set_mesh(b200_mesh):
-        def _barriers(spec):
+        def _compiled_fusions(spec):
             abstract = jax.ShapeDtypeStruct((4, 16), jnp.float32, sharding=NamedSharding(b200_mesh, spec))
             compiled = jax.jit(fp8_codes).lower(abstract).compile()
             (module,) = compiled.runtime_executable().hlo_modules()
             instructions = list(hlo.instructions(module))
-            barriers = [
-                (inst.proto.shape.element_type, tuple(inst.proto.shape.dimensions))
+            fusions = [
+                (_element(inst.proto.shape), tuple(inst.proto.shape.dimensions))
                 for inst in instructions
-                if inst.opcode == "opt-barrier"
+                if inst.entry and inst.opcode == "fusion"
             ]
-            return barriers, instructions, compiled.output_shardings
+            return fusions, instructions, compiled.output_shardings
 
-        plain_barriers, _, _ = _barriers(P("fsdp", None))
-        red_barriers, _, red_out = _barriers(P("fsdp", None, reduced={"data"}))
-        unred_barriers, unred_insts, unred_out = _barriers(P("fsdp", None, unreduced={"data"}))
-        assert plain_barriers and any(dims == (2, 4) for _, dims in plain_barriers), plain_barriers
-        assert red_barriers == plain_barriers, (red_barriers, plain_barriers)
-        assert unred_barriers == plain_barriers, (unred_barriers, plain_barriers)
+        plain_fusions, _, _ = _compiled_fusions(P("fsdp", None))
+        red_fusions, _, red_out = _compiled_fusions(P("fsdp", None, reduced={"data"}))
+        unred_fusions, unred_insts, unred_out = _compiled_fusions(P("fsdp", None, unreduced={"data"}))
+        assert ("u32", (2, 4)) in plain_fusions, plain_fusions
+        assert not any(elem == "f8e4m3fn" for elem, _ in plain_fusions), plain_fusions
+        assert red_fusions == plain_fusions, (red_fusions, plain_fusions)
+        assert unred_fusions == plain_fusions, (unred_fusions, plain_fusions)
         assert any(inst.opcode == "all-reduce" for inst in unred_insts)
         assert isinstance(red_out, NamedSharding) and red_out.spec == P("fsdp", None, reduced={"data"})
         assert isinstance(unred_out, NamedSharding) and not unred_out.spec.unreduced
