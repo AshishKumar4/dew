@@ -337,6 +337,19 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
     as `-9` on SIGKILL/OOM), its output, whether it ran past `seconds`, and the CPU-seconds spent by the
     task and all its reaped descendants (or `None` when subtree reaping could not be confirmed complete).
     Raises `PayloadLaunchError` if the payload process itself could not be spawned."""
+    lines: list[str] = []
+    proc: subprocess.Popen[str] | None = None
+
+    def read() -> None:
+        assert proc is not None and proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                lines.append(line)
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+
+    reader = threading.Thread(target=read, daemon=True)
     status_r = status_w = ctrl_r = ctrl_w = -1
     try:
         status_r, status_w = os.pipe()
@@ -352,23 +365,10 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
     except BaseException:
         _close_fds(status_r, status_w, ctrl_r, ctrl_w)
         raise
-    _close_fds(status_w, ctrl_r)
-    lines: list[str] = []
-
-    def read() -> None:
-        assert proc.stdout is not None
-        try:
-            for line in proc.stdout:
-                lines.append(line)
-        finally:
-            with contextlib.suppress(OSError):
-                proc.stdout.close()
-
-    reader = threading.Thread(target=read, daemon=True)
-    reader_started = False
-    outer_expired = False
-    reaped = False
+    reader_started = outer_expired = reaped = False
     try:
+        _close_fds(status_w, ctrl_r)
+        status_w = ctrl_r = -1
         reader.start()
         reader_started = True
         try:
@@ -388,11 +388,11 @@ def ran(command: list[str], *, cwd: str, env: dict[str, str], seconds: float,
         meta = _read_pipe_json(status_r)
         status_r = -1
     except BaseException:
-        _close_fds(ctrl_w)
+        _close_fds(status_w, ctrl_r, ctrl_w)
         ctrl_w = -1
         if not reaped:
             # Closing `ctrl_w` signals EOF on `ctrl_r` so the outer subreaper scope kills and reaps
-            # separate-session helper/payload descendants before we force-kill the scope itself (`18869`).
+            # separate-session helper/payload descendants before we force-kill the scope itself.
             with contextlib.suppress(OSError):
                 _wait_exited_unreaped(proc.pid, timeout=REAP_GRACE_SECONDS + 5.0)
             _kill_group(proc.pid)

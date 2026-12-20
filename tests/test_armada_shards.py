@@ -1516,6 +1516,17 @@ def _assert_launch_failure_cleanup(shard_task, tmp_path: Path, monkeypatch) -> N
 
     with monkeypatch.context() as mp:
         mp.setattr(shard_task.subprocess, "Popen", track_popen)
+        mp.setattr(
+            shard_task.threading, "Thread",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cannot allocate reader thread")),
+        )
+        with pytest.raises(RuntimeError):
+            shard_task.ran(["true"], cwd=str(tmp_path), env=dict(os.environ), seconds=10.0)
+    assert not wrapper_pids
+    assert set(os.listdir("/proc/self/fd")) == before_fds
+
+    with monkeypatch.context() as mp:
+        mp.setattr(shard_task.subprocess, "Popen", track_popen)
         mp.setattr(shard_task.threading.Thread, "start", fail_after_descendant_live)
         with pytest.raises(RuntimeError) as exc_info:
             shard_task.ran(
@@ -1523,7 +1534,7 @@ def _assert_launch_failure_cleanup(shard_task, tmp_path: Path, monkeypatch) -> N
                 cwd=str(start_fail_dir), env=dict(os.environ), seconds=10.0,
             )
     # Keep `exc_info` (whose traceback pins `proc`) alive across the FD check so an unclosed
-    # `proc.stdout` pipe cannot be hidden by early GC (`18877`).
+    # `proc.stdout` pipe cannot be hidden by early GC.
     assert len(wrapper_pids) == 1 and _reaped(Path(f"/proc/{wrapper_pids[0]}/stat"))
     assert descendant_stat is not None and _reaped(descendant_stat)
     assert set(os.listdir("/proc/self/fd")) == before_fds
