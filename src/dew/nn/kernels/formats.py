@@ -824,7 +824,7 @@ class NvFp4Block:
         from dew.nn.kernels import nvfp4_quantize
         from dew.nn.sharding import sums_taken
 
-        x = sums_taken(jnp.asarray(x))
+        x, tensor_scale = sums_taken((jnp.asarray(x), tensor_scale))
 
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in

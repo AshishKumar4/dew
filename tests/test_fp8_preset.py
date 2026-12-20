@@ -296,7 +296,8 @@ def laid_projection(dtype, recipe: str = "blockwise_fp8"):
     def project(laid, matrices, group_blocks):
         if recipe == "blockwise_fp8":
             return blockwise_matrix.recipe_truth(group_blocks, wide=dtype)(laid, matrices)
-        return recipe_truth(np.asarray(group_blocks), wide=dtype, quantized=QUANTIZERS[recipe])(laid, matrices)
+        step = recipe_truth(np.asarray(group_blocks), wide=dtype, quantized=QUANTIZERS[recipe])
+        return step(laid, matrices)
 
     def run(rows, matrices, sizes):
         count, groups = rows.shape[0], matrices.shape[0]
