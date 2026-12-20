@@ -1675,14 +1675,15 @@ def _scaled(lhs, matrices, group_blocks: jax.Array | jax.ShapeDtypeStruct, inter
 
 def mxfp8_finished(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, epilogue: Hook, out_dtypes: tuple,
                    out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
-                   decoded=jnp.float32, apart: Callable[[], tuple] | None = None) -> tuple[jax.Array, ...]:
+                   decoded=jnp.float32, apart: Callable[[], tuple] | None = None,
+                   op: selection.Op[ScaledCase] = MXFP8) -> tuple[jax.Array, ...]:
     """`mxfp8_product`'s fp32 sums through `epilogue`, its several outputs in `out_dtypes` stored as
     `out_forms` states, as `blockwise_fp8_finished`'s: the template's epilogue on Blackwell's block-scaled
     tensor cores, XLA's the same function of its sums (a next product's rows quantized from them,
     `quantized.QuantizedRows`), its side tiles (`sides.finished`) taken after the sums. `dense` and
     `decoded`, `blockwise_fp8_finished`'s and `mxfp8_product`'s; `apart`, `_block_scaled`'s."""
     finish, tiles = hook_sides.finished(epilogue)
-    return _block_scaled(lhs, matrices, group_blocks, MXFP8, interpret_on_cpu, epilogue=finish, sides=tiles,
+    return _block_scaled(lhs, matrices, group_blocks, op, interpret_on_cpu, epilogue=finish, sides=tiles,
                          side_axes=(hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles),
                          dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
                          dense=dense, decoded=decoded, apart=apart)

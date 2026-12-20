@@ -370,7 +370,7 @@ def a_blockwise_kernel_gradients_portable_arm_sums_exactly():
                     truth_fn=_gradient_truth)
 
 
-def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool) -> None:
+def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool, chip="sm90") -> None:
     """`projections.chain`'s blockwise FP8: on Hopper the value only holds Check 1, as Mosaic and XLA can
     evaluate tanh differently. 384 rows exercise a partial final share of the transposed scale output."""
     group_blocks = (rows // 128,)
@@ -392,7 +392,7 @@ def a_blockwise_chain_is_its_two_projections_apart(rows: int, *, interpret: bool
                                                     sizes, out_dtype=jnp.bfloat16,
                                                     interpret_on_cpu=interpret)
 
-    assumed = generation.assumed("sm90") if interpret else contextlib.nullcontext()
+    assumed = generation.assumed(chip) if interpret else contextlib.nullcontext()
     with assumed, generation.chosen(blockwise_fp8="mosaic"), generation.routes() as routes:
         if not interpret:
             product = blockwise_matrix.recipe_truth(group_blocks)
@@ -587,5 +587,6 @@ def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_o
     # Named on an H100, whose warpgroup MMA takes no block scales: the recipe's step-scaled walk, its chain's
     # too, the Blackwell form's unplanned tile handing the call on (`gemm.BLOCKWISE_MX`).
     a_blockwise_chain_is_its_two_projections_apart(384, interpret=True)
+    a_blockwise_chain_is_its_two_projections_apart(384, interpret=True, chip="sm100")
     for got, want in zip(native, blockwise, strict=True):
         np.testing.assert_array_equal(got, want)

@@ -47,7 +47,7 @@ output dtype.
 
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, NamedTuple
 
 import jax
@@ -1275,14 +1275,18 @@ class _StagedSides:
                          else tuple((laid(ref), functools.partial(read, ref)) for ref in refs))
         return tuple(views)
 
-    def called(self, epilogue, chunk: tuple, start, rows) -> tuple:
-        """`epilogue(*chunk, *its side tiles)` at the chunk from `start` (`tiles`), its outputs a tuple: a
+    def called(self, epilogue, chunk: tuple, start, rows) -> Iterable:
+        """`epilogue(*chunk, *its side tiles)` at the chunk from `start` (`tiles`), its outputs in order: a
         side held whole along its leading axis the tuple of its entries' tiles, each read from its staging
         where the epilogue's program first uses it (`programs.on_first_read`, as a prologue's sides are,
         `hooks.lazily_called`), so a hook walking many entries holds those it is using, as its traced live
         set counts them (`hooks.epilogue_live_registers`: a packed shift's 256 column tables, read before its
         hook ran, spilled 8 KiB a thread); the epilogue traced on their abstract tiles, as every hook takes
         arrays (a rewritten hook's program, `tuning.Prepared`)."""
+        run = epilogue.run if isinstance(epilogue, tuning.Prepared) else epilogue
+        if isinstance(run, quantized.QuantizedRows) and not any(
+                axes.is_whole(name) for _, names, _, _ in self.sides for name in names):
+            return run.emitted(chunk[0], lambda: (*chunk[1:], *self.tiles(start, chunk[0].shape[-1], rows)))
         sides = self.tiles(start, chunk[0].shape[-1], rows)
         if not any(isinstance(side, tuple) for side in sides):
             values = epilogue(*chunk, *sides)

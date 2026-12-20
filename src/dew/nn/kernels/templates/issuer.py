@@ -820,6 +820,11 @@ class Issuer[Accumulator](abc.ABC):
         where the issuer accumulates in registers or in a ref its walk reads out whole."""
         return columns
 
+    def staging_chunks(self, staging: tuple[int, int] | None) -> Self:
+        """This issuer reading at least a whole store buffer where its read width is variable."""
+        del staging
+        return self
+
     def hook_columns(self, columns: int) -> int:
         """The columns of a tile's accumulator an epilogue's hook takes at once (`chunks`' `columns`, the
         hook's temporaries one chunk's, as `pricing.epilogue_registers` counts them): its read-out chunk

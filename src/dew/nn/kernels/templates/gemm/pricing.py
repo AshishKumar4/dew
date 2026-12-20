@@ -44,8 +44,10 @@ def turned(family: mosaic.Family, tiles: "Tiles") -> mosaic.Family | None:
     scale span (`Tiles.scale_span`, `mosaic.Family.spanned`) the tile holds: itself where the tile states
     neither; None where it takes no such count."""
     turned = family if tiles.turns is None else family.turned(tiles.turns)
-    return None if turned is None else turned.spanned(tiles.scale_span,
-                                                      (tiles.block_m, tile_columns(tiles, turned)))
+    if turned is None:
+        return None
+    issued = turned.staging_chunks(tiles.staging)
+    return issued.spanned(tiles.scale_span, (tiles.block_m, tile_columns(tiles, issued)))
 
 
 def tile_columns(tiles: "Tiles", family: mosaic.Family) -> int:
@@ -906,7 +908,7 @@ peak measured; an epilogue of no side tile holds its own chunk's at two."""
 def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: tuple, *,
                        vectors: int = 0, tiles: tuple = (), has_hook: bool = False,
                        staging: tuple[int, int] | None = None, hooked: int | None = None,
-                       traced: int = 0, written: int = 0) -> int:
+                       traced: int = 0, written: int = 0, forms: tuple = ()) -> int:
     """Extra consumer-thread registers held across epilogue hook evaluation and staged stores:
     the single owner shared by `_Mosaic._epilogue_registers` and `syrk_registers` (row 11982). `tiles`,
     the dtypes of the `[rows, columns]` tiles beside the accumulator's chunk while its hook runs, each at the
@@ -921,11 +923,11 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     from dew.nn.kernels.templates import resources, stores
 
     scalar = family.scalar_registers()
-    def _staging(dtype) -> int:
+    def _staging(dtype, *, divisor: int = 1) -> int:
         if family.stores_through_registers:
             return 0
         chunk = stores.output_staging(columns, (dtype,), staging, piece=family.chunk_columns(columns))[0]
-        return (-(-share * chunk * jnp.dtype(dtype).itemsize // (4 * resources.THREADS))
+        return (-(-share * chunk * jnp.dtype(dtype).itemsize // (4 * resources.THREADS * divisor))
                 + resources.CONTROL_REGISTERS)
 
     if not has_hook:
@@ -933,11 +935,16 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     chunk = family.chunk_columns(columns) if hooked is None else hooked
     accumulator = -(-share * chunk // resources.THREADS)
     held = sum(-(-accumulator * family.side_bytes(dtype) // 4) for dtype in tiles)
-    live = [-(-accumulator * jnp.dtype(dtype).itemsize // 4) for dtype in stored]
+    # A transposed scale is one broadcast value per block. Unlike summands, it does
+    # not keep a vector of independent values live through the stores.
+    divisors = tuple(form.divisor if form is not None and form.transposed and not form.summed else 1
+                     for form in forms or (None,) * len(stored))
+    live = [-(-accumulator * jnp.dtype(dtype).itemsize // (4 * divisor))
+            for dtype, divisor in zip(stored, divisors, strict=True)]
     stated = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:]) + written
     read_outs = min(-(-columns // chunk), READ_OUTS_HELD) if tiles else 1
     hook = max(stated, resources.CONTROL_REGISTERS - scalar + math.ceil(traced * read_outs * TRACED_HELD))
-    staged = max((max(0, _staging(dtype) - scalar) + sum(live[i + 1:])
+    staged = max((max(0, _staging(dtype, divisor=divisors[i]) - scalar) + sum(live[i + 1:])
                   for i, dtype in enumerate(stored)), default=0)
     return max(hook, staged)
 

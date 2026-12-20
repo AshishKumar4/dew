@@ -769,7 +769,9 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         raise NotImplementedError(f"{self._HOME}, read out in chunks; no lane holds a column of one")
 
     def chunk_columns(self, columns: int) -> int:
-        return min(columns, CHUNK_COLUMNS)
+        return min(columns, self.read_span)
+
+    read_span: int
 
     def shared_chunk(self, columns: int, held: int) -> int:
         # A chunk's registers (`CHUNK_COLUMNS` fp32 a thread) shared among the tiles its hook holds of it.
@@ -993,6 +995,14 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     turns: int = 2
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
     the other."""
+
+    read_span: int = CHUNK_COLUMNS
+    """The consumer's read-out in columns. A codec may require several tensor loads together."""
+
+    def staging_chunks(self, staging: tuple[int, int] | None):
+        if staging is None or staging[0] <= self.read_span or staging[0] % LOAD_COLUMNS:
+            return self
+        return _reading(self, staging[0])
 
     def turned(self, turns: int) -> "Tcgen05Rings | None":
         # Two turns, or one (CUTLASS's sm100 block-scaled builder's at a 256-column product, whose two turns
@@ -1528,6 +1538,11 @@ class Tcgen05PairRings(Tcgen05Rings):
     widest_product = PRODUCT_COLUMNS // PAIRED.ctas
     # A step's block is its CTAs' halves, each copied whole (`PairedRing`): an operand's parts stream apart.
     copies_in_pieces = False
+
+
+@functools.cache
+def _reading(family: Tcgen05Rings, columns: int) -> Tcgen05Rings:
+    return dataclasses.replace(family, read_span=columns)
 
 
 @functools.cache

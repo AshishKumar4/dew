@@ -246,12 +246,12 @@ def _chain_cells() -> tuple[Cell, ...]:
                functools.partial(gemm_tcgen05.paired_block_gradient_holds_check_1, recipe), "sm100",
                native={"launch": "tcgen05 tcgen05.pair", "format": recipe, "pass": "grouped gradient"})
           for recipe in ("mxfp8", "nvfp4")),
-        *(Cell(f"a blockwise GELU chain holds Check 1 with exact gradients: {rows} rows",
+        *(Cell(f"a blockwise GELU chain on {chip} holds Check 1 with exact gradients: {rows} rows",
                functools.partial(gemm_blockwise.a_blockwise_chain_is_its_two_projections_apart, rows,
-                                 interpret=False), "sm90",
+                                 interpret=False, chip=chip), chip,
                native={"launch": "blockwise fp8 chain", "epilogue": "codes and scales",
                        "rows": "whole row tiles" if rows == 256 else "a partial last share"})
-          for rows in (256, 384)),
+          for chip, rows in (("sm90", 256), ("sm90", 384), ("sm100", 384))),
         Cell("the blockwise FP8 recipe on Blackwell's block-scaled products holds check 1",
              gemm_blockwise.a_blockwise_recipe_on_blackwell_holds_check_1, "sm100",
              native={"launch": "blockwise fp8 mx", "pass": "training step"}),
@@ -264,7 +264,7 @@ def _chain_cells() -> tuple[Cell, ...]:
                                  gated, interpret=False),
                "sm100", at_run=at_run, native={"launch": f"{recipe} chain", "epilogue": "codes and scales",
                                                "activation": "swiglu" if gated else "gelu"})
-          for recipe in ("mxfp8", "nvfp4") for gated in (False, True)),
+          for recipe in ("mxfp8", "nvfp4", "blockwise_fp8") for gated in (False, True)),
     )
 
 

@@ -157,15 +157,15 @@ class Tiles:
             family.output_staging((), self.warpgroups, staging)
         except ValueError as refused:
             return str(refused)
-        columns, piece = self.issued(family)
+        columns, piece = self.issued(family, staging=staging)
         return stores.staging_refusal(columns, (), staging, piece=piece)
 
-    def issued(self, family) -> tuple[int, int]:
+    def issued(self, family, *, staging: tuple[int, int] | None = None) -> tuple[int, int]:
         """This tile's output columns on `family` (a pair's both where its products span it) and those its
         issuer reads out of its accumulators at once (`mosaic.Issuer.chunk_columns`: tcgen05's 64 of tensor
         memory, a register accumulator's all): what a staged chunk divides."""
         columns = self.block_n * (self.cluster if family.pairs_product else 1)
-        return columns, family.chunk_columns(columns)
+        return columns, family.staging_chunks(staging or self.staging).chunk_columns(columns)
 
     def stated(self, outputs, family) -> tuple[int, int] | None:
         """The output staging this tile states for a kernel storing `outputs` (`(shape, dtype)` each, or

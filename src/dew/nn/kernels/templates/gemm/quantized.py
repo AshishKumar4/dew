@@ -236,6 +236,13 @@ def _blockwise_fp8_quantized(values: jax.Array) -> tuple[jax.Array, jax.Array]:
     saturated), the tile's amax `_block_max`'s (DeepSeek-V3's blockwise FP8 recipe, row 8547)."""
     from dew.nn.fake_quant import fp8_block_scale
 
+    if values.shape[1] == product_formats.SCALE_DEPTH:
+        # A single block per row. Keep the scale and its reciprocal as row vectors until
+        # the multiply and the store, including on tensor-memory consumers.
+        peak = jnp.max(magnitude_words(values), axis=1)
+        row = fp8_block_scale(jax.lax.bitcast_convert_type(peak, values.dtype))
+        inverse = jax.lax.broadcast_in_dim(_reciprocal(row), values.shape, (0,))
+        return encode_tile(values * inverse, bits.E4M3), jax.lax.broadcast_in_dim(row, values.shape, (0,))
     scale = fp8_block_scale(_block_max(values, product_formats.SCALE_DEPTH))
     return encode_tile(values * _reciprocal(scale), bits.E4M3), scale
 
@@ -291,21 +298,35 @@ class QuantizedRows:
         return self.recipe == "nvfp4"
 
     def __call__(self, acc, *sides):
+        return tuple(self.emitted(acc, lambda: sides))
+
+    def emitted(self, acc, read_sides: Callable[[], tuple]) -> Iterator[jax.Array]:
+        """Emit the rounded product before quantizing the activation. A consumer can
+        release its stored product registers before encoding a block's codes and scale."""
+        sides = () if self.scale_vectors_after is None else read_sides()
         if self.scale_vectors_after is not None:
             from dew.nn.precision import twice_scaled
             n = self.scale_vectors_after
             first, second, *rest = [jax.lax.broadcast_in_dim(s, acc.shape, (0,)) for s in sides[n:]]
             acc, sides = twice_scaled(acc, first, second), (*sides[:n], *rest)
+        rounded = acc.astype(self.out_dtype)
+        if self.held is None:
+            yield rounded
+        if self.scale_vectors_after is None:
+            sides = read_sides()
         held, scale = (sides[:-1], sides[-1:]) if self.tensor_scaled else (sides, ())
         codec = _ROWS_CODECS[self.recipe][0]
         if self.held is not None and self.activation is not None:
             with _rounding_as_traced():
-                outs = self.activation(*held, acc.astype(self.out_dtype))
+                outs = self.activation(*held, rounded)
             outs = outs if isinstance(outs, tuple) else (outs,)
-            return (*outs[:self.held], *codec(outs[self.held].astype(jnp.float32), *scale),
-                    *outs[self.held + 1:])
-        rounded, next_rows = _activated(acc, held, self.activation, self.out_dtype)
-        return rounded, *codec(next_rows, *scale)
+            yield from outs[:self.held]
+            yield from codec(outs[self.held].astype(jnp.float32), *scale)
+            yield from outs[self.held + 1:]
+            return
+        with _rounding_as_traced():
+            hidden = rounded if self.activation is None else self.activation(*held, rounded)
+        yield from codec(hidden.astype(self.out_dtype).astype(jnp.float32), *scale)
 
     def fragment(self, rows, columns, inputs):
         """Specialize the arbitrary activation, not the trusted format's coordinate-respecting codec."""
@@ -350,19 +371,6 @@ def rows_forms(recipe: str) -> tuple[Form | None, Form]:
     epilogue (`projections`) and a fused quantizing stage (`quantize_stage`) store by."""
     codes = Form(2, packed=True) if recipe == "nvfp4" else None
     return codes, Form(_ROWS_CODECS[recipe][1], transposed=True)
-
-
-def _activated(acc: jax.Array, sides: tuple, activation, out_dtype) -> tuple[jax.Array, jax.Array]:
-    """A quantizing epilogue's product rounded to `out_dtype`, and its next product's rows in fp32:
-    `activation` of the side tiles and the rounded product, rounded to `out_dtype` again (the rounded product
-    itself where none), as a separate pass forms them from the stored products, its traced arithmetic rounded
-    step by step (`_rounding_as_traced`)."""
-    rounded = acc.astype(out_dtype)
-    if activation is None:
-        return rounded, rounded.astype(jnp.float32)
-    with _rounding_as_traced():
-        next_rows = activation(*sides, rounded).astype(out_dtype)
-    return rounded, next_rows.astype(jnp.float32)
 
 
 def _rounding_as_traced():
@@ -613,9 +621,8 @@ def formed(config, out_forms: tuple | None):
     """`config` (a GEMM tile) staging its outputs whole units of its forms' columns at a time where the call
     stores outputs in forms (`Hooks.out_forms`; two buffers, `_block_chunk`'s columns), so each chunk a form's
     `write` takes is whole blocks and pairs (`BlockRows`, `paired`); `config` as it is elsewhere, where it
-    states its staging, or where it stages no such chunk (a tcgen05 tile's 128-column FP8 blocks, wider than
-    the 64 columns its issuer reads out at once: `Tiles.chunked_refusal`), which `forms_refusal` refuses, so
-    its family declines."""
+    states its staging, or where it stages no such chunk. A tensor-memory consumer groups loads
+    for a wide block in `staging_chunks` before its hook reads the block."""
     import dataclasses
 
     from dew.nn.kernels.templates import bundles, stores

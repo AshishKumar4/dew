@@ -226,4 +226,4 @@ def _epilogue_registers(template: _Mosaic, ba, config: tiling.Tiles, stored: tup
     written = quantized.written_registers(staged, config.share, (config.staging or (columns,))[0])
     return pricing.epilogue_registers(family, config.share, columns, out_dtypes, vectors=vectors,
                                       tiles=tiles, has_hook=True, staging=config.staging,
-                                      hooked=hooked.columns, traced=traced, written=written)
+                                      hooked=hooked.columns, traced=traced, written=written, forms=forms)

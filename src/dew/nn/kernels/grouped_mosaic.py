@@ -628,13 +628,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         hooks = ba.arguments['hooks']
         unit = None if hooks.epilogue is None else local_unit(hooks.epilogue)
+        tile = quantized.formed(tile, hooks.out_forms)
         if unit is not None:
             held = hooks.accumulators + sum(len(held_axes(axes)) > 1 and run_index(axes) == 0
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
             tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms, unit), target)
-        return self._parts_staged(ba, quantized.formed(tile, hooks.out_forms), target)
+        return self._parts_staged(ba, tile, target)
 
     def _read_out(self, ba, tile: tiling.Tiles, stagings: tuple, target) -> tiling.Tiles:
         """`tile` at the widest of a column-local hook's `stagings` (`pricing.hook_stagings`, None its own)

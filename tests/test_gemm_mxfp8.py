@@ -16,7 +16,7 @@ from reference_error import assert_as_exact, with_gradients
 import dew
 from dew.nn.kernels import formats, gemm, generation, grouped_quantized, projections, selection, tuning
 from dew.nn.kernels.templates.gemm import tiling
-from dew.nn.numerics import DTYPE_PRESETS, MXFP8, NVFP4, LowPrecision, Numerics, projection_role
+from dew.nn.numerics import DTYPE_PRESETS, FP8, MXFP8, NVFP4, LowPrecision, Numerics, projection_role
 
 
 def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
@@ -43,14 +43,19 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
         delayed = Numerics(DTYPE_PRESETS["bf16-mixed"],
                            low_precision=LowPrecision(recipe="nvfp4", tensor_scaling="delayed"))
         for preset, choice, scales in ((MXFP8, generation.Choice.MXFP8, None),
+                                       (FP8, generation.Choice.BLOCKWISE_FP8, None),
                                        (delayed, generation.Choice.NVFP4_BLOCK, (jnp.float32(1.0),) * 2)):
-            with generation.run_precision(preset), generation.routes() as routes:
+            with generation.run_precision(preset), generation.routes() as routes, tuning.seen() as calls:
                 jax.eval_shape(lambda x, gate, up, down, scales=scales: projections.recipe_chain(
                     x, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=x.dtype, gate=gate,
                     tensor_scales=scales), *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
             assert {r.kernel for r in routes if r.choice == choice} == {"mosaic"}, (choice, routes)
-            quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
-            assert scales or (len(quantized) >= 4 and set(quantized) == {"pallas"}), routes
+            if preset == MXFP8:
+                quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
+                assert len(quantized) >= 4 and set(quantized) == {"pallas"}, routes
+            fused = [each for each in calls if isinstance(each.op, grouped_quantized.MosaicMxGmm)
+                     and each.arguments.arguments["hooks"].out_forms]
+            assert fused, (choice, calls)
     # A mixture of experts' grouped projection: its kernel gradient over each group's tokens the template's
     # grouped launch (`MosaicMxTgmm`), unnamed and unsplit, a long reduction over two output tiles too, its
     # sums stored in the matrices' bf16 by the launch, never fp32 converted after (a B200 expert layer's
@@ -71,6 +76,35 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
         assert configs and all(config.splits == 1 for config in configs), seen
         stored = {jnp.dtype(each.arguments.arguments["out_dtype"]) for each in gradients}
         assert stored == {jnp.dtype(jnp.bfloat16)}, stored
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("preset", [FP8, MXFP8])
+def test_recipe_projections_consume_partial_rows_before_padding_and_quantization(preset):
+    """The rows of an uneven microbatch are partial sums. Quantizing their summands or
+    padding them as whole rows before the sum changes the scale or invalidates the placement."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
+    rows = jnp.arange(32 * 128, dtype=jnp.float32).reshape(32, 128) % 11
+    matrix = jnp.eye(128, dtype=rows.dtype)
+
+    def products(x, w):
+        first = projections.recipe_projection(x, w, out_dtype=x.dtype)
+        chained = projections.recipe_chain(x, w, w, jax.nn.relu, out_dtype=x.dtype)
+        return first, chained
+
+    with jax.set_mesh(mesh), generation.run_precision(preset), projection_role("mlp"):
+        split = jax.device_put(rows, NamedSharding(mesh, P("data", None)))
+        matrix = jax.device_put(matrix, NamedSharding(mesh, P()))
+        partial = jax.shard_map(lambda x: x, in_specs=P("data", None),
+                                out_specs=P(None, None, unreduced={"data"}), check_vma=False)(split)
+        summed = jax.device_put(rows[:16] + rows[16:], NamedSharding(mesh, P()))
+        expected = jax.jit(products)(summed, matrix)
+        actual = jax.jit(products)(partial, matrix)
+    for got, want in zip(actual, expected, strict=True):
+        assert got is not None
+        np.testing.assert_array_equal(got, want)
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
