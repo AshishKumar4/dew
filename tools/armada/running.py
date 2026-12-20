@@ -43,8 +43,15 @@ def targeted(python: str, arguments: list[str], report: Path, tests: Sequence[st
                               site=site is not None or named)
     environment = ci.site_child(ci.invocation.pytest_environment(ci.site_environment(site, tests)), site)
     chosen, beside = cell_selected(tests, split, site)
-    return ci.stopped_at_deadline([*run, *arguments, *ci.invocation.selection(list(tests), chosen), *beside],
-                                  environment, deadline, python)
+    elig_plug = (
+        ["-p", "eligibility"]
+        if os.environ.get("DEW_SKIP_ELIGIBILITY") and "eligibility" not in arguments
+        else []
+    )
+    return ci.stopped_at_deadline(
+        [*run, *elig_plug, *arguments, *ci.invocation.selection(list(tests), chosen), *beside],
+        environment, deadline, python,
+    )
 
 
 PID_ARTIFACT = "pytest.pid"
@@ -481,29 +488,13 @@ def epochs_first(python: str, tests: list[str], group: str, common: str, network
 class Processes:
     """A task's pytest runs (`ran_in_processes`): its last's `watched_pytest` result, each earlier one's
     reported cases and output, how many ran, what its first selected (recycle.py's `SELECTED`), and its
-    first segment's post-deselection skip eligibility (`DEW_ELIGIBILITY`)."""
+    first segment's post-deselection skip eligibility (`tools/armada/eligibility.py`)."""
     last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict]
     earlier: list[ET.Element]
     outputs: list[str]
     segments: int
     first_selected: list[str]
     first_elig: dict[str, Any] = dataclasses.field(default_factory=dict)
-
-
-_ELIGIBILITY_PLUGIN = (
-    "import json, os\n"
-    "def pytest_collection_finish(session):\n"
-    "    by_file = {}\n"
-    "    for item in session.items:\n"
-    "        name = item.nodeid.split('::', 1)[0]\n"
-    "        bucket = by_file.setdefault(name, {'cpu_eligible': [], 'device_only': []})\n"
-    "        key = 'device_only' if (item.get_closest_marker('gpu') or item.get_closest_marker('tpu')) "
-    "else 'cpu_eligible'\n"
-    "        bucket[key].append(item.nodeid)\n"
-    "    out = {k: {m: sorted(v) for m, v in b.items()} for k, b in by_file.items()}\n"
-    "    with open(os.environ['DEW_ELIGIBILITY'], 'w') as fh:\n"
-    "        json.dump(out, fh)\n"
-)
 
 
 RECORDS = "DEW_RECORDS"
@@ -540,13 +531,10 @@ def ran_in_processes(base: list[str], resumes: bool,
     python, tests, group = named
     # A resuming task's, or a dry prepare's, tests set aside as they pass; a dry prepare's run past a recycle.
     sets_aside = resumes or recycle_at is not None
-    (root / "dew_eligibility.py").write_text(_ELIGIBILITY_PLUGIN)
     elig_file = root / "eligibility.json"
-    command = [*base, "-p", "dew_eligibility", *(["-p", "progress"] if sets_aside else []),
+    command = [*base, "-p", "eligibility", *(["-p", "progress"] if sets_aside else []),
                *(["-p", "recycle"] if recycle_at is not None else [])]
-    environment = environment_of(aside if sets_aside else None)
-    py_path = os.pathsep.join(filter(None, [str(root), environment.get("PYTHONPATH")]))
-    environment = {**environment, "DEW_ELIGIBILITY": str(elig_file), "PYTHONPATH": py_path}
+    environment = {**environment_of(aside if sets_aside else None), "DEW_SKIP_ELIGIBILITY": str(elig_file)}
     recycled, selected = root / "recycled", root / "recycle-selected.json"
     if recycle_at is not None:
         environment = {**environment, ci.recycle.RECYCLE_AT: str(recycle_at),
@@ -578,7 +566,7 @@ def ran_in_processes(base: list[str], resumes: bool,
         returncode, output, expired = last[0], last[1], last[2]
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
-            first_elig = ci.read_json(elig_file) or {}
+            first_elig = (ci.read_json(elig_file) or {}).get("by_file", {})
         done, _ = ci.reported_cases(report)
         stopped = recycled.read_text() if recycled.is_file() else None
         if (expired or stopped is None or returncode != ci.INTERRUPTED

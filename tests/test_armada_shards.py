@@ -485,7 +485,92 @@ def _assert_deadline_floor_and_scoped_plan(ci, tmp_path):
         for e in ci.plan(480.0, deadline_rows)
         if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
     ]
-    assert len(deadline_cut) >= 3
+    # Over-budget 900 s shard #2/3 is never retained at ~340 s, and recut count/prices match the worker's
+    # canonical `session.planned` membership (8 singletons, zero empty shards, every hot test isolated).
+    nodes_8 = [f"tests/test_setup_cold.py::test_{index}" for index in range(8)]
+    planned_members = ci.session.planned("tests/test_setup_cold.py", nodes_8, [18.75] * 8, len(deadline_cut))
+    assert len(deadline_cut) == 8 and all(len(members) == 1 for members in planned_members)
+    assert all(weight <= ci.session.WALL_CAP * ci.session.WALL_FILL for _, weight in deadline_cut)
+    assert max(weight for _, weight in deadline_cut[3:6]) > max(weight for _, weight in deadline_cut[:3])
+    # Partial history missing #3/3 still carries the observed 900 s #2/3 floor through imputation.
+    partial_deadline = {
+        "rows": {
+            "3.12:tests/test_setup_cold.py#1/3": 50.0,
+            "3.12:tests/test_setup_cold.py#2/3": 900.0,
+        },
+    }
+    partial_cut = [
+        (e["split"], e["weight"])
+        for e in ci.plan(480.0, partial_deadline)
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(partial_cut) == 8
+    assert all(weight <= ci.session.WALL_CAP * ci.session.WALL_FILL for _, weight in partial_cut)
+    # With 3 indivisible units matching the 3-way cut, recutting cannot improve on 3 and #2/3 keeps 900 s.
+    written(tmp_path, {
+        "test_three_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(3)),
+        "test_sixteen_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(16)),
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        **{f"tests/test_three_units.py::test_{index}": [50.0, None, 0] for index in range(3)},
+        **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
+    }))
+    try:
+        unsplit = [
+            (e["split"], e["weight"])
+            for e in ci.plan(
+                480.0,
+                {
+                    "rows": {
+                        "3.12:tests/test_three_units.py#1/3": 50.0,
+                        "3.12:tests/test_three_units.py#2/3": 900.0,
+                        "3.12:tests/test_three_units.py#3/3": 50.0,
+                    },
+                },
+                selected=("3.12", ["tests/test_three_units.py"]),
+            )
+            if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
+        ]
+        assert len(unsplit) == 3 and unsplit[1][1] >= 900.0
+        # Fine-cut coarsening (`cut > 2 * needed`) checks observed shard floors first so a 900 s
+        # deadline shard in a 16-way cut is never merged into 4 groups priced at ~244 s.
+        coarse_rows = {
+            f"3.12:tests/test_sixteen_units.py#{idx}/16": (900.0 if idx == 1 else 5.0)
+            for idx in range(1, 17)
+        }
+        kept_fine = [
+            (e["split"], e["weight"])
+            for e in ci.plan(
+                480.0,
+                {"rows": coarse_rows},
+                selected=("3.12", ["tests/test_sixteen_units.py"]),
+            )
+            if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
+        ]
+        assert len(kept_fine) == 16 and kept_fine[0][1] >= 900.0
+        # Deleting test 16 leaves an empty trailing range in the 16-way cut; surviving shard #1 still keeps
+        # its 900 s observed floor instead of coarsening into 4 underpriced groups.
+        written(tmp_path, {
+            "test_sixteen_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(15)),
+        })
+        kept_after_delete = [
+            (e["split"], e["weight"])
+            for e in ci.plan(
+                480.0,
+                {"rows": coarse_rows},
+                selected=("3.12", ["tests/test_sixteen_units.py"]),
+            )
+            if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
+        ]
+        assert len(kept_after_delete) == 15 and kept_after_delete[0][1] >= 900.0
+    finally:
+        (tmp_path / "tests/test_three_units.py").unlink(missing_ok=True)
+        (tmp_path / "tests/test_sixteen_units.py").unlink(missing_ok=True)
+    _assert_grouped_deadline_and_scoped_plan(ci, tmp_path)
+
+
+def _assert_grouped_deadline_and_scoped_plan(ci, tmp_path) -> None:
+    """Shared-setup collapse preserves heaviest shard floor and scoped plans ignore broken siblings."""
     written(tmp_path, {
         "test_grouped_deadline.py": (
             "import pytest\n"

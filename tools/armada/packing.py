@@ -58,13 +58,13 @@ def recorded_tests() -> dict[str, list[float]]:
 
 class MeasuredWeight(NamedTuple):
     """A file's measured fleet duration paired with its winning source table (`'files'` or `'rows'`),
-    cut count, heaviest individual shard duration, and optional complete multi-shard row cut."""
+    cut count, heaviest individual shard duration, and optional complete 1-indexed shard durations."""
 
     seconds: float
     source: str
     cut: int
     heaviest: float | None = None
-    row_cut: tuple[float, int] | None = None
+    row_shards: Mapping[int, float] | None = None
 
 
 def measured_weights(
@@ -72,8 +72,8 @@ def measured_weights(
     grouped: Mapping[tuple[str, str], Mapping[int, Mapping[int, float]]] | None = None,
 ) -> dict[str, MeasuredWeight | None]:
     """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`),
-    cut count, heaviest observed shard, and any complete multi-shard row cut from one grouped index: armada's
-    estimate of its whole runs, or its rows' sum at the cut they name where the timings hold none
+    cut count, heaviest observed shard, and any complete multi-shard row timings from one grouped index:
+    armada's estimate of its whole runs, or its rows' sum at the cut they name where the timings hold none
     (`measured_cut`: the fleet keeps a plan's rows from run to run, and drops the file timings a run did not
     itself measure, ledger 5579); None for a file the fleet has not timed whole or at every group of a cut,
     which the plan estimates (`estimated`)."""
@@ -82,13 +82,17 @@ def measured_weights(
     by_row = ci.grouped_rows(timings.get("rows", {})) if grouped is None else grouped
     for name in files:
         rows = ci.cuts.measured_rows(by_row.get((python, name), {}))
-        row_cut = (sum(rows), len(rows)) if rows is not None and len(rows) > 1 else None
+        row_shards = (
+            {index: value for index, value in enumerate(rows, start=1)}
+            if rows is not None and len(rows) > 1
+            else None
+        )
         held = whole_files.get(ci.row(python, name, ""))
         if held is not None:
-            measured[name] = MeasuredWeight(held, "files", 1, held, row_cut)
+            measured[name] = MeasuredWeight(held, "files", 1, held, row_shards)
         else:
             measured[name] = (
-                None if rows is None else MeasuredWeight(sum(rows), "rows", len(rows), max(rows), row_cut)
+                None if rows is None else MeasuredWeight(sum(rows), "rows", len(rows), max(rows), row_shards)
             )
     return measured
 

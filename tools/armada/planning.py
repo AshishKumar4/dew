@@ -892,6 +892,7 @@ class ResolvedCut(NamedTuple):
     seconds: float
     shards: int
     basis: float | None
+    shard_times: Mapping[int, float] | None = None
 
 
 class PlannedFile(NamedTuple):
@@ -902,12 +903,13 @@ class PlannedFile(NamedTuple):
 
 
 def _resolved_cut(seconds: float, shards: int, basis: float | None,
-                  cold_floor: float | None) -> ResolvedCut | None:
+                  cold_floor: float | None,
+                  shard_times: Mapping[int, float] | None = None) -> ResolvedCut | None:
     """Build one cold-floored `ResolvedCut` for a multi-shard cut, or None for single-task histories."""
     if shards <= 1:
         return None
     floored = max(seconds, cold_floor) if basis is None and cold_floor is not None else seconds
-    return ResolvedCut(floored, shards, basis)
+    return ResolvedCut(floored, shards, basis, shard_times)
 
 
 def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
@@ -951,7 +953,10 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
             cut_n = guess.cut or 1
             whole = _project_whole(guess.seconds, cut_n, units, basis=None,
                                    heaviest=guess.heaviest, cold_floor=cold_floor)
-            resolved[name] = PlannedFile(whole, _resolved_cut(guess.seconds, cut_n, None, cold_floor))
+            resolved[name] = PlannedFile(
+                whole,
+                _resolved_cut(guess.seconds, cut_n, None, cold_floor, guess.shard_times),
+            )
             continue
         basis = (
             _measured_basis(timings, python, name, measured_item.cut, recorded, source=measured_item.source)
@@ -959,16 +964,17 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
         )
         whole = _project_whole(measured_item.seconds, measured_item.cut, units, basis=basis,
                                heaviest=measured_item.heaviest, cold_floor=cold_floor)
-        if measured_item.row_cut is None:
+        if measured_item.row_shards is None:
             cut_rec = None
         else:
-            row_sec, row_shards = measured_item.row_cut
+            row_sec = sum(measured_item.row_shards.values())
+            row_shards = len(measured_item.row_shards)
             row_basis = (
                 basis if measured_item.source == "rows"
                 else (_measured_basis(timings, python, name, row_shards, recorded)
                       if cold_floor is not None else None)
             )
-            cut_rec = _resolved_cut(row_sec, row_shards, row_basis, cold_floor)
+            cut_rec = _resolved_cut(row_sec, row_shards, row_basis, cold_floor, measured_item.row_shards)
         resolved[name] = PlannedFile(whole, cut_rec)
     return resolved
 
@@ -981,8 +987,9 @@ def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
         if item.seconds is not None and item.seconds > held:
             measured = None if item.cut is None else (item.cut.seconds, item.cut.shards)
             basis = None if item.cut is None else item.cut.basis
+            shard_times = None if item.cut is None else item.cut.shard_times
             cut = ci.cuts.weighed(ci.session, recorded.units.get(name, []), item.seconds, held, measured,
-                                  measured_tests=basis)
+                                  measured_tests=basis, measured_shards=shard_times)
             if len(cut) == 1:
                 groups[name] = [("", max(cut[0], item.seconds))]
             else:
