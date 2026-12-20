@@ -31,6 +31,8 @@ from dew.nn.inputs import rotate_rows
 from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress
 from dew.nn.protocols import LogitsWidth, StatesVocabulary, head_table, logits_width
+from dew.nn.scatter import slice_sequence, token_placed
+from dew.nn.sharding import whole_along
 from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown
 from dew.objectives.lm.chunked import (
     centered_score_loss,
@@ -119,8 +121,11 @@ def onto_ids(batch, scores: jax.Array) -> jax.Array:
     where `response_mask` is, every chain start and all padding included.
     """
     wide = at_least_fp32(scores.dtype)
-    shifted = jnp.concatenate([jnp.zeros_like(scores[:, :1], wide), scores.astype(wide)], axis=1)
-    return jnp.where(jnp.asarray(batch[RESPONSE_MASK_KEY]) != 0, shifted, 0.0)
+    mask = jnp.asarray(batch[RESPONSE_MASK_KEY])
+    scores_whole = whole_along(scores, 1)
+    shifted = jnp.concatenate([jnp.zeros_like(slice_sequence(scores_whole, None, 1), wide),
+                               scores_whole.astype(wide)], axis=1)
+    return jnp.where(mask != 0, token_placed(shifted, mask), 0.0)
 
 
 def _band(name: str, band) -> tuple[float, float] | None:
@@ -469,7 +474,8 @@ class GRPOObjective(TokenScorer):
             # The router positions that count are the response tokens the policy's forward reads: a token's
             # input (`[:, :-1]`) whose own target is trained, in a real chain.
             fields = {SEGMENTS_FIELD: terms.segments}
-            queries = real_slots(fields, mask.shape)[:, :-1] & (mask[:, :-1] != 0)
+            queries = (slice_sequence(real_slots(fields, mask.shape), None, -1)
+                       & (slice_sequence(mask, None, -1) != 0))
             statistics, effects, router_metrics = self.balance.compose(
                 variables, objective, terms.routing or {}, batch, queries, fields)
             metrics.update(router_metrics)
@@ -503,8 +509,8 @@ class GRPOObjective(TokenScorer):
                              f"one teacher log-probability an id; got {shapes}")
 
         ascent, targets = self._ascent(batch, terms, effective, keep, importance)
-        support = jnp.asarray(batch[DISTILLED_SUPPORT_KEY], jnp.int32)[:, 1:]
-        teacher = jnp.asarray(batch[TEACHER_LOG_PROBS_KEY])[:, 1:]
+        support = slice_sequence(jnp.asarray(batch[DISTILLED_SUPPORT_KEY], jnp.int32), 1)
+        teacher = slice_sequence(jnp.asarray(batch[TEACHER_LOG_PROBS_KEY]), 1)
         return self._over_head(variables, terms, oprd_surrogate_loss, logits_oprd_surrogate_loss, targets,
                                support, teacher, ascent)
 
@@ -542,10 +548,10 @@ class GRPOObjective(TokenScorer):
                              f"{missing} columns carry: roll out under Sampling(head=K)")
         ascent, targets = self._ascent(batch, terms, effective, keep, importance)
         # The head recorded at the column of the id it drew.
-        heads = jnp.asarray(batch[HEAD_IDS_KEY], jnp.int32)[:, 1:]
-        sampler = jnp.asarray(batch[HEAD_LOG_PROBS_KEY])[:, 1:]
+        heads = slice_sequence(jnp.asarray(batch[HEAD_IDS_KEY], jnp.int32), 1)
+        sampler = slice_sequence(jnp.asarray(batch[HEAD_LOG_PROBS_KEY]), 1)
         return self._over_head(variables, terms, centered_score_loss, logits_centered_score_loss, targets,
-                               heads, sampler, terms.policy[:, 1:], ascent)
+                               heads, sampler, slice_sequence(terms.policy, 1), ascent)
 
     def _ascent(self, batch, terms: _Terms, effective: jax.Array, keep: jax.Array, importance
                 ) -> tuple[jax.Array, jax.Array]:
@@ -557,8 +563,8 @@ class GRPOObjective(TokenScorer):
         def total(policy):
             return self.policy_ratio(terms._replace(policy=policy), effective, keep, importance)[0].total
 
-        ascent = jax.lax.stop_gradient(-jax.grad(total)(terms.policy))[:, 1:]
-        return ascent, jnp.where(effective[:, 1:] != 0, ids[:, 1:], -1)
+        ascent = slice_sequence(jax.lax.stop_gradient(-jax.grad(total)(terms.policy)), 1)
+        return ascent, jnp.where(slice_sequence(effective, 1) != 0, slice_sequence(ids, 1), -1)
 
     def _over_head(self, variables: Variables, terms: _Terms, blocked, whole, *operands):
         """A term over the policy's states read through its head, at `sampling_temperature`: `blocked` over
@@ -653,10 +659,11 @@ class GRPOObjective(TokenScorer):
                 f"a prompt needs two tokens to score one target, got {prompts.shape[1]}")
         padding = prompts.shape[1] - lengths
         aligned = rotate_rows(prompts, padding)
-        read = final_read(self.model, params, aligned[:, :-1], train=False)
-        losses, predicted, _ = self.head_terms(self.model, params, read, aligned[:, 1:], predict=True)
+        aligned_in, aligned_out = slice_sequence(aligned, None, -1), slice_sequence(aligned, 1)
+        read = final_read(self.model, params, aligned_in, train=False)
+        losses, predicted, _ = self.head_terms(self.model, params, read, aligned_out, predict=True)
         assert predicted is not None
-        correct, _ = _unpadded(predicted == aligned[:, 1:], padding)
+        correct, _ = _unpadded(predicted == aligned_out, padding)
         losses, valid = _unpadded(losses, padding)
         return TokenScores(losses=losses, weights=valid.astype(losses.dtype), correct=correct)
 

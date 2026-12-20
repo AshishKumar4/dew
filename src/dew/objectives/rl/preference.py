@@ -34,6 +34,8 @@ from dew.data.preferences import (
 from dew.inputs import Field, InputSpec
 from dew.layout import Coordinates, Forks, coordinates
 from dew.nn.inspection import watched_positions
+from dew.nn.scatter import slice_sequence
+from dew.nn.sharding import whole_along
 from dew.objectives.base import Aux, EMASpec, Objective, Pooled
 from dew.objectives.routing import ExpertBalance
 from dew.rl.surrogate import preference_logsigmoid_terms
@@ -67,8 +69,8 @@ def _completions(batch, scored: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Each target `[B, W - 1]` (the token at `t + 1`'s at `t`) that counts in its chosen and in its
     rejected half's sum: a completion token its half marks that the scorer scores (`scored`, its weights:
     a token with a predecessor in its half; a half's first token has none)."""
-    half = jnp.asarray(batch[HALVES_KEY], jnp.int32)[:, 1:]
-    marked = (jnp.asarray(batch[MASK_KEY])[:, 1:] != 0) & (scored > 0)
+    half = slice_sequence(jnp.asarray(batch[HALVES_KEY], jnp.int32), 1)
+    marked = (slice_sequence(jnp.asarray(batch[MASK_KEY]), 1) != 0) & (scored > 0)
     return marked & (half == 1), marked & (half == 2)
 
 
@@ -80,7 +82,7 @@ def pair_numbers(batch, halved: bool = False) -> tuple[jax.Array, int]:
     halves a window each), the pair its two windows' own whether or not they hold one. Numbered from the
     windows a step reads alone, so rows stacked from several batches or repeated to fill one stay pairs of
     their own."""
-    local = jnp.asarray(batch[PAIRS_KEY], jnp.int32)
+    local = whole_along(whole_along(jnp.asarray(batch[PAIRS_KEY], jnp.int32), 1), 0)
     rows, width = local.shape
     count = rows * max(width // 2, 1)
     real = local > 0
@@ -104,11 +106,13 @@ def _halves(values: jax.Array, batch, scored: jax.Array, halved: bool) -> tuple[
 
     def summed(weights, held):
         # A value outside the half's completion counts nothing, a NaN there neither.
-        kept = jnp.where(weights, held, 0).reshape(-1)
-        return jax.ops.segment_sum(kept, jnp.where(weights, targets, 0).reshape(-1),
+        w = whole_along(whole_along(weights, 1), 0)
+        h = whole_along(whole_along(held, 1), 0)
+        kept = jnp.where(w, h, 0).reshape(-1)
+        return jax.ops.segment_sum(kept, jnp.where(w, targets, 0).reshape(-1),
                                    num_segments=count + 1)[1:]
 
-    weights = Objective.row_weights(batch, numbers.shape[0]).astype(values.dtype)
+    weights = whole_along(Objective.row_weights(batch, numbers.shape[0]).astype(values.dtype), 0)
     # A pair's weight is the window's it opens in, found by index: a number no pair takes has none.
     held = jnp.broadcast_to(jnp.arange(numbers.shape[0], dtype=jnp.int32)[:, None], numbers.shape)
     first = jax.ops.segment_min(held.reshape(-1), numbers.reshape(-1), num_segments=count + 1)[1:]
@@ -236,7 +240,7 @@ class DPOObjective(TokenScorer):
         laid = window_coordinates(batch, self.finals, self.pairs)
         # The policy and its reference score the windows in one forward each, through the same function,
         # so a policy equal to its reference earns zero rewards wherever the two compile alike.
-        real = jnp.asarray(batch[REAL_KEY])[:, :-self.finals] > 0
+        real = slice_sequence(jnp.asarray(batch[REAL_KEY]), None, -self.finals) > 0
         with watched_positions(real if step.watched is not None else None):
             policy = self.token_scores(variables, ids, coordinates=laid, qk_stats=step.qk_stats,
                                        predict=predict, progress=self.progress(step),
@@ -273,7 +277,7 @@ class DPOObjective(TokenScorer):
         inputs, none in a repeat window (`VALID_ROWS`)."""
         mask = jnp.asarray(batch[MASK_KEY])
         rows = self.row_weights(batch, mask.shape[0]) > 0
-        return (mask[:, :-self.finals] != 0) & rows[:, None]
+        return (slice_sequence(mask, None, -self.finals) != 0) & rows[:, None]
 
     def _evaluation_scores(self, params, batch, step) -> TokenScores:
         """The chosen responses' per-token cross entropies, with their completion marks as weights."""

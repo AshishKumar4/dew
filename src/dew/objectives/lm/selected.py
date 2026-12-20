@@ -30,7 +30,15 @@ from dew.nn.precision import (
     scaled_logits,
 )
 from dew.nn.protocols import OutputTable
-from dew.nn.sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
+from dew.nn.sharding import (
+    aligned_leading,
+    coplace_leading,
+    explicit_placement,
+    mapped_part,
+    pack_axes,
+    spec_partitions,
+    with_partitions,
+)
 
 
 def drop_explicit_axes(array: jax.Array | None, drop: frozenset[str], axis: int = 0) -> jax.Array | None:
@@ -69,10 +77,6 @@ def drop_pull(grad_w: jax.Array, orig: jax.Array, drop_v: frozenset[str],
     return pull(grad_w)[0]
 
 
-def pack_axes(axes: tuple[str, ...]) -> str | tuple[str, ...] | None:
-    return None if not axes else (axes[0] if len(axes) == 1 else axes)
-
-
 def _ring_visit(axes: tuple[str, ...], mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh,
                 visit: Callable, moving, stationary):
     """Visit every shard across `axes` via recursive ring `ppermute`, rotating `moving` while `stationary`
@@ -91,58 +95,6 @@ def _ring_visit(axes: tuple[str, ...], mesh: jax.sharding.AbstractMesh | jax.sha
         return jax.tree.map(lambda x: jax.lax.ppermute(x, axis, perm), mov), stat
 
     return jax.lax.fori_loop(0, size, step, (moving, stationary))
-
-
-def _aligned_leading(
-    s_parts: tuple, c_parts: tuple, lead: int, explicit: set[str],
-) -> tuple[tuple, tuple]:
-    """Compute a valid shared Explicit placement for `lead` leading dimensions of `states` and `chosen`,
-    reserving non-shared trailing `states` axes and tracking used mesh axes across the entire spec so no
-    mesh axis is ever assigned twice (row 17804)."""
-    used: set[str] = {a for part in s_parts[lead:] for a in mesh_axes(part)}
-    s_lead_axes = [mesh_axes(s_parts[i]) for i in range(lead)]
-    s_reserved = used | {a for axes in s_lead_axes for a in axes}
-    aligned_list: list[str | tuple[str, ...] | None] = []
-    for i in range(lead):
-        if any(a in explicit for a in s_lead_axes[i]):
-            picked = tuple(a for a in s_lead_axes[i] if a not in used)
-        else:
-            c_exp = tuple(a for a in mesh_axes(c_parts[i])
-                          if a in explicit and a not in s_reserved and a not in used)
-            picked = c_exp if c_exp else tuple(a for a in s_lead_axes[i] if a not in used)
-        used.update(picked)
-        aligned_list.append(pack_axes(picked))
-    aligned = tuple(aligned_list)
-    reserved_tail = ({a for part in aligned for a in mesh_axes(part)}
-                     | {a for part in s_parts[lead:] for a in mesh_axes(part)})
-    c_tail = tuple(pack_axes(tuple(a for a in mesh_axes(p) if a not in reserved_tail))
-                   for p in c_parts[lead:])
-    return aligned, c_tail
-
-
-def coplace_leading(states: jax.Array, chosen: jax.Array, explicit: set[str],
-                    lead: int | None = None) -> tuple[jax.Array, jax.Array]:
-    """Align `states` and `chosen` on their `lead` shared leading row dimensions (default `states.ndim - 1`)
-    so `shard_map` sees matching local shapes even when one operand was replicated or split on a different
-    Explicit axis."""
-    s_placed = explicit_placement(jax.typeof(states))
-    c_placed = explicit_placement(jax.typeof(chosen))
-    placed = s_placed or c_placed
-    if placed is None:
-        return states, chosen
-    shared = states.ndim - 1 if lead is None else lead
-    s_parts = (None,) * states.ndim if s_placed is None else spec_partitions(s_placed.spec, states.ndim)
-    c_parts = (None,) * chosen.ndim if c_placed is None else spec_partitions(c_placed.spec, chosen.ndim)
-    aligned, c_tail = _aligned_leading(s_parts, c_parts, shared, explicit)
-    if s_parts[:shared] != aligned:
-        new_s = (with_partitions(s_placed.spec, (*aligned, *s_parts[shared:]))
-                 if s_placed is not None else P(*aligned, *s_parts[shared:]))
-        states = jax.sharding.reshard(states, jax.sharding.NamedSharding(placed.mesh, new_s))
-    if c_parts != (*aligned, *c_tail):
-        new_c = (with_partitions(c_placed.spec, (*aligned, *c_tail))
-                 if c_placed is not None else P(*aligned, *c_tail))
-        chosen = jax.sharding.reshard(chosen, jax.sharding.NamedSharding(placed.mesh, new_c))
-    return states, chosen
 
 
 def _aligned_selected_term(
@@ -516,7 +468,7 @@ def selected_scoring(
             s_placed.spec, states_out.ndim)
         c_parts = (None,) * chosen_sample.ndim if c_placed is None else spec_partitions(
             c_placed.spec, chosen_sample.ndim)
-        aligned_lead, c_tail = _aligned_leading(s_parts, c_parts, shared_lead, explicit)
+        aligned_lead, c_tail = aligned_leading(s_parts, c_parts, shared_lead, explicit)
         st_row_axes = {a for part in aligned_lead for a in mesh_axes(part) if a in explicit}
         row_axes = st_row_axes | {a for part in c_tail for a in mesh_axes(part) if a in explicit}
         overlap = frozenset(a for a in (*vocab_axes, *embed_axes) if a in row_axes)

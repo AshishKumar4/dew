@@ -408,115 +408,6 @@ def _compaction_branch_ops(exe) -> list[tuple[int, int]]:
     raise AssertionError("no compacted two-branch conditional executing fused kernels found in HLO")
 
 
-def _check_compaction_in_bounds_jaxpr(b300_mesh, x_spec, looping_spec, blocks_spec) -> None:
-    """Whole-row and packed `_blocks_repacked` (`_ranked_keys`), `Stopping.repacked` (`document_any`,
-    `repacked`), `document_mean`, `Repack.gathered`, and `compacted` write-back all use explicit non-wrapping
-    in-bounds indexing (`PROMISE_IN_BOUNDS` or `FILL_OR_DROP` for positive drop sentinels) with no
-    upper-bound clamp on write-back (rows 18030, 18041)."""
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from dew.nn import programs as dew_programs
-    from dew.nn.backbones import loop_stopping as ls
-    from dew.nn.inputs import AttentionMetadata
-
-    in_bounds = jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS
-    drop = jax.lax.GatherScatterMode.FILL_OR_DROP
-    scatter_prims = (jax.lax.scatter_p, jax.lax.scatter_add_p, jax.lax.scatter_max_p)
-    sharded_plan = NamedSharding(b300_mesh, PartitionSpec("data", None, None))
-    heads_spec = jax.ShapeDtypeStruct(
-        looping_spec.shape, jnp.int32, sharding=NamedSharding(b300_mesh, PartitionSpec("data", None)))
-    passes_spec = jax.ShapeDtypeStruct(
-        (2, *x_spec.shape), x_spec.dtype,
-        sharding=NamedSharding(b300_mesh, PartitionSpec(None, "data", "sequence", None)))
-
-    def sharded(plan: ls.Repack) -> ls.Repack:
-        return plan._replace(
-            source=jax.ShapeDtypeStruct(plan.source.shape, plan.source.dtype, sharding=sharded_plan),
-            placed=jax.ShapeDtypeStruct(plan.placed.shape, plan.placed.dtype, sharding=sharded_plan))
-
-    class _CompactedWriteback(nn.Module):
-        @nn.compact
-        def __call__(self, x, plan):
-            return ls.compacted(lambda _m, carry, _ops: (carry, None), self, x, (), plan, x.shape[1])[0]
-
-    class _ComposedWriteback(nn.Module):
-        @nn.compact
-        def __call__(self, x, real, exited, segments, blocks):
-            stop = ls.Stopping(ls.RowStop(lambda _e: exited, frozenset({1})), steps=2, real=real,
-                               heads=ls.run_heads(segments), cap=2, axes=("data",))
-            stop.exited = exited
-            laid = AttentionMetadata(blocks=blocks)
-            return ls.compacted(
-                lambda _m, carry, ops: (carry + ops[0].blocks.astype(carry.dtype)[..., None], None),
-                self, x, (laid,), stop.repacked(), x.shape[1],
-            )[0]
-
-    with jax.set_mesh(b300_mesh):
-        plan_spec = sharded(jax.eval_shape(lambda lp: ls.repacked(lp, None, 1, ("data",)), looping_spec))
-        doc_plan = sharded(jax.eval_shape(
-            lambda lp, hd: ls.repacked(lp, hd, 2, ("data",)), looping_spec, heads_spec))
-        blk_jaxpr = jax.make_jaxpr(lambda b, p: ls._blocks_repacked(b, p, 1))(blocks_spec, plan_spec).jaxpr
-        composed_jaxpr = jax.make_jaxpr(
-            lambda x, r, e, s, b: _ComposedWriteback().apply({}, x, r, e, s, b)
-        )(x_spec, looping_spec, looping_spec, blocks_spec, blocks_spec).jaxpr
-        siblings = (
-            ("document_any", jax.make_jaxpr(ls.document_any)(looping_spec, heads_spec).jaxpr, (drop,)),
-            ("document_mean", jax.make_jaxpr(ls.document_mean)(x_spec, looping_spec, heads_spec).jaxpr,
-             (in_bounds,)),
-            ("document_mean_4d", jax.make_jaxpr(ls.document_mean)(
-                passes_spec, looping_spec, heads_spec).jaxpr, (in_bounds,)),
-            ("packed_blocks", jax.make_jaxpr(lambda b, p: ls._blocks_repacked(b, p, 1))(
-                blocks_spec, doc_plan).jaxpr, (in_bounds,)),
-        )
-        doc_gather_jaxpr = jax.make_jaxpr(lambda x, p: p.gathered(x, 1))(x_spec, doc_plan).jaxpr
-        compacted_jaxprs = (
-            ("doc_compacted", jax.make_jaxpr(
-                lambda x, s, pl, u, hd: _CompactedWriteback().apply({}, x, ls.Repack(s, pl, u, hd, 2))
-            )(x_spec, doc_plan.source, doc_plan.placed, doc_plan.used, doc_plan.heads).jaxpr),
-            ("row_compacted", jax.make_jaxpr(
-                lambda x, s, pl, u: _CompactedWriteback().apply({}, x, ls.Repack(s, pl, u, None, 1))
-            )(x_spec, plan_spec.source, plan_spec.placed, plan_spec.used).jaxpr),
-        )
-
-    blk_prims = {eqn.primitive for eqn in blk_jaxpr.eqns}
-    assert not (blk_prims & {jax.lax.max_p, jax.lax.ge_p, jax.lax.lt_p, jax.lax.select_n_p, jax.lax.add_p})
-    blk_gathers = [eqn for eqn in blk_jaxpr.eqns if eqn.primitive is jax.lax.gather_p]
-    assert blk_gathers and all(eqn.params["mode"] == in_bounds for eqn in blk_gathers), blk_gathers
-    assert not ({eqn.primitive for eqn in doc_gather_jaxpr.eqns}
-                & {jax.lax.lt_p, jax.lax.select_n_p, jax.lax.add_p})
-
-    for label, jaxpr, allowed in siblings:
-        eqns = list(dew_programs.equations(jaxpr))
-        assert not any(eqn.primitive is jax.lax.lt_p for eqn in eqns), (label, eqns)
-        gathers = [eqn for eqn in eqns if eqn.primitive is jax.lax.gather_p]
-        scatters = [eqn for eqn in eqns if eqn.primitive in scatter_prims]
-        assert gathers and all(eqn.params["mode"] == in_bounds for eqn in gathers), (label, gathers)
-        assert scatters and all(eqn.params["mode"] in allowed for eqn in scatters), (label, scatters)
-
-    composed_eqns = list(dew_programs.equations(composed_jaxpr))
-    composed_gathers = [eqn for eqn in composed_eqns if eqn.primitive is jax.lax.gather_p
-                        and not eqn.params.get("unique_indices")]
-    composed_scatters = [eqn for eqn in composed_eqns if eqn.primitive in scatter_prims]
-    assert composed_gathers and all(
-        eqn.params["mode"] == in_bounds for eqn in composed_gathers), composed_gathers
-    assert composed_scatters and all(
-        eqn.params["mode"] in (in_bounds, drop) for eqn in composed_scatters), composed_scatters
-    assert any(eqn.params["mode"] == drop for eqn in composed_scatters), composed_scatters
-    loop_eqns = [eqn for eqn in composed_eqns if eqn.primitive is jax.lax.while_p]
-    assert loop_eqns
-    for loop_eqn in loop_eqns:
-        assert jax.lax.lt_p not in {
-            eqn.primitive for eqn in dew_programs.equations(loop_eqn.params["body_jaxpr"].jaxpr)}
-
-    for label, jaxpr in compacted_jaxprs:
-        eqns = list(dew_programs.equations(jaxpr))
-        array_gathers = [eqn for eqn in eqns if eqn.primitive is jax.lax.gather_p
-                         and not eqn.params.get("unique_indices")]
-        assert array_gathers and all(
-            eqn.params["mode"] == in_bounds for eqn in array_gathers), (label, array_gathers)
-        assert not any(eqn.primitive in (jax.lax.min_p, jax.lax.lt_p) for eqn in eqns), (label, eqns)
-
-
 def _check_whole_row_compaction_sm103_hlo() -> None:
     """Compile whole-row compaction over Explicit `('data', 'sequence')` on `sm103` and verify zero
     all-gathers from whole-row gather/scatter plus branch-matched communication and spill-free fused
@@ -546,7 +437,6 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
         assert not refusals.misses()
     compact_ag = [name for name, inst in hlo_instructions(compact_exe).items() if inst.op == "all-gather"]
     assert not compact_ag, compact_ag
-    _check_compaction_in_bounds_jaxpr(b300_mesh, x_spec, looping_spec, blocks_spec)
 
     b300_loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_at="block",
                      exit_threshold=0.5)

@@ -685,6 +685,22 @@ def test_like_bodies_key_alike_across_traces(body):
             assert first.consts, first
             other = jax.make_jaxpr(lambda x: x + np.arange(1, 9, dtype=np.float32))(x)
             assert terms.body_key(other) not in (None, terms.body_key(first))
+            # Row 18801: `same_closed_program` uses DAG-memoized nested capture keys without a second walk,
+            # matching host bits (distinguishing signed zero) and comparing live device arrays by identity.
+            nested_pos = jax.make_jaxpr(
+                lambda y: jax.jit(lambda z: z + np.zeros((4, 8), np.float32))(y))(x)
+            nested_pos2 = jax.make_jaxpr(
+                lambda y: jax.jit(lambda z: z + np.zeros((4, 8), np.float32))(y))(x)
+            nested_neg = jax.make_jaxpr(
+                lambda y: jax.jit(lambda z: z + np.full((4, 8), -0.0, np.float32))(y))(x)
+            assert terms.same_closed_program(nested_pos, nested_pos2)
+            assert not terms.same_closed_program(nested_pos, nested_neg)
+            live_a, live_b = jnp.zeros((4, 8), jnp.float32), jnp.zeros((4, 8), jnp.float32)
+            dev_a1 = jax.make_jaxpr(lambda y: jax.jit(lambda z: z + live_a)(y))(x)
+            dev_a2 = jax.make_jaxpr(lambda y: jax.jit(lambda z: z + live_a)(y))(x)
+            dev_b = jax.make_jaxpr(lambda y: jax.jit(lambda z: z + live_b)(y))(x)
+            assert terms.same_closed_program(dev_a1, dev_a2)
+            assert not terms.same_closed_program(dev_a1, dev_b)
     finally:
         fusion.LOWERED_AS_REWRITTEN.reset(token)
 

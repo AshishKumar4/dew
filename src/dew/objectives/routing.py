@@ -40,6 +40,7 @@ from dew.nn.moe import (
     sequence_router_moments,
 )
 from dew.nn.precision import at_least_fp32
+from dew.nn.scatter import slice_sequence, sum_sequence
 from dew.objectives.base import Objective, Pooled, Ratio, Summed
 
 __all__ = ["ExpertBalance", "RoutedStatistics", "UntrainedRouter", "apply_routed",
@@ -180,7 +181,8 @@ class ExpertBalance:
             for scores, indices, ran in routers:
                 valid = _router_queries(scores.shape[:2], queries, documents, ran)
                 moments = sequence_router_moments(
-                    scores, indices, valid, None if documents is None else documents[:, :scores.shape[1]],
+                    scores, indices, valid,
+                    None if documents is None else slice_sequence(documents, None, scores.shape[1]),
                     max_segments=max_segments)
                 losses = global_router_loss(moments, alpha)
                 supported = (moments.positions > 0).astype(losses.dtype)
@@ -335,9 +337,12 @@ def _calls_ran(routing: Variables, *markers: str) -> list[tuple[tuple[str, ...],
 
 def _selected_counts(indices: jax.Array, valid: jax.Array, experts: int) -> jax.Array:
     """Each row's integer expert counts over its real queries."""
-    weights = jnp.broadcast_to(valid[..., None], indices.shape).astype(jnp.int32)
-    return jax.vmap(lambda ids, weight: jnp.bincount(ids.ravel(), weights=weight.ravel(),
-                                                   length=experts))(indices, weights)
+    def local(ids_batch, valid_batch):
+        weights = jnp.broadcast_to(valid_batch[..., None], ids_batch.shape).astype(jnp.int32)
+        return jax.vmap(lambda ids, weight: jnp.bincount(ids.ravel(), weights=weight.ravel(),
+                                                         length=experts))(ids_batch, weights)
+
+    return sum_sequence(local, indices, valid)
 
 
 def router_counts(moe: Variables, routing: Variables, queries: jax.Array | None = None,
