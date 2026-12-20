@@ -680,9 +680,14 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     if processes is None:
         return ci.unstarted(out, rows, python, tests, group)
     returncode, output, expired, dump, opened, wrote, evidence = processes.last
-    # This attempt's peak, and an earlier attempt's where it ran tests this row carries (`progress.resumed`).
-    peak = max((found for found in (ci.progress.task_peak(ci.host), peak_before) if found is not None),
-               default=None)
+    # Skip cgroup memory.peak on shared runners (e.g. GitHub Actions running 4 shard workers inside one
+    # shared VM cgroup), where memory.peak reflects the whole VM (~15.8 GiB) rather than this task and
+    # otherwise flips every file to `size: large` and ping-pongs it onto Fleet.
+    shared_cgroup = os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("DEW_SHARED_CGROUP") == "1"
+    peak = None if shared_cgroup else max(
+        (found for found in (ci.progress.task_peak(ci.host), peak_before) if found is not None),
+        default=None,
+    )
     terminal, reported = ci.reported_cases(report)
     cases = processes.earlier + terminal
     # How collection found each file: a file with no row is green only where every test it holds was set aside

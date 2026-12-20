@@ -58,24 +58,38 @@ def lowered(session, warm: Mapping[str, float], rows: Mapping[str, list[dict]], 
             and seconds - took[node] > target / 8 else seconds for node, seconds in warm.items()}
 
 
+def _moved_cold(session, held: float | None, measured: float, target: float | None) -> float:
+    """The cold time to record for a test whose recorded one is `held` (None: never timed cold) and whose
+    newest green cold run took `measured`: taken on first observation, when `target` is absent, or when the
+    time moved past `session.KEPT` and an eighth (down) or sixteenth (up) of `target`."""
+    if held is None or target is None:
+        return measured
+    if measured > session.KEPT * held and measured - held > target / 16:
+        return measured
+    if held > session.KEPT * measured and held - measured > target / 8:
+        return measured
+    return held
+
+
 def entries(session, record: Mapping, kept: Mapping[str, float], rows: Mapping[str, list[dict]],
-            owning: Callable[[str], str]) -> dict:
+            owning: Callable[[str], str], target: float | None = None) -> dict:
     """The durations `record`'s entries with main's CI verdict folded in (`session.entry`), from the warm
     times ci.py's folds `kept` of it (`lowered`, then each file whole: a test the warm record drops loses its
     cold time and peak with it, one record, so no test is timed cold or sized that the record no longer
     holds; rows 7939 and 6003) and the verdict's `rows` by file (ci.py's `verdict_rows`):
 
     - its cold time, a run in which it compiled a program the shared cache lacked (a row's `cold`): the most
-      its green rows so took (`evidence`), the newest run's, so one verdict folded again moves nothing (it was
-      the least ever, which held test_loop's threshold case at 33.8 s against 156 s cold); a red or cut-off
-      row's past it raises it, whatever the green rows took;
-    - its peak the newest of its rows' (`session.moved_peak`)."""
+      its green rows so took (`evidence`), updated only on first observation, genuine per-test movement
+      (`_moved_cold`), or whole-file cold total drift past `session.KEPT` and a quarter of `target` (matching
+      `cuts.stale` so compile jitter never re-cuts split files every train and one verdict folded again moves
+      nothing); a red or cut-off row's past it raises it unconditionally;
+    - its peak the newest uncached task's that ran it (`session.moved_peak`), never a reused cached row's."""
     cold = {node: found for node, held in record.items()
             if (found := session.warm_cold(held)[1]) is not None}
     peaks = {node: found for node, held in record.items() if (found := session.peak(held)) is not None}
-    green_cold: dict[str, float] = {}
+    green_cold_by_file: dict[str, dict[str, float]] = {}
     red_cold: dict[str, float] = {}
-    for held in rows.values():
+    for name, held in rows.items():
         for row_ in held:
             timed = row_.get("tests", {})
             for node in row_.get("cold", ()):
@@ -83,10 +97,11 @@ def entries(session, record: Mapping, kept: Mapping[str, float], rows: Mapping[s
                     if row_["exitCode"] != 0:
                         red_cold[node] = max(red_cold.get(node, 0.0), seconds)
                     elif evidence(row_):
-                        green_cold[node] = max(green_cold.get(node, 0.0), seconds)
-            # Each test's peak, the newest task's that ran it, red or green: a bound that follows its test as
-            # it grows, never the least of runs it has outgrown (`task_peak`).
-            if (measured := row_.get("peak")) is not None:
+                        file_cold = green_cold_by_file.setdefault(name, {})
+                        file_cold[node] = max(file_cold.get(node, 0.0), seconds)
+            # Each test's peak, the newest uncached task's that ran it, red or green: a bound that follows
+            # its test as it grows, never a cached row from an earlier run (`task_peak`).
+            if (measured := row_.get("peak")) is not None and not row_.get("cached"):
                 for node in timed:
                     if node in kept:
                         peaks[node] = session.moved_peak(peaks.get(node), int(measured))
@@ -97,6 +112,15 @@ def entries(session, record: Mapping, kept: Mapping[str, float], rows: Mapping[s
                     for node in kept:
                         if owning(node) == file:
                             peaks[node] = max(peaks.get(node, 0), int(measured))
-    cold.update(green_cold)
+    for file_green in green_cold_by_file.values():
+        after = {node: _moved_cold(session, cold.get(node), seconds, target)
+                 for node, seconds in file_green.items()}
+        if target is not None:
+            listed = sum(after.values())
+            ran_cold = sum(file_green.values())
+            if (max(listed, ran_cold) > session.KEPT * min(listed, ran_cold)
+                    and max(listed, ran_cold) - min(listed, ran_cold) > target / 4):
+                after = file_green
+        cold.update(after)
     cold.update({node: max(cold.get(node, 0.0), seconds) for node, seconds in red_cold.items()})
     return {node: session.entry(seconds, cold.get(node), peaks.get(node)) for node, seconds in kept.items()}
