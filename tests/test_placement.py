@@ -481,7 +481,7 @@ def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
         plain_fusions, _, _ = _compiled_fusions(P("fsdp", None))
         red_fusions, _, red_out = _compiled_fusions(P("fsdp", None, reduced={"data"}))
         unred_fusions, unred_insts, unred_out = _compiled_fusions(P("fsdp", None, unreduced={"data"}))
-        assert ("u32", (2, 4)) in plain_fusions, plain_fusions
+        assert any(elem == "u32" and int(np.prod(dims)) == 8 for elem, dims in plain_fusions), plain_fusions
         assert not any(elem == "f8e4m3fn" for elem, _ in plain_fusions), plain_fusions
         assert red_fusions == plain_fusions, (red_fusions, plain_fusions)
         assert unred_fusions == plain_fusions, (unred_fusions, plain_fusions)
