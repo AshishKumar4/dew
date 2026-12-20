@@ -23,6 +23,7 @@ from jax.custom_derivatives import zero_from_primal
 
 from dew._records import scoped
 from dew.batch import PARTS, PROBES
+from dew.mesh import explicit_placement, spec_partitions
 from dew.nn.backbones.layer_names import any_layer
 from dew.nn.derivative_kinds import Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind
@@ -68,7 +69,14 @@ def _kept(values: jax.Array, where: jax.Array | None) -> jax.Array:
     """`where` over every entry of `values`, its axes their leading ones; every entry where None."""
     if where is None:
         return jnp.ones(values.shape, bool)
-    return jnp.broadcast_to(where.reshape(where.shape + (1,) * (values.ndim - where.ndim)), values.shape)
+    keep = where.reshape(where.shape + (1,) * (values.ndim - where.ndim))
+    placed = explicit_placement(jax.typeof(values))
+    if placed is not None:
+        parts = spec_partitions(placed.spec, values.ndim)
+        lead = tuple(p if keep.shape[i] == values.shape[i] else None for i, p in enumerate(parts))
+        keep = jax.sharding.reshard(
+            keep, jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*lead)))
+    return jnp.broadcast_to(keep, values.shape)
 
 
 SOWN = "__summary__"
