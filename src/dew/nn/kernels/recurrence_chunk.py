@@ -57,6 +57,7 @@ from dew.nn.sharding import (
     mapped_part,
     placed_like,
     rows_like,
+    rows_sharding,
     rows_spec,
     shard_shapes,
     spec_partitions,
@@ -1342,26 +1343,18 @@ def _rows_local(walk, like):
     if placed is None or row_axis is None:
         return walk
     row_axes = frozenset(mesh_axes(row_axis))
-    raw = explicit_placement(jax.typeof(like))
-    out_spec = P(row_axis) if raw is None else mapped_part(with_partitions(raw.spec, (row_axis,)), row_axes)
+    like_sharding = rows_sharding(like, like, ndim=1)
+    assert like_sharding is not None
+    out_spec = mapped_part(like_sharding.spec, row_axes)
 
     def local(operands, walked):
-        def target_spec(x):
-            if not isinstance(x, jax.Array):
-                return P()
-            own = explicit_placement(jax.typeof(x))
-            return P(row_axis) if own is None else with_partitions(own.spec, (row_axis,))
-
-        def placed_leaf(x, spec):
-            if not isinstance(x, jax.Array):
-                return x
-            return jax.sharding.reshard(x, jax.sharding.NamedSharding(placed.mesh, spec))
-
-        targets = jax.tree.map(target_spec, (operands, walked))
-        in_specs = jax.tree.map(lambda spec: mapped_part(spec, row_axes), targets)
+        tree = (operands, walked)
+        shardings = jax.tree.map(lambda x: rows_sharding(x, like) if isinstance(x, jax.Array) else None, tree)
+        in_specs = jax.tree.map(lambda s: P() if s is None else mapped_part(s.spec, row_axes), shardings)
         mapped = jax.shard_map(walk, mesh=placed.mesh, in_specs=in_specs, out_specs=out_spec,
                                axis_names=row_axes)
-        return mapped(*jax.tree.map(placed_leaf, (operands, walked), targets))
+        return mapped(*jax.tree.map(
+            lambda x, s: x if s is None else jax.sharding.reshard(x, s), tree, shardings))
 
     return local
 
