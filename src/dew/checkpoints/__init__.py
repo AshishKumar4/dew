@@ -1125,7 +1125,8 @@ class Checkpoints:
         if not needs_adaptation_provenance(held):
             return held
         custom, commit_ns = selected_generation(self, step)
-        weighted = bound_adaptation_weighted(self.directory, step, adaptation_generation_id(custom, commit_ns))
+        gen_id = adaptation_generation_id(custom, commit_ns)
+        weighted = bound_adaptation_weighted(self.directory, step, gen_id)
         return with_adaptation_provenance(held, saved_under(self, step, "artifact"), weighted=weighted,
                                           clean_revision=adaptation_clean_revision(custom))
 

@@ -867,7 +867,6 @@ def _check_multiproc_local_adaptation_provenance(tmp_path, pers_dir, local_dir, 
     and when recovering from surviving holders after rank 0 loses its copy."""
     import json
     import shutil
-    from types import SimpleNamespace
 
     from dew.checkpoints import Checkpoints, _step_records as sr
 
@@ -919,7 +918,6 @@ def _check_multiproc_local_holder_recovery(mp_pers, mp_local, timestamps, weight
     unbound replacement generation is still refused."""
     import json
     import shutil
-    from types import SimpleNamespace
 
     from dew.checkpoints import Checkpoints, _step_records as sr
 
