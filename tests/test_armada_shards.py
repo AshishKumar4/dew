@@ -599,7 +599,74 @@ def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -
     ]
     assert len(cross_cut) == 4 and cross_cut[1][1] >= 900.0
     assert max(cross_cut[idx][1] for idx in (0, 2, 3)) < 60.0
+    # Mixed warm/cold complete cut (`50/800/50` with middle cold on `[18.75 warm, 25.0 cold]` × 8) +
+    # newer `#2/4 = 900`: per-shard basis excludes `#2/3 = 800` so unobserved 4-way siblings price ~53 s.
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"tests/test_setup_cold.py::test_{index}": [18.75, 25.0, 0] for index in range(8)
+    }))
+    mixed_cross = [
+        (e["split"], e["weight"])
+        for e in ci.plan(
+            480.0,
+            {
+                "rows": {
+                    "3.12:tests/test_setup_cold.py#1/3": 50.0,
+                    "3.12:tests/test_setup_cold.py#2/3": 800.0,
+                    "3.12:tests/test_setup_cold.py#3/3": 50.0,
+                    "3.12:tests/test_setup_cold.py#2/4": 900.0,
+                },
+                "cold_rows": ["3.12:tests/test_setup_cold.py#2/3"],
+            },
+            selected=("3.12", ["tests/test_setup_cold.py"]),
+        )
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(mixed_cross) == 4 and mixed_cross[1][1] >= 900.0
+    assert max(mixed_cross[idx][1] for idx in (0, 2, 3)) < 70.0
     _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys)
+
+
+def _assert_shifted_member_deadlines(ci, tmp_path) -> None:
+    """Deleting `test_0` from 3 one-test shards shifts `test_1` from `#2/3` into `#1/2`: without
+    `row_members`, both surviving shards carry file-scope `unresolved_deadline=900`; with `row_members`,
+    the 900 s floor follows surviving `test_1` directly onto `#1/2` while `#2/2` stays 50 s."""
+    written(tmp_path, {
+        "test_three_units.py": "def test_1():\n    pass\ndef test_2():\n    pass\n",
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        "tests/test_three_units.py::test_1": [50.0, None, 0],
+        "tests/test_three_units.py::test_2": [50.0, None, 0],
+        **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
+    }))
+    three_rows = {
+        "3.12:tests/test_three_units.py#1/3": 50.0,
+        "3.12:tests/test_three_units.py#2/3": 900.0,
+        "3.12:tests/test_three_units.py#3/3": 50.0,
+    }
+    shifted_unverified = [
+        e for e in ci.plan(
+            480.0, {"rows": three_rows}, selected=("3.12", ["tests/test_three_units.py"]),
+        )
+        if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
+    ]
+    assert len(shifted_unverified) == 2
+    assert all(e.get("unresolved_deadline") == 900.0 for e in shifted_unverified)
+    shifted_matched = [
+        (e["split"], e["weight"], e.get("unresolved_deadline"))
+        for e in ci.plan(
+            480.0,
+            {
+                "rows": three_rows,
+                "row_members": {
+                    "3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"],
+                },
+            },
+            selected=("3.12", ["tests/test_three_units.py"]),
+        )
+        if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
+    ]
+    assert shifted_matched[0][1] >= 900.0 and shifted_matched[1][1] < 100.0
+    assert shifted_matched[1][2] is None
 
 
 def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
@@ -651,6 +718,7 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
             if e["python"] == "3.12" and e["tests"] == "tests/test_three_units.py"
         ]
         assert len(unsplit) == 3 and unsplit[1][1] >= 900.0
+        _assert_shifted_member_deadlines(ci, tmp_path)
         # Fine-cut coarsening (`cut > 2 * needed`) checks observed shard floors first so a 900 s
         # deadline shard in a 16-way cut is never merged into 4 groups priced at ~244 s.
         coarse_rows = {
@@ -673,15 +741,15 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
             "test_sixteen_units.py": "".join(f"def test_{index}():\n    pass\n" for index in range(15)),
         })
         kept_after_delete = [
-            (e["split"], e["weight"])
-            for e in ci.plan(
+            e for e in ci.plan(
                 480.0,
                 {"rows": coarse_rows},
                 selected=("3.12", ["tests/test_sixteen_units.py"]),
             )
             if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
         ]
-        assert len(kept_after_delete) == 15 and kept_after_delete[0][1] >= 900.0
+        assert len(kept_after_delete) == 15
+        assert all(e.get("unresolved_deadline") == 900.0 for e in kept_after_delete)
         # When the 900 s observation sat on `#16/16` and deleting a test empties range 16, retain the
         # observation as file-scope `unresolved_deadline` and block coarsening rather than dropping it.
         tail_rows = {
@@ -794,11 +862,12 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     f = "tests/test_setup_cold.py"
     record = {
         f"{f}::test_0": [10.0, 20.0, 600_000_000, "task"],
-        f"{f}::test_1": [10.0, 20.0, 600_000_000],
+        f"{f}::test_1": [10.0, 20.0, 4_800_000_000],
         f"{f}::test_2": [10.0, 150.0, 15_548_448_768],
         f"{f}::test_3": [10.0, None, 6_000_000_000, "task"],
         **{f"tests/test_drift.py::test_{i}": [2.0, 2.0, 400_000_000] for i in range(20)},
         **{f"tests/test_redist.py::test_{i}": [10.0, 140.0, 400_000_000] for i in range(8)},
+        **{f"tests/test_mixed_cold.py::test_{i}": [100.0, 140.0, 4_800_000_000] for i in range(8)},
     }
     kept = {node: ci.session.warm_cold(val)[0] for node, val in record.items()}
     rows = {
@@ -837,6 +906,22 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
                 "peak": 800_000_000, "peak_scope": "task",
             },
         ],
+        # Mixed warm/cold cut (`140 cold / 100 warm`, 4 cold at 162.5 + 50 s setup = 700 s, 4 warm at
+        # 100 + 50 s setup = 450 s): preserves 50 s setup so stale cut refreshes, and first task-scoped
+        # 4.0 GiB replaces unscoped legacy 4.8 GiB rather than retaining and certifying 4.8 GiB!
+        "tests/test_mixed_cold.py": [
+            {
+                "name": "3.12:tests/test_mixed_cold.py#1/2", "exitCode": 0, "seconds": 700.0,
+                "tests": {f"tests/test_mixed_cold.py::test_{i}": 162.5 for i in range(4)},
+                "cold": [f"tests/test_mixed_cold.py::test_{i}" for i in range(4)],
+                "peak": 4_000_000_000, "peak_scope": "task",
+            },
+            {
+                "name": "3.12:tests/test_mixed_cold.py#2/2", "exitCode": 0, "seconds": 450.0,
+                "tests": {f"tests/test_mixed_cold.py::test_{i}": 100.0 for i in range(4, 8)},
+                "peak": 4_000_000_000, "peak_scope": "task",
+            },
+        ],
     }
     folded = ci.fold.entries(ci.session, record, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts)
     assert ci.session.warm_cold(folded[f"{f}::test_0"])[1] == 20.0
@@ -849,6 +934,11 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     assert ci.session.peak(folded[f"{f}::test_3"]) == 6_000_000_000
     assert ci.session.peak(folded["tests/test_redist.py::test_0"]) == 800_000_000
     assert ci.session.peak_scoped(folded["tests/test_redist.py::test_0"]) is True
+    assert ci.session.peak(folded["tests/test_mixed_cold.py::test_0"]) == 4_000_000_000
+    assert ci.session.peak_scoped(folded["tests/test_mixed_cold.py::test_0"]) is True
+    assert [ci.session.warm_cold(folded[f"tests/test_mixed_cold.py::test_{i}"])[1] for i in range(4)] == (
+        [162.5] * 4
+    )
     assert all(ci.session.warm_cold(folded[f"tests/test_drift.py::test_{i}"])[1] == 15.0 for i in range(20))
     # Equal-total cold redistribution (`140*8` -> `180*4 + 100*4`) refreshes stale 2-way cut idempotently.
     assert [ci.session.warm_cold(folded[f"tests/test_redist.py::test_{i}"])[1] for i in range(8)] == (
@@ -857,25 +947,25 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     assert ci.fold.entries(
         ci.session, folded, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts,
     ) == folded
-    # Shared cgroup (`GITHUB_ACTIONS=true` / `DEW_SHARED_CGROUP=1`) suppresses peak in `progress.task_peak`,
-    # `progress.jsonl` teardowns, and `ci.task` verdicts; isolated runs stamp `peak_scope='task'`.
+    # Affirmative worker attestation (`DEW_TASK_CGROUP=1`) required for `task_peak` and `peak_scope='task'`:
+    # unset (Colab / GHA / shared VM) omits peak everywhere; `peaks.py` lives outside `WHOLE_HARNESS`.
+    assert "tools/armada/peaks.py" not in ci.invocation.WHOLE_HARNESS
     fake_cg = SimpleNamespace(own=lambda _root: "cg", memory_peak=lambda _cg: 15_800_000_000)
     written(tmp_path, {"test_shared_peak.py": "def test_ok():\n    pass\n"})
     try:
-        out_gha = tmp_path / "gha.json"
+        out_unattested = tmp_path / "unattested.json"
         out_fleet = tmp_path / "fleet.json"
         with monkeypatch.context() as mp:
             mp.setattr(ci.host, "cgroups", lambda: fake_cg)
-            mp.setenv("GITHUB_ACTIONS", "true")
+            mp.delenv("DEW_TASK_CGROUP", raising=False)
             assert ci.progress.task_peak(ci.host) is None
-            ci.task("3.12", ["tests/test_shared_peak.py"], "", out_gha, 120.0, cache="off")
-            mp.delenv("GITHUB_ACTIONS", raising=False)
-            mp.delenv("DEW_SHARED_CGROUP", raising=False)
+            ci.task("3.12", ["tests/test_shared_peak.py"], "", out_unattested, 120.0, cache="off")
+            mp.setenv("DEW_TASK_CGROUP", "1")
             assert ci.progress.task_peak(ci.host) == 15_800_000_000
             ci.task("3.12", ["tests/test_shared_peak.py"], "", out_fleet, 120.0, cache="off")
-        gha_row = json.loads(out_gha.read_text())["rows"][0]
+        unattested_row = json.loads(out_unattested.read_text())["rows"][0]
         fleet_row = json.loads(out_fleet.read_text())["rows"][0]
-        assert "peak" not in gha_row and "peak_scope" not in gha_row
+        assert "peak" not in unattested_row and "peak_scope" not in unattested_row
         assert fleet_row["peak"] == 15_800_000_000 and fleet_row["peak_scope"] == "task"
     finally:
         (tmp_path / "tests/test_shared_peak.py").unlink(missing_ok=True)

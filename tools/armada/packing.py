@@ -19,24 +19,23 @@ loader state as it loads it (`ci._sibling`)."""
 
 
 class RecordedPlan(NamedTuple):
-    """Standing non-site unit weights, cold-time floors, and warm-basis unit weights by file."""
+    """Standing non-site unit weights, unit node sets, cold-time floors, and warm-basis unit weights."""
 
     units: dict[str, list[float]]
     cold_floors: dict[str, float]
     warm_units: dict[str, list[float]]
+    unit_nodes: dict[str, list[frozenset[str]]]
 
 
 def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
     """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units` computed once
-    per file) and, for each file with at least one standing cold entry, its cold-time floor (sum of
-    `max(warm, cold)` unit weights) and its warm-basis per-unit weights so setup inferred from prior warm or
-    mixed fleet cuts is measured on each prior row's actual warm/cold basis before adding cold test weights.
-    When `only` is given, unrelated files in the duration record are skipped before reading marks or shared
-    setups."""
+    per file), each unit's member node IDs, and for files with standing cold entries their cold-time floor
+    and warm-basis per-unit weights."""
     parted, warmed, cold = ci.run_keys.parted_record_with_cold()
     recorded: dict[str, list[float]] = {}
     cold_floors: dict[str, float] = {}
     warm_units: dict[str, list[float]] = {}
+    unit_nodes: dict[str, list[frozenset[str]]] = {}
     for name, tests in parted.items():
         if only is not None and name not in only:
             continue
@@ -47,13 +46,14 @@ def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
         cold_vals = list(own.values())
         units = [sum((float(cold_vals[index]) for index in group), 0.0) for group in unit_groups]
         recorded[name] = units
+        unit_nodes[name] = [frozenset(nodes[index] for index in group) for group in unit_groups]
         if any(node in cold for node in own):
             cold_floors[name] = sum(units)
             warm_map = warmed[name]
             warm_units[name] = [
                 sum((float(warm_map[nodes[index]]) for index in group), 0.0) for group in unit_groups
             ]
-    return RecordedPlan(recorded, cold_floors, warm_units)
+    return RecordedPlan(recorded, cold_floors, warm_units, unit_nodes)
 
 
 def recorded_tests() -> dict[str, list[float]]:

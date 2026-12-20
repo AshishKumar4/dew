@@ -869,33 +869,35 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
 
 def _measured_basis(
     timings: dict, python: str, name: str, cut: int, recorded, *, source: str = "rows",
-) -> float | None:
-    """The recorded test-work sum on the same warm/cold basis as `name`'s prior measured `cut` rows:
-    None when every prior row of the cut is marked cold in its own provenance table (`'cold_files'`
-    when `source == 'files'`, else `'cold_rows'`), else the sum over each group's cold or warm unit
-    weights matching its own tag."""
+) -> tuple[float | None, dict[int, float] | None]:
+    """The recorded test-work sum and per-shard warm/cold basis for `name`'s prior measured `cut` rows:
+    `(None, None)` when every prior row of the cut is marked cold, else `(total_basis, shard_basis)` so
+    mixed warm/cold cuts exclude over-budget shards using each normal shard's own basis (row 19073)."""
     if name not in recorded.warm_units:
-        return None
+        return None, None
     cold_rows = set(timings.get("cold_rows", ()))
     warm = recorded.warm_units[name]
     if cut <= 1:
         key = ci.row(python, name, "")
         cold_whole = set(timings.get("cold_files", ())) if source == "files" else cold_rows
-        return None if key in cold_whole else sum(warm)
+        return (None, None) if key in cold_whole else (sum(warm), None)
     cold = recorded.units[name]
     groups = [run for run in ci.session.groups(cold, cut) if run]
     if len(groups) != cut:
         prior = {ci.row(python, name, f"{group}/{cut}") for group in range(1, cut + 1)}
-        return None if prior.issubset(cold_rows) else sum(warm)
+        return (None, None) if prior.issubset(cold_rows) else (sum(warm), None)
     all_cold = True
     basis = 0.0
+    shard_basis: dict[int, float] = {}
     for index, run in enumerate(groups, start=1):
         if ci.row(python, name, f"{index}/{cut}") in cold_rows:
-            basis += sum(cold[run.start:run.stop])
+            part = sum(cold[run.start:run.stop])
         else:
             all_cold = False
-            basis += sum(warm[run.start:run.stop])
-    return None if all_cold else basis
+            part = sum(warm[run.start:run.stop])
+        shard_basis[index] = part
+        basis += part
+    return (None, None) if all_cold else (basis, shard_basis)
 
 
 class ResolvedCut(NamedTuple):
@@ -905,6 +907,8 @@ class ResolvedCut(NamedTuple):
     shards: int
     basis: float | None
     shard_times: Mapping[int, float] | None = None
+    shard_basis: Mapping[int, float] | None = None
+    shard_members: Mapping[int, Sequence[str]] | None = None
 
 
 class PlannedFile(NamedTuple):
@@ -914,14 +918,29 @@ class PlannedFile(NamedTuple):
     cut: ResolvedCut | None
 
 
+def _shard_members_for(timings: dict, python: str, name: str, shards: int) -> dict[int, list[str]] | None:
+    """Optional historical per-shard node membership from `timings['row_members']`."""
+    raw = timings.get("row_members")
+    if not isinstance(raw, Mapping) or shards <= 1:
+        return None
+    found: dict[int, list[str]] = {}
+    for idx in range(1, shards + 1):
+        members = raw.get(ci.row(python, name, f"{idx}/{shards}"))
+        if isinstance(members, list):
+            found[idx] = [str(m) for m in members]
+    return found or None
+
+
 def _resolved_cut(seconds: float, shards: int, basis: float | None,
                   cold_floor: float | None,
-                  shard_times: Mapping[int, float] | None = None) -> ResolvedCut | None:
+                  shard_times: Mapping[int, float] | None = None,
+                  shard_basis: Mapping[int, float] | None = None,
+                  shard_members: Mapping[int, Sequence[str]] | None = None) -> ResolvedCut | None:
     """Build one cold-floored `ResolvedCut` for a multi-shard cut, or None for single-task histories."""
     if shards <= 1:
         return None
     floored = max(seconds, cold_floor) if basis is None and cold_floor is not None else seconds
-    return ResolvedCut(floored, shards, basis, shard_times)
+    return ResolvedCut(floored, shards, basis, shard_times, shard_basis, shard_members)
 
 
 def _project_whole(seconds: float, cut: int, units: list[float] | None, *,
@@ -977,14 +996,17 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                 cut_n = guess.cut or 1
                 whole = _project_whole(guess.seconds, cut_n, units, basis=None,
                                        heaviest=guess.heaviest, cold_floor=cold_floor)
-                cut_rec = _resolved_cut(guess.seconds, cut_n, None, cold_floor, guess.shard_times)
+                cut_rec = _resolved_cut(
+                    guess.seconds, cut_n, None, cold_floor, guess.shard_times,
+                    shard_members=_shard_members_for(timings, python, name, cut_n),
+                )
                 if guess.cut is not None and guess.cut > 1:
                     exclude_cut = guess.cut
                 heaviest_seen = guess.heaviest or 0.0
         else:
-            basis = (
+            basis, shard_basis = (
                 _measured_basis(timings, python, name, measured_item.cut, recorded, source=measured_item.source)
-                if cold_floor is not None else None
+                if cold_floor is not None else (None, None)
             )
             whole = _project_whole(measured_item.seconds, measured_item.cut, units, basis=basis,
                                    heaviest=measured_item.heaviest, cold_floor=cold_floor)
@@ -993,14 +1015,19 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                 row_shards = len(measured_item.row_shards)
                 exclude_cut = row_shards
                 heaviest_seen = max(measured_item.row_shards.values())
-                row_basis = (
-                    basis if measured_item.source == "rows"
-                    else (_measured_basis(timings, python, name, row_shards, recorded)
-                          if cold_floor is not None else None)
+                if measured_item.source == "rows":
+                    row_basis, row_shard_basis = basis, shard_basis
+                elif cold_floor is not None:
+                    row_basis, row_shard_basis = _measured_basis(timings, python, name, row_shards, recorded)
+                else:
+                    row_basis, row_shard_basis = None, None
+                cut_rec = _resolved_cut(
+                    row_sec, row_shards, row_basis, cold_floor, measured_item.row_shards,
+                    shard_basis=row_shard_basis,
+                    shard_members=_shard_members_for(timings, python, name, row_shards),
                 )
-                cut_rec = _resolved_cut(row_sec, row_shards, row_basis, cold_floor, measured_item.row_shards)
         # Resolve observed shard deadlines across every baseline branch (whole, complete, and all-partial),
-        # pricing unobserved siblings from the independent baseline rather than the timeout's pace.
+        # pricing unobserved siblings from the non-over-budget baseline (rows 19061, 19067, 19073).
         obs = ci.cuts.deadline_observation(
             ci.session, histories[name], heavier_than=heaviest_seen, exclude_cut=exclude_cut,
         )
@@ -1009,6 +1036,7 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                 base_setup = ci.cuts.baseline_setup(
                     ci.session, units, cut_rec.seconds, cut_rec.shards,
                     measured_tests=cut_rec.basis, measured_shards=cut_rec.shard_times,
+                    shard_basis=cut_rec.shard_basis,
                 )
                 proj_seconds = sum(units) + obs.cut * base_setup
             elif whole is not None:
@@ -1016,7 +1044,10 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
             else:
                 proj_seconds = sum(units) if units else 0.0
             whole = max(whole or 0.0, obs.heaviest)
-            cut_rec = _resolved_cut(proj_seconds, obs.cut, None, cold_floor, obs.shard_times)
+            cut_rec = _resolved_cut(
+                proj_seconds, obs.cut, None, cold_floor, obs.shard_times,
+                shard_members=_shard_members_for(timings, python, name, obs.cut),
+            )
         resolved[name] = PlannedFile(whole, cut_rec)
     return resolved
 
@@ -1030,9 +1061,12 @@ def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
             measured = None if item.cut is None else (item.cut.seconds, item.cut.shards)
             basis = None if item.cut is None else item.cut.basis
             shard_times = None if item.cut is None else item.cut.shard_times
+            shard_basis = None if item.cut is None else item.cut.shard_basis
+            shard_members = None if item.cut is None else item.cut.shard_members
             cut = ci.cuts.weighed_groups(
                 ci.session, recorded.units.get(name, []), item.seconds, held, measured,
-                measured_tests=basis, measured_shards=shard_times,
+                measured_tests=basis, measured_shards=shard_times, shard_basis=shard_basis,
+                unit_nodes=recorded.unit_nodes.get(name), shard_members=shard_members,
             )
             if len(cut) == 1:
                 groups[name] = [
