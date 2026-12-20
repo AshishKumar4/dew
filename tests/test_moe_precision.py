@@ -658,7 +658,7 @@ def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(passes):
 
     def step(p, x, w, ids, dy):
         def call(p, x, w):
-            p = jax.tree.map(lambda a: gathered_over(a, split, {"fsdp"}, dtype=x.dtype), p)
+            p = jax.tree.map(lambda a: gathered_over(a, split, {"fsdp"}, dtype=layer.dtype), p)
             for _ in range(passes):
                 x = layer.apply({"params": p}, x, w, ids)
             return x
