@@ -322,9 +322,21 @@ def mapped(pid: int) -> list[tuple[int, int, int, str]]:
     return held
 
 
+@functools.cache
+def _gnu_build_id_from_notes() -> Callable[..., str | None]:
+    """Load `gnu_build_id_from_notes` from `src/dew/_builds.py` without importing the full `dew` package."""
+    builds_path = Path(__file__).resolve().parents[2] / "src" / "dew" / "_builds.py"
+    spec = importlib.util.spec_from_file_location("_dew_builds_notes", builds_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.gnu_build_id_from_notes
+
+
 def build_id(path: str) -> str:
     """The GNU build ID of the 64-bit little-endian ELF file at `path` (its NT_GNU_BUILD_ID note, from its
     PT_NOTE segments), "none" where it carries none, or why it was not read."""
+    decode_notes = _gnu_build_id_from_notes()
     try:
         with open(path, "rb") as elf:
             header = elf.read(64)
@@ -338,13 +350,9 @@ def build_id(path: str) -> str:
                 if kind != 4:  # PT_NOTE
                     continue
                 elf.seek(offset)
-                notes, at, step = elf.read(length), 0, 8 if align == 8 else 4
-                while at + 12 <= len(notes):
-                    named, described, note = struct.unpack_from("<III", notes, at)
-                    described_at = at + 12 + -(-named // step) * step
-                    if note == 3 and notes[at + 12:at + 12 + named] == b"GNU\x00":  # NT_GNU_BUILD_ID
-                        return notes[described_at:described_at + described].hex()
-                    at = described_at + -(-described // step) * step
+                found = decode_notes(elf.read(length), align=align)
+                if found is not None:
+                    return found
     except (OSError, struct.error) as error:
         return f"unread ({error})"
     return "none"

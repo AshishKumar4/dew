@@ -223,23 +223,24 @@ def _tpu_registered_build_and_version() -> tuple[str | None, str | None]:
     return build, version
 
 
-def _elf_note_build_id(note_payload: bytes) -> str | None:
-    """Extract the GNU build-id hex digest (`NT_GNU_BUILD_ID`) from a raw ELF `PT_NOTE` payload."""
+def gnu_build_id_from_notes(note_payload: bytes, *, align: int = 4) -> str | None:
+    """Extract the GNU build-id hex digest (`NT_GNU_BUILD_ID`) from a raw ELF `PT_NOTE` payload,
+    honoring the segment's 4- or 8-byte alignment (`p_align`)."""
     import struct
 
+    step = 8 if align == 8 else 4
     offset = 0
     size = len(note_payload)
     while offset + 12 <= size:
         namesz, descsz, note_type = struct.unpack_from("<III", note_payload, offset)
-        offset += 12
-        name_end = offset + namesz
-        desc_start = offset + ((namesz + 3) & ~3)
+        name_start = offset + 12
+        desc_start = name_start + -(-namesz // step) * step
         desc_end = desc_start + descsz
         if desc_end > size:
             break
-        if note_type == 3 and note_payload[offset:name_end].rstrip(b"\x00") == b"GNU" and descsz > 0:
+        if note_type == 3 and note_payload[name_start:name_start + namesz] == b"GNU\x00" and descsz > 0:
             return note_payload[desc_start:desc_end].hex()
-        offset = desc_start + ((descsz + 3) & ~3)
+        offset = desc_start + -(-descsz // step) * step
     return None
 
 
@@ -299,7 +300,9 @@ def _elf_build_id_for_address(address: int) -> str | None:
         for header_index in range(phdr_info.dlpi_phnum):
             phdr = phdr_info.dlpi_phdr[header_index]
             if phdr.p_type == 4 and phdr.p_filesz > 0:
-                build_id = _elf_note_build_id(ctypes.string_at(base + phdr.p_vaddr, phdr.p_filesz))
+                build_id = gnu_build_id_from_notes(
+                    ctypes.string_at(base + phdr.p_vaddr, phdr.p_filesz), align=int(phdr.p_align),
+                )
                 if build_id is not None:
                     found.append(build_id)
                     return 1
