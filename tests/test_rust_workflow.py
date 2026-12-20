@@ -77,6 +77,7 @@ def _run_finalize_receipt(
     workflow: dict, tmp_path: Path, tag: str, plan_out: dict[str, str], *,
     expected: list[int] | None = None, download_outcome: str = "success",
     shard_tasks: dict | None = None, shard_tar: bytes | None = None,
+    shard_tar_name: str = "shard-0-artifacts.tar.gz",
 ) -> dict:
     fin_step = _step_by_name(workflow["jobs"]["shards-finalize"], "Assemble shards receipt")
     rtmp = tmp_path / f"fin-{tag}"
@@ -85,7 +86,7 @@ def _run_finalize_receipt(
     if shard_tasks is not None:
         (shards_dir / "shard-0.json").write_text(json.dumps(shard_tasks))
     if shard_tar is not None:
-        (shards_dir / "shard-0-artifacts.tar.gz").write_bytes(shard_tar)
+        (shards_dir / shard_tar_name).write_bytes(shard_tar)
     env = {
         **os.environ, "RUNNER_TEMP": str(rtmp), "INPUT_SHA": "a" * 40, "INPUT_BASE": "b" * 40,
         "INPUT_NONCE": f"nonce-{tag}", "EXPECTED_JSON": json.dumps(expected if expected is not None else [0]),
@@ -93,6 +94,8 @@ def _run_finalize_receipt(
         "RUST_SOURCE": plan_out.get("source", ""), "RUST_REJECTED": plan_out.get("rejected", ""),
     }
     subprocess.run(["bash", "-c", fin_step["run"]], check=True, env=env)
+    if shard_tar is not None and download_outcome == "success":
+        assert (rtmp / "receipt" / shard_tar_name).read_bytes() == shard_tar
     return json.loads((rtmp / "receipt/receipt.json").read_text())
 
 
@@ -133,22 +136,16 @@ def _assert_capabilities_parser(tmp_path: Path) -> None:
             )
 
 
-def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch) -> None:
-    """When one task in a shard raises during `git worktree add`, `shard_task.run_shard` still persists
-    completed green and red sibling verdicts and bounded artifacts, marking only the failed task `lost`,
-    and `shards-finalize` marks only the lost task missing (`18811`)."""
-    spec = importlib.util.spec_from_file_location("armada_shard_task", TOOLS / "armada/shard_task.py")
-    assert spec is not None and spec.loader is not None
-    shard_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(shard_mod)
-
+def _make_durability_repo(tmp_path: Path) -> tuple[Path, Path, str]:
+    """Create a minimal git repo and shard runner tmp dir for `_assert_shard_verdict_durability`."""
     repo = tmp_path / "durability-repo"
     rtmp = tmp_path / "durability-tmp"
     rtmp.mkdir()
     shard_json = rtmp / "shard-out/shard-0.json"
+    task1_tar = rtmp / "shard-out/shard-0-task-1-artifacts.tar.gz"
     laid(repo, {
         "tools/armada/ci.py": (
-            "import json, os, pathlib, sys, time\n"
+            "import json, os, pathlib, sys, tarfile, time\n"
             "args = dict(a[2:].split('=', 1) for a in sys.argv[2:] if a.startswith('--') and '=' in a)\n"
             "tests = args['tests']\n"
             "out = pathlib.Path(args['out'])\n"
@@ -160,9 +157,12 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
             "    raise SystemExit(3)\n"
             "if tests == 'tests/test_ok.py':\n"
             f"    verdict = pathlib.Path({str(shard_json)!r})\n"
+            f"    archive = pathlib.Path({str(task1_tar)!r})\n"
             "    deadline = time.monotonic() + 8.0\n"
             "    while time.monotonic() < deadline:\n"
             "        if verdict.is_file() and '\"1\"' in verdict.read_text():\n"
+            "            with tarfile.open(archive, 'r:gz') as tf:\n"
+            "                assert tf.getnames() == ['task-1/diag.txt']\n"
             "            break\n"
             "        time.sleep(0.05)\n"
             "    else:\n"
@@ -174,7 +174,19 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
     for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
                 ["git", "config", "user.name", "t"]):
         subprocess.run(cmd, cwd=repo, check=True)
-    sha = _git_commit(repo, "base")
+    return repo, rtmp, _git_commit(repo, "base")
+
+
+def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch) -> None:
+    """When one task in a shard raises during `git worktree add`, `shard_task.run_shard` still persists
+    completed green and red sibling verdicts and bounded artifacts, marking only the failed task `lost`,
+    and `shards-finalize` marks only the lost task missing (`18811`)."""
+    spec = importlib.util.spec_from_file_location("armada_shard_task", TOOLS / "armada/shard_task.py")
+    assert spec is not None and spec.loader is not None
+    shard_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shard_mod)
+
+    repo, rtmp, sha = _make_durability_repo(tmp_path)
 
     real_run = shard_mod.subprocess.run
 
@@ -201,13 +213,29 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
             return real_ran(["/nonexistent-dew-spawn-binary"], *args, **kwargs)
         return real_ran(cmd, *args, **kwargs)
 
+    real_flush = shard_mod._flush_shard_verdicts
+    verified_archive_before_verdict: list[str] = []
+
+    def checked_flush(out_dir: Path, shard_id: int, tasks_out):
+        if "1" in tasks_out and "1" not in verified_archive_before_verdict:
+            # Synchronously verify at verdict commit time (BEFORE `shard-0.json` is written) that task 1's
+            # gzip archive is already closed, atomically renamed, and readable (`18871`).
+            with tarfile.open(out_dir / f"shard-{shard_id}-task-1-artifacts.tar.gz", "r:gz") as tf:
+                assert tf.getnames() == ["task-1/diag.txt"]
+                member = tf.extractfile("task-1/diag.txt")
+                assert member is not None and member.read() == b"red-evidence"
+            verified_archive_before_verdict.append("1")
+        return real_flush(out_dir, shard_id, tasks_out)
+
     with monkeypatch.context() as mp:
         mp.setattr(shard_mod.subprocess, "run", fail_task2_worktree)
         mp.setattr(shard_mod, "ran", fail_task3_spawn)
+        mp.setattr(shard_mod, "_flush_shard_verdicts", checked_flush)
         out = shard_mod.run_shard(
             base_repo=repo, input_sha=sha, shard_id=0, tasks=tasks, mainline=sha,
             runner_tmp=rtmp, workers=2, cpu_class="test-cpu", base_env=os.environ,
         )
+    assert verified_archive_before_verdict == ["1"]
 
     written = json.loads((rtmp / "shard-out/shard-0.json").read_text())
     assert written == out
@@ -221,7 +249,7 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
         [sys.executable, "-c", "import sys; sys.exit(127)"], cwd=str(repo), env=dict(os.environ), seconds=30,
     )
     assert rc127 == 127 and not timed_out127
-    tar_path = rtmp / "shard-out/shard-0-artifacts.tar.gz"
+    tar_path = rtmp / "shard-out/shard-0-task-1-artifacts.tar.gz"
     with tarfile.open(tar_path, "r:gz") as tf:
         assert tf.getnames() == ["task-1/diag.txt"]
         member = tf.extractfile("task-1/diag.txt")
@@ -230,6 +258,7 @@ def _assert_shard_verdict_durability(workflow: dict, tmp_path: Path, monkeypatch
     receipt = _run_finalize_receipt(
         workflow, tmp_path, "durability", {"source": "cached", "rejected": ""},
         expected=[0, 1, 2, 3], shard_tasks=written, shard_tar=tar_path.read_bytes(),
+        shard_tar_name=tar_path.name,
     )
     assert receipt["conclusion"] == "infra"
     assert receipt["missing_indices"] == [2, 3]
