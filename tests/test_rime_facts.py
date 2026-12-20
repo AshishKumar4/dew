@@ -516,6 +516,7 @@ def _assert_selector_layer2_calibration() -> None:
 
     with pytest.MonkeyPatch.context() as mp, generation.assumed(b200):
         mp.setattr(facts, "calibrated_seconds", _spy_bwd_cal)
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
         bwd_tiles = selective.SELECTIVE.derived(bwd_bound, b200)
     assert bwd_tiles is not None and len(bwd_calls) >= 2, (bwd_tiles, bwd_calls)
@@ -531,6 +532,7 @@ def _assert_selector_layer2_calibration() -> None:
 
     with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
         mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
         raw_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
     assert raw_fwd_tiles is not None and len(fwd_seen) == 2, (raw_fwd_tiles, fwd_seen)
@@ -544,6 +546,7 @@ def _assert_selector_layer2_calibration() -> None:
                 s * (1e-6 if ls[0]["programs"] == target_progs else 1e4)
                 if fam == "recurrence" else s),
         )
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
         base._DERIVED.clear()
         flipped_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
     assert flipped_fwd_tiles is not None and flipped_fwd_tiles.blocked != raw_fwd_tiles.blocked, (
