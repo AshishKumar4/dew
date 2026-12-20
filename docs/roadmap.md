@@ -22,28 +22,26 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 16683]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
-- MoE transport, role-aware low precision and observability. [4515, 17855]
-- Attention tests to the testing spec's rules and native qualification. [5250, 17950]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
-- P1 findings. [17849]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
+- Attention tests to the testing spec's rules and native qualification. [5250]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
 - P2 findings. [17163, 17164]
 - Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15464]
+- MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
 
 ## Models and interop
 
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17534, 17555, 17954, 17956]
-- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 17952, 17984]
 - Formats read and written. [871, 2548, 2534, 2535, 13744, 17808]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
+- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
 - Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
@@ -51,7 +49,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16011, 16107, 16109, 16222, 16230, 16551, 17953]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16011, 16107, 16109, 16222, 16230, 16551]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
@@ -70,7 +68,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - P0 findings. [16709]
 - RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [17804]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17809, 17957]
+- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17809]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
@@ -78,10 +76,9 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - algebra.md and the engine agree. [17929]
-- Test-time training: continual levels and adaptation. [17967]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- One token layout, and every layout and placement trains and serves. [1903, 14631, 17955]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
+- One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
 - Qwix's quantized convolution from its fork alone. [783]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]
@@ -95,6 +92,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17534, 17555]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
 - P0 findings. [16588]
