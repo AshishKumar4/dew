@@ -1619,28 +1619,27 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     _assert_local_takeover_and_support(cal, shipped, p_native, p_large)
     _assert_recurrence_selector_uses_layer2(monkeypatch, shipped)
 
-    # Row 18988: `rows`-family Mosaic `KernelOp` (`MergedPadded`) produces real Layer 2 features and active
-    # calibration on `gh200` through a real priced launch (without pinning private label strings).
+    # Row 18988: `rows`-family Mosaic `KernelOp` (`RmsForward`) produces real Layer 2 features and active
+    # calibration on `gh200` through a real priced launch, and `merged.priced_launch` quotes `rows` too.
     import numpy as np
 
     from dew.nn import programs
+    from dew.nn.kernels import norm_swiglu
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.templates import attention_algebra, merged
 
     gh200 = generation.gpu_target("NVIDIA GH200 480GB")
-    m_spec = attention_algebra.finished_form(
-        attention_algebra.Forward("full", 128, ids=False, scale=1.0))
     gh200_dev = compile_only_gpus("sm90", 1)[0]
     gh200_sh = jax.sharding.NamedSharding(
         jax.sharding.Mesh(np.asarray([gh200_dev]), ("x",)), jax.sharding.PartitionSpec())
-    padded_s = jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32, sharding=gh200_sh)
-    stacked_s = jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32, sharding=gh200_sh)
-    with generation.assumed(gh200), generation.chosen(merge="mosaic"):
+    x_s = jax.ShapeDtypeStruct((64, 1024), jnp.bfloat16, sharding=gh200_sh)
+    scale_s = jax.ShapeDtypeStruct((1024,), jnp.bfloat16, sharding=gh200_sh)
+    with generation.assumed(gh200):
         with tuning.seen() as seen_rows:
-            jax.jit(lambda p, s: merged.merged_padded(m_spec, p, s, queries=4, width=128)).lower(
-                padded_s, stacked_s)
+            jax.jit(lambda x, s: norm_swiglu.rms_norm(
+                x, s, 1e-6, jnp.bfloat16, False, False, lambda a, b: a * b)).lower(x_s, scale_s)
         rows_op, rows_ba = seen_rows[0].launch
-        assert isinstance(rows_op, merged.MergedPadded)
+        assert isinstance(rows_op, norm_swiglu.RmsForward)
         rows_specs, rows_fill = programs.holes(
             (rows_ba.args, rows_ba.kwargs),
             lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct),
@@ -1651,3 +1650,9 @@ def test_layer2_gbdt_calibrator_prunes_first_sweep_roundtrips_features_and_calib
     assert p_rows is not None and p_rows.features is not None
     rows_est = tuning_run._estimate_priced(shipped, p_rows, "gh200", rows_op.resolved_calibration_family)
     assert rows_est.mu_seconds > 0.0 and rows_est.mu_seconds != p_rows.seconds
+    m_spec = attention_algebra.finished_form(
+        attention_algebra.Forward("full", 128, ids=False, scale=1.0))
+    m_launch = merged.merge_launch(
+        m_spec, jax.ShapeDtypeStruct((2, 16, 16, 8, 128), jnp.float32),
+        jax.ShapeDtypeStruct((2, 2, 8, 16, 16), jnp.float32), queries=4, width=128)
+    assert (merged.priced_launch(m_launch, gh200) or 0.0) > 0.0
