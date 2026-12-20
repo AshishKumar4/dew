@@ -438,6 +438,27 @@ def _assert_cold_setup_and_census_cuts(ci, tmp_path) -> None:
         if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
     ]
     assert one_setup_split == [("1/2", 400.0), ("2/2", 400.0)]
+    # Warm-only measured split cut (no cold entries, 8x50 s = 400 s tests, two 400 s halves -> 200 s setup
+    # each): projects to 600 s whole run <= 650 s target without needing cold_floors.
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        f"tests/test_setup_cold.py::test_{index}": [50.0, None, 0] for index in range(8)
+    }))
+    warm_only_whole = [
+        (e["split"], e["weight"])
+        for e in ci.plan(650.0, {
+            "rows": {"3.12:tests/test_setup_cold.py#1/2": 400.0, "3.12:tests/test_setup_cold.py#2/2": 400.0},
+        })
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert warm_only_whole == [("", 600.0)]
+    # Emulated task preserves measured variant time (700 s) when its base row is untimed.
+    emulated = ci.planning.emulated_entries(
+        "3.12",
+        {"tests/test_setup_cold.py": [("tests/test_setup_cold.py", ""), ("tests/test_setup_cold.py", "@users")]},
+        {"rows": {"3.12:tests/test_setup_cold.py#@users": 700.0}},
+        {},
+    )
+    assert len(emulated) == 1 and emulated[0]["weight"] == 700.0
 
 
 def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(ci, tmp_path):
