@@ -291,13 +291,12 @@ def laid_projection(dtype, recipe: str = "blockwise_fp8"):
     """`projections.recipe_projection` under `recipe`, each group's rows in whole 128-row blocks:
     `run(rows, matrices, sizes)`, a row past `sizes`' sum zero; block-scaled ones need concrete `sizes`."""
     import blockwise_matrix
-    from mx_matrix import mx_values, nvfp4_values, recipe_truth
+    from mx_matrix import QUANTIZERS, recipe_truth
 
     def project(laid, matrices, group_blocks):
         if recipe == "blockwise_fp8":
             return blockwise_matrix.recipe_truth(group_blocks, wide=dtype)(laid, matrices)
-        quantized = mx_values if recipe == "mxfp8" else nvfp4_values
-        return recipe_truth(np.asarray(group_blocks), wide=dtype, quantized=quantized)(laid, matrices)
+        return recipe_truth(np.asarray(group_blocks), wide=dtype, quantized=QUANTIZERS[recipe])(laid, matrices)
 
     def run(rows, matrices, sizes):
         count, groups = rows.shape[0], matrices.shape[0]
@@ -380,7 +379,8 @@ def test_joined_projections_under_a_recipe_are_each_its_own(recipe):
     with (generation.assumed("sm80"), generation.chosen(gate_up="joined"),
           generation.run_precision(RECIPE_NUMERICS[recipe]), projection_role("mlp")):
         apart, taken = jax.jit(Pair().apply)(params, x)
-        held, joined = jax.jit(gradients)(params, x) if recipe == "nvfp4" else (None, None)
+        held, joined = (jax.jit(gradients)(params, x) if projections.RECIPES[recipe].tensor_scaled
+                        else (None, None))
     np.testing.assert_array_equal(np.asarray(taken, np.float32), np.asarray(apart, np.float32))
     np.testing.assert_array_equal(np.asarray(taken[:, 0], np.float32), 128.0)
     for apart_leaf, joined_leaf in zip(jax.tree.leaves(held), jax.tree.leaves(joined), strict=True):
@@ -672,6 +672,35 @@ def test_a_recipes_experts_of_rows_an_explicit_axis_splits_are_each_devices_shar
     np.testing.assert_array_equal(np.asarray(value), np.concatenate([leaves[0] for leaves in alone]))
     np.testing.assert_array_equal(np.asarray(d_rows), np.concatenate([leaves[1] for leaves in alone]))
     np.testing.assert_array_equal(np.asarray(d_matrices), np.sum([leaves[2] for leaves in alone], axis=0))
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_recipes_scales_are_computed_on_the_sum_of_partial_weights():
+    """The shards cancel their largest entries. Scaling before the sum loses the logical values."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
+    rng = np.random.default_rng(18853)
+    weight = rng.integers(-3, 4, (128, 128)).astype(np.float32)
+    large = np.full_like(weight, 512)
+
+    def read(x, w):
+        product = projections.blockwise_fp8_projection(x, w, jnp.array([1]), out_dtype=jnp.float32)
+        _, kept = projections.kept_columns(w, lambda value: value[:, :64])
+        return product, kept["weight_scale"], projections.nvfp4_amax(w)
+
+    with jax.set_mesh(mesh), generation.run_precision(NVFP4), projection_role("mlp"):
+        whole = NamedSharding(mesh, P())
+        split = P("tensor", None, None)
+        terms = jax.device_put(np.stack([large, weight - large]), NamedSharding(mesh, split))
+        partial = jax.shard_map(lambda a: a[0], in_specs=split, out_specs=P(None, None, unreduced={"tensor"}),
+                                axis_names={"tensor"}, check_vma=False)(terms)
+        x = jax.device_put(np.eye(128, dtype=np.float32), whole)
+        logical = jax.jit(read)(x, jax.device_put(weight, whole))
+        got = jax.jit(read)(x, partial)
+    np.testing.assert_array_equal(got[0], weight)
+    for a, b in zip(got, logical, strict=True):
+        np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize(("role", "recipe"), [("experts", recipe) for recipe in RECIPE_NUMERICS]

@@ -146,6 +146,7 @@ def _adapted_plain(rows, kernel, a, b):
 
 
 RECIPE_PROJECTIONS = {"mxfp8": ("an mxfp8 projection", 2519), "nvfp4": ("an nvfp4 projection", 2522),
+                      "nvfp4_sliced": ("an nvfp4 projection with residuals", 17606),
                       "blockwise_fp8": ("a blockwise fp8 projection", 2513)}
 """The recipes' projections (`projections.<recipe>_projection`): each contract's site and seed."""
 
@@ -162,8 +163,8 @@ def test_a_recipe_projection_holds_every_reverse_order(recipe):
     if recipe == "blockwise_fp8":
         truth = plain = _recipe_plain
     else:
-        truth, plain = (_recipe_truth(wide, nvfp4=recipe == "nvfp4") for wide in (jnp.float64, jnp.float32))
-    projection = _recipe(getattr(projections, f"{recipe}_projection"))
+        truth, plain = (_recipe_truth(wide, recipe) for wide in (jnp.float64, jnp.float32))
+    projection = _recipe(projections.RECIPES[recipe].projection)
     assert_contract(projection, primals, direction, cotangent, site, truth_fn=truth, plain_fn=plain,
                     without=FORWARD_ORDERS)
 
@@ -187,7 +188,7 @@ def test_an_nvfp4_projection_of_joined_spans_holds_every_reverse_order():
 
     primals, direction = (normal_draw(2531 + at, (256, 128), (3, 128, 128)) for at in (0, 1))
     (cotangent,) = normal_draw(2533, (256, 128))
-    truth, plain = (spanned(_recipe_truth(wide, nvfp4=True)) for wide in (jnp.float64, jnp.float32))
+    truth, plain = (spanned(_recipe_truth(wide, "nvfp4")) for wide in (jnp.float64, jnp.float32))
     projection = _recipe(functools.partial(projections.nvfp4_projection, spans=spans))
     assert_contract(projection, joined(primals), direction, cotangent, "an nvfp4 projection of joined spans",
                     truth_fn=truth, plain_fn=plain, without=FORWARD_ORDERS)
@@ -207,13 +208,13 @@ def _recipe(projection):
 
 
 @functools.cache
-def _recipe_truth(wide, *, nvfp4: bool = False):
+def _recipe_truth(wide, recipe):
     """A block-scaled recipe's step summed in `wide` (`mx_matrix.recipe_truth`) over `RECIPE_BLOCKS`, its
     NVFP4 values' where `nvfp4`, one function a width and a format."""
     import mx_matrix
 
-    quantized = mx_matrix.nvfp4_values if nvfp4 else mx_matrix.mx_values
-    return mx_matrix.recipe_truth(np.asarray(RECIPE_BLOCKS, np.int32), wide, quantized=quantized)
+    return mx_matrix.recipe_truth(np.asarray(RECIPE_BLOCKS, np.int32), wide,
+                                  quantized=mx_matrix.QUANTIZERS[recipe])
 
 
 def _swiglu(gate, up):

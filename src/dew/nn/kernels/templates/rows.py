@@ -370,11 +370,12 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
                tile: tuple[int, int] | None = None, warps: int | None = None,
-               tiled: bool = False, parts: int = 1, kept=None) -> tuple[jax.Array, ...]: ...
+               tiled: bool = False, parts: int = 1, kept=None,
+               slices: tuple[int, ...] = ()) -> tuple[jax.Array, ...]: ...
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
                tile: tuple[int, int] | None = None, warps: int | None = None, tiled: bool = False,
-               parts: int = 1, kept=None):
+               parts: int = 1, kept=None, slices: tuple[int, ...] = ()):
     """A masked block map. The hook sees fp32 rows in the blocked orientation and returns
     the codes and scale bytes in that orientation. A decoded hook returns only the values,
     which are placed back in source order. Packed codes occupy one byte per `pack` entries. `tiled`: the
@@ -385,7 +386,9 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     up), each tile read in each at its column, the hook given one fp32 tile a part and its codes and scales
     one part's wide, `depth`, in either orientation; none decoded. `kept`, a dtype: the hook returns the
     values it coded too, stored in `kept` in the source's layout one part wide (`[..., rows, depth]`, a gated
-    MLP's hidden activation kept beside its codes), a third output; none decoded."""
+    MLP's hidden activation kept beside its codes), a third output; none decoded. With `slices`, the map
+    returns a tuple of code tiles and a tuple of scale tiles. Each block writes them in that index order
+    along the contraction, including repeated indices, directly in row or tiled order."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     height, width = block_shape(block) if tile is None else tile
@@ -412,7 +415,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     source, *rest = varied_alike((source, *bound, *scale))
     bound, scale = rest[:len(bound)], rest[len(bound):]
     shape = (*x.shape[:-2], depth, period) if transpose else (*x.shape[:-1], depth)
-    across, scales = math.prod(shape[:-1]), along // block
+    copies = len(slices) or 1
+    across, scales = math.prod(shape[:-1]), along // block * copies
     tiles = _scale_tiles(shape, scales) if tiled else None
     if decoded:
         out_type = (jax.ShapeDtypeStruct(source.shape, code_dtype),)
@@ -420,7 +424,7 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         # Tiled, the scale bytes as rows of a tile's lanes' bytes (`mosaic_sm100.scale_tile_place`'s).
         lane = mosaic_sm100.SCALE_TILE[1]
         laid = (across, scales) if tiles is None else (across * scales // lane, lane)
-        out_type = (jax.ShapeDtypeStruct((across, along // pack), code_dtype),
+        out_type = (jax.ShapeDtypeStruct((across, along // pack * copies), code_dtype),
                    jax.ShapeDtypeStruct(laid, jnp.uint8),
                    *(() if kept is None else (jax.ShapeDtypeStruct((total, depth), kept),)))
 
@@ -454,9 +458,12 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                 starts = c // stride + jnp.arange(width // stride)
                 index = rows[:, None], starts[None, :]
                 mask = (index[0] < total) & (index[1] < depth // stride)
-            if placed:
-                index = mosaic_sm100.scale_tile_place(*index, scales)
-            triton.store(dest.at[index], array, mask=mask)
+            row, column = index
+            unit = block // stride
+            for at, part in enumerate(tuple(array[i] for i in slices) if slices else (array,)):
+                position = (column // unit * copies + at) * unit + column % unit if slices else column
+                cell = mosaic_sm100.scale_tile_place(row, position, scales) if placed else (row, position)
+                triton.store(dest.at[cell], part, mask=mask)
 
     grid = pl.cdiv(total, height), pl.cdiv(depth, width)
     mapped = _masked(entry, (source, *bound, *scale), out_type, grid=grid, name=name,
@@ -464,7 +471,7 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     if decoded:
         return mapped[0].reshape(x.shape)
     codes, scale_bytes, *values = mapped
-    return (codes.reshape(*shape[:-1], along // pack),
+    return (codes.reshape(*shape[:-1], along // pack * copies),
             scale_bytes.reshape(*shape[:-1], scales) if tiles is None else scale_bytes.reshape(tiles),
             *(each.reshape(*x.shape[:-1], depth) for each in values))
 

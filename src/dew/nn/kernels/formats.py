@@ -475,14 +475,14 @@ def _row_scales(operand) -> jax.Array:
     return scales_in_rows(operand.scales, scale_extents(operand)) if operand.tiled else operand.scales
 
 
-def _in_whole_tiles(x, block: int, *, transpose: bool) -> bool:
+def _in_whole_tiles(x, block: int, *, transpose: bool, copies: int = 1) -> bool:
     """Whether a quantization of `x` (blocks of `block` along its last axis, along its rows where
     `transpose`) lays its scales in whole tiles (`mosaic_sm100.scales_tileable`), which its launch stores as
     it quantizes them (`rows.map_blocks`' `tiled`); else they are padded to tiles after it (`_laid`)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     rows, depth = (x.shape[-1], x.shape[-2]) if transpose else x.shape[-2:]
-    return mosaic_sm100.scales_tileable(jax.ShapeDtypeStruct((rows, depth // block), jnp.uint8))
+    return mosaic_sm100.scales_tileable(jax.ShapeDtypeStruct((rows, depth // block * copies), jnp.uint8))
 
 
 def _laid(scales, tiled: bool, whole: bool):
@@ -587,8 +587,7 @@ class MxFp8:
         if rounded_to is not None:
             # Its barrier keeps XLA's excess precision from erasing the round trip (`rounded_operand`'s).
             x = rounded_operand(x, rounded_to)
-        if live is not None:
-            x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
+        x = live_rows(x, live)
         wide = at_least_fp32(x.dtype)
         if x.dtype not in (jnp.float16, jnp.bfloat16, jnp.float32, jnp.float64):
             x = x.astype(wide)
@@ -777,6 +776,24 @@ def _block_values(codes: jax.Array, scales: jax.Array, block: int, dtype) -> jax
     return codes.astype(dtype) * jnp.repeat(held.astype(dtype), block, axis=-1)
 
 
+def live_rows(x, live):
+    """Read the same prefix for the whole-tensor scale and the values it quantizes."""
+    if live is None:
+        return x
+    return jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
+
+
+def residual_slice(blocks, decoded, tensor):
+    """Subtract a decoded block scaled by the tensor. Its six significant bits multiply each
+    half of the fp32 scale exactly, so contracting a multiply-add cannot move a residual code."""
+    if blocks.dtype == jnp.float64:
+        return blocks - decoded * tensor
+    word = jax.lax.bitcast_convert_type(tensor, jnp.uint32)
+    shift = jnp.uint32((jnp.finfo(jnp.float32).nmant + 1) // 2)
+    high = jax.lax.bitcast_convert_type((word >> shift) << shift, jnp.float32)
+    return (blocks - decoded * high) - decoded * (tensor - high)
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class NvFp4Block:
@@ -794,11 +811,14 @@ class NvFp4Block:
 
     @classmethod
     def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *, transpose: bool = False,
-                  live: jax.Array | None = None, tiled: bool = False) -> "NvFp4Block":
+                  live: jax.Array | None = None, tiled: bool = False,
+                  slices: tuple[int, ...] = ()) -> "NvFp4Block":
         """Apply the tensor scale and the sixteen-value E4M3 block scales in source layout.
         Only the codes and scales a transposed product reads change orientation. `live`, an int32 scalar:
         the rows (the last axis but one) from it on read as zeros, a tensor scale of `x`'s own too. `tiled`,
-        its scales written in their block-scale tiles (`MxFp8.quantized`'s)."""
+        its scales written in their block-scale tiles (`MxFp8.quantized`'s). `slices` selects each
+        block's quantization (zero) or a successive residual's (one onward) in contraction order.
+        All slices share the tensor scale and each takes its own block scale."""
         from dew.nn import derivative_kinds
         from dew.nn.derivatives import marked
         from dew.nn.kernels import nvfp4_quantize
@@ -809,18 +829,30 @@ class NvFp4Block:
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
             # either forms (the fast ones Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`).
-            whole = tiled and _in_whole_tiles(x, formats_of.NVFP4.depth, transpose=transpose)
+            whole = tiled and _in_whole_tiles(x, formats_of.NVFP4.depth, transpose=transpose,
+                                               copies=len(slices) or 1)
             launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live,
-                                                tiled=tiled and whole)
+                                                tiled=tiled and whole, slices=slices)
             if launched is not None:
                 codes, scales, scale = launched
                 return cls.packed(codes, _laid(scales, tiled, whole), scale, tiled=tiled)
-            if live is not None:
-                x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
-            blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
-            values, scales, scale = bits.nvfp4_blocks(blocks.astype(at_least_fp32(x.dtype)), axis,
-                                                      tensor_scale)
-            values = values.reshape(x.shape)
+            blocks, axis = _source_blocks(live_rows(x, live), formats_of.NVFP4.depth, transpose)
+            blocks = blocks.astype(at_least_fp32(x.dtype))
+            values, scales, scale = bits.nvfp4_blocks(blocks, axis, tensor_scale)
+            shape = list(x.shape)
+            if slices:
+                terms = [(values, scales)]
+                for _ in range(max(slices)):
+                    decoded = values * jnp.expand_dims(scales.astype(blocks.dtype), axis)
+                    blocks = residual_slice(blocks, decoded, scale)
+                    values, scales, _ = bits.nvfp4_blocks(blocks, axis, scale)
+                    terms.append((values, scales))
+                shape[axis - 1] *= len(slices)
+                scale_shape = list(scales.shape)
+                scale_shape[axis - 1] *= len(slices)
+                values = jnp.stack([terms[i][0] for i in slices], axis=axis)
+                scales = jnp.stack([terms[i][1] for i in slices], axis=axis).reshape(scale_shape)
+            values = values.reshape(shape)
             if transpose:
                 values, scales = values.swapaxes(-1, -2), scales.swapaxes(-1, -2)
             return cls(values.astype(jnp.float4_e2m1fn), scales_in_tiles(scales) if tiled else scales, scale,
@@ -829,7 +861,7 @@ class NvFp4Block:
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
         kind = derivative_kinds.Quantized("nvfp4", formats_of.NVFP4.depth, transpose,
                                           scaled=tensor_scale is not None, masked=live is not None,
-                                          tiled=tiled)
+                                          tiled=tiled, slices=slices)
         return marked(kind, quantize)(x, tensor_scale, live)
 
     @classmethod

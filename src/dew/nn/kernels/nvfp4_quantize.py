@@ -1,11 +1,11 @@
-"""Dew: an NVFP4 operand quantized in one launch (`launch`) at a supplied tensor scale (a delayed recipe's):
+"""Dew: an NVFP4 operand quantized in one launch (`launch`) at a supplied or computed tensor scale:
 each 16 values' E4M3 scale and their E2M1 codes, two a byte, the blocks along the source's last axis or, for a
 product that contracts the source's rows (a kernel gradient's tokens, a bank read transposed), along its rows
 with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile: under the run's fast forms
 (the default) Transformer Engine's arithmetic, XLA's bytes, its codes a pair an instruction on Blackwell;
 under the accurate forms the exact rule, its division `div.rn.f32`; its E4M3 candidate the CUDA convert's
 either way. A tensor scale of the source's own is XLA's whole-tensor reduction
-first, so its quantization stays XLA's (`formats.NvFp4Block.quantized`). Its selector (`QUANTIZE`) takes the
+first. Its selector (`QUANTIZE`) takes the
 launch where the products it feeds run block-scaled (`mx_quantize.takes_launch`), else XLA's arithmetic."""
 
 
@@ -34,22 +34,27 @@ QUANTIZE: Op[QuantizeCase] = Op(
 
 
 def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, live: jax.Array | None = None,
-              tiled: bool = False) -> tuple[jax.Array, jax.Array, jax.Array] | None:
+              tiled: bool = False, slices: tuple[int, ...] = ()
+              ) -> tuple[jax.Array, jax.Array, jax.Array] | None:
     """`x`'s NVFP4 codes (two a byte, uint8), E4M3 scales and tensor scale from the launch where its
     selector takes it, as `formats.NvFp4Block.packed` reads them (its `live`, the bound past which `x`'s
-    rows read as zeros; its `tiled`, the scales in their block-scale tiles); None where XLA's arithmetic does
-    (a tensor scale of `x`'s own among them). Its derivative is zero, a rounding's."""
-    if tensor_scale is None or not launched(QUANTIZE, x, transpose=transpose):
+    rows read as zeros; its `tiled`, the scales in their block-scale tiles). Only the returned tensor
+    scale carries a derivative. The launch takes the rounded operands as constants."""
+    from dew.nn.fake_quant import largest_peak
+    from dew.nn.kernels.formats import live_rows
+
+    if not launched(QUANTIZE, x, transpose=transpose):
         return None
-    tensor = bits.nvfp4_given_scale(tensor_scale)
-    codes, scales = launch(jax.lax.stop_gradient(x), tensor, transpose=transpose, interpret=interpreted(),
-                           live=live, tiled=tiled)
+    tensor = (bits.nvfp4_tensor_scale(largest_peak(None, live_rows(x, live).astype(jnp.float32)))
+              if tensor_scale is None else bits.nvfp4_given_scale(tensor_scale))
+    codes, scales = launch(jax.lax.stop_gradient(x), jax.lax.stop_gradient(tensor), transpose=transpose,
+                           interpret=interpreted(), live=live, tiled=tiled, slices=slices)
     return codes, scales, tensor
 
 
 def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] = TILE,
            warps: int = WARPS, over=None, live: jax.Array | None = None,
-           tiled: bool = False) -> tuple[jax.Array, jax.Array]:
+           tiled: bool = False, slices: tuple[int, ...] = ()) -> tuple[jax.Array, jax.Array]:
     """The launch over `x` (`[..., rows, depth]`) at the fp32 scalar `tensor`, `tile` and `warps`: codes two
     a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
@@ -59,7 +64,8 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     exact rule, `over` its per-element quotient (the run's, `bits.nvfp4_quotient`, where None, or a check's
     own). `live`, an int32 scalar: each matrix's rows (the last axis but one) from it on read as zeros, every
     row read where None. `tiled`, the scales stored in their block-scale tiles (`mosaic_sm100.scales_tiled`'s
-    shape) as the products read them."""
+    shape) as the products read them. With `slices`, a program reads its tile once and writes each
+    block's requested slices beside one another. Their scales land at the same indices as the codes."""
     from dew.nn.kernels.templates import rows
 
     fast = bits.nvfp4_fast(jnp.float32)
@@ -68,26 +74,40 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     # a pair an instruction (PTX's `cvt.rn.satfinite.e2m1x2.f32`, sm_100a's and sm_120a's).
     converts = not interpret and takes_launch(generation.device_generation())
 
-    def coded(values, scale):
-        # The blocks along the laid rows' last axis: their scales and codes, two codes a byte, the even one in
-        # the low nibble.
-        across, along = values.shape
-        blocks = values.reshape(across, along // NVFP4.depth, NVFP4.depth)
+    def quantize(blocks, scale):
+        across = blocks.shape[0]
         if fast:
             # The encode scale divided out once a program, in its program (XLA's scalar division took four
             # launches of its own beside it on a B200), on a one-entry tensor: Triton's inline PTX takes no
             # scalar operand.
             encode = jnp.max(bits.nvfp4_encode_scale(jnp.full((1,), scale, jnp.float32)))
             scaled, scales = bits.nvfp4_fast_scaled(blocks, 2, encode, candidate=_e4m3)
-            pairs = _paired(scaled.reshape(across, along), converts)
+            pairs = _paired(scaled.reshape(across, -1), converts)
         else:
             codes, scales, _ = bits.nvfp4_blocks(blocks, 2, scale, encoded=True, over=over, candidate=_e4m3)
-            pairs = _packed(codes.reshape(across, along))
+            pairs = _packed(codes.reshape(across, -1))
         return pairs, jax.lax.bitcast_convert_type(scales, jnp.uint8)
+
+    def coded(values, scale):
+        from dew.nn.kernels.formats import residual_slice
+
+        blocks = values.reshape(values.shape[0], -1, NVFP4.depth)
+        first = quantize(blocks, scale)
+        if not slices:
+            return first
+        terms = [first]
+        for _ in range(max(slices)):
+            pairs, scales = terms[-1]
+            shifts = jax.lax.broadcasted_iota(jnp.uint32, (*pairs.shape, 2), 2) * jnp.uint32(4)
+            codes = (pairs.astype(jnp.uint32)[..., None] >> shifts) & jnp.uint32(15)
+            decoded = bits.decoded(codes.reshape(blocks.shape), bits.E2M1)
+            blocks = residual_slice(blocks, decoded * bits.scales_decoded(scales)[..., None], scale)
+            terms.append(quantize(blocks, scale))
+        return tuple(zip(*terms, strict=True))
 
     codes, scales = rows.map_blocks(x, coded, block=NVFP4.depth, name="nvfp4_quantize", transpose=transpose,
                                     interpret=interpret, code_dtype=jnp.uint8, pack=2, tensor=tensor,
-                                    live=live, tile=tile, warps=warps, tiled=tiled)
+                                    live=live, tile=tile, warps=warps, tiled=tiled, slices=slices)
     return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
 
 

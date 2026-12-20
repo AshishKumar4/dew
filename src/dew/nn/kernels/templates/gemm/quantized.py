@@ -480,7 +480,8 @@ def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
 
     kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None
     if (not isinstance(kind, derivative_kinds.Quantized) or kind.transposed or kind.masked
-            or kind.rounded is not None or kind.tiled or (kind.format == "nvfp4") != kind.scaled):
+            or kind.rounded is not None or kind.tiled or kind.slices
+            or (kind.format == "nvfp4") != kind.scaled):
         return None
     values, *scales = (getattr(var.aval, "shape", None) for var in equation.invars)
     if (values != tuple(shape) or len(shape) != 2 or kind.block != _ROWS_CODECS[kind.format][1]

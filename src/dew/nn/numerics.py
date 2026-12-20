@@ -86,8 +86,11 @@ class LowPrecision:
             raise ValueError(f"a recipe's roles are among {PROJECTION_ROLES}, not {unknown}")
         if self.tensor_scaling not in ("current", "delayed"):
             raise ValueError(f"tensor_scaling is 'current' or 'delayed', not {self.tensor_scaling!r}")
-        if self.tensor_scaling == "delayed" and self.recipe != "nvfp4":
-            raise ValueError(f"delayed tensor scaling is NVFP4's alone, not {self.recipe!r}'s")
+        if self.tensor_scaling == "delayed":
+            from dew.nn.kernels.projections import RECIPES
+
+            if self.recipe not in RECIPES or not RECIPES[self.recipe].tensor_scaled:
+                raise ValueError(f"delayed scaling requires a tensor scale, unavailable in {self.recipe!r}")
         if (not isinstance(self.amax_history, int) or isinstance(self.amax_history, bool)
                 or self.amax_history < 1):
             raise ValueError(f"an amax history holds a whole number of steps, at least one, not "
@@ -217,7 +220,12 @@ NVFP4 = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=
 """NVFP4 training: bf16-mixed, the token mixers', dense feed-forwards' and routed experts' projections in
 NVFP4 (`LowPrecision`), the routers, norms, embeddings and head in the run's dtypes."""
 
-NUMERICS_PRESETS = {"accurate": ACCURATE, "fp8": FP8, "mxfp8": MXFP8, "nvfp4": NVFP4}
+NVFP4_SLICED = Numerics(DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe="nvfp4_sliced"))
+"""NVFP4 with one residual slice per operand. Each contraction includes both first-order corrections
+in its fp32 accumulation, tripling its number of tensor-core products."""
+
+NUMERICS_PRESETS = {"accurate": ACCURATE, "fp8": FP8, "mxfp8": MXFP8, "nvfp4": NVFP4,
+                    "nvfp4_sliced": NVFP4_SLICED}
 """The named run numerics beside the default (`Numerics()`)."""
 
 
