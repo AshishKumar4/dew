@@ -142,6 +142,7 @@ from dew.training._fit import (
     restored,
     restored_or_restarted,
     resumed_on,
+    run_checked_step,
     settled_heap,
     stage_reached,
     staged,
@@ -1181,7 +1182,7 @@ class Trainer(Generic[Loss, Effects]):
         devices raised as the step's (`dew.training.memory.first_run_failed`), wherever the program it ran
         raised it: at its own wait or at its admission's (`dew.communicators.called`)."""
         try:
-            return train_step(state, device, sampled=sampled)
+            return run_checked_step(train_step, state, device, sampled=sampled)
         except jax.errors.JaxRuntimeError as error:
             if not self._unproven:
                 raise
@@ -1480,7 +1481,7 @@ class Trainer(Generic[Loss, Effects]):
                 # its peers before they compile or step without it.
                 read = read_batch(run, interval, state, self.rollout, self.device_mesh, run.marked,
                                   self._shape.examples, agree=run.agrees(first=not seen),
-                                  objective=self._step_objective)
+                                  objective=self._step_objective, device_steps=self.phase_passes.steps)
                 if read is None:
                     self._display.note(f"The training data ran out at step {run.current}")
                     break
@@ -2013,15 +2014,12 @@ class Trainer(Generic[Loss, Effects]):
         whole, phases, reads = self.rollout is None, self.phase_passes, run.placing(self.phase_passes)
 
         def prepare(batch: Batch) -> Batch:
-            # Every batch as its loader states it, before it is placed (`Produced`), and as its objective
-            # admits it (`Objective.check`), its values alone where a device step of its phase
-            # (`PhasePasses.steps`) reshapes it (`Objective.admit`): an id past the table reads no row; its
-            # gather fills NaN. A rollout's prompts hold their token ids within the table, the batch the
-            # rollout makes of them admitted as the one its step trains on (`rolled_out`).
+            # Check host batches before placement; with device steps, keep token bounds pre-transform and
+            # enforce post-transform admission at `check_inputs` + `Objective.admit_device` (row 18751).
             if produced is not None:
                 produced.checked(batch)
-            if whole:
-                (objective.admit if phases.steps(batch) else objective.check)(batch)
+            if whole and not phases.steps(batch):
+                objective.check(batch)
             elif inputs is not None:
                 inputs.bounded(batch)
             return counted(batch)
@@ -2454,9 +2452,10 @@ class Trainer(Generic[Loss, Effects]):
         # Trials here serve only explicitly enabled AutoPGLE, never frontier timing.
         trials = Trials(state, batch)
         if signature not in compiled:
-            if self.rollout is None:
+            if self.rollout is None or self.phase_passes.device:
                 # Each step the run has not compiled checks its batch against what the objective declares, a
-                # later ramp's, schedule's or cooldown's as the first; a rollout writes its own.
+                # later ramp's, schedule's or cooldown's as the first; rollouts with device steps check
+                # post-transform shapes here too.
                 check_inputs(self, batch)
             read_taken(self, run)
             # A process whose reader changed a field or a shape would compile

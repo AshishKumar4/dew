@@ -86,7 +86,7 @@ from dew.training.diloco import regrouped
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
 from dew.training.memory import CodeBounded, code_bytes
-from dew.training.model_flops import model_shapes
+from dew.training.model_flops import BATCH_ADMITTED, model_shapes
 from dew.training.observe import Observe
 from dew.training.profiling import ProfileWindow, start_capture, stop_capture
 from dew.training.rollout import Rollout, rolled_out
@@ -1122,7 +1122,8 @@ def emptied(batch: Batch) -> Batch:
 def read_batch[LossT, EffectsT](run: FitRun, interval: Interval, state: TrainState, rollout: Rollout | None,
                                 mesh: Mesh, marked, examples: int | None, *, agree: bool,
                                 phase: str = "training read", branch: bool = False,
-                                objective: Callable[[Batch], Objective[LossT, EffectsT]] | None = None
+                                objective: Callable[[Batch], Objective[LossT, EffectsT]] | None = None,
+                                device_steps: Callable[[Batch], Sequence] | None = None
                                 ) -> tuple[Batch, Batch, _position.Place] | None:
     """The one way a training loop's next batch becomes its step's input, the run's and a cooldown
     branch's alike (row 4125): read (`waited_read`), drawn past the rollout (`rolled_out`) and its device
@@ -1134,8 +1135,10 @@ def read_batch[LossT, EffectsT](run: FitRun, interval: Interval, state: TrainSta
     if batch is None:
         return None
     trains = None if rollout is None or objective is None else objective(batch)
+    has_device = bool(device_steps(batch)) if device_steps is not None else False
     batch, ahead = rolled_out(rollout, state, batch, mesh, marked, interval, run, objective=trains,
-                              examples=None if branch else examples, closes=not branch)
+                              examples=None if branch else examples, closes=not branch,
+                              device_steps=has_device)
     device, _ = split_fields(batch)
     return batch, closes_window(device, examples) if branch else device, ahead
 
@@ -1438,16 +1441,47 @@ def _handed_split(entry: Dataset | Handed | Split | EvalSuite) -> Dataset | Spli
 
 
 def check_inputs(trainer, device: Batch) -> None:
-    """Refuse a training batch's device fields (`split_fields`) the objective's declared inputs do not
-    take, as every process agrees, before its first step compiles: the batch the device steps of its phase
-    make (`PhasePasses.device`, `at` it), which the objective reads (`model_inputs`)."""
+    """Refuse a training batch's device fields (`split_fields`) the objective's declared inputs or
+    post-`DeviceStep` admission schema do not take, as every process agrees, before its first step compiles:
+    the batch the device steps of its phase make (`PhasePasses.device`, `at` it), which the objective reads
+    (`model_inputs`, row 18751)."""
     inputs = trainer.objective.inputs
-    if inputs is None:
-        return
     steps = trainer.phase_passes.device
+    if inputs is None and not steps:
+        return
     with jax.set_mesh(trainer.device_mesh):
         checked = model_shapes(steps, device) if steps else device
-    agreed("training input declaration", functools.partial(inputs.check, checked))
+
+    def _admit_shapes() -> None:
+        if inputs is not None:
+            inputs.check(checked)
+        if steps:
+            trainer.objective.admit_shapes(checked)
+
+    agreed("training input declaration", _admit_shapes)
+
+
+def check_batch_admitted(aux: dict[str, jax.Array]) -> None:
+    """Strip internal post-`DeviceStep` admission verdict from `aux` and refuse any rejected batch across
+    all processes (`Objective.admit_device`, row 18751)."""
+    if (admitted := aux.pop(BATCH_ADMITTED, None)) is None:
+        return
+
+    def _require() -> None:
+        if float(admitted) < 1.0:
+            raise ValueError("batch failed objective admission after DeviceStep: centered sampler heads "
+                             "must hold finite mass, no NaN/+inf entries, and ids within scored "
+                             "output_vocab")
+
+    agreed("training batch admission", _require)
+
+
+def run_checked_step(train_step, state: TrainState, device: Batch, *, sampled: bool = False):
+    """Execute one compiled step and enforce any post-`DeviceStep` admission verdict (`check_batch_admitted`)
+    at the single step boundary shared by `Trainer._stepped` and `_cooling.cooled` (row 18751)."""
+    stepped = train_step(state, device, sampled=sampled)
+    check_batch_admitted(stepped[2])
+    return stepped
 
 
 def unrecorded_parts(objective: str, dataset: Dataset | Loader | Handed, *, optimized: bool,

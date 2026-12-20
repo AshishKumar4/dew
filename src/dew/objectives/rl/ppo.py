@@ -228,6 +228,14 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         """The actor's admission (`GRPOObjective.admit`) of the batch its policy and its critic read."""
         self.actor.admit(batch)
 
+    def admit_shapes(self, batch: Batch) -> None:
+        """Delegate post-`DeviceStep` shape admission to the actor (`GRPOObjective.admit_shapes`)."""
+        self.actor.admit_shapes(batch)
+
+    def admit_device(self, batch: Batch) -> jax.Array | None:
+        """Delegate post-`DeviceStep` value admission to the actor (`GRPOObjective.admit_device`)."""
+        return self.actor.admit_device(batch)
+
     def projected(self, params: Variables, *, updated: bool) -> Variables:
         """The actor's projection of the policy's tree, and the critic's of its own."""
         return projected_parts(params, {"policy": self.actor, "critic": self.critic}, updated=updated)

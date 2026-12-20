@@ -9,6 +9,7 @@ sum these scalars along with losses across the reporting interval.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -19,7 +20,7 @@ import numpy as np
 from dew.batch import CLOSES_WINDOW, EXAMPLES_CONSUMED, TOKENS, TRAINING_FLOPS, VALID_ROWS, Batch
 from dew.data.dataset import rows_of, take_batch
 from dew.nn.sharding import explicit_placement
-from dew.objectives.base import Objective
+from dew.objectives.base import Aux, Objective, Ratio
 from dew.state import TokenCount
 
 if TYPE_CHECKING:
@@ -112,6 +113,22 @@ def model_batch(batch: Batch) -> Batch:
     """The objective sees only its own inputs, not the trainer's accounting columns."""
     return {name: value for name, value in batch.items()
             if name not in (TRAINING_FLOPS, TOKENS, EXAMPLES_CONSUMED, CLOSES_WINDOW)}
+
+
+BATCH_ADMITTED = "__dew_batch_admitted__"
+"""Internal pooled-metric key carrying post-`DeviceStep` objective admission across microbatches and stripped
+by `Trainer.fit` before logging (row 18751)."""
+
+
+def with_admitted[E](aux: Aux[E], admitted: jax.Array | None) -> Aux[E]:
+    """Attach a post-`DeviceStep` admission verdict (`Objective.admit_device`) to `aux.pooled` so split
+    microbatches pool every microbatch's verdict (`whole_step`) and `Trainer.fit` refuses rejected batches."""
+    if admitted is None:
+        return aux
+    return dataclasses.replace(aux, pooled={
+        **aux.pooled,
+        BATCH_ADMITTED: Ratio(admitted.astype(jnp.float32), jnp.ones((), jnp.float32)),
+    })
 
 
 def model_inputs(device: Sequence[DeviceStep], batch: Batch) -> Batch:

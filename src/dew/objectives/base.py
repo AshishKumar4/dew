@@ -2055,21 +2055,24 @@ class Objective(ABC, Generic[Loss, Effects]):
         return self.model_tree(variables)
 
     def check(self, batch: Batch) -> None:
-        """Refuse a host batch this objective cannot train on (docs/design/training.md, the producer's
-        contract): a field its declared inputs name missing or of another per-example shape
-        (`InputSpec.check`), or a value it cannot train on (`admit`). A fit's admission of every batch its
-        loader hands the model as it is, and one a caller may run on their own."""
+        """Refuse a host batch failing declared inputs/shapes (`InputSpec.check`) or values (`admit`)."""
         if self.inputs is not None:
             self.inputs.check(batch)
         self.admit(batch)
 
     def admit(self, batch: Batch) -> None:
-        """Refuse a host batch of values this objective cannot train on, which no device step makes: an id
-        outside the table it indexes (`InputSpec.bounded`), and what an objective reads of its own
-        (`GRPOObjective`'s sampler heads). Every batch its learner trains on meets it: a loader's before its
-        phase's device steps (`check` where none reshapes it), a rollout's as made (`rolled_out`)."""
+        """Refuse a host batch failing token bounds or objective-specific invariants."""
         if self.inputs is not None:
             self.inputs.bounded(batch)
+
+    def admit_shapes(self, batch: Batch) -> None:
+        """Refuse post-`DeviceStep` abstract shapes (`check_inputs`, row 18751)."""
+        del batch
+
+    def admit_device(self, batch: Batch) -> jax.Array | None:
+        """Optional traced bool validating post-`DeviceStep` batch invariants (row 18751)."""
+        del batch
+        return None
 
     def bind_widths(self, widths: Mapping[str, object]) -> None:
         """Take the run's static widths, the facts its data's run-scoped steps bound (`Loader.widths`,

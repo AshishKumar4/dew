@@ -667,6 +667,118 @@ def test_a_run_centering_its_scores_refuses_a_batch_trained_on_ids_of_no_head(in
         with pytest.raises(ValueError):
             wrapped.check(bad_pack)
 
+    # Row 18750: scored logits width (`CausalTransformer.output_vocab`) bounds sampler head ids at learner
+    # admission, while `pack(..., centered=True)` remains model-independent.
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    padded_model = CausalTransformer(vocab_size=32, output_vocab=16, emb_features=16, num_layers=1,
+                                     num_heads=2, mlp_features=32, max_seq_len=16, dtype=jnp.float32)
+    padded_head = {"head_ids": ((3, 16, -1), (7, 2, 1)),
+                   "head_log_probs": ((-0.25, -1.5, -np.inf), (-0.5, -1.0, -3.0))}
+    padded_pack = pack([session(0, **padded_head), session(1, **padded_head)], 8, rows=rows, centered=True)
+
+    def fit_padded(packed):
+        made = None if ingress == "handed to it" else lambda policy, batch, key, *, objective: packed
+        trainer = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                          key=jax.random.key(0), advanced=TrainerAdvanced(layout=Layout(min_shard=1),
+                                                                          rollout=made))
+        return trainer.fit(packed, steps=1)
+
+    assert int(fit_padded(valid).step) == 1
+    with pytest.raises(ValueError):
+        fit_padded(padded_pack)
+    _check_device_step_centered_admission(padded_model, valid, rows, rollout=ingress != "handed to it")
+
+
+def _check_device_step_centered_admission(padded_model, valid: dict, rows: int, *, rollout: bool) -> None:
+    """Row 18751: a `.batch(...).map(DeviceStep(...))` pipeline (handed or rollout, main loop and
+    `Cooldowns` branch) preserves pre-transform token bounds checks and enforces centered-head schema/values
+    (including `output_vocab`) at the transform-to-learner boundary without running `DeviceStep` eagerly."""
+    import optax
+    from jax.core import Tracer
+
+    from dew.data import Memory
+    from dew.data.pipeline import DeviceStep, Pipeline
+    from dew.training import Cooldowns, Layout, Trainer
+
+    eager_calls = 0
+
+    class AssembleHeads(DeviceStep):
+        def __call__(self, batch):
+            nonlocal eager_calls
+            if not isinstance(batch[IDS_KEY], Tracer):
+                eager_calls += 1
+            mask = batch[RESPONSE_MASK_KEY]
+            ids = jnp.broadcast_to(jnp.asarray([3, 5, -1], jnp.int32), (*mask.shape, 3))
+            lps = jnp.broadcast_to(jnp.asarray([-0.25, -1.5, -jnp.inf], jnp.float32), (*mask.shape, 3))
+            return {**batch, HEAD_IDS_KEY: ids, HEAD_LOG_PROBS_KEY: lps}
+
+    class CorruptHeads(DeviceStep):
+        def __init__(self, mode: str):
+            self.mode = mode
+
+        def __call__(self, batch):
+            if self.mode == "oob_vocab":
+                return {**batch, HEAD_IDS_KEY: batch[HEAD_IDS_KEY].at[..., 0].set(16)}
+            if self.mode == "nan":
+                return {**batch, HEAD_LOG_PROBS_KEY: batch[HEAD_LOG_PROBS_KEY].at[..., 0].set(jnp.nan)}
+            return {**batch, HEAD_LOG_PROBS_KEY: jnp.full_like(batch[HEAD_LOG_PROBS_KEY], -jnp.inf)}
+
+    class CorruptWhenFlagged(DeviceStep):
+        def __call__(self, batch):
+            flag = batch["corrupt_step"][:, None, None] != 0
+            corrupted = jnp.where(flag, jnp.int32(16), batch[HEAD_IDS_KEY])
+            return {k: v for k, v in batch.items() if k != "corrupt_step"} | {HEAD_IDS_KEY: corrupted}
+
+    class DropHeads(DeviceStep):
+        def __call__(self, batch):
+            return {k: v for k, v in batch.items() if k != HEAD_IDS_KEY}
+
+    def run_pipeline(source_batch: dict, step: DeviceStep, *, cooldowns=None,
+                     extra_columns: dict | None = None, returned: dict | None = None,
+                     steps: int = 1, validation=None, tracker=None, log_every: int = 100):
+        columns = {k: np.concatenate([np.asarray(v), np.asarray(v)], axis=0) for k, v in source_batch.items()}
+        if extra_columns:
+            columns |= extra_columns
+        chain = Pipeline(Memory(columns)).repeat().batch(rows).map(step)
+        payload = source_batch if returned is None else returned
+        made = (None if not rollout else
+                lambda policy, batch, key, *, objective, src=payload: {
+                    k: np.asarray(v) for k, v in src.items()})
+        opt = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1) if cooldowns else optax.sgd(0.1)
+        trainer = Trainer(GRPOObjective(padded_model, 7, score_centering=True), opt,
+                          key=jax.random.key(0), tracker=tracker,
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1), rollout=made))
+        return trainer.fit(chain, steps=steps, log_every=log_every, eval_every=100,
+                           cooldowns=cooldowns, validation=validation)
+
+    headless = {k: v for k, v in valid.items() if k not in (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY)}
+    assert int(run_pipeline(headless, AssembleHeads()).step) == 1
+    assert eager_calls == 0
+    for mode in ("oob_vocab", "nan", "empty_mass"):
+        with pytest.raises(ValueError):
+            run_pipeline(valid, CorruptHeads(mode))
+    with pytest.raises(ValueError):
+        run_pipeline(valid, DropHeads())
+    oob_tokens = {**headless, IDS_KEY: np.asarray(headless[IDS_KEY]).copy()}
+    oob_tokens[IDS_KEY][0, 0] = 32
+    with pytest.raises(ValueError):
+        run_pipeline(headless if rollout else oob_tokens, AssembleHeads(),
+                     returned=oob_tokens if rollout else None)
+    if not rollout:
+        from recording import RecordingTracker
+
+        flags = np.concatenate([np.zeros(rows, np.int32), np.ones(rows, np.int32)], axis=0)
+        val = {"val": {PROMPT_KEY: np.asarray(valid[IDS_KEY]), LENGTH_KEY: np.full((rows,), 4, np.int32)}}
+        tracker = RecordingTracker()
+        with pytest.raises(ValueError):
+            run_pipeline(valid, CorruptWhenFlagged(), cooldowns=Cooldowns(at=(1,), length=1),
+                         extra_columns={"corrupt_step": flags}, steps=2, validation=val,
+                         tracker=tracker, log_every=1)
+        assert any(step == 1 for step, _ in tracker.scalars), tracker.scalars
+        assert not any(name.startswith("cooldown/") for _, scalars in tracker.scalars
+                       for name in scalars), tracker.scalars
+
 
 OPRD_GRPO_SEEDS = 16
 """Check 1's declared seeds for a GRPO step with on-policy reverse distillation against its policy term plus
