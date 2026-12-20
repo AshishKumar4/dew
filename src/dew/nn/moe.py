@@ -914,12 +914,17 @@ class AcceptsMxFp8[Parameters](Protocol):
                  parameters: Parameters) -> "Projected": ...
 
 
-def _mx_dtype_ref(x: jax.Array | Gathered | formats.MxFp8) -> jax.Array:
-    if isinstance(x, Gathered):
-        return x.tokens
-    if isinstance(x, formats.MxFp8):
-        return jnp.zeros((), jnp.bfloat16)
-    return x
+def _projection_dtype(x, *matrices, dtype):
+    """Promote the types of the decoded operands without decoding or
+    allocating scalar stand-ins for a packed matrix or wired rows."""
+    if dtype is None:
+        rows = x.tokens if isinstance(x, Gathered) else x
+        source = jnp.bfloat16 if isinstance(rows, formats.MxFp8) else rows
+        dtype = jnp.result_type(source, *(w.dtype if isinstance(w, formats.NvFp4) else w
+                                           for w in matrices))
+        if not jnp.issubdtype(dtype, jnp.inexact):
+            dtype = jnp.promote_types(dtype, jnp.float32)
+    return canonicalize_dtype(dtype=dtype)
 
 
 def _plain_rows(x: jax.Array | Gathered | formats.MxFp8, compute: Dtype) -> jax.Array | Gathered:
@@ -959,8 +964,7 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array
     """
     stack, layer = (kernel.stack, kernel.layer) if isinstance(kernel, Layered) else (kernel, None)
     packed = isinstance(stack, formats.NvFp4)
-    compute = canonicalize_dtype(_mx_dtype_ref(x), _held(stack),
-                                 *(() if bias is None else (bias,)), dtype=dtype)
+    compute = _projection_dtype(x, stack, *(() if bias is None else (bias,)), dtype=dtype)
     with projection_role("experts"):
         if recipe_role() is not None and not packed:
             recipe_rows = x if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
@@ -1167,7 +1171,8 @@ def _recipe_chain(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, hook:
     with projection_role("experts"):
         rows = x if isinstance(x, formats.MxFp8) else jnp.asarray(gathered(x), compute)
         chained = projections.recipe_chain(rows, up, down, hook, out_dtype=compute, gate=gate,
-                                           group_sizes=group_sizes, names=chain_names(), rounded_to=compute)
+                                           group_sizes=group_sizes, names=chain_names(grouped=True),
+                                           rounded_to=compute)
     return None if chained is None else _computed(chained, compute)
 
 
@@ -1222,7 +1227,7 @@ def _paired(x: jax.Array | Gathered | formats.MxFp8, first: jax.Array | Layered,
     (first_stack, layer), (second_stack, second_layer) = (
         (kernel.stack, kernel.layer) if isinstance(kernel, Layered) else (kernel, None)
         for kernel in (first, second))
-    compute = canonicalize_dtype(_mx_dtype_ref(x), _held(first_stack), _held(second_stack), dtype=dtype)
+    compute = _projection_dtype(x, first_stack, second_stack, dtype=dtype)
     if (layer is not second_layer or isinstance(first_stack, formats.NvFp4)
             or isinstance(second_stack, formats.NvFp4) or _recipe_takes_experts(first_stack)):
         return compute, None
@@ -1291,13 +1296,6 @@ def rows_wire(first: jax.Array | Layered | formats.NvFp4, compute: Dtype, rows: 
             or not _recipe_takes_experts(stack)):
         return None
     return held[0].recipe
-
-
-def _held(kernel):
-    """What an expert matrix's compute dtype reads of `kernel` (`canonicalize_dtype`, which takes arrays): a
-    packed bank's dtype, the one its decode yields (`formats.NvFp4.dtype`), as a scalar of it, else the
-    array."""
-    return jnp.zeros((), kernel.dtype) if isinstance(kernel, formats.NvFp4) else kernel
 
 
 def _named(implementation: str) -> contextlib.AbstractContextManager:
@@ -1546,7 +1544,7 @@ def expert_compute_dtype(x: jax.Array, *parameters: "jax.Array | formats.NvFp4",
     and every product accumulates in fp32, as a bf16 checkpoint's reference
     runs it; promoted, each layer's experts were copied to fp32, 14.35 GiB
     of live temporaries serving gpt-oss-20b over four RTX 3090s."""
-    compute = canonicalize_dtype(x, *map(_held, parameters), dtype=dtype)
+    compute = _projection_dtype(x, *parameters, dtype=dtype)
     stored = {parameter.dtype for parameter in parameters}
     if dtype is None and len(stored) == 1:
         (kind,) = stored

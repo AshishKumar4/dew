@@ -636,6 +636,35 @@ def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_li
                         for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]
 
 
+def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores():
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.moe import ExpertMLP
+
+    tokens, experts, depth, hidden = 8192, 256, 2048, 512
+    layer = ExpertMLP(num_experts=experts, hidden_features=hidden, out_features=depth,
+                      dtype=jnp.bfloat16, activation="swiglu")
+    x = jax.ShapeDtypeStruct((tokens, depth), jnp.bfloat16)
+    weights = jax.ShapeDtypeStruct((tokens, 8), jnp.float32)
+    routes = jax.ShapeDtypeStruct((tokens, 8), jnp.int32)
+    params = jax.eval_shape(layer.init, jax.random.key(0), x, weights, routes)["params"]
+
+    def step(p, x, w, ids, dy):
+        def call(p, x, w):
+            return layer.apply({"params": p}, x, w, ids)
+        y, pull = jax.vjp(call, p, x, w)
+        return y, pull(dy)
+
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", 1), ("data",))
+    with compiling_for("sm103", mesh), jax.default_matmul_precision("tensorfloat32"):
+        trained = dew.jit(step).lower(params, x, weights, routes, x)
+    banks = [entry for c, _ in kernel_launches(trained) if c.name.startswith("dew_tgmm")
+             for entry in c.signature[1]]
+    assert sorted(banks) == sorted([(v.shape, "f32") for v in jax.tree.leaves(params)])
+
+
 def test_an_expert_layers_down_projection_reads_each_tokens_cotangent_where_it_lies():
     """An expert layer's combined dispatch hands its down projection the weighed sum of its rows into their
     tokens (`combined.Combined`): on an H100 the projection's input gradient reads each slot's token's

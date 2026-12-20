@@ -75,6 +75,15 @@ def test_no_row_tile_reads_past_its_operands_allocation(sizes, row_tile, first):
 
 
 
+def test_sparse_decode_reads_only_the_experts_owning_rows_and_the_unrouted_tail():
+    counts = np.zeros(256, np.int32)
+    counts[[1, 79, 255]] = [2, 1, 4]
+    rows, slots, _, walked = _table_tiles(counts.tolist(), 64, first=256)
+    assert slots == rows + 1
+    assert walked == Counter([(1, 0, 0, 2, 257), (79, 0, 2, 3, 335),
+                               (255, 0, 3, 7, 511), (256, 0, 7, 8, 511)])
+
+
 def _shapes(jaxpr) -> set[tuple[int, ...]]:
     """The shapes of every value `jaxpr` and the programs within it make."""
     found = set()

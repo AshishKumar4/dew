@@ -294,7 +294,7 @@ body: the pass asks of every call it visits at every depth (`anchored`)."""
 
 
 def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr, *, mesh=None) -> tuple[_Reached, ...]:
-    """A call (`equation`, of `body`) whose body runs one pullback stating its call with a hook (`_reached`,
+    """A call (`equation`, of `body`) whose body runs pullbacks stating their calls with hooks (`_reached`,
     at any depth of such calls), its first result one of the body's results and read by nothing else of it:
     the call's, its first the call's result of it and its call the body's own with the pullback's hook
     (`_held_call`), a manual mesh's map's on each device's rows, each side split as the result's
@@ -312,15 +312,38 @@ def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr, *, mesh=None) ->
             (place, reached) for place, inner in enumerate(body.eqns)
             if any(var in read for var in inner.outvars) and (reached := _reached(inner, mesh=mesh)))
     inputs = tuple(var for var in equation.invars if isinstance(var, jcore.Var))
-    if len(found) != 1 or body.constvars or len(inputs) != len(equation.invars):
+    if body.constvars or len(inputs) != len(equation.invars):
         return ()
-    ((place, reached),) = found
-    return tuple(held for inner in reached
-                 if (held := _held_one(equation, body, place, inner, inputs, mesh=mesh)) is not None)
+    # A shard map can contain several projections. Only a result that
+    # travels unchanged to the caller can absorb an outer consumer.
+    bindings = tuple(binding for place, reached in found for inner in reached
+                     if (binding := _held_one(equation, body, place, inner, mesh=mesh)) is not None)
+    separate = tuple(_held_results(equation, body, inputs, (binding,)) for binding in bindings)
+    # One region owns the map. Independent bank gradients can leave it
+    # through the same entrywise hook when their outer consumers agree.
+    by_dtype = {}
+    for binding in bindings:
+        inner = binding.inner
+        if (inner.hooked and (len(inner.firsts) > 1 or inner.scalars)
+                and not binding.viewed and not binding.stores_first):
+            by_dtype.setdefault(forms.aval(inner.firsts[0]).dtype, []).append(binding)
+    shared = tuple(_held_results(equation, body, inputs, tuple(group)) for group in by_dtype.values()
+                   if len(group) > 1 and len({part.place for part in group}) == len(group))
+    return (*shared, *separate)
+
+
+class _Binding(NamedTuple):
+    """One nested producer and the paths of its gradients to the outer call."""
+    place: int
+    inner: _Reached
+    paths: tuple
+    outs: tuple[int, ...]
+    viewed: bool
+    stores_first: bool
 
 
 def _held_one(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _Reached,
-              inputs: tuple[jcore.Var, ...], *, mesh=None) -> _Reached | None:
+              *, mesh=None) -> _Binding | None:
     """`_held_pullback`'s call of `body` with its pullback at `place` (`inner`) hooked, None where any of
     that pullback's hooked results leaves the body other than as one of its results, read by nothing else of
     it."""
@@ -348,15 +371,21 @@ def _held_one(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _R
         outs.append(out[0])
     if len(set(outs)) != len(outs):
         return None
+    return _Binding(place, inner, tuple(paths), tuple(outs), viewed, stores_first)
+
+
+def _held_results(equation, body, inputs, bindings: tuple[_Binding, ...]) -> _Reached:
+    outs = tuple(out for binding in bindings for out in binding.outs)
     out_set = set(outs)
     rest = tuple(var for index, var in enumerate(equation.outvars) if index not in out_set)
-    formed = None if together else _formed_at(equation, body, place, inner.formed)
-    out_tuple = tuple(outs)
-    call = functools.partial(_held_call, equation, body, place, inner, tuple(paths), out_tuple, formed)
-    identity = ("held", inner.identity, out_tuple, formed, stores_first)
-    return _Reached(tuple(equation.outvars[out] for out in out_tuple), rest, inputs, call, identity,
-                    inner.hooked, None if formed is None else inputs[formed], inner.scalars, viewed,
-                    stores_first)
+    first = bindings[0]
+    formed = None if len(outs) > 1 else _formed_at(equation, body, first.place, first.inner.formed)
+    call = functools.partial(_held_call, equation, body, bindings, outs, formed)
+    identity = ("held", tuple((b.place, b.inner.identity, b.outs) for b in bindings), formed,
+                first.stores_first)
+    return _Reached(tuple(equation.outvars[out] for out in outs), rest, inputs, call, identity,
+                    first.inner.hooked, None if formed is None else inputs[formed], first.inner.scalars,
+                    first.viewed, first.stores_first)
 
 
 def _formed_at(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int,
@@ -1144,12 +1173,11 @@ def _held_map_specs(params: Mapping, outs: tuple[int, ...], chain: Sequence[jcor
     return specs, tuple(split_list), stored
 
 
-def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _Reached,
-               paths: Sequence[tuple[tuple[jcore.JaxprEqn, int], ...]], outs: tuple[int, ...],
-               formed_at: int | None, chain: Sequence[jcore.JaxprEqn], first: jcore.Var,
-               sides: Sequence[_Side], outputs: Sequence[jcore.Var], formed: _Parted | None,
+def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, bindings: tuple[_Binding, ...],
+               outs: tuple[int, ...], formed_at: int | None, chain: Sequence[jcore.JaxprEqn],
+               first: jcore.Var, sides: Sequence[_Side], outputs: Sequence[jcore.Var], formed: _Parted | None,
                operand: parted.Forming | None, *values):
-    """A call (`equation`, of `body`) with the pullback at `place` of its body (`inner`) called with its
+    """Replay the body with its bound pullbacks in program order, each called with its
     hook (`_Reached.call`): the body as written, the pullback's hooked results (the call's at `outs`, through
     each `path`'s sums over unit axes, `_passed`) never made, its hook's outputs the call's first, each
     through its `path` as that result went, and each value of `path` before its last the body returns
@@ -1165,12 +1193,13 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
     from jax._src import shard_map
 
     together = len(outs) > 1
+    paths = tuple(path for binding in bindings for path in binding.paths)
     taken = [var for at, var in enumerate(body.invars) if operand is None or at != formed_at]
     count = len(taken)
     # The result's rows' view (`_Reached.viewed`): its sides handed in it and split as it is, merged as the
     # launch's rows by the call making the view itself (its own path's reshape), on each device's own rows.
     merging = not together and any(step.primitive is jax.lax.reshape_p for step, _ in paths[0])
-    viewing = inner.viewed or merging
+    viewing = bindings[0].inner.viewed or merging
     out_set = set(outs)
     consumed_slots: dict[int, set[int]] = {}
     for path in paths:
@@ -1190,35 +1219,37 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
 
     def local(*arrays):
         values = dict(zip(taken, arrays[:len(taken)], strict=True))
-        stages_bound(body.eqns[:place], values)
-        handed = (values[var] for var in inner.inputs if operand is None or var is not inner.formed)
         given = arrays[count:count + len(sides)]
         laid = tuple(_merged(value, *side.merged) if merging and side.merged is not None else value
                      for value, side in zip(given, sides, strict=True))
-        made = inner.call(chain, first, sides, outputs, formed, operand, *handed, *laid,
-                          *arrays[count + len(sides):])
-        fused_count = len(outs) if together else len(outputs)
-        values.update(zip(inner.rest, made[fused_count:], strict=True))
-        if not together and first in outputs:
-            # The result as the hook stored it, and each value the path makes of it before its last.
-            value = values[inner.first] = made[outputs.index(first)]
-            for step, slot in paths[0][:-1]:
-                single = one_step(step, slot)
-                (out_var,) = single.outvars
-                value = values[out_var] = stages_bound([single], {single.invars[0]: value})[out_var]
-        tail: list[jcore.JaxprEqn] = []
-        for each in body.eqns[place + 1:]:
+        selected = {b.place: b.inner for b in bindings}
+        fused = []
+        for place, each in enumerate(body.eqns):
+            if (inner := selected.get(place)) is not None:
+                handed = (values[var] for var in inner.inputs if operand is None or var is not inner.formed)
+                made = inner.call(chain, first, sides, outputs, formed, operand, *handed, *laid,
+                                  *arrays[count + len(sides):])
+                size = len(inner.firsts) if together else len(outputs)
+                fused.extend(made[:size])
+                values.update(zip(inner.rest, made[size:], strict=True))
+                if not together and first in outputs:
+                    value = values[inner.first] = made[outputs.index(first)]
+                    for step, slot in paths[0][:-1]:
+                        single = one_step(step, slot)
+                        (out_var,) = single.outvars
+                        value = values[out_var] = stages_bound([single], {single.invars[0]: value})[out_var]
+                continue
             used = consumed_slots.get(id(each))
-            if not used:
-                tail.append(each)
-            elif len(used) < len(each.invars):
+            if used:
                 keep = [idx for idx in range(len(each.invars)) if idx not in used]
-                tail.append(each.replace(invars=[each.invars[idx] for idx in keep],
-                                         outvars=[each.outvars[idx] for idx in keep]))
-        stages_bound(tail, values)
+                if not keep:
+                    continue
+                each = each.replace(invars=[each.invars[idx] for idx in keep],
+                                    outvars=[each.outvars[idx] for idx in keep])
+            stages_bound([each], values)
         kept = (var for index, var in enumerate(body.outvars) if index not in out_set)
-        returned = (tuple(passed_on(each, path) for each, path in zip(made[:fused_count], paths, strict=True))
-                    if together else tuple(passed_on(each, paths[0]) for each in made[:fused_count]))
+        returned = (tuple(passed_on(each, path) for each, path in zip(fused, paths, strict=True))
+                    if together else tuple(passed_on(each, paths[0]) for each in fused))
         return (*returned, *(var.val if isinstance(var, jcore.Literal) else values[var] for var in kept))
 
     if equation.primitive is not shard_map.shard_map_p:

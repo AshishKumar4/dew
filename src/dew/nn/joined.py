@@ -51,6 +51,7 @@ from dew.nn.protocols import ProjectionGroup
 from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
 from .kernels.projections import (
+    bias_epilogue,
     held_whole,
     joined_columns,
     kernel_path,
@@ -62,6 +63,7 @@ from .kernels.projections import (
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .kernels.templates.gemm import launched_whole
+from .kernels.templates.hooks import NO_HOOK
 from .sharding import on_shards
 
 
@@ -335,29 +337,42 @@ def _projection(projection: nn.Module, x: jax.Array):
     if not x.size or (plan := _concatenation((projection,), x)) is None:
         return None
     leaves, recipe = plan
-    if leaves.stored[0] is not None:
-        return None
     operands = prepared(x, leaves.layers, leaves)
     inputs, matrix = operands.inputs[0], operands.kernels[0]
     layer, = leaves.layers
-    shards = mapped_shards(inputs, (matrix,), (kernel_path(layer),), inputs.dtype, layer.precision)
-    return inputs, matrix, shards, recipe, layer.precision
+    bias, stored = operands.biases[0], operands.stored[0]
+    once = bias is not None and _rounds_once(layer, inputs, matrix, bias, stored)
+    side = stored if once else bias
+    path = kernel_path(layer)
+    if side is None:
+        shards = mapped_shards(inputs, (matrix,), (path,), inputs.dtype, layer.precision)
+    else:
+        bias_path = (*path[:-1], jax.tree_util.DictKey("bias"))
+        placement = shard_placement(inputs, (matrix, side), (path, bias_path))
+        shards = None if placement is None else placement[:2]
+    return inputs, matrix, shards, recipe, layer.precision, side, once
 
 
 def squared_dense(projection: nn.Module, x: jax.Array, name):
     """Project rows with their squared block sums when that regional price wins."""
     if (plan := _projection(projection, x)) is None:
         return None
-    inputs, matrix, shards, recipe, precision = plan
-    if recipe or (shards is None and not launched_whole(inputs, matrix)):
+    inputs, matrix, shards, recipe, precision, side, once = plan
+    if recipe or (shards is None and not launched_whole(inputs, matrix, side)):
         return None
 
-    def local(tokens, weight):
+    def local(tokens, weight, bias=None):
         rows = tokens.reshape(-1, tokens.shape[-1])
-        out = squared_product(rows, weight, name, precision=precision)
+        after = (NO_HOOK if bias is None else
+                 bias_epilogue(bias, weight.shape[-1], rows.dtype, rounded_once=once))
+        if after is None:
+            return None
+        out = squared_product(rows, weight, name, precision=precision, epilogue=after)
         return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
 
-    return _mapped(local, inputs, (matrix,), shards)
+    # Widen before entering the map so each shard's bias sum leaves it in fp32.
+    args = (matrix,) if side is None else (matrix, side.astype(jnp.promote_types(side.dtype, jnp.float32)))
+    return _mapped(local, inputs, args, shards)
 
 
 def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array], *rows: jax.Array
@@ -371,8 +386,8 @@ def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array]
     `concatenates`): the caller's own call then."""
     if (plan := _projection(projection, x)) is None:
         return None
-    inputs, kernel, shards, _, _ = plan
-    if shards is None:
+    inputs, kernel, shards, _, _, bias, _ = plan
+    if shards is None or bias is not None:
         return None
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
 

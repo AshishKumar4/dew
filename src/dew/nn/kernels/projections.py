@@ -42,7 +42,7 @@ from dew.nn.kernels.gemm import (
     scaled_plan,
 )
 from dew.nn.kernels.templates.gemm import as_given, as_groups, launched_whole
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import MXFP8 as MX_BLOCKS, NVFP4 as NVFP4_BLOCKS, SCALE_DEPTH, declared
 from dew.nn.precision import at_least_fp32, biased, biased_value, rounded_operand
 from dew.nn.residuals import GATHERED_WEIGHTS, keeps_gathered
@@ -344,20 +344,20 @@ class _GroupLayout(NamedTuple):
     source: jax.Array
 
     def laid(self, rows):
-        from dew.nn.expert_routes import _permute
+        from dew.nn.expert_routes import padded_rows
 
         if not isinstance(rows, MxFp8):
-            return _permute(rows, self.source, self.place)
+            return padded_rows(rows, self.source, self.place)
         # E8M0 has no numeric zero. A zero row carries exponent byte zero.
         exponents = jax.lax.bitcast_convert_type(_row_scales(rows), jnp.uint8)
-        scales = _permute(exponents, self.source, self.place)
-        return MxFp8(_permute(rows.codes, self.source, self.place),
+        scales = padded_rows(exponents, self.source, self.place)
+        return MxFp8(padded_rows(rows.codes, self.source, self.place),
                      jax.lax.bitcast_convert_type(scales, MX_BLOCKS.scale))
 
     def restored(self, rows):
-        from dew.nn.expert_routes import _permute
+        from dew.nn.expert_routes import padded_rows
 
-        return _permute(rows, self.place, self.source)
+        return padded_rows(rows, self.place, self.source)
 
 
 def _group_layout(count: int, group_sizes: jax.Array | None, groups: int) -> _GroupLayout:
@@ -675,8 +675,8 @@ def _gated_transpose(gated, dtype, codec=None):
         return None
     from dew.nn.kernels import mx_quantize
 
-    products, activation = gated
-    encoded = mx_quantize.gated(jnp.concatenate(products, axis=-1), activation, out_dtype=dtype,
+    product, activation = gated
+    encoded = mx_quantize.gated(product, activation, out_dtype=dtype,
                                 tiled=True, transpose=True, codec=codec)
     return None if encoded is None else MxFp8(*encoded, tiled=True)
 
@@ -743,10 +743,10 @@ def _blockwise_gated_value(rows, rows_scales, w_ins, w_down, group_blocks, activ
             weights, factors = blocks_quantized(down, k_major=True)
             matrix = as_mx(weights, factors.swapaxes(1, 2), SCALE_DEPTH, tiled=True)
             (out,) = plan(MxFp8(hidden, scale, tiled=True), matrix)
-            return out, products, *saved
+            return out, (joined,), *saved
     value = activation(*products).astype(out_dtype)
     out = _projection_value(value, down, group_blocks, out_dtype, interpret)
-    return out, products, *((value,) if kept else ())
+    return out, (joined,), *((value,) if kept else ())
 
 
 def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret, *,
@@ -811,6 +811,11 @@ def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activa
     out, products, *hidden = _CHAINS[recipe].value(
         x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
         **_chain_options(rounded, grouped, names))
+    # Keep the producer's packed output intact unless the two projections
+    # have different destinations. Dense chains may use the grouped forward
+    # while retaining independent products for their own backward.
+    if len(products) != len(w_ins) and (not grouped or (names is not None and names[0] != names[1])):
+        products = tuple(jnp.split(products[0], len(w_ins), axis=-1))
     if names is not None:
         # The residuals the backward reads, named as the projections apart name their outputs (`names`: the
         # gate's and the up's; an ungated chain's one product the up's), so a remat policy saving them keeps
@@ -851,6 +856,15 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     projection apart forms it. A kept hidden activation (`_chain_forward`'s) the down projection's rows as
     the forward stored them, none formed again."""
     x, w_ins, w_down, group_blocks, products, *hidden = residuals
+
+    together = None
+    if joined is not None:
+        if len(products) == 1:
+            together, = products
+            products = tuple(jnp.split(together, len(w_ins), axis=-1))
+        else:
+            together = jnp.concatenate(products, axis=-1)
+
     def masked(value):
         if live == x.shape[0]:
             return value
@@ -864,7 +878,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
         # Rematerialize inside the transpose quantizer so no activation or
         # shared fp32 intermediate survives until the activation pullback.
         d_activated, d_w_down = joined(activated, (w_down,), group_blocks, cotangent, interpret,
-                                       gated=(products, activation))
+                                       gated=(together, activation))
     else:
         d_activated, d_w_down, *_ = backward(out_dtype, interpret, (activated, w_down, group_blocks),
                                             cotangent)
@@ -874,7 +888,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
         # The grouped chain has already laid every expert's zero rows in
         # whole blocks. Its gate and up share the projection's layout.
         packed = pulled.launched(activation, out_dtype, d_activated, products[0], products[1:], None,
-                                 interpret_on_cpu=interpret, packed=True)
+                                 interpret_on_cpu=interpret, packed=together)
         dy = jnp.concatenate(pull(d_activated), axis=-1) if packed is None else packed[0]
         d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret)
         pieces = d_w if isinstance(d_w, tuple) else jnp.split(d_w, len(w_ins), axis=-1)
@@ -1153,7 +1167,7 @@ def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype,
         hidden, values = MxFp8.gated(joined, activation, out_dtype=out_dtype, tiled=tiled), []
     bank = MxFp8.quantized(down, transpose=True, tiled=tiled, rounded_to=rounded)
     (out,) = plan(hidden, bank)
-    return out, (joined[:, :width], joined[:, width:]), *values
+    return out, (joined,), *values
 
 
 def _scaled_chain_value(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype,
@@ -1567,24 +1581,43 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
     return _fused_bias(launched, widened, out_dtype, lhs, rhs, bias)
 
 
-_SQUARES: collections.OrderedDict[Hashable, Held[Callable | None]] = collections.OrderedDict()
+_SQUARES: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
 
 
-def squared_product(rows, matrix, name, *, precision, **options):
+def squared_product(rows, matrix, name, *, precision, interpret_on_cpu=False,
+                    prologue=NO_HOOK, epilogue=NO_HOOK, applied=None, applied_name=None):
     """The checkpointed rows and their sum of squares where that store wins.
     Else None leaves the caller its ordinary product and norm."""
     from dew.algebra.fusion import DECISIONS_HELD, choice_context
-    from dew.nn.kernels.gemm_route import squares_epilogue
+    from dew.nn.kernels import fused_gemm, gemm_route
+    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue
     from dew.nn.norms import Squared
 
-    inputs, weight = (jax.ShapeDtypeStruct(v.shape, v.dtype) for v in (rows, matrix))
-    after = _cache.holding(_SQUARES, (inputs, weight, precision, choice_context()),
-                           functools.partial(squares_epilogue, inputs, weight, precision), DECISIONS_HELD)
-    if after is None:
+    dtype, finish = jnp.dtype(rows.dtype), epilogue.fn
+    if matrix.shape[-1] % fused_gemm.SUMMED.divisor or dtype.itemsize > 2:
         return None
-    out, partials = gemm(rows, matrix, epilogue=Hook(after), out_dtype=rows.dtype,
-                         out_dtypes=(rows.dtype, jnp.float32), summed_as=(rows.dtype,),
-                         precision=precision, **options)
+
+    def squared(acc, *sides):
+        value = acc if finish is None else finish(acc, *sides)
+        rounded = value.astype(dtype)
+        return rounded, jnp.square(rounded.astype(jnp.float32))
+
+    after = StatedEpilogue(squared, (), out_forms=(None, fused_gemm.SUMMED))
+    outputs = (dtype, jnp.dtype(jnp.float32))
+    options = dict(precision=precision, interpret_on_cpu=interpret_on_cpu, prologue=prologue,
+                   applied=applied, applied_name=applied_name)
+    inputs, weight, original, before, held = jax.tree.map(
+        lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype), (rows, matrix, epilogue, prologue, applied))
+    key = inputs, weight, original, before, held, applied_name, precision, interpret_on_cpu, choice_context()
+
+    def priced():
+        return gemm_route.stores_consumer(inputs, weight, original, after, outputs, gemm_route.Consumer.RMS,
+                                         **{**options, "prologue": before, "applied": held})
+
+    if not _cache.holding(_SQUARES, key, priced, DECISIONS_HELD):
+        return None
+    out, partials = gemm(rows, matrix, epilogue=Hook(after, epilogue.sides), out_dtype=dtype,
+                         out_dtypes=outputs, summed_as=(dtype,), **options)
     # The norm reads both leaves. Saving or offloading the rows without
     # their total would replay the entire projection for that one scalar.
     value = Squared(out, jax.lax.stop_gradient(partials).sum(axis=0)[:, None])

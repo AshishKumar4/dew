@@ -474,7 +474,8 @@ def _unconsumed(where: str) -> selection.KernelRefused:
 
 
 def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tuple], summed_as: tuple,
-              options: dict, *, side_axes: tuple | None = None) -> tuple | None:
+              options: dict, *, side_axes: tuple | None = None,
+              plain: tuple = (None, (), ())) -> tuple | None:
     """The kernels `grouped_matmul.GROUPED` chooses for `lhs @ rhs` plain and with `hook` its epilogue over
     `sides` (`outs`, each one's outputs), read without reporting them (`selection.selected`), and their
     cases (`_keeps_launch`'s, `consumed`'s); None where a chosen kernel refuses the hooked one."""
@@ -483,11 +484,11 @@ def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tupl
     side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
     found = []
     with _cache.trial():
-        for hooks in ((None, (), (), outs[0]), (hook, sides, side_axes, outs[1])):
+        for hooks in ((*plain, outs[0]), (hook, sides, side_axes, outs[1])):
             try:
                 found.append(_case(lhs, rhs, group_sizes, hooks, summed_as, options))
             except selection.KernelRefused:
-                if hooks[0] is None:
+                if not found:
                     raise
                 return None
     return tuple(kernel for kernel, _ in found), tuple(case for _, case in found)
@@ -504,11 +505,12 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict) 
               'dense': options['dense'], 'paired': None, 'first': options['first'],
               'gather': options['gather'], 'scatter': None, 'summed_as': summed_as}
     dtypes = hooks[-1]
-    whole = launched_whole(lhs, rhs, group_sizes, hooks[1], options['first'], options['gather'])
-    own = functools.partial(_gemm_call, lhs, rhs, group_sizes, None, (), (), *hooks, several=len(dtypes) > 1,
+    before = options.get("before", (None, (), ()))
+    whole = launched_whole(lhs, rhs, group_sizes, before[1], hooks[1], options['first'], options['gather'])
+    own = functools.partial(_gemm_call, lhs, rhs, group_sizes, *before, *hooks, several=len(dtypes) > 1,
                             **called)
     parts = None if len(dtypes) > 1 else functools.partial(
-        in_bf16, lhs, rhs, group_sizes, None, (), (), *hooks, several=False, **called)
+        in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, **called)
     formed, apart = parts_route(own, product_parts(lhs, rhs, options['precision']), whole, parts)
     call, product = own(formed=formed) if apart is None or parts is None else parts()
     case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
@@ -646,29 +648,24 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
                       summed_as=(pulled.dtype,), **options))
 
 
-def squares_epilogue(rows, matrix, precision):
-    """Store a projection's rounded rows and their FP32 squared block sums
-    together where their chosen walk beats a second read of the output."""
-    from dew.nn.kernels import fused_gemm
-    from dew.nn.kernels.templates.gemm.hooks import StatedEpilogue
-
-    dtype = jnp.dtype(rows.dtype)
-    if matrix.shape[-1] % fused_gemm.SUMMED.divisor or dtype.itemsize > 2:
-        return None
-
-    def squared(acc):
-        out = acc.astype(dtype)
-        return out, jnp.square(out.astype(jnp.float32))
-
-    epilogue = StatedEpilogue(squared, (), out_forms=(None, fused_gemm.SUMMED))
-    options = {"transpose_rhs": False, "precision": precision, "interpret_on_cpu": False, "dense": True,
-               "first": None, "gather": None}
-    dtypes = (dtype, jnp.dtype(jnp.float32))
+def stores_consumer(rows, matrix, epilogue, after, outputs, consumer, *, precision, interpret_on_cpu,
+                    prologue, applied, applied_name):
+    """Compare a dense projection and the same projection storing a consumer.
+    An already formed operand is the launch's input. Otherwise both arms
+    load the prologue's side tiles. The epilogue sides are common to both."""
+    del applied_name  # checkpoint naming does not change the forward operands
+    before = (prologue.fn, *hook_sides.split(prologue.sides, "prologue", None))
+    if applied is not None:
+        rows, before = applied, (None, (), ())
+    sides, axes = hook_sides.split(epilogue.sides, "epilogue", None)
+    options = dict(transpose_rhs=False, precision=precision, interpret_on_cpu=interpret_on_cpu,
+                   dense=True, first=None, gather=None, before=before)
     bank = jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)
-    found = _launched(rows, bank, None, epilogue, (), ((dtype,), dtypes), (dtype,), options)
-    if found is None or found[0] != (grouped_matmul.MOSAIC.name,) * 2:
-        return None
-    return epilogue if _keeps_tile(*found[1], consumer=Consumer.RMS) else None
+    plain = (epilogue.fn, sides, axes)
+    found = _launched(rows, bank, None, after, sides, ((rows.dtype,), outputs), (rows.dtype,), options,
+                      side_axes=axes, plain=plain)
+    return (found is not None and found[0] == (grouped_matmul.MOSAIC.name,) * 2
+            and _keeps_tile(*found[1], consumer=consumer))
 
 
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase, *,

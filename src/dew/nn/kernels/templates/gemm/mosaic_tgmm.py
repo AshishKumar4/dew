@@ -933,17 +933,10 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
                     mx_gmems=None, table_gmems: tuple = (None, None), table_slots: tuple = (1, 1),
                     dense_steps: int | None = None,
                     beside: tuple | None = None, parts: tuple[int, int] | None = None) -> tuple:
-    """Dew: a streamed kernel gradient's tile at the persistent walk's `index` (`mosaic.Family.persist`'s
-    schedule): whether its program walks any of its rows, how many steps, its streams' views (step `j` its
-    group's `j`-th step of rows from the program's first, at the tile's depth and columns), and its group,
-    depth and columns, its group's steps, the program's first of them, its partials' gatherer (`walked`), its
-    program and its group's first step's first row (a multiple of `origin`, `boundaries.step_origin`).
-    `groups` are the group sizes', block counts', first blocks' and walking order's references, `operands` the
-    rows', cotangent's and side operands', and `table_gmems` each operand's gather table (a gathered operand's
-    step its rows at the table's entries, `rings.Rows` of one row, each entry's its quotient by that table's
-    `table_slots`). A dense call's one group (`dense_steps`,
-    its steps) starts at row 0 and walks every tile's steps, stated, so its walk's trips are known
-    (`mosaic_sm80._Walk.rotates`: its ring's slots constants), the walk's as priced (`pricing.tgmm_walk`).
+    """Dew: schedule a gradient tile, its group's steps and the operand views.
+    Gathered rows follow the same table as the forward, each entry divided by
+    its slot count. A dense call states the whole walk at trace time. A split
+    walks its own steps and the program gathering the partials stores the tile.
     `beside`, cotangents side by side and their refs, the first `rhs`'s: a column tile reads its own's;
     `parts`, the cotangent's columns in parts (`column_parts`), each its own stream's view; `mx_gmems`, the
     operands' block-scale tiles (`tgmm`'s `mx_scales`)."""
@@ -984,8 +977,15 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
         # A step's one row of scales: a rows-contiguous call's steps are whole steps of its rows.
         return first // tiles.block_k + j, 0
 
-    def gathered_rows(table, block, slots):
-        return lambda j: rings.Rows(table, first + j * tiles.block_k, (block,), 1, slots=slots)
+    def gathered_rows(table, block, slots, *, right=False):
+        from dew.nn.kernels.templates.gathered import VectorRows
+        from dew.nn.kernels.templates.gemm.pricing import gather_load
+
+        vectors = (right and family.gathers_four_rows and not interpreted and
+                   gather_load((tiles.block_k, width), rhs_gmem.dtype, family, generation.gpu_target(),
+                               right=True)[0])
+        view = VectorRows if vectors else rings.Rows
+        return lambda j: view(table, first + j * tiles.block_k, (block,), 1, slots=slots)
 
     # A pair's step: both CTAs' blocks of an operand, each CTA loading its own along the features
     # (`rings.Paired`, as `gmm`'s pair views its operands): their minor axis, a rows-contiguous call's major.
@@ -1004,7 +1004,7 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
              # A gathered operand's block this program's own, as its view's extent (`depth`, `columns`: a
              # pair's program's half of the pair's rows).
              {name: (gmem.at[:, extent], row_block) if table is None
-              else (gmem, gathered_rows(table, extent.start // width_of, slots))
+              else (gmem, gathered_rows(table, extent.start // width_of, slots, right=name == 'ring_1'))
               for name, gmem, table, slots, extent, width_of in zip(
                   ('ring_0', 'ring_1'), (lhs_gmem, rhs_gmem), table_gmems, table_slots, (depth, columns),
                   (tiles.block_m, width), strict=True)})

@@ -1143,10 +1143,12 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                                       "block (`PairedRing`), or each CTA's own gathered rows "
                                       "(`gathered.Committed`'s `topology`): no copies in pieces")
         # A gathered stream's rows are its load warp's four-row gathers (`gathered.Committed`).
+        layouts = {name: self.stream_swizzle(shape, dtype, (swizzles or {}).get(name))
+                   for name, (shape, dtype) in blocks.items()}
         streams = {name: gathered_rows.ring(shape, dtype, stages, released_by_products=True,
-                                            swizzle=(swizzles or {}).get(name))
+                                            swizzle=layouts[name])
                    if name in gathered else
-                   rings.ring(shape, dtype, stages, swizzle=(swizzles or {}).get(name),
+                   rings.ring(shape, dtype, stages, swizzle=layouts[name],
                                copies=(copies or {}).get(name, 1), released_by_products=True)
                    for name, (shape, dtype) in blocks.items()}
         # A block-scale stream's steps each pair with the tensor memory their products read them from
@@ -1162,6 +1164,10 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                                                    layout=plgpu.TMEMLayout.SCALES_LAYOUT,
                                                    collective=self.topology.paired)
         return streams
+
+    def stream_swizzle(self, shape: tuple, dtype, stated: int | None) -> int | None:
+        """A full-lane operand leaves its layout to Mosaic unless the walk specifies one."""
+        return stated
 
     def opened(self, allocated: dict, views: dict | None = None) -> dict:
         from dew.nn.kernels.templates import gathered  # it builds on `rings.Ring`
@@ -1559,16 +1565,13 @@ def _spanned(family: Tcgen05Rings, spans: mosaic.ScaleSpans) -> Tcgen05Rings:
     return dataclasses.replace(family, scale_spans=spans)
 
 
-def halves_swizzle(dtype, columns: int) -> int:
-    """The swizzle, in bytes, a 64-row tcgen05 product's right operand of `columns` columns of `dtype` is
+def halves_swizzle(dtype, *extents: int) -> int:
+    """The swizzle, in bytes, a 64-row tcgen05 product's right operand of `extents` in `dtype` is
     staged at (`Issuer.right_swizzle`): its N columns split between two lane groups, each reading whole
     tiles of it (Mosaic GPU: "the M or N MMA instruction size was chosen to be 96, which is not a multiple of
     the tiling of the non-contracting dimension 64" at 192 columns, jsf-trace100b), so 64 bf16 columns stage
     at 64 bytes, each half one 32-column tile."""
-    half = columns // 2
-    return next((swizzle for swizzle in (swizzling.SWIZZLE_BYTES, swizzling.SWIZZLE_BYTES // 2,
-                                         swizzling.NARROWEST_SWIZZLE_BYTES)
-                 if half % swizzling.swizzle_columns(dtype, swizzle) == 0), swizzling.NARROWEST_SWIZZLE_BYTES)
+    return swizzling.swizzle_for(dtype, *(extent // 2 for extent in extents))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1610,6 +1613,14 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     def right_swizzle(self, dtype, columns: int) -> int:
         # One CTA's M=64 product, as `Tcgen05Chunks`' 64-row tiles: its matrix's halves whole tiles.
         return halves_swizzle(dtype, columns)
+
+    def stream_swizzle(self, shape: tuple, dtype, stated: int | None) -> int | None:
+        # The shared tile may be read transposed. Both 96-column halves of
+        # a 192-wide bf16 operand need whole 32-column swizzle units.
+        if len(shape) != 2 or shape == SCALE_TILE:
+            return stated
+        swizzle = halves_swizzle(dtype, *shape)
+        return swizzle if stated is None else min(stated, swizzle)
 
     def chunk_columns(self, columns: int) -> int:
         # A half-lane tile is read whole: no slice of its columns addresses tensor memory.

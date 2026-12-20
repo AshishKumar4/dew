@@ -252,9 +252,10 @@ def test_a_64_row_tcgen05_tile_an_extent_no_tile_divides_compiles_padded_where_i
         jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, transpose_rhs=transpose_rhs,
                                               out_dtype=jnp.bfloat16), *shapes)
     [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    columns = (64, width) if width == 192 else (64,)
     _compile_tiles("sm100", launch.op, launch.arguments,
-                   [(f"{depth} deep, {width} wide at 64 x 64",
-                     tiling.Tiles(64, 64, 64, 2, 1, family="tcgen05.64"))])
+                   [(f"{depth} deep, {width} wide at 64 x {n}",
+                     tiling.Tiles(64, n, 64, 2, 1, family="tcgen05.64")) for n in columns])
 
 
 def _nvfp4_chain_up(*, declared: bool = True):

@@ -951,7 +951,7 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
         rows = inputs.reshape(-1, inputs.shape[-1])
         if form == 'wide':
             out = wide_products(rows, (gate, up, down), activation, limit=limit, precision=case.precision,
-                                names=names, biases=epilogues)
+                                names=names, biases=epilogues, squares=squares)
         else:
             out = fused_products(rows, (gate, up, down), activation, limit=limit, precision=case.precision,
                                  names=names, biases=epilogues, squares=squares)
@@ -978,6 +978,7 @@ class _WideSpec:
     precision: PrecisionLike
     interpret_on_cpu: bool
     backend: str | None
+    squares: bool = False
 
     def projections(self, rows, kernel, bias: Hook):
         """The wide product's rounded gate and up, the gate's and up's biases added by `bias`'s sides
@@ -1003,8 +1004,7 @@ def _wide_minimal_primal(spec: _WideSpec, rows: jax.Array, combined: jax.Array, 
         hidden = wide.gated_product(rows, combined, spec.hook, out_dtype=spec.dtype, saved=False, name=None,
                                     precision=spec.precision, interpret_on_cpu=spec.interpret_on_cpu,
                                     bias=bias)
-        return gemm.gemm(hidden, down, epilogue=down_bias, out_dtype=spec.dtype, precision=spec.precision,
-                         interpret_on_cpu=spec.interpret_on_cpu)
+        return _down_product(hidden, down, down_bias, spec.precision, spec.interpret_on_cpu, spec.squares)
 
 
 def _wide_minimal_meaning(spec: _WideSpec, rows: jax.Array, combined: jax.Array, down: jax.Array, bias: Hook,
@@ -1015,9 +1015,8 @@ def _wide_minimal_meaning(spec: _WideSpec, rows: jax.Array, combined: jax.Array,
     rounded, hidden = spec.projections(rows, combined, bias)
     gate, up = wide.deinterleaved(rounded)
     with spec.product_scope():
-        return gemm.gemm(gate, down, prologue=Hook(spec.hook, (Side(up, ('rows', 'depth')),)),
-                         epilogue=down_bias, applied=hidden, applied_name=None, out_dtype=spec.dtype,
-                         precision=spec.precision, interpret_on_cpu=spec.interpret_on_cpu)
+        return _down_product(gate, down, down_bias, spec.precision, spec.interpret_on_cpu, spec.squares,
+                             prologue=Hook(spec.hook, (Side(up, ('rows', 'depth')),)), applied=hidden)
 
 
 # The forward-only producer bound to its meaning (`derivatives.bind`): every order differentiates the
@@ -1063,10 +1062,21 @@ _wide_packed_rule = bind(
 SwiGLU at the rounded product the kernel wrote, never formed again."""
 
 
+def _down_product(rows, matrix, bias, precision, interpret, squares, **options):
+    """The same rounded down projection, whether the gate was paired, packed or interleaved."""
+    if squares:
+        stored = projections.squared_product(rows, matrix, None, precision=precision,
+                                             interpret_on_cpu=interpret, epilogue=bias, **options)
+        if stored is not None:
+            return stored
+    return gemm.gemm(rows, matrix, epilogue=bias, out_dtype=rows.dtype, precision=precision,
+                     interpret_on_cpu=interpret, **options)
+
+
 def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
                   limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
-                  interpret_on_cpu: bool = False,
-                  biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)) -> jax.Array:
+                  interpret_on_cpu: bool = False, squares: bool = False,
+                  biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)):
     """`rows`' output through a gated MLP's kernels (gate, up, down; `[in, hidden]`, `[in, hidden]`,
     `[hidden, out]`), using one wide interleaved gate+up product with a narrowed split-epilogue
     (`wide.gated_product`, formulation (C), docs/design/kernel-templates.md §3) and a plain down product
@@ -1090,21 +1100,21 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
     combined = wide.interleaved(kernels[0], kernels[1])
     if packed_pull or epilogue.returned:
         spec = _WideSpec(hook, dataclasses.replace(epilogue, returned=True), labels, dtype, precision,
-                         interpret_on_cpu, forced(Choice.GROUPED_MATMUL))
+                         interpret_on_cpu, forced(Choice.GROUPED_MATMUL), squares)
         if packed_pull:
             hidden = _wide_packed_rule(spec, rows, combined, bias)
             # Its down product XLA's beside the packed pullback, but where the call names the kernel.
             with chosen(grouped_matmul=_callers_products() or "xla"):
-                out = gemm.gemm(named_gated_product(hidden), kernels[2], epilogue=down_bias, out_dtype=dtype,
-                                precision=precision, interpret_on_cpu=interpret_on_cpu)
+                out = _down_product(named_gated_product(hidden), kernels[2], down_bias, precision,
+                                    interpret_on_cpu, squares)
         else:
             out = _wide_minimal_rule(spec, rows, combined, kernels[2], bias, down_bias)
     else:
         hidden = wide.gated_product(rows, combined, hook, out_dtype=dtype, saved=epilogue.saved, name=labels,
                                     precision=precision, interpret_on_cpu=interpret_on_cpu, bias=bias)
-        out = gemm.gemm(named_gated_product(hidden), kernels[2], epilogue=down_bias, out_dtype=dtype,
-                        precision=precision, interpret_on_cpu=interpret_on_cpu)
-    return out if names is None else checkpoint_name(out, names[2])
+        out = _down_product(named_gated_product(hidden), kernels[2], down_bias, precision,
+                            interpret_on_cpu, squares)
+    return out if names is None else jax.tree.map(lambda x: checkpoint_name(x, names[2]), out)
 
 
 def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
@@ -1146,15 +1156,8 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
             hidden = gate
             options.update(prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
                            applied=pair[2], applied_name=kept_gated_product())
-    name = None if names is None else names[2]
-    if squares and down_bias.fn is None:
-        squared = projections.squared_product(hidden, kernels[2], name, precision=precision,
-                                              interpret_on_cpu=interpret_on_cpu, **options)
-        if squared is not None:
-            return squared
-    out = gemm.gemm(hidden, kernels[2], epilogue=down_bias, out_dtype=dtype, precision=precision,
-                    interpret_on_cpu=interpret_on_cpu, **options)
-    return out if name is None else checkpoint_name(out, name)
+    out = _down_product(hidden, kernels[2], down_bias, precision, interpret_on_cpu, squares, **options)
+    return out if names is None else jax.tree.map(lambda x: checkpoint_name(x, names[2]), out)
 
 
 def kept_gated_product(*, explicit: bool = False) -> Residual | None:

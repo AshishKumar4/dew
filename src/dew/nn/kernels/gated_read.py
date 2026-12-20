@@ -12,6 +12,7 @@ each program a block of rows by a block of every stream's runs, each stream's ga
 registers (`precision.logistic_and_slope`), each cotangent rounded once."""
 
 import contextlib
+import dataclasses
 import math
 
 import jax
@@ -20,10 +21,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton
 
 from dew.mesh import explicit_placement
-from dew.nn.kernels import generation, launches
-from dew.nn.kernels.templates import outputs
+from dew.nn.kernels import formed_rows, generation, launches
+from dew.nn.kernels.templates import outputs, rows as row_engine
 from dew.nn.kernels.templates.gemm import wide
-from dew.nn.precision import logistic_and_slope
+from dew.nn.precision import at_least_fp32, logistic_and_slope
 from dew.nn.sharding import automatic_axes, manual_map, sums_first, typed_mesh
 
 ROWS = 8
@@ -36,6 +37,59 @@ streams 16 columns a run), sixteen a thread of its four warps."""
 def native_supported() -> bool:
     """Whether the active target supports `read_reverse`'s native GPU Triton launch."""
     return generation.backend() == "gpu" and generation.triton_runs()
+
+
+def _tile(ways, *values):
+    """One column range per stream, with the same rounding as the layer."""
+    from dew.nn.activations import logistic
+
+    pairs = zip(values[:ways], values[ways:], strict=True)
+    products = [logistic(up) * stream for up, stream in pairs]
+    dtype = products[0].dtype
+    total = products[0].astype(at_least_fp32(dtype))
+    for term in products[1:]:
+        total = total + term.astype(total.dtype)
+    return (total * (1 / ways)).astype(dtype)
+
+
+def contiguous(up, streams, gradient, sides, *, ways: int, hook, stored_as, forms, interpret, config):
+    """Column-parallel gated read of adjacent stream ranges. Its pullback differentiates
+    the same tile and writes consumers of the stream cotangent directly."""
+    from dew.nn import programs
+
+    reverse = gradient is not None
+    given = (up, streams, gradient, *sides) if reverse else (up, streams)
+    parts = (ways, ways, 1, *(ways for _ in sides)) if reverse else (ways, ways)
+    written = stored_as if hook is not None else (streams.dtype,)
+    output = (up.dtype, *written) if reverse else (jnp.result_type(up, streams),)
+    ranges = (ways,) * len(output) if reverse else (1,)
+
+    def evaluate(*values):
+        def read(*inputs):
+            return _tile(ways, *inputs)
+
+        if not reverse:
+            return (read(*values),)
+        _, pull = jax.vjp(read, *values[:2 * ways])
+        cotangents = pull(values[2 * ways])
+        if hook is None:
+            return cotangents
+        extra = values[2 * ways + 1:]
+        columns = tuple(extra[i:i + ways] for i in range(0, len(extra), ways))
+        fused = formed_rows.streams_consumed(hook, False, cotangents[ways:], columns, streams.dtype)
+        return (*cotangents[:ways], *(tile for group in fused for tile in group))
+
+    def run(*values):
+        # The portable logistic carries its declared derivative. Inline its
+        # program so each backend lowers just the tile's arithmetic.
+        with generation.run_precision(dataclasses.replace(generation.numerics(), forms=forms)):
+            traced = jax.make_jaxpr(evaluate)(*(jax.ShapeDtypeStruct(v.shape, v.dtype) for v in values))
+        flat, _, _ = programs.flattened(traced.jaxpr)
+        return tuple(jax.core.eval_jaxpr(flat, traced.consts, *values))
+
+    return row_engine.pointwise(given, run, parts=parts, output_parts=ranges, dtypes=output,
+                                name="gated_read_backward" if reverse else "gated_read_forward",
+                                interpret=interpret, block=config.block, warps=config.warps)
 
 
 @sums_first

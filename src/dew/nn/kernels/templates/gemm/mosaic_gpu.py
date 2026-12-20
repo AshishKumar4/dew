@@ -2024,6 +2024,8 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
     columns = tile_columns(tiles, family)
     block = (tiles.block_n, tiles.block_k) if transpose_rhs else (tiles.block_k, tiles.block_n)
     stated = ring_family.staged_swizzle(block, dtype, tiles.sharing)
+    if isinstance(family, mosaic_sm100.Tcgen05Rings):
+        stated = family.stream_swizzle(block, dtype, stated)
     swizzle = family.right_swizzle(dtype, block[-1]) if stated is None else stated
     staged = swizzling.swizzle_columns(dtype, swizzle)
     narrow = staged < one or (not transpose_rhs and columns < one)

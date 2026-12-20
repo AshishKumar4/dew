@@ -141,8 +141,9 @@ def test_a_scanned_block_saves_the_output_projection_with_its_rms_statistic():
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(("depth", "emitted"), [(2048, 0), (6656, 0), (12352, 2)])
-def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted):
+@pytest.mark.parametrize(("depth", "emitted", "bias"), [(2048, 0, False), (6656, 0, False),
+                                                         (12352, 2, False), (12352, 2, True)])
+def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted, bias):
     from flax import linen as nn
     from kernel_compile import lowered_for
 
@@ -154,7 +155,7 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, em
     hidden, tokens = 4096, 4096
     model = CausalTransformer(vocab_size=1024, num_layers=1, emb_features=depth, mlp_features=hidden,
                               num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
-                              dtype=jnp.bfloat16, sandwich_norms=True)
+                              dtype=jnp.bfloat16, sandwich_norms=True, o_proj_bias=bias, mlp_bias=bias)
     block, = model.counted_blocks()
     x = jax.ShapeDtypeStruct((1, tokens, depth), jnp.bfloat16)
     params = jax.eval_shape(block.init, jax.random.key(0), x)
