@@ -68,7 +68,7 @@ from dew.nn.float_bits import exact_power2, split_bits, two_factor_reach, whole_
 from dew.nn.nested import nested
 from dew.nn.precision_values import asks_default_precision, effective_precision, precision_names
 from dew.nn.programs import canonical_precision, equations, own_preset
-from dew.nn.sharding import explicit_placement, explicit_spec, holds_sum, spec_partitions
+from dew.nn.sharding import explicit_spec, holds_sum, spec_partitions
 
 __all__ = [
     "EXACT_FLOAT32",
@@ -345,11 +345,9 @@ def _spread(value, shape, out_sharding):
     axes = tuple(axis for axis, (size, total) in enumerate(zip(value.shape, shape, strict=True))
                  if size == 1 and total != 1)
     placed = explicit_spec(value)
-    raw = explicit_placement(jax.typeof(value))
     parts = () if placed is None else spec_partitions(placed.spec, value.ndim)
     if (_cache.INLINE_DEFAULT.value or not axes
             or (placed is not None and any(parts[axis] is not None for axis in axes))
-            or (raw is not None and bool(raw.spec.reduced or raw.spec.unreduced))
             or not _float32_products(value)):
         return broadcast(value)
     kept = tuple(axis for axis in range(len(shape)) if axis not in axes)
@@ -360,14 +358,21 @@ def _spread(value, shape, out_sharding):
                                       precision=jax.lax.Precision.HIGHEST)
     sizes = tuple(shape[axis] for axis in axes)
 
-    def outer(value: jax.Array) -> jax.Array:
+    def outer_local(local_value: jax.Array) -> jax.Array:
         # Only the size-one axes are dropped, so a sharded kept axis keeps its own sharding.
-        squeezed = jnp.squeeze(value, axes)
-        if sums_in_float64(value):
-            product = accumulated(outer_product, jnp.ones(sizes, value.dtype), squeezed)
+        squeezed = jnp.squeeze(local_value, axes)
+        if sums_in_float64(local_value):
+            product = accumulated(outer_product, jnp.ones(sizes, local_value.dtype), squeezed)
         else:
             product = _blocked_spread(squeezed, sizes, outer_product)
-        out = jnp.transpose(product, tuple(np.argsort((*axes, *kept))))
+        return jnp.transpose(product, tuple(np.argsort((*axes, *kept))))
+
+    def outer(value: jax.Array) -> jax.Array:
+        # Preserve the blocked/wide CPU broadcast transpose for Explicit reduced/unreduced sums via
+        # `float_bits.bitwise` (row 18767).
+        from dew.nn.float_bits import bitwise
+
+        out = bitwise(outer_local, value)
         return out if out_sharding is None else jax.sharding.reshard(out, out_sharding)
 
     return jax.lax.platform_dependent(value, cpu=outer, default=broadcast)

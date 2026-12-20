@@ -359,6 +359,28 @@ def test_normalized_probability_weights_keep_refinement_mass_and_distillation_we
                                    np.asarray(0.6 * 0.5 * d_ref_mean),
                                    "distillation refinement term", roundings=roundings)
 
+    # Row 18769: `RefinementLoss(target="best")` under `ProbabilityWeights(normalized=True)` ranks each
+    # candidate pass by its own effective weights and denominator rather than shared mixture `mass_weights`.
+    if floor == 0.05:
+        from dew.objectives.refinement import owned_masses
+
+        # Pass 0: CE = [0.1, 4.0] -> w0 = [0.905, 0.05] -> norm0 = (0.0905 + 0.2) / 0.955 = 0.304.
+        # Pass 1: CE = [1.0, 1.0] -> w1 = [0.368, 0.368] -> norm1 = 1.000.
+        # Shared mixture weight [0.636, 0.209] gives mix0 = 0.900 > mix1 = 0.845 (wrongly picks 1), while
+        # per-pass normalized weights/denominators give norm0 = 0.304 < norm1 = 1.000 (rightly picks 0).
+        pw = ProbabilityWeights(floor=0.05, normalized=True)
+        loss0 = jnp.asarray([[0.1, 4.0]], jnp.float32)
+        loss1 = jnp.asarray([[1.0, 1.0]], jnp.float32)
+        raw_w = jnp.ones((1, 2), jnp.float32)
+        owned = jnp.zeros((1, 2), jnp.int32)
+        w0 = raw_w * pw.held(loss0)
+        w1 = raw_w * pw.held(loss1)
+        mix_w = 0.5 * (w0 + w1)
+        mix_mass = owned_masses(mix_w, owned, 1)
+        term_best = RefinementLoss(0.5, target="best")
+        assert int(term_best.best((loss0, loss1), mix_w, owned, mix_mass)[0]) == 1
+        assert int(term_best.best((loss0, loss1), mix_w, owned, mix_mass, pass_weights=(w0, w1))[0]) == 0
+
 
 @pytest.mark.mesh(devices=2)
 def test_the_term_costs_one_query_of_the_field():

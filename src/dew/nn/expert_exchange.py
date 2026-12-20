@@ -346,58 +346,66 @@ def _mx_landed_aval(landing_rows: int, depth: int) -> formats.MxFp8:
                           jax.ShapeDtypeStruct((landing_rows, wire_width), jnp.uint8))
 
 
-def _round_exchange(projected: Callable, held, send: jax.Array, leaves: list, wide: list,
-                    sent: Runs, received: Runs, held_runs, *, landing_rows: int, updates: int | None,
-                    return_into: jax.Array | None = None, slots: int = 0,
-                    wired_send: Wired | None = None, wire_mxfp8: bool = False
-                    ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    """One exchange round shared by `wired_round` and `overflow_rounds`: sends rows into `landing_rows`,
-    projects where they landed, and returns into `return_into` (or a fresh `[slots, width]` buffer when
-    None). Under `wire_mxfp8` with `wired_send`, unpacks typed `MxFp8(codes, scales)` directly into
-    `projected` without decoding to floating point (row 17855)."""
-    if wired_send is not None and wire_mxfp8:
+def round_exchange(projected: Callable, send: jax.Array, leaves: list, wide: list,
+                   sent: Runs, received: Runs, held_runs, *, landing_rows: int, updates: int | None,
+                   return_into: jax.Array | None = None, slots: int = 0,
+                   wired_send: Wired | None = None, wire_mxfp8: bool = False
+                   ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """One exchange round shared by plain single-round dispatch (`moe._rounds`, row 18770), `wired_round`,
+    and `overflow_rounds`: sends rows into `landing_rows`, projects where they landed, and returns into
+    `return_into` (or a fresh `[slots, width]` buffer when None). Under `wired_send` (the undifferentiated
+    value path), moves packed codes and scales over `_ragged` and either unpacks typed `MxFp8` (`wire_mxfp8`,
+    row 17855) or decodes (`wire_decoded`); otherwise exchanges plain rows through `_exchanged`."""
+    if wired_send is not None:
         landed = _ragged(
             wired_send.payload,
             jnp.zeros((landing_rows, wired_send.payload.shape[1]), wired_send.payload.dtype),
             sent, received, updates=updates)
-        arrived = wire_unpacked(landed, send.shape[-1])
-        rows, observed = projected(held, arrived, leaves, wide, held_runs)
-        target = jnp.zeros((slots, rows.shape[-1]), rows.dtype) if return_into is None else return_into
-        return _ragged(rows, target, received, sent, updates=updates), observed
-    arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
-                         updates=updates, wired=wired_send)
-    rows, observed = projected(held, arrived, leaves, wide, held_runs)
+        arrived = (wire_unpacked(landed, send.shape[-1]) if wire_mxfp8
+                   else wire_decoded(wired_send.recipe, landed, send.shape[-1], send.dtype))
+    else:
+        arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
+                             updates=updates)
+    rows, observed = projected(arrived, leaves, wide, held_runs)
     target = jnp.zeros((slots, rows.shape[-1]), rows.dtype) if return_into is None else return_into
-    return _exchanged(rows, target, received, sent, updates=updates), observed
+    returned = (_ragged(rows, target, received, sent, updates=updates) if wired_send is not None
+                else _exchanged(rows, target, received, sent, updates=updates))
+    return returned, observed
 
 
-def wired_round(projected: Callable, send: jax.Array, wired: Wired,
+def wired_round(projected: Callable, send: jax.Array,
                 leaves: list, wide: list, sent: Runs, received: Runs, held_runs, *,
-                landing_rows: int, slots: int, updates: int | None
+                landing_rows: int, slots: int, updates: int | None,
+                wire: str, wire_dtype: Dtype | None = None, wire_mxfp8: bool = False
                 ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
-    """Single-round wired MXFP8 exchange and projection (`moe._rounds`, row 17855): where no derivative is
-    taken, moves `wired.payload` over `_ragged`, unpacks typed `MxFp8(codes, scales)` without decoding to
-    float, and feeds `projected` directly into the first MXFP8 product; under any derivative, exchanges plain
-    `send` through `_exchanged` and `projected` (`differentiated_meaning=True`)."""
+    """Single-round wired exchange and projection (`moe._rounds`, rows 17821, 17855): binds the full
+    dispatch (`send`, expert `leaves`, widened `wide`, and staged captures) under `differentiated_meaning`,
+    so differentiating any operand — including the expert bank alone — runs the unwired plain-row exchange
+    without wire quantization; undifferentiated calls send `wired_rows(wire, ...)` over `_ragged` and either
+    unpack typed `MxFp8` (`wire_mxfp8`) or decode (`wire_decoded`)."""
     arrived_aval = jax.ShapeDtypeStruct((landing_rows, send.shape[-1]), send.dtype)
     plain_proj, plain_held, _, _ = _staged(projected, arrived_aval, leaves, wide, held_runs)
-    wired_proj, wired_held, _, _ = _staged(
-        projected, _mx_landed_aval(landing_rows, send.shape[-1]), leaves, wide, held_runs)
+    if wire_mxfp8:
+        wired_proj, wired_held, _, _ = _staged(
+            projected, _mx_landed_aval(landing_rows, send.shape[-1]), leaves, wide, held_runs)
+    else:
+        wired_proj, wired_held = plain_proj, ()
 
-    def value(send, payload, leaves, wide, sent, received, held_runs, plain_held, wired_held):
-        del plain_held
-        return _round_exchange(wired_proj, wired_held, send, leaves, wide, sent, received, held_runs,
-                               landing_rows=landing_rows, updates=updates, slots=slots,
-                               wired_send=Wired(payload, wired.recipe), wire_mxfp8=True)
+    def value(send, leaves, wide, sent, received, held_runs, plain_held, wired_held):
+        wired_send = wired_rows(wire, send if wire_dtype is None else send.astype(wire_dtype))
+        held = wired_held if wire_mxfp8 else plain_held
+        return round_exchange(functools.partial(wired_proj, held), send, leaves, wide, sent, received,
+                              held_runs, landing_rows=landing_rows, updates=updates, slots=slots,
+                              wired_send=wired_send, wire_mxfp8=wire_mxfp8)
 
-    def meaning(send, payload, leaves, wide, sent, received, held_runs, plain_held, wired_held):
-        del payload, wired_held
-        return _round_exchange(plain_proj, plain_held, send, leaves, wide, sent, received, held_runs,
-                               landing_rows=landing_rows, updates=updates, slots=slots)
+    def meaning(send, leaves, wide, sent, received, held_runs, plain_held, wired_held):
+        del wired_held
+        return round_exchange(functools.partial(plain_proj, plain_held), send, leaves, wide, sent, received,
+                              held_runs, landing_rows=landing_rows, updates=updates, slots=slots)
 
     call = bind(Statement("test_a_wired_expert_exchange_holds_every_order", meaning=meaning),
                 Realization(value, differentiated_meaning=True))
-    return call(send, wired.payload, leaves, wide, sent, received, held_runs, plain_held, wired_held)
+    return call(send, leaves, wide, sent, received, held_runs, plain_held, wired_held)
 
 
 def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Array],
@@ -448,15 +456,15 @@ def overflow_rounds(runs_of: Callable, projected: Callable, routed: Callable[[],
                projected_held, wired_held):
         sent, received, runs_read = runs(runs_held, index * share)
         if wired_send is not None and wired_proj is not None:
-            returned, more = _round_exchange(
-                wired_proj, wired_held, send, leaves, wide, sent, received, runs_read,
-                landing_rows=landing_rows, updates=updates, return_into=total,
-                wired_send=wired_send, wire_mxfp8=True)
+            proj_fn = functools.partial(wired_proj, wired_held)
+            use_mx = True
         else:
-            returned, more = _round_exchange(
-                projecting, projected_held, send, leaves, wide, sent, received, runs_read,
-                landing_rows=landing_rows, updates=updates, return_into=total,
-                wired_send=wired_send, wire_mxfp8=False)
+            proj_fn = functools.partial(projecting, projected_held)
+            use_mx = False
+        returned, more = round_exchange(
+            proj_fn, send, leaves, wide, sent, received, runs_read,
+            landing_rows=landing_rows, updates=updates, return_into=total,
+            wired_send=wired_send, wire_mxfp8=use_mx)
         return returned, _largest(observed, more)
 
     def looped(rounds, leaves, wide, runs_held, projected_held, rebuilt_held, wired_held, *, use_wire: bool):

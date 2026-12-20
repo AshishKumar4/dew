@@ -547,7 +547,7 @@ def assert_probability_weighted_matches_explicit(objective: LMObjective, unweigh
 
 
 @attending("xla")
-def test_probability_weighted_chunk_adaptation_matches_explicit_weighted_update():
+def test_probability_weighted_chunk_adaptation_matches_explicit_weighted_update(tmp_path):
     """A probability-weighted language-model objective with `ChunkAdaptation` applies the same detached
     probability weight inside the continuum level's inner update as the outer loss, and persists that
     weighting into `InContextDecoder`."""
@@ -610,6 +610,99 @@ def test_probability_weighted_chunk_adaptation_matches_explicit_weighted_update(
         np.testing.assert_array_equal(np.asarray(live_logits), np.asarray(decoded_logits))
         assert not np.array_equal(np.asarray(live_logits[:, window:]),
                                   np.asarray(unweighted_policy_logits[:, window:]))
+
+        # Row 18771: real on-disk checkpoint resume distinguishes pre-weighting checkpoints (`InContext`
+        # without `token_weights`), weighted c6edd-era checkpoints (`InContext` carrying `token_weights`
+        # without `ADAPTATION_WEIGHTED`), ambiguous markerless undrawn checkpoints (refused), and new
+        # explicit-marker checkpoints.
+    _check_adaptation_checkpoint_provenance(tmp_path, seq_len, adaptation, weighing)
+
+
+def _check_adaptation_checkpoint_provenance(tmp_path, seq_len: int, adaptation, weighing) -> None:
+    """Row 18771: real on-disk Orbax checkpoint provenance checks for `ChunkAdaptation` +
+    `ProbabilityWeights` across pre-weighting, c6edd-era markerless weighted, ambiguous undrawn, and
+    explicit-marker checkpoints."""
+    import json
+    import shutil
+
+    from dew.objectives.lm.objective import ADAPTATION_WEIGHTED
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec().build(jax.devices()[:1])
+    obj = LMObjective(MODEL, seq_len, adaptation=adaptation, token_weights=weighing, ema_decay=None)
+    unweighted_obj = LMObjective(MODEL, seq_len, adaptation=adaptation, ema_decay=None)
+    f32_vars = drawn_variables(3, scale=0.35)
+    f32_tokens = jnp.asarray(np.random.default_rng(7).integers(0, VOCAB, (2, seq_len + 1), dtype=np.int32))
+    weighted_logits = obj.policy(f32_vars).model.apply(f32_vars, f32_tokens[:, :-1])
+    unweighted_logits = unweighted_obj.policy(f32_vars).model.apply(f32_vars, f32_tokens[:, :-1])
+    assert not np.array_equal(np.asarray(weighted_logits), np.asarray(unweighted_logits))
+    sample = {TEXT_KEY: np.asarray(f32_tokens, np.int32)}
+
+    base_dir = tmp_path / "era3"
+    trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(base_dir)))
+    trainer.fit(sample, steps=1, log_every=100, checkpoint_every=1)
+    assert trainer.checkpoints is not None
+    trainer.checkpoints.wait()
+
+    meta = json.loads((base_dir / "1" / "_CHECKPOINT_METADATA").read_text())
+    assert meta["custom_metadata"]["training"][ADAPTATION_WEIGHTED] is True
+    assert meta["custom_metadata"]["artifact"]["adaptation"]["token_weights"] is not None
+
+    # 1. Real c6edd-era markerless weighted checkpoint: `training` lacks `ADAPTATION_WEIGHTED`, while
+    # `artifact["adaptation"]` carries `token_weights` -> resumes WITH weighted inner adaptation intact.
+    c6edd_dir = tmp_path / "c6edd_weighted"
+    shutil.copytree(base_dir, c6edd_dir)
+    c6edd_meta = json.loads((c6edd_dir / "1" / "_CHECKPOINT_METADATA").read_text())
+    c6edd_meta["custom_metadata"]["training"].pop(ADAPTATION_WEIGHTED)
+    (c6edd_dir / "1" / "_CHECKPOINT_METADATA").write_text(json.dumps(c6edd_meta))
+    c6edd_trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(c6edd_dir)))
+    c6edd_trainer.place()
+    assert isinstance(c6edd_trainer.objective, LMObjective)
+    assert c6edd_trainer.objective.training_record()[ADAPTATION_WEIGHTED] is True
+    c6edd_logits = c6edd_trainer.objective.policy(f32_vars).model.apply(f32_vars, f32_tokens[:, :-1])
+    np.testing.assert_array_equal(np.asarray(c6edd_logits), np.asarray(weighted_logits))
+
+    # 2. Real pre-weighting checkpoint: `training` lacks `ADAPTATION_WEIGHTED` AND `artifact["adaptation"]`
+    # lacks `token_weights` -> resumes with legacy unweighted inner adaptation preserved across re-saves.
+    legacy_dir = tmp_path / "pre_weighting"
+    shutil.copytree(base_dir, legacy_dir)
+    legacy_meta = json.loads((legacy_dir / "1" / "_CHECKPOINT_METADATA").read_text())
+    legacy_meta["custom_metadata"]["training"].pop(ADAPTATION_WEIGHTED)
+    legacy_meta["custom_metadata"]["artifact"]["adaptation"].pop("token_weights", None)
+    (legacy_dir / "1" / "_CHECKPOINT_METADATA").write_text(json.dumps(legacy_meta))
+    legacy_trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(legacy_dir)))
+    legacy_trainer.fit(sample, steps=2, log_every=100, checkpoint_every=1, resume="latest")
+    assert legacy_trainer.checkpoints is not None
+    legacy_trainer.checkpoints.wait()
+    assert isinstance(legacy_trainer.objective, LMObjective)
+    assert legacy_trainer.objective.training_record()[ADAPTATION_WEIGHTED] is False
+    legacy_logits = legacy_trainer.objective.policy(f32_vars).model.apply(f32_vars, f32_tokens[:, :-1])
+    np.testing.assert_array_equal(np.asarray(legacy_logits), np.asarray(unweighted_logits))
+    step2_meta = json.loads((legacy_dir / "2" / "_CHECKPOINT_METADATA").read_text())
+    assert step2_meta["custom_metadata"]["training"][ADAPTATION_WEIGHTED] is False
+    assert step2_meta["custom_metadata"]["artifact"]["adaptation"].get("token_weights") is None
+
+    # 3. Ambiguous markerless undrawn checkpoint (no `InContext` artifact AND no `ADAPTATION_WEIGHTED`) ->
+    # refused cleanly rather than silently guessing, while an explicit-marker undrawn checkpoint resumes.
+    ambig_dir = tmp_path / "ambiguous_undrawn"
+    shutil.copytree(base_dir, ambig_dir)
+    ambig_meta = json.loads((ambig_dir / "1" / "_CHECKPOINT_METADATA").read_text())
+    ambig_meta["custom_metadata"]["training"].pop(ADAPTATION_WEIGHTED)
+    ambig_meta["custom_metadata"]["artifact"] = None
+    (ambig_dir / "1" / "_CHECKPOINT_METADATA").write_text(json.dumps(ambig_meta))
+    ambig_trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh, checkpoints=Checkpoints(str(ambig_dir)))
+    with pytest.raises(ValueError):
+        ambig_trainer.place()
+
+    marked_undrawn_dir = tmp_path / "marked_undrawn"
+    shutil.copytree(base_dir, marked_undrawn_dir)
+    marked_meta = json.loads((marked_undrawn_dir / "1" / "_CHECKPOINT_METADATA").read_text())
+    marked_meta["custom_metadata"]["artifact"] = None
+    (marked_undrawn_dir / "1" / "_CHECKPOINT_METADATA").write_text(json.dumps(marked_meta))
+    marked_trainer = Trainer(obj, optax.sgd(1e-3), mesh=mesh,
+                             checkpoints=Checkpoints(str(marked_undrawn_dir)))
+    marked_trainer.place()
+    assert marked_trainer.objective.training_record()[ADAPTATION_WEIGHTED] is True
 
 
 def _qwix(pattern: str, calibration: str = "absmax", bwd_qtype: str | None = None, **options

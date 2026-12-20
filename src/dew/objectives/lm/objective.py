@@ -28,12 +28,13 @@ prompt once per event.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
@@ -249,6 +250,50 @@ def _streamed_depths(model: nn.Module) -> bool:
     """Say whether the prediction depths carry their own residual streams (`DecoderTraining`)."""
     return isinstance(model, DecoderTraining) and model.mtp_hyper_connections is not None
 
+
+ADAPTATION_WEIGHTED = "adaptation_token_weights"
+"""Training-record key versioning probability-weighted inner `ChunkAdaptation` steps (row 18771): explicitly
+recorded as a boolean on new checkpoints; for markerless pre-version checkpoints, resolved from the saved
+`artifact["adaptation"]` (`InContext.token_weights`) provenance or refused when ambiguous."""
+
+
+def _needs_adaptation_entry(entry: JSON) -> bool:
+    return (isinstance(entry, dict) and entry.get("token_weights") is not None
+            and ADAPTATION_WEIGHTED not in entry)
+
+
+def needs_adaptation_provenance(training: JSON) -> bool:
+    """Whether a saved `training` record has `token_weights` without `ADAPTATION_WEIGHTED`."""
+    return isinstance(training, dict) and (
+        _needs_adaptation_entry(training) or _needs_adaptation_entry(training.get("student"))
+    )
+
+
+def with_adaptation_provenance(training: JSON, artifact: JSON) -> JSON:
+    """Populate missing `ADAPTATION_WEIGHTED` on a markerless saved `training` record from its saved
+    `artifact["adaptation"]` (`InContext.token_weights`) provenance when present; leave absent (so exact
+    resume refuses ambiguously markerless undrawn checkpoints) when `artifact` carries no `InContext`
+    (row 18771)."""
+    if not needs_adaptation_provenance(training):
+        return training
+    if not (isinstance(artifact, dict) and "unrecorded" not in artifact
+            and isinstance(artifact.get("adaptation"), dict)):
+        return training
+    from dew.registry import from_record
+
+    from .adaptation import InContext
+
+    in_context = from_record(InContext, artifact["adaptation"])
+    weighted = in_context.token_weights is not None
+    assert isinstance(training, dict)
+    out: dict[str, JSON] = dict(training)
+    if _needs_adaptation_entry(out):
+        out[ADAPTATION_WEIGHTED] = weighted
+    if _needs_adaptation_entry(out.get("student")):
+        student = out["student"]
+        assert isinstance(student, dict)
+        out["student"] = {**student, ADAPTATION_WEIGHTED: weighted}
+    return out
 
 RECORDED_SINCE: Mapping[str, JSON] = MappingProxyType({"token_weights": None})
 """The settings a token scorer's training record states (`Objective.training_record`) that a record written
@@ -689,6 +734,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
     """How the model's continuum level steps in context by the loss it scores (`LMObjective`);
     None reads the level as it is trained."""
 
+    _adaptation_weighted: bool = True
+    """Whether inner `ChunkAdaptation` steps read `self.token_weights` (False only when resuming a legacy
+    checkpoint saved without `ADAPTATION_WEIGHTED`, row 18771)."""
+
     refinement: RefinementLoss | None = None
     """The residual-read loop's refinement term beside the prediction (`dew.objectives.refinement`); None
     trains none."""
@@ -995,9 +1044,13 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             return sampling
         return dataclasses.replace(sampling, eos_token_ids=self.eos_token_ids)
 
+    @property
+    def _inner_token_weights(self) -> ProbabilityWeights | None:
+        return self.token_weights if self._adaptation_weighted else None
+
     def _in_context(self) -> InContext | None:
         return (None if self.adaptation is None
-                else InContext(self.adaptation, self.pad_id, self.token_weights))
+                else InContext(self.adaptation, self.pad_id, self._inner_token_weights))
 
     def policy(self, params: Variables, sampling: Sampling = _DEFAULT_SAMPLING, progress: Progress = END
                ) -> TextGeneration:
@@ -1268,7 +1321,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         hidden, adapted = stacked_scores(self.model, params, inputs, targets, weights,
                                          _inputs(prepared).token_fields, adaptation,
                                          predict=predict, logits=logits, train=train, rngs=rngs,
-                                         probability=self.token_weights)
+                                         probability=self._inner_token_weights)
         losses = adapted.losses
         correct = None if adapted.predicted is None else (adapted.predicted == targets).astype(losses.dtype)
         return Scores(losses, weights.astype(losses.dtype), adapted.log_z, correct, hidden, (), None, [],
@@ -1314,7 +1367,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             # The level steps window by window over these targets, weighted as the loss weighs them.
             adapted = adapted_scores(self.model, params, hidden, targets, weights,
                                      _inputs(prepared).token_fields, self.adaptation,
-                                     predict=predict, logits=logits, probability=self.token_weights)
+                                     predict=predict, logits=logits, probability=self._inner_token_weights)
             return (None, (adapted.losses, adapted.predicted, adapted.log_z), adapted.logits, adapted.moved,
                     None)
         if logits:
@@ -1673,6 +1726,39 @@ class LMObjective(TokenScorer):
     untraced: ClassVar[Mapping[str, str]] = {
         "phase": "the parameters its draw freezes (`_phase_filter`), a function of its indexer, its model "
                  "and the settings the key holds"}
+
+    def training_record(self) -> dict[str, JSON]:
+        record = super().training_record()
+        if self.adaptation is not None and self.token_weights is not None:
+            record[ADAPTATION_WEIGHTED] = self._adaptation_weighted
+        return record
+
+    def resumed(self, training: JSON) -> Self:
+        """Apply explicit `ADAPTATION_WEIGHTED` checkpoint provenance (either written directly or inferred
+        from saved `InContext` artifact provenance via `with_adaptation_provenance`); never silently flip
+        markerless checkpoints whose provenance is absent (row 18771)."""
+        if self.adaptation is None or self.token_weights is None:
+            return self
+        if not isinstance(training, dict):
+            return self
+        weighted = training.get(ADAPTATION_WEIGHTED)
+        if not isinstance(weighted, bool):
+            return self
+        if weighted == self._adaptation_weighted:
+            return self
+        variant = copy.copy(self)
+        variant._adaptation_weighted = weighted
+        return variant
+
+    def resumed_training(self, training: JSON) -> JSON:
+        """Canonical resume binding for inner `ChunkAdaptation` + `ProbabilityWeights` (row 18771)."""
+        if type(self).resumed is not LMObjective.resumed:
+            return super().resumed_training(training)
+        if self.adaptation is None or self.token_weights is None:
+            return {}
+        if isinstance(training, dict) and isinstance(training.get(ADAPTATION_WEIGHTED), bool):
+            return {ADAPTATION_WEIGHTED: training[ADAPTATION_WEIGHTED]}
+        return {}
 
     def __init__(
         self,
@@ -2158,10 +2244,22 @@ class LMObjective(TokenScorer):
         if row_weights is not None:
             real = real & (row_weights[:, None] > 0)
         field = query if term.separate_query(self.model) else None
+        cand_losses = losses
+        cand_weights = None
+        if losses is not None and self.token_weights is not None:
+            prob = self.token_weights
+            width = at_least_fp32(losses[0].dtype)
+            if prob.normalized:
+                cand_weights = tuple(
+                    jax.lax.stop_gradient(weights.astype(width) * prob.held(loss.astype(width)))
+                    for loss in losses)
+            else:
+                cand_losses = tuple(loss.astype(width) * prob.held(loss.astype(width)) for loss in losses)
         sums = refinement_sums(field, walks(walked), step, rows=rows, documents=documents,
                                segments=segments, real=real,
                                query_times=query_times, term=term, model=self.model,
-                               best=term.best(losses, mass_weights, owned, masses))
+                               best=term.best(cand_losses, mass_weights, owned, masses,
+                                              pass_weights=cand_weights))
         terms = terms_of(sums)
         # Each token's share of its document's term, at its effective target mass (`_Scored.units`).
         shared = jnp.where(owned >= 0, jnp.take(terms, jnp.maximum(owned, 0)), 0)

@@ -307,6 +307,60 @@ def test_an_exchange_whose_capacity_keeps_no_slot_returns_each_tokens_initial_te
     assert untouched and not any(untouched), "no slot reads the tokens or the experts"
     if started:
         np.testing.assert_array_equal(np.asarray(d_start), np.ones((8, 1, 8)))
+    else:
+        # Row 17826: Explicit sequence-split capacity_positions and ExpertMLP(capacity_factor=...) compute
+        # exact per-sequence queue positions via shard prefixes without gathering full index tensors.
+        from dew.nn.moe import capacity_positions
+
+        with jax.enable_x64(new_val=True):
+            seq_rng = np.random.default_rng(17826)
+            seq_x = jnp.asarray(seq_rng.normal(size=(2, 16, 8)), jnp.float64)
+            seq_w = jnp.asarray(seq_rng.uniform(0.2, 0.8, size=(2, 16, 2)), jnp.float64)
+            seq_ids = jnp.asarray(seq_rng.integers(0, 8, size=(2, 16, 2)), jnp.int32)
+            ref_pos, ref_cap = capacity_positions(seq_ids, 8, 1.0)
+            seq_layer = ExpertMLP(8, 12, 8, dispatch="global", capacity_factor=1.0, dtype=jnp.float64)
+            seq_params = jax.tree.map(
+                lambda a: a.astype(jnp.float64),
+                nn.unbox(seq_layer.init(jax.random.key(17826), seq_x, seq_w, seq_ids)))
+            _, (ref_dp, ref_dx) = jax.value_and_grad(
+                lambda p, t: jnp.sum(seq_layer.apply(p, t, seq_w, seq_ids)), argnums=(0, 1))(
+                seq_params, seq_x)
+            ref_y = seq_layer.apply(seq_params, seq_x, seq_w, seq_ids)
+            cases = (
+                (MeshSpec(sequence=2, expert=2, explicit=("sequence", "expert")), P(None, "sequence", None),
+                 P("expert", None, None), ("global", "exchange")),
+                (MeshSpec(fsdp=2, sequence=2, explicit=("fsdp", "sequence")), P("fsdp", "sequence", None),
+                 P(), ("global",)),
+            )
+            for spec_cfg, row_spec, bank_spec, dispatches in cases:
+                smesh = spec_cfg.build(jax.devices()[:4])
+                row_sh = jax.sharding.NamedSharding(smesh, row_spec)
+                bank_sh = jax.sharding.NamedSharding(smesh, bank_spec)
+                sh_ids = jax.device_put(seq_ids, row_sh)
+                # Meshless Explicit call outside set_mesh must also preserve sharding and match unsharded.
+                got_pos, got_cap = jax.jit(lambda ids: capacity_positions(ids, 8, 1.0))(sh_ids)
+                assert got_cap == ref_cap and got_pos.sharding.spec == row_spec, (got_cap, got_pos.sharding)
+                np.testing.assert_array_equal(np.asarray(got_pos), np.asarray(ref_pos))
+                sh_x = jax.device_put(seq_x, row_sh)
+                sh_w = jax.device_put(seq_w, row_sh)
+                sh_p = jax.device_put(seq_params, bank_sh)
+                for disp in dispatches:
+                    sh_layer = seq_layer.clone(dispatch=disp)
+                    with jax.set_mesh(smesh):
+                        out_sh = jax.jit(
+                            lambda p, t, layer=sh_layer, w=sh_w, ids=sh_ids: layer.apply(p, t, w, ids))(
+                            sh_p, sh_x)
+                        _, (dp_sh, dx_sh) = jax.jit(jax.value_and_grad(
+                            lambda p, t, layer=sh_layer, w=sh_w, ids=sh_ids: jnp.sum(
+                                layer.apply(p, t, w, ids)),
+                            argnums=(0, 1)))(sh_p, sh_x)
+                    assert_computes_the_oracle(np.asarray(out_sh), np.asarray(ref_y),
+                                               f"{spec_cfg} {disp} out", roundings=64)
+                    assert_computes_the_oracle(np.asarray(dx_sh), np.asarray(ref_dx),
+                                               f"{spec_cfg} {disp} dx", roundings=64)
+                    for got_g, want_g in zip(jax.tree.leaves(dp_sh), jax.tree.leaves(ref_dp), strict=True):
+                        assert_computes_the_oracle(np.asarray(got_g), np.asarray(want_g),
+                                                   f"{spec_cfg} {disp} dp", roundings=64)
 
 
 @pytest.mark.mesh(devices=4)
@@ -416,6 +470,61 @@ def test_a_combined_exchange_sends_a_token_once_a_shard_and_sums_its_slots_there
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=name)
 
 
+def _check_wired_capacity(dispatched, *, mesh, placed, given, banks, x, landed, recipe, capacity):
+    """Verify wired forward parity, unwired token+bank and bank-only gradients, and MXFP8 single-encode."""
+    import functools
+
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn import derivative_kinds, programs as dew_programs
+    from dew.nn.kernels.lowered import read_operations, typed
+
+    def moved(operation):
+        return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
+
+    def row_quantizations(fn, *args) -> int:
+        jaxpr = jax.make_jaxpr(fn)(*args).jaxpr
+        return sum(
+            1 for eqn in dew_programs.equations(jaxpr)
+            if isinstance(eqn.params.get("kind"), derivative_kinds.Quantized)
+            and eqn.params["kind"].format == "mxfp8" and not eqn.params["kind"].transposed
+        )
+
+    found, quant_counts = {}, {}
+    arms = (("wired", recipe, x), ("as they are", None, x), ("landed", None, landed))
+    for name, wire, values in arms:
+        mapped = jax.jit(jax.shard_map(functools.partial(dispatched, wire=wire, capacity=capacity),
+                                       mesh=mesh, in_specs=P("expert"), out_specs=P("expert"),
+                                       check_vma=False))
+        operands = (jax.device_put(values, placed), jax.device_put(banks, placed))
+
+        def call(rows, banks, mapped=mapped):
+            return mapped(rows, given[0], banks, given[1])
+
+        out, pulled = jax.vjp(call, *operands)
+        bank_grad = jax.jit(jax.grad(
+            lambda b, call=call, r=operands[0]: jnp.sum(call(r, b).astype(jnp.float32))))
+        found[name] = (call(*operands), out, *pulled(given[2]), bank_grad(operands[1]))
+        if capacity is None and recipe == "mxfp8" and name in ("wired", "as they are"):
+            quant_counts[name] = row_quantizations(call, *operands)
+        if wire is not None:
+            assert "ui8" in read_operations(jax.jit(call).lower(*operands), moved), (name, capacity)
+            gradient = jax.jit(jax.grad(
+                lambda *ops, call=call: jnp.sum(call(*ops).astype(jnp.float32)), argnums=(0, 1)))
+            assert "ui8" not in read_operations(gradient.lower(*operands), moved), (name, capacity)
+            assert "ui8" not in read_operations(bank_grad.lower(operands[1]), moved), (name, capacity)
+    if capacity is None and recipe == "mxfp8":
+        assert quant_counts["wired"] == quant_counts["as they are"] == 1, quant_counts
+    for name in ("as they are", "landed"):
+        np.testing.assert_array_equal(np.asarray(found["wired"][0], np.float32),
+                                      np.asarray(found[name][0], np.float32),
+                                      err_msg=f"{name} capacity={capacity}")
+    for index, name in enumerate(("output", "tokens", "experts", "bank_only_grad"), 1):
+        np.testing.assert_array_equal(np.asarray(found["wired"][index], np.float32),
+                                      np.asarray(found["as they are"][index], np.float32),
+                                      err_msg=f"{name} capacity={capacity}")
+
+
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("exchange", ["rows", "combined"])
 @pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
@@ -430,12 +539,9 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
     edge of a landed row's quantization again: a 1 x 128 tile whose largest code rounds to 224, quantized
     again at half its scale and its codes doubled, and a 32-wide block whose largest saturates at 448, its
     scale the same."""
-    import functools
-
     from jax.sharding import PartitionSpec as P
 
     from dew.nn.kernels import formats, generation, projections
-    from dew.nn.kernels.lowered import read_operations, typed
     from dew.nn.moe import _exchange_combined, _exchange_shard
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
 
@@ -475,60 +581,23 @@ def test_a_wired_exchange_keeps_its_recipes_output_and_every_gradient_unwired(re
 
     project = _RecipeProject()
 
-    def dispatched(x, indices, banks, weights, *, wire):
-        common = {"num_experts": 8, "shards": 4, "output_dtype": x.dtype, "capacity": None, "wire": wire}
+    def dispatched(x, indices, banks, weights, *, wire, capacity):
+        common = {"num_experts": 8, "shards": 4, "output_dtype": x.dtype, "capacity": capacity, "wire": wire}
         if exchange == "rows":
             return _exchange_shard(project, x, indices, banks, weights.astype(x.dtype), **common)[0]
         return _exchange_combined(project, x, indices, banks, weights, **common)[0]
-
-    def moved(operation):
-        # Each array's element type a CPU's exchange moves (`expert_exchange._blocked`'s all-to-all).
-        return typed(operation.operands)[0][1] if operation.name == "stablehlo.all_to_all" else None
-
-    def row_quantizations(fn, *args) -> int:
-        from dew.nn import derivative_kinds, programs as dew_programs
-
-        jaxpr = jax.make_jaxpr(fn)(*args).jaxpr
-        return sum(
-            1 for eqn in dew_programs.equations(jaxpr)
-            if isinstance(eqn.params.get("kind"), derivative_kinds.Quantized)
-            and eqn.params["kind"].format == "mxfp8" and not eqn.params["kind"].transposed
-        )
 
     placed = jax.sharding.NamedSharding(mesh, P("expert"))
     given = [jax.device_put(value, placed) for value in (indices, weights, cotangent)]
     numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
                         low_precision=LowPrecision(recipe=recipe, roles=("experts",)))
-    found = {}
-    quant_counts = {}
     with generation.run_precision(numerics):
-        for name, wire, values in (("wired", recipe, x), ("as they are", None, x), ("landed", None, landed)):
-            mapped = jax.jit(jax.shard_map(functools.partial(dispatched, wire=wire), mesh=mesh,
-                                           in_specs=P("expert"), out_specs=P("expert"), check_vma=False))
-            operands = (jax.device_put(values, placed), jax.device_put(banks, placed))
-
-            def call(rows, banks, mapped=mapped):
-                return mapped(rows, given[0], banks, given[1])
-
-            out, pulled = jax.vjp(call, *operands)
-            found[name] = (call(*operands), out, *pulled(given[2]))
-            if recipe == "mxfp8" and name in ("wired", "as they are"):
-                quant_counts[name] = row_quantizations(call, *operands)
-            if wire is not None:
-                assert "ui8" in read_operations(jax.jit(call).lower(*operands), moved), name
-                gradient = jax.jit(jax.grad(lambda *operands: jnp.sum(call(*operands).astype(jnp.float32)),
-                                            argnums=(0, 1)))
-                assert "ui8" not in read_operations(gradient.lower(*operands), moved), name
-    if recipe == "mxfp8":
-        # Wired MXFP8 encodes once on send and carries typed codes/scales straight into the first product
-        # without decoding and re-quantizing on landing (row 17855).
-        assert quant_counts["wired"] == quant_counts["as they are"] == 1, quant_counts
-    for name in ("as they are", "landed"):
-        np.testing.assert_array_equal(np.asarray(found["wired"][0], np.float32),
-                                      np.asarray(found[name][0], np.float32), err_msg=name)
-    for index, name in enumerate(("output", "tokens", "experts"), 1):
-        np.testing.assert_array_equal(np.asarray(found["wired"][index], np.float32),
-                                      np.asarray(found["as they are"][index], np.float32), err_msg=name)
+        # Both multi-round (`capacity=None`, `overflow_rounds`) and single-round (`capacity=2`,
+        # `most <= share`, `wired_round`) exchanges switch wired vs unwired at the full dispatch boundary,
+        # including when differentiating only the expert bank (`argnums=1`, row 17821).
+        for capacity in (None, 2):
+            _check_wired_capacity(dispatched, mesh=mesh, placed=placed, given=given, banks=banks,
+                                  x=x, landed=landed, recipe=recipe, capacity=capacity)
 
 
 def _hlo_exchange_programs(seen) -> list[tuple[str, set[str]]]:
@@ -1062,3 +1131,22 @@ def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():
     held = hlo_instructions(compiled).values()
     assert [each for each in held if each.target.startswith("xla.gpu.ext.cub_sort")]
     assert not [each for each in held if "sort" in {each.op, *each.fused}]
+
+    # Row 17826: Explicit sequence-sharded int16 routing sorts each shard with CUB radix sort and gathers only
+    # `[shards, rows, experts]` counts rather than full `[rows, length, top_k]` indices.
+    import math
+
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    mesh = MeshSpec(sequence=2, explicit=("sequence",)).build(compile_only_gpus("sm103", 2))
+    sharded = jax.ShapeDtypeStruct((1, 4096, 2), jnp.int16,
+                                   sharding=jax.sharding.NamedSharding(mesh, P(None, "sequence", None)))
+    with jax.set_mesh(mesh):
+        compiled_seq = jax.jit(lambda ids: capacity_positions(ids, 256, 1.0)[0]).lower(sharded).compile()
+    held_seq = hlo_instructions(compiled_seq).values()
+    assert [each for each in held_seq if each.target.startswith("xla.gpu.ext.cub_sort")]
+    assert not [each for each in held_seq if "sort" in {each.op, *each.fused}]
+    gathers = [each for each in held_seq if each.op == "all-gather"]
+    assert gathers and all(math.prod(each.dims) <= 2 * 256 for each in gathers), gathers

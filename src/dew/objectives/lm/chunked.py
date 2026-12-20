@@ -71,7 +71,6 @@ from dew.nn.precision import (
     exact_float32,
     float32_einsum,
     fp32_sum,
-    head_product,
     paired_sum,
     rounded_operand,
     rounds_to_bf16,
@@ -95,7 +94,15 @@ from dew.nn.protocols import (
     head_table,
     logits_width,
 )
-from dew.nn.sharding import manual_map, narrowly, spec_partitions
+from dew.nn.sharding import explicit_placement, manual_map, narrowly, spec_partitions
+from dew.objectives.lm.selected import (
+    coplace_leading,
+    drop_pull,
+    pack_axes,
+    selected_block_step,
+    selected_scoring,
+    wide_zeros_like,
+)
 
 
 def tile_columns(vocab_size: int, chunks: int, columns: int) -> int:
@@ -1764,24 +1771,6 @@ SUPPORT_BLOCK = 1 << 15
 """Kept ids one rematerialized step of `support_log_probs` scores, over all rows."""
 
 
-def _selected_scoring(head: OutputTable, hidden, temperature: float):
-    """`head`'s scoring of its rows a token selects, the one policy the support losses score by
-    (`support_log_probs`, `support_sums`), as the whole head scores every row: `hidden`'s states as the head
-    reads them (`OutputTable.states`), its table vocabulary-major, and a scorer of states against the rows
-    `chosen` by `subscripts`, the head's own product (`head_product`, at its precision and compute), each
-    logit scaled and biased by its row's terms (`OutputTable.scale`, `bias`), then capped and tempered
-    (`capped_logits`)."""
-    held = jnp.asarray(head.scored_matrix())
-    table = held if head.vocab_major else held.T
-
-    def scored(subscripts: str, states: jax.Array, chosen: jax.Array) -> jax.Array:
-        logits = head_product(subscripts, states, table[chosen], head.precision, compute=head.compute)
-        scale, bias = (None if terms is None else terms[chosen] for terms in (head.scale, head.bias))
-        return capped_logits(scaled_logits(logits, scale, bias), head.softcap, temperature)
-
-    return head.states(hidden), table, scored
-
-
 def support_log_probs(hidden, head: OutputTable, targets, support_ids, support_columns, *,
                       temperature: float = 1.0):
     """Each target's log-probability renormalized over its recorded sampling support.
@@ -1802,25 +1791,79 @@ def support_log_probs(hidden, head: OutputTable, targets, support_ids, support_c
     outside its support, and whether each target had one; a target with none
     scores 0.0 here.
     """
-    hidden, _, scored = _selected_scoring(head, hidden, temperature)
     kept = support_ids.shape[1]
     block = max(1, min(kept, SUPPORT_BLOCK // targets.shape[0]))
     blocks = -(-kept // block)
     pad = blocks * block - kept
+    padded_entries = targets.shape[0] * blocks * block
+    hidden, table, scale, bias, wide, (drop_v, drop_e), gathered = selected_scoring(
+        head, hidden,
+        state_positions=padded_entries, chosen_entries=padded_entries,
+        chosen_sample=support_ids, shared_lead=1)
+    ref_placed = explicit_placement(jax.typeof(hidden)) or explicit_placement(jax.typeof(support_ids))
+    if ref_placed is not None:
+        explicit = set(ref_placed.mesh.explicit_axes)
+        hidden, support_ids = coplace_leading(hidden, support_ids, explicit, lead=1)
+        hidden, support_columns = coplace_leading(hidden, support_columns, explicit, lead=1)
+        hidden, targets = coplace_leading(hidden, targets, explicit, lead=1)
     ids = jnp.pad(support_ids, ((0, 0), (0, pad)), constant_values=-1)
     columns = jnp.pad(support_columns, ((0, 0), (0, pad)), constant_values=-1)
 
-    @jax.checkpoint
-    def chunk(args):
-        chosen, owner = args
-        state = jnp.take_along_axis(hidden, jnp.maximum(owner, 0)[..., None], axis=1)
-        return scored('bcd,bcd->bc', state, jnp.maximum(chosen, 0))
+    def _run_primal(h_in, t_in, sc_in, bs_in, ids_in, cols_in):
+        t_w, sc_w, bs_w = gathered(t_in, sc_in, bs_in)
 
-    pieces = (
-        ids.reshape(-1, blocks, block).swapaxes(0, 1),
-        columns.reshape(-1, blocks, block).swapaxes(0, 1),
-    )
-    return _over_supports(jax.lax.map(chunk, pieces).swapaxes(0, 1).reshape(ids.shape), ids, columns, targets)
+        @jax.checkpoint
+        def chunk(args):
+            chosen, owner = args
+            state = jnp.take_along_axis(h_in, jnp.maximum(owner, 0)[..., None], axis=1)
+            return selected_block_step(
+                head, 'bcd,bcd->bc', temperature, wide, state, jnp.maximum(chosen, 0), t_w, sc_w, bs_w)
+
+        pieces = (ids_in.reshape(-1, blocks, block).swapaxes(0, 1),
+                  cols_in.reshape(-1, blocks, block).swapaxes(0, 1))
+        return jax.lax.map(chunk, pieces).swapaxes(0, 1).reshape(ids_in.shape)
+
+    needs_wide = any(x is not None and x.dtype != wide for x in (hidden, table, scale, bias))
+    if not needs_wide:
+        all_logits = _run_primal(hidden, table, scale, bias, ids, columns)
+        return _over_supports(all_logits, ids, columns, targets)
+
+    def _fwd(h_in, t_in, sc_in, bs_in, ids_in, cols_in):
+        return _run_primal(h_in, t_in, sc_in, bs_in, ids_in, cols_in), ()
+
+    def _bwd(_saved, operands, d_all_logits):
+        h_in, t_in, sc_in, bs_in, ids_in, cols_in = operands
+        t_w, sc_w, bs_w = gathered(t_in, sc_in, bs_in)
+        acc0 = (wide_zeros_like(h_in, wide), wide_zeros_like(t_w, wide),
+                None if sc_w is None else wide_zeros_like(sc_w, wide),
+                None if bs_w is None else wide_zeros_like(bs_w, wide))
+
+        def bwd_chunk(carry, piece):
+            ah, at, asc, abs_ = carry
+            chosen, owner, dl_b = piece
+            safe_own = jnp.maximum(owner, 0)
+            st_b = jnp.take_along_axis(h_in, safe_own[..., None], axis=1)
+            d_st_w, at, asc, abs_ = selected_block_step(
+                head, 'bcd,bcd->bc', temperature, wide, st_b, jnp.maximum(chosen, 0), t_w, sc_w, bs_w,
+                d_logits=dl_b, acc=(at, asc, abs_))
+            _, pull_h = jax.vjp(lambda x: jnp.take_along_axis(x, safe_own[..., None], axis=1), ah)
+            return (ah + pull_h(d_st_w)[0], at, asc, abs_), None
+
+        pieces = (ids_in.reshape(-1, blocks, block).swapaxes(0, 1),
+                  cols_in.reshape(-1, blocks, block).swapaxes(0, 1),
+                  d_all_logits.reshape(-1, blocks, block).swapaxes(0, 1))
+        (acc_h, acc_t, acc_sc, acc_bs), _ = jax.lax.scan(bwd_chunk, acc0, pieces)
+        d_t = drop_pull(acc_t, t_in, drop_v, drop_e).astype(t_in.dtype)
+        d_sc = (None if sc_in is None or acc_sc is None
+                else drop_pull(acc_sc, sc_in, drop_v).astype(sc_in.dtype))
+        d_bs = (None if bs_in is None or acc_bs is None
+                else drop_pull(acc_bs, bs_in, drop_v).astype(bs_in.dtype))
+        return (acc_h.astype(h_in.dtype), d_t, d_sc, d_bs,
+                zero_from_primal(ids_in), zero_from_primal(cols_in))
+
+    scored_blocks = contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(
+        linear_tangent(_fwd, _bwd, _run_primal, primal=_run_primal, kind=Protected()))
+    return _over_supports(scored_blocks(hidden, table, scale, bias, ids, columns), ids, columns, targets)
 
 
 def oprd_surrogate_loss(hidden, head: OutputTable, targets, support_ids, teacher_log_probs, ascent_weights, *,
@@ -1860,26 +1903,102 @@ def support_sums(hidden, head: OutputTable, support_ids, pieces, per_block, *, c
     scan
     on-policy reverse distillation (`oprd_surrogate_loss`) and score centering (`centered_score_loss`) sum
     their terms by."""
-    hidden, table, scored = _selected_scoring(head, hidden, temperature)
     rows, width, kept = support_ids.shape
     block = max(1, min(width, SUPPORT_BLOCK // max(1, rows * kept)))
     blocks = -(-width // block)
     pad = blocks * block - width
+    padded_positions = rows * blocks * block
+    hidden, table, scale, bias, wide, (drop_v, drop_e), gathered = selected_scoring(
+        head, hidden,
+        state_positions=padded_positions, chosen_entries=padded_positions * kept,
+        chosen_sample=support_ids, shared_lead=2)
+    ref_placed = explicit_placement(jax.typeof(hidden)) or explicit_placement(jax.typeof(support_ids))
+    if ref_placed is not None:
+        explicit = set(ref_placed.mesh.explicit_axes)
+        hidden, support_ids = coplace_leading(hidden, support_ids, explicit, lead=2)
+        pieces = tuple((coplace_leading(hidden, value, explicit, lead=2)[1], fill) for value, fill in pieces)
 
     def pieced(value, fill):
         padded = jnp.pad(value, [(0, 0), (0, pad)] + [(0, 0)] * (value.ndim - 2), constant_values=fill)
         return padded.reshape(rows, blocks, block, *value.shape[2:]).swapaxes(0, 1)
 
-    @jax.checkpoint
-    def chunk(carried, piece):
-        states, ids, *given = piece
-        sums = per_block(scored('btd,btkd->btk', states, jnp.maximum(ids, 0)), ids, *given)
-        return tuple(each + value.astype(each.dtype) for each, value in zip(carried, sums, strict=True)), None
+    def unpieced(stacked, orig):
+        flat = stacked.swapaxes(0, 1).reshape(rows, blocks * block, *orig.shape[2:])
+        return flat if pad == 0 else flat[:, :width]
 
-    # The sums carried at the logits' width, at least float32 (a float64 twin's in float64).
-    zero = jnp.zeros((), at_least_fp32(jnp.result_type(hidden, table)))
-    read = (pieced(hidden, 0), pieced(support_ids, -1), *(pieced(value, fill) for value, fill in pieces))
-    return jax.lax.scan(chunk, (zero,) * count, read)[0]
+    piece_vals = tuple(value for value, _ in pieces)
+    piece_fills = tuple(fill for _, fill in pieces)
+    diff_flags = tuple(jnp.issubdtype(jnp.result_type(v), jnp.inexact) for v in piece_vals)
+
+    def _run_primal(h_in, t_in, sc_in, bs_in, ids_in, *p_in):
+        t_w, sc_w, bs_w = gathered(t_in, sc_in, bs_in)
+        zero = jnp.zeros((), wide)
+
+        @jax.checkpoint
+        def chunk(carried, piece):
+            states, ids, *given = piece
+            logits = selected_block_step(
+                head, 'btd,btkd->btk', temperature, wide, states, jnp.maximum(ids, 0), t_w, sc_w, bs_w)
+            sums = per_block(logits, ids, *given)
+            return tuple(each + value.astype(each.dtype)
+                         for each, value in zip(carried, sums, strict=True)), None
+
+        read = (pieced(h_in, 0), pieced(ids_in, -1),
+                *(pieced(v, f) for v, f in zip(p_in, piece_fills, strict=True)))
+        return jax.lax.scan(chunk, (zero,) * count, read)[0]
+
+    needs_wide = any(x is not None and x.dtype != wide for x in (hidden, table, scale, bias))
+    if not needs_wide:
+        return _run_primal(hidden, table, scale, bias, support_ids, *piece_vals)
+
+    def _fwd(*operands):
+        return _run_primal(*operands), ()
+
+    def _bwd(_saved, operands, d_sums):
+        h_in, t_in, sc_in, bs_in, ids_in, *p_in = operands
+        t_w, sc_w, bs_w = gathered(t_in, sc_in, bs_in)
+        acc0 = (wide_zeros_like(t_w, wide),
+                None if sc_w is None else wide_zeros_like(sc_w, wide),
+                None if bs_w is None else wide_zeros_like(bs_w, wide))
+
+        def bwd_chunk(carry, piece):
+            at, asc, abs_ = carry
+            states_b, ids_b, *given_b = piece
+            safe_ids = jnp.maximum(ids_b, 0)
+            z_b = selected_block_step(
+                head, 'btd,btkd->btk', temperature, wide, states_b, safe_ids, t_w, sc_w, bs_w)
+            diff_g = tuple(v for v, diff in zip(given_b, diff_flags, strict=True) if diff)
+
+            def block_out(z, *dg):
+                it = iter(dg)
+                full_g = tuple(next(it) if diff else orig
+                               for orig, diff in zip(given_b, diff_flags, strict=True))
+                sums = per_block(z, ids_b, *full_g)
+                return tuple(value.astype(d.dtype) for value, d in zip(sums, d_sums, strict=True))
+
+            _, pull_block = jax.vjp(block_out, z_b, *diff_g)
+            d_z_b, *d_diff_b = pull_block(d_sums)
+            d_st_w, at, asc, abs_ = selected_block_step(
+                head, 'btd,btkd->btk', temperature, wide, states_b, safe_ids, t_w, sc_w, bs_w,
+                d_logits=d_z_b, acc=(at, asc, abs_))
+            return (at, asc, abs_), (d_st_w.astype(h_in.dtype), *d_diff_b)
+
+        read = (pieced(h_in, 0), pieced(ids_in, -1),
+                *(pieced(v, f) for v, f in zip(p_in, piece_fills, strict=True)))
+        (acc_t, acc_sc, acc_bs), (d_h_blocks, *d_diff_blocks) = jax.lax.scan(bwd_chunk, acc0, read)
+        d_t = drop_pull(acc_t, t_in, drop_v, drop_e).astype(t_in.dtype)
+        d_sc = (None if sc_in is None or acc_sc is None
+                else drop_pull(acc_sc, sc_in, drop_v).astype(sc_in.dtype))
+        d_bs = (None if bs_in is None or acc_bs is None
+                else drop_pull(acc_bs, bs_in, drop_v).astype(bs_in.dtype))
+        diff_it = iter(d_diff_blocks)
+        d_pieces = tuple(unpieced(next(diff_it), orig) if diff else zero_from_primal(orig)
+                         for orig, diff in zip(p_in, diff_flags, strict=True))
+        return (unpieced(d_h_blocks, h_in), d_t, d_sc, d_bs, zero_from_primal(ids_in), *d_pieces)
+
+    summed = contracted("test_the_lm_heads_hold_every_order_of_their_gradient")(
+        linear_tangent(_fwd, _bwd, _run_primal, primal=_run_primal, kind=Protected()))
+    return summed(hidden, table, scale, bias, support_ids, *piece_vals)
 
 
 def centered_score_loss(hidden, head: OutputTable, targets, head_ids, head_log_probs, log_probs,
@@ -1990,10 +2109,8 @@ def logits_support_log_probs(logits, targets, support_ids, support_columns, *, t
 
 
 def _over_supports(logits, ids, columns, targets):
-    """Each target's `[B, C]` support entries' logits, renormalized within its
-    support as `support_log_probs` returns them; -1 columns are padding."""
+    """Each target's `[B, C]` support entries' logits, renormalized within its support; -1 columns pad."""
     width = targets.shape[1]
-    labels = jnp.take_along_axis(targets, jnp.maximum(columns, 0), axis=1)
 
     def row(logits, ids, columns, labels):
         real = columns >= 0
@@ -2001,9 +2118,25 @@ def _over_supports(logits, ids, columns, targets):
         _, _, present = segment_partition(logits, segment, width)
         match = real & (ids == labels)
         inside = jax.ops.segment_max(match.astype(jnp.int32), segment, num_segments=width + 1)[:width] > 0
-        # As the sampler's own likelihood takes it, in value and derivative (row 16005).
         likelihood = supported_likelihoods(logits, segment, match, width)
-        filtered = jnp.where(present, jnp.where(inside, likelihood, -jnp.inf), 0.0)
-        return filtered, present
+        return jnp.where(present, jnp.where(inside, likelihood, -jnp.inf), 0.0), present
 
-    return jax.vmap(row)(logits, ids, columns, labels)
+    def run_rows(lg, id_, col, tg):
+        return jax.vmap(row)(lg, id_, col, jnp.take_along_axis(tg, jnp.maximum(col, 0), axis=1))
+
+    placed = explicit_placement(jax.typeof(logits))
+    if placed is not None:
+        explicit = set(placed.mesh.explicit_axes)
+        logits, ids = coplace_leading(logits, ids, explicit, lead=1)
+        logits, columns = coplace_leading(logits, columns, explicit, lead=1)
+        logits, targets = coplace_leading(logits, targets, explicit, lead=1)
+        placed = explicit_placement(jax.typeof(logits))
+        assert placed is not None
+        row_axes = tuple(a for a in mesh_axes(spec_partitions(placed.spec, 2)[0]) if a in explicit)
+        if row_axes:
+            spec = P(pack_axes(row_axes), None)
+            return jax.shard_map(
+                run_rows, mesh=placed.mesh, axis_names=frozenset(row_axes),
+                in_specs=(spec,) * 4, out_specs=(spec, spec), check_vma=False,
+            )(logits, ids, columns, targets)
+    return run_rows(logits, ids, columns, targets)

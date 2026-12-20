@@ -79,8 +79,8 @@ from .expert_exchange import (
     exchange_share,
     exchange_updates,
     overflow_rounds,
+    round_exchange,
     wired_round,
-    wired_rows,
 )
 from .expert_routes import (
     _combined_routes,
@@ -90,6 +90,7 @@ from .expert_routes import (
     _routes,
     _slot_sums,
     _sums_after,
+    capacity_positions,
     expert_order,
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
@@ -1345,35 +1346,6 @@ class ExpertLinear(nn.Module):
                             else amax_history(self, 'amax_history', (self.in_features, self.features)))
 
 
-def capacity_positions(indices: jax.Array, num_experts: int,
-                       capacity_factor: float) -> tuple[jax.Array, int]:
-    """Each routed slot's place in its expert's queue, and how many places a
-    queue keeps.
-
-    `indices` is `[..., length, top_k]`, each leading row one sequence. A
-    sequence queues its slots at each expert in token order (a token's choices
-    are distinct experts). A queue keeps MaxText's `expert_capacity_per_batch`
-    (`layers/moe.py` `generate_masks`): `max(ceil(length * top_k / num_experts)
-    * capacity_factor, capacity_factor)`, truncated. Counting within a sequence
-    makes the dropped slots a property of the batch and not of its placement.
-    """
-    *_, length, top_k = indices.shape
-    capacity = int(max(math.ceil(length * top_k / num_experts) * capacity_factor,
-                       capacity_factor))
-    flat = indices.reshape(-1, length * top_k)
-    order = expert_order(flat, num_experts, axis=-1, stable=True)
-    queued = jnp.take_along_axis(flat, order, axis=-1)
-    counts = jax.vmap(functools.partial(jnp.bincount, length=num_experts))(flat)
-    starts = jnp.cumsum(counts, axis=-1) - counts
-    places = jnp.arange(length * top_k) - jnp.take_along_axis(starts, queued, axis=-1)
-    rows = jnp.arange(flat.shape[0])[:, None]
-    # Each sequence's places where its slots lie, as an Explicit placement of its rows lays them.
-    placed = explicit_placement(jax.typeof(flat))
-    spec = None if placed is None else placed.spec
-    positions = jnp.zeros_like(flat).at[rows, order].set(places, unique_indices=True, out_sharding=spec)
-    return positions.reshape(indices.shape), capacity
-
-
 type Projected = tuple[jax.Array, tuple[jax.Array, ...]]
 """What an expert layer's projection hands its dispatch (`expert_dispatch`): a row per slot, and the
 largest magnitude among the rows each of its projections holding a delayed-scaling NVFP4 history quantized
@@ -1955,18 +1927,13 @@ def _rounds(runs_of: Callable, projected: Callable, routed: Callable[[], jax.Arr
     use_mxfp8 = wire == 'mxfp8' and wired_mxfp8
     if most <= share:
         send = routed()
-        wired = None if wire is None else wired_rows(
-            wire, send if wire_dtype is None else send.astype(wire_dtype))
         sent, received, held_runs = runs_of(0)
-        if wired is not None and use_mxfp8:
-            return wired_round(read_projected, send, wired, leaves, wide, sent, received, held_runs,
-                               landing_rows=landing_rows, slots=slots, updates=updates)
-        arrived = _exchanged(send, jnp.zeros((landing_rows, send.shape[-1]), send.dtype), sent, received,
-                             updates=updates, wired=wired)
-        rows, observed = projected(arrived, read(leaves, wide), held_runs)
-        returned = _exchanged(rows, jnp.zeros((slots, rows.shape[-1]), rows.dtype), received, sent,
-                              updates=updates)
-        return returned, observed
+        if wire is not None:
+            return wired_round(read_projected, send, leaves, wide, sent, received, held_runs,
+                               landing_rows=landing_rows, slots=slots, updates=updates,
+                               wire=wire, wire_dtype=wire_dtype, wire_mxfp8=use_mxfp8)
+        return round_exchange(read_projected, send, leaves, wide, sent, received, held_runs,
+                              landing_rows=landing_rows, slots=slots, updates=updates)
 
     return overflow_rounds(runs_of, read_projected, routed, rounds, leaves, wide,
                            slots=slots, landing_rows=landing_rows, most_rounds=-(-most // share),
