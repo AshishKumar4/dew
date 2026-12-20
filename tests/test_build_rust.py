@@ -6,7 +6,9 @@ import fcntl
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import time
 import types
 from collections.abc import Callable
@@ -470,6 +472,7 @@ def _install_highs_lock_probes(
     curl_stderr_bytes: int = 0,
     curl_stderr_marker: str = "",
     curl_large_429_hdr_bytes: int = 0,
+    curl_rotate_highs_before_429: Path | None = None,
     curl_retry: int = 2,
     extra_pin_lines: str = "",
 ) -> None:
@@ -523,6 +526,7 @@ def _install_highs_lock_probes(
         curl_stderr_bytes=curl_stderr_bytes,
         curl_stderr_marker=curl_stderr_marker,
         curl_large_429_hdr_bytes=curl_large_429_hdr_bytes,
+        curl_rotate_highs_before_429=curl_rotate_highs_before_429,
     )
     env["PATH"] = f"{shims}:{env['PATH']}"
 
@@ -543,6 +547,7 @@ def _write_curl_lock_shim(
     curl_stderr_bytes: int,
     curl_stderr_marker: str,
     curl_large_429_hdr_bytes: int,
+    curl_rotate_highs_before_429: Path | None,
 ) -> None:
     if curl_broken_exec:
         (shims / "curl").write_text("#!/nonexistent-interpreter-for-spawn-test\n")
@@ -568,9 +573,15 @@ def _write_curl_lock_shim(
         if curl_large_429_hdr_bytes > 0
         else ""
     )
+    rotate_cmd = (
+        f'mv "$DEW_RUST_HOME/highs" "{curl_rotate_highs_before_429}" && mkdir -p "$DEW_RUST_HOME/highs"\n'
+        if curl_rotate_highs_before_429 is not None
+        else ""
+    )
     fail_first = (
         f'n=$(( $(cat "{curl_count}" 2>/dev/null || echo 0) + 1 )); echo "$n" > "{curl_count}"\n'
         'if [ "$n" -eq 1 ]; then\n'
+        f'  {rotate_cmd}'
         '  [ -n "$hdr" ] && printf "HTTP/1.1 429 Too Many Requests\\r\\n" > "$hdr"\n'
         f'  {large_hdr_pad}'
         '  printf "partial-truncated-body"; echo "HTTP 429" >&2; exit 22\n'
@@ -897,6 +908,95 @@ def _assert_large_stderr_and_unwritable_local_outcomes(
     assert str(kept_valid) not in res_io.stderr, res_io.stderr
     io_lines = log_io.read_text().splitlines()
     assert sum(line.startswith("free-curl:") for line in io_lines) == 0, io_lines
+    _assert_rotated_dir_429_retries_via_inherited_fd(tmp_path, commit, good_sha, good_bytes, url)
+    _assert_sigint_reaps_curl_and_cleans_staging(tmp_path, commit, good_sha, url)
+
+
+def _assert_rotated_dir_429_retries_via_inherited_fd(
+    tmp_path: Path, commit: str, good_sha: str, good_bytes: bytes, url: str
+) -> None:
+    # Rotating `$DEW_RUST_HOME/highs` immediately before curl writes its 429 header must still
+    # deliver the 429 via the inherited `/dev/fd/<n>` descriptor, retry to HTTP 200 success, and
+    # leave zero `.hdr`/`.err`/`.tmp` files in either the rotated or replacement directory (18755).
+    archive_name = f"highs-{commit}.tar.gz"
+    c_rot, env_rot = checkout_of(tmp_path / "c-rot-429", kept=tmp_path / "kept-rot-429")
+    rotated_dir = Path(env_rot["DEW_RUST_HOME"]) / "highs.rotated"
+    log_rot = tmp_path / "log-rot-429"
+    _install_highs_lock_probes(
+        c_rot, env_rot, log_rot, commit, good_sha, archive_url=url,
+        curl_payload=good_bytes, curl_fail_first_partial=True,
+        curl_rotate_highs_before_429=rotated_dir, curl_retry=2,
+    )
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=c_rot, env=env_rot, check=True, timeout=15)
+    new_highs = Path(env_rot["DEW_RUST_HOME"]) / "highs"
+    assert (new_highs / archive_name).read_bytes() == good_bytes
+    assert [p.name for p in new_highs.iterdir()] == [archive_name]
+    assert rotated_dir.is_dir() and list(rotated_dir.iterdir()) == []
+    assert sum(ln.startswith("free-curl:") for ln in log_rot.read_text().splitlines()) == 2
+
+
+def _assert_sigint_reaps_curl_and_cleans_staging(
+    tmp_path: Path, commit: str, good_sha: str, url: str
+) -> None:
+    # Cancelling a cold fetch via SIGINT (KeyboardInterrupt) must kill/reap curl and remove all
+    # unpublished `.tmp`, `.hdr`, and `.err` files from `$DEW_RUST_HOME/highs` (row 18753).
+    c_int, env_int = checkout_of(tmp_path / "c-sigint", kept=tmp_path / "kept-sigint")
+    _seed_highs_pin(c_int, commit, good_sha, url=url, curl_retry=2)
+    shims = c_int / "sigint-shims"
+    shims.mkdir()
+    pid_file = tmp_path / "sigint-curl.pid"
+    ready_file = tmp_path / "sigint-curl.ready"
+    (shims / "curl").write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "sys.stdout.buffer.write(b'partial-chunk'); sys.stdout.buffer.flush()\n"
+        "sys.stderr.write('partial-stderr\\n'); sys.stderr.flush()\n"
+        f"pathlib.Path({str(ready_file)!r}).write_text('ready')\n"
+        "time.sleep(30)\n",
+    )
+    (shims / "curl").chmod(0o755)
+    env_int["PATH"] = f"{shims}:{env_int['PATH']}"
+    pin_path = c_int / "rust/crates/rime-highs/highs_pin.txt"
+    home_dir = Path(env_int["DEW_RUST_HOME"])
+    runner = (
+        "import runpy, signal, sys; "
+        "signal.signal(signal.SIGINT, signal.default_int_handler); "
+        "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            runner,
+            str(c_int / "rust/crates/rime-highs/highs_archive.py"),
+            "stage",
+            str(pin_path),
+            str(home_dir),
+            env_int["DEW_RUST_KEPT"],
+        ],
+        cwd=c_int,
+        env=env_int,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not ready_file.is_file():
+            assert time.monotonic() < deadline and proc.poll() is None
+            time.sleep(0.05)
+        assert len(list((home_dir / "highs").iterdir())) == 3
+        curl_pid = int(pid_file.read_text().strip())
+        proc.send_signal(signal.SIGINT)
+        _, stderr_out = proc.communicate(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    assert proc.returncode != 0 and "KeyboardInterrupt" in stderr_out
+    with pytest.raises(ProcessLookupError):
+        os.kill(curl_pid, 0)
+    assert list((home_dir / "highs").iterdir()) == []
 
 
 def _assert_paused_curl_waiter_reuses_peers_archive_and_generation(

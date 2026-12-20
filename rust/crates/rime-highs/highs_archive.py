@@ -518,17 +518,27 @@ def _ensure_portable_dirs(dirs: tuple[tuple[Path, str], ...]) -> None:
             _lstat_no_reparse(d)
 
 
+@dataclass(slots=True)
+class _CaptureSlot:
+    fd: int
+    name: str
+    path: Path
+
+
 class _LocalStage:
-    """Platform-abstracted exclusive staging slot inside `<home_dir>/highs/`."""
+    """Platform-abstracted pinned staging directory & retained capture descriptors inside
+    `<home_dir>/highs/`."""
 
     def __init__(self, home_dir: Path, pin: HighsPin) -> None:
         self._home_dir = home_dir
+        self._local_dir = home_dir / "highs"
         self._pin = pin
         self._hfd = -1
         self._lfd = -1
         self.tmp_fd = -1
         self._tmp_name = ""
         self._tmp_path: Path | None = None
+        self._captures: list[_CaptureSlot] = []
 
     def open(self) -> None:
         if _IS_UNIX:
@@ -538,11 +548,46 @@ class _LocalStage:
                 self._lfd, f".{self._pin.archive_name}.", ".tmp"
             )
             return
-        local_dir = self._home_dir / "highs"
-        _ensure_portable_dirs(((self._home_dir, "local home"), (local_dir, "local highs cache")))
+        _ensure_portable_dirs(((self._home_dir, "local home"), (self._local_dir, "local highs cache")))
         self.tmp_fd, self._tmp_path = _create_exclusive_portable(
-            local_dir, f".{self._pin.archive_name}.", ".tmp"
+            self._local_dir, f".{self._pin.archive_name}.", ".tmp"
         )
+
+    def create_capture(self, suffix: str) -> _CaptureSlot:
+        """Creates an exclusive private capture file inside the already-pinned staging directory."""
+        if _IS_UNIX:
+            fd, name = _create_exclusive_in_dir_unix(self._lfd, f".{self._pin.archive_name}.", suffix)
+            slot = _CaptureSlot(fd=fd, name=name, path=self._local_dir / name)
+        else:
+            fd, path = _create_exclusive_portable(self._local_dir, f".{self._pin.archive_name}.", suffix)
+            slot = _CaptureSlot(fd=fd, name=path.name, path=path)
+        self._captures.append(slot)
+        return slot
+
+    def close_capture_fd(self, slot: _CaptureSlot) -> OSError | None:
+        fd = slot.fd
+        slot.fd = -1
+        return _close_fd_capture(fd)
+
+    def release_capture(self, slot: _CaptureSlot) -> None:
+        self.close_capture_fd(slot)
+        if slot in self._captures:
+            self._captures.remove(slot)
+        if _IS_UNIX:
+            if self._lfd >= 0:
+                try:
+                    os.unlink(slot.name, dir_fd=self._lfd)
+                except OSError:
+                    pass
+        else:
+            try:
+                slot.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def release_all_captures(self) -> None:
+        for slot in list(self._captures):
+            self.release_capture(slot)
 
     def sync_and_close_tmp(self, *, verified: bool) -> None:
         if verified:
@@ -569,7 +614,7 @@ class _LocalStage:
             self._tmp_name = ""
         else:
             assert self._tmp_path is not None
-            os.replace(self._tmp_path, self._home_dir / "highs" / self._pin.archive_name)
+            os.replace(self._tmp_path, self._local_dir / self._pin.archive_name)
             self._tmp_path = None
 
     def unlink(self, *, ignore_errors: bool = False) -> None:
@@ -599,20 +644,21 @@ def _install_verified_local_from_source(
     home_dir: Path,
     pin: HighsPin,
     label: str,
-    open_source: Callable[[], tuple[int, Callable[[bool], FetchExit] | None]],
+    open_source: Callable[[_LocalStage], tuple[int, Callable[[bool], FetchExit] | None]],
     *,
     check_reg: bool = True,
 ) -> InstallResult:
-    """Single cross-platform local install state machine. Prepares the exclusive staging file
-    BEFORE invoking `open_source` so unwritable `$DEW_RUST_HOME/highs` fails immediately as
-    `InstallKind.LOCAL_IO` without spawning `curl`."""
+    """Single cross-platform local install state machine. Prepares the pinned staging directory and
+    exclusive temp file BEFORE invoking `open_source` so unwritable `$DEW_RUST_HOME/highs` fails
+    immediately as `InstallKind.LOCAL_IO` without spawning `curl`, and unconditionally reaps any
+    started child and unlinks unpublished staging/capture files on `OSError` or `BaseException`."""
     local_path = home_dir / "highs" / pin.archive_name
     stage = _LocalStage(home_dir, pin)
     finish: Callable[[bool], FetchExit] | None = None
     finished = False
     try:
         stage.open()
-        src_fd, finish = open_source()
+        src_fd, finish = open_source(stage)
         stream_res = _stream_verify_fd(
             src_fd, pin.sha256, pin.max_bytes, dst_fd=stage.tmp_fd, check_reg=check_reg
         )
@@ -633,15 +679,25 @@ def _install_verified_local_from_source(
         return InstallResult(InstallKind.OK)
     except OSError as exc:
         if finish is not None and not finished:
+            finished = True
             finish(True)
         stage.close_tmp_capture()
         stage.unlink(ignore_errors=True)
+        stage.release_all_captures()
         _, local_decision = _check_local_cache_decision(home_dir, pin)
         if local_decision is not None:
             return local_decision
         return InstallResult(InstallKind.LOCAL_IO, f"{local_path}: {exc.strerror or exc}")
     finally:
-        stage.close()
+        try:
+            if finish is not None and not finished:
+                finished = True
+                finish(True)
+        finally:
+            stage.close_tmp_capture()
+            stage.unlink(ignore_errors=True)
+            stage.release_all_captures()
+            stage.close()
 
 
 def _pull_from_mirror(home_dir: Path, kept_dir: Path, pin: HighsPin) -> InstallResult | None:
@@ -663,7 +719,7 @@ def _pull_from_mirror(home_dir: Path, kept_dir: Path, pin: HighsPin) -> InstallR
             home_dir,
             pin,
             str(mirror_path),
-            lambda: (src_fd, None),
+            lambda _stage: (src_fd, None),
             check_reg=True,
         )
     finally:
@@ -676,57 +732,82 @@ def _pull_from_mirror(home_dir: Path, kept_dir: Path, pin: HighsPin) -> InstallR
     return None
 
 
-def _create_private_capture(home_dir: Path, pin: HighsPin, suffix: str) -> tuple[int, Path]:
-    capture_dir = home_dir / "highs"
-    if _IS_UNIX:
-        hfd = _open_dir_nofollow_unix(home_dir, create=True)
-        try:
-            lfd = _open_child_dir_nofollow_unix(hfd, "highs", create=True)
-        finally:
-            os.close(hfd)
-        try:
-            fd, name = _create_exclusive_in_dir_unix(lfd, f".{pin.archive_name}.", suffix)
-            return fd, capture_dir / name
-        finally:
-            os.close(lfd)
-    return _create_exclusive_portable(capture_dir, f".{pin.archive_name}.", suffix)
-
-
-def _read_and_remove_http_status(hdr_path: Path) -> int | None:
-    """Streams the full header capture file line-by-line to retain the last HTTP status even when
-    >64 KiB of response headers follow the status line, then unlinks the capture file."""
+def _read_http_status_from_fd(fd: int) -> int | None:
+    """Streams an open header capture descriptor in O(1) memory, capping per-line buffer at 64
+    bytes (HTTP status lines always start with `HTTP/x.y NNN`) so even multi-megabyte headers
+    never lose the last status line."""
+    os.lseek(fd, 0, os.SEEK_SET)
     status: int | None = None
-    try:
-        with hdr_path.open("rb") as fh:
-            for raw_line in fh:
-                parsed = _http_status_from_line(raw_line)
-                if parsed is not None:
-                    status = parsed
-    except OSError:
-        pass
-    try:
-        hdr_path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    line_head = bytearray()
+    while True:
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            break
+        pos = 0
+        while pos < len(chunk):
+            nl = chunk.find(b"\n", pos)
+            if nl < 0:
+                if len(line_head) < 64:
+                    line_head.extend(chunk[pos : pos + (64 - len(line_head))])
+                break
+            if len(line_head) < 64:
+                line_head.extend(chunk[pos : min(nl, pos + (64 - len(line_head)))])
+            parsed = _http_status_from_line(bytes(line_head))
+            if parsed is not None:
+                status = parsed
+            line_head.clear()
+            pos = nl + 1
+    if line_head:
+        parsed = _http_status_from_line(bytes(line_head))
+        if parsed is not None:
+            status = parsed
     return status
 
 
-def _read_and_remove_stderr_tail(path: Path, *, max_bytes: int = _MAX_CAPTURE_BYTES) -> str:
-    """Reads up to the last `max_bytes` of curl's stderr capture file and unlinks it."""
-    raw = b""
+def _read_and_release_http_status(stage: _LocalStage, hdr: _CaptureSlot) -> int | None:
+    """Reads the last HTTP status directly from `hdr`'s retained descriptor (no pathname reopen on
+    Unix), then closes and unlinks `hdr` via `stage`'s pinned directory."""
+    status: int | None = None
     try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(size - max_bytes if size > max_bytes else 0)
-            raw = fh.read(max_bytes)
+        if hdr.fd >= 0:
+            status = _read_http_status_from_fd(hdr.fd)
+        else:
+            with hdr.path.open("rb") as fh:
+                for raw_line in fh:
+                    parsed = _http_status_from_line(raw_line)
+                    if parsed is not None:
+                        status = parsed
     except OSError:
         pass
+    finally:
+        stage.release_capture(hdr)
+    return status
+
+
+def _read_and_release_stderr_tail(
+    stage: _LocalStage,
+    err: _CaptureSlot,
+    *,
+    max_bytes: int = _MAX_CAPTURE_BYTES,
+) -> str:
+    """Reads up to the last `max_bytes` directly from `err`'s retained descriptor, then closes
+    and unlinks `err` via `stage`'s pinned directory."""
+    chunks: list[bytes] = []
     try:
-        path.unlink(missing_ok=True)
+        size = os.lseek(err.fd, 0, os.SEEK_END)
+        os.lseek(err.fd, size - max_bytes if size > max_bytes else 0, os.SEEK_SET)
+        remaining = max_bytes
+        while remaining > 0:
+            piece = os.read(err.fd, min(8192, remaining))
+            if not piece:
+                break
+            chunks.append(piece)
+            remaining -= len(piece)
     except OSError:
         pass
-    return raw.decode("utf-8", errors="replace").strip()
+    finally:
+        stage.release_capture(err)
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
 
 
 def _download_with_retries(home_dir: Path, pin: HighsPin) -> InstallResult:
@@ -738,14 +819,19 @@ def _download_with_retries(home_dir: Path, pin: HighsPin) -> InstallResult:
         if local_decision is not None:
             return local_decision
         spawn_err: list[str] = []
-        capture_paths: list[Path] = []
 
-        def open_curl() -> tuple[int, Callable[[bool], FetchExit] | None]:
-            hdr_fd, hdr_path = _create_private_capture(home_dir, pin, ".hdr")
-            capture_paths.append(hdr_path)
-            os.close(hdr_fd)
-            err_fd, err_path = _create_private_capture(home_dir, pin, ".err")
-            capture_paths.append(err_path)
+        def open_curl(stage: _LocalStage) -> tuple[int, Callable[[bool], FetchExit] | None]:
+            hdr = stage.create_capture(".hdr")
+            err = stage.create_capture(".err")
+            if _IS_UNIX:
+                hdr_arg = f"/dev/fd/{hdr.fd}"
+                pass_fds: tuple[int, ...] = (hdr.fd,)
+            else:
+                close_hdr = stage.close_capture_fd(hdr)
+                if close_hdr is not None:
+                    raise close_hdr
+                hdr_arg = str(hdr.path)
+                pass_fds = ()
             try:
                 proc = subprocess.Popen(
                     [
@@ -754,27 +840,16 @@ def _download_with_retries(home_dir: Path, pin: HighsPin) -> InstallResult:
                         "--max-filesize",
                         str(pin.max_bytes),
                         "-D",
-                        str(hdr_path),
+                        hdr_arg,
                         pin.url,
                     ],
                     stdout=subprocess.PIPE,
-                    stderr=err_fd,
+                    stderr=err.fd,
+                    pass_fds=pass_fds,
                 )
             except OSError as exc:
-                fd_to_close = err_fd
-                err_fd = -1
-                _close_fd_capture(fd_to_close)
                 spawn_err.append(exc.strerror or str(exc))
                 raise
-            fd_to_close = err_fd
-            err_fd = -1
-            close_err = _close_fd_capture(fd_to_close)
-            if close_err is not None:
-                if proc.stdout is not None:
-                    proc.stdout.close()
-                proc.kill()
-                proc.wait()
-                raise close_err
             assert proc.stdout is not None
 
             def finish_curl(abort_early: bool) -> FetchExit:
@@ -783,9 +858,8 @@ def _download_with_retries(home_dir: Path, pin: HighsPin) -> InstallResult:
                 if abort_early:
                     proc.kill()
                 rc = proc.wait()
-                stderr_out = _read_and_remove_stderr_tail(err_path)
-                http_status = _read_and_remove_http_status(hdr_path)
-                capture_paths.clear()
+                stderr_out = _read_and_release_stderr_tail(stage, err)
+                http_status = _read_and_release_http_status(stage, hdr)
                 return FetchExit(returncode=rc, http_status=http_status, stderr=stderr_out)
 
             return proc.stdout.fileno(), finish_curl
@@ -797,11 +871,6 @@ def _download_with_retries(home_dir: Path, pin: HighsPin) -> InstallResult:
             open_curl,
             check_reg=False,
         )
-        for cap_path in capture_paths:
-            try:
-                cap_path.unlink(missing_ok=True)
-            except OSError:
-                pass
         if spawn_err:
             _, local_decision = _check_local_cache_decision(home_dir, pin)
             if local_decision is not None:
