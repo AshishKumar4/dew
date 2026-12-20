@@ -324,9 +324,21 @@ def _merge_role_work(role: emitted.Role, chunks: int) -> cost.Work:
     return role.fixed + sum((emission.repeated(walk, chunks - 1) for walk in role.walks), cost.Work())
 
 
-def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
-                      epilogue: str | None) -> tuple[cost.Work, int]:
-    """Expand the emitted roles over the grid, counting valid physical loads and stores.
+class _BlockCandidate(NamedTuple):
+    """Typed merge block candidate carrying work, grid, and ranked launch seconds."""
+
+    block: int
+    work: cost.Work
+    programs: int
+    seconds: float
+
+
+def _candidate_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
+                         epilogue: str | None, *, calibrated: bool, warps: float) -> _BlockCandidate:
+    """Expand emitted roles over the grid, returning valid loads/stores and launch seconds.
+    When Layer 2 calibration is active for `(target, "rows")`, quotes via `emission.quote_emitted` with
+    emitted per-role live registers and warp count; otherwise preserves the uncalibrated analytical baseline
+    with zero grid/block drift (rows 18914, 18917).
     Mosaic masks at the logical width. Triton reads to the physical extent of its BlockSpec.
     """
     call, padded, stacked, extra_s, output_specs = launch
@@ -341,7 +353,7 @@ def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget
     rows = batch * queries * heads
     launched = rows * blocks
     if launched == 0:
-        return cost.Work(), 0
+        return _BlockCandidate(block, cost.Work(), 0, 0.0)
     block_roles = _merge_block_roles(launch, block, target, family, epilogue)
 
     pass_count = 2 if chunks > 1 else 1
@@ -395,7 +407,21 @@ def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget
             total_device_bytes = values + stats + initial_bytes + side_bytes + written
     total = emitted_total.replace(device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
                                   span=float(passes), chains=(*emitted_total.chains, waited, *slots))
-    return total, launched
+    if calibrated:
+        emitted_launch = cost.EmittedLaunch(
+            "merge", total, launched, 1, warps, tuple(role.live for role in block_roles)
+        )
+        seconds = cost.quote_emitted((emitted_launch,), target).calibrated(target, "rows")
+    else:
+        seconds = cost.launch_seconds(total, launched, target)
+    return _BlockCandidate(block, total, launched, seconds)
+
+
+def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget, family: str | None,
+                      epilogue: str | None) -> tuple[cost.Work, int]:
+    """Expand the emitted roles over the grid, returning `(work, programs)`."""
+    candidate = _candidate_for_block(launch, block, target, family, epilogue, calibrated=False, warps=0.0)
+    return candidate.work, candidate.programs
 
 
 TRITON_THREADS = emission.TRITON_WARPS * mgpu_utils.WARP_SIZE
@@ -417,8 +443,8 @@ def priced_launch(launch: MergeLaunch, target: targets.GpuTarget) -> float | Non
     """Price a native merge with the lowering the call selected."""
     if not launch.native:
         return None
-    _, work, programs = _planned_block(launch, target, merge=selection.forced(generation.Choice.MERGE))
-    return cost.launch_seconds(work, programs, target)
+    merge = selection.forced(generation.Choice.MERGE)
+    return _planned_candidate(launch, target, merge=merge).seconds
 
 
 def _candidate_blocks(width: int, total_slices: int, *, mosaic: bool) -> tuple[int, ...]:
@@ -430,13 +456,18 @@ def _candidate_blocks(width: int, total_slices: int, *, mosaic: bool) -> tuple[i
     return blocks or (channels,)
 
 
-def _planned_block(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
-                   ) -> tuple[int, cost.Work, int]:
-    """Choose the fastest channel block, sharing each candidate's hook digest with role pricing."""
+def _planned_candidate(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
+                       ) -> _BlockCandidate:
+    """Choose the fastest channel block, gating warp-aware `emission.quote_emitted` calibration on active
+    `(target, "rows")` cells so uncalibrated targets retain their exact analytical baseline (rows 18914,
+    18917)."""
     from dew.algebra import fusion
 
     call = launch.call
     family = targets.family(target.generation) if _uses_mosaic(target, merge) else None
+    calibrated = cost.calibration_active(target, "rows")
+    warps = float(merged_mosaic.THREADS // mgpu_utils.WARP_SIZE if family is not None
+                  else emission.TRITON_WARPS)
     blocks = _candidate_blocks(call.width, launch.slices, mosaic=family is not None)
     rows = 2 if family is not None else 1
     tiles = {block: max(block, 64) if family is not None else block for block in blocks}
@@ -445,15 +476,24 @@ def _planned_block(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str
                  for tile in dict.fromkeys(tiles.values())}
     # Hold program digests only. A hook may close over a model's arrays.
     key = (launch._replace(call=call._replace(output_mod=None)), tuple(hooks.items()), family,
-           target, fusion.choice_context())
+           target, fusion.choice_context(), calibrated)
 
-    def compute() -> tuple[int, cost.Work, int]:
-        candidates = {block: _launch_for_block(launch, block, target, family, hooks[tiles[block]])
-                      for block in blocks}
-        chosen = min(blocks, key=lambda block: (cost.launch_seconds(*candidates[block], target), -block))
-        return chosen, *candidates[chosen]
+    def compute() -> _BlockCandidate:
+        candidates = [
+            _candidate_for_block(launch, block, target, family, hooks[tiles[block]],
+                                 calibrated=calibrated, warps=warps)
+            for block in blocks
+        ]
+        return min(candidates, key=lambda cand: (cand.seconds, -cand.block))
 
     return _cache.holding(_PLANNED, key, compute, PLANNED_HELD)
+
+
+def _planned_block(launch: MergeLaunch, target: targets.GpuTarget, *, merge: str | None
+                   ) -> tuple[int, cost.Work, int]:
+    """Choose the fastest channel block, returning `(block, work, programs)`."""
+    chosen = _planned_candidate(launch, target, merge=merge)
+    return chosen.block, chosen.work, chosen.programs
 
 
 def _hook_program(hook, kinds: tuple[Kind, ...], sides: tuple, rows: int, width: int) -> str | None:

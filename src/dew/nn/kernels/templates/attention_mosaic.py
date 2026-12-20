@@ -60,6 +60,7 @@ from dew.nn.kernels.templates.attention_mosaic_backward import MIN_FUSED_PRESCAL
 from dew.nn.kernels.templates.attention_mosaic_coop import coop_products, coop_staging
 from dew.nn.kernels.templates.attention_mosaic_derivation import (
     WARPGROUP_WARPS,
+    ForwardLaunchWork,
     _band_held,
     _candidates,
     _column_blocks_of,
@@ -81,6 +82,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     one_launch,
     producer_raised,
     ranks,
+    scaled_calibrated_seconds,
     shared_candidates,
 )
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations, lane_partials
@@ -904,57 +906,54 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def price_config(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      issued: bool = False) -> float | None:
-        """Price `config`'s main launch on `target` (`cost.launch_seconds` over `emission.work_of`), traced
-        through `tuning.lowered_once` under `launch_names.launching`; with `issued`, include warp
-        issue-interval hiding (`emission.warps_of`, `Multiprocessor.issue_interval`, returning None if the
-        target states no issue interval). Priced hookless so fingerprint-keyed calls (`KernelOp.keyed`) price
-        identically to live calls, and spans calls price as full calls of the same shapes
-        (`MosaicBackward.price_config`): the sum of its launches' prices (`launch_prices`)."""
-        prices = self.launch_prices(ba, config, target, issued=issued)
-        return None if prices is None else sum(seconds for _, seconds in prices)
+        """Price `config`'s main launch on `target` (`cost.launch_seconds` over `emission.work_of`),
+        applying `scaled_calibrated_seconds` only when Layer 2 calibration is active for `(sku, attention)`
+        (rows 18913, 18914)."""
+        scheduled = self._scheduled_launches(ba, config, target, issued=issued)
+        if scheduled is None:
+            return None
+        per_launch, found = scheduled
+        return scaled_calibrated_seconds(
+            target, self.resolved_calibration_family, sum(sec for _, sec in per_launch), found)
 
     def launch_prices(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                       issued: bool = False) -> tuple[tuple["Named | None", float], ...] | None:
-        """Each launch `config` runs, by its name (`attention_mosaic_launch.Named`), with its price on
-        `target` at its own tiles (`price_config`'s, whose sum it is); None where it prices none."""
+        """Each launch `config` runs with its analytical price on `target` at its own tiles."""
+        scheduled = self._scheduled_launches(ba, config, target, issued=issued)
+        return None if scheduled is None else scheduled[0]
+
+    def _scheduled_launches(
+        self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *, issued: bool = False
+    ) -> tuple[tuple[tuple["Named | None", float], ...], tuple[ForwardLaunchWork, ...]] | None:
         multiprocessor = target.architecture.multiprocessor
         if issued and (multiprocessor is None or multiprocessor.issue_interval is None):
             return None
         proxy = dataclasses.replace(config, mode=None) if config.mode is not None else config
         if not (found := forward_price_work(*self._price_inputs(ba), proxy, target)):
             return None
-        # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`, and
-        # non-overlapping families (`not products_overlap`, `mma.sync`) complete each product serially before
-        # softmax so co-resident programs overlap turns when `clocks.copy` is stated (`MosaicBackward`). A
-        # walk issuing its logits ahead (`_ahead`) states their share of each launch's products, which its
-        # consumers may hide (`launch_serial`). Each launch is priced at its own tiles: a training walk's
-        # peaks pass at its peaks launch's (`peaks_tiles`: a role-placed walk's relaunch family), with that
-        # family's schedule, consumers, issue and residency.
         query, value = ba.arguments["query"], ba.arguments["value"]
         named_families = self._named(target.generation, query.dtype, query.shape[1])
         main = named_families.get(config.family)
         peaks = proxy if main is None else peaks_tiles(main, proxy)
-
-        def priced(work, programs, held, warps, named) -> float:
-            tiles = peaks if named is not None and named.kind == "peaks" else proxy
+        per_launch: list[tuple[Named | None, float]] = []
+        for metric in found:
+            tiles = peaks if metric.named is not None and metric.named.kind == "peaks" else proxy
             family = main if tiles is proxy else named_families.get(tiles.family)
             serials = (isinstance(family, mosaic_sm90.WgmmaIssuer)
                        or (family is not None and not family.products_overlap))
-            # The caller's issue policy is the walk's; another family's launch takes its own.
             hides = (issued if tiles is proxy else multiprocessor is not None
                      and multiprocessor.issue_interval is not None and family is not None
                      and not family.products_overlap)
-            # Clamp planned residency to what the compiled kernel can hold (`emission.resident_at`).
             planned = self.resident(ba, tiles, target)
-            return cost.launch_seconds(
-                work, programs, target, resident=planned if held is None else max(1, min(planned, held)),
-                warps=warps if hides else 0.0,
-                serial=launch_serial(named, consumers=tiles.consumers,
-                                     ahead=serials and tiles is proxy and self._ahead(ba, proxy, target),
-                                     query_width=query.shape[-1], value_width=value.shape[-1])
-                if serials else None)
-
-        return tuple((each[-1], priced(*each)) for each in found)
+            eff_res = planned if metric.held is None else max(1, min(planned, metric.held))
+            serial_sched = (launch_serial(
+                metric.named, consumers=tiles.consumers,
+                ahead=serials and tiles is proxy and self._ahead(ba, proxy, target),
+                query_width=query.shape[-1], value_width=value.shape[-1]) if serials else None)
+            per_launch.append((metric.named, cost.launch_seconds(
+                metric.work, metric.programs, target, resident=eff_res,
+                warps=metric.warps if hides else 0.0, serial=serial_sched)))
+        return tuple(per_launch), found
 
     def _choose_consumers(self, ba: tokamax.BoundArguments, candidates: list[Tiles], *,
                           target: targets.GpuTarget, launch: Callable[[Tiles], Tiles | None] | None = None
@@ -2046,11 +2045,15 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                             target=target).products_overlap else cost.Serial()
                       for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
-            unpriced = any(any(any(cost.units(work, at)[1]) for at in rates) or cost.spanned(work, latency)[1]
-                           for _, work, *_ in found)
-            total = sum(cost.launch_seconds(work, programs, target, warps=warps, serial=serial[dq], resident=(
-                residency[dq] if held is None else max(1, min(residency[dq], held))))
-                for dq, work, programs, held, warps in found)
+            unpriced = any(any(any(cost.units(entry.work, at)[1]) for at in rates)
+                           or cost.spanned(entry.work, latency)[1] for entry in found)
+            sched_total = sum(
+                cost.launch_seconds(entry.work, entry.programs, target,
+                                    warps=entry.warps, serial=serial[entry.is_dq],
+                                    resident=(residency[entry.is_dq] if entry.held is None
+                                              else max(1, min(residency[entry.is_dq], entry.held))))
+                for entry in found)
+            total = scaled_calibrated_seconds(target, self.resolved_calibration_family, sched_total, found)
         return 2 if over_cap(launches) else int(unpriced), total
 
     def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):

@@ -1932,9 +1932,9 @@ class Selective(base.Template[Tiles]):
             planned = emission.resident_of(kernel) if tiles.blocked else held
             return emission.resident_at(kernel, planned, target)
 
-        launched = sum(cost.launch_seconds(counted.work, emission.launch_programs(kernel), target,
-                                           resident=resident(kernel), warps=counted.warps)
-                       for kernel, counted in found)
+        launched = emission.quote_launches(found, target, resident=resident).calibrated(
+            target, self.resolved_calibration_family
+        )
         return launched + cost.seconds(self._laid(ba, blocked=tiles.blocked, chunk=tiles.chunk), target)
 
     @staticmethod
@@ -1976,10 +1976,10 @@ class Selective(base.Template[Tiles]):
                                            *_backward_operands(scan, x.dtype, dt.dtype, b.dtype, c.dtype))
         if not (found := emission.launched_kernels(traced.jaxpr)):
             return None
-        launched = sum(cost.launch_seconds(counted.work, emission.launch_programs(kernel), target,
-                                           resident=emission.resident_at(kernel, tiles.resident, target),
-                                           warps=counted.warps)
-                       for kernel, counted in found)
+        launched = emission.quote_launches(
+            found, target,
+            resident=lambda kernel: emission.resident_at(kernel, tiles.resident, target),
+        ).calibrated(target, self.resolved_calibration_family)
         return launched + cost.seconds(self._laid_back(ba, tiles), target)
 
     @staticmethod

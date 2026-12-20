@@ -18,7 +18,7 @@ import threading
 import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NamedTuple
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -39,6 +39,7 @@ from dew import _cache, _records
 from dew._rime.facts import (
     ISSUED_UNITS,
     Chain,
+    EmittedLaunch,
     NativeQuote,
     Stated,
     Unpriced,
@@ -47,10 +48,9 @@ from dew._rime.facts import (
     copy_exposed,
     core_computed,
     issued as issue_slots,
-    launch_feature_input,
-    launch_seconds,
     most,
     nvfp4_product,
+    quote_emitted,
     rates as unit_rates,
     repeated,
     stored,
@@ -85,9 +85,6 @@ from dew.nn.kernels.templates import (
     synchronous,
     transfer_work,
 )
-
-if TYPE_CHECKING:
-    from _rime import LaunchFeatureDict
 from dew.nn.kernels.templates.count_refs import (
     Arrivals,
     Barrier,
@@ -2460,25 +2457,22 @@ def launched_kernels(jaxpr: jax_core.Jaxpr) -> list[tuple[jax_core.JaxprEqn, Lau
 
 
 def quote_launches(
-    found: Sequence[tuple[jax_core.JaxprEqn, Launched]], target: targets.GpuTarget
+    found: Sequence[tuple[jax_core.JaxprEqn, Launched]], target: targets.GpuTarget, *,
+    resident: Callable[[jax_core.JaxprEqn], int] | None = None,
 ) -> NativeQuote:
-    """Price each emitted launch in `found` on `target` once, returning total native seconds, canonical
-    residual feature inputs, and per-kernel `(name, seconds)` entries."""
-    total = 0.0
-    launch_inputs: list[LaunchFeatureDict] = []
-    per_kernel: list[tuple[str, float]] = []
-    for kernel, counted in found:
-        grid_programs = launch_programs(kernel)
-        resident = resident_at(kernel, resident_of(kernel), target)
-        seconds = launch_seconds(
-            counted.work, grid_programs, target, resident=resident, warps=counted.warps
+    """Price each emitted launch in `found` on `target` once via `facts.quote_emitted`."""
+    return quote_emitted(tuple(
+        EmittedLaunch(
+            name=kernel_names.kernel_of(kernel.params.get("name") or "")[0],
+            work=counted.work,
+            programs=launch_programs(kernel),
+            resident=(resident_at(kernel, resident_of(kernel), target)
+                      if resident is None else resident(kernel)),
+            warps=counted.warps,
+            live=counted.live,
         )
-        total += seconds
-        launch_inputs.append(
-            launch_feature_input(counted.work, grid_programs, resident, counted.warps, counted.live)
-        )
-        per_kernel.append((kernel_names.kernel_of(kernel.params.get("name") or "")[0], seconds))
-    return NativeQuote(total, tuple(launch_inputs), tuple(per_kernel))
+        for kernel, counted in found
+    ), target)
 
 
 def work_of(kernel) -> Work | None:

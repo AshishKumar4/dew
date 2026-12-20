@@ -5,7 +5,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Hashable, Iterable, Sequence
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -48,6 +48,9 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     walked_extents,
 )
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, derivation_contexts
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.attention_mosaic_launch import Named
 
 WARPGROUP_WARPS = 4
 """The warps of a consumer role, a warpgroup's."""
@@ -288,7 +291,33 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
     return all((width / config.columns) % u == 0 for width, u in zip(widths, units, strict=True))
 
 
-_FORWARD_PRICE_WORK: collections.OrderedDict[Hashable, Held[tuple[tuple, ...] | None]] = (
+class ForwardLaunchWork(NamedTuple):
+    """Typed emitted launch metrics for a priced Mosaic attention forward kernel (row 18914)."""
+
+    work: emission.Work
+    programs: int
+    held: int | None
+    warps: float
+    live: tuple[int, ...]
+    compiled_resident: int
+    name: str
+    named: "Named | None"
+
+
+class BackwardLaunchWork(NamedTuple):
+    """Typed emitted launch metrics for a priced Mosaic attention backward kernel (row 18914)."""
+
+    is_dq: bool
+    work: emission.Work
+    programs: int
+    held: int | None
+    warps: float
+    live: tuple[int, ...]
+    compiled_resident: int
+    name: str
+
+
+_FORWARD_PRICE_WORK: collections.OrderedDict[Hashable, Held[tuple[ForwardLaunchWork, ...] | None]] = (
     collections.OrderedDict())
 
 _FORWARD_SPLIT_EMITTED: collections.OrderedDict[
@@ -318,8 +347,12 @@ def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, targe
         return emission.launched_kernels(launches.priced_trace(call, *operands).jaxpr)
 
 
-def _metrics(kernel, launched, target: targets.GpuTarget) -> tuple[emission.Work, int, int | None, float]:
-    return launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target), launched.warps
+def _metrics(kernel, launched, target: targets.GpuTarget
+             ) -> tuple[emission.Work, int, int | None, float, tuple[int, ...], int, str]:
+    name = kernel_names.kernel_of(kernel.params.get("name") or "")[0]
+    compiled_resident = emission.resident_at(kernel, emission.resident_of(kernel), target)
+    return (launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target),
+            launched.warps, launched.live, compiled_resident, name)
 
 
 def _named(kernel):
@@ -333,11 +366,11 @@ def _named(kernel):
 
 
 def _trace_forward_direct(hookless, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
-                          config: Tiles, target: targets.GpuTarget):
+                          config: Tiles, target: targets.GpuTarget) -> tuple[ForwardLaunchWork, ...] | None:
     with generation.assumed(target):
         found = _trace_priced(hookless, ba, operands, config, target, residuals)
-        return (tuple((*_metrics(kernel, launch, target), _named(kernel)) for kernel, launch in found)
-                if found else None)
+        return (tuple(ForwardLaunchWork(*_metrics(kernel, launch, target), _named(kernel))
+                      for kernel, launch in found) if found else None)
 
 
 def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
@@ -392,8 +425,10 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
                                       mosaic=True) != traced_launched:
                 return False
             templates.append((counted, base_programs, math.prod(mesh.cluster), buffers, output_avals,
-                              emission.held_of(kernel, target), spec, batch, heads, tile_walk,
-                              family.places_on_role, _named(kernel)))
+                              emission.held_of(kernel, target),
+                              emission.resident_at(kernel, emission.resident_of(kernel), target),
+                              kernel_names.kernel_of(kernel.params.get("name") or "")[0],
+                              spec, batch, heads, tile_walk, family.places_on_role, _named(kernel)))
         return tuple(templates)
 
 
@@ -404,7 +439,7 @@ def forward_price_work(
     residuals: Kept,
     config: Tiles,
     target: targets.GpuTarget,
-) -> tuple[tuple, ...] | None:
+) -> tuple[ForwardLaunchWork, ...] | None:
     """Trace `hookless`'s forward launch at `config` and return `(work, programs, held, warps, named)` per
     emitted kernel (`named`, the launch it is: `attention_mosaic_launch.Named`), cached across calls sharing
     the same hookless launch, typed operand signature, residuals, config, target and derivation contexts
@@ -421,7 +456,7 @@ def forward_price_work(
     contexts = derivation_contexts()
     work_key = (hookless, sig, residuals, config, target, contexts)
 
-    def compute() -> tuple[tuple, ...] | None:
+    def compute() -> tuple[ForwardLaunchWork, ...] | None:
         if hookless.splits >= 2 and residuals is not Kept.SPLIT and hookless.form == "full":
             base_op = dataclasses.replace(hookless, splits=2)
             split_key = (base_op, sig, residuals, config, target, contexts)
@@ -434,8 +469,8 @@ def forward_price_work(
             if templates is not False:
                 splits = hookless.splits
                 priced_launches = []
-                for (counted, base_programs, cluster_size, buffers, output_avals, held, spec, batch, heads,
-                     tile_walk, on_role, named) in templates:
+                for (counted, base_programs, cluster_size, buffers, output_avals, held, compiled_resident,
+                     kernel_name, spec, batch, heads, tile_walk, on_role, named) in templates:
                     stated_s = stated(spec, batch, heads, tile_walk=tile_walk._replace(splits=splits),
                                       on_role=on_role)
                     if stated_s is None:
@@ -446,8 +481,9 @@ def forward_price_work(
                              if (out := output_avals.get(at)) is not None else aval)
                         for at, (buf, aval) in buffers.items()}
                     launched = emission.launched_from(counted, stated_s, programs_s, buffers_s, mosaic=True)
-                    priced_launches.append((launched.work, programs_s * cluster_size, held, launched.warps,
-                                            named))
+                    priced_launches.append(ForwardLaunchWork(
+                        launched.work, programs_s * cluster_size, held, launched.warps,
+                        launched.live, compiled_resident, kernel_name, named))
                 return tuple(priced_launches)
         return _trace_forward_direct(hookless, ba, operands, residuals, config, target)
 
@@ -455,7 +491,7 @@ def forward_price_work(
 
 
 _BACKWARD_PRICE_WORK: collections.OrderedDict[
-    Hashable, Held[tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None]
+    Hashable, Held[tuple[BackwardLaunchWork, ...] | None]
 ] = collections.OrderedDict()
 
 
@@ -466,21 +502,41 @@ def backward_price_work(
     config: BackwardTiles,
     target: targets.GpuTarget,
     dq_prefix: str,
-) -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
-    """Trace `hookless`'s backward launch at `config` and return `(is_dq, work, programs, held, warps)` per
-    emitted kernel, cached across calls sharing the same hookless launch, typed operand signature
+) -> tuple[BackwardLaunchWork, ...] | None:
+    """Trace `hookless`'s backward launch at `config` and return typed `BackwardLaunchWork` per emitted
+    kernel, cached across calls sharing the same hookless launch, typed operand signature
     (`options.abstract_signature`), config, target and derivation contexts (`_cache.holding`)."""
     from dew.nn.kernels.options import abstract_signature
 
     work_key = (hookless, abstract_signature(operands), config, target, derivation_contexts())
 
-    def trace_work() -> tuple[tuple[bool, emission.Work, int, int | None, float], ...] | None:
+    def trace_work() -> tuple[BackwardLaunchWork, ...] | None:
         if not (found := _trace_priced(hookless, ba, operands, config, target)):
             return None
-        return tuple((kernel_names.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
-                      *_metrics(kernel, launch, target)) for kernel, launch in found)
+        return tuple(BackwardLaunchWork(
+            kernel_names.kernel_of(kernel.params.get("name") or "")[0].startswith(dq_prefix),
+            *_metrics(kernel, launch, target)) for kernel, launch in found)
 
     return _cache.holding(_BACKWARD_PRICE_WORK, work_key, trace_work, DERIVATIONS_HELD)
+
+
+def scaled_calibrated_seconds(
+    target: targets.GpuTarget, family: str, sched_seconds: float,
+    metrics: Sequence[ForwardLaunchWork | BackwardLaunchWork],
+) -> float:
+    """Scale scheduling-aware `sched_seconds` by the canonical `emission.quote_emitted` Layer 2 calibration
+    ratio only when Layer 2 calibration is active for `(target, family)` (rows 18913, 18914)."""
+    if not cost.calibration_active(target, family):
+        return sched_seconds
+    emitted = tuple(
+        cost.EmittedLaunch(m.name, m.work, m.programs, m.compiled_resident, m.warps, m.live)
+        for m in metrics
+    )
+    native = cost.quote_emitted(emitted, target)
+    if native.seconds <= 0.0:
+        return sched_seconds
+    cal = native.calibrated(target, family)
+    return sched_seconds if cal == native.seconds else sched_seconds * (cal / native.seconds)
 
 
 def derive_backward_rows(family: mosaic.Family, dtype, keys: int, queries: int,
