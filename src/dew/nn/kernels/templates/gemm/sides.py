@@ -198,11 +198,22 @@ def gradient_epilogue(epilogue, sums: jax.Array, arrays: tuple, axes_of: tuple) 
     runs it a tile at a time: each group's matrix one tile, its group axis mapped apart (`jax.vmap`), never
     merged with its depth, which a mesh may split (`P(None, 'tensor', None)`), and each of its side operands
     (`gradient_sides`' arrays and axes) as its hook holds it at that tile (`gradient_tile`: a tile, a row's
-    value a row, a column's a column): XLA's program's and a split's runs' sum's one evaluator (row 17735)."""
+    value a row, a column's a column): XLA's program's and a split's runs' sum's one evaluator (row 17735).
+    Each side placed on the dimensions it spans as the sums are on an Explicit mesh, so the hook reads them
+    alike: a column's scale split on another axis than the sums' columns (row 18017)."""
+    from dew.nn.sharding import explicit_placement, spec_partitions
+
+    placed = explicit_placement(jax.typeof(sums))
     laid = []
     for whole, axes in zip(_whole(arrays, axes_of, sums.shape), axes_of, strict=True):
-        rowed, columned = _held(axes)
-        laid.append(whole if rowed and columned else whole[:, :, 0] if rowed else whole[:, 0, :])
+        # The tile's dimensions it spans (`tile_dims`), each of the sums' past their group axis.
+        spanned = tile_dims(axes)
+        side = whole[(slice(None), *(slice(None) if dim in spanned else 0 for dim in (0, 1)))]
+        if placed is not None:
+            entries = spec_partitions(placed.spec, sums.ndim)
+            side = jax.sharding.reshard(side, jax.sharding.NamedSharding(
+                placed.mesh, jax.sharding.PartitionSpec(entries[0], *(entries[1 + dim] for dim in spanned))))
+        laid.append(side)
     return jax.vmap(epilogue)(sums, *laid)
 
 

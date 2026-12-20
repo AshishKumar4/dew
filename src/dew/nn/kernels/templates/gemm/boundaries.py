@@ -12,7 +12,7 @@ from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 
 from dew.nn.kernels import launches
-from dew.nn.kernels.templates import copies, mosaic, swizzling
+from dew.nn.kernels.templates import copies, mosaic, stores, swizzling
 
 
 def step_origin(family: mosaic.Family, unit: int, block_k: int, *, whole: bool, sides: tuple = (),
@@ -51,10 +51,17 @@ def stepped_rows(first, step, block_k: int, origin: int):
 
 def zeroed_atoms(family: mosaic.Family, dtype, block_n: int, consumers: int) -> tuple[int, int]:
     """The columns a consumer zeroes of the cotangent's stage at a time (`zeroing_columns`) and how many such
-    atoms each consumer zeroes: as many each as the stage's divide among them, the last's share short where
-    they do not divide evenly."""
+    atoms each consumer zeroes: as many each as the stage's pieces divide among them (`zeroed_pieces`: a
+    160-column stage's 64, 64 and 32), the last's share short where they do not divide evenly."""
     atom = zeroing_columns(family, dtype)
-    return atom, -(-(block_n // atom) // consumers)
+    return atom, -(-len(zeroed_pieces(family, dtype, block_n)) // consumers)
+
+
+def zeroed_pieces(family: mosaic.Family, dtype, columns: int) -> list[tuple[int, int]]:
+    """A `columns`-wide stage's pieces its consumers or its rewriting role zero at a time, each its first
+    column and its columns: `zeroing_columns` each, the last clipped to what is left (`stores.column_spans`:
+    a 160-column stage's 64, 64 and 32, row 18022)."""
+    return stores.column_spans(columns, zeroing_columns(family, dtype))
 
 
 def zeroing_columns(family: mosaic.Family, dtype) -> int:
@@ -85,9 +92,8 @@ def _rewritten_stage(family: mosaic.Family, starts_gmem, ends_gmem, block_k: int
     if prologue is not None:
         prologue(tile, index, slots)
     g_i, _, _, steps, start, _, _, head = tile
-    widths = [(stage, zeroing_columns(family, stage.dtype)) for stage in (slots['ring_0'], slots['ring_1'])]
-    shares = [(stage.at[:, pl.ds(column, width)], None) for stage, width in widths
-              for column in range(0, stage.shape[1], width)]
+    shares = [(stage.at[:, pl.ds(first, columns)], None) for stage in (slots['ring_0'], slots['ring_1'])
+              for first, columns in zeroed_pieces(family, stage.dtype, stage.shape[1])]
     zero_neighbours_of(family.rewriting, shares, index + start, (head, starts_gmem[g_i], ends_gmem[g_i]),
                        steps, block_k, aligned_skip=True)
 

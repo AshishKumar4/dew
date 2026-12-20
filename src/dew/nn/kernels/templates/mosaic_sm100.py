@@ -711,12 +711,6 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
 
     rows = 128  # a product's rows on one CTA (tcgen05's M without a CTA pair)
 
-    # Each chunk's values loaded from tensor memory before its work issues: a B300's fused gated read (an
-    # up projection's four streams' mean in its epilogue, its chunks rolled, 111 tiles a multiprocessor
-    # over two turns) took about 3 times its device rate's finishing at one consumer warp a scheduler, its
-    # products beside it, and its store's bound at two programs (`SplitWalk.finished`).
-    read_out_issue = 3.0
-
     role_rows = 128
 
     accumulator_rows = rows

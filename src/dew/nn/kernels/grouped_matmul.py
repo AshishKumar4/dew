@@ -92,7 +92,7 @@ class GroupedCase:
     side by side (`beside`) or products chained (`chained`), which Mosaic GPU's launch alone takes."""
     groups: int = 1
     """Its group sizes' count (`gmm_call`'s and `tgmm_call`'s third argument), a dense call's one."""
-    stated: tuple = dataclasses.field(default=((), {}), compare=False, repr=False)
+    stated: tuple = dataclasses.field(kw_only=True, compare=False, repr=False)
     """The arguments and options its call was bound from (`gmm_call`'s, `tgmm_call`'s), which its launch
     takes as stated where the route hands its epilogue off (`_output_launch`): the one statement of the call
     its bindings and its launch read (`case_launch`)."""
@@ -719,6 +719,8 @@ class Weighed(NamedTuple):
     kernel: str
     mosaic: tiling.Tiles | None
     tokens: jnp.dtype | None
+    seconds: float | None = None
+    """The selected launch's walk, quoted while its binding still holds the operands and hooks."""
 
 
 class _Weighed:
@@ -744,8 +746,13 @@ def _weighed(call: base.Call, kernel: str, *, bare: bool = False) -> Weighed:
     if (kernel != MosaicGmm.name and not bare) or (bound := call.bound.get(MosaicGmm.name)) is None:
         return Weighed(kernel, None, None)
     template, ba = bound
-    return Weighed(kernel, template.derived(ba, generation.gpu_target()),
-                   jnp.dtype(ba.arguments["tokens"].dtype))
+    target = generation.gpu_target()
+    tile = template.derived(ba, target)
+    seconds = (template._walk_seconds(ba, tile, target)
+               if kernel == MosaicGmm.name and tile is not None and isinstance(template, MosaicGmm)
+               and not targets.tpu(target) else None)
+    return Weighed(kernel, tile, jnp.dtype(ba.arguments["tokens"].dtype),
+                   None if seconds is None or math.isinf(seconds) else seconds)
 
 
 _cache.collecting(_cache.KERNEL_WEIGHED, "facts")

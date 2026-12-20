@@ -531,14 +531,15 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
     live = sum(map(_counted, parts)) + sum(map(_counted, output_parts))
     target = _target()
     elements = _capacity(target, live) if block is None else block
-    columns = min(elements, pl.next_power_of_2(width))
-    height = 1 if block is None and width % scan.THREADS == 0 else elements // columns
     threads = _warps() if warps is None else warps
+    # A row can span many whole warpgroup tiles even when it ends partway through the largest one.
+    # Preserve a requested multi-row block and the masks it needs on a partial last row.
+    whole = (block is None or pl.next_power_of_2(width) >= block) and threads == _warps()
+    tile = pointwise_columns(width, elements, mosaic=mosaic) if whole else None
+    direct = tile is not None
+    columns = tile or min(elements, pl.next_power_of_2(width))
+    height = 1 if direct or (block is None and width % scan.THREADS == 0) else elements // columns
     grid = (pl.cdiv(rows, height), pl.cdiv(width, columns))
-    # A whole contiguous tile needs no masks. For a tail both reads and writes
-    # need masking, including the last column of every packed range.
-    direct = (warpgroups(target, mosaic) and not (rows % height or width % columns) and height == 1
-              and columns % scan.THREADS == 0 and threads == _warps())
     m, n = outputs.axis(reference, -2), outputs.axis(reference, -1)
     out_type = tuple(outputs.output(dtype, part.count, m, n.sized(width)) if isinstance(part, Planes)
                      else outputs.output(dtype, m, n.sized(width * part))
@@ -1089,12 +1090,14 @@ def whole_programs(target, size: int, width: int, period: int, most: int, *, mos
 def _dividing(width: int, most: int) -> int | None:
     """The widest warpgroup tile (`scan.THREADS` times a power of two) of at most `most` columns that divides
     `width`, None where none does."""
-    tile = most
-    while tile >= scan.THREADS:
-        if width % tile == 0 and tile % scan.THREADS == 0:
-            return tile
-        tile //= 2
-    return None
+    # The least set bit is the largest power of two dividing the width.
+    tile = min(width & -width, 1 << (most.bit_length() - 1)) if most else 0
+    return tile if tile >= scan.THREADS else None
+
+
+def pointwise_columns(width: int, most: int, *, mosaic: bool = True) -> int | None:
+    """A whole warpgroup tile for one row of a pointwise operation, within its register budget."""
+    return _dividing(width, most) if warpgroups(_target(), mosaic) else None
 
 
 def staged_row(width: int, dtype):

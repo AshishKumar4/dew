@@ -35,6 +35,8 @@ from dew.nn.kernels.templates.gemm.pricing import (
     entry_floor,
     epilogue_registers,
     family_of,
+    finishing_seconds,
+    read_out_seconds,
     step_seconds,
     tile_columns,
     tile_rows,
@@ -493,16 +495,15 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
     itemsize = jnp.dtype(dtype).itemsize
     padded, column_tiles = whole(m, tile_rows(tiles, family)), -(-v // tile_columns(tiles, family))
     walked = padded // tile_rows(tiles, family) * column_tiles
-    rates = unit_cost.rates(target, device=True)
-    operations = FINISH_OPERATIONS + BEST_OPERATIONS * best
-    finishing = (0.0 if rates.cuda is None or rates.special is None
-                 else m * v * max(operations / rates.cuda, 1 / rates.special))
+    finish = unit_cost.Work(operations=FINISH_OPERATIONS + BEST_OPERATIONS * best, exponentials=1)
+    stored = itemsize if logits else 0.0
     walk = tiled_walk(tiles, family, walked, -(-k // tiles.block_k)).priced(
-        operand_bytes=k * (m + v) * itemsize, held=m, width=v, stored=itemsize if logits else 0.0,
+        operand_bytes=k * (m + v) * itemsize, held=m, width=v, stored=stored,
         uniform_depth=True, itemsizes=(itemsize, itemsize), multiprocessors=target.multiprocessors or 1,
         step_seconds=step_seconds(tiles, target, (itemsize, itemsize), issued=dtype),
         bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-        finishing=finishing)
+        finishing=finishing_seconds(finish, m * v, target),
+        loaded=read_out_seconds(tiles, family, target, stored=stored))
     summaries = (4 + best) * jnp.dtype(jnp.float32).itemsize * (padded + m) * column_tiles
     return math.inf if walk is None else walk.seconds(1) + summaries / target.memory_rate
 

@@ -193,6 +193,7 @@ class RowProgram(FieldHook):
         return self._pull(1, self.unit)
 
     def __call__(self, *tiles):
+        tiles = tuple(jax.tree.leaves(tiles))
         rows, columns = tiles[0].shape
         cell = self.cell
         if cell is None or columns % self.unit:
@@ -327,6 +328,7 @@ class DenseProgram(FieldHook):
     def __call__(self, *tiles):
         if self.row.cell is not None:
             return self.row(*tiles)
+        tiles = tuple(jax.tree.leaves(tiles))
         rows, columns = tiles[0].shape
         if not self.fits((rows, columns)):
             raise ValueError('the dense hook requires axes absent from this fragment')
@@ -711,7 +713,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
     chosen, `epilogue_restriction`, keeping that route's exact pins), each its whole program's restriction
     to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
-    from dew.nn.kernels.templates.axes import is_whole, run_of
+    from dew.nn.kernels.templates.axes import entries, is_whole, run_of
 
     from .hooks import ColumnLocal, column_local, local_unit
     from .quantized import forms_of
@@ -732,17 +734,14 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if any(run_of(axis) is not None for side_axes in named for axis in side_axes):
             raise ValueError("an epilogue reading each run of a side (`axes.RUNS`) declares each row and "
                              "run of columns of its output its own (`wide.Narrowed`)")
-        if any(is_whole(axis) for side_axes in named for axis in side_axes):
-            if _declared_local(hook):
-                # Beside a side held whole, which no restriction takes, a declared hook's other sides'
-                # dimensions of one restored as dimensions of one, never across the tile's rows (row
-                # 15229), its whole sides' entries as they are.
-                return ColumnLocal(functools.partial(_ones_restored, hook, restored, accumulators),
-                                   rows_local=True, unit=local_unit(hook) or 1)
-            raise ValueError("an epilogue reading a side held whole (`axes.WHOLE_AXIS`) declares each row "
-                             "and column of its output its own (`hooks.ColumnLocal(rows_local=True)`)")
+        if any(is_whole(axis) for side_axes in named for axis in side_axes) and _declared_local(hook):
+            # Beside a side held whole, a declared hook's other sides' dimensions of one restored as
+            # dimensions of one, never across the tile's rows (row 15229), its whole sides' entries as
+            # they are.
+            return ColumnLocal(functools.partial(_ones_restored, hook, restored, accumulators),
+                               rows_local=True, unit=local_unit(hook) or 1)
         axes: list[tuple] = [(0, 1)] * accumulators
-        inputs = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
+        arguments: list = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
         # Rows in column ranges (`Hooks.ranges`): the prologue's first sides its rows' further ranges, each
         # a range's `[rows, columns]`.
         ranged = hooks.ranges - 1 if name == 'prologue' else 0
@@ -750,14 +749,25 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                                                      hooks.side_axes(name), strict=True)):
             # Each side as its hook takes its tile (`Hooks.side_axes`: a kernel gradient's epilogue's at its
             # tile's one group).
-            held = [(n, s) for n, s in zip(names, side.shape, strict=True) if n in taken]
+            held = [(n, s) for n, s in zip(names, side.shape, strict=True) if n in taken and not is_whole(n)]
             dims: list[int | None] = [0 if n in ('rows', 'groups') else 1 for n, _ in held]
             extents = ([rows, columns] if i < ranged else [rows if n == 'groups' else s for n, s in held])
             for position in restored[i] if restored else ():
                 dims.insert(position, None)
                 extents.insert(position, 1)
-            axes.append(tuple(dims))
-            inputs.append(jax.ShapeDtypeStruct(tuple(extents), side.dtype))
+            # Each entry of a whole side has the same placement. Keep the tuple boundary in the
+            # program key, since a single entry and an ordinary side have the same flat types.
+            entry = jax.ShapeDtypeStruct(tuple(extents), side.dtype)
+            shaped = entries(jax.ShapeDtypeStruct(side.shape, side.dtype), names)
+            if isinstance(shaped, tuple):
+                arguments.append((entry,) * len(shaped))
+                axes.extend([tuple(dims)] * len(shaped))
+            else:
+                arguments.append(entry)
+                axes.append(tuple(dims))
+        inputs, structure = jax.tree.flatten(arguments)
+        program = (functools.partial(_entries_regrouped, hook, structure)
+                   if any(isinstance(arg, tuple) for arg in arguments) else hook)
         def make():
             from .hooks import StatedEpilogue
             from .quantized import QuantizedRows
@@ -768,7 +778,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 recipe = source.fragment(rows, columns, inputs)
                 if recipe is not None:
                     return tuning.prepared_as(recipe)
-            rule = RowProgram(hook, tuple(inputs), tuple(axes), unit)
+            rule = RowProgram(program, tuple(inputs), tuple(axes), unit)
             # Column-local as declared, or an epilogue's at the unit its restriction proves (`proven`); a
             # prologue's pullback reads its declaration alone (`gemm_route._pulled_launch`).
             local = 1 if column_local(hook) else proven(rule) if name == 'epilogue' else None
@@ -776,7 +786,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                 rule = DenseProgram(rule)
             held = rule if local is None else ColumnLocal(rule, rows_local=True, unit=local)
             return tuning.prepared_as(held)
-        return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
+        return tuning.once_a_call(hook, ('grouped fragment', tuple(arguments), tuple(axes), unit), make)
 
     before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)
     after, handed = hooks.epilogue, hooks.handed
@@ -808,6 +818,11 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         hooks, prologue=before, epilogue=after, handed=handed, prologue_broadcast=()
         if before is not hooks.prologue else hooks.prologue_broadcast, epilogue_broadcast=()
         if after is not hooks.epilogue else hooks.epilogue_broadcast)
+
+
+def _entries_regrouped(hook, structure, *flat):
+    """Present each whole side as the tuple of entries the launch hands its hook."""
+    return hook(*structure.unflatten(flat))
 
 
 def _ones_restored(hook, positions: tuple, tiles: int, *arguments):

@@ -478,19 +478,23 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # (`special_forms`), where `analysis` collects the region.
         with grouped_matmul.weighed_facts() as hooked:
             value = call()
-        return value, hooked_resident(hooked, functools.partial(unhooked_facts, bare)), special_forms(hooked)
+        # The binding knows the actual bank, orientation, padding and side copies. Rebuilding a dense
+        # launch from the extents alone loses those, as well as any split and the prologue's repeated work.
+        plain = unhooked_facts(bare) if _mosaic_launch(hooked) is not None else ()
+        walks = (hooked[-1].seconds if hooked else None, plain[-1].seconds if plain else None)
+        return value, hooked_resident(hooked, plain), special_forms(hooked), walks
 
     def plain():
         # The product with no consumer the launch takes: its prologue alone priced; its rows' widened base
         # recorded, no hook to weigh or stage to price (`Region.staged`), the product traced once.
         if collected is None or (formed is None and compute is None):
             return bare(**prologue)
-        value, resident, forms = (weighed(functools.partial(bare, **prologue)) if formed is not None
-                                  else (bare(), True, None))
+        value, resident, forms, walks = (weighed(functools.partial(bare, **prologue)) if formed is not None
+                                         else (bare(), True, None, (None, None)))
         collected.append(Region(rows_count, lhs.shape[-1], width, operands,
                                 jnp.dtype(out_dtype), precision, operand_bytes, None, 0.0,
                                 float(math.prod(acc.shape) * acc.dtype.itemsize), formed, forms=forms,
-                                resident=resident, widened=compute is not None))
+                                resident=resident, widened=compute is not None, launches=walks))
         return value
 
     if out_fusion is None:
@@ -534,12 +538,12 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     else:
         # A consumer the launch takes as its epilogue is priced (`priced`), its work counted as the launch's
         # body counts it, and its launch's residency weighed against the bare product's.
-        consumed, resident, forms = weighed(hooked)
+        consumed, resident, forms, walks = weighed(hooked)
         collected.append(Region(
             rows_count, lhs.shape[-1], width, operands, jnp.dtype(out_dtype), precision,
             operand_bytes, program, float(sum(side.value.size * side.value.dtype.itemsize for side in sides)),
             float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed, forms=forms,
-            resident=resident, widened=compute is not None,
+            resident=resident, widened=compute is not None, launches=walks,
             permuted_bytes=0.0 if scatter is None else float(sum(
                 2 * side.value.size * side.value.dtype.itemsize + scatter.size * scatter.dtype.itemsize
                 for side in sides if 'rows' in side.axes)),
@@ -1703,10 +1707,9 @@ def unhooked_facts[Value](bare: Callable[[], Value]) -> Sequence[grouped_matmul.
     return found
 
 
-def hooked_resident(hooked: Sequence[grouped_matmul.Weighed],
-                    unhooked: Callable[[], Sequence[grouped_matmul.Weighed]]) -> bool:
+def hooked_resident(hooked: Sequence[grouped_matmul.Weighed], bare: Sequence[grouped_matmul.Weighed]) -> bool:
     """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
-    them, each the last call `grouped_matmul.weighed_facts` collected, `unhooked`'s weighed only where
+    them, each the last call `grouped_matmul.weighed_facts` collected, `bare` weighed only where
     `hooked`'s is a Mosaic launch (kernel-templates §4: a neighbour joins the kernel where the kernel with
     it still holds its residency and stays spill-free; row 9032): the programs a
     multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
@@ -1723,7 +1726,6 @@ def hooked_resident(hooked: Sequence[grouped_matmul.Weighed],
     config = launched.mosaic
     if config is None:
         return False
-    bare = unhooked()
     if not bare:
         return True
     plain = bare[-1].mosaic

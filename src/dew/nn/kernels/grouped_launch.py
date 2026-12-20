@@ -153,6 +153,12 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             # Its epilogue bound too, a grouped call's alike (row 15311): eligibility, derivation, tuning and
             # emission all read the restricted program it emits, a handed-off call's its whole one.
             stated = bound(stated, ba.arguments, epilogue=True)
+            if stated.handed is not None:
+                # Handed off whole (no fragment computes it): the launch's the bare product, bound and
+                # qualified with no epilogue nor its sides, which the call's whole-output evaluator keeps
+                # (`grouped_matmul._output_launch`, its stated arguments; row 18021).
+                stated = dataclasses.replace(stated, epilogue_axes=(), epilogue_dtypes=(), group_tiles=False)
+                return type(ba)(ba.op, {**ba.arguments, 'hooks': stated, 'epilogue_operands': ()})
             return type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
         return ba if stated == hooks else type(ba)(ba.op, {**ba.arguments, 'hooks': stated})
 

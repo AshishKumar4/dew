@@ -53,6 +53,7 @@ from dew.nn.kernels.templates.gemm.boundaries import (
     stepped_rows,
     zero_neighbours_of,
     zeroed_atoms,
+    zeroed_pieces,
     zeroing_columns,
 )
 from dew.nn.kernels.templates.gemm.mosaic_gpu import (
@@ -444,7 +445,7 @@ def _side_tiles(family: mosaic.Family, sides: tuple, wg, origins: dict, group, r
     return at
 
 
-def _read_out_columns(family: mosaic.Family, tiles: Tiles, dtype, epilogue) -> int | None:
+def read_out_columns(family: mosaic.Family, tiles: Tiles, dtype, epilogue) -> int | None:
     """Dew: the columns a `tgmm` tile's epilogue reads its accumulator out at (`hooks.read_out`: a
     column-local hook's narrower staging's on tensor memory), the one read-out its pricing, its traced
     epilogue and its register model read (row 17765: a B300's hook run on 64 columns its plan sized at
@@ -572,7 +573,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
             awaits, finish = _tgmm_finishing(
                 family, tiles, (side_gmems[len(prologue_operands):], side_smems, side_barriers), m=m,
                 o_gmems=o_gmems, partials=None if tail is None else (workspace, ready, pairs), beside=beside,
-                epilogue=epilogue, read=_read_out_columns(family, tiles, out_dtype, epilogue[0]))
+                epilogue=epilogue, read=read_out_columns(family, tiles, out_dtype, epilogue[0]))
             walks = (walk.slots,) if tail is None else (tail.segments, pairs)
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
@@ -1086,8 +1087,16 @@ def _staged_halves(family: mosaic.Family, stages: list, group: tuple, mine: tupl
         # past the stage's end held (`atoms_each` rounds the share up): a thread's few registers a share.
         shares = [(rows_stage.at[:, pl.ds(mine_depth.start + column, atom)], None)
                   for column in range(0, mine_depth.size, atom)]
+        # Its share's whole atoms (none of a stage narrower than one), then a ragged stage's last piece the
+        # columns left (`zeroed_pieces`: a 160-column stage's 32), its owner's alone (row 18022).
         shares += [(cotangent_stage.at[:, pl.ds((first_atom + j) * atom, atom)],
-                    first_atom + j < atoms if short else None) for j in range(atoms_each)]
+                    first_atom + j < atoms if short else None) for j in range(atoms_each)
+                   if atoms and (not isinstance(first_atom, int) or first_atom + j < atoms)]
+        pieces = zeroed_pieces(family, cotangent_stage.dtype, cotangent_stage.shape[1])
+        if pieces[-1][1] < atom:
+            first, columns = pieces[-1]
+            owner = (len(pieces) - 1) // atoms_each * atoms_each
+            shares.append((cotangent_stage.at[:, pl.ds(first, columns)], first_atom == owner))
         slab = None
     else:
         # A core holding its values in scratch memory (`Family.budgets_registers` off: a TPU's VMEM, one

@@ -19,11 +19,13 @@ from .grouped_mosaic import (
     SpanWalks,
     _beside_widths,
     _epilogue_sides,
+    _hook_work,
     _Mosaic,
     _multiprocessors,
     _PaddedArgument,
     _ranged_dims,
     _rows_bytes,
+    _side_bytes,
     _side_dims,
     _width,
 )
@@ -237,16 +239,13 @@ class MosaicTgmm(_Mosaic):
         # Where the derived tile's waves leave multiprocessors idle (`_idles`), its swapped tile besides, each
         # priced as it walks: a balanced tail's merge against the swapped tile's one wave and transpose (the
         # 4B key kernel gradient's at 8,192 to 24,576 rows priced the swapped tile below its balanced pair's).
-        swapped = (self._swapped_tile(ba, target)
-                   if self._swapped(ba, target) is not None and self._idles(ba, tile, target) else None)
+        swapped = self._swapped_tile(ba, target) if tile.splits > 1 or self._idles(ba, tile, target) else None
         return min((tile, *smaller, *(() if swapped is None else (swapped,))),
                    key=lambda each: self._walk_seconds(ba, each, target))
 
     def _idles(self, ba, tile: tiling.Tiles, target) -> bool:
         """Whether the launch at `tile`, unsplit, leaves a wave's share of its multiprocessors idle
         (`pricing.SplitWalk.idles`): its only wave short, or its last, balanced or not."""
-        if tile.splits > 1:
-            return False
         walk = self._priced(ba, tile, target)
         return walk is not None and walk.idles(tile.splits)
 
@@ -255,17 +254,15 @@ class MosaicTgmm(_Mosaic):
         cotangent its rows' operand and its rows the cotangent's, its output transposed after, `_fwd`),
         where its output's tiles fill its waves otherwise: a GH200's key kernel gradient, 2560 x 1024, takes
         nvjet's 128 x 160 over its 1024 x 2560 swapped, one wave of 128 tiles, where unswapped 160 divides no
-        1024 (row 15790). On WGMMA alone, whose cotangent takes parts (`allocations.parts_staged`). None
-        where it runs as it is: grouped, hooked, gathered, scaled or exactly summed, cotangents side by side,
-        rows-contiguous operands, or a split's runs."""
-        from .templates import mosaic_sm90
+        1024 (row 15790). An unsplit transpose also competes with the partials of a split walk.
+        Both orders must read plain dense operands and round the output alike."""
 
         call = ba.arguments
-        families = self._families(ba, target)
-        if (not families or not all(isinstance(family, mosaic_sm90.WgmmaIssuer) for family in families)
-                or self.K_MAJOR or self._scaled or not call.get('dense') or call.get('whole_steps')
+        if (self.K_MAJOR or self._scaled or not call.get('dense') or call.get('whole_steps')
                 or call.get('exact_sums') or call['hooks'] != NO_HOOKS or call.get('beside')
-                or call.get('gather') is not None or call.get('prologue_operands')):
+                or call.get('gather') is not None or call.get('prologue_operands')
+                or not any(family.products_overlap and family.bounded_loads
+                           for family in self._families(ba, target))):
             return None
         return self.bind(call['cotangent'], call['tokens'], call['sizes'], out_dtype=call['out_dtype'],
                          interpret=call['interpret'], dense=True)
@@ -279,7 +276,7 @@ class MosaicTgmm(_Mosaic):
             return None
 
         def unrefused(tile: tiling.Tiles) -> bool:
-            # On WGMMA (`_swaps_at`), and as its launch runs and records it: staged as the swapped call's
+            # As its launch runs and records it: staged as the swapped call's
             # (`_staged`), swapped.
             staged = dataclasses.replace(self._staged(swapped, tile, target), swapped=True)
             return self._swaps_at(ba, tile, target) and not self._refused(ba, staged, target)
@@ -288,13 +285,11 @@ class MosaicTgmm(_Mosaic):
         return None if tile is None else dataclasses.replace(tile, swapped=True)
 
     def _swaps_at(self, ba, tile: tiling.Tiles, target) -> bool:
-        """Whether `tile` runs swapped on its own family (`Tiles.family`, a pin's or a fallback issuer's):
-        WGMMA's alone (`_swapped`)."""
-        from .templates import mosaic_sm90
+        """Whether the tile issues asynchronous products as the swapped walk prices them."""
         from .templates.gemm import pricing
 
         family = pricing.family_of(tile, self._operand_dtype(ba), target)
-        return isinstance(family, mosaic_sm90.WgmmaIssuer)
+        return family.products_overlap and family.bounded_loads
 
     def _walk_seconds(self, ba, tile: tiling.Tiles, target) -> float:
         # A swapped tile's walk is the swapped call's at the tile unswapped and its output's transpose after
@@ -326,7 +321,11 @@ class MosaicTgmm(_Mosaic):
         if sliced is None:
             return tile
         walk = self._priced(ba, sliced, target)
-        if (splits := pricing.best_splits(walk, sliced.stages)) == 1:
+        if walk is None or (splits := pricing.best_splits(walk, sliced.stages)) == 1:
+            return tile
+        # Splitting can change the tile. Compare with the original launch, including its tail,
+        # before committing to the partials' stores and their reduction.
+        if walk.seconds(splits) >= self._walk_seconds(ba, tile, target):
             return tile
         split = dataclasses.replace(sliced, splits=splits)
         return tile if self._refused(ba, split, target) else split
@@ -350,9 +349,8 @@ class MosaicTgmm(_Mosaic):
         side operands' bytes an output element beside it (a momentum's fp32 tile, a column's vectors: read
         whatever hides their latency), and each tile's wait on them, staged whole a share a tile
         (`mosaic_tgmm._side_tiles`), where its family copies them as it finishes (`pricing.side_awaits`)."""
-        from dew._rime import facts as cost
-
-        from .templates.gemm import mosaic_gpu, pricing
+        from .templates.gemm import mosaic_gpu, mosaic_tgmm, pricing
+        from .templates.gemm.locality import effective_hooks
 
         tail = self._planned_tail(ba, tile, target)
         ba = self._aligned(ba, target, config=tile)
@@ -372,21 +370,26 @@ class MosaicTgmm(_Mosaic):
                                  bounded=not (bool(ba.arguments.get('dense')) or whole_steps))
         family = self.launch_family(ba, tile, target)
         part = (tile.share, pricing.tile_columns(tile, family))
+        hooks = effective_hooks(ba)
+        dtype = jnp.dtype(ba.arguments['out_dtype'])
+        columns = mosaic_tgmm.read_out_columns(family, tile, dtype, hooks.after())
+        loaded = pricing.read_out_seconds(tile, family, target, read=columns, stored=dtype.itemsize)
+        finishing = pricing.finishing_seconds(_hook_work(hooks, 'epilogue', family), groups * depth * width,
+                                              target)
         awaits = pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
                                      turns=pricing.walk_turns(tile, family),
                                      tail=None if tail is None else tail.tail)
         # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.moved`).
-        read = cost.stored(*ba.arguments.get('epilogue_operands', ())) / max(groups * depth * width, 1)
+        read = _side_bytes(ba, groups * depth, width)
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
-                           stored=jnp.dtype(ba.arguments['out_dtype']).itemsize
-                           + (0.0 if awaits.moved else read),
+                           stored=dtype.itemsize + (0.0 if awaits.moved else read),
                            copied=read if awaits.moved else 0.0,
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target),
                            serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=tail, awaited=awaits)
+                           else 0.0, tail=tail, awaited=awaits, finishing=finishing, loaded=loaded)
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a

@@ -91,7 +91,6 @@ ROW_ELEMENTS = 2048
 ROW_BLOCKS = 12
 """The heuristic reverse's row blocks a program walks at least, so the two fp32
 partial rows it writes stay a small share of what it reads."""
-MAX_PROGRAMS = 1024
 ROW_BLOCK = 2048
 """A SwiGLU launch's heuristic elements a program (apart or packed), a row's whole up to that many columns
 (`row_block`): on a GH200 (bf16, four warps) faster than 4096 at every row width timed from 1024 to 17,408
@@ -100,10 +99,10 @@ but those whose second 2048-column tile is at most half full (2560, 3072)."""
 
 def row_block(width: int) -> int:
     """A `_Rows` launch's heuristic elements a program over rows `width` wide: `ROW_BLOCK`, or twice it
-    where a row's last tile of `ROW_BLOCK` (`_row_tile`'s columns) is at most half full and its last tile of
+    where a row's last tile of `ROW_BLOCK` is at most half full and its last tile of
     twice it fuller: a program that walks mostly masked columns costs its whole tile's time."""
     def fill(block: int) -> float:
-        columns = _row_tile(width, block)[1]
+        columns = min(block, pl.next_power_of_2(width))
         return (width % columns or columns) / columns
 
     narrow, wider = fill(ROW_BLOCK), fill(2 * ROW_BLOCK)
@@ -1237,9 +1236,9 @@ class RmsBackward(_Relieved):
 
         rows, width = ba.arguments['x'].shape[0], _row_width(ba)
         block = _row_block(width)
-        programs = max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS)))
         scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
         period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
+        programs = max(1, pl.cdiv(rows, period * block * ROW_BLOCKS))
         target = generation.interpreted_target() if interpret else generation.gpu_target()
         ungated = ba.arguments['gate'] is None
         if block == 1:
@@ -1270,13 +1269,11 @@ class RmsBackward(_Relieved):
         # its multiprocessors hold (`_resident`), whatever width the walk refuses.
         share = (4 if ungated else 8) * block * pl.next_power_of_2(width) / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
-        if block == 1 and ungated:
-            programs = _resident(programs, warps, period, target)
-        return ReverseConfig(block, programs, warps)
+        return ReverseConfig(block, _resident(programs, warps, period, target), warps)
 
     def variants(self, ba) -> tuple[ReverseConfig, ...]:
         rows = max(1, 2 * ROW_ELEMENTS // pl.next_power_of_2(_row_width(ba)))
-        return _neighbours(ba.heuristics_config, rows=(1, rows), programs=(1, 2 * MAX_PROGRAMS),
+        return _neighbours(ba.heuristics_config, rows=(1, rows), programs=(1, ba.arguments['x'].shape[0]),
                            warps=WARPS)
 
 
@@ -1825,14 +1822,6 @@ def _gradients(gate, up, dy, coefficient=None):
     return (dy * up) * slope, dy * multiplier
 
 
-def _row_tile(width: int, block: int) -> tuple[int, int]:
-    """A `_Rows` program's rows and columns of its `block` elements over rows of `width`: the whole row up to
-    `block` columns (a power of two), as many rows as the rest holds, so a narrow row's program takes several
-    rather than a lane apiece."""
-    columns = min(block, pl.next_power_of_2(width))
-    return block // columns, columns
-
-
 def _swiglu_arithmetic(gate_dtype, up_dtype, interpret: bool) -> tuple[Callable, Callable]:
     """SwiGLU's forward and reverse arithmetic on one tile of each operand (`rows.pointwise`'s transform):
     the product of fp32 halves (`_product`), SiLU rounded to the gate's dtype, and both gradients
@@ -1881,7 +1870,13 @@ class _Rows(tuning.KernelOp):
     revision: int = 2
 
     def _get_heuristics_config(self, ba) -> BlockConfig:
-        return BlockConfig(row_block(self._width(ba)), 4)
+        from .templates import rows
+
+        width = self._width(ba)
+        block = row_block(width)
+        # One contiguous warpgroup tile per row avoids a mask on every packed range. Keep multiple
+        # rows per program when a row would occupy fewer threads than a warpgroup.
+        return BlockConfig(rows.pointwise_columns(width, block) or block, 4)
 
     def _width(self, ba) -> int:
         """The columns of a row the launch's programs tile: its last operand's."""

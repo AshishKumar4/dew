@@ -113,8 +113,8 @@ def test_a_hooked_launchs_residency_is_judged_against_the_bare_products_mosaic_t
     # A bare tile of one more program a multiprocessor than the hooked one's, on its bundle.
     more = plain._replace(mosaic=dataclasses.replace(plain.mosaic, programs=plain.mosaic.programs + 1))
     hooked = [grouped_matmul.Weighed("mosaic", plain.mosaic, plain.tokens)]
-    assert not fused_gemm.hooked_resident(hooked, lambda: [more])
-    assert fused_gemm.hooked_resident(hooked, lambda: [plain])
+    assert not fused_gemm.hooked_resident(hooked, [more])
+    assert fused_gemm.hooked_resident(hooked, [plain])
 
 
 def test_a_fused_regions_launches_are_lowered_by_lowering_workers(tmp_path):
@@ -269,6 +269,16 @@ def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_
     assert seconds(prologue=formed) - bare >= rows * depth * (width // 256) / special, (bare, special)
     logistic = rows * width / special
     assert bare < seconds(epilogue=jax.nn.sigmoid) < bare + logistic, (bare, logistic)
+
+    # The public fusion analysis must carry this repeated work through to its decision. A single
+    # whole-array SiLU at the device rate is cheaper than the tiled prologue.
+    def projected(x, down, w):
+        return fused_gemm.product(_residual_silu(x, down), w, out_dtype=bf16)
+
+    with generation.assumed(target), generation.chosen(grouped_matmul="mosaic"):
+        quote = fused_gemm.analysis(projected, jax.ShapeDtypeStruct((rows, depth), bf16),
+                                    down, jax.ShapeDtypeStruct((depth, width), bf16))
+    assert quote.fused_seconds >= rows * depth * (width // 256) / special, quote
 
 
 def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():

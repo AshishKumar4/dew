@@ -686,17 +686,27 @@ def test_a_decode_steps_price_reads_each_groups_live_rows_at_its_own_rung(genera
     where its price read every group at the rung of their mean, 16, alike; 256 rows in groups of 1, 0, 185
     and 0 read 8 and three whole rungs' 192 of the 185 rows, 200, its two routed matrices whole, where its
     price split them over the two groups, 186; and a pair's joined rows (`gmm`'s `joined`, its paired
-    matrix beside) read each tile's whole window beside, where its price read them at the rows' rungs."""
+    matrix beside) read each tile's whole window beside, where its price read them at the rows' rungs; and
+    640 rows in groups of 127, 129, 256 and 128, more than their tiles read live, read whole windows a
+    group's tiles laid from its first row (six 128-row windows, eleven 64-row ones), where its price split
+    them over the groups, 640 (row 18023); its stores its launch's 186 rows padded to 192, as 192 rows'
+    are."""
     bf16, depth, width = jnp.bfloat16, 512, 512
     bank = jax.ShapeDtypeStruct((4, depth, width), bf16)
     priced = {}
-    for name, counts in (("ragged", [1, 1, 1, 61]), ("even", [16] * 4), ("few of many", [1, 0, 185, 0])):
+    for name, counts, rows in (("ragged", [1, 1, 1, 61], 64), ("even", [16] * 4, 64),
+                               ("few of many", [1, 0, 185, 0], 186), ("padded", [1, 0, 185, 0], 192),
+                               ("whole", [127, 129, 256, 128], 640)):
         sizes = np.asarray(counts, np.int32)
         op, call, _, target = _grouped_launch(
             lambda x, w, sizes=sizes: gemm.gemm(x, w, sizes, out_dtype=bf16),
-            (jax.ShapeDtypeStruct((sum(counts), depth), bf16), bank), generation_name)
+            (jax.ShapeDtypeStruct((rows, depth), bf16), bank), generation_name)
         with generation.assumed(generation_name):
             priced[name] = op._priced(call, tile, target)
+            if name == "few of many":
+                scattered = type(call)(call.op, {**call.arguments,
+                                                  "scatter": jax.ShapeDtypeStruct((rows,), jnp.int32)})
+                priced["scattered"] = op._priced(scattered, tile, target)
             if name == "ragged":
                 paired = type(call)(call.op, {**call.arguments, "paired": call.arguments["kernel"]})
                 joined = type(call)(call.op, {**paired.arguments, "joined": call.arguments["tokens"]})
@@ -705,6 +715,12 @@ def test_a_decode_steps_price_reads_each_groups_live_rows_at_its_own_rung(genera
     assert all(walk is not None for walk in priced.values()), priced
     assert priced["ragged"].operand_bytes - priced["even"].operand_bytes == 24 * depth * 2, priced
     assert priced["few of many"].operand_bytes == depth * (200 * 2 + 2 * width * 2), priced
+    # Its outputs stored at its launch's rows padded to whole 8s alike, whatever its reads' shape.
+    assert priced["few of many"].stored == priced["padded"].stored, priced
+    scattered = priced["scattered"]
+    assert round(scattered.stored * scattered.bandwidth * scattered.step_seconds) == 186 * width * 2
+    windows = {64: 11 * 64, 128: 6 * 128}[tile.block_m]
+    assert priced["whole"].operand_bytes == depth * (windows * 2 + 4 * width * 2), priced
     assert priced["joined"].operand_bytes - priced["paired"].operand_bytes == 4 * tile.block_m * depth * 2, (
         priced)
 

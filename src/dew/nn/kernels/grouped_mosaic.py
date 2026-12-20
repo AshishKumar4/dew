@@ -110,16 +110,6 @@ def _epilogue_sides(ba) -> tuple:
         ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes, strict=True))
 
 
-def _stored_bytes(ba, rows: int, width: int, *, sides: bool = True) -> float:
-    """The bytes a product's epilogue moves an element of its `rows` x `width` output
-    (`pricing.Walk.priced`'s `stored`): its outputs' as stored (`quantized.output_bytes`), and, with `sides`,
-    its side reads' (`_side_bytes`): none where its finish's copies charge them (`pricing.Awaits.moved`)."""
-    from .templates.gemm import quantized
-
-    stored = quantized.output_bytes(_stored_dtypes(ba), ba.arguments['hooks'].out_forms)
-    return stored + (_side_bytes(ba, rows, width) if sides else 0.0)
-
-
 def _side_bytes(ba, rows: int, width: int) -> float:
     """A product's epilogue operands' bytes over its `rows` x `width` output's elements (an [rows, columns]
     operand's an element, a column vector's a row's share)."""
@@ -1924,23 +1914,16 @@ class MosaicGmm(_Mosaic):
         (`_operand_bytes`), a matrix its groups share read once (`shares_matrix`); its stated groups' work
         their census's (`row_tiles.census`), as the launch states it."""
         from .templates import rings
-        from .templates.gemm import mosaic_gpu, pricing, row_tiles, shares_matrix
+        from .templates.gemm import mosaic_gpu, pricing, quantized, row_tiles, shares_matrix
 
         _, depth, width = self._generated_extents(ba)
         assert depth is not None, "a product's steps run over its depth"
         chained = ba.arguments.get('chained')
         if layouts := self._families(ba, target):
-            _, whole = self._whole_extents(ba, layouts[0])
-            depth, width = whole.get('depth', depth), _width(whole, width)
-            if chained or ba.arguments.get('beside'):
-                # A chained call's depth its products' together, and matrices side by side their widths
-                # together, each padded as its launch pads it (`_aligned_extents`: a site's rank of 320 and
-                # its 4-wide inject 384 and 128 at a 128-column tile, four tiles), as its walk steps them.
-                _, aligned = self._aligned_extents(ba, layouts[0], target, config=tile)
-                if chained:
-                    depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
-                else:
-                    width = _width(aligned, width)
+            _, aligned = self._aligned_extents(ba, layouts[0], target, config=tile)
+            depth = (sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
+                     if chained else aligned.get('depth', depth))
+            width = _width(aligned, width)
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]
@@ -1954,7 +1937,8 @@ class MosaicGmm(_Mosaic):
             walk = pricing.gmm_walk(unswapped, family, rows=width, called=None, width=columns, depth=depth,
                                     groups=None)
             operand_bytes = depth * (width * itemsizes[0] + columns * itemsizes[1])
-            held, out_width = width, columns
+            held = finished = width
+            out_width = columns
         else:
             call = ba.arguments
             sizes, bank, dense = call['sizes'], call['kernel'], bool(call.get('dense'))
@@ -1980,47 +1964,53 @@ class MosaicGmm(_Mosaic):
             # its rows read once for them, the joined rows besides.
             streams = mosaic_gpu.streamed_products(call.get('paired'))
             joined = call.get('joined') is not None
-            # A live schedule's tiles read their rows as its census states them, however many each holds.
-            if active > 0 and routed > active * tile.block_m and not (live and census is not None):
-                operand_bytes = depth * (active * -(-routed // active) * itemsizes[0] * (1 + joined)
-                                         + streams * matrices * width * itemsizes[1])
-                held = rows
-            else:
+            decode = not (active > 0 and routed > active * tile.block_m)
+            # Each stream's rows as its launch's views read them (`mosaic_gpu._live_views`), wherever the
+            # call states its groups as its census lays their windows (`Census.rows_read`: each tile's rung of
+            # its live rows where it reads them alone, else its window; `Census.tiles`), a joined call's
+            # joined rows each tile's whole window; a traced call's rows its groups' mean shape: a decode
+            # step's a tile a group (at the mean group's rung where live), else every row once.
+            if census is not None:
+                read, windows = census.rows_read, census.tiles * pricing.tile_rows(unswapped, family)
+            elif decode:
                 active = min(active, routed)
-                # Each stream's rows as its launch's views read them (`mosaic_gpu._live_views`): the rows' at
-                # each tile's own rung where it reads its live rows alone (a stated call's each tile's,
-                # `Census.rows_read`; a traced call's at its mean group's), a joined call's joined rows each
-                # tile's whole window.
-                if census is not None:
-                    read, windows = census.rows_read, census.tiles * pricing.tile_rows(unswapped, family)
-                else:
-                    windows = active * tile.block_m
-                    mean = -(-routed // max(active, 1))
-                    read = active * rings.live_rung(mean, tile.block_m) if live else windows
-                operand_bytes = depth * ((read + joined * windows) * itemsizes[0]
-                                         + streams * min(active, matrices) * width * itemsizes[1])
-                # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
-                held = axes.whole(rows, row_tiles.TMA_ROWS)
+                windows = active * tile.block_m
+                mean = -(-routed // max(active, 1))
+                read = active * rings.live_rung(mean, tile.block_m) if live else windows
+            else:
+                read = windows = active * -(-routed // active)
+            operand_bytes = depth * ((read + joined * windows) * itemsizes[0]
+                                     + streams * min(active, matrices) * width * itemsizes[1])
+            # Its outputs finished on its launch's rows padded to whole units (`_output_rows`, its census's),
+            # whichever its reads' shape, and stored there but where a scattered launch writes its product's
+            # rows alone, its table's padding writing nowhere (`mosaic_gpu._declared`'s `stored`).
+            finished = self._output_rows(ba, unswapped, family)
+            held = rows if call.get('scatter') is not None else finished
             out_width = width
         step = pricing.step_seconds(unswapped, target, itemsizes, decoded, issued=self._operand_dtype(ba),
                                     terms=mosaic_gpu.formed_terms(self._formed(ba)),
                                     gathered_dtypes=self._gathered_dtypes(ba), gathered_steps=False)
         formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
-                                               outputs=held * out_width)
+                                               outputs=finished * out_width)
         summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
         tail = self._planned_tail(ba, tile, target)
+        read_columns = self._read(ba, unswapped, family)
+        stored = quantized.output_bytes(_stored_dtypes(ba), ba.arguments['hooks'].out_forms)
+        loaded = pricing.read_out_seconds(unswapped, family, target, read=read_columns,
+                                          accumulators=ba.arguments['hooks'].accumulators, stored=stored)
         awaits = pricing.side_awaits(family, (unswapped.share, pricing.tile_columns(unswapped, family)),
-                                     self._read(ba, unswapped, family), _epilogue_sides(ba), target,
+                                     read_columns, _epilogue_sides(ba), target,
                                      turns=pricing.walk_turns(unswapped, family), slots=unswapped.side_slots,
                                      tail=None if tail is None else tail.tail)
+        sides = _side_bytes(ba, rows, width)
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
                            uniform_depth=bool(ba.arguments.get('dense')),
-                           stored=_stored_bytes(ba, rows, width, sides=not awaits.moved),
-                           copied=_side_bytes(ba, rows, width) if awaits.moved else 0.0, itemsizes=itemsizes,
+                           stored=stored + (0.0 if awaits.moved else sides),
+                           copied=sides if awaits.moved else 0.0, itemsizes=itemsizes,
                            multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
-                           tail=tail, finishing=finishing, awaited=awaits)
+                           tail=tail, finishing=finishing, loaded=loaded, awaited=awaits)
 
     def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
                       outputs: int) -> tuple[float, float]:
@@ -2035,6 +2025,7 @@ class MosaicGmm(_Mosaic):
         launch on an H100, where the walk priced none of them."""
         from dew._rime import facts as cost
 
+        from .templates.gemm import pricing
         from .templates.gemm.locality import effective_hooks
 
         hooks = effective_hooks(ba)
@@ -2043,9 +2034,7 @@ class MosaicGmm(_Mosaic):
         formed = 0.0 if prologue is None else cost.walked(cost.repeated(prologue, block), target)
         if self._prologue_rewritten(ba, family):
             formed = max(0.0, formed - (step or 0.0))
-        finishing = 0.0 if epilogue is None else cost.overlapped(
-            cost.units(cost.repeated(epilogue, outputs), cost.rates(target, device=True))[0], target)
-        return formed, finishing
+        return formed, pricing.finishing_seconds(epilogue, outputs, target)
 
     def _slice_bytes(self, ba, config: tiling.Tiles, target) -> int:
         """One depth slice's fp32 partials as a split launch at `config` declares them

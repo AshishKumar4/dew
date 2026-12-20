@@ -13,7 +13,7 @@ from lowered_reads import mosaic_grid
 from dew.nn import programs
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.lowered import kernel_calls
-from dew.nn.kernels.templates import assembled, compiling, emission, outputs, refusals, rows
+from dew.nn.kernels.templates import assembled, compiling, emission, outputs, refusals, rows, scan
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
@@ -147,12 +147,19 @@ def test_one_launch_maps_leaves_of_their_own_shapes_each_at_its_own_scalars():
             jax.eval_shape(copied, jax.ShapeDtypeStruct((2**31 + 7,), jnp.float32))
 
 
-@pytest.mark.parametrize("width", [127, 256])
+@pytest.mark.parametrize("width", [127, 256, 19 * 1024])
 def test_a_packed_map_separates_ranges_and_preserves_result_types(width):
     x = np.random.default_rng(17).integers(-3, 4, (3, 2 * width)).astype(jnp.bfloat16)
     dy = np.full((3, width), 2, np.float32)
     a, b = np.split(x, 2, axis=1)
     _check(_split, (x, dy), (x + x, (a + b).astype(np.float32)))
+    if width % scan.THREADS == 0:
+        # Each contiguous range is tiled exactly. No program straddles a range boundary.
+        with generation.assumed("sm90"):
+            lowered = lowered_for(_split, tuning.shapes((x, dy)), "sm90")
+        (call,) = kernel_calls(lowered, unrun=True)
+        programs = math.prod(mosaic_grid(call.ir))
+        assert programs % x.shape[0] == 0 and dy.size % programs == 0
 
 
 def test_a_wide_packed_map_fits_both_halves_of_each_side_at_its_requested_residency():
