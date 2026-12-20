@@ -922,17 +922,18 @@ def _tgmm_gathered(family, tables: tuple, blocks: dict, interpret, ranges: int, 
     """Dew: a gathered kernel gradient's streams (`family.streams`' arguments, `_gathered`'s for `gmm`): each
     gathered ring (`gathered_rings`: `ring_0` the rows' and their further `ranges`', `ring_1` the
     cotangent's) its producer's gather, or interpreted each of a step's rows its copies
-    (`rings.piece_copies` at the same swizzle)."""
+    in logical row order."""
     names = gathered_rings(gathered_of(tables), ranges)
     swizzles = dict(scales_of.SWIZZLES) if stepped else {}
+    if interpret and names:
+        # The interpreter copies one logical row at a time and has no
+        # physical TMA descriptor or swizzled view of a row's pieces.
+        copies = {name: blocks[name][0][0] for name in names}
+        return {'copies': copies, 'swizzles': swizzles or None}
     if tables[1] is not None and family.gathers_four_rows:
         # A half-lane MMA reads two independent halves of the right operand.
         shape, dtype = blocks['ring_1']
         swizzles['ring_1'] = family.right_swizzle(dtype, shape[-1])
-    if interpret and names:
-        copies = {name: blocks[name][0][0] * rings.piece_copies(*blocks[name], swizzles.get(name), 1)
-                  for name in names}
-        return {'copies': copies, 'swizzles': swizzles or None}
     return {'gathered': names, 'swizzles': swizzles or None}
 
 

@@ -104,7 +104,7 @@ def residency(target, grid, width, vectors, *, scalars=0, scratch=()):
 
 
 def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=(), cluster=1,
-               scalars: int = 0, stated: "cost.Stated | None" = None):
+               scalars: int = 0, stated: "cost.Stated | None" = None, aliases: tuple = ()):
     target = _target()
     family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
     if family is None:
@@ -126,7 +126,7 @@ def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpr
     # A program a step, its body counted (`emission.costed`): the cost XLA's analysis reads of the call.
     kernel = mosaic.kernel(issue, out_type=tuple(written), grid=grid, grid_names=axes, warpgroups=1,
                            interpret=interpret, family=family.name, compiled=compiled, scratch=scratch,
-                           name=name, cluster=cluster,
+                           name=name, cluster=cluster, aliases=aliases,
                            cost=cost.Stated(math.prod(grid)) if stated is None else stated)
     return structure.unflatten(kernel(*given))
 
@@ -324,12 +324,12 @@ def radix_top_k(values, top_k: int, *, tile: int, pad, name: str = "top_k_mask",
         stage_dtype=stage_dtype, held=held, scalars=scalars)
 
 
-def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
+def _masked(entry, operands, out_type, *, name, grid, warps, interpret, aliases: tuple = ()):
     # Mosaic's GMEM load/store primitives have no lane mask. These tiles need
     # masked gathers or scatters, or a lane count different from a warpgroup.
     params = triton.CompilerParams(num_warps=warps, num_stages=1)
     return launches.pallas_call(entry, name=name, grid=grid, out_shape=out_type, interpret=interpret,
-                                compiler_params=params,
+                                compiler_params=params, input_output_aliases=dict(aliases),
                                 cost_estimate=_no_products(operands, out_type))(*operands)
 
 
@@ -527,12 +527,15 @@ def _laid(part: Part, rows: int, width: int) -> tuple[int, ...]:
 
 def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[Part, ...],
               output_parts: tuple[int | Planes, ...], dtypes: tuple, interpret: bool,
-              block: int | None = None, warps: int | None = None, mosaic: bool = True):
+              block: int | None = None, warps: int | None = None, mosaic: bool = True,
+              aliases: tuple[tuple[int, int], ...] = ()):
     """Map corresponding column ranges, splitting packed operands before and packing after the hook.
     `parts` and `output_parts` count equal-width ranges in each matrix (`Part`): packed along its columns,
     stacked along a leading axis (`Planes`) or a value a row (`Scalars`), which the hook takes spread along
     the row. Index the original views so the lowering widens row strides for matrices past four GiB.
-    `mosaic`, whether the hook lowers on Mosaic GPU (`_warpgroups`)."""
+    `mosaic`, whether the hook lowers on Mosaic GPU (`_warpgroups`). Each `aliases` pair
+    reuses an input buffer for an output with the same layout. Each program owns its
+    ranges and reads them all before storing any of them."""
     inputs = tuple(varied_alike(operands))
     first = next(at for at, part in enumerate(parts) if not isinstance(part, Scalars))
     reference, held = inputs[first], parts[first]
@@ -599,8 +602,9 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
 
     if direct:
         return _warpgroup(entry, inputs, out_type, name=name, grid=grid, width=columns,
-                          vectors=live, interpret=interpret)
-    return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret)
+                          vectors=live, interpret=interpret, aliases=aliases)
+    return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret,
+                   aliases=aliases)
 
 
 class _Span(NamedTuple):

@@ -87,6 +87,7 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
         return _pulled(*operands, transform=case.program,
                        parts=(1, *parts) + (rows.Scalars(1),) * len(active), output_parts=parts,
                        dtypes=tuple(each.dtype for each in floating[1:]),
+                       aliases=((1, 0),) if packed else (),
                        interpret=routed.interpreted() or xla_products.interpreted(interpret_on_cpu))
 
     if spec is None:
@@ -117,9 +118,9 @@ def plan(meaning, dtype, floating, group_sizes):
                       frozenset(jnp.dtype(each.dtype) for each in floating), program), spec
 
 
-@tuning.lowered_once(('transform', 'parts', 'output_parts', 'dtypes', 'interpret'))
+@tuning.lowered_once(('transform', 'parts', 'output_parts', 'dtypes', 'aliases', 'interpret'))
 def _pulled(*operands, transform: RowProgram, parts: tuple, output_parts: tuple, dtypes: tuple,
-            interpret: bool) -> tuple:
+            aliases: tuple, interpret: bool) -> tuple:
     """The pullback's rows launch (`rows.pointwise`) of `transform` (the pullback's whole program, each tile
     its restriction, a key as a launch's hook is), lowered once a form (`tuning.lowered_once`), as the
     pointwise SwiGLU's launches are (`norm_swiglu._pointwise`): a model's same-shape layers one launch, its
@@ -129,7 +130,8 @@ def _pulled(*operands, transform: RowProgram, parts: tuple, output_parts: tuple,
     from dew.nn.kernels.templates import rows
 
     return rows.pointwise(operands, transform, name="prologue_pullback", parts=parts,
-                          output_parts=output_parts, dtypes=dtypes, interpret=interpret, mosaic=False)
+                          output_parts=output_parts, dtypes=dtypes, interpret=interpret, mosaic=False,
+                          aliases=aliases)
 
 
 def _row_mask(group_sizes, rows: int) -> jax.Array:

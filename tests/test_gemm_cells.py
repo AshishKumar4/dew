@@ -431,6 +431,7 @@ def test_a_narrow_gradient_compares_the_workspace_of_the_configured_split():
 
     import dew
     from dew.nn.kernels import gemm, options
+    from dew.nn.kernels.lowered import kernel_launches
 
     def gradient(x, dy):
         return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
@@ -446,9 +447,11 @@ def test_a_narrow_gradient_compares_the_workspace_of_the_configured_split():
 
             with options.compiled_with(flags):
                 program = dew.jit(gradient)
-            with generation.routes() as selected:
-                auto = program.lower(*args).compile().memory_analysis()
-            assert [r.kernel for r in selected if r.choice == "grouped_matmul"] == [winner]
+            lowered = program.lower(*args)
+            launches = sum(count for call, count in kernel_launches(lowered)
+                           if call.name.startswith("dew_tgmm"))
+            assert launches == (1 if winner == "mosaic" else 0)
+            auto = lowered.compile().memory_analysis()
             other = "mosaic" if winner == "xla" else "xla"
             with generation.chosen(grouped_matmul=other):
                 forced = program.lower(*args).compile().memory_analysis()
