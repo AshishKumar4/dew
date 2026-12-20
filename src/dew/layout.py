@@ -65,7 +65,6 @@ def _per_token[Out](method: Callable[..., Out]) -> Callable[..., Out]:
     def placed(self, segments, *args, **kwargs) -> Out:
         if kwargs.pop("xp", jnp) is np:
             return method(self, segments, *args, xp=np, **kwargs)
-        # The forks themselves an argument, so their tables read on the automatic axes too.
         segments = jnp.asarray(segments, jnp.int32)
         return inferred_like(method, segments)(self, segments, *args, **kwargs)
     return placed
@@ -324,6 +323,13 @@ class Coordinates:
         document's first token its parent's last (`Forks.predecessors`); in the tail, its document's last
         input, or its parent's last where the document has none."""
         assert self.segments is not None, "predecessors read the rows' documents"
+        if xp is not np:
+            segments = jnp.asarray(self.segments, jnp.int32)
+            return inferred_like(Coordinates._predecessors, segments)(self, xp=xp)
+        return self._predecessors(xp=xp)
+
+    def _predecessors(self, *, xp=jnp):
+        assert self.segments is not None
         segments = xp.asarray(self.segments, np.int32)
         batch, length = segments.shape
         inputs = length - self.finals

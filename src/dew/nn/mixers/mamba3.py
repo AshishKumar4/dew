@@ -537,13 +537,15 @@ class Mamba3(nn.Module):
         if tokens.forks is not None:
             # Each document from the carry its parent leaves, a root from the row's (`forked_scan`); a cached
             # call's carry left as it was.
-            def forked_rule(values, *, valid, starts, state, loads, stores, held):
-                return entered_mamba3(values, dt, A, B, C, lam, theta, state, (loads, stores, held), starts,
-                                      valid=valid, chunk_size=self.chunk_size)
+            def forked_rule(operands, *, valid, starts, state, loads, stores, held):
+                xs, step, rate, keys, queries, mix, angles = operands
+                return entered_mamba3(xs, step, rate, keys, queries, mix, angles, state,
+                                      (loads, stores, held), starts, valid=valid, chunk_size=self.chunk_size)
 
             start = Carried(*(jnp.zeros(shape, wide) for shape in self._shapes(batch)) if carried is None
                             else (leaf.astype(wide) for leaf in carried))
-            out, carried, cache = forked_scan(values, forked_rule, tokens, start), None, ()
+            out, carried, cache = (
+                forked_scan((values, dt, A, B, C, lam, theta), forked_rule, tokens, start), None, ())
         else:
             starts = None if admitted else tokens.starts
 

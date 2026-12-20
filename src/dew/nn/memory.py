@@ -91,6 +91,7 @@ from flax import linen as nn, traverse_util
 from flax.typing import Dtype, PrecisionLike
 
 from dew.layout import Coordinates, prefix_sum, valid_order
+from dew.mesh import inferred_like
 from dew.newton_schulz import NEWTON_SCHULZ, newton_schulz
 from dew.nn import linear
 from dew.nn.activations import logistic
@@ -111,7 +112,7 @@ from dew.nn.precision import softplus
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, memory_chunks
 from dew.nn.scatter import gather_positions
 from dew.nn.scoped import applied_in_scope, fanned_streams
-from dew.nn.sharding import LOW_RANK_FACTORS, rows_like
+from dew.nn.sharding import LOW_RANK_FACTORS, rows_like, typed_mesh
 from dew.quantization import (
     LinearProducts,
     decoded_frozen_fp8,
@@ -587,25 +588,27 @@ class InContextMemory(LinearProducts):
         log_decay = jnp.where(real[..., None], log_kept, 0.0)
 
         def read_w0(view: jax.Array, use: int) -> jax.Array:
-            return jnp.stack([jax.vmap(jax.vmap(functools.partial(
-                self._applied, head, head.initial, wide=True, use=use)))(
-                    view[:, :, index], _at(steps.keys, index, 2))
-                for index, head in enumerate(heads)], axis=2)
+            with typed_mesh(view):
+                return jnp.stack([jax.vmap(jax.vmap(functools.partial(
+                    self._applied, head, head.initial, wide=True, use=use)))(
+                        view[:, :, index], _at(steps.keys, index, 2))
+                    for index, head in enumerate(heads)], axis=2)
 
         value = steps.value - read_w0(steps.key, GRADIENT) if hooks.delta else steps.value
         begins, continued = _documents(steps)
         wide = at_least_fp32(self.dtype)
         if coordinates is not None and coordinates.forks is not None:
             def forked_rule(views, *, valid, starts, state, loads, stores, held):
-                queries, keys, values = views
+                queries, keys, values, decay, write = views
                 return recurrence_chunk.chunk(hooks, recurrence_chunk.Chunk(
-                    queries, keys, values, log_decay=jnp.where(valid[..., None], log_decay, 0.0),
-                    beta=jnp.where(valid[..., None], beta, 0.0), state=state, starts=starts, loads=loads,
+                    queries, keys, values, log_decay=jnp.where(valid[..., None], decay, 0.0),
+                    beta=jnp.where(valid[..., None], write, 0.0), state=state, starts=starts, loads=loads,
                     stores=stores, held=held), max_segments=max_segments)
 
             features = steps.key.shape[-1]
             start = linear.fork_start(held, (real.shape[0], self.heads, features, features), wide)
-            out = linear.forked_scan((steps.query, steps.key, value), forked_rule, coordinates, start)
+            out = linear.forked_scan((steps.query, steps.key, value, log_decay, beta), forked_rule,
+                                     coordinates, start)
             share = _forked_shares(log_decay, real, begins, coordinates,
                                    jnp.zeros((real.shape[0], self.heads), wide) if kept is None else kept)
             return out.astype(wide) + jnp.exp(share)[..., None] * read_w0(steps.query, READ), start, share
@@ -1220,6 +1223,11 @@ def _forked_shares(log_decay: jax.Array, real: jax.Array, begins: jax.Array, coo
     real token (`begins` `[B, S]`), past every real token of each document its chain continues
     (`Forks.ancestors`), whole, and the row's start's share `start` `[B, H]` (a cached call's kept share,
     zero in an uncached one), as the token's own row of its ancestors and itself keeps it."""
+    return inferred_like(_forked_shares_body, log_decay)(log_decay, real, begins, coordinates, start)
+
+
+def _forked_shares_body(log_decay: jax.Array, real: jax.Array, begins: jax.Array, coordinates: Coordinates,
+                        start: jax.Array) -> jax.Array:
     forks = coordinates.forks
     assert forks is not None and coordinates.segments is not None
     documents = jnp.asarray(coordinates.segments, jnp.int32)

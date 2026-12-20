@@ -81,6 +81,7 @@ from .sharding import (
     LogicalAxes,
     automatic_axes,
     constrain,
+    explicit_placement,
     explicit_spec,
     grouped_heads,
     manual_map,
@@ -89,7 +90,9 @@ from .sharding import (
     sequence_heads,
     sequence_shards,
     spec_partitions,
+    typed_mesh,
     whole_along,
+    with_partitions,
 )
 
 Pieces = Sequence[tuple[int, int | None]]
@@ -679,12 +682,9 @@ def forked_conv(x, kernel, coordinates: Coordinates, *, history=None, bias=None,
     `parts`, `dtype` and `activation` are `causal_conv1d`'s. Its documents' histories scatter and gather
     along the row by its documents' tables, which no Explicit placement of a split row takes: an Explicit
     axis splitting any of its arrays, its activations', its layout's or its fork table's, leaves the call to
-    the partitioner, its output placed as `x` lies (`inferred_like`, as `Forks` derives its tables; row
-    17787)."""
-    conv = functools.partial(_forked_conv, parts=parts, dtype=dtype, activation=activation)
-    # Every array of the call's layout (its fork table among them) and its history scopes it.
-    return inferred_like(conv, x, *jax.tree.leaves((coordinates, history)))(x, kernel, coordinates, history,
-                                                                              bias)
+    the partitioner, its output placed as `x` lies (`inferred_like`, as `Forks` derives its tables)."""
+    return inferred_like(_forked_conv, x)(x, kernel, coordinates, history, bias,
+                                          parts=parts, dtype=dtype, activation=activation)
 
 
 def _forked_conv(x, kernel, coordinates: Coordinates, history, bias, *, parts, dtype, activation: bool):
@@ -730,14 +730,52 @@ def forked_scan(convolved, rule, coordinates: Coordinates, start, *, named: bool
     enters table slot `loads[d]` and leaves its final in stored slot `stores[d]`, returning `(output,
     final)`. A document holding no real token passes its parent's memory on, so its children enter that.
     The gradient of a memory entered sums over the documents continuing it. A cached call leaves the cache
-    as it was: no document's final is the row's. The output is named as `held_scan`'s is, unless `named` is
-    False."""
+    as it was: no document's final is the row's. Its document tables scatter and gather along the row via
+    `inferred_like` (`_forked_tables`) while `rule` executes in Explicit mode over sequence-gathered
+    operands (`whole_along`) so closed-over Explicit parameters stay on the active mesh and `out` returns
+    placed like the leading token operand in `convolved`. The output is named as `held_scan`'s is, unless
+    `named` is False."""
     forks = coordinates.forks
     assert forks is not None and coordinates.segments is not None
     if forks.held is None:
         raise ValueError("a recurrent layer reads a call over forks by the final memories its documents "
                          "another continues leave, which its layout bounds (`Forks.held`), and this one "
                          "states no bound")
+    like = next(leaf for leaf in jax.tree.leaves(convolved) if isinstance(leaf, jax.Array))
+    like_placed = explicit_placement(jax.typeof(like))
+    row_axis = (None if like_placed is None or not like_placed.spec.partitions
+                else like_placed.spec.partitions[0])
+    seq_axis = (None if like_placed is None or len(like_placed.spec.partitions) < 2
+                else like_placed.spec.partitions[1])
+    table_like = jax.sharding.PartitionSpec(row_axis, None) if like_placed is not None else like
+    real, begins, loads, stores = inferred_like(
+        lambda coords, _anchor: _forked_tables(coords), table_like)(coordinates, like)
+    gathered = (jax.tree.map(lambda leaf: whole_along(leaf, 1) if isinstance(leaf, jax.Array)
+                             and leaf.ndim >= 2 else leaf, convolved)
+                if seq_axis is not None else convolved)
+    given = jax.tree.map(lambda leaf: leaf[:, None], start)
+    with typed_mesh(like):
+        out, _ = rule(gathered, valid=real, starts=begins, state=given, loads=loads, stores=stores,
+                      held=forks.held)
+    if like_placed is not None and seq_axis is not None:
+        own = explicit_placement(jax.typeof(out))
+        if own is not None:
+            parts = list(spec_partitions(own.spec, out.ndim))
+            parts[0] = row_axis if parts[0] is None else parts[0]
+            parts[1] = seq_axis
+            out_spec = with_partitions(own.spec, tuple(parts))
+            mesh = own.mesh
+        else:
+            out_spec = like_placed.spec.update(
+                partitions=(row_axis, seq_axis, *(None,) * max(0, out.ndim - 2)))
+            mesh = like_placed.mesh
+        out = jax.sharding.reshard(out, jax.sharding.NamedSharding(mesh, out_spec))
+    return recurrence_output(out) if named else out
+
+
+def _forked_tables(coordinates: Coordinates) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    forks = coordinates.forks
+    assert forks is not None and coordinates.segments is not None and forks.held is not None
     documents = jnp.asarray(coordinates.segments, jnp.int32)
     batch, length = documents.shape
     count = forks.count
@@ -770,10 +808,7 @@ def forked_scan(convolved, rule, coordinates: Coordinates, start, *, named: bool
     at = jnp.where(holding, slot, called)
     loads = jnp.zeros((batch, called), jnp.int32).at[rows, at].set(entering, mode="drop")
     stores = jnp.zeros((batch, called), jnp.int32).at[rows, at].set(stored, mode="drop")
-    given = jax.tree.map(lambda leaf: leaf[:, None], start)
-    out, _ = rule(convolved, valid=real, starts=begins, state=given, loads=loads, stores=stores,
-                  held=forks.held)
-    return recurrence_output(out) if named else out
+    return real, begins, loads, stores
 
 
 def _forked(mixed, taps, bias, scan, state_shape: tuple[int, ...], *, coordinates: Coordinates, held,
@@ -791,12 +826,13 @@ def _forked(mixed, taps, bias, scan, state_shape: tuple[int, ...], *, coordinate
     convolved = between(convolved, (segments > 0) if coordinates.valid is None
                         else jnp.asarray(coordinates.valid, bool) & (segments > 0))
 
-    def rule(convolved, *, valid, starts, state, loads, stores, held):
-        return scan(convolved, starts=starts, valid=valid, held=state, sides=sides,
+    def rule(operands, *, valid, starts, state, loads, stores, held):
+        body, side_operands = operands
+        return scan(body, starts=starts, valid=valid, held=state, sides=side_operands,
                     forked=(loads, stores, held))
 
-    return forked_scan(convolved, rule, coordinates, fork_start(held, (mixed.shape[0], *state_shape), wide),
-                       named=named)
+    return forked_scan((convolved, sides), rule, coordinates,
+                       fork_start(held, (mixed.shape[0], *state_shape), wide), named=named)
 
 
 def sequence_split(decode: bool, coordinates: Coordinates) -> int:
