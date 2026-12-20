@@ -1630,9 +1630,11 @@ class ScaledPlan(NamedTuple):
 
 def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, whole: bool | None = None,
                 mx_op: selection.Op = MXFP8, epilogue: Hook | None = None, scalars: tuple = (),
-                forms: tuple | None = None, dense: bool = False, gather=None, decoded=None) -> ScaledPlan:
+                forms: tuple | None = None, dense: bool = False, gather=None, decoded=None,
+                columned: bool = False) -> ScaledPlan:
     """Bind concrete or abstract (`Laid`) codes and scales. The caller supplies the placement of
-    the source operands. The selected route is published only if the caller runs this product."""
+    the source operands. A joined NVFP4 bank carries the tensor scale of each member
+    over its own columns (`columned`). The selected route is published only when used."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicMxGmm()
@@ -1644,9 +1646,10 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
         decoded = jnp.float32 if op is MXFP8 else jnp.bfloat16
     rows = tables[0].shape if tables else lhs.codes.shape[:1]
     if tensor_scaled:
-        vectors = 2 + len(scalars)
-        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, vectors)
-        sides = tiles + (jax.ShapeDtypeStruct(rows, jnp.float32),) * vectors
+        scale_axes = (0, int(columned), *(0 for _ in scalars))
+        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, scale_axes)
+        extents = (rows[0], matrices.codes.shape[-2])
+        sides = tiles + tuple(jax.ShapeDtypeStruct((extents[axis],), jnp.float32) for axis in scale_axes)
     else:
         finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
         sides = tiles
@@ -1672,9 +1675,13 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
 
     def run(lhs, matrices, group_blocks, *sides):
         if tensor_scaled:
-            # The tensor factors follow the side tiles as vectors over the launch's rows.
-            sides += tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
-                           for scale in (lhs.scale, matrices.scale, *scalars))
+            # A single scale is cheapest as a row vector. A joined matrix
+            # already holds the vector of its members' checked scales.
+            def row_scale(scale):
+                return jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
+
+            weight = matrices.scale if columned else row_scale(matrices.scale)
+            sides += (row_scale(lhs.scale), weight, *map(row_scale, scalars))
         operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
 
         def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):

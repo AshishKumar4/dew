@@ -238,24 +238,40 @@ def blockwise_tile(values: jax.Array, encode: Callable) -> tuple[jax.Array, jax.
     return encode(values * inverse), scales
 
 
-def nvfp4_finish(epilogue, vectors: int):
+def tensor_scaled(acc, rows, weights, matrix_axis=1):
+    """Apply the two vectors to the accumulator before rounding. A shared
+    weight scale can travel along rows, independent spans follow columns."""
+    from dew.nn.precision import twice_scaled
+
+    return twice_scaled(acc, jax.lax.broadcast_in_dim(rows, acc.shape, (0,)),
+                        jax.lax.broadcast_in_dim(weights, acc.shape, (matrix_axis,)))
+
+
+def _scaled_sides(acc, sides, scale_axes):
+    n = len(sides) - len(scale_axes)
+    first, second, *rest = sides[n:]
+    value = tensor_scaled(acc, first, second, scale_axes[1])
+    extra = (jax.lax.broadcast_in_dim(v, acc.shape, (0,)) for v in rest)
+    return value, (*sides[:n], *extra)
+
+
+def nvfp4_finish(epilogue, scale_axes: tuple[int, ...]):
     """Scale the accumulator by the operands' tensor scales before applying the consumer. The
     same hook and side axes bind the preview on abstract codes and the executed product."""
     from dew.nn.kernels.templates.gemm import sides as hook_sides
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, column_local
-    from dew.nn.precision import twice_scaled
 
     finish, tiles = hook_sides.finished(epilogue)
-    count = len(tiles)
 
     def scaled(acc, *sides):
-        wide = [jax.lax.broadcast_in_dim(vector, acc.shape, (0,)) for vector in sides[count:]]
-        return finish(twice_scaled(acc, *wide[:2]), *sides[:count], *wide[2:])
+        value, operands = _scaled_sides(acc, sides, scale_axes)
+        return finish(value, *operands)
 
-    emit = (dataclasses.replace(finish, scale_vectors_after=count) if isinstance(finish, QuantizedRows)
+    emit = (dataclasses.replace(finish, scale_axes=scale_axes) if isinstance(finish, QuantizedRows)
             else ColumnLocal(scaled, rows_local=isinstance(finish, ColumnLocal) and finish.rows_local)
             if column_local(finish) else scaled)
-    axes = (hook_sides.LAUNCH_AXES['epilogue'],) * count + (('rows',),) * vectors
+    shape = hook_sides.LAUNCH_AXES['epilogue']
+    axes = (shape,) * len(tiles) + tuple((shape[axis],) for axis in scale_axes)
     return emit, tiles, axes
 
 
@@ -298,7 +314,7 @@ class QuantizedRows:
     needs restricting from the whole product, a codec reading its format's blocks whole. Column-local
     (`hooks.column_local`) where `activation` is none or declared so: its blocks whole at every read-out a
     launch takes (`pricing.read_out_columns`: tcgen05's 32 or 64 columns, a register accumulator's whole or
-    64). `scale_vectors_after`: the sides from which on two fp32 row vectors scale the sums first
+    64). `scale_axes`: the axes of the trailing fp32 vectors that scale the sums first
     (`gemm.nvfp4_block_finished`'s tensor scales). `held`, where given, makes the activation's outputs the
     call's own (a fused region's consumer ending in a stated quantize, `fused_gemm.Quantizing`): its first
     `held` returned as they are, its next the rows quantized in their place, any after it as they are, and
@@ -307,7 +323,7 @@ class QuantizedRows:
     activation: Callable | None = None
     out_dtype: Any = jnp.bfloat16
     recipe: str = "blockwise_fp8"
-    scale_vectors_after: int | None = None
+    scale_axes: tuple[int, ...] = ()
     held: int | None = None
 
     def __post_init__(self):
@@ -331,16 +347,13 @@ class QuantizedRows:
     def emitted(self, acc, read_sides: Callable[[], tuple]) -> Iterator[jax.Array]:
         """Emit the rounded product before quantizing the activation. A consumer can
         release its stored product registers before encoding a block's codes and scale."""
-        sides = () if self.scale_vectors_after is None else read_sides()
-        if self.scale_vectors_after is not None:
-            from dew.nn.precision import twice_scaled
-            n = self.scale_vectors_after
-            first, second, *rest = [jax.lax.broadcast_in_dim(s, acc.shape, (0,)) for s in sides[n:]]
-            acc, sides = twice_scaled(acc, first, second), (*sides[:n], *rest)
+        sides = ()
+        if self.scale_axes:
+            acc, sides = _scaled_sides(acc, read_sides(), self.scale_axes)
         rounded = acc.astype(self.out_dtype)
         if self.held is None:
             yield rounded
-        if self.scale_vectors_after is None:
+        if not self.scale_axes:
             sides = read_sides()
         held, scale = (sides[:-1], sides[-1:]) if self.tensor_scaled else (sides, ())
         codec = _ROWS_CODECS[self.recipe][0]
@@ -365,10 +378,8 @@ class QuantizedRows:
             # tiles as it is, so the codec stays column-local through its binding (`hooks.column_local`): a
             # tcgen05 launch reads it out a narrower chunk (`pricing.hook_stagings`, the pin's 32 columns).
             return self
-        n = len(inputs)-1 if self.scale_vectors_after is None else self.scale_vectors_after
-        sides = inputs[1:1+n]
-        if self.scale_vectors_after is None and self.tensor_scaled:
-            sides = sides[:-1]
+        scales = len(self.scale_axes) or int(self.tensor_scaled)
+        sides = inputs[1:len(inputs) - scales]
         value = jax.ShapeDtypeStruct((rows, columns), self.out_dtype)
         args = (*sides, value)
         if any(a.shape != value.shape for a in args):

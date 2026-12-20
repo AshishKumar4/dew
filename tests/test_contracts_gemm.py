@@ -1188,6 +1188,14 @@ def test_an_expert_permutation_holds_every_order():
     assert_contract(lambda rows: moe._permute(rows, permutation, inverse), (rows,), (direction,), cotangent,
                     "an expert permutation", plain_fn=lambda rows: rows[permutation], taking=BOUND_ORDERS)
 
+    # Two expert blocks with interior padding and an unassigned input row.
+    slots = jnp.asarray([0, 1, 5, 5, 2, 3, 5, 5], jnp.int32)
+    places = jnp.asarray([0, 1, 4, 5, 8], jnp.int32)
+    (padded,) = normal_draw(16619, (8, 3))
+    assert_contract(lambda x: moe._permute(x, slots, places), (rows,), (direction,), padded,
+                    "a padded expert permutation", taking=BOUND_ORDERS,
+                    plain_fn=lambda x: jnp.pad(x[:4].reshape(2, 2, 3), ((0, 0), (0, 2), (0, 0))).reshape(8, 3))
+
 
 ROUTES = np.asarray([3, 0, 5, 1, 4, 2], np.int32)
 """Three tokens' two routes each, slot `2 t + k`, sorted by expert: the order the routes' contracts walk."""

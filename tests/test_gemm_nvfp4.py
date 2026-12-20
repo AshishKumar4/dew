@@ -225,6 +225,22 @@ def test_an_nvfp4_block_products_tensor_scales_are_its_launchs_epilogue():
 
     np.testing.assert_array_equal(np.asarray(gradient("mosaic")), np.asarray(gradient("xla")))
 
+    # Distinct tensor scales meet inside a tile. Both sides of the boundary
+    # must round exactly as two independent projections do.
+    x = lhs.decoded(jnp.bfloat16)
+    left, right = jnp.split(matrices.decoded(jnp.bfloat16), (96,), axis=-1)
+    right = right * jnp.bfloat16(8)
+
+    def project(w, spans=None):
+        return projections.nvfp4_projection(x, w, blocks, out_dtype=x.dtype, spans=spans,
+                                            interpret_on_cpu=True)
+
+    with generation.assumed("sm100"), generation.chosen(nvfp4_block="xla"):
+        reference = jnp.concatenate([project(left), project(right)], axis=-1)
+    with generation.assumed("sm100"), generation.chosen(nvfp4_block="mosaic"):
+        joined = project(jnp.concatenate([left, right], axis=-1), (96, 160))
+    np.testing.assert_array_equal(np.asarray(joined), np.asarray(reference))
+
 
 @INTERPRETS
 def test_a_decode_sized_nvfp4_product_swapped_is_its_decoded_product():
@@ -708,6 +724,37 @@ def test_the_mainloops_nvfp4_decode_lowers_for_cuda(family, decoded):
                               gather=table if gathered else None, packed_rows=packed_rows)
 
     lowered_for(decoding, (rows, words, scales, table), "sm90" if family == "wgmma" else "sm80")
+
+
+@COMPILES_ON_CPU
+def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns_in_the_launch():
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.telemetry import hlo
+
+    def step(x, weights, sizes, dy):
+        def joined(x, weights):
+            return projections.recipe_joined(x, weights, sizes, out_dtype=x.dtype)
+
+        values, pull = jax.vjp(joined, x, weights)
+        return values, pull(dy)
+
+    rows, groups, depth = 385, 4, 512
+    widths = (96, 160)
+    sizes = jax.ShapeDtypeStruct((groups,), jnp.int32)
+    x = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16)
+    weights = tuple(x.update(shape=(groups, depth, width)) for width in widths)
+    dy = tuple(x.update(shape=(rows, width)) for width in widths)
+    with generation.run_precision(NVFP4), projection_role("experts"):
+        lowered = lowered_for(step, (x, weights, sizes, dy), "sm103")
+        module, = hlo.compiled_modules(lowered.compile())
+    # A lossless layout and its inverse need no scatter of activations or
+    # their cotangents, including the unassigned tail of the routed rows.
+    assert not [op.name for op in hlo.instructions(module) if op.opcode in ("scatter", "copy")
+                and len(op.proto.shape.dimensions) == 2 and op.proto.shape.dimensions[-1] == depth]
+    products = [out for call in kernel_calls(lowered, unrun=True) if call.name.startswith("dew_gmm")
+                for out in call.signature[1]
+                if len(out[0]) == 2 and out[0][1] == sum(widths) and out[0][0] >= rows]
+    assert products and {dtype for _, dtype in products} == {"bf16"}, products
 
 
 def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
