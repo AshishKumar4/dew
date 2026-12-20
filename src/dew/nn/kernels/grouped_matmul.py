@@ -96,8 +96,6 @@ class GroupedCase:
     """The arguments and options its call was bound from (`gmm_call`'s, `tgmm_call`'s), which its launch
     takes as stated where the route hands its epilogue off (`_output_launch`): the one statement of the call
     its bindings and its launch read (`case_launch`)."""
-    priced_narrow: bool = False
-    """Whether its matched receipt belongs to `grouped_cells.NARROW_TGMM_RECEIPTS` (`_preferred_grouped`)."""
 
     @property
     def gathered(self) -> bool:
@@ -230,44 +228,11 @@ def _side_free_tgmm(case: GroupedCase):
     return op, ba, target, target.memory_rate
 
 
-def _epilogue_form(hooks: Hooks, made: Made, matrix: tuple[int, int] | None, rows: int, arithmetic: str,
-                   stored: str, groups: int, candidates: tuple[Timed, ...], *,
-                   has_sides: bool) -> tuple | None:
-    """Consumer form of `hooks.epilogue` for receipt matching (`Timed.holds`): already-stated
-    `StatedEpilogue.consumers` for every product, or for an eligible single-output side-free `gemm_t`
-    epilogue matching a `NARROW_TGMM_RECEIPTS` candidate, traced at the call's own legal `matrix` geometry
-    (never a fixed dummy tile that violates `ColumnLocal.unit`, and never probing raw forward hooks whose
-    geometry and output arity differ, row 18012)."""
-    epilogue = hooks.epilogue
-    if not callable(epilogue):
-        return None
-    consumers = given_hook(epilogue)
-    if isinstance(consumers, StatedEpilogue):
-        return consumers.consumers
-    if made is not Made.KERNEL_GRADIENT or has_sides or matrix is None:
-        return None
-    if not any(receipt in NARROW_TGMM_RECEIPTS and matrix in receipt.matrices
-               and receipt.fewest <= rows <= receipt.most and arithmetic == receipt.dtype
-               and receipt.stored in (None, stored) and receipt.groups in (None, groups)
-               for receipt in candidates):
-        return None
-    from . import fused_gemm
-
-    out_dtype = jnp.dtype(stored)
-
-    def stored_output(_, acc: jax.Array) -> jax.Array:
-        out = epilogue(acc)
-        assert isinstance(out, jax.Array)
-        return out.astype(out_dtype)
-
-    return fused_gemm.stated_epilogue(stored_output, (), jax.ShapeDtypeStruct(matrix, jnp.float32))
-
-
-def _tgmm_region(case: GroupedCase):
+def _tgmm_region(case: GroupedCase, *, checked=None):
     """`(region, target)` for a padded memory-bound dense kernel gradient (`fused_gemm.Region`), pricing
     Mosaic's padded walk + alignment pad/slice passes against XLA's unpadded portable dot
     (`gemm_xla.direct_dtype`) + `gemm_xla.stored_through` epilogue/cast fusion; None when ineligible."""
-    checked = _side_free_tgmm(case)
+    checked = _side_free_tgmm(case) if checked is None else checked
     if checked is None:
         return None
     op, ba, target, memory_rate = checked
@@ -331,18 +296,48 @@ def _tgmm_region(case: GroupedCase):
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
     """Prefer XLA for measured padded memory-bound dense kernel gradients (`grouped_cells.NARROW_TGMM_CELLS`,
-    matched via `MEASURED`/`Timed.holds` in `grouped_case`) when `fused_gemm.priced` prices Mosaic's full
-    region past `generation.PARITY` of XLA's unpadded portable region (rows 17916, 18014). Unmeasured
-    cells/consumers, aligned shapes, compute-bound shapes, other generations, and explicit kernel selections
-    stay on Mosaic."""
-    if not case.priced_narrow:
+    matched lazily here via `MEASURED`/`Timed.holds` so explicit `chosen(...)` and `gemm_route._bound_whole`
+    never trace raw epilogues, row 18040) when `fused_gemm.priced` prices Mosaic's full region past
+    `generation.PARITY` of XLA's unpadded portable region (rows 17916, 18014). Unmeasured cells/consumers,
+    aligned shapes, compute-bound shapes, other generations, and explicit kernel selections stay on Mosaic."""
+    checked = _side_free_tgmm(case)
+    if checked is None:
         return None
-    built = _tgmm_region(case)
+    _, ba, target, _ = checked
+    hooks = ba.arguments['hooks']
+    has_epilogue = hooks.epilogue is not None
+    rows, depth, width = case.extents
+    matrix = (depth, width)
+    arithmetic = jnp.dtype(ba.arguments['tokens'].dtype).name
+    stored = jnp.dtype(ba.arguments['out_dtype']).name
+    matching = tuple(
+        receipt for receipt in MEASURED.get(
+            (target.generation, Made.KERNEL_GRADIENT, True, False, has_epilogue), ())
+        if receipt in NARROW_TGMM_RECEIPTS
+        and receipt.holds_operands(matrix, rows, arithmetic, stored, case.groups))
+    if not matching:
+        return None
+    stated = given_hook(hooks.epilogue) if has_epilogue else None
+    if isinstance(stated, StatedEpilogue) and not any(
+            r.holds(matrix, rows, arithmetic, stored, epilogue=stated.consumers, groups=case.groups)
+            for r in matching):
+        return None
+    built = _tgmm_region(case, checked=checked)
     if built is None:
         return None
+    from dew.nn import programs
+
     from . import fused_gemm
+    from .templates.gemm.hooks import consumer_form
 
     region, target = built
+    if has_epilogue and not isinstance(stated, StatedEpilogue):
+        if region.consumers is None:
+            return None
+        form = consumer_form(programs.flattened(region.consumers)[0], 0)
+        if not any(r.holds(matrix, rows, arithmetic, stored, epilogue=form, groups=case.groups)
+                   for r in matching):
+            return None
     mosaic_region_s, xla_region_s, _ = fused_gemm.priced(region, target)
     if mosaic_region_s is None or xla_region_s is None:
         return None
@@ -496,17 +491,14 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # matrix where a receipt timed it (`TOGETHER`), whatever their first matrix's.
     compound = _compound(call)
     together = _together(compound, matrix if options['dense'] else None)
-    # An epilogue a receipt timed on one product's rows as given (`EPILOGUED`, `NARROW_TGMM_CELLS`), matched
-    # through the shared `MEASURED`/`Timed.holds` index at the call's legal geometry (`_epilogue_form`): a
-    # formed call's, a pair's and several products' no cell of theirs.
-    epilogue_candidates = MEASURED.get((name, made, bool(options['dense']), False, True), ())
-    has_epilogue_sides = any(ba.arguments.get('epilogue_operands') for _, ba in call.bound.values())
-    epilogue_form = (_epilogue_form(hooks, made, matrix, rows, arithmetic, stored, groups,
-                                    epilogue_candidates, has_sides=has_epilogue_sides)
-                     if hooks.prologue is None and compound is None
-                     and product.compute == jnp.dtype(jnp.bfloat16) else None)
-    epilogued_by = timed(epilogue=epilogue_form) if epilogue_form is not None else None
-    bare_by = timed() if together is None else None
+    # An epilogue a receipt timed on one product's rows as given (`EPILOGUED`), as the epilogue states it
+    # (`hooks.given_hook`), the product's own bf16 arithmetic (not an fp32 product's parts' probe): a
+    # formed call's, a pair's and several products' no cell of theirs. Raw narrow-TGMM epilogues are matched
+    # lazily in `_preferred_grouped` only when automatic selection asks for them (row 18040).
+    consumers = given_hook(hooks.epilogue)
+    epilogued_by = (timed(epilogue=consumers.consumers) if isinstance(consumers, StatedEpilogue)
+                    and hooks.prologue is None
+                    and compound is None and product.compute == jnp.dtype(jnp.bfloat16) else None)
     if together is not None:
         # Of the arithmetic the receipt timed: its operands' dtype too (an fp16
         # chain inherited the bf16 win).
@@ -514,13 +506,10 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
                       and (receipt.generation, receipt.made) == (name, made)), None)
         matrix_of = together if found is not None else None
     else:
-        found = next((each for each in (formed_by, epilogued_by) if each is not None), None) or bare_by
+        found = next((each for each in (formed_by, epilogued_by) if each is not None), None) or timed()
         matrix_of = matrix if found is not None else None
     # A promoted call's sums are its precision's (`Kind.promoted`): no receipt's route decides it.
     promoted = options['exact_sums'] is True
-    matched_narrow = epilogued_by if hooks.epilogue is not None else bare_by
-    priced_narrow = (not promoted and hooks.prologue is None and compound is None and not has_epilogue_sides
-                     and matched_narrow in NARROW_TGMM_RECEIPTS)
     kind = Kind(bool(options['dense']), made, fp8=fp8, gathered=gathered, scattered=scattered,
                 matrix=None if promoted else matrix_of, formed=formed_by is not None,
                 epilogued=epilogued_by is not None, together=together is not None,
@@ -532,7 +521,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None,
-                       groups=groups, stated=(arguments, options), priced_narrow=priced_narrow)
+                       groups=groups, stated=(arguments, options))
 
 
 def _compound(call) -> tuple[str, tuple] | None:

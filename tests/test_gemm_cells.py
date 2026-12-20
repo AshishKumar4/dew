@@ -467,24 +467,7 @@ def _check_narrow_dw_lowerings() -> None:
 
         # A legal side-free `ColumnLocal(unit=512, rows_local=True)` epilogue at (4, 8192) BF16 must not be
         # traced on a 256-column dummy tile during receipt matching (row 18012).
-        from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
-
-        def unit512_hook(acc):
-            assert acc.shape[-1] % 512 == 0, acc.shape
-            return (acc.reshape(acc.shape[0], -1, 512) * 0.5).reshape(acc.shape).astype(bf16)
-
-        def unit512_dw(dy, x):
-            return gemm.gemm_t(
-                dy, x, None, out_dtype=bf16,
-                epilogue=Hook(ColumnLocal(unit512_hook, unit=512, rows_local=True), ()))
-
-        with generation.routes() as unit512_routes:
-            jax.eval_shape(
-                unit512_dw,
-                jax.ShapeDtypeStruct((32768, 4), bf16),
-                jax.ShapeDtypeStruct((32768, 8192), bf16),
-            )
-        assert any(r.choice == "grouped_matmul" for r in unit512_routes), list(unit512_routes)
+        _check_narrow_dw_epilogue_guards(bf16)
 
     # A multi-output side-free raw forward epilogue at an existing forward receipt cell (sm90 DiT-B) must
     # not be probed as a single-array TGMM consumer before route selection (row 18012).
@@ -502,3 +485,48 @@ def _check_narrow_dw_lowerings() -> None:
                 jax.ShapeDtypeStruct((768, 3072), bf16),
             )
         assert any(r.choice == "grouped_matmul" for r in multi_routes), list(multi_routes)
+
+
+def _check_narrow_dw_epilogue_guards(bf16) -> None:
+    """Verify `ColumnLocal(unit=512, rows_local=True)` at `(4, 8192)` BF16 is traced at legal geometry
+    (row 18012) and explicit `chosen(grouped_matmul='xla')` skips raw narrow-receipt epilogue tracing
+    (row 18040)."""
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+    from dew.nn.kernels.templates.hooks import Hook
+
+    def unit512_hook(acc):
+        assert acc.shape[-1] % 512 == 0, acc.shape
+        return (acc.reshape(acc.shape[0], -1, 512) * 0.5).reshape(acc.shape).astype(bf16)
+
+    def unit512_dw(dy, x):
+        return gemm.gemm_t(
+            dy, x, None, out_dtype=bf16,
+            epilogue=Hook(ColumnLocal(unit512_hook, unit=512, rows_local=True), ()))
+
+    with generation.routes() as unit512_routes:
+        jax.eval_shape(
+            unit512_dw,
+            jax.ShapeDtypeStruct((32768, 4), bf16),
+            jax.ShapeDtypeStruct((32768, 8192), bf16),
+        )
+    assert any(r.choice == "grouped_matmul" for r in unit512_routes), list(unit512_routes)
+
+    def traces_under_xla(depth: int) -> int:
+        count = 0
+
+        def counting_hook(acc):
+            nonlocal count
+            count += 1
+            return acc.astype(bf16)
+
+        with generation.chosen(grouped_matmul="xla"):
+            jax.eval_shape(
+                lambda dy, x: gemm.gemm_t(dy, x, None, out_dtype=bf16, epilogue=Hook(counting_hook, ())),
+                jax.ShapeDtypeStruct((32768, depth), bf16),
+                jax.ShapeDtypeStruct((32768, 8192), bf16),
+            )
+        return count
+
+    narrow_traces, unmeasured_traces = traces_under_xla(4), traces_under_xla(8)
+    assert narrow_traces == unmeasured_traces, (narrow_traces, unmeasured_traces)
