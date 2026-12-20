@@ -1850,12 +1850,16 @@ class StepCompiler[L, E](Ladder[L, E]):
             loaded_pair, loaded_ok = agreed_values(
                 "pre-trace ahead load", load_admitted, lambda pair: pair is not None)
         if loaded_pair is None or not all(loaded_ok):
+            # Actual communicator/memory load refusal on an admitted artifact: retire it and its links so
+            # live planning measures fresh links and never retries the rejected binary (rows 18878, 18907).
+            self.ahead = None
             return None
         step_exe, sampled_exe = loaded_pair
         in_moving = step_exe.in_avals[0][0]
         in_shardings = step_exe.input_shardings[0][0]
         valid_types = isinstance(in_moving, TrainState) and isinstance(in_shardings, TrainState)
         if not all(from_every_process(valid_types)):
+            self.ahead = None
             return None
         assert isinstance(in_moving, TrainState) and isinstance(in_shardings, TrainState)
         candidate, prepared = self._pretraced_candidate(
@@ -1863,13 +1867,19 @@ class StepCompiler[L, E](Ladder[L, E]):
         sampled = None if sampled_exe is None else Companion(None, sampled_exe)
         rung = self.current()
         planned = Planned(first, candidate, step_exe, None, rung, self.rung_now(), sampled=sampled)
-        extra = 0 if unplaced is None or callable(unplaced) else unplaced
-        room = planned.fits(mesh, candidate.held + extra, candidate.built + extra,
-                            placed=unplaced is None)
-        if not room.fit:
-            return None
+        # Land any in-flight checkpoint restore before judging the allocator (matching `FitSearch.fitting`),
+        # so live allocator stats include restored model/optimizer bytes without double-counting (row 18907).
         if callable(unplaced):
             unplaced()
+            extra, is_placed = 0, True
+        elif unplaced is None:
+            extra, is_placed = 0, True
+        else:
+            extra, is_placed = unplaced, False
+        room = planned.fits(mesh, candidate.held + extra, candidate.built + extra, placed=is_placed)
+        if not room.fit:
+            self.ahead = None
+            return None
         validation = stepping.validation(prepared)
         flops, counted = plan_flops(recorded, step_exe)
         chosen = {**rung, 'split': first, 'flops': counted}

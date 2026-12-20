@@ -738,6 +738,10 @@ class BuildTarget:
     GH200's against the canonical H100's), whose own facts its launches derived from (`built_target`): a
     device of another kind is refused (`differences`). None for a generation's canonical GPUs, which stand
     for any of its parts, and for any other platform's (row 13252)."""
+    tpu_compiler: str | None = None
+    """The mapped TPU compiler identity (`dew._builds.tpu_compiler_identity`) a TPU build compiled under,
+    enforced at `BuildTarget.differences` across every executable load boundary (`loaded`, `taken`, `taking`,
+    `runnable`, `pretrace_admits`; row 18876). None for non-TPU builds or unsealed legacy files."""
 
     @staticmethod
     def built(target: GpuTarget, devices: int, memory: int | None = None, *,
@@ -754,7 +758,8 @@ class BuildTarget:
                            computation_flags(), platform.machine(), memory,
                            plugin=plugin_builds() if cuda else "", libraries=cuda_libraries() if cuda else (),
                            topology=None if topology is None else topology_digest(topology), chips=chips,
-                           device_kind=device_kind)
+                           device_kind=device_kind,
+                           tpu_compiler=tpu_compiler_identity() if tpu(target) else None)
 
     @staticmethod
     def of(devices: Sequence) -> BuildTarget:
@@ -784,7 +789,8 @@ class BuildTarget:
         build that loaded none wrote none of its state), and never the topology, which names the compile
         and binds no loader."""
         named = [field.name for field in dataclasses.fields(self)
-                 if field.name not in ("memory", "topology", "libraries", "chips", "device_kind", "flags")]
+                 if field.name not in ("memory", "topology", "libraries", "chips", "device_kind", "flags",
+                                       "tpu_compiler")]
         found = [f"{name} {getattr(self, name)!r}, not {getattr(other, name)!r}" for name in named
                  if getattr(self, name) != getattr(other, name)]
         # The flags that decide what a program computes (`computation_flags`), in their order: text XLA reads
@@ -804,6 +810,8 @@ class BuildTarget:
         # A kind where the build states one (a host's own GPUs'), which a canonical build never does.
         if self.device_kind is not None and other.device_kind != self.device_kind:
             found.append(f"device kind {self.device_kind}, not {other.device_kind}")
+        if self.tpu_compiler is not None and other.tpu_compiler != self.tpu_compiler:
+            found.append(f"TPU compiler {self.tpu_compiler!r}, not {other.tpu_compiler!r}")
         return found
 
     def own_devices(self) -> list:
