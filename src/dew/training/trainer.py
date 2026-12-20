@@ -154,7 +154,7 @@ from dew.training._fit import (
 from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import Counted
-from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held, planned_over
+from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held
 from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
@@ -1828,12 +1828,7 @@ class Trainer(Generic[Loss, Effects]):
                     # a compile refuses it, before the state it would check is traced from that batch.
                     agreed_same("training batch layout", lambda: batch_layout(split_fields(placed_first)[0]))
                     with run.startup.phase("check", "checking the state fits"):
-                        # A plan made over it validated the state, which it does not check again.
-                        if (held := self._compiler.unplaced_validation(planned_over(
-                                handed(placed_first, self._shape.examples), self._shape))) is not None:
-                            self.validation = held
-                        else:
-                            self._fitting(abstract, placed_first)
+                        self._admit_fit(abstract, placed_first, fresh)
                     if fresh is not None:
                         begun = self._compiled_fresh(run, fresh, placed_first)
             elif position is not None:
@@ -1902,7 +1897,8 @@ class Trainer(Generic[Loss, Effects]):
         begun = self._start_compiling(run, fresh) if fresh.resume is None else None
         with run.startup.phase("compile", "compiling the step"), run.held():
             # As the loop hands its step the batch, planned once: where the layout's choice did, not again.
-            if run.searched != planned_over(batch := handed(placed, self._shape.examples), self._shape):
+            if run.searched != self._compiler.plan_signature(
+                    batch := handed(placed, self._shape.examples), self._shape):
                 self._planned_unplaced(run, fresh, batch)
             mesh = self.device_mesh
             if fresh.resume is None:
@@ -1923,27 +1919,37 @@ class Trainer(Generic[Loss, Effects]):
 
     def _compiles_beside(self) -> bool:
         """Whether a start compiles beside its plan: none ahead, host-mastered, guided or retargeted."""
-        return not (self._compiler.ahead is not None or self.host_master or pgle_runs()
-                    or self.lower_for is not None)
+        return not (self._compiler.ahead is not None or self.host_master
+                    or pgle_runs() or self.lower_for is not None)
 
     def _whole_validated(self, state: TrainState, batch: Batch, split: int) -> Validation:
-        """`Layout.validate` of the whole state the run's steps keep between them reading `batch`'s
-        shapes (a marked batch, as the stream gives it) in `split` microbatches: `state` with the
-        accumulation its window pools. The narrow copies are left out: the plan's first rung drops
-        them where the step does not fit with them (`dew.training.planning.FitSearch`)."""
+        """`Layout.validate` of the whole state reading `batch` in `split` microbatches (no narrow copies)."""
         micro = microbatch_shapes(split_fields(batch)[0], split)
-        # Its loss's trace the plan's candidates read again, over the state as they read it, as placed
-        # (`StepCompiler.loss_shaped`, `dew.training._candidates.candidate_for`).
         with self._traced_on(self.device_mesh) as schedule:
             stepping = self._compiler.loss_shaped(self._stepping(), schedule)
             whole = prepared_for(stepping, as_placed(stepping, state), micro, schedule, split,
                                  narrow=False).prepared
         return self._validated(whole)[1]
 
+    @ruled
+    def _admit_fit(self, abstract: TrainState, placed_first: Batch, fresh: Start | None) -> None:
+        """Validate the first batch's state, reusing an unplaced plan or pre-trace AOT hit (row 18791)."""
+        handed_first = handed(placed_first, self._shape.examples)
+        held = self._compiler.unplaced_validation(self._compiler.plan_signature(handed_first, self._shape))
+        if held is None and not self.host_master:
+            self._update_known()
+            self._handed_ahead()
+            placed_vars = abstract.variables if fresh is None else fresh.placed_variables
+            pending = (None if fresh is None else fresh.restoring.result if fresh.restoring is not None
+                       else fresh.unplaced(self.device_mesh))
+            with (_restoring.with_state_objective(self, abstract),
+                  self.phase_passes.scoped(self, self._compiler)):
+                held = self._compiler.pretrace_admit(self._stepping(), abstract, handed_first, placed_vars,
+                                                     unplaced=pending)
+        self.validation = held if held is not None else self._fitting(abstract, placed_first)
+
     def _fitting(self, state: TrainState, batch: Batch) -> Validation:
-        """The report of the whole state the run's steps keep reading `batch` (`_whole_validated`) in
-        the first of the splits its plan may take (`splits`) whose devices hold it, refused, before
-        anything is placed, where none does: the plan picks among them once the state is placed."""
+        """The report of the whole state (`_whole_validated`) in the first split its devices hold."""
         refusals = []
         for split in splits(self._shape.rows, batch, self.device_mesh, self.microbatches, self._shape.split):
             try:
@@ -1955,14 +1961,8 @@ class Trainer(Generic[Loss, Effects]):
     @staticmethod
     def _source_opened(plan: FitPlan, run: FitRun, partition: DataPartition, position: bytes | None
                        ) -> tuple[Iterator[Batch], tuple[Batch, Position | None] | None]:
-        """The training stream of `partition`'s share the run reads, and the first batch it read already
-        with the stream's position after it (`FitRun.primed`, the start's read for its input's shape), where
-        the run reads its stream from its beginning: that stream, handed on; else a stream opened now, the
-        primed one closed."""
+        """The training stream of `partition` and its primed first batch when resuming from start."""
         primed, run.primed = run.primed, None
-        # Handed on where read from the run's position, restored there once (row 9663), not where a relaxed
-        # resume starts a stage again (`FitRun.restarted`); a resume's on every process or none, so each runs
-        # the same collectives (`resumed_on`'s; row 9713: a share that read nothing there agreed alone).
         mine = (primed is not None and primed[0] == partition and primed[4] == position
                 and run.restarted is None)
         if position is not None and jax.process_count() > 1:

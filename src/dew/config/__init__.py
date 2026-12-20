@@ -2167,10 +2167,25 @@ class DecoderRunConfig(RunConfig):
         """`RunConfig._resumed_as`: its loop's passes recomputed in its backward or held (`Loop.remat`) and
         its block read gathered once or where it lies (`Loop.gathered`), memory alone, read as held and as the
         plan's choice, and its θ's start (`Loop.theta_init`), which the checkpoint's θ replaces, as the
-        default (row 17557: a run stating its loop's block gathered resumed none read where it lay)."""
-        loop = (dataclasses.replace(self.loop, remat=False, theta_init=0.0, gathered=False)
-                if isinstance(self.loop, Loop) else self.loop)
-        return dataclasses.replace(self, loop=loop)
+        default (row 17557: a run stating its loop's block gathered resumed none read where it lay), whether
+        the loop lives on the run or on its bound `model`."""
+        runs = {field.name: field.default for field in dataclasses.fields(Loop)
+                if field.metadata.get(_records.RUNS)}
+
+        def _norm_loop(value):
+            if isinstance(value, Loop):
+                return dataclasses.replace(value, **runs)
+            if isinstance(value, Mapping):
+                if "class" in value and isinstance(value.get("fields"), Mapping):
+                    return {**value, "fields": {**value["fields"], **runs}}
+                return {**value, **runs}
+            return value
+
+        loop = _norm_loop(self.loop)
+        model = self.model
+        if isinstance(model, ModelConfig) and model.fields.get("loop") is not None:
+            model = model.with_fields(loop=_norm_loop(model.fields["loop"]))
+        return dataclasses.replace(self, loop=loop, model=model)
 
     def looped(self, start: "Pretrained") -> "Pretrained":
         """`start` with its block run as the run asks: under the run's loop (`loop`), at the run's pass

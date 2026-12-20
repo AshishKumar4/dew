@@ -33,7 +33,7 @@ import threading
 import types
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
-from typing import overload
+from typing import Protocol, overload, runtime_checkable
 
 import _rime
 from dew import _environment
@@ -406,6 +406,16 @@ def states_its_code(values: Sequence[object]) -> bool:
                    for value in values for part in _held(value))
 
 
+@runtime_checkable
+class _Untraced(Protocol):
+    @classmethod
+    def _untraced(cls) -> Mapping[str, str]: ...
+
+
+def _untraced_names(value) -> frozenset[str]:
+    return frozenset(type(value)._untraced()) if isinstance(value, _Untraced) else frozenset()
+
+
 def _held(value) -> Sequence[object]:
     """`value` and every value it holds: a dataclass's fields', a plain class of Dew's attributes, a
     sequence's or a set's members, a mapping's values, each once however often it is held, so a graph that
@@ -420,7 +430,9 @@ def _held(value) -> Sequence[object]:
         seen.add(id(current))
         found.append(current)
         if dataclasses.is_dataclass(current) and not isinstance(current, type):
-            pending.extend(getattr(current, field.name) for field in dataclasses.fields(current))
+            skipped = _untraced_names(current)
+            pending.extend(getattr(current, field.name) for field in dataclasses.fields(current)
+                           if field.name not in skipped)
         elif isinstance(current, (tuple, list, frozenset, set)):
             pending.extend(current)
         elif isinstance(current, Mapping):
@@ -428,9 +440,12 @@ def _held(value) -> Sequence[object]:
         elif not isinstance(current, type) and stated_class(type(current)):
             # A plain class of Dew's holds its values as attributes (an objective's criterion, its model): in
             # its `__dict__`, and in the slots its classes declare where they do (a slotted class has none).
+            # Respect `Objective._untraced()` exclusions across nested objectives (row 18761).
+            skipped = _untraced_names(current)
             if type(current).__dictoffset__:
-                pending.extend(vars(current).values())
-            pending.extend(getattr(current, name) for name in _slots(type(current)) if hasattr(current, name))
+                pending.extend(val for name, val in vars(current).items() if name not in skipped)
+            pending.extend(getattr(current, name) for name in _slots(type(current))
+                           if name not in skipped and hasattr(current, name))
     return found
 
 

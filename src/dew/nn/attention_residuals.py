@@ -821,32 +821,27 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     # The sources it reads a boolean mask of them (`valid > 0`), whichever arithmetic reads it: no cotangent.
     valid = None if valid is None else jnp.asarray(valid) > 0
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    batch_rows = _batch_rows(at, _leaf(values[0])) if adapted else None
-    packed_routed = adapted and batch_rows is None and mixed_sources.walks(values)
-    # A batch row's time rows its product's groups; a mixture's every token's own (a packed refinement's
-    # `[B, S, knots]`) its one group, its shift taking no bias's weights (`adapted_read.shifted`'s `betas`):
-    # where no row walk mixes them per token (a TPU's), its launch's epilogue shifts it (row 17822).
-    grouped = batch_rows is not None or tables.bias is None
-    batch_routed = adapted and grouped and not packed_routed and _shift_launches(values)
-    if batch_routed or packed_routed:
-        sources = tuple(_formed(value) for value in values) if batch_routed else values
-        shifted_partial = (packed_routed and state is not None and _is_partial(values[-1])
-                           and state is values[-1].state)
+    if adapted and _shift_launches(values) and (
+            _batch_rows(at, _leaf(values[0])) is not None
+            or tables.bias is None
+            or mixed_sources.walks(values)):
+        # Preserve `Partial(state, anchor)` into `rows_per_shard` so an Explicit shard with one local example
+        # forms the offset inside `adapted_read.packed_shifted` and reuses `state` without eager
+        # materialization; only form whole sources locally if the shard's grouped GEMM actually runs.
+        shifted_partial = state is not None and _is_partial(values[-1]) and state is values[-1].state
         # A site's starts, its stated floats, a constant of the shift's program; an array of them (a scan's
         # layer row, concrete or traced) an operand of its map.
         stated = isinstance(starts, tuple)
-        read = functools.partial(_adapted_shift if batch_routed else _adapted_packed_shift,
-                                 norm_eps=norm_eps, scaled=scaled,
-                                 **({} if batch_routed else {"shifted_partial": shifted_partial,
-                                                             "active_rows": active_rows}))
+        read = functools.partial(_adapted_shift, norm_eps=norm_eps, scaled=scaled,
+                                 shifted_partial=shifted_partial, active_rows=active_rows)
 
         def shifting(values, at, state, tables, valid, *operand):
             return (read(values, at, state, starts if stated else operand[0], tables, valid),)
-        # Each shard's own rows (`mixed_sources.rows_per_shard`): batch-row reads use the GEMM epilogue,
-        # packed per-token reads use compact in-tile table mixing (`adapted_read.packed_shifted`).
-        operands = (sources, jnp.asarray(at), None if shifted_partial else state, tables, valid,
+        # Each shard's own rows (`mixed_sources.rows_per_shard`): one unified tensor-core shift path
+        # (`_adapted_shift`, row 18759).
+        operands = (values, jnp.asarray(at), None if shifted_partial else state, tables, valid,
                     *(() if stated else (jnp.asarray(starts),)))
-        return mixed_sources.rows_per_shard(shifting, operands, residual_axes(_leaf(sources[0])), (True,),
+        return mixed_sources.rows_per_shard(shifting, operands, residual_axes(_leaf(values[0])), (True,),
                                             rowed=1)[0]
     whole = not _is_partial(values[-1]) or (state is not None and state is not values[-1].state)
     if whole or adapted or not mixed_sources.walks(values):
@@ -873,7 +868,7 @@ def _formed(source):
 def _batch_rows(at, value) -> int | None:
     """The batch rows an adapted read's time rows `at` weigh alike, each its tokens' (`TimeReads`: `[B, 1,
     rows]`, or a scalar time's `[rows]`, one), as its one product's groups take them (`_adapted_shift`);
-    None where they weigh each token its own (`[B, S, rows]`), which `_adapted_packed_shift` reads on GPUs,
+    None where they weigh each token its own (`[B, S, rows]`), which `_adapted_shift` reads on GPUs,
     a mixture's shift launch as its one group elsewhere (`anchored_departure`), XLA's arithmetic otherwise."""
     weights = jnp.shape(at)
     if len(weights) == 1:
@@ -898,51 +893,14 @@ def _shift_launches(values) -> bool:
 
 
 def _adapted_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
-                   valid: jax.Array | None, *, norm_eps: float, scaled: bool, interpret=None) -> jax.Array:
-    """An adapted anchored read of whole sources `values` as one product (`kernels.adapted_read.shifted`, row
-    17674): its shares and the adapters' first product of the stream the starts weigh in XLA's arithmetic
-    (`mixed_sources.adapter_inputs`, `_adapted_low`), then the second product, its epilogue forming the
-    departure and the state's shift (`state`, None for the departure alone in the read's wide dtype) from the
-    sources and each one's weight, `share_s·c_s - ω_s` (`c_s = ω_s + β_s`, `β_s = at @ bias_s` each batch
-    row's), a mixture's `share_s - ω_s` (`kernels.adapted_read`: `starts` a site's tuple of floats a constant
-    of its program, an array its rows' data), rounded once: no wide departure or second product's
-    output written. `interpret`, its row walk and its product interpreted in a CPU process as the GPU it
-    emulates (their own seams)."""
-    from .kernels import mixed_sources
-    from .kernels.adapted_read import shifted as adapted_shifted
-
-    assert tables.adapter_b is not None  # an adapted read's (its caller's)
-    wide, compute = at_least_fp32(values[0].dtype), values[0].dtype
-    shape, width = values[0].shape, values[0].shape[-1]
-    # Its shares and normalized stream in one pass over the sources where a GPU walks them, else XLA's
-    # arithmetic of the same (`mixed_sources.adapter_inputs`), then the adapters' first product.
-    shares, normed = mixed_sources.whole_adapter_inputs(
-        values, at, tables.queries, starts=starts, bias=tables.bias, known=_known(tables, wide), valid=valid,
-        norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(values[0]), interpret=interpret)
-    low = _adapted_low(normed, at, tables, values[0]).astype(compute)
-    rows, rank = tables.adapter_b.shape[0], tables.adapter_b.shape[1]
-    # Each batch row's `β_s = at @ bias_s` (`c_s = ω_s + β_s`); a mixture none.
-    betas = None
-    if tables.bias is not None:
-        weights = jnp.reshape(jnp.asarray(at, wide), (-1, rows))
-        betas = jnp.einsum('ar,rnd->and', weights, tables.bias.astype(wide))
-    held = None if state is None else state.reshape(-1, width)
-    shifted = adapted_shifted(tuple(value.reshape(-1, width) for value in values),
-                              shares.reshape(-1, len(values)), low.reshape(-1, rows * rank),
-                              tables.adapter_b.reshape(rows * rank, width),
-                              starts=starts if isinstance(starts, tuple) else jnp.asarray(starts, wide),
-                              betas=betas, state=held, interpret_on_cpu=interpret is not None)
-    return shifted.reshape(shape)
-
-
-def _adapted_packed_shift(values, at, state: jax.Array | None, starts, tables: ReadTables,
-                          valid: jax.Array | None, *, norm_eps: float, scaled: bool,
-                          shifted_partial: bool = False, active_rows: int | None = None,
-                          interpret=None) -> jax.Array:
-    """An adapted read under per-token packed weights (`at` `[B, S, r]`): `adapter_inputs` mixes compact
-    queries in-tile to produce `(shares, normed)`, `_adapted_low` forms `low` `[..., r, k]`, and
-    `adapted_read.packed_shifted` contracts `low @ adapter_b` on tensor cores under the matmul precision
-    policy while interpolating compact `bias` and shift inputs in exact FP32 inside its store epilogue."""
+                   valid: jax.Array | None, *, norm_eps: float, scaled: bool,
+                   shifted_partial: bool = False, active_rows: int | None = None,
+                   interpret=None) -> jax.Array:
+    """Unified adapted anchored/mixture read on the shared tensor-core GEMM contraction (rows 17674, 17943,
+    18759): computes `(shares, normed)` via factored `mixed_sources.whole_adapter_inputs`, forms `low` via
+    `_adapted_low`, and dispatches multi-batch-row grouped anchored reads (`B > 1` with `bias`) through
+    `adapted_read.shifted` (`shares_matrix`) and all single-group, mixture, and per-token packed reads
+    through `adapted_read.packed_shifted`."""
     from .kernels import adapted_read, mixed_sources
 
     assert tables.adapter_b is not None  # an adapted read's (its caller's)
@@ -950,9 +908,32 @@ def _adapted_packed_shift(values, at, state: jax.Array | None, starts, tables: R
     wide, compute = at_least_fp32(leaf.dtype), leaf.dtype
     shares, normed = mixed_sources.whole_adapter_inputs(
         values, at, tables.queries, starts=starts, bias=tables.bias, known=_known(tables, wide), valid=valid,
-        norm_eps=norm_eps, scaled=scaled, dtype=compute, interpret=interpret)
+        norm_eps=norm_eps, scaled=scaled, dtype=compute, axes=residual_axes(leaf), interpret=interpret)
     low = _adapted_low(normed, at, tables, leaf).astype(compute)
     held = values[-1].state if shifted_partial else state
+    batch_rows = _batch_rows(at, leaf)
+    gpu_packed = mixed_sources.walks(values, interpret)
+    use_shifted = (
+        (batch_rows is not None and tables.bias is not None and (batch_rows > 1 or not gpu_packed))
+        or (tables.bias is None and (not gpu_packed or not any(_is_partial(value) for value in values)))
+    )
+    if use_shifted:
+        formed = tuple(_formed(value) for value in values)
+        shape, width = leaf.shape, leaf.shape[-1]
+        rows, rank = tables.adapter_b.shape[0], tables.adapter_b.shape[1]
+        if tables.bias is None:
+            betas = None
+        else:
+            weights = jnp.reshape(jnp.asarray(at, wide), (-1, rows))
+            betas = jnp.einsum('ar,rnd->and', weights, tables.bias.astype(wide))
+        shifted = adapted_read.shifted(
+            tuple(value.reshape(-1, width) for value in formed),
+            shares.reshape(-1, len(formed)), low.reshape(-1, rows * rank),
+            tables.adapter_b.reshape(rows * rank, width),
+            starts=starts if isinstance(starts, tuple) else jnp.asarray(starts, wide),
+            betas=betas, state=None if held is None else held.reshape(-1, width),
+            interpret_on_cpu=interpret is not None)
+        return shifted.reshape(shape)
     return adapted_read.packed_shifted(
         values, at, shares, starts, tables.bias, low, tables.adapter_b, state=held,
         active_rows=active_rows, interpret=interpret)

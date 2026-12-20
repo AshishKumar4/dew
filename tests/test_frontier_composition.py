@@ -553,3 +553,115 @@ def test_each_mixer_dispatch_and_arm_traces_inside_a_gathered_loops_explicit_reg
         program = jax.jit(rewritten(jax.grad(loss), kernels=True)).trace(tree["params"], rest, ids).jaxpr
     gathered = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "all_gather"]
     assert gathered, case
+
+
+def test_a_large_width_hybrid_looped_step_emits_no_singleton_scatter_or_scalar_adapted_walks():
+    """Rows 18758 and 18759: a 2048-wide 4-layer 3:1 linear/sparse hybrid decoder with MoE, 4-stream
+    gated hyper-connections, and 4-pass adapted `ResidualReads` compiled on `sm103` (`MeshSpec(fsdp=8)`)
+    emits zero singleton-group `scatter-add` (`axes.at_rows`) kernels over wide `[T, 2048]` rows, zero slow
+    scalar `mixed_anchored_adapted*` row/column walks, and zero register spills."""
+    import math
+
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for, kernel_calls, lowered_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.templates import assembled, axes as side_axes
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import Layout, MeshSpec
+
+    # Direct singleton-group `axes.at_rows` backward witness (row 18758): G == 1 expands via
+    # `broadcast_in_dim` whose transpose reduces in parallel without any scatter instruction.
+    def singleton_loss(bias, grad_out, sizes):
+        return jnp.sum(side_axes.at_rows(bias, (side_axes.GROUPS, "columns"), sizes, 8192) * grad_out)
+
+    specs = (jax.ShapeDtypeStruct((1, 2048), jnp.float32),
+             jax.ShapeDtypeStruct((8192, 2048), jnp.float32),
+             jax.ShapeDtypeStruct((1,), jnp.int32))
+    compiled_at = lowered_for(jax.grad(singleton_loss), specs, "sm103").compile()
+    at_insts = list(hlo_instructions(compiled_at).values())
+    assert any("reduce" in inst.op for inst in at_insts), at_insts
+    assert not [inst for inst in at_insts if "scatter" in inst.op or "scatter" in inst.fused], at_insts
+
+    built = MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8))
+    gdn = {"linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_key_head_dim": 128,
+           "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4}
+    qsa = {"indexer_n_heads": 8, "indexer_head_dim": 128, "indexer_budget": 512,
+           "indexer_compress_ratio": 1}
+    kinds = {
+        "linear_attention": {"mixer": {"class": "gated_delta_net", "fields": gdn}},
+        "full_attention": {"mixer": {"class": "qsa_attention", "fields": qsa}},
+    }
+    rule = ResidualReads(
+        block_size=2,
+        read_at=TimeReads(knots=2, anchor_shift=True, shortcut=False),
+        previous_weight=0.0,
+        adapter_rank=32,
+        step_gate=False,
+        memory_lanes=1,
+        identity_keys=True,
+        core_read=True,
+    )
+    seq_len, batch = 1024, 8
+    model = CausalTransformer(
+        vocab_size=4096,
+        emb_features=2048,
+        num_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        partial_rotary_factor=0.25,
+        partial_rotary_type="default",
+        mlp_features=512,
+        max_seq_len=seq_len,
+        dtype="bfloat16",
+        num_layers=4,
+        layer_types=("linear_attention", "linear_attention", "linear_attention", "full_attention"),
+        kinds=kinds,
+        mixture=Mixture(experts=16, top_k=4, shared_features=512),
+        hyper_connections=HyperConnections(hc_mult=4, hc_lowrank=320, head="gated"),
+        pre_norms=False,
+        final_norm=False,
+        loop=Loop(steps=4, layers=(0, 4), step_norm=False, remat=True, backprop_steps=4,
+                  gathered=False, exits=False, router_deltas=True, rule=rule, sampler="exp"),
+    )
+    whole = NamedSharding(built, P())
+    row_sharded = NamedSharding(built, P("fsdp", None))
+    ids = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32, sharding=row_sharded)
+    seg = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32, sharding=row_sharded)
+    pos = jax.ShapeDtypeStruct((batch, seq_len), jnp.int32, sharding=row_sharded)
+    drawn = jax.eval_shape(model.init, jax.random.key(0), ids)
+    tree = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
+                        nn.unbox(drawn))
+    rest = {name: value for name, value in tree.items() if name != "params"}
+
+    def loss(params, rest, tok, s, po):
+        out = model.apply({**rest, "params": params}, tok, train=True, segment_ids=s, positions=po)
+        logits = out[0] if isinstance(out, tuple) else out
+        return jnp.mean(jnp.asarray(logits, jnp.float32) ** 2)
+
+    with (
+        compiling_for("sm103", built),
+        nn.logical_axis_rules(DEFAULT_RULES),
+        boxed(boxed_axes(drawn)),
+        placing(Layout(min_shard=1)),
+        jax.default_matmul_precision("tensorfloat32"),
+    ):
+        lowered = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids, seg, pos).lower()
+        calls = {call.name.split("__")[0] for call in kernel_calls(lowered, unrun=True)}
+        compiled = lowered.compile()
+        bins = assembled.binaries(compiled)
+    assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
+    insts = list(hlo_instructions(compiled).values())
+    singleton_scatters = [inst for inst in insts
+                          if ("scatter" in inst.op or "scatter" in inst.fused)
+                          and inst.element in ("bf16", "f32")
+                          and len(inst.dims) >= 2 and inst.dims[-1] == 2048
+                          and math.prod(inst.dims[:-1]) == 1]
+    assert not singleton_scatters, singleton_scatters[:6]
+    checked = [b for b in bins if b.kernel.split("__")[0].startswith(("dew_gmm", "dew_tgmm", "mixed_"))]
+    assert checked and not any(b.spills or b.frame for b in checked), [
+        (b.kernel, b.registers, b.spills, b.frame) for b in checked if b.spills or b.frame]

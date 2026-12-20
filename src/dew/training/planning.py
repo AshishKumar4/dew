@@ -653,16 +653,17 @@ class Planned:
         """The executable its fit is read by: its sampled step's where it samples, else its own."""
         return self.executable if self.sampled is None else self.sampled.executable
 
-    def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True) -> Room:
+    def fits(self, mesh: Mesh, held: int, built: int = 0, *, sampled: bool = True,
+             placed: bool = True) -> Room:
         """`step_fits` of every program the plan runs, `held` bytes beside each, `built` of them among its
         arguments, each checked where those before it fit: its step, its sampled step where `sampled` and it
         samples, and its commit (rows 15985, 15740), each's headroom read apart (`Room`)."""
-        fit, headroom = step_fits(self.executable, mesh, held, built)
+        fit, headroom = step_fits(self.executable, mesh, held, built, placed=placed)
         if fit and sampled and self.sampled is not None:
-            fit, headroom = step_fits(self.sampled.executable, mesh, held, built)
+            fit, headroom = step_fits(self.sampled.executable, mesh, held, built, placed=placed)
         if not fit or self.commit is None:
             return Room(fit, headroom)
-        committed, commit = step_fits(self.commit.executable, mesh, held, built)
+        committed, commit = step_fits(self.commit.executable, mesh, held, built, placed=placed)
         return Room(committed, headroom, commit)
 
     def record(self) -> dict[str, JSON]:
@@ -1034,7 +1035,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
         stepped = set()
         if planned is not None:
-            stepped.add(self.compiled_key(planned.candidate.lowered, planned.options))
+            if planned.candidate.program is not None:
+                stepped.add(self.compiled_key(planned.candidate.program, planned.options))
             for companion in (planned.sampled, planned.commit):
                 if companion is not None and companion.lowered is not None:
                     stepped.add(self.compiled_key(companion.lowered, planned.options))
@@ -1042,7 +1044,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.executables.pop(key, None)
         self.holding &= stepped
         programs = [each.program for each in self.lowered.values() if each.program is not None]
-        forget_unplanned(programs, None if planned is None else planned.candidate.lowered)
+        forget_unplanned(programs, None if planned is None else planned.candidate.program)
 
     def past_selective(self) -> bool:
         """Whether a "selective" run's climb has put a module at the top of its ladder (`remat_topped`), its
