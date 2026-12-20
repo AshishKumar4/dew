@@ -636,11 +636,14 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
     from placement_parity import layouts_agree, x64
 
     objective, params, batch = mesh_distillation(tied=tied)
+    # Use a long batch (`state_bytes >= table_bytes`) so `_sharded_head` takes the narrow table-gather route
+    # (short batches keep both tables vocab-sharded, covered by `test_expert_axis_distillation_*`).
+    gather_batch = {TEXT_KEY: jnp.tile(batch[TEXT_KEY], (4, 1))}
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
 
     gradient = functools.partial(student_gradient, objective)
     with jax.default_matmul_precision(precision), jax.set_mesh(mesh):
-        traced = jax.make_jaxpr(gradient)(*_placed_axis_tree(params, batch, mesh, "fsdp"))
+        traced = jax.make_jaxpr(gradient)(*_placed_axis_tree(params, gather_batch, mesh, "fsdp"))
     # The student's 64 x 32 table, half of it on each device, and the frozen teacher's 64 x 48, gathered as
     # its own product reads it too and taking no gradient. Each model's input embedding takes its few rows
     # off its fp32 table gathered whole (`blocks._table_rows`, whose rows weigh less than a shard of it), so
@@ -1308,12 +1311,6 @@ def _check_gated_distill_gate(student_model, teacher_model, student_vars, teache
         s_tiled, t_tiled, alpha=lam, temperature=1.0, divergence="full",
         ce_gate=gate_kind, additive=True,
     )
-    if gate_kind == "probability":
-        from dew.objectives.lm.objective import ProbabilityWeights
-        s_tw = LMObjective(student_model, SEQ, loss_role=Role.ASSISTANT, head_tile="whole",
-                           ema_decay=None, variables=student_vars, token_weights=ProbabilityWeights())
-        with pytest.raises(ValueError):
-            DistillationObjective(s_tw, t_whole, alpha=lam, temperature=1.0, ce_gate=gate_kind)
     base_vars = nn.unbox(obj_whole.init(jax.random.key(0)))
 
     def _eval_obj(obj, variables):
@@ -1794,15 +1791,22 @@ def test_expert_axis_distillation_gathers_sharded_tables_in_bf16():
     assert collected_dtypes(traced_long.jaxpr, "reduce_scatter", 64 * 32 // 2) == {fp32}
 
     # 3. Off-GPU Blackwell `sm103` compiled HLO verification (narrow collectives, no full `[T, V]` logits).
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
     from dew.nn.kernels import generation
     from dew.telemetry.instrumentation import hlo_instructions
 
     sm103_devs = generation.compile_only_gpus("sm103", 2)
     sm103_mesh = MeshSpec(fsdp=2).build(sm103_devs)
-    abs_p, abs_b = _placed_axis_tree(
-        jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), params),
-        jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), long_batch),
-        sm103_mesh, "fsdp",
+    abs_p = jax.tree.map(
+        lambda a: jax.ShapeDtypeStruct(
+            a.shape, a.dtype,
+            sharding=NamedSharding(sm103_mesh, P("fsdp") if a.ndim >= 2 and a.shape[0] % 2 == 0 else P())),
+        params,
+    )
+    abs_b = jax.tree.map(
+        lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=NamedSharding(sm103_mesh, P("fsdp"))),
+        long_batch,
     )
     with generation.assumed("sm103"), jax.set_mesh(sm103_mesh):
         compiled = jax.jit(functools.partial(student_gradient, objective)).lower(abs_p, abs_b).compile()

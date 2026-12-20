@@ -272,12 +272,14 @@ def _distill_run(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     rows, positions = targets.shape
     own_tokens = rows * positions
     features, t_features = s_table.shape[1], reference.shape[-1]
-    h_flat = hidden.reshape(own_tokens, features)
-    r_flat = reference.reshape(own_tokens, t_features)
-    t_flat = targets.reshape(own_tokens)
-    w_flat = weights.reshape(own_tokens)
-    k_flat = kept.reshape(own_tokens)
-    tau_flat = temperatures.reshape(own_tokens)
+    # Flatten position-major `(positions, rows)` so all-masked prompt positions stay contiguous and skippable
+    # while still capping every tile strictly at `tile[0]` tokens even when `rows > tile[0]`.
+    h_flat = jnp.swapaxes(hidden, 0, 1).reshape(own_tokens, features)
+    r_flat = jnp.swapaxes(reference, 0, 1).reshape(own_tokens, t_features)
+    t_flat = jnp.swapaxes(targets, 0, 1).reshape(own_tokens)
+    w_flat = jnp.swapaxes(weights, 0, 1).reshape(own_tokens)
+    k_flat = jnp.swapaxes(kept, 0, 1).reshape(own_tokens)
+    tau_flat = jnp.swapaxes(temperatures, 0, 1).reshape(own_tokens)
     if vocab_group:
         h_flat = jax.lax.all_gather(h_flat, vocab_group, axis=0, tiled=True)
         r_flat = jax.lax.all_gather(r_flat, vocab_group, axis=0, tiled=True)
@@ -338,7 +340,7 @@ def _distill_run(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     if vocab_group:
         start = jax.lax.axis_index(vocab_group) * own_tokens
         done = tuple(jax.lax.dynamic_slice_in_dim(v, start, own_tokens, axis=0) for v in done)
-    shaped = tuple(v.reshape(rows, positions) for v in done)
+    shaped = tuple(jnp.swapaxes(v.reshape(positions, rows), 0, 1) for v in done)
     return shaped[:n_outs], shaped[n_outs:]
 
 
@@ -465,19 +467,24 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     d_loss_c, _, d_part_c, _, d_div_c, *_ = cotangents
     has_div = d_div_c is not None
     table_live = 1 in live
-    d_loss = (jnp.zeros((rows, positions), work) if d_loss_c is None else d_loss_c).reshape(own_tokens)
-    d_part = (jnp.zeros((rows, positions), work) if d_part_c is None else d_part_c).reshape(own_tokens)
-    d_div = (jnp.zeros((rows, positions), kl_work) if not has_div else d_div_c).reshape(own_tokens)
+    d_loss = jnp.swapaxes(
+        jnp.zeros((rows, positions), work) if d_loss_c is None else d_loss_c, 0, 1).reshape(own_tokens)
+    d_part = jnp.swapaxes(
+        jnp.zeros((rows, positions), work) if d_part_c is None else d_part_c, 0, 1).reshape(own_tokens)
+    d_div = jnp.swapaxes(
+        jnp.zeros((rows, positions), kl_work) if not has_div else d_div_c, 0, 1).reshape(own_tokens)
     if unit_temp:
-        s_peaks, s_masses, s_rests, tt_peaks, tt_masses, finites = (v.reshape(own_tokens) for v in saved)
+        s_peaks, s_masses, s_rests, tt_peaks, tt_masses, finites = (
+            jnp.swapaxes(v, 0, 1).reshape(own_tokens) for v in saved)
         st_peaks, st_masses = s_peaks, s_masses
     else:
         (s_peaks, s_masses, s_rests, st_peaks, st_masses, tt_peaks, tt_masses,
-         finites) = (v.reshape(own_tokens) for v in saved)
-    h_flat = hidden.reshape(own_tokens, features)
-    r_flat = reference.reshape(own_tokens, t_features)
-    t_flat, w_flat = targets.reshape(own_tokens), weights.reshape(own_tokens)
-    tau_flat = temperatures.reshape(own_tokens)
+         finites) = (jnp.swapaxes(v, 0, 1).reshape(own_tokens) for v in saved)
+    h_flat = jnp.swapaxes(hidden, 0, 1).reshape(own_tokens, features)
+    r_flat = jnp.swapaxes(reference, 0, 1).reshape(own_tokens, t_features)
+    t_flat = jnp.swapaxes(targets, 0, 1).reshape(own_tokens)
+    w_flat = jnp.swapaxes(weights, 0, 1).reshape(own_tokens)
+    tau_flat = jnp.swapaxes(temperatures, 0, 1).reshape(own_tokens)
     if vocab_group:
         gathered = tuple(
             jax.lax.all_gather(arr, vocab_group, axis=0, tiled=True)
@@ -533,7 +540,7 @@ def _distill_bwd(tile: tuple[int, int], products: tuple, ref_cap, predict: bool,
     d_states = running_total(d_states)
     if vocab_group:
         d_states = jax.lax.psum_scatter(d_states, vocab_group, scatter_dimension=0, tiled=True)
-    d_states = d_states.reshape(hidden.shape)
+    d_states = jnp.swapaxes(d_states.reshape(positions, rows, features), 0, 1)
     d_cap = None if d_cap is None else running_total(d_cap).astype(jnp.asarray(cap).dtype)
     if d_cap is not None and vocab_group:
         d_cap = jax.lax.psum(d_cap, vocab_group)
