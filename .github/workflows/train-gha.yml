@@ -81,6 +81,13 @@ jobs:
   # unlanded or red candidate runs can never write to main-scoped GitHub Actions caches.
   warm-cache:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: train-gha-warm-cache-${{ github.ref }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      actions: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -212,10 +219,83 @@ jobs:
         with: &rust-artifacts
           path: ~/.cache/dew/rust-artifacts
           key: ${{ steps.rust-key.outputs.key }}
+      - &verify-rust-cache
+        id: verify-rust
+        name: Verify restored Rust cache receipts
+        if: hashFiles('rust/**') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_root="$HOME/.cache/dew/rust-artifacts"
+          verified_file="$RUNNER_TEMP/rust-verified.txt"
+          : > "$verified_file"
+          rejected=""
+          if [ -d "$cache_root" ]; then
+            for dir in "$cache_root"/*; do
+              [ -e "$dir" ] || [ -L "$dir" ] || continue
+              key=$(basename "$dir")
+              [ "$key" != ".tmp" ] || continue
+              reason=""
+              actual=""
+              if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+                reason="not-dir-or-symlink"
+              else
+                entry="$dir/_rime.abi3.so"
+                receipt="$entry.sha256"
+                if [ ! -f "$entry" ] || [ -L "$entry" ]; then
+                  reason="missing-or-symlink-entry"
+                elif [ ! -s "$entry" ]; then
+                  reason="empty-entry"
+                elif [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
+                  reason="missing-or-symlink-receipt"
+                else
+                  expected=$(tr -d ' \t\r\n' < "$receipt" | tr 'A-F' 'a-f' || true)
+                  case "$expected" in
+                    ''|*[!0-9a-f]*) reason="malformed-receipt" ;;
+                    *)
+                      if [ "${#expected}" -ne 64 ]; then
+                        reason="malformed-receipt"
+                      elif ! actual=$(sha256sum "$entry" | awk '{print $1}'); then
+                        reason="unreadable-entry"
+                      elif [ "$actual" != "$expected" ]; then
+                        reason="digest-mismatch"
+                      fi
+                      ;;
+                  esac
+                fi
+              fi
+              if [ -n "$reason" ]; then
+                echo "verify-rust: rejected cached Rust entry ${key} (${reason})" >&2
+                rejected="${rejected:+${rejected},}${key}:${reason}"
+                rm -rf "$dir"
+              else
+                printf '%s %s\n' "$key" "$actual" >> "$verified_file"
+              fi
+            done
+          fi
+          verified="false"
+          if [ -s "$verified_file" ]; then
+            verified="true"
+          fi
+          {
+            echo "rejected=$rejected"
+            echo "verified=$verified"
+          } >> "$GITHUB_OUTPUT"
+      - id: delete-rejected-rust
+        name: Delete rejected Rust Actions cache entry
+        if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit == 'true' && (steps.verify-rust.outputs.rejected != '' || steps.verify-rust.outputs.verified != 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUST_KEY: ${{ steps.rust-key.outputs.key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          query=$(python3 -c 'import os, urllib.parse; print(urllib.parse.urlencode({"key": os.environ["RUST_KEY"], "ref": os.environ["GITHUB_REF"]}))')
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/caches?${query}"
       - &build-rust-extension
         id: rust-build
         name: Build and verify rust/'s extension once
-        if: hashFiles('rust/**') != '' && (github.job != 'warm-cache' || steps.restore-rust.outputs.cache-hit != 'true')
+        if: hashFiles('rust/**') != '' && (github.job != 'warm-cache' || steps.restore-rust.outputs.cache-hit != 'true' || steps.verify-rust.outputs.rejected != '' || steps.verify-rust.outputs.verified != 'true')
         shell: bash
         run: |
           set -euo pipefail
@@ -241,7 +321,7 @@ jobs:
             echo "key=$built_key"
           } >> "$GITHUB_OUTPUT"
       - name: Publish rust/'s extension to Actions cache
-        if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
+        if: hashFiles('rust/**') != '' && (steps.restore-rust.outputs.cache-hit != 'true' || steps.verify-rust.outputs.rejected != '' || steps.verify-rust.outputs.verified != 'true')
         env:
           BUILT_PREBUILT: ${{ steps.rust-build.outputs.prebuilt }}
           BUILT_KEY: ${{ steps.rust-build.outputs.key }}
@@ -250,13 +330,14 @@ jobs:
           set -euo pipefail
           [ -n "$BUILT_PREBUILT" ] && [ -n "$BUILT_KEY" ] || { echo "warm-cache: missing prebuilt extension" >&2; exit 1; }
           cache_root="$HOME/.cache/dew/rust-artifacts"
+          rm -rf "$cache_root"
           cached_entry="$cache_root/$BUILT_KEY/_rime.abi3.so"
           mkdir -p "$(dirname "$cached_entry")"
           mv -f "$BUILT_PREBUILT" "$cached_entry"
           sha256sum "$cached_entry" | awk '{print $1}' > "$cached_entry.sha256"
           rm -rf "$cache_root/.tmp" "$RUNNER_TEMP/rust-prebuilt"
       - uses: actions/cache/save@v4
-        if: steps.rust-key.outputs.key != '' && steps.restore-rust.outputs.cache-hit != 'true'
+        if: steps.rust-key.outputs.key != '' && (steps.restore-rust.outputs.cache-hit != 'true' || steps.verify-rust.outputs.rejected != '' || steps.verify-rust.outputs.verified != 'true')
         with: *rust-artifacts
 
   lint-plan:
@@ -394,61 +475,7 @@ jobs:
       - uses: actions/cache/restore@v4
         if: matrix.shard.collects && steps.rust-key.outputs.key != ''
         with: *rust-artifacts
-      - &verify-rust-cache
-        id: verify-rust
-        name: Verify restored Rust cache receipts
-        if: hashFiles('rust/**') != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          cache_root="$HOME/.cache/dew/rust-artifacts"
-          verified_file="$RUNNER_TEMP/rust-verified.txt"
-          : > "$verified_file"
-          rejected=""
-          if [ -d "$cache_root" ]; then
-            for dir in "$cache_root"/*; do
-              [ -e "$dir" ] || [ -L "$dir" ] || continue
-              key=$(basename "$dir")
-              [ "$key" != ".tmp" ] || continue
-              reason=""
-              actual=""
-              if [ ! -d "$dir" ] || [ -L "$dir" ]; then
-                reason="not-dir-or-symlink"
-              else
-                entry="$dir/_rime.abi3.so"
-                receipt="$entry.sha256"
-                if [ ! -f "$entry" ] || [ -L "$entry" ]; then
-                  reason="missing-or-symlink-entry"
-                elif [ ! -s "$entry" ]; then
-                  reason="empty-entry"
-                elif [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
-                  reason="missing-or-symlink-receipt"
-                else
-                  expected=$(tr -d ' \t\r\n' < "$receipt" | tr 'A-F' 'a-f' || true)
-                  case "$expected" in
-                    ''|*[!0-9a-f]*) reason="malformed-receipt" ;;
-                    *)
-                      if [ "${#expected}" -ne 64 ]; then
-                        reason="malformed-receipt"
-                      elif ! actual=$(sha256sum "$entry" | awk '{print $1}'); then
-                        reason="unreadable-entry"
-                      elif [ "$actual" != "$expected" ]; then
-                        reason="digest-mismatch"
-                      fi
-                      ;;
-                  esac
-                fi
-              fi
-              if [ -n "$reason" ]; then
-                echo "verify-rust: rejected cached Rust entry ${key} (${reason})" >&2
-                rejected="${rejected:+${rejected},}${key}:${reason}"
-                rm -rf "$dir"
-              else
-                printf '%s %s\n' "$key" "$actual" >> "$verified_file"
-              fi
-            done
-          fi
-          echo "rejected=$rejected" >> "$GITHUB_OUTPUT"
+      - *verify-rust-cache
       # `collect-*` gates fetch their fixtures and put rust/'s extension in place themselves
       # (tools/lint_inputs.sh's `collected`).
       - name: Install locked CPU environment
@@ -785,7 +812,7 @@ jobs:
           cache_root="$HOME/.cache/dew/rust-artifacts"
           verified_file="$RUNNER_TEMP/rust-verified.txt"
           rm -rf "$handoff"
-          mkdir -p "$handoff/prebuilt"
+          mkdir -p "$handoff"
           source="rebuilt"
           if [ -n "$BUILT_PREBUILT" ] && [ -n "$BUILT_KEY" ]; then
             verified_sha=$(awk -v k="$BUILT_KEY" '$1 == k { print $2; exit }' "$verified_file")
@@ -795,17 +822,14 @@ jobs:
                 source="cached"
               fi
             fi
-            mkdir -p "$handoff/prebuilt/$BUILT_KEY"
-            cp "$BUILT_PREBUILT" "$handoff/_rime.abi3.so"
-            mv -f "$BUILT_PREBUILT" "$handoff/prebuilt/$BUILT_KEY/_rime.abi3.so"
+            mv -f "$BUILT_PREBUILT" "$handoff/_rime.abi3.so"
+            printf '%s\n' "$BUILT_KEY" > "$handoff/prebuilt-key"
           else
-            # Historical home-cache pin ignoring DEW_RUST_PREBUILT: stage the built binary and
-            # home cache directory explicitly for shard restoration.
+            # Historical home-cache pin ignoring DEW_RUST_PREBUILT: stage the single built binary
+            # and its kept key names so shard consumers place it where that pin expects it.
             cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
             if [ -d "$cache_root" ]; then
-              mkdir -p "$handoff/kept"
-              cp -a "$cache_root/." "$handoff/kept/"
-              rm -rf "$handoff/kept/.tmp"
+              find "$cache_root" -mindepth 2 -maxdepth 2 -type f -name _rime.abi3.so ! -path "$cache_root/.tmp/*" -printf '%h\n' | xargs -r -n1 basename | sort -u > "$handoff/kept-keys"
             fi
           fi
           echo "shards-plan: Rust handoff source=${source} key=${BUILT_KEY:-legacy} rejected=${RUST_REJECTED:-none}" >&2
@@ -996,17 +1020,23 @@ jobs:
             if not rust_direct_ready:
               no_cargo = runner_tmp / "no-shard-cargo"
               no_cargo.write_text("cargo disabled in shard runners\n")
-              prebuilt_dir = handoff_dir / "prebuilt"
-              kept_dir = handoff_dir / "kept" if (handoff_dir / "kept").is_dir() else prebuilt_dir
-              # Historical home-cache pins (e.g. 16654b00924) read only $HOME/.cache/dew/rust-artifacts/<key>
-              # and ignore DEW_RUST_PREBUILT/DEW_RUST_KEPT: stage the exact planner handoff there too.
+              keys = []
+              for key_file in (handoff_dir / "prebuilt-key", handoff_dir / "kept-keys"):
+                if key_file.is_file():
+                  keys.extend(k.strip() for k in key_file.read_text().splitlines() if k.strip())
+              # Historical home-cache pins (e.g. 16654b00924) read $HOME/.cache/dew/rust-artifacts/<key>
+              # directly; point DEW_RUST_PREBUILT and DEW_RUST_KEPT at that same single keyed view.
               home_kept = Path.home() / ".cache" / "dew" / "rust-artifacts"
               shutil.rmtree(home_kept, ignore_errors=True)
-              if kept_dir.is_dir():
-                shutil.copytree(kept_dir, home_kept)
+              for key in dict.fromkeys(keys):
+                if "/" in key or key in (".", ".."):
+                  raise SystemExit(f"shards-run: invalid Rust handoff key {key!r}")
+                dst = home_kept / key / "_rime.abi3.so"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(handoff_so, dst)
               rust_legacy_env = {
-                "DEW_RUST_PREBUILT": str(prebuilt_dir),
-                "DEW_RUST_KEPT": str(kept_dir),
+                "DEW_RUST_PREBUILT": str(home_kept),
+                "DEW_RUST_KEPT": str(home_kept),
                 "DEW_RUST_HOME": str(no_cargo),
                 "CARGO_TARGET_DIR": str(no_cargo),
               }
