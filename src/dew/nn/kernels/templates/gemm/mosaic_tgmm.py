@@ -100,11 +100,14 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
          mx_scales: tuple | None = None, gather: tuple | None = None, whole_steps: bool = False,
          registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
          runs: int = 1, beside: tuple = (), epilogue=None, epilogue_operands: tuple = (),
-         epilogue_axes: tuple = (), outputs: Beside | None = None) -> jax.Array | tuple[jax.Array, ...]:
+         epilogue_axes: tuple = (), outputs: Beside | None = None, output_rows: int | None = None
+         ) -> jax.Array | tuple[jax.Array, ...]:
     """Each group's rows of `lhs` `[rows, depth]` transposed times its rows of `rhs` `[rows, width]`:
     `[groups, depth, width]` in `out_dtype`, an empty group's zero; `beside`, further cotangents side by side
     (`Beside.gradients`), each one's an output of its own. With `outputs`, one joined stream writes
-    its whole column tiles into separate outputs. The depth must divide by `tiles.block_m` and each
+    its whole column tiles into separate outputs. For block-scaled operands, `output_rows`
+    excludes rows added only to complete the scales' tiles. The depth must divide by
+    `tiles.block_m` and each
     width by `tiles.block_n`, and the tile takes one multiprocessor; `tiles.block_k` is the rows a step takes.
 
     Dew: `prologue(rows, *side_tiles)` transforms each `[block_k, block_m]` stage of `lhs`'s rows (a
@@ -203,8 +206,11 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                        stored=out_dtype.itemsize, gradient=True, plain=unstaged and not exact_sums)
     # Its tiles' CTAs: a pair's tile (`tile_rows`, `tile_columns`) each of its cluster's multiprocessors'.
     programs = launched(family, multiprocessors, walk.slots * tiles.cluster, tail)
+    # Scale tiles determine the physical loads and the walk. A gradient needs
+    # only the logical rows rounded to the store's smallest whole row group.
+    stored = m if output_rows is None else axes.whole(output_rows, TMA_ROWS)
     return _tgmm_streamed(
-        (lhs, rhs, *tables), walk_tables, (k, m, n, g), tiles=tiles, out_dtype=out_dtype,
+        (lhs, rhs, *tables), walk_tables, (k, stored, n, g), tiles=tiles, out_dtype=out_dtype,
         stated=tgmm_stated(walk, tiles, k, runs, dense=dense, whole_steps=whole_steps,
                            tailed=tail is not None, gather=gather), multiprocessors=programs,
         interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,

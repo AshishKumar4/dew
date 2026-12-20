@@ -448,6 +448,8 @@ def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
     """Row 16994: SmolLM2-135M's MX projections (576 to 1536 and back), lowered for a B200: every product
     of their training step, forward, input and kernel gradient, the template's, none refused to XLA for a
     width of no whole scale tiles."""
+    from dew.nn.kernels.lowered import kernel_launches
+
     def trained(x, up, down, cotangent):
         def mlp(x, up, down):
             hidden = projections.recipe_projection(x, up, out_dtype=x.dtype)
@@ -461,6 +463,19 @@ def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
         jax.jit(trained).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     taken = [route.kernel for route in routes if route.choice == generation.Choice.MXFP8]
     assert len(taken) == 6 and set(taken) == {"mosaic"}, taken
+
+    # A narrow expert's down gradient occupies fewer rows than its scale
+    # tile. The launch must not leave a padded fp32 bank for XLA to slice.
+    def gradient(x, dy, sizes):
+        lhs, rhs = (formats.MxFp8.quantized(v, transpose=True, tiled=True) for v in (x, dy))
+        return gemm.block_scaled_gradient(lhs, rhs, sizes, gemm.MXFP8)
+
+    spec = jax.ShapeDtypeStruct
+    with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
+        lowered = jax.jit(gradient).lower(spec((896, 32), jnp.bfloat16), spec((896, 64), jnp.bfloat16),
+                                          spec((4,), jnp.int32))
+    launch, = [call for call, _ in kernel_launches(lowered) if call.name.startswith("dew_tgmm")]
+    assert launch.signature[1][0][0][:2] == (4, 32)
 
 
 @INTERPRETS
@@ -779,8 +794,11 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
     quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them, and
     its gate and up banks joined as their codes alone (`MxFp8.concatenated`), never copied whole."""
+    from jax.extend.mlir import ir
+    from jax.extend.mlir.dialects import stablehlo
+
     from dew.nn import programs
-    from dew.nn.kernels.lowered import kernel_launches
+    from dew.nn.kernels.lowered import kernel_call, kernel_launches, read_operations
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
     (rows, gate, up, down, _), activation = _gated_experts(sizes)
@@ -806,9 +824,22 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
                   if call.name.startswith("mx_gated_quantize")]
     assert any(dtype == "bf16" and n == 2 * up.shape[-1] and coded == (up.shape[-1], m)
                for ((m, n), dtype), (coded, _) in transposed)
-    pull, = [call for call, _ in kernel_launches(trained) if call.name.startswith("prologue_pullback")]
-    assert pull.signature[1] == (pull.signature[0][1],)
-    assert pull.operands[1][-1] == 2 * up.shape[-1]
+
+    def reused(op):
+        if op.name != "stablehlo.custom_call":
+            return None
+        call = kernel_call(ir.StringAttr(op.attributes["call_target_name"]).value, op)
+        if call is None or not call.name.startswith("prologue_pullback"):
+            return None
+        if "output_operand_aliases" not in op.attributes:
+            return None
+        alias, = ir.ArrayAttr(op.attributes["output_operand_aliases"])
+        index = stablehlo.OutputOperandAlias(alias).operand_index
+        return call.signature[0][index], call.signature[1]
+
+    # The pullback reuses the packed gate and up input, whose last reader it is.
+    (packed, outputs), = read_operations(trained, reused)
+    assert packed[0][-1] == 2 * up.shape[-1] and outputs == (packed,)
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
