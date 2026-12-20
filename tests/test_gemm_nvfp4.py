@@ -202,15 +202,16 @@ def test_an_nvfp4_block_products_tensor_scales_are_its_launchs_epilogue():
     apart = np.asarray(twice_scaled(summed, lhs.scale, matrices.scale).astype(jnp.bfloat16))
     np.testing.assert_array_equal(native.view(np.uint16), apart.view(np.uint16))
 
-    def bound(x, bank, bias=None):
-        finish = None if bias is None else Hook(jnp.add, (Side(bias, ("rows", "columns")),))
+    def bound(x, bank, floor=None):
+        finish = None if floor is None else Hook(jnp.maximum, (Side(floor, ("rows", "columns")),))
         plan = gemm.scaled_plan(x, bank, blocks, interpret=False, dtypes=(jnp.float32,), epilogue=finish)
         return plan()[0]
 
     value = twice_scaled(summed, lhs.scale, matrices.scale)
     with generation.chosen(nvfp4_block="xla", mxfp8="xla"):
         np.testing.assert_array_equal(jax.jit(bound)(lhs, matrices), value)
-        np.testing.assert_array_equal(jax.jit(bound)(lhs, matrices, -value), jnp.zeros_like(value))
+        # A pointwise floor exercises every side entry without fusing an add into the last scale.
+        np.testing.assert_array_equal(jax.jit(bound)(lhs, matrices, -value), jnp.abs(value))
 
     def gradient(kernel):
         x = lhs.decoded(jnp.bfloat16)
