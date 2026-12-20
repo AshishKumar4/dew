@@ -81,14 +81,6 @@ def measured_weights(
     return measured
 
 
-def weights(files: list[str], timings: dict, python: str = ci.PYTHONS[0]) -> dict[str, float | None]:
-    """Each file's measured fleet seconds under `python` (`measured_weights`), without source provenance."""
-    return {
-        name: None if item is None else item.seconds
-        for name, item in measured_weights(files, timings, python).items()
-    }
-
-
 def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | None:
     """What `name` took under `python` at the cut its rows in `timings` name, and that cut's count
     (`cuts.measured_cut`, over its rows by their groups, `grouped_rows`)."""

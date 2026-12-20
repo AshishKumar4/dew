@@ -724,11 +724,14 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
         members.extend(nodes)
         complete = complete and bool(nodes)
         whole = files.get(ci.row(python, name, ""))
+        row_time = timings.get("rows", {}).get(ci.row(python, name, group)) if group else None
         if not group and whole is not None:
             # The record of named nodes can lag collection; the whole file's measured cost includes new nodes.
             parts.append(whole)
         elif nodes and all(prefix + n in work for n in nodes):
             parts.append(sum(work[prefix + n] for n in nodes))
+        elif row_time is not None:
+            parts.append(row_time)
         elif whole is not None:
             parts.append(whole / (int(group.split("/")[1]) if group else 1))
         else:
@@ -919,7 +922,7 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                     basis = _measured_basis(
                         timings, python, name, measured_item.cut, recorded, source=measured_item.source,
                     )
-                    extra = max(seconds - basis, 0.0) if basis is not None else 0.0
+                    extra = max(seconds - basis, 0.0) / measured_item.cut if basis is not None else 0.0
                     floored[name] = max(seconds, recorded.cold_floors[name] + extra)
                 else:
                     floored[name] = max(seconds, recorded.cold_floors[name])
@@ -1036,13 +1039,13 @@ def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], tim
     (`gpu`), one such task a GPU. Its rows are the lane's of the file, which no other task of the plan
     names."""
     files = list(rows)
-    weights = ci.weights(files, timings, python)
+    measured = ci.measured_weights(files, timings, python)
     command = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
                "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
                "--cache={cache}", "--processes=1"]
     return [{"name": f"{python}-emulated-{index}", "python": python, "tests": name, "split": "",
              "rows": [ci.row(python, *row) for row in rows[name]],
-             "weight": weights.get(name) or EMULATED_SECONDS,
+             "weight": (item.seconds if (item := measured.get(name)) is not None else None) or EMULATED_SECONDS,
              "gpu": 1, "size": EMULATED_SIZE, "command": command, **stamped}
             for index, name in enumerate(files, start=1)]
 """The cache policies whose tasks run alike what they run (`keyed`): a cold plan's rows are looked up as

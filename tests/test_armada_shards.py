@@ -397,6 +397,25 @@ def _assert_cold_setup_and_census_cuts(ci, tmp_path) -> None:
     ]
     assert len(warm_file_with_cold_split) == 3
     assert all(weight <= ci.session.WALL_CAP for _, weight in warm_file_with_cold_split)
+    # Mixed split cut (90 s warm half = 60 s tests + 30 s setup; 350 s cold half = 320 s tests + 30 s setup):
+    # whole-file cold projection is 640 + 30 = 670 s, splitting at target 650 s into two 350 s groups and
+    # staying whole at target 680 s with weight 670 s (not 640 s or 700 s).
+    mixed_timings = {
+        "rows": {"3.12:tests/test_setup_cold.py#1/2": 90.0, "3.12:tests/test_setup_cold.py#2/2": 350.0},
+        "cold_rows": ["3.12:tests/test_setup_cold.py#2/2"],
+    }
+    mixed_split = [
+        (e["split"], e["weight"])
+        for e in ci.plan(650.0, mixed_timings)
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert mixed_split == [("1/2", 350.0), ("2/2", 350.0)]
+    mixed_whole = [
+        (e["split"], e["weight"])
+        for e in ci.plan(680.0, mixed_timings)
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert mixed_whole == [("", 670.0)]
 
 
 def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(ci, tmp_path):
