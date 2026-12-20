@@ -1495,7 +1495,7 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
     # The temperature at its own width, at least fp32: a float64 one under x64 kept whole, as the whole
     # logits' KL divides by it (row 10978's review: one cast to fp32 states turned 1e-50 into 0). A scalar
     # one goes into a mesh's map whole and is spread over each device's own tokens there (row 17396).
-    temperature = jnp.asarray(temperature)
+    temperature = jax.lax.stop_gradient(jnp.asarray(temperature))
     temperature = temperature.astype(at_least_fp32(temperature.dtype))
 
     def scored(hidden, table, read, excluded, cap, columns, reference_table):
@@ -1529,6 +1529,7 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
         def read_slice(start):
             labels, kept_here, over = (jax.lax.dynamic_slice_in_dim(values, start, per, axis=1)
                                        for values in (targets, kept, temperatures))
+            over = jax.lax.stop_gradient(over)
             own, theirs = (logits(start, *side) for side in sides)
             losses, log_z = label_terms(own, labels)
             taught = jax.lax.stop_gradient(label_terms(theirs, labels)[0])

@@ -113,6 +113,174 @@ def test_a_gpu_steps_options_run_its_dots_apart_where_measured_faster_and_its_ex
     (small, rows), (large, more) = gathered(16), gathered(4096)
     assert more > 100 * rows and small is not None and large == small
 
+    _check_gathered_layer_copy_bytes(model, mesh)
+
     monkeypatch.setenv("XLA_FLAGS", f"--{limit}=3")
     assert overlap(expert=4, fsdp=2) is None
+
+
+def _check_gathered_layer_copy_bytes(model: CausalTransformer, mesh) -> None:
+    """Row 18762: `gathered_layer_bytes` sizes each gathered leaf from canonical traced compute copies
+    (`narrow.program_reads` / `Candidate.copies`), unfolded with `stored_layers`: BF16 MoE routers
+    (`gate/kernel`), BF16 Mamba rank-2 FP32 `A_log`, norms/biases, and FP32 distillation teachers all
+    remain at their exact stored FP32 byte width."""
+    from dew.batch import TEXT_KEY, unboxed
+    from dew.distributed.placement import Layout
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.backbones.layer_names import StoredRow, stored_layers
+    from dew.nn.mixers.mamba import MambaMixer
+    from dew.nn.moe import pass_weighed
+    from dew.nn.sharding import boxed
+    from dew.objectives.base import Step
+    from dew.objectives.distillation import DistillationObjective
+    from dew.training.memory import gathered_layer_bytes
+    from dew.training.narrow import program_reads
+
+    def _trace_copies(obj: LMObjective, placed_vars):
+        sample = {TEXT_KEY: jax.ShapeDtypeStruct((2, 17), jnp.int32)}
+        plain = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), placed_vars)
+        step = Step(jnp.asarray(0, jnp.int32), jax.random.key(0), None)
+        closed = jax.make_jaxpr(lambda variables, batch: obj.loss(variables, batch, step)[0])(plain, sample)
+        return program_reads(closed, plain, within=("params",)).casts
+
+    def _placed_of(obj):
+        shapes = unboxed(jax.eval_shape(obj.init, jax.random.key(0)))
+        with boxed(obj.parameter_axes):
+            placement = Layout(min_shard=1).shardings(mesh, shapes)
+        return jax.tree.map(lambda leaf, laid: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=laid),
+                            shapes, placement)
+
+    def _layer0_leaf_bytes(obj, placed_vars, predicate) -> int:
+        unfolded = jax.eval_shape(
+            lambda tree: jax.tree.map(
+                lambda leaf: jnp.zeros(leaf.shape, leaf.dtype) if isinstance(leaf, StoredRow) else leaf,
+                stored_layers(obj, tree, banks=True)),
+            jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), placed_vars))
+        return sum(
+            leaf.size * jnp.dtype(leaf.dtype).itemsize
+            for path, leaf in jax.tree_util.tree_flatten_with_path(unfolded)[0]
+            if any(str(k.key) == "layers_0" for k in path if isinstance(k, jax.tree_util.DictKey))
+            and predicate(tuple(str(k.key) for k in path[1:] if isinstance(k, jax.tree_util.DictKey)))
+        )
+
+    moe_bf16 = LMObjective(model.clone(num_layers=2, dtype=jnp.bfloat16,
+                                       mixture=Mixture(experts=4, top_k=2)), 16)
+    moe_fp32 = LMObjective(model.clone(num_layers=2, dtype=jnp.float32,
+                                       mixture=Mixture(experts=4, top_k=2)), 16)
+    moe_placed = _placed_of(moe_bf16)
+    moe_copies = _trace_copies(moe_bf16, moe_placed)
+    moe_bf16_bytes = gathered_layer_bytes(moe_bf16, moe_placed, copies=moe_copies)
+    moe_fp32_bytes = gathered_layer_bytes(moe_fp32, moe_placed)
+    router_keys = [
+        tuple(str(k.key) for k in path[1:] if isinstance(k, jax.tree_util.DictKey))
+        for path, _ in jax.tree_util.tree_flatten_with_path(moe_placed)[0]
+        if pass_weighed(tuple(str(k.key) for k in path[1:] if isinstance(k, jax.tree_util.DictKey)))
+    ]
+    router_bytes = _layer0_leaf_bytes(moe_bf16, moe_placed, pass_weighed)
+    assert router_keys and router_bytes > 0 and moe_bf16_bytes is not None and moe_fp32_bytes is not None
+    assert all(key not in moe_copies for key in router_keys)
+    # Flipping ONLY the FP32 router leaf to BF16 in `copies` drops gathered layer bytes by exactly half the
+    # router's stored FP32 bytes (proving the router is charged at full FP32 without name/rank guessing).
+    with_narrow_router = gathered_layer_bytes(
+        moe_bf16, moe_placed, copies={**moe_copies, **{k: jnp.dtype(jnp.bfloat16) for k in router_keys}})
+    assert with_narrow_router is not None
+    assert moe_bf16_bytes - with_narrow_router == router_bytes // 2, (
+        moe_bf16_bytes, with_narrow_router, router_bytes)
+    assert moe_bf16_bytes < moe_fp32_bytes
+
+    # Sharded BF16 Mamba decoder: rank-2 FP32 `A_log` is read in FP32 (`mixers/mamba.py`) so `program_reads`
+    # omits it from `copies` and `gathered_layer_bytes` charges it at full FP32 (not BF16).
+    mamba_bf16 = LMObjective(
+        model.clone(
+            num_layers=2, dtype=jnp.bfloat16, layer_types=("mamba", "mamba"),
+            kinds={"mamba": {"mixer": MambaMixer(
+                intermediate_size=64, state_size=8, time_step_rank=4, conv_kernel=4)}}),
+        16,
+    )
+    mamba_placed = _placed_of(mamba_bf16)
+    mamba_copies = _trace_copies(mamba_bf16, mamba_placed)
+    a_log_entries = [
+        (tuple(str(k.key) for k in path[1:] if isinstance(k, jax.tree_util.DictKey)), leaf)
+        for path, leaf in jax.tree_util.tree_flatten_with_path(mamba_placed)[0]
+        if any(str(k.key) == "A_log" for k in path if isinstance(k, jax.tree_util.DictKey))
+    ]
+    a_log_bytes = _layer0_leaf_bytes(mamba_bf16, mamba_placed, lambda names: "A_log" in names)
+    assert a_log_entries and a_log_bytes > 0
+    assert all(leaf.dtype == jnp.float32 for _, leaf in a_log_entries)
+    assert all(key not in mamba_copies for key, _ in a_log_entries)
+    mamba_bytes = gathered_layer_bytes(mamba_bf16, mamba_placed, copies=mamba_copies)
+    mamba_narrow_a_log = gathered_layer_bytes(
+        mamba_bf16, mamba_placed,
+        copies={**mamba_copies, **{k: jnp.dtype(jnp.bfloat16) for k, _ in a_log_entries}})
+    assert mamba_bytes is not None and mamba_narrow_a_log is not None
+    assert mamba_bytes - mamba_narrow_a_log == a_log_bytes // 2, (
+        mamba_bytes, mamba_narrow_a_log, a_log_bytes)
+
+    distill = DistillationObjective(moe_bf16, moe_fp32)
+    distill_placed = _placed_of(distill)
+    # Teacher runs fp32 so its layer stays at fp32 width rather than inheriting student's bf16 copies.
+    assert gathered_layer_bytes(distill, distill_placed, copies=moe_copies) == moe_fp32_bytes
+
+
+def test_all_finite_tree_plan_signature_loop_runs_and_detached_distill_temperature():
+    """Row 18762: `all_finite` reduces in a balanced tree (zero `concatenate_p`),
+    `StepCompiler.plan_signature` is invariant across uncounted/`counted` batches under `SampledPasses`,
+    `DecoderRunConfig._resumed_as` normalizes `Loop.remat`/`gathered` inside bound `ModelConfig` via `RUNS`
+    metadata, and `head_distillation` detaches `temperature`."""
+    from dew.config import DecoderRunConfig, ModelConfig
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.finite import all_finite
+    from dew.objectives.lm.chunked import head_distillation
+    from dew.training.compiler import RunShape, StepCompiler
+    from dew.training.phase_passes import PhasePasses, SampledPasses
+
+    leaves = [jnp.ones((4,), jnp.float32) for _ in range(128)]
+    closed = jax.make_jaxpr(all_finite)(leaves)
+    assert all(eqn.primitive is not jax.lax.concatenate_p for eqn in closed.jaxpr.eqns)
+    assert bool(all_finite(leaves))
+    bad = list(leaves)
+    bad[97] = jnp.asarray([1.0, jnp.nan, 2.0, 3.0], jnp.float32)
+    assert not bool(all_finite(bad))
+    bad_inf = list(leaves)
+    bad_inf[127] = jnp.asarray([1.0, jnp.inf, 2.0, 3.0], jnp.float32)
+    assert not bool(all_finite(bad_inf))
+
+    looped = CausalTransformer(vocab_size=64, emb_features=32, num_layers=4, num_heads=2, mlp_features=64,
+                               max_seq_len=16, loop=Loop(steps=4, layers=(1, 3)))
+    obj = LMObjective(looped, 16)
+    passes = PhasePasses(obj, SampledPasses(law="discrete", cap=4, choices=(2, 4), weights=(0.5, 0.5)), 0)
+    compiler = StepCompiler(obj, (), None, passes, "auto")
+    raw = {"tokens": jax.ShapeDtypeStruct((4, 16), jnp.int32)}
+    shape = RunShape(rows=(4,), split=2, examples=None)
+    assert compiler.plan_signature(raw, shape) == compiler.plan_signature(compiler.counted(raw), shape)
+
+    import functools
+
+    bound_a = DecoderRunConfig(
+        model=ModelConfig(functools.partial(CausalTransformer, loop=Loop(
+            steps=4, layers=(1, 3), remat=True, gathered=True))),
+    )
+    bound_b = DecoderRunConfig(
+        model=ModelConfig(functools.partial(CausalTransformer, loop=Loop(
+            steps=4, layers=(1, 3), remat=False, gathered=False))),
+    )
+    assert bound_a._resumed_as() == bound_b._resumed_as()
+
+    from dew.nn.protocols import OutputTable
+
+    rng = np.random.default_rng(18762)
+    hidden = jnp.asarray(rng.normal(size=(2, 4, 16)), jnp.float32)
+    ref_h = jnp.asarray(rng.normal(size=(2, 4, 16)), jnp.float32)
+    table = jnp.asarray(rng.normal(size=(32, 16)), jnp.float32)
+    head = OutputTable(table, vocab_major=True)
+    targets = jnp.asarray([[1, 2, 3, 4], [5, 6, 7, 8]], jnp.int32)
+    weights = jnp.ones((2, 4), jnp.float32)
+    kept = jnp.ones((2, 4), jnp.bool_)
+
+    def temp_loss(temp):
+        _, distilled = head_distillation(hidden, head, targets, weights, ref_h, head, kept, temp,
+                                         tile=(4, 32), predict=False)
+        return jnp.sum(distilled.divergence)
+
+    assert float(jax.grad(temp_loss)(jnp.asarray(2.0, jnp.float32))) == 0.0
 

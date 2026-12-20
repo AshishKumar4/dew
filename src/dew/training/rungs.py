@@ -72,25 +72,73 @@ def search_policy() -> tuple:
             rules, _cache.DERIVED.value, sorted(compiler_options().items()), mode)
 
 
-def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
-             mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
-             settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None
-             ) -> dict[str, JSON] | None:
-    """Identify a search by its program settings, numerical policy, kernel choices and placement."""
+def _leaf_identity(leaf, *, device_independent: bool) -> list:
+    """`(aval, sharding_identity)` for a rung/pre-trace key leaf: device-independent specs match across
+    compile-only and live meshes while still distinguishing every shape, dtype, spec, or memory kind."""
+    aval = jax.typeof(leaf)
+    sharding = (getattr(leaf, "sharding", None)
+                if (device_independent or isinstance(leaf, jax.Array)) else None)
+    if device_independent and isinstance(sharding, jax.sharding.NamedSharding):
+        spec = sharding.spec
+        return [aval, tuple(spec.partitions), sorted(spec.reduced), sorted(spec.unreduced),
+                spec.unreduced_kind, sharding.memory_kind]
+    return [aval, sharding]
+
+
+def step_digest(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
+                mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
+                settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
+                gather_rate: float | None = None, target_key: str | None = None,
+                device_independent: bool = False) -> str | None:
+    """Canonical SHA-256 digest of a step's traced inputs, settings, policy, code closure, and target,
+    shared by `rung_key` and `AheadOfTime` pre-trace cache keys (row 18761)."""
     leaves, structure = jax.tree.flatten(arguments)
     configured = _configured(settings)
     if configured is None:
         _log.info("the step keeps no rung record, its rung decided as it compiles: its objective states no "
                   "trace key")
         return None
+    effective_policy = search_policy() if policy is None else policy
+    if device_independent and effective_policy[-1] is not None:
+        # Normalize `mode`'s `portable` flag as data so canonical compile-ahead (`portable=True`) and live
+        # `handed(ahead)` (`portable=False`) produce the same digest after target validation.
+        gen, interp, _ = effective_policy[-1]
+        effective_policy = (*effective_policy[:-1], (gen, interp, False))
     try:
         traced = stated([list(modules), list(device), step, structure,
-                         [[jax.typeof(leaf), leaf.sharding if isinstance(leaf, jax.Array) else None]
-                          for leaf in leaves], trace_context(), configured,
-                         search_policy() if policy is None else policy],
+                         [_leaf_identity(leaf, device_independent=device_independent) for leaf in leaves],
+                         trace_context(), configured, effective_policy, gather_rate],
                         "the step a rung record names")
     except Unestablished as unstated:
         _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
+        return None
+    allocator = sorted(f"{name}={value}" for name, value in os.environ.items()
+                       if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR')))
+    if target_key is None:
+        target_key = (gpu_target()._rime_handle.semantic_key()
+                      if jax.default_backend() == 'gpu' or assumption() is not None
+                      else jax.default_backend())
+    try:
+        code = _code(settings, [*modules, *device], step)
+    except Unestablished as unstated:
+        _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
+        return None
+    axis_types = [axis.name for axis in mesh.axis_types] if device_independent else []
+    program = json.dumps([RECORD_VERSION, traced, code, list(splits), dict(mesh.shape), axis_types,
+                          target_key, jax.__version__, importlib.metadata.version('jaxlib'),
+                          allocator, remat])
+    return hashlib.sha256(program.encode()).hexdigest()
+
+
+def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
+             mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
+             settings: StepSettings, device: Sequence[object] = (), policy: tuple | None = None,
+             gather_rate: float | None = None
+             ) -> dict[str, JSON] | None:
+    """Identify a search by its program settings, numerical policy, kernel choices and placement."""
+    digest = step_digest(modules, arguments, splits, mesh, step, remat, settings=settings,
+                         device=device, policy=policy, gather_rate=gather_rate)
+    if digest is None:
         return None
     devices = [device for device in mesh.devices.flat if device.process_index == jax.process_index()]
     limits = {f"{device.device_kind}, limit {device_memory(device).get('bytes_limit')}"
@@ -98,22 +146,7 @@ def rung_key(modules: Sequence[object], arguments: tuple[TrainState, Batch], spl
     devices_seen: list[JSON] = [*sorted(limits)]
     # Repeated XLA flags take their last value, so preserve order.
     flags = computation_flags()
-    allocator = sorted(f"{name}={value}" for name, value in os.environ.items()
-                       if name.startswith(('XLA_PYTHON_CLIENT_', 'TF_GPU_ALLOCATOR')))
-    # Include the actual or compile-only target's complete semantic facts (including SM count,
-    # memory, clocks, and telemetry) via a deterministic cross-process digest.
-    target = (gpu_target()._rime_handle.semantic_key()
-              if jax.default_backend() == 'gpu' or assumption() is not None
-              else jax.default_backend())
-    try:
-        code = _code(settings, [*modules, *device], step)
-    except Unestablished as unstated:
-        _log.info("the step keeps no rung record, its rung decided as it compiles: %s", unstated)
-        return None
-    program = json.dumps([RECORD_VERSION, traced, code, list(splits), dict(mesh.shape), target,
-                          jax.__version__, importlib.metadata.version('jaxlib'), allocator, remat])
-    return {'program': hashlib.sha256(program.encode()).hexdigest(), 'devices': devices_seen,
-            'xla_flags': ' '.join(flags)}
+    return {'program': digest, 'devices': devices_seen, 'xla_flags': ' '.join(flags)}
 
 
 def _configured(settings: StepSettings) -> Mapping[str, object] | None:
@@ -166,7 +199,8 @@ def _code(settings: StepSettings, modules: Sequence[object], step: Callable[...,
 
 def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch], splits: Sequence[int],
                   mesh: Mesh, step: Callable[..., StepFn] | None = None, remat: str = "auto", *,
-                  settings: StepSettings, policy: tuple, device: Sequence[object] = (), consult: bool = True
+                  settings: StepSettings, policy: tuple, device: Sequence[object] = (),
+                  gather_rate: float | None = None, consult: bool = True
                   ) -> tuple[Path | None, dict[str, JSON], JSON]:
     """Where this step's rung record is kept and its key, and the rung it records, read once where `consult`
     (a plan the run holds already reads none). A pool uses the rung only on unanimous agreement. A record kept
@@ -174,7 +208,8 @@ def recorded_rung(modules: Sequence[object], arguments: tuple[TrainState, Batch]
     def read() -> tuple[Path | None, dict[str, JSON], JSON]:
         directory = rung_records()
         key = None if directory is None else rung_key(modules, arguments, splits, mesh, step, remat,
-                                                       settings=settings, policy=policy, device=device)
+                                                       settings=settings, policy=policy, device=device,
+                                                       gather_rate=gather_rate)
         if directory is None or key is None:
             return None, {}, None
         path = directory / f"{hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()}.json"

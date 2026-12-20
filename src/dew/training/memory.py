@@ -102,14 +102,16 @@ step moved 51 of them out of its layers' scans (row 16816)."""
 GATHER_THRESHOLD = 'xla_gpu_all_gather_combine_threshold_bytes'
 """The bytes XLA combines a step's all-gathers up to (`COLLECTIVES`, `step_compiler_options`)."""
 
-def gathered_layer_bytes(objective, variables: Variables) -> int | None:
+def gathered_layer_bytes(objective, variables: Variables, *,
+                         copies: Mapping[tuple[str, ...], jnp.dtype] | None = None) -> int | None:
     """The bytes a device gathers for the largest layer's split parameters (`splits_parameter`), every
     collection's (a frozen split's too) but a table its layer reads rows of (`looked_up`, which no step
     gathers whole: row 16550, a layer's lookup table larger than every layer's weights had all of a step's
-    layers' gathers combined into one), each gathered whole in the dtype it is stored in: what a layer's
-    gathers move at most, whatever narrower dtype its step converts a shard to first (a bf16 step over fp32
-    parameters gathers half), so no layer's gathers are split, and at most two of a bf16 step's are held
-    ahead. A layer is a stack module's `layers_N`, every run the objective's networks store stacked (a
+    layers' gathers combined into one), sized at each leaf's canonical gathered dtype: when `copies` gives
+    the traced per-leaf compute-copy dtypes (`narrow.program_reads` / `Candidate.copies`), each copied leaf
+    is sized at its narrowed copy dtype before `stored_layers` unfolds stacked layers, while leaves read as
+    stored (norms, biases, FP32 routers, Mamba `A_log`, frozen masters) stay at their stored dtype. A layer
+    is a stack module's `layers_N`, every run the objective's networks store stacked (a
     stage-local or periodic run, a host-owned state's bank of its frozen trees, a distillation teacher's
     among them) read back onto its layers first (`stored_layers`, the networks' own views, as their exports
     read them); None where no layer's leaf is split. A step whose all-gathers
@@ -125,9 +127,18 @@ def gathered_layer_bytes(objective, variables: Variables) -> int | None:
     def gathered(path, leaf) -> bool:
         return splits_parameter(leaf) and not looked_up(path, leaf.ndim)
 
-    # Two trees cut alike: the leaves' own dtypes, and a mark of which a step gathers whole, read where
-    # each is stored, as its placement read its axes.
-    sized = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), variables)
+    def leaf_dtype(path, leaf) -> jnp.dtype:
+        if copies:
+            keys = tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
+            if keys and keys[0] == "params" and (narrowed := copies.get(keys[1:])) is not None:
+                return jnp.dtype(narrowed)
+        return jnp.dtype(leaf.dtype)
+
+    # Two trees cut alike: the leaves' canonical gathered dtypes (overlaying traced compute copies before
+    # `stored_layers` unfolds stacked layers, row 18762), and a mark of which a step gathers whole, read
+    # where each is stored, as its placement read its axes.
+    sized = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: jax.ShapeDtypeStruct(leaf.shape, leaf_dtype(path, leaf)), variables)
     with boxed(objective.parameter_axes):
         marks = jax.tree_util.tree_map_with_path(lambda path, leaf: jax.ShapeDtypeStruct(
             leaf.shape, jnp.int8 if gathered(path, leaf) else jnp.uint8), variables)
@@ -139,7 +150,7 @@ def gathered_layer_bytes(objective, variables: Variables) -> int | None:
         found = [index for index, name in enumerate(names) if group_layers(name) is not None]
         if found and mark.dtype == jnp.int8:
             layer = tuple(names[:found[-1] + 1])
-            layers[layer] = layers.get(layer, 0) + leaf.size * jnp.dtype(leaf.dtype).itemsize
+            layers[layer] = layers.get(layer, 0) + leaf.size * leaf.dtype.itemsize
     return max(layers.values(), default=None)
 
 
@@ -152,11 +163,12 @@ def splits_parameter(leaf) -> bool:
         for axis in parameter_axes(mesh_axes(assignment)))
 
 
-def layer_gathers(objective, variables: Variables, devices: int) -> int | None:
+def layer_gathers(objective, variables: Variables, devices: int, *,
+                  copies: Mapping[tuple[str, ...], jnp.dtype] | None = None) -> int | None:
     """The bytes a step over `devices` combines its all-gathers up to (`gathered_layer_bytes`) where it
     takes the collective options (`collects`), None elsewhere: a fact of the run's plan, which its compiles'
     options read (`step_compiler_options`)."""
-    return gathered_layer_bytes(objective, variables) if collects(devices) else None
+    return gathered_layer_bytes(objective, variables, copies=copies) if collects(devices) else None
 
 
 def collects(devices: int) -> bool:

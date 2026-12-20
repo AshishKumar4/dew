@@ -405,7 +405,7 @@ class Loop:
     backprop_steps: int | None = None
     exit_gate: bool = False
     layers: tuple[int, int] | None = None
-    remat: bool = False
+    remat: bool = dataclasses.field(default=False, metadata={RUNS: True})
     reinject: bool = False
     shared_cache: bool = False
     implicit: bool = False
@@ -413,7 +413,7 @@ class Loop:
     exits: bool | tuple[int, ...] = False
     theta_passes: int | None = None
     messages: CrossPass | None = None
-    gathered: bool | Literal["sharded"] = False
+    gathered: bool | Literal["sharded"] = dataclasses.field(default=False, metadata={RUNS: True})
     exit_at: Literal["coda", "block"] = "coda"
     exit_by: Literal["token", "row"] = "token"
     blocks: tuple[tuple[int, int], ...] | None = None

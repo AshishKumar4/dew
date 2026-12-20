@@ -220,28 +220,27 @@ def at_group(axes: Sequence[str], shape: Sequence[int], group) -> dict:
 
 def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows: int) -> jax.Array:
     """A side operand of one value a group (its `GROUPS` axis, `[G, ...]`) at each of `rows` rows: each
-    group's value at each of its rows, a row past the groups' the last's (its output unrouted). Its
-    derivative, the take's transpose, sums each group's rows' cotangents: the group-aware reduction its
-    gradient is. The one group-to-row mapping: XLA's program's (`templates.gemm.sides.rows`) and a launch's
-    of no depth (`mosaic_gpu.gmm`). Each row's group is `jnp.repeat`'s (`_rows_groups`), within the groups
-    always, so the take (a gather, `promise_in_bounds`) selects no fill over its rows; it states its rows
-    (`outputs.OUTPUT_DIMS`' "rows": the rows of the call it serves, which no operand of its gather carries,
-    a GPT-OSS expert's bias at its rows) and its other axes the side's. Where an Explicit axis splits the
-    groups (an expert-sharded bank's column scales), the rows are placed as the operand is but whole along
-    them, which JAX asks to be told; the group sizes are read whole wherever they lie, an Explicit split of
-    them gathered first (a split `[1, 1, 1, 1]` repeated a replicated side's groups by each device's
-    half)."""
+    group's value at each of its rows, a row past the groups' the last's (its output unrouted). When there
+    is a single group (`array.shape[axis] == 1`), expands via `lax.broadcast_in_dim` rather than gathering by
+    all-zero group indices so reverse-mode lowers to a parallel `reduce_sum` instead of a serialized
+    `scatter-add` (row 18758). Otherwise gathers via `_rows_groups` (`promise_in_bounds`) so each group's
+    rows sum back to that group, preserving Explicit sharding and `OUTPUT_DIMS` metadata."""
     from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
 
     axis = list(axes).index(GROUPS)
-    groups = _rows_groups(whole_along(group_sizes.astype(jnp.int32), 0), rows)
     # Its type's own spec, its sums to take kept (`explicit_placement`), where an Explicit axis splits it.
     placed = explicit_placement(jax.typeof(array)) if explicit_spec(array) is not None else None
-    whole = None if placed is None else jax.sharding.NamedSharding(placed.mesh, placed.spec.update(
-        partitions=tuple(None if at == axis else entry
-                         for at, entry in enumerate(spec_partitions(placed.spec, array.ndim)))))
+    parts = None if placed is None else spec_partitions(placed.spec, array.ndim)
+    whole = None if placed is None or parts is None else jax.sharding.NamedSharding(
+        placed.mesh, placed.spec.update(partitions=tuple(
+            None if at == axis else entry for at, entry in enumerate(parts))))
     stated = [["rows" if at == axis else [[0, at]] for at in range(array.ndim)]]
     with set_xla_metadata(**{OUTPUT_DIMS: json.dumps(stated)}):
+        if array.shape[axis] == 1:
+            source = whole_along(array, axis) if parts is not None and parts[axis] is not None else array
+            out_shape = (*source.shape[:axis], rows, *source.shape[axis + 1:])
+            return jax.lax.broadcast_in_dim(source, out_shape, tuple(range(source.ndim)), out_sharding=whole)
+        groups = _rows_groups(whole_along(group_sizes.astype(jnp.int32), 0), rows)
         return array.at[(WHOLE,) * axis + (groups,)].get(
             mode="promise_in_bounds", out_sharding=whole, wrap_negative_indices=False)
 
