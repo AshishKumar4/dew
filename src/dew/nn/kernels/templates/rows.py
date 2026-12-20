@@ -1028,11 +1028,14 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
 
 
-def _reduction_layout(target, rowed, width, capacity, *, warpgroup, partial, pair):
+def _reduction_layout(target, rowed, width, capacity, *, warpgroup, partial, pair
+                      ) -> tuple[int, bool, tuple, int, bool, bool]:
     """Choose a tile and the storage carrying its source rows through the reduction."""
     columns = min(pl.next_power_of_2(width), max(scan.THREADS, capacity))
     if warpgroup and (tile := _dividing(width, columns)) is not None:
-        return tile, True, *_reduction_scratch(target, rowed, width, tile, partial=partial, pair=pair)
+        scratch, staged, paired, buffered = _reduction_scratch(
+            target, rowed, width, tile, partial=partial, pair=pair)
+        return tile, True, scratch, staged, paired, buffered
     return columns, False, (), 0, False, False
 
 

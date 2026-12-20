@@ -291,8 +291,8 @@ class Region:
     """The consumer of the materialized product where it differs from the epilogue."""
     following: tuple[jax_core.Jaxpr, ...] = ()
     """Further standalone launches on the separate path, each with its own inputs and stores."""
-    native_reverse: jax_core.Jaxpr | None = None
-    """The row kernel that replaces the prologue's standalone XLA pullback when selected."""
+    native_rows: jax_core.Jaxpr | None = None
+    """The separate arm's native row kernel, a forward norm or a prologue's pullback."""
     in_gradient: jax_core.Jaxpr | None = None
     """Where the separate arm forms its weighted rows inside the matrix gradient,
     the prologue that replaces the direct read of the fused arm's weighted rows."""
@@ -378,11 +378,12 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     launch_unfused = product + cost.Work(device_bytes=operands + written)
     walked_fused, walked_unfused = region.launches
     fused_seconds = sides + max(cost.seconds(launch_fused, target), walked_fused or 0.0)
+
     def pass_work(stage):
         moved = cost.stored(*(v.aval for v in (*stage.invars, *stage.outvars)))
         return counted(stage) + cost.Work(device_bytes=moved, kernels=1.0)
 
-    for stage in (() if region.finish is None else (region.finish,)) + region.after_finish:
+    for stage in filter(None, (region.finish, *region.after_finish)):
         work = pass_work(stage)
         fused_seconds += materialized(work)
         fused_work += work
@@ -393,13 +394,13 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             fused_work = fused_work + passed
     unfused_seconds = forming + max(cost.seconds(launch_unfused, target), walked_unfused or 0.0)
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
-    if region.separate is not None:
-        for stage in (region.separate, *region.following):
+    if region.separate is not None or region.native_rows is not None:
+        for stage in filter(None, (region.separate, *region.following)):
             chain = pass_work(stage)
             unfused_seconds += materialized(chain)
             unfused_work += chain
-        if region.native_reverse is not None:
-            row_work = pass_work(region.native_reverse)
+        if region.native_rows is not None:
+            row_work = pass_work(region.native_rows)
             unfused_seconds += cost.seconds(row_work, target)
             unfused_work += row_work
         if (stage := region.in_gradient) is not None:
@@ -488,7 +489,7 @@ def consumer_region(hooked, h_tile, plain, p_tile, combination) -> Region:
     finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
     if combination is None:
         baseline, apply = _rms_passes(acc.update(dtype=summed), target)
-        return dataclasses.replace(region, finish=finish, after_finish=apply, separate=baseline)
+        return dataclasses.replace(region, finish=finish, after_finish=apply, native_rows=baseline)
     reverse, generic, weights_dtype, retained, matrix_live, in_kernel = combination
     grouped = not options['dense']
     *tiles, scales = sides[:-1] if grouped else sides
@@ -513,7 +514,7 @@ def consumer_region(hooked, h_tile, plain, p_tile, combination) -> Region:
         else:
             following.append(weighted)
     return dataclasses.replace(region, finish=finish, separate=separate, following=tuple(following),
-                               native_reverse=None if generic else row_program, in_gradient=inside)
+                               native_rows=None if generic else row_program, in_gradient=inside)
 
 
 @tuning.one_call

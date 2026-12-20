@@ -1652,15 +1652,16 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     the parameter at its variables `path`) runs per shard, as fully sharded data parallelism defines one
     (`shard_placement`): the rows as `rows_split` splits them and each matrix where the traced program's
     layout places it (`placing`, `Layout.leaf_spec`), gathered whole in the map (`on_shards`' `gathered`),
-    so its gradient leaves the map reduce-scattered back to that placement; where a launch takes the product
-    of a device's own rows (`launched`'s decision, reported once inside the map), or where its layer is one
+    so its gradient leaves the map reduce-scattered back to that placement. This holds where a launch takes
+    the device's rows or the direct dot wins their price (`launched`'s decision, reported inside the map),
+    or where its layer is one
     its decoder stack tied a layer early (`dew.nn.sharding.tied_at_layer`), whose weights' reduce-scatters
     the stack binds a layer behind: a device's own product there XLA's where no launch takes it, its partial
     gradient formed in the map and its reduce-scatter the gather's transpose past it, as a launch's is (the
     partitioner's product forms its gradient and its reduce-scatter as one, which no boundary defers without
     deferring the product and holding its inputs, row 15881). None elsewhere, the product the partitioner's:
-    no rows split alone, no layout traced under, or a product no launch takes per device (an XLA-declared
-    cell, a CPU or a TPU) outside a tied layer, which runs as it ran before, its matrices
+    no rows split alone, no layout traced under, or a product without a local choice (a CPU or a TPU)
+    outside a tied layer, its matrices
     gathered whole before it where the step keeps its gathered weights (`held_whole`)."""
     placement = shard_placement(lhs, matrices, paths)
     if placement is None:

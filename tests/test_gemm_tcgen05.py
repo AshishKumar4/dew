@@ -1337,7 +1337,7 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
         shape = (region.rows, region.width)
         assert [v.aval.shape for v in region.separate.outvars] == [shape, (region.rows,)]
         [weigh] = region.following
-        assert [v.aval.shape for v in region.native_reverse.outvars] == [shape, shape]
+        assert [v.aval.shape for v in region.native_rows.outvars] == [shape, shape]
         assert [v.aval.shape for v in weigh.outvars] == [shape]
         assert region.consumers.outvars[-1].aval.shape == region.finish.invars[0].aval.shape
         return priced(dataclasses.replace(region, launches=(fused + apart, region.launches[1])), target)
