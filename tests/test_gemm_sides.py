@@ -1034,6 +1034,13 @@ def _entries_joined(acc, tables, more):
     return acc + sum((place + 1) * entry for place, entry in enumerate(tables + more))
 
 
+def _first_table_centred(acc, tables):
+    """A hook adding its first table to each row and taking off the row's largest value: a hook reading its
+    whole row, which no fragment of its columns computes."""
+    out = acc + tables[0]
+    return out - jnp.max(out, axis=-1, keepdims=True)
+
+
 def _interpolation_drawn(seed: int, *, depth: int = 64, scaled: bool = False) -> tuple:
     """An interpolation's operands (`_interpolated`'s), small integers: 256 rows of `depth` into 256
     columns, its packed tables of three knots of two sources, each row's knot weights and sources' shares (a
@@ -1109,6 +1116,28 @@ def test_an_epilogues_sides_held_whole_reach_it_entry_by_entry_and_differentiate
 def _scaled_interpolated(acc, tables, weights, shares, scale, *values):
     """`_interpolated` scaled by a row's value of an ordinary side of a dimension of one (`[rows, 1]`)."""
     return _interpolated(acc, tables, weights, shares, *values) * scale
+
+
+@pytest.mark.parametrize(("name", "route"), [("sm100", "xla"), ("sm100", "mosaic"), ("sm80", "mosaic")])
+def test_a_hook_reading_a_whole_side_and_its_whole_row_runs_on_every_route(name, route):
+    """A grouped product's hook adding its packed tables' first entry (`Side(tables, ('whole', 'columns'))`)
+    and taking off each row's largest value (`_first_table_centred`), declaring nothing, on a B200 whose
+    call names XLA's program or Mosaic's launch, and an A100's naming Mosaic's: its binding traces the
+    side's entries through its whole program's restriction (`locality.bound`, `_entries_regrouped`), which
+    no fragment computes, so the hook is handed off whole after the launch's unfused product, the launch
+    bound and qualified as the bare product (an A100's stages no side held whole); exactly the plain
+    program's output, where binding the launch refused the hook before either route was chosen, and an
+    A100 refused every tile of the side it no longer reads (row 18021)."""
+    draw = np.random.default_rng(18021)
+    x = jnp.asarray(draw.integers(-2, 3, (256, 64)), jnp.bfloat16)
+    w = jnp.asarray(draw.integers(-2, 3, (2, 64, 128)), jnp.bfloat16)
+    tables = jnp.asarray(draw.integers(-3, 4, (6, 128)), jnp.float32)
+    sizes = jnp.asarray([100, 156], jnp.int32)
+    hook = Hook(_first_table_centred, (Side(tables, ("whole", "columns")),))
+    with generation.assumed(name), generation.chosen(grouped_matmul=route):
+        got = gemm.gemm(x, w, sizes, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+    acc = jax.lax.ragged_dot(x.astype(jnp.float32), w.astype(jnp.float32), sizes)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(_first_table_centred(acc, tuple(tables))))
 
 
 @pytest.mark.mesh(devices=2)

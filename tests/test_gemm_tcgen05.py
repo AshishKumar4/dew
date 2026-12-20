@@ -1050,7 +1050,8 @@ def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait
     its derived tile at one accumulator turn, where its side tiles' copies are issued before its products
     (`pricing.Awaits.early`), whose walk over its 1024 tokens hides their wait, none priced past them (row
     17895): its quote still more than the bare gradient's at that tile, the sides' bytes read whatever
-    hides their latency (`MosaicTgmm._priced`'s `stored`; row 17645)."""
+    hides their latency (`MosaicTgmm._priced`'s `stored`; row 17645), and its update's own work priced as
+    its consumers issue it (`pricing.finishing_seconds`, a product's statement, row 17890: none was)."""
     from test_gemm_template import _momentum
 
     from dew.nn.kernels.templates.gemm import hooks
@@ -1081,6 +1082,7 @@ def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait
     (updated, _), (bare, _) = walks
     assert updated.awaited_early and updated.awaited > 0, updated
     assert updated.finished() == dataclasses.replace(updated, awaited=0.0).finished(), updated
+    assert updated.finishing > 0 and updated.finished() > 0, updated
     assert updated.seconds(1) > bare.seconds(1), (updated, bare)
 
 
@@ -1339,6 +1341,23 @@ def _ragged_gradient():
 
     return gradient, (jax.ShapeDtypeStruct((1024, 256), jnp.bfloat16),
                       jax.ShapeDtypeStruct((1024, 320), jnp.bfloat16))
+
+
+def test_a_narrow_kernel_gradient_prices_the_half_swizzle_alongside_whole_swizzles():
+    """At five swizzle rows the widest whole-swizzle divisor misses a cheaper legal half-swizzle tile."""
+    def gradient(x, dy):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
+
+    shapes = tuple(jax.ShapeDtypeStruct((32768, width), jnp.bfloat16) for width in (8192, 320))
+    with generation.assumed("sm103"), tuning.seen() as seen:
+        target = generation.gpu_target()
+        jax.eval_shape(gradient, *shapes)
+        [(op, ba, tile)] = [(each.op, each.arguments, each.config) for each in seen
+                            if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+        alternative = tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05")
+        assert op.takes(ba, alternative, target)
+        assert op._walk_seconds(ba, tile, target) <= op._walk_seconds(ba, alternative, target)
 
 
 def _biased_gated(acc, bias, up):

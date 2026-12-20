@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import Mesh
 from reference_error import assert_as_exact
 from test_gemm_template import normed
@@ -103,6 +103,48 @@ def test_a_kernel_gradient_of_cotangents_side_by_side_is_each_ones_own():
     with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(mesh):
         jax.jit(functools.partial(both, interpret=False)).trace(bf16((256, 128)), bf16((256, 320))).lower(
             lowering_platforms=("cuda",))
+
+
+@INTERPRETS
+def test_a_kernel_gradient_of_uneven_groups_at_160_columns_zeroes_each_neighbours_last_piece():
+    """A grouped kernel gradient (`gemm.gemm_t`) of 1024 rows in groups of 513 and 511 into 320 columns at a
+    B300's tile 160 columns wide, its rewriting role zeroing the neighbouring group's rows of its stages a
+    swizzled row's 64 columns at a time, its last piece the 32 left (`boundaries.zeroed_pieces`,
+    `stores.column_spans`), interpreted, each group's product bitwise, where its last view ran 32 columns past
+    its stage (row 18022)."""
+    name, tile = "sm103", tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05")
+    draw = np.random.default_rng(18022)
+    x = jnp.asarray(draw.integers(-2, 3, (1024, 128)), jnp.bfloat16)
+    dy = jnp.asarray(draw.integers(-2, 3, (1024, 320)), jnp.bfloat16)
+    with (generation.assumed(name), generation.chosen(grouped_matmul="mosaic"),
+          tuning.pinned({grouped_matmul.MosaicTgmm: tile})):
+        got = gemm.gemm_t(x, dy, jnp.asarray([513, 511], jnp.int32), out_dtype=jnp.float32,
+                          interpret_on_cpu=True)
+    rows, cotangent = np.asarray(x, np.float32), np.asarray(dy, np.float32)
+    want = np.stack([rows[:513].T @ cotangent[:513], rows[513:].T @ cotangent[513:]])
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize(("name", "width"), [pytest.param("sm103", 320, marks=lowers("sm103")),
+                                             pytest.param("sm80", 32, marks=lowers("sm80"))])
+def test_a_grouped_kernel_gradients_clipped_zeroing_compiles_within_its_resources(name, width):
+    """A grouped kernel gradient's launch (`MosaicTgmm`, 1024 rows of 128 features in two groups) compiled
+    off the GPU it names by every CUDA build's ptxas, its kernel within its resources: a B300's 128 x 160
+    tile, its rewriting role zeroing its stages' last 32-column piece through its own view, and an A100's
+    tile its planner derives for a 32-column cotangent, its consumers zeroing a stage narrower than a
+    swizzled row's 64 columns as one piece (`boundaries.zeroed_pieces`, row 18022)."""
+    from test_kernel_configs import _compile_tiles
+
+    op = grouped_matmul.MosaicTgmm()
+    bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    shapes = (bf16((1024, 128)), bf16((1024, width)), jax.ShapeDtypeStruct((2,), jnp.int32))
+    with generation.assumed(name):
+        ba = op.bind(*shapes, out_dtype="float32", interpret=False)
+        tile = (tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05") if name == "sm103"
+                else op.eligible_tile(ba, generation.gpu_target()))
+    assert isinstance(tile, tiling.Tiles) and tile.block_n % 64, tile
+    _compile_tiles(name, op, ba, [(f"a grouped kernel gradient of {tile.block_n} columns", tile)])
 
 
 def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
