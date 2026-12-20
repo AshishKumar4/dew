@@ -1181,7 +1181,6 @@ def _assert_unsealed_sweep_and_tpu_provenance(
     import types
 
     from dew import _builds, _cache
-    from dew.nn.kernels import pick_store
     from dew.telemetry import benchmark
 
     class _FakeTimer:
@@ -1230,6 +1229,17 @@ def _assert_unsealed_sweep_and_tpu_provenance(
         tuning_run._CALIBRATIONS.clear()
         tuning_run._CALIBRATIONS.update(saved_calibrations)
 
+    _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native)
+
+
+def _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native) -> None:
+    """Verify configured in-place TPU library invalidation (isolated from real process mappings),
+    non-fatal disappearance, and loaded PJRT plugin sealing regardless of filename."""
+    import types
+
+    from dew import _builds, _cache
+    from dew.nn.kernels import pick_store
+
     tpu_lib = tmp_path / "libtpu.so"
     tpu_lib.write_bytes(b"libtpu-build-v1")
     tpu_picks = tmp_path / "tpu_picks.json"
@@ -1238,6 +1248,8 @@ def _assert_unsealed_sweep_and_tpu_provenance(
         mp.setattr(_cache, "keeps_picks", lambda: True)
         mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(tpu_picks))
         mp.setattr(jax, "default_backend", lambda: "tpu")
+        # Isolate the configured-file test from any real libtpu mapped earlier in this worker process.
+        mp.setattr(_builds, "_tpu_plugin_loaded", lambda: False)
         mp.setenv("TPU_LIBRARY_PATH", str(tpu_lib))
         tpu_code_v1 = tuning_run._calibration_code(ba.op)
         assert tpu_code_v1 is not None
@@ -1255,17 +1267,31 @@ def _assert_unsealed_sweep_and_tpu_provenance(
         assert len(pick_store._stored_picks("TPU v5e")) == 1
         assert tuning_run._stored_rows("TPU v5e") == []
 
-        # A mapped libtpu.so inode takes precedence over a retargeted TPU_LIBRARY_PATH symlink, and an
-        # unlinked `(deleted)` mapping refuses to seal timings.
-        loaded_lib = tmp_path / "libtpu_loaded.so"
-        loaded_lib.write_bytes(b"libtpu-loaded-client-image")
+        # A disappearing configured file is unsealable (`None`), never fatal to a measured sweep.
+        tpu_lib.unlink()
+        assert tuning_run._calibration_code(ba.op) is None
+        tpu_lib.write_bytes(b"libtpu-retargeted")
+
+        # When JAX has loaded a TPU plugin (even with a non-libtpu filename), seal only its verified
+        # mapped inode; deleted or disappearing mappings return None without falling back to env.
+        mp.setattr(_builds, "_tpu_plugin_loaded", lambda: True)
+        loaded_lib = tmp_path / "custom_tpu_plugin.so"
+        loaded_lib.write_bytes(b"custom-tpu-loaded-client-image")
         st = loaded_lib.stat()
         dev_hex = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}"
         fake_maps = tmp_path / "fake_maps"
         fake_maps.write_text(f"7f00-7f01 r-xp 0000 {dev_hex} {st.st_ino} {loaded_lib}\n")
-        assert _builds.tpu_compiler_identity(fake_maps) == f"libtpu:{_builds.file_digest(loaded_lib)}"
+        def is_loaded_plugin(path: str, _dev: int, _ino: int) -> bool:
+            return path == str(loaded_lib)
+
+        assert _builds.tpu_compiler_identity(fake_maps, probe=is_loaded_plugin) == (
+            f"libtpu:{_builds.file_digest(loaded_lib)}"
+        )
         fake_maps.write_text(f"7f00-7f01 r-xp 0000 {dev_hex} {st.st_ino} {loaded_lib} (deleted)\n")
-        assert _builds.tpu_compiler_identity(fake_maps) is None
+        assert _builds.tpu_compiler_identity(fake_maps, probe=is_loaded_plugin) is None
+        fake_maps.write_text(f"7f00-7f01 r-xp 0000 {dev_hex} {st.st_ino} {loaded_lib}\n")
+        loaded_lib.unlink()
+        assert _builds.tpu_compiler_identity(fake_maps, probe=is_loaded_plugin) is None
 
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
