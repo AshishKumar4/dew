@@ -160,25 +160,49 @@ jobs:
         with: &rust-artifacts
           path: ~/.cache/dew/rust-artifacts
           key: ${{ steps.rust-key.outputs.key }}
-      - name: Build rust/'s extension
-        if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
+      - &build-rust-extension
+        id: rust-build
+        name: Build and verify rust/'s extension once
+        if: hashFiles('rust/**') != '' && (github.job != 'warm-cache' || steps.restore-rust.outputs.cache-hit != 'true')
         shell: bash
         run: |
           set -euo pipefail
+          prebuilt_root="$RUNNER_TEMP/rust-prebuilt"
+          rm -rf "$prebuilt_root"
+          mkdir -p "$prebuilt_root"
+          DEW_RUST_PREBUILT="$prebuilt_root" sh tools/build_rust.sh
+          shopt -s nullglob
+          found=("$prebuilt_root"/*/_rime.abi3.so)
+          built_prebuilt=""
+          built_key=""
+          if [ "${#found[@]}" -gt 1 ]; then
+            echo "rust-build: expected at most one prebuilt extension, found ${#found[@]}" >&2
+            exit 1
+          elif [ "${#found[@]}" -eq 1 ]; then
+            built_prebuilt="${found[0]}"
+            built_key=$(basename "$(dirname "$built_prebuilt")")
+          fi
+          verify_target="${built_prebuilt:-src/_rime.abi3.so}"
+          python3 -c 'import importlib.util, sys; s = importlib.util.spec_from_file_location("_rime", sys.argv[1]); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)' "$verify_target"
+          {
+            echo "prebuilt=$built_prebuilt"
+            echo "key=$built_key"
+          } >> "$GITHUB_OUTPUT"
+      - name: Publish rust/'s extension to Actions cache
+        if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
+        env:
+          BUILT_PREBUILT: ${{ steps.rust-build.outputs.prebuilt }}
+          BUILT_KEY: ${{ steps.rust-build.outputs.key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "$BUILT_PREBUILT" ] && [ -n "$BUILT_KEY" ] || { echo "warm-cache: missing prebuilt extension" >&2; exit 1; }
           cache_root="$HOME/.cache/dew/rust-artifacts"
-          warm_prebuilt="$RUNNER_TEMP/warm-rust-prebuilt"
-          rm -rf "$warm_prebuilt"
-          mkdir -p "$warm_prebuilt"
-          DEW_RUST_PREBUILT="$warm_prebuilt" sh tools/build_rust.sh
-          built_prebuilt=$(find "$warm_prebuilt" -mindepth 2 -maxdepth 2 -type f -name '_rime.abi3.so' | head -n 1 || true)
-          [ -n "$built_prebuilt" ] && [ -s "$built_prebuilt" ] || { echo "warm-cache: missing prebuilt extension" >&2; exit 1; }
-          python3 -c 'import importlib.util, sys; s = importlib.util.spec_from_file_location("_rime", sys.argv[1]); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)' "$built_prebuilt"
-          built_key=$(basename "$(dirname "$built_prebuilt")")
-          cached_entry="$cache_root/$built_key/_rime.abi3.so"
+          cached_entry="$cache_root/$BUILT_KEY/_rime.abi3.so"
           mkdir -p "$(dirname "$cached_entry")"
-          mv -f "$built_prebuilt" "$cached_entry"
+          mv -f "$BUILT_PREBUILT" "$cached_entry"
           sha256sum "$cached_entry" | awk '{print $1}' > "$cached_entry.sha256"
-          rm -rf "$cache_root/.tmp" "$warm_prebuilt"
+          rm -rf "$cache_root/.tmp" "$RUNNER_TEMP/rust-prebuilt"
       - uses: actions/cache/save@v4
         if: steps.rust-key.outputs.key != '' && steps.restore-rust.outputs.cache-hit != 'true'
         with: *rust-artifacts
@@ -312,6 +336,61 @@ jobs:
       - uses: actions/cache/restore@v4
         if: matrix.shard.collects && steps.rust-key.outputs.key != ''
         with: *rust-artifacts
+      - &verify-rust-cache
+        id: verify-rust
+        name: Verify restored Rust cache receipts
+        if: hashFiles('rust/**') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_root="$HOME/.cache/dew/rust-artifacts"
+          verified_file="$RUNNER_TEMP/rust-verified.txt"
+          : > "$verified_file"
+          rejected=""
+          if [ -d "$cache_root" ]; then
+            for dir in "$cache_root"/*; do
+              [ -e "$dir" ] || [ -L "$dir" ] || continue
+              key=$(basename "$dir")
+              [ "$key" != ".tmp" ] || continue
+              reason=""
+              actual=""
+              if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+                reason="not-dir-or-symlink"
+              else
+                entry="$dir/_rime.abi3.so"
+                receipt="$entry.sha256"
+                if [ ! -f "$entry" ] || [ -L "$entry" ]; then
+                  reason="missing-or-symlink-entry"
+                elif [ ! -s "$entry" ]; then
+                  reason="empty-entry"
+                elif [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
+                  reason="missing-or-symlink-receipt"
+                else
+                  expected=$(tr -d ' \t\r\n' < "$receipt" | tr 'A-F' 'a-f' || true)
+                  case "$expected" in
+                    ''|*[!0-9a-f]*) reason="malformed-receipt" ;;
+                    *)
+                      if [ "${#expected}" -ne 64 ]; then
+                        reason="malformed-receipt"
+                      elif ! actual=$(sha256sum "$entry" | awk '{print $1}'); then
+                        reason="unreadable-entry"
+                      elif [ "$actual" != "$expected" ]; then
+                        reason="digest-mismatch"
+                      fi
+                      ;;
+                  esac
+                fi
+              fi
+              if [ -n "$reason" ]; then
+                echo "verify-rust: rejected cached Rust entry ${key} (${reason})" >&2
+                rejected="${rejected:+${rejected},}${key}:${reason}"
+                rm -rf "$dir"
+              else
+                printf '%s %s\n' "$key" "$actual" >> "$verified_file"
+              fi
+            done
+          fi
+          echo "rejected=$rejected" >> "$GITHUB_OUTPUT"
       - id: pythons
         name: Choose the shard's Python
         env:
@@ -387,6 +466,16 @@ jobs:
           out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / f"{os.environ['SHARD_NAME']}.json").write_text(json.dumps(results, indent=1) + "\n")
           PY
+      - name: Record rejected Rust cache entries
+        if: always() && steps.verify-rust.outputs.rejected != ''
+        env:
+          SHARD_NAME: ${{ matrix.shard.name }}
+          RUST_REJECTED: ${{ steps.verify-rust.outputs.rejected }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/shard-out"
+          python3 -c 'import json, os, sys; from pathlib import Path; items = [x for x in os.environ["RUST_REJECTED"].split(",") if x]; Path(sys.argv[1]).write_text(json.dumps({"rust_rejected": items}) + "\n")' "$RUNNER_TEMP/shard-out/${SHARD_NAME}.rust-rejected.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -422,10 +511,16 @@ jobs:
           expected = json.loads(os.environ.get("EXPECTED_JSON") or "[]")
           shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
           outcomes = {}
+          rust_rejected = []
           if shards_dir.is_dir():
               for path in sorted(shards_dir.glob("*.json")):
-                  for row in json.loads(path.read_text()):
-                      outcomes[row["gate"]] = row
+                  data = json.loads(path.read_text())
+                  if isinstance(data, list):
+                      for row in data:
+                          outcomes[row["gate"]] = row
+                  elif isinstance(data, dict) and isinstance(data.get("rust_rejected"), list):
+                      rust_rejected.extend(str(x) for x in data["rust_rejected"] if x)
+          rust_rejected = sorted(set(rust_rejected))
 
           missing = [g for g in expected if g not in outcomes]
           # A gate's exit 75 (EX_TEMPFAIL) is its infrastructure's, never the commit's red: an environment
@@ -448,12 +543,16 @@ jobs:
               "expected_gates": expected,
               "missing_gates": missing,
               "outcomes": outcomes,
+              "rust_rejected": rust_rejected,
               "conclusion": conclusion,
           }
           out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
           out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
-          print(f"lint-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} failed={failed}")
+          print(
+              f"lint-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} "
+              f"failed={failed} rust_rejected={rust_rejected}"
+          )
           PY
       - uses: actions/upload-artifact@v4
         if: always()
@@ -569,7 +668,7 @@ jobs:
       expected: ${{ steps.plan.outputs.expected }}
       rust_artifact: ${{ steps.rust.outputs.artifact }}
       rust_source: ${{ steps.rust.outputs.source }}
-      rust_rejected: ${{ steps.rust.outputs.rejected }}
+      rust_rejected: ${{ steps.verify-rust.outputs.rejected }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -624,85 +723,46 @@ jobs:
         if: steps.rust-key.outputs.key != ''
         uses: actions/cache/restore@v4
         with: *rust-artifacts
+      - *verify-rust-cache
+      - *build-rust-extension
       - id: rust
-        name: Build or verify rust/'s extension once for all shards
+        name: Stage verified rust/'s extension handoff for all shards
         if: hashFiles('rust/**') != ''
+        env:
+          BUILT_PREBUILT: ${{ steps.rust-build.outputs.prebuilt }}
+          BUILT_KEY: ${{ steps.rust-build.outputs.key }}
+          RUST_REJECTED: ${{ steps.verify-rust.outputs.rejected }}
         shell: bash
         run: |
           set -euo pipefail
           handoff="$RUNNER_TEMP/rust-handoff"
           cache_root="$HOME/.cache/dew/rust-artifacts"
+          verified_file="$RUNNER_TEMP/rust-verified.txt"
           rm -rf "$handoff"
           mkdir -p "$handoff/prebuilt"
-          # Verify every restored cache entry against its publisher SHA-256 receipt at trusted
-          # ingress before any candidate checkout's build_rust.sh (current or older pin) can read
-          # it. Unreceipted, malformed, symlinked, or byte-mismatched entries are reported and
-          # removed so the builder compiles once; verified entries stay intact and fail directly on
-          # loader errors without rebuilding.
-          verified=""
-          rejected=""
-          if [ -d "$cache_root" ]; then
-            for dir in "$cache_root"/*; do
-              [ -e "$dir" ] || [ -L "$dir" ] || continue
-              key=$(basename "$dir")
-              [ "$key" != ".tmp" ] || continue
-              reason=""
-              actual=""
-              if [ ! -d "$dir" ] || [ -L "$dir" ]; then
-                reason="not-dir-or-symlink"
-              else
-                entry="$dir/_rime.abi3.so"
-                receipt="$entry.sha256"
-                if [ ! -f "$entry" ] || [ -L "$entry" ]; then
-                  reason="missing-or-symlink-entry"
-                elif [ ! -s "$entry" ]; then
-                  reason="empty-entry"
-                elif [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
-                  reason="missing-or-symlink-receipt"
-                else
-                  expected=$(tr -d ' \t\r\n' < "$receipt" | tr 'A-F' 'a-f' || true)
-                  case "$expected" in
-                    ''|*[!0-9a-f]*) reason="malformed-receipt" ;;
-                    *)
-                      if [ "${#expected}" -ne 64 ]; then
-                        reason="malformed-receipt"
-                      elif ! actual=$(sha256sum "$entry" | awk '{print $1}'); then
-                        reason="unreadable-entry"
-                      elif [ "$actual" != "$expected" ]; then
-                        reason="digest-mismatch"
-                      fi
-                      ;;
-                  esac
-                fi
-              fi
-              if [ -n "$reason" ]; then
-                echo "shards-plan: rejected cached Rust entry ${key} (${reason})" >&2
-                rejected="${rejected:+${rejected},}${key}:${reason}"
-                rm -rf "$dir"
-              else
-                verified="${verified}${key} ${actual}"$'\n'
-              fi
-            done
-          fi
-          # Persist ingress rejections before the builder runs so shards-finalize's receipt still
-          # reports why a restored entry was purged even if the subsequent build or import fails.
-          echo "rejected=$rejected" >> "$GITHUB_OUTPUT"
-          DEW_RUST_PREBUILT="$handoff/prebuilt" sh tools/build_rust.sh
-          python3 -c 'import importlib.util; s = importlib.util.spec_from_file_location("_rime", "src/_rime.abi3.so"); assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)'
-          built_sha=$(sha256sum src/_rime.abi3.so | awk '{print $1}')
-          built_prebuilt=$(find "$handoff/prebuilt" -mindepth 2 -maxdepth 2 -type f -name '_rime.abi3.so' | head -n 1 || true)
-          built_key=${built_prebuilt:+$(basename "$(dirname "$built_prebuilt")")}
           source="rebuilt"
-          if [ -n "$built_key" ] && printf '%s' "$verified" | grep -Fxq "${built_key} ${built_sha}"; then
-            source="cached"
+          if [ -n "$BUILT_PREBUILT" ] && [ -n "$BUILT_KEY" ]; then
+            verified_sha=$(awk -v k="$BUILT_KEY" '$1 == k { print $2; exit }' "$verified_file")
+            if [ -n "$verified_sha" ]; then
+              built_sha=$(sha256sum "$BUILT_PREBUILT" | awk '{print $1}')
+              if [ "$built_sha" = "$verified_sha" ]; then
+                source="cached"
+              fi
+            fi
+            mkdir -p "$handoff/prebuilt/$BUILT_KEY"
+            cp "$BUILT_PREBUILT" "$handoff/_rime.abi3.so"
+            mv -f "$BUILT_PREBUILT" "$handoff/prebuilt/$BUILT_KEY/_rime.abi3.so"
+          else
+            # Historical home-cache pin ignoring DEW_RUST_PREBUILT: stage the built binary and
+            # home cache directory explicitly for shard restoration.
+            cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
+            if [ -d "$cache_root" ]; then
+              mkdir -p "$handoff/kept"
+              cp -a "$cache_root/." "$handoff/kept/"
+              rm -rf "$handoff/kept/.tmp"
+            fi
           fi
-          echo "shards-plan: Rust handoff source=${source} key=${built_key:-legacy} rejected=${rejected:-none}" >&2
-          cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
-          if [ -z "$(find "$handoff/prebuilt" -type f -name '_rime.abi3.so' -size +0c)" ] && [ -d "$cache_root" ]; then
-            mkdir -p "$handoff/kept"
-            cp -a "$cache_root/." "$handoff/kept/"
-            rm -rf "$handoff/kept/.tmp"
-          fi
+          echo "shards-plan: Rust handoff source=${source} key=${BUILT_KEY:-legacy} rejected=${RUST_REJECTED:-none}" >&2
           {
             echo "artifact=true"
             echo "source=$source"
