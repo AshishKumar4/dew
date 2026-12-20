@@ -278,6 +278,8 @@ class Region:
     after the scatter, does not run."""
     finish: jax_core.Jaxpr | None = None
     """The reduction and final cast of a summing consumer's stored partials."""
+    after_finish: tuple[jax_core.Jaxpr, ...] = ()
+    """Kernels consuming a finished statistic, including the application to the original rows."""
 
     launches: tuple[float | None, float | None] = (None, None)
     """Its fused and its unfused arm's launch seconds at the tile each derives (`launch_seconds`), each arm's
@@ -380,8 +382,8 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
         moved = cost.stored(*(v.aval for v in (*stage.invars, *stage.outvars)))
         return counted(stage) + cost.Work(device_bytes=moved, kernels=1.0)
 
-    if region.finish is not None:
-        work = pass_work(region.finish)
+    for stage in (() if region.finish is None else (region.finish,)) + region.after_finish:
+        work = pass_work(stage)
         fused_seconds += materialized(work)
         fused_work += work
     for apart in (region.permuted_bytes, *region.extra_passes):
@@ -424,6 +426,32 @@ def _sum_finish(rows: int, width: int, block: int, dtype):
     return jax.make_jaxpr(lambda x: x.sum(axis=0).astype(dtype))(partials).jaxpr
 
 
+def _rms_passes(source, target):
+    """The original row kernel against the inverse and apply kernels after
+    a partial reduction. Count the same normalization on both paths."""
+    from dew.nn.kernels.templates import rows
+    from dew.nn.precision import rms_of_total
+
+    count, width = source.shape
+    scalar = jax.ShapeDtypeStruct((count,), jnp.float32)
+
+    def statistic(total):
+        mean, inverse = rms_of_total(total, width, 1e-6)
+        return mean + 1e-6, inverse
+
+    def apply(x, inverse):
+        return (x.astype(jnp.float32) * inverse[:, None]).astype(source.dtype)
+
+    def ordinary(x, *replayed):
+        read = replayed[0] if replayed else x
+        mean, inverse = statistic(jnp.square(read.astype(jnp.float32)).sum(axis=-1))
+        return apply(x, inverse), mean
+
+    extra = (source,) if rows.rereads_row(target, source, weighted=True) else ()
+    baseline = jax.make_jaxpr(ordinary)(source, *extra).jaxpr
+    return baseline, (jax.make_jaxpr(statistic)(scalar).jaxpr, jax.make_jaxpr(apply)(source, scalar).jaxpr)
+
+
 def consumer_region(hooked, h_tile, plain, p_tile, combination) -> Region:
     """A product with its prior add, row statistic or route pullback, versus a separate
     wide product materialized before the consumer, at their selected tiles.
@@ -459,11 +487,8 @@ def consumer_region(hooked, h_tile, plain, p_tile, combination) -> Region:
         return region
     finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
     if combination is None:
-        # The separate RMS reads the rounded output once to reduce it. The
-        # pointwise normalization that follows the reduction is common to both.
-        statistic = jax.make_jaxpr(lambda x: jnp.square(x.astype(jnp.float32)).sum(axis=-1))(
-            acc.update(dtype=summed)).jaxpr
-        return dataclasses.replace(region, finish=finish, separate=statistic)
+        baseline, apply = _rms_passes(acc.update(dtype=summed), target)
+        return dataclasses.replace(region, finish=finish, after_finish=apply, separate=baseline)
     reverse, generic, weights_dtype, retained, matrix_live, in_kernel = combination
     grouped = not options['dense']
     *tiles, scales = sides[:-1] if grouped else sides

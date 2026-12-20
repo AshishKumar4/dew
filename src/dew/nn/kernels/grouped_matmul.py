@@ -350,7 +350,10 @@ def _padded_region(case: GroupedCase, *, checked=None):
             passes.append(float((original + padded) * size))
     original, padded = depth * width, whole_depth * whole_width
     if tile.splits > 1:
-        staged += padded * tile.splits * jnp.dtype(jnp.float32).itemsize
+        # The forward and the weight gradient can share a padded input.
+        # Replacing a split must fit in the partials' own storage even
+        # when that input remains live for the forward projection.
+        staged = padded * tile.splits * jnp.dtype(jnp.float32).itemsize
     elif original != padded or tile.swapped:
         staged += padded * out_sz
         if not tile.swapped:

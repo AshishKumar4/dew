@@ -16,7 +16,7 @@ from test_gemm_formed import FEATURES, HIDDEN, _draw
 
 from dew.nn import activations
 from dew.nn.gated_mlp import fused_products, wide_products
-from dew.nn.kernels import fused_gemm, generation
+from dew.nn.kernels import fused_gemm, generation, selection
 
 SEEDS = 8
 
@@ -92,6 +92,14 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
             jax.eval_shape(big.apply, variables, inputs)
         assert [r.kernel for r in selected if r.choice == "gated_mlp"] == [route]
         assert any(r.choice == "swiglu" for r in selected) == (route == "apart")
+    with (generation.assumed("sm103"), recomputing(()), generation.chosen(swiglu="xla"),
+          jax.default_matmul_precision("default"), generation.routes() as selected):
+        jax.eval_shape(big.apply, variables, inputs)
+        assert [r.kernel for r in selected if r.choice == "swiglu"] == ["xla"]
+        for choice in ("fused", "wide"):
+            with generation.chosen(gated_mlp=choice), pytest.raises(selection.KernelRefused) as conflict:
+                jax.eval_shape(big.apply, variables, inputs)
+            assert conflict.value.choice == "gated_mlp"
     decoder = CausalTransformer(vocab_size=64, num_layers=1, emb_features=depth, mlp_features=hidden,
                                 num_heads=16, head_dim=128, max_seq_len=128, dtype=jnp.bfloat16)
     block, = decoder.counted_blocks()
@@ -103,7 +111,8 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
 
 
 @COMPILES_ON_CPU
-def test_sandwich_rms_statistics_are_stored_by_both_output_projections():
+@pytest.mark.parametrize(("depth", "emitted"), [(2048, 0), (6656, 0), (12352, 2)])
+def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted):
     from flax import linen as nn
     from kernel_compile import lowered_for
 
@@ -112,7 +121,7 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections():
     from dew.nn.mlp import GatedMLP
     from dew.telemetry import hlo
 
-    depth, hidden, tokens = 2048, 4096, 4096
+    hidden, tokens = 4096, 4096
     model = CausalTransformer(vocab_size=1024, num_layers=1, emb_features=depth, mlp_features=hidden,
                               num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
                               dtype=jnp.bfloat16, sandwich_norms=True)
@@ -127,16 +136,17 @@ def test_sandwich_rms_statistics_are_stored_by_both_output_projections():
     with jax.default_matmul_precision("tensorfloat32"):
         lowered = lowered_for(train, (params, x, x), "sm103")
         compiled = lowered.compile()
-    # Both row statistics must survive dead-output elimination and reach the
-    # normalization. Only the two pre-norms still reduce full residual rows.
+    # The ordinary norms read each input once. For a wide masked row that
+    # they must replay, both projections' partial sums reach the norm and
+    # only the two pre-norms still reduce full residual rows.
     blocks = (depth // fused_gemm.SUMMED.divisor, tokens)
     module, = hlo.compiled_modules(compiled)
     partials = [op for op in hlo.instructions(module) if op.entry and op.opcode == "get-tuple-element"
                 and tuple(op.proto.shape.dimensions) == blocks]
-    assert len(partials) == 2
+    assert len(partials) == emitted
     assert sum(count for call, count in kernel_launches(lowered)
                if ((tokens, depth), "bf16") in call.signature[0]
-               and ((tokens,), "f32") in call.signature[1]) == 2
+               and ((tokens,), "f32") in call.signature[1]) == 4 - emitted
 
     # A custom projection owns its call even when the following norm can
     # consume statistics. Its implementation need not expose Dense fields.
@@ -878,8 +888,9 @@ def test_a_biased_fused_mlp_in_a_gathered_loop_runs_per_shard_and_sums_each_bias
     def under(kernel: str):
         # Traced within the harness's own program, the mesh set around it.
         def arm(*operands):
+            activation = {"swiglu": "xla"} if kernel == "apart" else {}
             with (placing(Layout(min_shard=1)),
-                  generation.chosen(gated_mlp=kernel, grouped_matmul="mosaic", swiglu="xla")):
+                  generation.chosen(gated_mlp=kernel, grouped_matmul="mosaic", **activation)):
                 return with_gradients(looped)(*operands)
         return arm
 
@@ -901,7 +912,7 @@ def test_a_biased_fused_mlp_in_a_gathered_loop_runs_per_shard_and_sums_each_bias
 
     with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh):
         with (placing(Layout(min_shard=1)), generation.routes() as routes,
-              generation.chosen(gated_mlp="fused", grouped_matmul="mosaic", swiglu="xla")):
+              generation.chosen(gated_mlp="fused", grouped_matmul="mosaic")):
             program = jax.make_jaxpr(with_gradients(looped))(*draw(0))
         assert [route.kernel for route in routes if route.choice == "gated_mlp"] == ["fused"], routes
         sums = summed(program.jaxpr)

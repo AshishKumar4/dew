@@ -1564,34 +1564,6 @@ def squared_product(rows, matrix, name, *, precision, **options):
                    jax.lax.stop_gradient(partials).sum(axis=0)[:, None])
 
 
-def squared_dense(layer, x, name):
-    """A plain Dense's output with an adjacent norm's statistic. Use the
-    projection's own casts, placement and parameter gather, including its transpose."""
-    from dew.nn.joined import JOIN_SUPPORTS, join_case, plain_denses, prepared
-
-    if not x.size or not plain_denses((layer,)) or layer.use_bias:
-        return None
-    case = join_case((layer,), x)
-    leaves = case.projections.leaves
-    if (leaves is None or not all(rule.holds(case) for rule in JOIN_SUPPORTS)
-            or case.projections.recipe or leaves.kernels[0].shape[0] != x.shape[-1]):
-        return None
-    operands = prepared(x, leaves.layers, leaves)
-    inputs, matrix = operands.inputs[0], operands.kernels[0]
-
-    def local(tokens, weight):
-        out = squared_product(tokens.reshape(-1, tokens.shape[-1]), weight, name, precision=layer.precision)
-        return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
-
-    placement = mapped_shards(inputs, (matrix,), (kernel_path(layer),), inputs.dtype, layer.precision)
-    if placement is None:
-        if not launched_whole(inputs, matrix):
-            return None
-        return local(inputs, matrix)
-    split, gathered = placement
-    return on_shards(local, split, (inputs, matrix), gathered=gathered)
-
-
 def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision) -> jax.Array:
     """`lhs @ rhs` with the accepted bias epilogue, its rows `lhs`'s leading axes."""
     out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
@@ -1696,13 +1668,18 @@ def mapped_shards(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple,
     split, gathered, rows = placement
     matrix = jax.ShapeDtypeStruct((lhs.shape[-1], sum(each.shape[1] for each in matrices)), matrices[0].dtype)
     product = declared(rows.dtype, precision, outputs=(out_dtype,), operands=(rows.dtype, matrix.dtype))
-    taken, _ = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
+    taken, routes = _decided(rows, matrix, jnp.dtype(out_dtype), product, whole=True)
+    # A direct dot winning on the device's local rows still needs their
+    # placement. Replanning its global shape can change the selected product
+    # and strand that launch outside the map that would gather its matrix.
+    local_dot = any(r.choice == generation.Choice.GROUPED_MATMUL and r.forced is None
+                    and r.kernel == r.preferred == 'xla' for r in routes)
     # In a tied layer, a matrix the layout places apart, whose gather's transpose the boundary defers; a
     # replicated one has none to defer and stays the partitioner's (row 15908).
     mesh = jax.sharding.get_abstract_mesh()
     apart = _cache.TIED_AT_LAYER.value and any(spread_apart(spec, mesh, matrices[index - 1])
                                                for index, spec in gathered.items())
-    return (split, gathered) if taken or apart else None
+    return (split, gathered) if taken or local_dot or apart else None
 
 
 def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) -> tuple[jax.Array, ...]:

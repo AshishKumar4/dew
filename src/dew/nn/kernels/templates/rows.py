@@ -981,7 +981,6 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         return _grouped_reduce_rows(
             arrays, weight, statistics, terms, finish, name=name, dtypes=dtypes, interpret=interpret,
             size=size, width=width, height=height, live=live, asked=programs if reverse else None)
-    columns = min(pl.next_power_of_2(width), max(scan.THREADS, capacity // height))
     groups = pl.cdiv(size, height * period)
     one_row = height == 1 and threads == _warps()
     if reverse:
@@ -992,14 +991,10 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     # A warpgroup's launch, where it walks the rows (one a step) at the warps a caller asks (another count a
     # masked launch's: a spill's relief).
     warpgroup = one_row and whole_programs(target, size, width, period, groups, mosaic=mosaic) is not None
-    if warpgroup and width % columns:
-        # A whole row where it fits, otherwise the fewest equal-sized warpgroup tiles.
-        columns = _dividing(width, columns) or columns
-    direct = warpgroup and width % columns == 0 and columns % scan.THREADS == 0
-    scratch, staged, paired, staged_partial = (), 0, False, False
+    columns, direct, scratch, staged, paired, staged_partial = _reduction_layout(
+        target, rowed, width, capacity // height, warpgroup=warpgroup,
+        partial=partial, pair=not (interpret or reverse or along))
     if direct:
-        scratch, staged, paired, staged_partial = _reduction_scratch(
-            target, rowed, width, columns, partial=partial, pair=not (interpret or reverse or along))
         groups = _wave(target, size, width, period, columns, live, scratch, paired=paired,
                        asked=asked, mosaic=mosaic)
     count = groups * period
@@ -1031,6 +1026,25 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         return _warpgroup(body, args, out_type, name=name, grid=(count,), width=columns, vectors=live,
                           interpret=interpret, scratch=scratch, cluster=2 if paired else 1, stated=stated)
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
+
+
+def _reduction_layout(target, rowed, width, capacity, *, warpgroup, partial, pair):
+    """Choose a tile and the storage carrying its source rows through the reduction."""
+    columns = min(pl.next_power_of_2(width), max(scan.THREADS, capacity))
+    if warpgroup and (tile := _dividing(width, columns)) is not None:
+        return tile, True, *_reduction_scratch(target, rowed, width, tile, partial=partial, pair=pair)
+    return columns, False, (), 0, False, False
+
+
+def rereads_row(target, source: jax.ShapeDtypeStruct, *, weighted: bool) -> bool:
+    """Does a plain forward normalization have to load its input twice?
+    A single tile keeps it in registers, and staged tiles replay shared memory."""
+    count, width = source.shape
+    direct = whole_programs(target, count, width, 1, 1, mosaic=True) is not None
+    columns, _, _, staged, *_ = _reduction_layout(
+        target, ((source, 1),), width, _capacity(target, 2 + weighted),
+        warpgroup=direct, partial=False, pair=True)
+    return columns < width and not staged
 
 
 def _reduction_scratch(target, rowed, width, columns, *, partial: bool, pair: bool):

@@ -541,7 +541,20 @@ _BIAS_ADDED = Requirement[GatedCase](
     "adds it past the product)", row=INHERENT, kind='handoff')
 """Both fused forms add each projection's bias in an epilogue (`_bias_epilogues`)."""
 
+
+def separate_activation(activation: str) -> bool:
+    """A named activation dispatch owns its call, including its pullback."""
+    return activation == "swiglu" and forced(Choice.SWIGLU) is not None
+
+
+_ACTIVATION = Requirement[GatedCase](
+    'activation', lambda case: case.gated is None or not separate_activation(case.gated[0]),
+    "a named SwiGLU implementation requires a separate activation, incompatible with a fused gated MLP",
+    row=INHERENT)
+
+
 FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
+    _ACTIVATION,
     *projection_requirements(lambda case: case.projections, "the fused MLP"),
     Requirement('uniform', lambda case: case.uniform,
                 "the projections differ in dtype, precision or promotion", row=INHERENT, kind='handoff'),
@@ -564,6 +577,7 @@ FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS)
 """The three products on the template's hooks (`fused_products`)."""
 
 WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
+    _ACTIVATION,
     *projection_requirements(lambda case: case.projections, "the wide fused MLP"),
     Requirement('dense', lambda case: not case.grouped,
                 "the wide split-epilogue product takes dense projections alone", row=INHERENT,
@@ -619,8 +633,8 @@ def _price_operands(case: GatedCase) -> tuple | None:
     each a requirement both fused forms state."""
     from dew.algebra.cost import pricing_key
 
-    if (case.kernels is None or case.hook is None or case.gated is None or not case.uniform
-            or not case.paired):
+    if (case.kernels is None or case.hook is None or case.gated is None or not _ACTIVATION.holds(case)
+            or not case.uniform or not case.paired):
         return None
     (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
     # A grouped launch multiplies the rows it gathers from its tokens (each token once a routed expert),

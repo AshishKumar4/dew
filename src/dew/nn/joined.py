@@ -58,6 +58,7 @@ from .kernels.projections import (
     recipe_joins,
     recipe_takes,
     shard_placement,
+    squared_product,
 )
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .kernels.templates.gemm import launched_whole
@@ -319,6 +320,38 @@ def prepared(x: jax.Array, projections: Sequence[Dense], leaves: Leaves) -> Prep
     return Prepared(inputs, kernels, biases, leaves.stored)
 
 
+def _projection(projection: Dense, x: jax.Array):
+    """A plain projection's one promoted read and the shard map gathering
+    its weight. No consumer may bypass a wrapper or an observed call."""
+    if not x.size or not _plain_dense(projection) or projection.use_bias or projection.is_initializing():
+        return None
+    case = join_case((projection,), x, widths=False)
+    leaves = case.projections.leaves
+    if (leaves is None or leaves.kernels[0].shape[0] != x.shape[-1]
+            or not all(rule.holds(case) for rule in JOIN_SUPPORTS)):
+        return None
+    operands = prepared(x, leaves.layers, leaves)
+    inputs, matrix = operands.inputs[0], operands.kernels[0]
+    shards = mapped_shards(inputs, (matrix,), (kernel_path(projection),), inputs.dtype, projection.precision)
+    return inputs, matrix, shards, case.projections.recipe
+
+
+def squared_dense(projection: Dense, x: jax.Array, name):
+    """Project rows with their squared block sums when that regional price wins."""
+    if (plan := _projection(projection, x)) is None:
+        return None
+    inputs, matrix, shards, recipe = plan
+    if recipe or (shards is None and not launched_whole(inputs, matrix)):
+        return None
+
+    def local(tokens, weight):
+        rows = tokens.reshape(-1, tokens.shape[-1])
+        out = squared_product(rows, weight, name, precision=projection.precision)
+        return jax.tree.map(lambda a: a.reshape(*tokens.shape[:-1], a.shape[-1]), out)
+
+    return _mapped(local, inputs, (matrix,), shards)
+
+
 def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array], *rows: jax.Array
                 ) -> jax.Array | None:
     """`after(projection(x), *rows)` where a launch takes each device's rows' product of `projection`
@@ -328,22 +361,17 @@ def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array]
     (`fusion._narrowed`'s epilogue); its operands cast as the projection's own call casts them (`prepared`).
     None elsewhere (no such split, a projection with a bias, or one no join takes as its own plain product,
     `concatenates`): the caller's own call then."""
-    if not concatenates((projection,), x) or projection.use_bias:
+    if (plan := _projection(projection, x)) is None:
         return None
-    leaves = _leaves((projection,), x.shape[-1])
-    assert leaves is not None  # a join takes held kernels alone (`concatenates`)
-    operands = prepared(x, (projection,), leaves)
-    inputs, kernel = operands.inputs[0], operands.kernels[0]
-    shards = mapped_shards(inputs, (kernel,), (kernel_path(projection),), inputs.dtype, projection.precision)
+    inputs, kernel, shards, _ = plan
     if shards is None:
         return None
-    split, gathered = shards
     dimensions = (((inputs.ndim - 1,), (0,)), ((), ()))
 
     def taken(product):
         def each(inputs, kernel, *rows):
             return after(product(inputs, kernel), *rows)
-        return on_shards(each, split, (inputs, kernel, *rows), gathered=gathered)
+        return _mapped(each, inputs, (kernel, *rows), shards)
 
     return _biased(projection, inputs, kernel, dimensions, None, lambda bias: bias, taken=taken)
 

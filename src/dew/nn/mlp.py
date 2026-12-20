@@ -35,10 +35,10 @@ from .activations import (
 )
 from .blocks import normal_kernel
 from .flops import projection_flops
-from .gated_mlp import gated_mlp, named_gated_product
-from .joined import plain_denses, projections_of, side_by_side
+from .gated_mlp import gated_mlp, named_gated_product, separate_activation
+from .joined import plain_denses, projections_of, side_by_side, squared_dense
 from .kernels.generation import Choice, kernel_named
-from .kernels.projections import recipe_chain, squared_dense
+from .kernels.projections import recipe_chain
 from .ngpt import NGPT, normed_hidden
 from .precision import at_least_fp32, float32_dot_general, fp32_sum, scaled, sqrt_or_zero
 from .protocols import ProjectionGroup
@@ -262,7 +262,7 @@ class GatedMLP(nn.Module):
         # recipe chain or a fused MLP can absorb both and change how their input gradients sum.
         if isinstance(activation, str) and self._fusable() and kernel_named(Choice.GATE_UP) is None:
             projections = self.gate_proj, self.up_proj, self.down_proj
-            if self.swiglu_limit is None:
+            if self.swiglu_limit is None and not separate_activation(activation):
                 chained = self._chained(x, projections, gated_product(activation), train)
                 if chained is not None:
                     return scaled(chained, self.down_multiplier)
