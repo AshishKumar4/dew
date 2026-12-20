@@ -1197,7 +1197,10 @@ def leading_row(stacked, index: tuple[int, ...]):
         return stacked[index]
     raw = explicit_placement(jax.typeof(stacked))
     assert raw is not None
-    return stacked.at[index].get(out_sharding=drop_leading(raw, len(index)))
+    out_sharding = drop_leading(raw, len(index))
+    if any(entry is not None for entry in spec_partitions(raw.spec, stacked.ndim)[:len(index)]):
+        stacked = jax.sharding.reshard(stacked, prefix_whole(out_sharding, len(index)))
+    return stacked.at[index].get(out_sharding=out_sharding)
 
 
 def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding | None:

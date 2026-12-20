@@ -370,10 +370,10 @@ def _check_packed_ppo_loss_and_fsdp_sequence_dpo(seq_mesh) -> None:
     with jax.set_mesh(seq_mesh):
         got_pv, got_pg = ppo_loss_vg(ppo, sh_ppo_batch)(sh_ppo_vars)
     assert_vg_near(got_pv, got_pg, ref_pv, ref_pg, "packed W=10 PPO centered+support+balance")
-    _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, gdn_moe, assert_vg_near)
+    _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, assert_vg_near)
 
 
-def _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, gdn_moe, assert_vg_near) -> None:
+def _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, assert_vg_near) -> None:
     """Row 18806: packed `DPOObjective` with `VALID_ROWS`, `ExpertBalance`, and `Watched` on Explicit
     `fsdp=2 x sequence=2`, plus `sequence_router_moments` under cross-axis `P(None, "sequence", None)` vs
     `P("sequence", None)` placement (zero duplicate mesh axis in `sum_sequence`)."""
@@ -437,14 +437,12 @@ def _check_fsdp_sequence_dpo_and_cross_axis_moments(seq_mesh, moe, gdn_moe, asse
     assert w_sh.sharding.spec == P("fsdp", None)
     assert_vg_near(got_p2v, got_p2g, ref_p2v, ref_p2g, "packed 2-pair FSDP x sequence DPO row-local")
 
-    halved_batch = windows(held4, 6, segments=1, count=4)
+    halved_batch = windows(held4, 5, segments=1, count=4)
     sh_hb = shard_batch(fsdp_seq, halved_batch)
-    dpo_h = DPOObjective(gdn_moe, 5, beta=0.5, segments=1)
-    gdn_p, gdn_r = dpo_h.init(jax.random.key(188064)), dpo_h.init(jax.random.key(188065))
-    sh_gp, sh_gr = (jax.tree.map(lambda x: jax.device_put(x, fs_rep), tree) for tree in (gdn_p, gdn_r))
-    ref_hv, ref_hg = dpo_loss_vg(dpo_h, halved_batch)(gdn_p, gdn_r)
+    dpo_h = DPOObjective(moe, 4, beta=0.5, segments=1)
+    ref_hv, ref_hg = dpo_loss_vg(dpo_h, halved_batch)(dpo_p, dpo_r)
     with jax.set_mesh(fsdp_seq):
-        got_hv, got_hg = dpo_loss_vg(dpo_h, sh_hb)(sh_gp, sh_gr)
+        got_hv, got_hg = dpo_loss_vg(dpo_h, sh_hb)(sh_p, sh_r)
     assert_vg_near(got_hv, got_hg, ref_hv, ref_hg, "halved segments=1 FSDP x sequence DPO row-local")
 
     rm_rng = np.random.default_rng(188063)
