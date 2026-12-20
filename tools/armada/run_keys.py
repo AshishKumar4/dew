@@ -453,14 +453,17 @@ def result_pointer(row_: dict, held: str, key: str, *, retry: bytes | None = Non
 
 def parted_record_with_cold(
     path: Path = invocation.DURATIONS,
-) -> tuple[dict[str, dict[str, float]], frozenset[str]]:
-    """The durations record by test file, each file's tests in node-id order, alongside the node ids whose
-    entry carries a recorded cold time (`session.costs_and_cold`)."""
+) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]], frozenset[str]]:
+    """The durations record by test file, each file's tests in node-id order (cold-floored `cost` and warm
+    seconds), alongside the node ids whose entry carries a recorded cold time (`session.costs_and_warm`)."""
     parted: dict[str, dict[str, float]] = {}
-    record, cold = session.costs_and_cold(path)
+    warmed: dict[str, dict[str, float]] = {}
+    record, warm, cold = session.costs_and_warm(path)
     for node in sorted(record):
-        parted.setdefault(grading.owning(node), {})[node] = record[node]
-    return parted, cold
+        owner = grading.owning(node)
+        parted.setdefault(owner, {})[node] = record[node]
+        warmed.setdefault(owner, {})[node] = warm[node]
+    return parted, warmed, cold
 
 
 def parted_record(path: Path = invocation.DURATIONS) -> dict[str, dict[str, float]]:

@@ -22,35 +22,40 @@ def _keep_limit(session, target: float) -> float:
     return min(session.KEPT * target, session.WALL_CAP * session.WALL_FILL)
 
 
-def split(session, tests: list[float], seconds: float, target: float, cut: int = 1) -> list[float]:
+def split(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
+          measured_tests: float | None = None) -> list[float]:
     """The weights of the groups a file that took `seconds` as `cut` groups runs as. Of those
-    seconds, what its recorded `tests`' times leave is what each group paid besides its tests (its
-    module's fixtures, imports and compiles, which a test's least recorded time does not hold), so
-    each group weighs its tests plus that setup. The file is cut (`session.groups`) into the fewest runs
-    whose tests fit what the setup leaves of `target`, at least half of it, so a file whose setup
-    is most of a group is not cut into slivers that each pay it again; a heavier test runs alone.
-    Counting the setup once a group, rather than scaling every test by the file's total, keeps a
-    file from being cut finer each run for the setup its last cut added. A file keeps the cut it
-    ran as while that cut's heaviest group, setup included, stays within `KEPT` of `target` and it
-    is no finer than twice what its seconds need, `KEPT` of the target left to each group (`needed`). This
-    avoids unstable boundaries when per-process setup varies. A file with no recorded time
-    runs as equal counts of its tests."""
-    if sum(tests) <= 0:
+    seconds, what its recorded tests on the same warm/cold basis (`measured_tests`, else `sum(tests)`)
+    leave is what each group paid besides its tests (its module's fixtures, imports and compiles, which
+    a test's least recorded time does not hold), so each group weighs its `tests` plus that setup. The
+    file is cut (`session.groups`) into the fewest runs whose tests fit what the setup leaves of `target`,
+    at least half of it, capped at `WALL_CAP - setup`, so a file whose setup is most of a group is not
+    cut into slivers that each pay it again while still staying within the wall cap; a heavier test runs
+    alone. Counting the setup once a group, rather than scaling every test by the file's total, keeps a
+    file from being cut finer each run for the setup its last cut added. A file keeps the cut it ran as
+    while that cut's heaviest group, setup included, stays within `_keep_limit` and it is no finer than
+    twice what its seconds need, `KEPT` of the target left to each group (`needed`). This avoids unstable
+    boundaries when per-process setup varies. A file with no recorded time runs as equal counts of its
+    tests."""
+    test_total = sum(tests)
+    if test_total <= 0:
         count = math.ceil(seconds / target)
         return [seconds / count] * count
+    basis = test_total if measured_tests is None else measured_tests
+    setup = max(seconds - basis, 0.0) / cut
+    total = max(seconds, test_total + cut * setup) if measured_tests is not None and basis < test_total else seconds
     # The groups its measured seconds need, each planned within the target by `KEPT`: a group runs its
     # tests at the fleet's pace, not the record's, which splits them (tests/test_step_memory.py, measured
     # as 16 groups of 95 to 297 s, was cut afresh at the bare target into 7 of 473 s by its record, which
     # ran 450 to 1,016 s; its 1/7 ran 5 cases at 185 s each, 924 s).
-    needed = math.ceil(session.KEPT * seconds / target)
+    needed = math.ceil(session.KEPT * total / target)
     if cut > 2 * needed:
         # Cut finer than twice what its measured seconds need: as the fewest groups the target holds, each
         # its share of those seconds by its tests' record, every group of the old cut having paid its setup
         # again and the fleet's tests running at their own pace, not the record's (829caf4ff's cold suite:
         # 3,401 groups ran a median 26 to 70 s against a 240 s target, each re-paying imports and compiles).
-        return [seconds * sum(tests[run.start:run.stop]) / sum(tests)
+        return [total * sum(tests[run.start:run.stop]) / test_total
                 for run in session.groups(tests, needed) if run]
-    setup = max(seconds - sum(tests), 0.0) / cut
     heaviest = max(sum(tests[run.start:run.stop]) for run in session.groups(tests, cut)) if cut > 1 else None
     if heaviest is not None and heaviest + setup <= _keep_limit(session, target):
         count = cut
@@ -123,12 +128,13 @@ def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imp
 
 
 def weighed(session, tests: list[float], seconds: float, target: float,
-            measured: tuple[float, int] | None) -> list[float]:
+            measured: tuple[float, int] | None, *, measured_tests: float | None = None) -> list[float]:
     """The weights of the groups the plan runs a file as, from its recorded `tests`: cut from the seconds and
-    the cut its rows were `measured` at (`measured_cut`, `split`). Where no run measured it at a cut of two
-    groups or more, from the `seconds` it is estimated or measured whole at (ci.py's `weights`), spread over
-    its tests as one group that paid nothing besides: an estimate's excess over the record is no one group's
-    setup, and taken for one, every group the file was then cut into paid it again (2026-11-12:
+    the cut its rows were `measured` at (`measured_cut`, `split`), deriving per-group setup against
+    `measured_tests` when the prior cut was timed on a different warm/cold basis. Where no run measured it at
+    a cut of two groups or more, from the `seconds` it is estimated or measured whole at (ci.py's `weights`),
+    spread over its tests as one group that paid nothing besides: an estimate's excess over the record is no
+    one group's setup, and taken for one, every group the file was then cut into paid it again (2026-11-12:
     tests/test_model_protocols.py's 10,537 s of tests were planned as 195 groups of 6,500 s, 354 task-hours,
     and train 772's CI ran out its deadline). A whole run's excess over its tests' record is its pace as much
     as its setup, which one group alone cannot tell apart: the record times each test's setup, its module's
@@ -136,7 +142,7 @@ def weighed(session, tests: list[float], seconds: float, target: float,
     cut into groups each weighed past the cap (test_recurrence_forked_gate: one whole run of 1,690 s over a
     record of 809 s, nine groups of 932 to 996 s)."""
     if measured is not None and measured[1] > 1:
-        return split(session, tests, measured[0], target, measured[1])
+        return split(session, tests, measured[0], target, measured[1], measured_tests=measured_tests)
     seconds = seconds if measured is None else measured[0]
     total = sum(tests)
     return split(session, [each * seconds / total for each in tests] if total > 0 else tests, seconds, target)
