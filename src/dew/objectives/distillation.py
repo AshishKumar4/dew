@@ -484,16 +484,17 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
 
     def _student_training(self, training: JSON) -> tuple[bool, JSON]:
         """Whether a saved student training record or checkpoint envelope is present in `training`, and the
-        record handed to `self.student.resumed` / `resumed_training`: its nested `"student"` entry composed
-        with the authoritative trainer-owned checkpoint metadata (`checkpoint_training_envelope`), or a
-        non-dict canonical binding verbatim."""
+        record handed to `self.student.resumed` / `resumed_training`: the student's nested `"student"` entry
+        with any absent trainer-owned checkpoint metadata filled from `checkpoint_training_envelope` (so a
+        student's own saved field is never overwritten by a colliding top-level metadata key, while wrapper
+        attributes never mask trainer metadata), or a non-dict binding verbatim."""
         if not isinstance(training, dict):
             return False, None
         envelope = checkpoint_training_envelope(training)
         if "student" not in training:
             return (True, envelope) if envelope else (False, None)
         student = training["student"]
-        return True, ({**student, **envelope} if isinstance(student, dict) else student)
+        return True, ({**envelope, **student} if isinstance(student, dict) else student)
 
     def resumed(self, training: JSON) -> Self:
         """`Objective.resumed`: compose the student's resumed objective (`self.student.resumed`) with a
