@@ -32,7 +32,13 @@ from typing_extensions import TypeVar as DefaultTypeVar
 
 from dew import _cache, _faults
 from dew._cleanup import attempted, exited
-from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
+from dew._coordination import (
+    agree_process_phase,
+    agreed,
+    agreed_same,
+    agreed_values,
+    broadcast_from_process_zero,
+)
 from dew._records import JSON
 from dew.batch import (
     TOKENS,
@@ -877,15 +883,19 @@ class Trainer(Generic[Loss, Effects]):
 
     def _handed_ahead(self) -> None:
         """Take the step compiled ahead this trainer was handed, once the process is readied
-        (`ready_process`, the backend opened at the run's share): the compiler runs it where it is tuned or
-        the run's compile would tune nothing either, a step of another target refused
-        (`AheadOfTime.runnable`), again at each try; a fit takes it before it reads a batch, a placement
-        before it places, a compile before it compiles."""
+        (`ready_process`, the backend opened at the run's share): every rank agrees on target admission
+        and local refusal (`agreed_values`) before entering later collectives (row 18990)."""
         if self._ahead_handed is None:
             return
         ready_process()
+        handed, devices = self._ahead_handed, list(self.device_mesh.devices.flat)
         # Held until it is taken: a step refused here is refused again at the next fit or compile.
-        self._compiler.ahead = self._ahead_handed.runnable(list(self.device_mesh.devices.flat))
+        admitted, verdicts = agreed_values(
+            "ahead-of-time target admission",
+            lambda: handed.runnable(devices),
+            lambda step: step is not None,
+        )
+        self._compiler.ahead = admitted if all(verdicts) else None
         self._ahead_handed = None
 
     def _started(self, resume: Resume = "auto", known: Resumed | None = None) -> Start:
@@ -943,12 +953,18 @@ class Trainer(Generic[Loss, Effects]):
         if config is None:
             return state
         steps = self._shape.updates
-        horizons = config.horizons(steps, clocked=self._shape.examples is not None)
+        clocked = self._shape.examples is not None
+        horizons = config.horizons(steps, clocked=clocked)
         schedules = {group: rate for group, (rate, _) in config.grouped_rates().items()
                      if isinstance(rate, ScheduleBase)}
+        b1_schedules = config.grouped_b1()
         rates, bounds = config.rates(), config.bounds()
-        return rates_set(state, lambda held: with_bounds(with_rates(held, rates, horizons, schedules, steps),
-                                                         bounds))
+        b1_rates = config.b1_rates()
+        b1_horizons = config.b1_horizons(steps, clocked=clocked)
+        return rates_set(state, lambda held: with_bounds(
+            with_rates(held, rates, horizons, schedules, steps,
+                       b1_rates=b1_rates, b1_horizons=b1_horizons, b1_schedules=b1_schedules),
+            bounds))
 
     def _placing(self, start: Start, *, positioned: bool
                  ) -> tuple[TrainState, Placement[TrainState], bytes | None]:

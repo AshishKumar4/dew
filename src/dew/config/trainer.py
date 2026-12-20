@@ -448,9 +448,13 @@ class TrainerConfig:
                 yield read
 
     def resumes(self) -> bool:
-        """Whether this run continues from a checkpoint of its own: a named run whose directory holds a
-        step a resume reads (`Checkpoints.latest`). Its weights then come from that step, so the source
-        it started from need not be read (`Pretrained.load`'s `weights`)."""
+        """Whether this run continues from a checkpoint of its own: False when `resume='never'`, True when
+        `resume='require'` (never reading concrete base weights), else whether the named run directory
+        holds a resumable step (`Checkpoints.latest`; row 19029)."""
+        if self.resume == "never":
+            return False
+        if self.resume == "require":
+            return True
         if self.name is None:
             return False
         with self._reading(self.name) as read:
