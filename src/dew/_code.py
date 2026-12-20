@@ -385,7 +385,7 @@ def provenance_code(root: str, provenance: frozenset[str] | None, *,
     return [code_digest(module) if apart is None else code_digest(module, apart=apart) for module in modules]
 
 
-DATA_PACKAGES = frozenset({"builtins", "numpy", "jax", "jaxlib", "ml_dtypes"})
+DATA_PACKAGES = frozenset({"builtins", "numpy", "jax", "jaxlib", "ml_dtypes", "_rime"})
 """The packages whose instances a value holds as data, no code of their own run as Dew's code reads them."""
 
 

@@ -635,6 +635,8 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
         # Its partitions as it states them: unpacking a spec with unreduced or reduced axes is refused.
         return ("partitions", _parameter_key(value.partitions, seen), _parameter_key(value.unreduced, seen),
                 _parameter_key(value.reduced, seen), _parameter_key(value.unreduced_kind, seen))
+    if (handle := _rime_facts.target_handle_of(value)) is not None:
+        return "rime", _named(kind), handle.semantic_key()
     if isinstance(value, _rime_facts.VALUE_TYPES):
         _, arguments = value.__reduce__()
         return "rime", _named(kind), _parameter_key(arguments, seen)
@@ -898,6 +900,8 @@ def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_devic
         return ("hi primitive", _opaque_parameter("class", kind, opaques), *(
             _in_process_param_key(part, opaques, reject_device=reject_device, seen=active)
             for part in (value.in_avals, value.out_aval, value.params)))
+    if (handle := _rime_facts.target_handle_of(value)) is not None:
+        return "rime", _named(kind), handle
     if isinstance(value, _rime_facts.VALUE_TYPES):
         return "rime", _named(kind), value
     if dataclasses.is_dataclass(value) and not isinstance(value, type):

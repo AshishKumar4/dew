@@ -38,7 +38,7 @@ def pricing_key(facts: GpuTarget) -> GpuTarget:
     Keep the rates, architecture and every other target field; only the memory budget is
     irrelevant to work, scheduling, and extraction. Do not change the assumed launch target.
     """
-    return facts if facts.memory is None else dataclasses.replace(facts, memory=None)
+    return facts if facts.memory is None else facts.replace(memory=None)
 
 
 VALUE = jnp.dtype(jnp.float32)

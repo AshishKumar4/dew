@@ -128,37 +128,39 @@ _NATIVE_SCALAR_FIELDS = frozenset({
 })
 
 
-@dataclasses.dataclass(frozen=True, init=False, eq=False, repr=False)
-class GpuTarget:
+class GpuTarget(_facts.TargetView):
     """Native-backed view over Rust `rime_facts::TargetHandle` (zero eager Python field copies,
-    single override path via `replace`, single serialization path via `TargetHandle`)."""
+    single provenance-preserving override path via `replace`/`copy.replace`, single serialization
+    path via `TargetHandle`)."""
 
     __slots__ = ("_native_target", "_views")
 
     generation: str
     device_kind: str
-    shared_limit: int | None = dataclasses.field(default_factory=lambda: None)
-    dense_peaks: Mapping[str, Mapping[str, float]] = dataclasses.field(
-        default_factory=dict, hash=False
-    )
-    aliases: tuple[str, ...] = dataclasses.field(default_factory=tuple)
-    multiprocessors: int | None = dataclasses.field(default_factory=lambda: None)
-    clock_hz: float | None = dataclasses.field(default_factory=lambda: None)
-    memory_bandwidth: float | None = dataclasses.field(default_factory=lambda: None)
-    memory: int | None = dataclasses.field(default_factory=lambda: None)
-    l2_bytes: int | None = dataclasses.field(default_factory=lambda: None)
-    l2_partitions: int | None = dataclasses.field(default_factory=lambda: None)
-    measured: Mapping[str, Measured] = dataclasses.field(default_factory=dict, hash=False)
-    clocked: Mapping[str, Clocked] = dataclasses.field(default_factory=dict, hash=False)
-    int8_triton_gemm: bool = dataclasses.field(default_factory=lambda: False)
-    triton_gemm_fusions: bool = dataclasses.field(default_factory=lambda: True)
-    dot_merger: bool = dataclasses.field(default_factory=lambda: False)
-    vmem_rate: float | None = dataclasses.field(default_factory=lambda: None)
-    compile_topology: str | None = dataclasses.field(default_factory=lambda: None)
-    host_links: Mapping[str, float] = dataclasses.field(kw_only=True, hash=False)
-    clocks: Clocked = dataclasses.field(
-        init=False, repr=False, compare=False, hash=False, default_factory=lambda: UNCLOCKED
-    )
+    shared_limit: int | None
+    dense_peaks: Mapping[str, Mapping[str, float]]
+    aliases: tuple[str, ...]
+    multiprocessors: int | None
+    clock_hz: float | None
+    memory_bandwidth: float | None
+    memory: int | None
+    l2_bytes: int | None
+    l2_partitions: int | None
+    measured: Mapping[str, Measured]
+    clocked: Mapping[str, Clocked]
+    int8_triton_gemm: bool
+    triton_gemm_fusions: bool
+    dot_merger: bool
+    vmem_rate: float | None
+    compile_topology: str | None
+    host_links: Mapping[str, float]
+    clocks: Clocked
+
+    def __setattr__(self, name: str, value) -> None:
+        raise dataclasses.FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise dataclasses.FrozenInstanceError(f"cannot delete field {name!r}")
 
     def __init__(
         self,
@@ -476,7 +478,7 @@ def sku_target(identifier: str) -> GpuTarget | None:
     ]
     if prefix_matches:
         best = max(prefix_matches, key=lambda entry: entry[0])[1]
-        return dataclasses.replace(best, device_kind=identifier)
+        return best.replace(device_kind=identifier)
     return None
 
 

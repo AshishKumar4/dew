@@ -394,7 +394,7 @@ def _rtx_4080_placements() -> tuple[tuning.Placement, tuning.Placement]:
     """An RTX 4080's placement as its catalog states it (58 multiprocessors) and as a target assumed with 76
     (`Trainer.lower_for`'s own facts), both under its model's abstract mesh: one model, two GPUs' facts."""
     catalog = generation.gpu_target("NVIDIA GeForce RTX 4080")
-    own = dataclasses.replace(catalog, multiprocessors=76)
+    own = catalog.replace(multiprocessors=76)
     mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
     placed = []
     for target in (catalog, own):

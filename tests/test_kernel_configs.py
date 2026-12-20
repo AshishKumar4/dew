@@ -2054,7 +2054,7 @@ def test_a_gathered_steps_price_counts_the_four_row_gathers_its_rings_swizzle_is
     b200 = targets.TARGETS["sm100"]
     per = 1e-6  # an instruction's seconds past any step's products or shared bytes
     clocks = dataclasses.replace(b200.clocks, gather=(0.0, per))
-    stated = dataclasses.replace(b200, clocked={**b200.clocked, b200.device_kind: clocks})
+    stated = b200.replace(clocked={**b200.clocked, b200.device_kind: clocks})
     for block_n, pieces in ((96, 3), (128, 2), (64, 1)):
         tile = tiling.Tiles(128, block_n, 64, 4, 8, family="tcgen05")
         step = pricing.step_seconds(tile, stated, (2, 2), issued=jnp.bfloat16,
@@ -2078,7 +2078,7 @@ def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers(gradien
 
     b200 = targets.TARGETS["sm100"]
     clocks = dataclasses.replace(b200.clocks, gather=(0.0, 1e-6))
-    stated = dataclasses.replace(b200, clocked={**b200.clocked, b200.device_kind: clocks})
+    stated = b200.replace(clocked={**b200.clocked, b200.device_kind: clocks})
     tokens, slots, depth, width, groups = 4096, 8, 1024, 1024, 8
     kind = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
 

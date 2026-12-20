@@ -653,7 +653,7 @@ def test_a_keys_first_walk_of_each_key_heads_group_holds_check_1_interpreted():
     """A B200's keys-first dK/dV walk of a GQA call takes its key head's group of query heads in turn, one
     walk of their steps, their sums in tensor memory across them (`walked_group`, on a GPU of one
     multiprocessor so its key heads' programs fill it): fused and as two launches it holds Check 1."""
-    lone = dataclasses.replace(generation.gpu_target("sm100"), multiprocessors=1)
+    lone = generation.gpu_target("sm100").replace(multiprocessors=1)
     spans = template.spans(256, 256, 1, **CALLS["causal"])
     for tiles in (KEYS_TILES["fused"], KEYS_TILES["two launches"]):
         _check_spans("causal", spans, (1, 256, 4, 1), interpret=True, backward=True, pins=(None, tiles),
@@ -720,7 +720,7 @@ def test_a_fused_walk_of_each_key_heads_group_holds_every_property_in_every_inte
             q, k, v, spans, None, residuals=template.Kept.SPLIT), query, key, key)
 
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
-    lone = dataclasses.replace(generation.gpu_target("sm100"), multiprocessors=1)
+    lone = generation.gpu_target("sm100").replace(multiprocessors=1)
     threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans, lone), query, key, query,
                                  residuals, threads=_walked_warpgroups(KEYS_TILES["fused"]))
     assert explore(threads, arrivals) > 0

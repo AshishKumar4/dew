@@ -474,7 +474,7 @@ class Serial:
     def hidden(self, tensor: float, issue: float) -> float: ...
     def replace(self, **kwargs: int | float) -> Serial: ...
 
-class MeasuredDict(TypedDict):
+class MeasuredDict(TypedDict, total=False):
     fixed: float | None
     bytes_per_second: float | None
     launch: float | None
@@ -502,7 +502,7 @@ class MeasuredLike(Protocol):
     @property
     def summed_walks(self) -> bool: ...
 
-class ClockedDict(TypedDict):
+class ClockedDict(TypedDict, total=False):
     step: float | None
     kernel_step: float | None
     product: tuple[float, float] | None

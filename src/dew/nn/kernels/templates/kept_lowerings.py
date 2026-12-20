@@ -406,6 +406,7 @@ def _held_key(value, seen: set[int]) -> Hashable:
     of them is one held directly; any other value by its structural key (`_operand`'s, which refuses,
     `TypeError`, what it cannot identify: a mutable value among them). A function, a form or any value of a
     module whose code no key states (`_stated_code`: a user's own) raises `TypeError` wherever it is held."""
+    from dew._rime import facts as _rime_facts
     from dew.algebra import terms
 
     # Every value's class first, a wrapper's or a container's among them: a user's subclass of one (a
@@ -439,6 +440,8 @@ def _held_key(value, seen: set[int]) -> Hashable:
                                          for key, entry in value.items()), key=repr)))
     if isinstance(value, set | frozenset):
         return (type(value).__name__, tuple(sorted((_held_key(each, seen) for each in value), key=repr)))
+    if (handle := _rime_facts.target_handle_of(value)) is not None:
+        return type(value).__module__, type(value).__qualname__, handle.semantic_key()
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         if not (params := vars(type(value)).get("__dataclass_params__")) or not params.frozen:
             raise TypeError(f"a mutable {type(value)} no key states", value)
@@ -753,9 +756,12 @@ def _key(keyed: list) -> str:
 def _typed(value) -> JSON | Hashable:
     """Key a lowering's types as its traced hook does, with sizes and target devices.
     Local identities cannot name a lowering for a different process."""
+    from dew._rime import facts as _rime_facts
     from dew.algebra import terms
     from dew.nn.kernels import tuning
 
+    if (handle := _rime_facts.target_handle_of(value)) is not None:
+        return handle.semantic_key()
     if isinstance(value, tuple | list):
         return tuple(_typed(part) for part in value)
     if isinstance(value, ShapedArray):

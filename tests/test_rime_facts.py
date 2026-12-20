@@ -497,8 +497,8 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert algebra_cost.Fused(h100)(total) > 0.0
     assert max(algebra_cost.Walk(v5e).pieces(w2)) == facts.walked(w2, v5e)
 
-    # Modifying GpuTarget via dataclasses.replace rebuilds the Rust TargetHandle with the new fields.
-    slower_h100 = dataclasses.replace(h100, multiprocessors=1)
+    # Modifying GpuTarget via its native replace method preserves unaffected provenance and updates facts.
+    slower_h100 = h100.replace(multiprocessors=1)
     assert facts.launch_seconds(w1, 132, slower_h100) > facts.launch_seconds(w1, 132, h100)
 
     # Equation operation_work + product_modes seam owned exclusively by Rust rime-facts.
@@ -843,34 +843,78 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert h100.tensor_rate("16bit") == handle.tensor_rate("16bit")
     assert generation.gpu_facts("sm90").dense_peaks == h100.peaks
     assert targets.shared_budget(h100) == handle.shared_budget()
-    # Native-backed view does not eagerly reconstruct Python dicts on _from_handle, unpickle, or
-    # `generation.assumed`, preserves legacy field-dict pickles, and supports both `target.replace`
-    # and `dataclasses.replace`.
+    # Native-backed view preserves legacy field-dict pickles, exposes one provenance-preserving
+    # replacement contract (`replace` / `__replace__`), and refuses `dataclasses.replace`.
     fresh_view = targets.GpuTarget._from_handle(handle)
-    assert object.__getattribute__(fresh_view, "_views") == {}
     with generation.assumed(fresh_view):
         assert generation.gpu_target() == fresh_view
-    assert object.__getattribute__(fresh_view, "_views") == {}
     assert fresh_view == h100 and hash(fresh_view) == hash(h100)
+    assert _code.states_its_code([fresh_view])
+    assert _stated.stated(fresh_view, "target") == _stated.stated(h100, "target")
+    assert _stated.stated(fresh_view, "target") != _stated.stated(
+        h100.replace(multiprocessors=114), "target"
+    )
+    b300_built = generation.built_target("sm103")
+    replayed_b300 = tuning.decoded(tuning.encoded(b300_built))
+    assert isinstance(replayed_b300, targets.GpuTarget) and replayed_b300 == b300_built
+    assert replayed_b300._rime_handle.provenance == b300_built._rime_handle.provenance
+    replayed_b300_reclocked = replayed_b300.replace(clock_hz=1.9e9)
+    assert (
+        replayed_b300_reclocked._rime_handle.provenance
+        == b300_built.replace(clock_hz=1.9e9)._rime_handle.provenance
+    )
+    replayed_fields = {row[0] for row in replayed_b300_reclocked._rime_handle.provenance}
+    assert "clocked.gather" not in replayed_fields and "clockMHz" not in replayed_fields
+    assert "memory" in replayed_fields and "mem.dramBytesPerSec" in replayed_fields
+    b300_restored = b300_built.replace(clock_hz=1.9e9).replace(clock_hz=b300_built.clock_hz)
+    assert b300_restored._rime_handle == b300_built._rime_handle
+    assert b300_restored._rime_handle.provenance != b300_built._rime_handle.provenance
+    assert _stated.stated(b300_restored._rime_handle, "target") == _stated.stated(
+        b300_built._rime_handle, "target"
+    )
+    assert _stated.stated(b300_restored, "target") == _stated.stated(b300_built, "target")
+    assert tuning.decoded(tuning.encoded(fresh_view)) == h100
+    priced_h100 = algebra_cost.pricing_key(h100)
+    assert priced_h100.memory is None
+    assert "clockMHz" in {row[0] for row in priced_h100._rime_handle.provenance}
+    assert "memory" not in {row[0] for row in priced_h100._rime_handle.provenance}
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        fresh_view.multiprocessors = 1
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        del fresh_view.multiprocessors
     unpickled = pickle.loads(pickle.dumps(fresh_view))
     assert unpickled == h100 and hash(unpickled) == hash(h100)
-    assert object.__getattribute__(unpickled, "_views") == {}
     assert h100._rime_handle.semantic_key() != h100.replace(multiprocessors=114)._rime_handle.semantic_key()
     _assert_target_handle_legacy_pickle_and_provenance(h100)
 
     zero_limit = h100.replace(shared_limit=0)
-    assert zero_limit == dataclasses.replace(h100, shared_limit=0)
+    copied_limit = h100.__replace__(shared_limit=0)
+    assert zero_limit == copied_limit
+    assert zero_limit._rime_handle.provenance == copied_limit._rime_handle.provenance
+    h100_prov = {row[0] for row in h100._rime_handle.provenance}
+    zero_prov = {row[0] for row in zero_limit._rime_handle.provenance}
+    assert zero_prov and zero_prov <= h100_prov and "clockMHz" in zero_prov
+    assert "smemPerCtaMax" not in zero_prov and "shared_limit" not in zero_prov
+    with pytest.raises(TypeError):
+        vars(dataclasses)["replace"](h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
     assert zero_limit._rime_handle.shared_budget() == targets.SHARED_BUDGET
 
-    # Named Rust codec round-trip for Measured/Clocked preserves dataclass replace semantics
-    # without positional tuple swaps across identically typed Option<(f64, f64)> suffixes.
-    b200 = generation.gpu_target("NVIDIA B200")
+    _assert_target_clocked_codec_and_tmem_key(h100, generation.gpu_target("NVIDIA B200"))
+
+
+def _assert_target_clocked_codec_and_tmem_key(
+    h100: targets.GpuTarget, b200: targets.GpuTarget
+) -> None:
+    """Named Rust Measured/Clocked round-trip, 1-field B200 `tmem_load` semantic key and provenance
+    invalidation, and sparse/legacy dict replay."""
+    import _rime
+
+    handle = h100._rime_handle
     assert set(targets.Measured.__dataclass_fields__) == set(handle.measured[h100.device_kind])
     assert set(targets.Clocked.__dataclass_fields__) == set(b200._rime_handle.clocked[b200.device_kind])
     assert h100.part is not None
-    no_l2 = dataclasses.replace(
-        h100,
+    no_l2 = h100.replace(
         measured={
             **h100.measured,
             h100.device_kind: dataclasses.replace(
@@ -881,6 +925,44 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert no_l2.copy_latency == (1000e-9, 0.0) and no_l2.l2_rate is None
     assert b200.tmem_load_latency is None
     assert targets.TARGETS["sm103"].tmem_load_latency is None
+
+    # 1-field B200 tmem_load override changes semantic_key and retains unaffected provenance;
+    # custom clocked.tmem_load provenance invalidates only when tmem_load changes.
+    tmem_only_b200 = b200.replace(
+        clocked={
+            **b200.clocked,
+            b200.device_kind: dataclasses.replace(b200.clocks, tmem_load=(9.0e-8, 2.5e-12)),
+        }
+    )
+    assert tmem_only_b200.tmem_load_latency == (9.0e-8, 2.5e-12)
+    assert tmem_only_b200._rime_handle.semantic_key() != b200._rime_handle.semantic_key()
+    assert tmem_only_b200._rime_handle.provenance == b200._rime_handle.provenance
+    assert _stated.stated(tmem_only_b200._rime_handle, "target") != _stated.stated(
+        b200._rime_handle, "target"
+    )
+    assert _stated.stated(tmem_only_b200, "target") != _stated.stated(b200, "target")
+    tmem_custom = _rime.TargetHandle(
+        "sm100",
+        "Custom B200",
+        clocked={"Custom B200": dataclasses.replace(b200.clocks, tmem_load=(9.0e-8, 2.5e-12))},
+        provenance=[("clocked.tmem_load", "measured", "Custom B200", "seconds", "bench")],
+    )
+    assert {
+        row[0]
+        for row in tmem_custom.replace(
+            clocked={
+                "Custom B200": dataclasses.replace(
+                    b200.clocks, store=(1.2e-7, 3.0e-12), tmem_load=(9.0e-8, 2.5e-12)
+                )
+            }
+        ).provenance
+    } == {"clocked.tmem_load"}
+    assert {
+        row[0]
+        for row in tmem_custom.replace(
+            clocked={"Custom B200": dataclasses.replace(b200.clocks, tmem_load=(1.1e-7, 3.0e-12))}
+        ).provenance
+    } == set()
     retimed_clocks = dataclasses.replace(
         b200.clocks,
         store=(1.2e-7, 3.0e-12),
@@ -888,9 +970,7 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
         gather=(2.0e-7, 5.0e-12),
         tmem_load=(9.0e-8, 2.5e-12),
     )
-    retimed_b200 = dataclasses.replace(
-        b200, clocked={**b200.clocked, b200.device_kind: retimed_clocks}
-    )
+    retimed_b200 = b200.replace(clocked={**b200.clocked, b200.device_kind: retimed_clocks})
     assert retimed_b200.store_latency == (1.2e-7, 3.0e-12)
     assert retimed_b200.store_reduce_latency == (1.5e-7, 4.0e-12)
     assert retimed_b200.gather_latency == (2.0e-7, 5.0e-12)
@@ -899,3 +979,35 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> N
     assert facts.chained(copy_chain, no_l2) == 1000e-9 / 2
     store_chain = facts.Work(chains=(facts.Chain(stores=1, store_bytes=1000, stages=2),))
     assert facts.chained(store_chain, retimed_b200) == 1.2e-7 + 3.0e-12 * 1000.0
+
+    # Replaying a pre-tmem_load Clocked dict or sparse Measured dict defaults omitted fields while
+    # emitting the full field table and still rejecting unknown keys, wrong types, and non-like objects.
+    legacy_clocked = dict(b200._rime_handle.clocked[b200.device_kind])
+    legacy_clocked.pop("tmem_load")
+    replayed_clocked = _rime.TargetHandle(
+        "sm100", b200.device_kind, clocked={b200.device_kind: legacy_clocked}
+    )
+    assert set(replayed_clocked.clocks()) == set(targets.Clocked.__dataclass_fields__)
+    assert replayed_clocked.clocks() == b200._rime_handle.clocks()
+    replayed = _rime.TargetHandle(
+        "sm100",
+        b200.device_kind,
+        clocked={b200.device_kind: legacy_clocked},
+        measured={b200.device_kind: {"fixed": 1.25e-6}},
+    )
+    assert set(replayed.clocks()) == set(targets.Clocked.__dataclass_fields__)
+    assert replayed.clocks() == b200._rime_handle.clocks()
+    replayed_part = replayed.part()
+    assert replayed_part is not None
+    assert set(replayed_part) == set(targets.Measured.__dataclass_fields__)
+    assert replayed_part.get("fixed") == 1.25e-6 and replayed_part.get("summed_walks") is False
+    assert replayed_part.get("loaded_clock") is None
+    target_handle = vars(_rime)["TargetHandle"]
+    with pytest.raises(TypeError):
+        target_handle("sm100", b200.device_kind, clocked={b200.device_kind: {**legacy_clocked, "bogus": 1.0}})
+    with pytest.raises(TypeError):
+        target_handle("sm100", b200.device_kind, measured={b200.device_kind: {"bogus": 1.0}})
+    with pytest.raises(TypeError):
+        target_handle("sm100", b200.device_kind, measured={b200.device_kind: {"summed_walks": None}})
+    with pytest.raises(AttributeError):
+        target_handle("sm100", b200.device_kind, clocked={b200.device_kind: object()})

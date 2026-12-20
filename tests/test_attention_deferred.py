@@ -67,7 +67,7 @@ def test_a_deferring_forward_is_on_par_interpreted(tokens, width, causals, sched
         for name, persistent, mps, turns in schedules:
             tiles = attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA, ahead=True, persistent=persistent,
                                            turns=turns)
-            target = dataclasses.replace(generation.gpu_target("sm90"), multiprocessors=mps)
+            target = generation.gpu_target("sm90").replace(multiprocessors=mps)
 
             def run_one(q, k, v, *, spans=spans, target=target, tiles=tiles):
                 with _device(interpret=True, target=target), _pinned(tiles):

@@ -136,6 +136,20 @@ fn read_named_field<'py, T: FromPyObject<'py>>(
     }
 }
 
+fn read_optional_named_field<'py, T: FromPyObject<'py> + Default>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<T> {
+    if let Ok(dict) = obj.downcast::<PyDict>() {
+        match dict.get_item(name)? {
+            Some(val) => val.extract(),
+            None => Ok(T::default()),
+        }
+    } else {
+        obj.getattr(name)?.extract()
+    }
+}
+
 fn check_allowed_dict_keys(obj: &Bound<'_, PyAny>, allowed: &[&str], kind: &str) -> PyResult<()> {
     if let Ok(dict) = obj.downcast::<PyDict>() {
         for (k, _) in dict.iter() {
@@ -177,7 +191,7 @@ macro_rules! define_named_py_codec {
             const ALLOWED: &[&str] = &[ $( stringify!($field) ),+ ];
             check_allowed_dict_keys(obj, ALLOWED, $label)?;
             Ok($ty {
-                $( $field: read_named_field(obj, stringify!($field))?, )+
+                $( $field: read_optional_named_field(obj, stringify!($field))?, )+
             })
         }
     };

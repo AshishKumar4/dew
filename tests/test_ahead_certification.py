@@ -31,7 +31,7 @@ with chosen(attention="xla", layer_scan="scanned"):
     validation = {"val": Memory(token_rows(VOCAB, 2 * BATCH, SEQ_LEN + 1, seed=1)).batch(BATCH)}
     fit = {"steps": 6, "log_every": 5, "eval_every": 3, "validation": validation}
     ahead = compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1), fit=fit)
-    a100 = dataclasses.replace(ahead.target, device_kind="NVIDIA A100-SXM4-40GB")
+    a100 = ahead.target.replace(device_kind="NVIDIA A100-SXM4-40GB")
     with assumed(a100, portable=False):
         start = trainer._started()
         placed = placed_shapes(start.abstract, start.shardings)

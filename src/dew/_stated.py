@@ -40,7 +40,7 @@ from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole a
 from dew._records import JSON
 from dew._rime import NODE_KINDS as _NK, facts as _rime_facts
 
-_RIME_VALUE_TYPES = (*_rime_facts.VALUE_TYPES, _rime_facts.TargetHandle)
+_RIME_VALUE_TYPES = _rime_facts.VALUE_TYPES
 
 
 class Unestablished(ValueError):
@@ -781,6 +781,9 @@ class _CanonWalker:
                 self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)],
                                     use_known=use_known)
             return nid
+        if (handle := _rime_facts.target_handle_of(cur)) is not None:
+            payload = f"{type(cur).__module__}.{type(cur).__qualname__}\0{handle.semantic_key()}".encode()
+            return self.session.alloc_node(_NK.NATIVE, payload)
         if isinstance(cur, _RIME_VALUE_TYPES):
             payload = f"{type(cur).__module__}.{type(cur).__qualname__}\0{cur!r}".encode()
             return self.session.alloc_node(_NK.NATIVE, payload)

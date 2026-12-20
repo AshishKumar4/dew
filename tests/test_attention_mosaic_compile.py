@@ -143,7 +143,7 @@ def _least_beyond(op, ba, target):
     own = targets.shared_budget(target)
 
     def at(factor):
-        return dataclasses.replace(target, shared_limit=int(own * factor))
+        return target.replace(shared_limit=int(own * factor))
 
     low, high = 1.0, 4.0
     if not op._has_config(ba, at(high)):

@@ -1215,7 +1215,6 @@ def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_pat
     """A fresh process reads both contexts' prices separately, including with x64 on: two contexts naming
     different launches each write their own program; a target unlike another in any of its facts (its L2's
     partitions among them) keys a price of its own."""
-    import dataclasses
     import json
 
     from process_support import fresh
@@ -1233,7 +1232,7 @@ def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_pat
         plain, naming = first.values()
         assert plain["calls"] != naming["calls"], first
         h100 = TARGETS["sm90"]
-        other = dataclasses.replace(h100, l2_partitions=(h100.l2_partitions or 1) + 1)
+        other = h100.replace(l2_partitions=(h100.l2_partitions or 1) + 1)
         assert fusion_prices._target(h100) != fusion_prices._target(other)
 
 
