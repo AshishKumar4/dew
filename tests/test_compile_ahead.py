@@ -728,7 +728,8 @@ def _check_pretrace_resource_refusal_and_restore(
     def raise_comm_room(self, devices):
         nonlocal load_attempts
         load_attempts += 1
-        raise communicators.CommunicatorRoom("insufficient communicator headroom")
+        raise communicators.CommunicatorRoom(
+            "insufficient communicator headroom", {0: 64 << 20}, {0: 16 << 20})
 
     def count_taken(self, lowered, options):
         nonlocal taken_attempts
