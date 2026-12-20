@@ -589,12 +589,13 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
 
     legal_blocks = merged._candidate_blocks(m_launch.call.width, m_launch.slices, mosaic=True)
     assert len(legal_blocks) >= 2 and facts.calibration_active(gh200, "rows")
-    merge_seen: list[tuple[float, float, float]] = []
+    merge_seen: list[tuple[int, float, float, float]] = []
 
     def _record_merge(target, family, launches, physics_seconds, **kwargs):
         if family == "rows":
             merge_seen.extend(
-                (feat["live_regs"], feat["warps"], physics_seconds) for feat in launches)
+                (int(feat["programs"]), feat["live_regs"], feat["warps"], physics_seconds)
+                for feat in launches)
         return real_cal(target, family, launches, physics_seconds, **kwargs)
 
     with pytest.MonkeyPatch.context() as mp:
@@ -602,9 +603,11 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
         merged._PLANNED.clear()
         _, m_work, m_grid = merged._planned_block(m_launch, gh200, merge=None)
         cal_merge = merged.priced_launch(m_launch, gh200)
-    raw_merge = facts.launch_seconds(m_work, m_grid, gh200, resident=1, warps=merge_seen[-1][1])
-    assert merge_seen and all(reg > 0.0 and w > 0.0 for reg, w, _ in merge_seen), merge_seen
-    assert merge_seen[-1][2] == raw_merge, (merge_seen[-1], raw_merge)
+    assert merge_seen and all(reg > 0.0 and w > 0.0 for _, reg, w, _ in merge_seen), merge_seen
+    chosen_seen = next((entry for entry in merge_seen if entry[0] == m_grid), None)
+    assert chosen_seen is not None, (m_grid, merge_seen)
+    raw_merge = facts.launch_seconds(m_work, m_grid, gh200, resident=1, warps=chosen_seen[2])
+    assert chosen_seen[3] == raw_merge, (chosen_seen, raw_merge)
     assert cal_merge is not None and cal_merge > 0.0 and cal_merge != raw_merge, (cal_merge, raw_merge)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(facts, "calibrated_seconds", lambda _t, _f, _l, s, **_kw: s)
