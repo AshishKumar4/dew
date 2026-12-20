@@ -112,6 +112,10 @@ assert _outcome["verdict_telemetry"]["solved"] >= 1, _outcome["verdict_telemetry
 _form, _levels, *_ = _alg_extract.resolve_native_outcome(_outcome)
 assert _form is not None and float(_levels[0]["valued"]) > 0.0, _levels
 print("milp solved", _outcome["verdict_telemetry"], "cost", float(_levels[0]["valued"]))
+from dew._rime import facts as _rime_facts
+_cal = _rime_facts.default_calibrator()
+assert _cal.has_gbdt and _cal.gbdt_active_for("b200", "gemm"), _cal
+print("calibrator loaded", _cal.global_count, "rows")
 """
 
 

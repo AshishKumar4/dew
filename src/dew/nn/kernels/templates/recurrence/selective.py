@@ -1750,6 +1750,7 @@ class Selective(base.Template[Tiles]):
     which no derivation's key holds, a forward's config answered a gradient's call of the same shapes."""
 
     name: ClassVar[str] = "mosaic_gpu"
+    calibration_family: ClassVar[str | None] = "recurrence"
     config_cls: ClassVar[type[Tiles]] = Tiles
     # Its call carries its derivative, the backward's launch its config's tokens a thread and residency set:
     # a gradient's call is tuned and certified as reverse mode runs it (`tuning.KernelOp.moded`, row 12340).

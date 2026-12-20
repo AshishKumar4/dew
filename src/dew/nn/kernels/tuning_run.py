@@ -207,32 +207,87 @@ def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> boo
     return op.pinnable(ba, completed) and not report.certified(op, ba, completed)
 
 
-class _Calibration:
-    """A GPU model's calibration of Dew's prices over a process's tuning runs: the rows its stores held when a
-    sweep first asked (`_stored_rows`), each config measured here since added as it is measured (`measured`),
-    fitted again only once rows were added (rime's `ResidualCalibrator`: a log bias a family, shrunk toward
-    the GPU model's, and its spread)."""
+type _CalibrationRow = (
+    tuple[str, str, float, float]
+    | tuple[str, str, float, float, Sequence[float] | None]
+)
 
-    def __init__(self, rows: list[tuple[str, str, float, float]]):
-        self.rows, self._fitted = rows, None
+
+class _Priced(NamedTuple):
+    """A candidate's traced analytical price (`_priced`), keeping its native launch time, non-native XLA
+    replay time, and canonical 23-feature residual vector apart so Layer 2 GBDT calibrates native launches
+    and local sweeps record feature-bearing measurements."""
+
+    seconds: float
+    native_seconds: float
+    xla_seconds: float
+    features: tuple[float, ...] | None = None
+
+
+def _sku(kind: str) -> str:
+    """Canonical SKU id for `kind` when in Rust's catalog (`'b200'`, `'h100'`, ...), else `kind` itself."""
+    from dew._rime import facts as cost
+
+    return cost.sku_for_device(kind) or kind
+
+
+def _normalized_row(row: _CalibrationRow) -> _CalibrationRow:
+    sku = _sku(row[0])
+    if len(row) == 4:
+        return sku, row[1], row[2], row[3]
+    return sku, row[1], row[2], row[3], row[4]
+
+
+class _Calibration:
+    """A GPU model's calibration of Dew's prices over a process's tuning runs: seeded by Dew's shipped
+    pre-calibrated Layer 2 GBDT `baseline` (`facts.default_calibrator`, omitted when tokamax's cache is
+    ignored), with local store and sweep rows (`_stored_rows`, `measured`) taking over a family once it
+    holds `CALIBRATED` local measurements (fitting Layer 2 GBDT locally when feature rows are present)."""
+
+    def __init__(self, rows: list[_CalibrationRow], *, baseline: cost.ResidualCalibrator | None = None):
+        self.rows = [_normalized_row(row) for row in rows]
+        self.baseline = baseline
+        self._fitted: cost.ResidualCalibrator | None = None
 
     def counted(self, family: str) -> int:
-        """The configs of `family` measured beside their prices."""
+        """The configs of `family` measured locally beside their prices."""
         return sum(row[1] == family for row in self.rows)
 
     def fitted(self) -> cost.ResidualCalibrator:
-        """The calibration of its rows; Dew's prices as they are where none is measured yet."""
+        """The calibration of its local rows; `baseline` or pure physics where none is measured locally."""
         from dew._rime import facts as cost
 
         if self._fitted is None:
-            self._fitted = (cost.ResidualCalibrator.fit(self.rows) if self.rows
-                            else cost.ResidualCalibrator.pure_physics())
+            if self.rows:
+                self._fitted = cost.ResidualCalibrator.fit(self.rows)
+            elif self.baseline is not None:
+                self._fitted = self.baseline
+            else:
+                self._fitted = cost.ResidualCalibrator.pure_physics()
         return self._fitted
 
-    def measured(self, rows: Sequence[tuple[str, str, float, float]]) -> None:
-        """`rows` measured here, the next fit's."""
+    def calibrator_for(self, sku: str, family: str) -> cost.ResidualCalibrator | None:
+        """Active calibrator for `(sku, family)`: prefers local Layer 2 GBDT once local feature rows activate
+        it, never downgrades an active shipped Layer 2 GBDT to local Layer 1 alone, otherwise falls back to
+        local Layer 1 (`>= CALIBRATED` local family rows) or shipped Layer 1 (`>= CALIBRATED` pair rows)."""
+        local_fitted = self.fitted() if self.counted(family) >= CALIBRATED else None
+        if local_fitted is not None and local_fitted.gbdt_active_for(sku=sku, family=family):
+            return local_fitted
+        if self.baseline is not None and self.baseline.gbdt_active_for(sku=sku, family=family):
+            return self.baseline
+        if local_fitted is not None:
+            return local_fitted
+        if self.baseline is not None:
+            pair = self.baseline.pair_cells.get((sku, family))
+            if pair is not None and pair[2] >= CALIBRATED:
+                return self.baseline
+        return None
+
+    def measured(self, rows: Sequence[_CalibrationRow]) -> None:
+        """`rows` measured here, the next local fit's."""
         if rows:
-            self.rows, self._fitted = [*self.rows, *rows], None
+            self.rows = [*self.rows, *(_normalized_row(row) for row in rows)]
+            self._fitted = None
 
 
 _CALIBRATIONS: dict[tuple[str, bool], _Calibration] = {}
@@ -241,16 +296,22 @@ tokamax's cache its own apart."""
 
 
 def _calibration(kind: str) -> _Calibration:
-    """The calibration of Dew's prices on GPUs of `kind`, its stores read on its first sweep; where tokamax's
-    cache is ignored (`--tokamax_ignore_autotuning_cache`, as `_timings_of` ignores the stored picks), none
-    read, its rows this process's measurements alone."""
+    """The calibration of Dew's prices on GPUs of `kind`, seeded by Dew's shipped pre-calibrated GBDT
+    bundle and its pick stores on its first sweep; where tokamax's cache is ignored
+    (`--tokamax_ignore_autotuning_cache`, as `_timings_of` ignores the stored picks), neither is read,
+    calibrating on this process's measurements alone."""
+    from dew._rime import facts as cost
+
     ignored = bool(tokamax_config.ignore_autotuning_cache.value)
     if (held := _CALIBRATIONS.get((kind, ignored))) is None:
-        held = _CALIBRATIONS[kind, ignored] = _Calibration([] if ignored else _stored_rows(kind))
+        held = _CALIBRATIONS[kind, ignored] = (
+            _Calibration([], baseline=None) if ignored
+            else _Calibration(_stored_rows(kind), baseline=cost.default_calibrator())
+        )
     return held
 
 
-def _stored_rows(kind: str) -> list[tuple[str, str, float, float]]:
+def _stored_rows(kind: str) -> list[_CalibrationRow]:
     """Every config the stores of GPUs of `kind` hold measured beside its price (`_benchmarks`'
     `priced_seconds`), a calibration row each (`_measured_row`)."""
     from dew.nn.kernels.pick_store import _stored_picks
@@ -260,29 +321,57 @@ def _stored_rows(kind: str) -> list[tuple[str, str, float, float]]:
             if (row := _measured_row(kind, _family(op), timing)) is not None]
 
 
-PRICE_VERSION = 2
-"""Schema version of `priced_seconds` in `BenchmarkData.metadata`: bumps whenever `_price` changes meaning
-(v2 adds candidate XLA replay work via `algebra.program.priced` beside native launches), so legacy pick-store
-entries stay usable as measured picks without calibrating on incompatible native-only prices."""
+PRICE_VERSION = 3
+"""Schema version of `priced_seconds` in `BenchmarkData.metadata`: v2 added XLA replay work via
+`algebra.program.priced`; v3 adds canonical `(sku, family)` keys, native-only calibration separation via
+`xla_seconds`, and 23-d `residual_features` so Layer 2 GBDT refits on local sweeps while legacy entries stay
+usable as picks."""
 
 
-def _measured_row(kind: str, family: str, timing: tokamax.BenchmarkData
-                  ) -> tuple[str, str, float, float] | None:
-    """A measured config's calibration row, `(kind, family, priced seconds, median measured seconds)`; None
-    where Dew priced it not or its recorded price predates `PRICE_VERSION`."""
+def _valid_features(raw: JSON) -> tuple[float, ...] | None:
+    from dew._rime import facts as cost
+
+    if not isinstance(raw, (list, tuple)) or len(raw) != len(cost.RESIDUAL_FEATURE_NAMES):
+        return None
+    values: list[float] = []
+    for entry in raw:
+        if isinstance(entry, bool) or not isinstance(entry, (int, float)):
+            return None
+        value = float(entry)
+        if not math.isfinite(value):
+            return None
+        values.append(value)
+    rime_idx = cost.RESIDUAL_FEATURE_NAMES.index("rime_priced")
+    if values[rime_idx] not in (0.0, 1.0):
+        return None
+    return tuple(values)
+
+
+def _measured_row(kind: str, family: str, timing: tokamax.BenchmarkData) -> _CalibrationRow | None:
+    """A measured pure-native config's calibration row, `(sku, family, priced seconds, median measured
+    seconds[, residual_features])`; None where unpriced, predating `PRICE_VERSION`, or mixed with non-native
+    XLA replay work (`xla_seconds > 0`, whose device time is not on the native residual basis)."""
     if timing.metadata.get("price_version") != PRICE_VERSION:
+        return None
+    xla_seconds = timing.metadata.get("xla_seconds")
+    if isinstance(xla_seconds, (int, float)) and not isinstance(xla_seconds, bool) and xla_seconds > 0:
         return None
     priced = timing.metadata.get("priced_seconds")
     if not isinstance(priced, float) or priced <= 0 or not timing.evaluation_times_ms:
         return None
     ran = sorted(timing.evaluation_times_ms)
-    return kind, family, priced, ran[len(ran) // 2] * 1e-3
+    measured = ran[len(ran) // 2] * 1e-3
+    sku = _sku(kind)
+    features = _valid_features(timing.metadata.get("residual_features"))
+    if features is not None:
+        return sku, family, priced, measured, features
+    return sku, family, priced, measured
 
 
 def _family(op: KernelOp) -> str:
-    """The family a calibration groups a launch's prices by: its op's module (a GEMM's, an attention's, a
-    recurrence's, a row kernel's)."""
-    return type(op).__module__.rsplit(".", 1)[-1]
+    """The canonical kernel family a calibration groups a launch's prices by (`'gemm'`, `'attention'`,
+    `'recurrence'`, `'rows'`, falling back to its module name for custom test ops)."""
+    return op.calibration_family or type(op).__module__.rsplit(".", 1)[-1]
 
 
 NVML_CLOCK_SM = 1
@@ -526,12 +615,11 @@ def _xla_seconds(flat: jcore.Jaxpr, target: targets.GpuTarget) -> float | None:
     return total
 
 
-def _price(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> float | None:
-    """The seconds Dew prices the program `timed` at on `specs` on the GPU in effect: flattens calls and
-    known-platform choices once (`_flattened_live`), prices every native kernel launch emission counts
-    (`emission.launched_kernels`, `cost.launch_seconds`), and adds non-native XLA segment work priced via
-    `algebra.program.priced` (`_xla_seconds`); None where emission counts some launch's work in none,
-    pricing refuses it, or any XLA work is unpriceable or unpriced on the target."""
+def _priced(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> _Priced | None:
+    """Analytical price and canonical 23-d residual features (`_Priced`) of `timed` on `specs` for the active
+    GPU target: flattens calls and known-platform choices once (`_flattened_live`), quotes every emitted
+    native launch via `emission.quote_launches`, adds non-native XLA segment work (`_xla_seconds`), and
+    extracts dimensionless residual features on pinned SKUs."""
     from dew._rime import facts as cost
     from dew.nn.kernels import launches
     from dew.nn.kernels.templates import emission
@@ -551,32 +639,56 @@ def _price(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> flo
     xla = _xla_seconds(flat, target)
     if xla is None:
         return None
-
-    def held(kernel) -> int:
-        return emission.resident_at(kernel, emission.resident_of(kernel), target)
-    return xla + sum(cost.launch_seconds(counted.work, emission.launch_programs(kernel), target,
-                                         resident=held(kernel), warps=counted.warps)
-                     for kernel, counted in found)
+    quote = emission.quote_launches(found, target)
+    features = cost.extract_quote_features(target, quote.launches, quote.seconds)
+    return _Priced(xla + quote.seconds, quote.seconds, xla, features)
 
 
-def _ranked(space: Sequence[Hashable], prices: Mapping[Hashable, float | None], derived: Hashable,
-            calibration: _Calibration, kind: str, family: str) -> tuple[list[Hashable], int]:
-    """`space` in the order a sweep measures it, and how many of it the sweep measures (`_swept`): first
-    those whose calibrated price leaves a chance of `LIKELY` or more of being the fastest (rime's
-    `select_candidates`) and the launch's `derived` config, then the rest in reserve, each in its order of
-    expected relative regret; every one, in its own order, where Dew prices some not or its GPU model's
-    `family` holds fewer than `CALIBRATED` measured configs. An empty space is empty."""
+def _estimate_priced(
+    fitted: cost.ResidualCalibrator, price: _Priced, sku: str, family: str
+) -> cost.ResidualEstimate:
+    """Calibrated runtime distribution for `price`, applying Layer 2 GBDT features on native launches and
+    moment-matching additive non-native XLA replay work without distorting it by native residual bias."""
     from dew._rime import facts as cost
 
-    priced = [price for config in space if (price := prices.get(config)) is not None]
-    if not space or calibration.counted(family) < CALIBRATED or len(priced) < len(space):
+    if price.xla_seconds == 0.0 or price.native_seconds <= 0.0:
+        feats = price.features if price.xla_seconds == 0.0 else None
+        return fitted.predict(price.seconds, sku=sku, family=family, features=feats)
+    native = fitted.predict(price.native_seconds, sku=sku, family=family, features=price.features)
+    mean = native.mu_seconds + price.xla_seconds
+    log_var = math.log1p((native.sigma_seconds / mean) ** 2)
+    return cost.ResidualEstimate.from_lognormal(
+        price.seconds, math.log(mean) - 0.5 * log_var, math.sqrt(log_var)
+    )
+
+
+def _ranked(space: Sequence[Hashable], prices: Mapping[Hashable, _Priced | None], derived: Hashable,
+            calibration: _Calibration, kind: str, family: str) -> tuple[list[Hashable], int]:
+    """`space` in the order a sweep measures it, and how many of it the sweep measures (`_swept`): shortlists
+    the priced subset via rime's `select_candidates` (`LIKELY`), always keeps `derived` and every unpriced
+    candidate (so an unpriced Triton variant never disables calibration for priced Mosaic variants), and
+    places dominated priced configs in reserve ordered by expected relative regret."""
+    from dew._rime import facts as cost
+
+    sku = _sku(kind)
+    priced_at = [at for at, config in enumerate(space) if prices.get(config) is not None]
+    unpriced_at = [at for at, config in enumerate(space) if prices.get(config) is None]
+    fitted = calibration.calibrator_for(sku, family)
+    if not space or not priced_at or fitted is None:
         return list(space), len(space)
-    fitted = calibration.fitted()
-    estimates = [fitted.predict(price, sku=kind, family=family) for price in priced]
+    estimates = []
+    for at in priced_at:
+        entry = prices[space[at]]
+        assert entry is not None
+        estimates.append(_estimate_priced(fitted, entry, sku, family))
     chosen = cost.select_candidates(estimates, min_prob_best=LIKELY)
-    kept = {*chosen.shortlist, *(at for at, config in enumerate(space) if config == derived)}
-    order = sorted(range(len(space)), key=lambda at: (at not in kept, chosen.expected_regret[at]))
-    return [space[at] for at in order], len(kept)
+    regret = {priced_at[i]: chosen.expected_regret[i] for i in range(len(priced_at))}
+    kept_priced = {priced_at[i] for i in chosen.shortlist} | {
+        at for at in priced_at if space[at] == derived
+    }
+    reserve_priced = sorted((at for at in priced_at if at not in kept_priced), key=lambda at: regret[at])
+    order = [*sorted(kept_priced, key=lambda at: regret[at]), *unpriced_at, *reserve_priced]
+    return [space[at] for at in order], len(kept_priced) + len(unpriced_at)
 
 
 def _swept[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed],
@@ -593,7 +705,7 @@ def _swept[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[O
 
 
 def _shortlist(op: KernelOp, ba: tokamax.BoundArguments, space: Sequence[Hashable],
-               prices: Mapping[Hashable, float | None], *,
+               prices: Mapping[Hashable, _Priced | None], *,
                admission: tuning_evidence.Admission | None, placed: Placement, kind: str,
                family: str) -> tuple[list[Hashable], int]:
     """Rank `space` by calibrated `prices`, keeping the normalized derived baseline (`admission.derived` when
@@ -686,7 +798,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     space = _space(op, ba, calls)
     specs = [jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays]
     with _placed_in(placed):
-        prices = {config: _price(_timed(op, fill, config, replays), specs) for config in space}
+        prices = {config: _priced(_timed(op, fill, config, replays), specs) for config in space}
     ranked, wanted = _shortlist(op, ba, space, prices, admission=admission, placed=placed, kind=kind,
                                 family=family)
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
@@ -767,26 +879,34 @@ def _measuring(read: Mapping, timings: dict, timed_on: Callable, timing: Callabl
     return measure
 
 
-def _benchmarks(read: Mapping, programs: Mapping, prices: Mapping | None = None, clocks: Mapping | None = None
-                ) -> dict[Hashable, tokamax.BenchmarkData]:
+def _benchmarks(read: Mapping, programs: Mapping,
+                prices: Mapping[Hashable, _Priced | None] | None = None,
+                clocks: Mapping | None = None) -> dict[Hashable, tokamax.BenchmarkData]:
     """The configs `_measured` timed, each run's time the sum of its own kernels' (`DeviceTime.behind`),
     the kernels it ran named in its metadata (`kernels`: a pulled op's backward among them), and Dew's price
-    of it where it prices it (`priced_seconds`, the calibration's rows, `_measured_row`) and the median SM
-    clock NVML read as each of its runs returned (`sm_clock_after_mhz`, a post-run observation)."""
+    of it where it prices it (`priced_seconds`, optional `xla_seconds` or `residual_features`, the
+    calibration's rows, `_measured_row`) and the median SM clock NVML read as each of its runs returned
+    (`sm_clock_after_mhz`, a post-run observation)."""
     prices, clocks = prices or {}, clocks or {}
-    return {config: tokamax.BenchmarkData(compile_time_ms=compiled_ms, lower_time_ms=lowering,
-                                          metadata={"kernels": sorted({kernel.name for run in runs
-                                                                       for kernel in run}),
-                                                    **({"program": programs[config]}
-                                                       if config in programs else {}),
-                                                    **({"priced_seconds": float(prices[config]),
-                                                        "price_version": PRICE_VERSION}
-                                                       if prices.get(config) is not None else {}),
-                                                    **({"sm_clock_after_mhz": clocks[config]}
-                                                       if clocks.get(config) is not None else {})},
-                                          evaluation_times_ms=tuple(sum(kernel.milliseconds for kernel in run)
-                                                                    for run in runs))
-            for config, (runs, lowering, compiled_ms) in read.items()}
+    built: dict[Hashable, tokamax.BenchmarkData] = {}
+    for config, (runs, lowering, compiled_ms) in read.items():
+        metadata: dict[str, JSON] = {"kernels": sorted({kernel.name for run in runs for kernel in run})}
+        if config in programs:
+            metadata["program"] = programs[config]
+        if (entry := prices.get(config)) is not None:
+            metadata["priced_seconds"] = float(entry.seconds)
+            metadata["price_version"] = PRICE_VERSION
+            if entry.xla_seconds > 0.0:
+                metadata["xla_seconds"] = float(entry.xla_seconds)
+            elif entry.features is not None:
+                metadata["residual_features"] = list(entry.features)
+        if clocks.get(config) is not None:
+            metadata["sm_clock_after_mhz"] = clocks[config]
+        built[config] = tokamax.BenchmarkData(
+            compile_time_ms=compiled_ms, lower_time_ms=lowering, metadata=metadata,
+            evaluation_times_ms=tuple(sum(kernel.milliseconds for kernel in run) for run in runs),
+        )
+    return built
 
 
 def _on_its_tpu() -> bool:

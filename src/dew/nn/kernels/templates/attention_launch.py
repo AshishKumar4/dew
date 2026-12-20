@@ -57,6 +57,7 @@ def hook_program(name: str, hook, kinds: tuple[Kind, ...], dtypes: tuple[str, ..
 class AttentionLaunch(tuning.KernelOp):
     """Shared `tuning.KernelOp` base keying hooks via `hook_program` and filling full spans in `operands`."""
 
+    calibration_family: ClassVar[str | None] = "attention"
     DIFFERENTIATED: ClassVar[bool] = False
     score_kinds: tuple[Kind, ...] = ()
     score_dtypes: tuple[str, ...] = ()

@@ -72,6 +72,7 @@ class _Launch(tuning.Relieved[Tiles]):
     names its kernel, its tiles and what each block spans (`SPANS`)."""
 
     config_cls: ClassVar[type[Tiles]] = Tiles
+    calibration_family: ClassVar[str | None] = "recurrence"
     NAME: ClassVar[str]
     PICKS: ClassVar[Mapping[str, Tiles]]
     HEADS: ClassVar[str] = "x"

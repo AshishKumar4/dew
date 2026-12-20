@@ -527,6 +527,7 @@ class KernelOp(tokamax.Op):
 
     ROWS: ClassVar[tuple[str, ...]] = ()
     HOOKS: ClassVar[tuple[str, ...]] = ()
+    calibration_family: ClassVar[str | None] = None
     TILE_HOOK: ClassVar[str | None] = None
     """Hook whose actual candidate program (not just its lookup fingerprint) determines timing reuse."""
 
