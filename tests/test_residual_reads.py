@@ -2221,7 +2221,7 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
         assert jax.tree.structure(st_c) == jax.tree.structure(st_ref)
 
     def _traced(p_):
-        return jnp.sum(m_c2.apply({**variables, "params": p_}, tok, train=True).astype(jnp.float32))
+        return jnp.sum(jnp.asarray(m_c2.apply({**variables, "params": p_}, tok, train=True), jnp.float32))
 
     def _markers(jaxpr):
         found = set()
@@ -2257,10 +2257,9 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
 
     m_off = CausalTransformer(**base_kw, dtype=jnp.bfloat16,
                               remat=dataclasses.replace(REMAT_POLICIES["minimal_with_context_offload_gate"],
-                                                        spanned_local=True, spanned_chunk=2))
+                                                        spanned_local=True, spanned_chunk=3))
     truth_step = _step(m_f64, dt=jnp.float64)
-    for m_chk, lbl in ((m_c2, "spanned_chunk=2 bf16"), (m_c3, "spanned_chunk=3 bf16"),
-                       (m_off, "spanned_chunk=2 offload bf16")):
+    for m_chk, lbl in ((m_c2, "spanned_chunk=2 bf16"), (m_off, "spanned_chunk=3 offload bf16")):
         assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step)
 
 

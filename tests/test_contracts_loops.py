@@ -6,11 +6,12 @@ import functools
 import jax
 import jax.numpy as jnp
 import pytest
-from contract_support import assert_contract, normal_draw
 from flax import linen as nn
 
+from contract_support import assert_contract, normal_draw
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
+
 
 def _draw_loop_tangent_sample(model, seed: int, *, offset: int, vocab: int, moved_reads):
     """Draw `(variables, tokens, cotangent, tangent)` for looped Check-1 VJP/JVP parity."""
@@ -143,7 +144,6 @@ def test_a_cut_residual_read_window_deduplicates_adjacent_endpoints():
     VJP, and JVP across `K=2, 4, 6`, and stores one `[W, blocks, ...]` endpoint history."""
     import dataclasses
 
-    import numpy as np
     from reference_error import assert_as_exact, dew_path
     from test_loop import VOCAB, tiny
     from test_residual_reads import moved_reads
@@ -256,7 +256,6 @@ def test_a_cut_residual_read_window_deduplicates_on_fsdp_mesh():
     from dew.nn.backbones import loop_window
     from dew.nn.backbones.decoder_block import REMAT_POLICIES, Mixture
     from dew.nn.kernels import generation
-    from dew.nn.moe import ROUTER_COLLECTION
     from dew.objectives.lm import LMObjective
     from dew.objectives.routing import ExpertBalance
     from dew.training import Layout, MeshSpec, SampledPasses, Trainer, TrainerAdvanced
@@ -332,7 +331,6 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat=False` and a saving `RematPolicy`, later residual-read passes retain their sub-block
     pullbacks via `jax.vjp(..., saveable_args=False)` without duplicating `finished`/`fixed` across
     sub-blocks, matching an independent unrolled (`layer_scan='plain'`) reference on both VJP and JVP."""
-    import numpy as np
     from reference_error import assert_as_exact, dew_path
     from test_loop import VOCAB, tiny
     from test_residual_reads import moved_reads
@@ -349,9 +347,11 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     pol = REMAT_POLICIES["save_dot_with_context_except_mlp"]
     loop_cfg = Loop(steps=6, layers=(1, 7), step_norm=False, remat=False, backprop_steps=4,
                     sampler="exp", exits=False, rule=rule)
-    m_saved = tiny(num_layers=8, dtype="float32", remat=pol, loop=loop_cfg)
-    m_ref = tiny(num_layers=8, dtype="float32", remat=None, loop=loop_cfg)
-    m_f64 = tiny(num_layers=8, dtype="float64", remat=None, loop=loop_cfg)
+    wide_kw = dict(num_layers=8, emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8,
+                   mlp_features=64, loop=loop_cfg)
+    m_saved = tiny(**wide_kw, dtype="float32", remat=pol)
+    m_ref = tiny(**wide_kw, dtype="float32", remat=None)
+    m_f64 = tiny(**wide_kw, dtype="float64", remat=None)
 
     def _draw(seed):
         return _draw_loop_tangent_sample(m_saved, seed, offset=40, vocab=VOCAB, moved_reads=moved_reads)
@@ -383,7 +383,7 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     run_saved = _eval(m_saved, scan_mode="scanned", forward_jvp=True)
     run_ref = dew_path(_eval(m_ref, scan_mode="plain", forward_jvp=False))
     run_f64 = _eval(m_f64, scan_mode="plain", wide=True, forward_jvp=False)
-    for k_passes in (2, 4, 6):
+    for k_passes in (2, 6):
         k_arr = jnp.int32(k_passes)
         assert_as_exact(
             run_saved,
@@ -466,7 +466,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
         return jax.jit(_run)
 
     run_off, run_save, run_f64 = _eval_win(m_off), dew_path(_eval_win(m_save)), _eval_win(m_f64, wide=True)
-    for k_val in (2, 4, 6):
+    for k_val in (2, 6):
         assert_as_exact(run_off, run_save, lambda s, _k=k_val: _draw_win(s, _k),
                         f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64)
 

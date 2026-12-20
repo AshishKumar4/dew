@@ -511,10 +511,11 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
     assert len(v_leaves) == 4 and all(bool(jnp.any(v != 0)) for v in v_leaves)
 
     for output_gate in (False, True):
-        m_remat = model_for("dense", remat="minimal_with_context", dropout_rate=0.0, output_gate=output_gate,
-                            emb_features=32, num_heads=4, num_kv_heads=2, mlp_features=64)
-        m_ref = model_for("dense", remat=None, dropout_rate=0.0, output_gate=output_gate,
-                          emb_features=32, num_heads=4, num_kv_heads=2, mlp_features=64)
+        wide_kw = {"emb_features": 32, "num_heads": 4, "num_kv_heads": 2, "mlp_features": 64}
+        m_remat = model_for("dense", remat="minimal_with_context", dropout_rate=0.0,
+                            output_gate=output_gate).clone(**wide_kw)
+        m_ref = model_for("dense", remat=None, dropout_rate=0.0,
+                          output_gate=output_gate).clone(**wide_kw)
         m_f64 = m_ref.clone(dtype=jnp.float64)
 
         def _draw(seed, _m=m_remat):
