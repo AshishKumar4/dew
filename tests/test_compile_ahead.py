@@ -865,7 +865,8 @@ def _check_prepare_code_pretrace_and_streaming(
         mp.setattr(planning_mod, "roofline",
                    lambda lowered, _t, _s: 0.25 if lowered is prep_lowered else 1.0)
         cand_with_prep = dataclasses.replace(planned.candidate, prepare=lambda: prep_lowered)
-        assert planning_mod.update_seconds(cand_with_prep, 2, h100) == 2.25
+        assert planning_mod.update_seconds(cand_with_prep, 2, h100) == 3.25
+        assert planning_mod.update_seconds(dataclasses.replace(cand_with_prep, prepare=None), 2, h100) == 3.0
         mp.setattr(streaming_mod, "step_flops",
                    lambda exe: StepFlops(10.0, 10.0) if exe is planned.prepare.executable
                    else StepFlops(100.0, 100.0))
