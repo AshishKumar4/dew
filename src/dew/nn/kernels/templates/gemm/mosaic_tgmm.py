@@ -100,10 +100,11 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
          mx_scales: tuple | None = None, gather: tuple | None = None, whole_steps: bool = False,
          registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
          runs: int = 1, beside: tuple = (), epilogue=None, epilogue_operands: tuple = (),
-         epilogue_axes: tuple = ()) -> jax.Array | tuple[jax.Array, ...]:
+         epilogue_axes: tuple = (), outputs: Beside | None = None) -> jax.Array | tuple[jax.Array, ...]:
     """Each group's rows of `lhs` `[rows, depth]` transposed times its rows of `rhs` `[rows, width]`:
     `[groups, depth, width]` in `out_dtype`, an empty group's zero; `beside`, further cotangents side by side
-    (`Beside.gradients`), each one's an output of its own. The depth must divide by `tiles.block_m` and each
+    (`Beside.gradients`), each one's an output of its own. With `outputs`, one joined stream writes
+    its whole column tiles into separate outputs. The depth must divide by `tiles.block_m` and each
     width by `tiles.block_n`, and the tile takes one multiprocessor; `tiles.block_k` is the rows a step takes.
 
     Dew: `prologue(rows, *side_tiles)` transforms each `[block_k, block_m]` stage of `lhs`'s rows (a
@@ -209,7 +210,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=scales_of.windowed_rows(step_scales, scale_loads), mx_scales=mx_scales, unstaged=unstaged,
-        registers=registers, shared=shared, walk=walk, origin=origin, beside=side_by_side,
+        registers=registers, shared=shared, walk=walk, origin=origin, beside=side_by_side or outputs,
         beside_operands=beside, epilogue=(epilogue, tuple(epilogue_axes)), formed=formed, ranges=ranges,
         slots=slots, epilogue_operands=tuple(epilogue_operands), scale_loads=scale_loads)
 
@@ -533,11 +534,12 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     def body(held, lhs_gmem, rhs_gmem, *refs):
         sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem = _group_refs(held)
         table_gmems, beside_gmems, side_gmems, (scale_gmems, mx_gmems), workspace, o_gmems = _tgmm_refs(
-            typed, refs, tail=tail, scaled=scaled, blocked=blocked, beside=besides, ranged=(ranges, m))
+            typed, refs, tail=tail, scaled=scaled, blocked=blocked, beside=besides, ranged=(ranges, m),
+            outputs=len(beside.widths) if beside else 1)
         streamed = None if scale_loads is not None else scale_gmems  # a ring's, else its epilogue's
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
         schedule = functools.partial(
-            _tgmm_scheduled, beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)),
+            _tgmm_scheduled, beside=(beside, (rhs_gmem, *beside_gmems)) if besides else None,
             groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem), prologue_axes=prologue_axes,
             operands=(lhs_gmem, rhs_gmem, side_gmems), interpreted=bool(interpret), scale_gmems=streamed,
             table_gmems=table_gmems, dense_steps=stated, mx_gmems=mx_gmems, table_slots=slots, origin=origin,
@@ -609,7 +611,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                            cost=walk.stated(*called, *partials_out, *out_type, alike=alike(
                                tiles, family, rewriting=rewritten, tail=tail is not None,
                                gradient=rhs.dtype)))
-    return kernel(*called)[len(partials_out):] if beside_operands else kernel(*called)[-1]
+    return kernel(*called)[len(partials_out):] if beside else kernel(*called)[-1]
 
 
 def _placed(tiles: Tiles) -> Callable:
@@ -655,6 +657,8 @@ def _tgmm_outputs(lhs, cotangents: tuple, groups, shape: tuple, out_dtype, k_maj
     width (`beside`'s, cotangents side by side), its groups its stacked tables' (`groups`)."""
     count, depth, width = shape
     widths = beside.widths if beside else (width,)
+    if len(cotangents) == 1:
+        cotangents = cotangents * len(widths)
     return _workspace(tail, workspace), tuple(
         _tgmm_declared(lhs, each, groups, (count, depth, each_width), out_dtype, k_major)
         for each, each_width in zip(cotangents, widths, strict=True))
@@ -806,7 +810,7 @@ def _tables_placed(tables: tuple, refs: tuple) -> tuple:
 
 
 def _tgmm_refs(tables: tuple, refs: tuple, *, tail, scaled: bool, blocked: bool = False,
-               beside: int = 0, ranged: tuple = (1, 0)) -> tuple:
+               beside: int = 0, ranged: tuple = (1, 0), outputs: int = 1) -> tuple:
     """Dew: a `tgmm` kernel's refs past its rows and cotangent, named: its gather tables' (`_tables_placed`),
     the further cotangents side by side (`beside` of them), its side operands' (the rows' further column
     ranges each at its own columns, `ranged`'s ranges of its width, `ranged_refs`; its epilogue's past its
@@ -814,7 +818,7 @@ def _tgmm_refs(tables: tuple, refs: tuple, *, tail, scaled: bool, blocked: bool 
     `blocked`, the other None), a balanced `tail`'s partials (None without one), and its outputs'."""
     table_gmems, refs = _tables_placed(tables, refs)
     beside_gmems, refs = refs[:beside], refs[beside:]
-    side_gmems, o_gmems = list(refs[:-1 - beside]), refs[-1 - beside:]
+    side_gmems, o_gmems = list(refs[:-outputs]), refs[-outputs:]
     side_gmems, workspace = (side_gmems, None) if tail is None else (side_gmems[:-1], side_gmems[-1])
     scale_gmems, side_gmems = scales_of.apart(side_gmems, scaled)
     scales = (None, scale_gmems) if blocked else (scale_gmems, None)

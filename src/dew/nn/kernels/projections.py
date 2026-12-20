@@ -682,7 +682,7 @@ def _blockwise_backward(x, matrices, group_blocks, cotangent, interpret):
     grouped = gradient_plan(
         MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, BLOCKWISE_MX,
         whole=launched_whole(x, cotangent, group_blocks), out_dtype=dtype, dense=dense,
-        interpret=interpret)
+        interpret=interpret, banks=len(matrices))
     if grouped.tiled:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
         # blocks' (`as_mx`), on the recipe's own route, stored in the matrix's dtype.
@@ -690,7 +690,7 @@ def _blockwise_backward(x, matrices, group_blocks, cotangent, interpret):
     else:
         d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
                                             out_dtype=dtype, interpret_on_cpu=interpret)
-    return with_gradients_formed(d_x, as_given(d_w, matrices[0]))
+    return with_gradients_formed(d_x, jax.tree.map(lambda dw: as_given(dw, matrices[0]), d_w))
 
 
 def _projection_backward(out_dtype, interpret, residuals, cotangent):
@@ -846,7 +846,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     if joined is not None:
         dy = jnp.concatenate(d_products, axis=-1)
         d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret)
-        pieces = jnp.split(d_w, len(w_ins), axis=-1)
+        pieces = d_w if isinstance(d_w, tuple) else jnp.split(d_w, len(w_ins), axis=-1)
         return d_x, tuple(part.astype(w.dtype) for part, w in zip(pieces, w_ins, strict=True)), d_w_down
     pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks), d_product)
                    for w_in, d_product in zip(w_ins, d_products, strict=True)]
@@ -1011,7 +1011,8 @@ def _mx_gradients(x, matrices: tuple, group_blocks, cotangent, interpret, rounde
                                 decoded=_mx_decoded(cotangent.dtype, *(w.dtype for w in matrices)))
     shape = (*matrices[0].shape[:-1], cotangent.shape[-1])
     bank = jax.ShapeDtypeStruct(shape, _bank_dtype(matrices))
-    return with_gradients_formed(d_x, _matrix_gradient(x, bank, group_blocks, cotangent, interpret))
+    return with_gradients_formed(d_x, _matrix_gradient(x, bank, group_blocks, cotangent, interpret,
+                                                       banks=len(matrices)))
 
 
 _UNSLICED = ((), ())
@@ -1023,7 +1024,8 @@ def _column_scales(width):
     return Side(jax.ShapeDtypeStruct((width,), jnp.float32), ("columns",))
 
 
-def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), order=_UNSLICED, spans=None):
+def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), order=_UNSLICED, spans=None,
+                     banks=1):
     """Contract over each group's tokens. A single bank can use the ordinary product with
     the unused rows masked. NVFP4 carries the tensor scales from the forward and input
     gradient. An off-template MXFP8 gradient quantizes directly to decoded values."""
@@ -1065,12 +1067,13 @@ def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), ord
             vectors = (Side(jax.ShapeDtypeStruct((x.shape[1],), jnp.float32), ("rows",)),
                        _column_scales(cotangent.shape[1]))
             finish = Hook(ColumnLocal(quantized.tensor_scaled, rows_local=True), vectors)
-        plan = gradient_plan(left, right, counts, op, interpret, whole, w.dtype, epilogue=finish)
+        plan = gradient_plan(left, right, counts, op, interpret, whole, w.dtype, epilogue=finish,
+                             banks=banks)
         if scales or plan.tiled:
             rows, dy, factors = encoded(plan.tiled)
             sides = tuple(jnp.broadcast_to(factor, side.value.shape)
                           for factor, side in zip(factors, finish.sides, strict=True))
-            return as_given(plan(rows, dy, *sides), w)
+            return jax.tree.map(lambda dw: as_given(dw, w), plan(rows, dy, *sides))
 
     rows, dy = (MxFp8.dequantized(each, transpose=True, dtype=decoded) for each in (x, cotangent))
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
@@ -1548,8 +1551,10 @@ def squared_product(rows, matrix, name, *, precision, **options):
     out, partials = gemm(rows, matrix, epilogue=Hook(after), out_dtype=rows.dtype,
                          out_dtypes=(rows.dtype, jnp.float32), summed_as=(rows.dtype,),
                          precision=precision, **options)
-    return Squared(out if name is None else checkpoint_name(out, name),
-                   jax.lax.stop_gradient(partials).sum(axis=0)[:, None])
+    # The norm reads both leaves. Saving or offloading the rows without
+    # their total would replay the entire projection for that one scalar.
+    value = Squared(out, jax.lax.stop_gradient(partials).sum(axis=0)[:, None])
+    return value if name is None else jax.tree.map(lambda leaf: checkpoint_name(leaf, name), value)
 
 
 def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision) -> jax.Array:

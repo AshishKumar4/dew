@@ -543,8 +543,10 @@ _BIAS_ADDED = Requirement[GatedCase](
 
 
 def separate_activation(activation: activations.GatedActivation) -> bool:
-    """A named activation dispatch owns its call, including its pullback."""
-    return activation == "swiglu" and forced(Choice.SWIGLU) is not None
+    """Keep the activation between projections when the caller requests
+    separate products or names its activation kernel."""
+    return forced(Choice.GATED_MLP) == "apart" or (
+        activation == "swiglu" and forced(Choice.SWIGLU) is not None)
 
 
 _ACTIVATION = Requirement[GatedCase](

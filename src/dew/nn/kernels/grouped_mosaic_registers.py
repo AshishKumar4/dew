@@ -64,7 +64,8 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
     native = family.chunk_columns(columns)
     forms = quantized.forms_of(hooks.out_forms, stored)
     read = read_out(family, (config.share, columns), stored, forms, config.staging, hooks.after()).columns
-    held_columns = (read or native) if family.tensor_columns(columns, 1) else native
+    tensor = family.tensor_columns(columns, 1)
+    held_columns = (read or native) if tensor else native
     plain = resources.tile_registers(family, config.sharing, block, dtype,
                                      accumulator_columns=held_columns, stored=stored,
                                      rhs_transposed=template._matrix_transposed(ba),
@@ -123,7 +124,7 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
     # of both accumulators while the next chunk's are loaded: under JAX 0.12.1.post4's ptxas an sm100
     # SwiGLU pair at 128 x 128 (two chunks of 64) spilled past its register model, where one chunk (128 x
     # 64), the unhooked pair at two and the pair read out 32 columns at a time compiled spill-free.
-    loading = 2 * held_second if paired and read is not None and read < columns else 0
+    loading = 2 * held_second if paired and tensor and read is not None and read < columns else 0
     plain += second + loading
     if ba.arguments.get('exact_sums') and family.sums_in_persist:
         chunk = -(-config.share * native // resources.THREADS)

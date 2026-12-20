@@ -31,7 +31,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew import _cache
+from dew import _cache, _facts
 from dew._rime.op_work import eight
 
 from . import generation, selection, targets, tuning
@@ -227,7 +227,30 @@ def _side_free_dense(case: GroupedCase):
     return op, ba, target, target.memory_rate
 
 
-def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, processors: int
+@_facts.traced_fact
+def _split_k() -> int | None:
+    """OpenXLA's split count for this compile, zero for its cost model.
+    None denotes the library path without the Triton GEMM pipeline."""
+    from dew._devices import xla_flag
+
+    from .options import DISABLED_PASSES, compiler_options
+
+    settings = compiler_options()
+
+    def option(name):
+        return settings[name] if name in settings else xla_flag(name)
+
+    triton = option("xla_gpu_enable_triton_gemm")
+    if triton is not None and str(triton).lower() in ("false", "0"):
+        return None
+    disabled = str(option(DISABLED_PASSES) or "").split(",")
+    enabled = option("xla_enable_hlo_passes_only")
+    if "splitk-rewriter" in disabled or (enabled and "splitk-rewriter" not in str(enabled).split(",")):
+        return 1
+    return int(option("xla_gpu_experimental_force_split_k") or 0)
+
+
+def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, processors: int, split: int
                           ) -> tuple[int, int]:
     """Partial and padded operand bytes for a dense Blackwell BF16 gradient.
 
@@ -243,6 +266,14 @@ def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, 
     waves = tiles * area / (processors * tile * tile)
     source_row = (depth + width) * jnp.dtype(jnp.bfloat16).itemsize
     accumulator = depth * width * jnp.dtype(jnp.float32).itemsize
+
+    def padded(parts):
+        unit = parts * (16 // jnp.dtype(jnp.bfloat16).itemsize)
+        aligned = -(-rows // unit) * unit
+        return aligned * source_row if aligned != rows else 0
+
+    if split:
+        return (0, 0) if split == 1 else (split * accumulator, padded(split))
     compute = 100.0 * 2 * area
     read = source_row * rows
     launch = 1.21563e8
@@ -256,14 +287,13 @@ def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, 
         merge = launch + (partial + result_bytes) * 189.711
         if merge >= best:
             break
-        unit = split * (16 // jnp.dtype(jnp.bfloat16).itemsize)
-        aligned = -(-rows // unit) * unit
         walk = max(compute * (-(-rows // split)) * max(1, waves * split),
                    (read + partial) * 0.0848863)
-        padding = 0 if aligned == rows else 2 * launch + read * 189.711
+        aligned = padded(split)
+        padding = 2 * launch + read * 189.711 if aligned else 0
         if (cost := walk + merge + padding) < best:
             best = cost
-            picked = partial, aligned * source_row if padding else 0
+            picked = partial, aligned
         split *= 2
     return picked
 
@@ -335,7 +365,9 @@ def _padded_region(case: GroupedCase, *, checked=None):
         minor, (tokens.dtype, rhs.dtype, out_dtype), strict=True))
     if not unaligned and (not op.STAGED_ROWS or dot_hbm_s < 2 * rows * depth * width / achievable_rate):
         return None
-    partial, aligned = _xla_gradient_scratch(rows, depth, width, dot_bytes, walk.multiprocessors)
+    split = _split_k()
+    partial, aligned = _xla_gradient_scratch(rows, depth, width, dot_bytes, walk.multiprocessors,
+                                             1 if split is None else split)
     if not partial and min(depth, width) == 1:
         # A vector dot can instead lower to a multiply followed by a reduction
         # (`gemm_xla.direct_dtype`). Bound the live products between the two.
@@ -377,6 +409,10 @@ def _padded_region(case: GroupedCase, *, checked=None):
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
         launches=(walk.seconds(tile.splits), xla_walk), extra_passes=tuple(passes))
     temporary = partial + aligned if partial else dot_bytes if merged else 0
+    if split is None:
+        # cuBLAS owns its workspace. No Triton split or partial reduction
+        # runs, but the library still reserves scratch beside the result.
+        temporary += target.reference_workspace or 0
     return region, temporary <= staged
 
 

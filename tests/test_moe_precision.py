@@ -552,6 +552,10 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
             trained = jax.make_jaxpr(step)(params, x)
         assert {norm_swiglu.SwigluForward, norm_swiglu.SwigluBackward} <= {type(t.op) for t in launches}
         assert not gated_launches(trained)
+        with kernels.use(gated_mlp="apart"), generation.routes() as routes:
+            apart = jax.make_jaxpr(step)(params, x)
+        assert any(route.choice == "swiglu" for route in routes)
+        assert not gated_launches(apart)
 
     with generation.run_precision(numerics):
         chained = jax.jit(step)(params, x)

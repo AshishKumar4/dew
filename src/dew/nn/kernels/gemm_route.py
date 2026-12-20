@@ -8,6 +8,7 @@ front door loads no launch machinery (row 5556)."""
 from __future__ import annotations
 
 import dataclasses
+import enum
 import functools
 import math
 from collections.abc import Callable
@@ -23,7 +24,6 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import combined, generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import (
     _UNBUILT,
-    _added,
     _entrywise,
     _gemm,
     _gemm_call,
@@ -43,9 +43,28 @@ from dew.nn.kernels.templates.gemm.hooks import (
     column_local,
     launch_parts,
 )
+from dew.nn.kernels.templates.gemm.locality import RowProgram
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
+
+
+class Consumer(enum.Enum):
+    PRIOR_ADD = enum.auto()
+    RMS = enum.auto()
+
+
+class RoutePull(NamedTuple):
+    """The passes that run if the product does not pull back its route weights."""
+    reverse: RowProgram
+    generic: bool
+    weights_dtype: jnp.dtype
+    retained: jax.Array | None
+    matrix_live: bool
+    in_kernel: bool
+
+
+type ConsumerPlan = Consumer | Callable[[], RoutePull]
 
 
 def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool) -> tuple | None:
@@ -162,7 +181,7 @@ def _projection_seconds(case, target, *, concatenated: bool) -> float | None:
 
 
 def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed_as: tuple,
-                  options: dict, *, side_axes: tuple | None = None, combined_rows: Callable | None = None
+                  options: dict, *, side_axes: tuple | None = None, consumer: ConsumerPlan | None = None
                   ) -> bool:
     """Whether `lhs @ rhs` with `hook` its epilogue over `sides` (`_added`'s prior product, a prologue's
     pulled-back tiles) runs on the launch its plain product runs on (`grouped_matmul.GROUPED`'s choice, read
@@ -175,14 +194,13 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     input gradient, `_input_cotangents`)."""
     # The separate paths materialize an accumulator before adding the previous
     # product or differentiating the route weights. Only the final store rounds.
-    prior = hook is _added
-    plain = (sides[0].dtype,) if prior else (jnp.dtype(jnp.float32),) if combined_rows else outs[:1]
+    plain = ((sides[0].dtype,) if consumer is Consumer.PRIOR_ADD else
+             (jnp.dtype(jnp.float32),) if callable(consumer) else outs[:1])
     found = _launched(lhs, rhs, group_sizes, hook, sides, (plain, outs), summed_as, options,
                       side_axes=side_axes)
     if found is None or found[0][0] != found[0][1]:
         return False
-    return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(
-        *found[1], combined_rows=combined_rows, prior=prior)
+    return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1], consumer=consumer)
 
 
 def cells_mapped(gradient: Callable, lhs, rhs, group_sizes, prologue: tuple, gather,
@@ -570,7 +588,7 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
             *((dtype,) if matrix_live else ()), jnp.dtype(jnp.float32))
     meaning = _meaning_of(prologue)
 
-    def separate():
+    def separate() -> RoutePull:
         from dew.nn.kernels.templates.gemm import pulled
 
         # As in _made_kernel_gradient, a single column tile can form the
@@ -586,7 +604,8 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
         # The operand cotangent has the input's shape and compute dtype.
         case, _ = pulled.plan(meaning, dtype, (lhs, lhs, *arrays), group_sizes)
         reverse = selection.selected(pulled.PULLED, case)
-        return case.program, reverse.generic, combine.weights.dtype, retained, matrix_live, in_kernel
+        return RoutePull(case.program, reverse.generic, combine.weights.dtype, retained,
+                         matrix_live, in_kernel)
 
     # The input gradient's product: `d` times the matrix the forward multiplied, its orientation turned.
     options = {**options, 'transpose_rhs': not options['transpose_rhs']}
@@ -605,7 +624,7 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
 
 
 def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group_sizes, outs: tuple,
-                   options: dict, *, separate: Callable | None = None) -> list | None:
+                   options: dict, *, separate: Callable[[], RoutePull] | None = None) -> list | None:
     """`d @ matrix` with `pulled` its epilogue over `sides` (each laid on `axes`) and, a grouped call's, its
     row mask (`routed_rows`), its outputs `outs`: `_gemm`'s, where it runs on the launch its plain product
     runs on (`_keeps_launch`), else None; None too where a block names the prologue's pullback
@@ -621,7 +640,7 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
         active = routed_rows(group_sizes, sides[0].shape[0]).astype(jnp.int32)
         sides, axes = (*sides, active), (*axes, ('rows',))
     if not _keeps_launch(d, matrix, group_sizes, hook, sides, outs, (pulled.dtype,), options,
-                         side_axes=axes, combined_rows=separate):
+                         side_axes=axes, consumer=separate):
         return None
     return list(_gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, outs, several=True,
                       summed_as=(pulled.dtype,), **options))
@@ -649,11 +668,11 @@ def squares_epilogue(rows, matrix, precision):
     found = _launched(rows, bank, None, epilogue, (), ((dtype,), dtypes), (dtype,), options)
     if found is None or found[0] != (grouped_matmul.MOSAIC.name,) * 2:
         return None
-    return epilogue if _keeps_tile(*found[1], statistic=True) else None
+    return epilogue if _keeps_tile(*found[1], consumer=Consumer.RMS) else None
 
 
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase, *,
-                combined_rows: Callable | None = None, prior: bool = False, statistic: bool = False) -> bool:
+                consumer: ConsumerPlan | None = None) -> bool:
     """Whether `hooked`'s Mosaic launch keeps `plain`'s family, decode orientation/splits and scheduled wave
     count, and on multi-wave calls its residency and ring depth: pulling a multi-side epilogue into a
     compute-bound GEMM collapses Hopper's 128x256 s4 tile to 128x64 or 128x128 s3, multiplying waves and
@@ -681,15 +700,14 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
             return False
     if not (isinstance(p_tile, tiling.Tiles) and isinstance(h_tile, tiling.Tiles)):
         return False
-    if combined_rows is not None or prior or statistic:
+    if consumer is not None:
         from dew.nn.kernels import fused_gemm
 
         with generation.as_target(plain.call.target):
-            region = fused_gemm.consumer_region(hooked, h_tile, plain, p_tile,
-                                                None if combined_rows is None else combined_rows())
+            region = fused_gemm.consumer_region(hooked, h_tile, plain, p_tile, consumer)
             if all(each is not None for each in region.launches):
                 return fused_gemm.priced(region, plain.call.target)[2]
-            if statistic:
+            if consumer is Consumer.RMS:
                 return False
     if h_tile.splits < p_tile.splits:
         return False

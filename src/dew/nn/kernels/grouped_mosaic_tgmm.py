@@ -502,7 +502,7 @@ class MosaicTgmm(_Mosaic):
              out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
              return_residuals: bool = False,
-             whole_steps: bool = False, step_scales: tuple = (), mx_scales: tuple = ()
+             whole_steps: bool = False, step_scales: tuple = (), mx_scales: tuple = (), banks: int = 1
              ) -> tuple[jax.Array | tuple[jax.Array, ...], None]:
         # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned_operands`), its
         # output sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_tgmm.tgmm`'s;
@@ -522,13 +522,25 @@ class MosaicTgmm(_Mosaic):
         # receipt's timed tail matches the call's own extents, not its padded ones.
         bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, epilogue_operands,
                           out_dtype=out_dtype, interpret=interpret, hooks=hooks, exact_sums=exact_sums,
-                          dense=dense, whole_steps=whole_steps, step_scales=step_scales, mx_scales=mx_scales)
+                          dense=dense, whole_steps=whole_steps, step_scales=step_scales, mx_scales=mx_scales,
+                          banks=banks)
         call = self._aligned_operands(bound, target, config=config).arguments
         # Bind every product in logical row order. A scale block contracts contiguous rows, so
         # its two physical code arrays enter the walk transposed.
         lhs, rhs = call['tokens'], call['cotangent']
         programs = self._launched(config, self.K_MAJOR and interpret, target)
         # The gradient, or with cotangents side by side one each (a tuple, `mosaic_tgmm.tgmm`'s `beside`).
+        # Joined gate/up codes are one stream. Where each bank ends on a
+        # column tile, each CTA can store straight into its master's gradient.
+        outputs = None
+        if banks > 1 and hooks.epilogue is None and not beside and width == rhs.shape[1]:
+            from .templates.gemm import pricing
+            from .templates.gemm.beside import Beside
+
+            block = pricing.tile_columns(config, self.launch_family(bound, config, target))
+            if width % (banks * block) == 0:
+                widths = (width // banks,) * banks
+                outputs = Beside(Beside.started(widths, block), widths, block, False)
         out = mosaic_tgmm.tgmm(
             lhs.T if self.K_MAJOR else lhs, rhs.T if self.K_MAJOR else rhs, sizes,
             tiles=config, out_dtype=out_dtype, k_major=self.K_MAJOR,
@@ -536,12 +548,14 @@ class MosaicTgmm(_Mosaic):
             multiprocessors=programs, interpret=INTERPRETED if interpret else False,
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
-            whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), ranges=hooks.ranges,
+            whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), outputs=outputs,
+            ranges=hooks.ranges,
             epilogue=None if hooks.epilogue is None else hooks.after(),
             epilogue_operands=tuple(call.get('epilogue_operands') or ()), epilogue_axes=hooks.epilogue_axes,
             **self._stated(bound, config, target))
         if isinstance(out, tuple):
             # Each cotangent's gradient its own columns, padded to whole tiles as the launch ran it.
-            widths = (width, *(each.shape[1] for each in beside))
+            widths = outputs.widths if outputs else (width, *(each.shape[1] for each in beside))
             return tuple(each[:, :depth, :own] for each, own in zip(out, widths, strict=True)), None
-        return out[:, :depth, :width], None
+        value = out[:, :depth, :width]
+        return (value if banks == 1 else tuple(jnp.split(value, banks, axis=-1))), None

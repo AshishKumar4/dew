@@ -469,6 +469,17 @@ def test_routes_sum_in_fp32_and_store_the_token_dtype_directly():
         assert [r.kernel for r in choices if r.choice == generation.Choice.ROUTED_SUM] == ["pallas"]
         assert executable.memory_analysis().temp_size_in_bytes == 0
 
+    # A top-two gather fits one 52-element vector per thread. No second
+    # program may reread the routing table for the other half of a token.
+    specs = (jax.ShapeDtypeStruct((16384, 6656), jnp.float32),
+             jax.ShapeDtypeStruct((8192, 2), jnp.int32))
+    with generation.chosen(routed_sum="pallas"):
+        lowered = lowered_for(pull, specs, "sm103")
+    call, = kernel_calls(lowered)
+    assert math.prod(mosaic_grid(call.ir)) == 8192
+    binary, = assembled.binaries(lowered.compile(), spills=True)
+    assert not binary.spills and not binary.frame
+
 
 def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
     """`rows.whole_programs` states the programs at which the warpgroup's walk takes a reverse's rows, as

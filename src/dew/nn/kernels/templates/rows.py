@@ -40,7 +40,7 @@ def holds(width: int, rows: int) -> bool:
 
 def widest(rows: int) -> int:
     """The widest row of 32-bit entries whose `rows` rows a warpgroup holds at once (`holds`) on the target
-    its launches derive for: a power of two times its threads."""
+    its launches derive for."""
     return _capacity(generation.gpu_target(), rows)
 
 
@@ -49,10 +49,13 @@ def _target():
 
 
 def _capacity(target, vectors: int, reserved: int = 0) -> int:
-    """Power-of-two tile under the register budget for the live fp32 vectors, beside `reserved` registers a
-    thread holds whatever the tile's width (its scalars)."""
-    available = max(1, (_held(target, scan.THREADS) - reserved) // vectors)
-    return scan.THREADS << (available.bit_length() - 1)
+    """All columns held by a warpgroup beside each thread's scalar registers."""
+    return scan.THREADS * max(1, (_held(target, scan.THREADS) - reserved) // vectors)
+
+
+def _power_tile(capacity: int) -> int:
+    """The masked and block-map layouts need a power-of-two range."""
+    return 1 << (capacity.bit_length() - 1)
 
 
 def _held(target, threads: int) -> int:
@@ -360,7 +363,7 @@ def block_shape(block: int) -> tuple[int, int]:
     """Fit whole scale groups on either axis, the tile its two live fp32 vectors' register budget holds
     (`_capacity`): a warp's rows (at least a warpgroup's threads a row), its columns the budget's rest."""
     target = _target()
-    capacity = _capacity(target, 2)
+    capacity = _power_tile(_capacity(target, 2))
     height = max(block, min(target.multiprocessor.warp_threads, capacity // max(block, scan.THREADS)))
     return height, max(block, capacity // height)
 
@@ -546,6 +549,8 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
     whole = (block is None or pl.next_power_of_2(width) >= block) and threads == _warps()
     tile = pointwise_columns(width, elements, mosaic=mosaic) if whole else None
     direct = tile is not None
+    if not direct and block is None:
+        elements = _power_tile(elements)
     columns = tile or min(elements, pl.next_power_of_2(width))
     height = 1 if direct or (block is None and width % scan.THREADS == 0) else elements // columns
     grid = (pl.cdiv(rows, height), pl.cdiv(width, columns))
@@ -643,9 +648,9 @@ def gather_plan(target, width: int, tokens: int, routes: int, *, started=False, 
     """The gather's tile and live vectors, shared by the dot, sum and route price.
     The route loads overlap the sum and rounding, or the dot's row and product."""
     live = routes + 2 + started
-    most = min(_capacity(target, live), pl.next_power_of_2(width))
+    most = _capacity(target, live)
     columns = _dividing(width, most) if warpgroups(target, mosaic) else None
-    tile = columns or most
+    tile = columns or min(_power_tile(most), pl.next_power_of_2(width))
     return columns is not None, tile, live, (tokens, pl.cdiv(width, tile))
 
 
@@ -1036,7 +1041,7 @@ def _reduction_layout(target, rowed, width, capacity, *, warpgroup, partial, pai
         scratch, staged, paired, buffered = _reduction_scratch(
             target, rowed, width, tile, partial=partial, pair=pair)
         return tile, True, scratch, staged, paired, buffered
-    return columns, False, (), 0, False, False
+    return _power_tile(columns), False, (), 0, False, False
 
 
 def rereads_row(target, source: jax.ShapeDtypeStruct, *, weighted: bool) -> bool:
@@ -1582,10 +1587,10 @@ def _column_geometry(target, width: int, walk: ColumnWalk, *, size: int,
     back to masked Triton with its full `walk.sums` reservation."""
     if warpgroups(target, mosaic) and size > 0:
         capacity = _capacity(target, walk.vectors, walk.scalars_for(direct=True))
-        tile = _dividing(width, min(pl.next_power_of_2(width), capacity))
+        tile = _dividing(width, capacity)
         if tile is not None:
             return True, capacity, tile
-    capacity = _capacity(target, walk.vectors, walk.scalars_for(direct=False))
+    capacity = _power_tile(_capacity(target, walk.vectors, walk.scalars_for(direct=False)))
     return False, capacity, max(scan.THREADS, min(pl.next_power_of_2(width), capacity))
 
 
@@ -1627,7 +1632,7 @@ def _row_plan(width: int, walk: ColumnWalk, *, kept: int, mosaic: bool,
     row_scalars = walk.scalars_for(direct=False) + kept
     peak_vectors = _row_walk_vectors(walk)
     capacity = _capacity(target, peak_vectors, row_scalars)
-    columns = _dividing(width, min(pl.next_power_of_2(width), capacity))
+    columns = _dividing(width, capacity)
     if columns is None:
         return None
     rows_summed = sum(walk.accumulated)

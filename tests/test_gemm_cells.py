@@ -426,6 +426,32 @@ def test_a_dense_projection_with_a_short_injection_has_no_padded_activation():
     assert compiled.memory_analysis().temp_size_in_bytes < args[1].size * args[1].dtype.itemsize
 
 
+def test_a_narrow_gradient_compares_the_workspace_of_the_configured_split():
+    from kernel_compile import compiling_for
+
+    from dew.nn.kernels import gemm, options
+
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", 1), ("data",))
+    with compiling_for("sm103", mesh), jax.default_matmul_precision("default"):
+        for rows, depth, width, split, triton, winner in (
+                (12288, 16, 8192, 1, True, "xla"), (12288, 16, 8192, 1, False, "mosaic"),
+                (32768, 8192, 4, 256, True, "mosaic")):
+            args = tuple(jax.ShapeDtypeStruct((rows, n), jnp.bfloat16) for n in (depth, width))
+            flags = {"xla_gpu_experimental_force_split_k": split, "xla_gpu_enable_triton_gemm": triton}
+
+            def compiled():
+                def gradient(x, dy):
+                    return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
+                return jax.jit(gradient, compiler_options=flags).trace(*args).lower().compile()
+
+            with options.compiled_with(flags), generation.routes() as selected:
+                auto = compiled().memory_analysis()
+            assert [r.kernel for r in selected if r.choice == "grouped_matmul"] == [winner]
+            other = "mosaic" if winner == "xla" else "xla"
+            with options.compiled_with(flags), generation.chosen(grouped_matmul=other):
+                assert auto.temp_size_in_bytes < compiled().memory_analysis().temp_size_in_bytes
+
+
 def _check_narrow_dw_lowerings() -> None:
     """Verify compiled `sm103` `dew.jit` lowerings avoid padded `dew_tgmm` on measured `(8192, 4)`
     `_matrix_hooked` and `(4, 8192)` `xla_dots` narrow `dW` calls while keeping `dew_tgmm` on aligned `dW`."""

@@ -59,7 +59,16 @@ from dew.algebra import bits, cost as algebra_cost, program as algebra_program
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
+from dew.nn.kernels import (
+    gemm,
+    gemm_route,
+    generation,
+    grouped_matmul,
+    launches,
+    targets,
+    tuning,
+    xla_products,
+)
 from dew.nn.kernels.gemm_xla import as_tuple
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
@@ -453,7 +462,7 @@ def _rms_passes(source, target):
     return baseline, (jax.make_jaxpr(statistic)(scalar).jaxpr, jax.make_jaxpr(apply)(source, scalar).jaxpr)
 
 
-def consumer_region(hooked, h_tile, plain, p_tile, combination) -> Region:
+def consumer_region(hooked, h_tile, plain, p_tile, consumer: gemm_route.ConsumerPlan) -> Region:
     """A product with its prior add, row statistic or route pullback, versus a separate
     wide product materialized before the consumer, at their selected tiles.
     The slot-weight derivative reduces per-column contributions, stored as block sums on
@@ -484,13 +493,13 @@ def consumer_region(hooked, h_tile, plain, p_tile, combination) -> Region:
                     forms=hook_forms(launch.launch_family(bound, h_tile, target)),
                     launches=(None if fused is None else fused.seconds(h_tile.splits),
                               None if bare is None else bare.seconds(p_tile.splits)))
-    if not hook.out_forms:
+    if consumer is gemm_route.Consumer.PRIOR_ADD:
         return region
     finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
-    if combination is None:
+    if consumer is gemm_route.Consumer.RMS:
         baseline, apply = _rms_passes(acc.update(dtype=summed), target)
         return dataclasses.replace(region, finish=finish, after_finish=apply, native_rows=baseline)
-    reverse, generic, weights_dtype, retained, matrix_live, in_kernel = combination
+    reverse, generic, weights_dtype, retained, matrix_live, in_kernel = consumer()
     grouped = not options['dense']
     *tiles, scales = sides[:-1] if grouped else sides
     dtype = jnp.dtype(hooked.product.compute)

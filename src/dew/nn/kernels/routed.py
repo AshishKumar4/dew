@@ -23,11 +23,11 @@ class RoutedCase:
     """A routed sum as its selector reads it (`ROUTED`): whether the target's generation is a CUDA GPU of
     sm80 or later, which the rows' launches lower for (`placed`, an interpreted check's assumed one among
     them), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a token's
-    table reads its rows across one), and the dtype its floating operands promote to."""
+    table reads its rows across one), and the floating types it reads and writes."""
 
     placed: bool
     whole: bool
-    dtype: jnp.dtype
+    dtypes: frozenset[jnp.dtype]
     pull: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct, jnp.dtype] | None = None
 
 
@@ -40,8 +40,8 @@ ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
     Requirement('placement', lambda case: case.whole,
                 "a mesh axis splits the routes, across which a token's table reads its rows", row=INHERENT,
                 kind='handoff'),
-    Requirement('dtype', lambda case: case.dtype in ROUTED_DTYPES,
-                lambda case: f"the launches read bf16, fp16 or fp32 rows, not {case.dtype}", row=INHERENT,
+    Requirement('dtype', lambda case: case.dtypes <= ROUTED_DTYPES,
+                lambda case: f"the launches require bf16, fp16 or fp32 rows, got {case.dtypes}", row=INHERENT,
                 kind='handoff'),
 )
 """What the routed sums' launches need of a call: routes a mesh splits, and rows of another dtype (a float64
@@ -88,10 +88,14 @@ def routed_launch(rows: jax.Array, *operands: jax.Array, output=None) -> bool:
         table, = operands
         pull = (jax.ShapeDtypeStruct(rows.shape, rows.dtype), jax.ShapeDtypeStruct(table.shape, table.dtype),
                 jnp.dtype(output))
-    dtype = jnp.result_type(rows, *(operand for operand in operands
-                                    if jnp.issubdtype(operand.dtype, jnp.floating)))
+    # A storage type need not promote with the accumulator (FP8). The
+    # portable sum widens before reducing and casts once on the way out.
+    dtypes = {jnp.dtype(rows.dtype), *(jnp.dtype(operand.dtype) for operand in operands
+                                      if jnp.issubdtype(operand.dtype, jnp.floating))}
+    if output is not None:
+        dtypes.add(jnp.dtype(output))
     case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, *operands),
-                      dtype if output is None else jnp.promote_types(dtype, output), pull)
+                      frozenset(dtypes), pull)
     return select(ROUTED, case).kernel == 'pallas'
 
 

@@ -792,9 +792,9 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
             program = jax.make_jaxpr(step)(*specs)
         trained = jax.jit(with_gradients(step)).lower(*specs, specs[0])
     # The down matrix and the joined gate/up bank each contract the routed rows once.
-    gradients = [(shape, count) for call, count in kernel_launches(trained)
-                 if call.name.startswith("dew_tgmm") for shape, _ in call.signature[1]]
-    assert sorted(gradients) == [((3, 128, 512), 1), ((3, 256, 128), 1)]
+    gradients = [(tuple(shape for shape, _ in call.signature[1]), count)
+                 for call, count in kernel_launches(trained) if call.name.startswith("dew_tgmm")]
+    assert sorted(gradients) == [((gate.shape, up.shape), 1), ((down.shape,), 1)]
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))

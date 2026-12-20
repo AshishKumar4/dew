@@ -111,6 +111,36 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
 
 
 @COMPILES_ON_CPU
+def test_a_scanned_block_saves_the_output_projection_with_its_rms_statistic():
+    from kernel_compile import lowered_for
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.kernels.lowered import kernel_launches
+
+    depth, tokens, layers = 12352, 4096, 2
+    model = CausalTransformer(vocab_size=1024, num_layers=layers, emb_features=depth, mlp_features=4096,
+                              num_heads=16, num_kv_heads=4, head_dim=128, max_seq_len=tokens,
+                              dtype=jnp.bfloat16, sandwich_norms=True, remat=REMAT_POLICIES["save_out_proj"])
+    ids = jax.ShapeDtypeStruct((1, tokens), jnp.int32)
+
+    def loss(params, x):
+        return model.apply(params, x, train=True, method=model.hidden_states).astype(jnp.float32).sum()
+
+    with generation.chosen(layer_scan="scanned"), jax.default_matmul_precision("tensorfloat32"):
+        params = jax.eval_shape(model.init, jax.random.key(0), ids)
+        lowered = lowered_for(jax.value_and_grad(loss), (params, ids), "sm103")
+    products = kernel_launches(lowered)
+
+    def projections(width):
+        return sum(count for call, count in products if ((1, width, depth), "bf16") in call.signature[0]
+                   and ((depth // fused_gemm.SUMMED.divisor, tokens), "f32") in call.signature[1])
+
+    assert projections(2048) == layers
+    assert projections(4096) == 2 * layers
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize(("depth", "emitted"), [(2048, 0), (6656, 0), (12352, 2)])
 def test_sandwich_rms_statistics_are_stored_by_both_output_projections(depth, emitted):
     from flax import linen as nn
