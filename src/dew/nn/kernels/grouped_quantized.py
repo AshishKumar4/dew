@@ -268,9 +268,16 @@ class _ScaleLoaded(_Mosaic):
 
     _allocated: Callable  # its template's allocations at a scale-load plan (`MosaicGmm`'s, `MosaicTgmm`'s)
 
-    def _scale_steps(self, ba) -> int:
-        """Its walk's most steps a tile: its contraction's 128-deep steps (`step_scales.takes`)."""
-        raise NotImplementedError
+    def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
+        # Each step holds column scales in its accumulator's layout.
+        ordinary = super()._registers(ba, config, merging=merging, target=target)
+        family = self.launch_family(ba, config, target)
+        return _beside(ordinary, family.column_registers(config.block_n, jnp.float32))
+
+    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
+        # A forward column tile must fit within one weight scale block.
+        whole = self.STAGED_ROWS or (not config.swapped and SCALE_DEPTH % config.block_n == 0)
+        return whole and config.splits == 1 and super().candidate(ba, config, target)
 
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family):
         return self._allocated(ba, config, family, self._scale_loads(ba, config, family))
@@ -287,7 +294,8 @@ class _ScaleLoaded(_Mosaic):
         if not step_scales.windowed(family):
             return None
         target = generation.gpu_target()
-        planned = step_scales.loads_of(config, family, self._scale_steps(ba), target)
+        depth = ba.arguments['tokens'].shape[0 if self.STAGED_ROWS else 1]
+        planned = step_scales.loads_of(config, family, -(-depth // SCALE_DEPTH), target)
         if planned.windows == 1:
             return planned
         one = dataclasses.replace(planned, windows=1)
@@ -324,20 +332,6 @@ class MosaicStepScaledGmm(_ScaleLoaded, _ScaledGmm):
         return (jnp.dtype(dtype) in family.fp8_formats and self.FP8 and hooks.prologue is None
                 and ba.arguments.get('paired') is None and bool(ba.arguments.get('exact_sums')))
 
-    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
-        within = SCALE_DEPTH % config.block_n == 0
-        return config.splits == 1 and not config.swapped and within and super().candidate(ba, config, target)
-
-    def _scale_steps(self, ba) -> int:
-        # A row of scales each 128-deep step of its binding's depth: a launch binds its scales apart from its
-        # call (`_ScaledGmm._fwd`'s formats).
-        return -(-ba.arguments['tokens'].shape[1] // SCALE_DEPTH)
-
-    def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
-        # Beside the exact product's live set, a step's column scales.
-        return _beside(super()._registers(ba, config, merging=merging, target=target),
-                       _column_scale_registers(ba, config, target))
-
 
 @dataclasses.dataclass(frozen=True)
 class MosaicMxGmm(_ScaledGmm):
@@ -352,14 +346,6 @@ class MosaicMxGmm(_ScaledGmm):
 
     BLOCK_SCALED: ClassVar[bool] = True
     SCALES: ClassVar[str] = 'mx_scales'
-
-    def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
-        # Its products scale each block in the instruction, which sums in fp32 itself: no step promoted. Its
-        # operands FP8 (MXFP8) or E2M1 (NVFP4), `product.block_format`'s. An epilogue reads its sums as any
-        # product's; no prologue forms its codes.
-        return (jnp.dtype(dtype) in family.block_formats
-                and ba.arguments['trans_rhs'] and ba.arguments['hooks'].prologue is None
-                and ba.arguments.get('paired') is None and not ba.arguments.get('exact_sums'))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -385,24 +371,6 @@ class MosaicStepScaledTgmm(_ScaleLoaded, _ScaledTgmm):
 
     FP8: ClassVar[bool] = True
 
-    def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
-        # Its operands lie rows-contiguous, as Hopper's FP8 tensor cores read both; its walk scales each step,
-        # or on a family whose persist promotes its windows its epilogue each window (`_ScaleLoaded`).
-        return (jnp.dtype(dtype) in family.fp8_formats and ba.arguments['hooks'] == NO_HOOKS
-                and bool(ba.arguments.get('exact_sums')))
-
-    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
-        return config.splits == 1 and super().candidate(ba, config, target)
-
-    def _scale_steps(self, ba) -> int:
-        # A row of scales each 128-row step of its rows (each group's whole steps).
-        return -(-ba.arguments['tokens'].shape[0] // SCALE_DEPTH)
-
-    def _registers(self, ba, config: tiling.Tiles, *, merging: bool, target) -> int | None:
-        # Beside the exact gradient's live set, a step's column scales.
-        return _beside(super()._registers(ba, config, merging=merging, target=target),
-                       _column_scale_registers(ba, config, target))
-
 
 class MosaicMxTgmm(_ScaledTgmm):
     """`MosaicTgmm` of a block-scaled recipe's grouped kernel gradient (`gemm.block_scaled_gradient`): FP8 or
@@ -413,21 +381,3 @@ class MosaicMxTgmm(_ScaledTgmm):
     along their feature axes and reads block scales as `MosaicMxGmm` does."""
 
     BLOCK_SCALED: ClassVar[bool] = True
-
-    @property
-    def _scaled(self) -> bool:
-        return True
-
-    def _fp8(self, ba, dtype, family: mosaic.Family) -> bool:
-        # Its products scale each block in the instruction, summed by the tensor cores: no step promoted.
-        return (jnp.dtype(dtype) in family.block_formats and ba.arguments['hooks'].prologue is None
-                and not ba.arguments.get('exact_sums'))
-
-
-def _column_scale_registers(ba, config: tiling.Tiles, target=None) -> int:
-    """The registers a step-scaled walk holds beside the exact one's: a step's fp32 column scales in its
-    accumulator's column layout (`Family.column_registers`)."""
-    from .templates.gemm import pricing
-
-    family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-    return family.column_registers(config.block_n, jnp.float32)

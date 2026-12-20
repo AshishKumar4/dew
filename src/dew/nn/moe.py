@@ -94,7 +94,7 @@ from .expert_routes import (
     expert_order,
 )
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
-from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
+from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product, separate_activation
 from .kernels import formats, gemm, generation, projections
 from .kernels.combined import Combined
 from .kernels.router import ROUTER, RouterCase, routed
@@ -1052,7 +1052,8 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
     them."""
     compute, paired = _paired(x, gate, up, dtype)
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
-    hook = None if isinstance(activation, Situ) else gated_hook(activation, limit)
+    hook = (None if isinstance(activation, Situ) or separate_activation(activation)
+            else gated_hook(activation, limit))
     gate_stack = gate.stack if isinstance(gate, Layered) else gate
     # Fused where the gated MLP's selector chooses it (`gated_mlp.GATED_MLP`, row 12847):
     # the pair one product of a layer the down projection's, which takes the gated product as its prologue

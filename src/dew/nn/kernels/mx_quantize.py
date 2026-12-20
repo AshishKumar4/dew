@@ -133,8 +133,8 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, i
     return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)
 
 
-def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept: bool = False, codec=None
-          ) -> tuple[jax.Array, ...] | None:
+def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept: bool = False, codec=None,
+          transpose: bool = False) -> tuple[jax.Array, ...] | None:
     """The MXFP8 codes and E8M0 scales of `activation(gate, up)` of a joined product `[..., rows, 2 *
     width]` (its gate's columns, then its up's) from one launch where the quantization's selector takes the
     activation's quantization (`QUANTIZE`, the activation's shape and dtype its case), as
@@ -143,15 +143,20 @@ def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept
     past a gradient stop."""
     width = joined.shape[-1] // 2
     hidden = jax.ShapeDtypeStruct((*joined.shape[:-1], width), jnp.dtype(out_dtype))
-    if width % MXFP8.depth or not launched(QUANTIZE, hidden, transpose=False, whole=launched_whole(joined)):
+    along = hidden.shape[-2] if transpose else width
+    if along % MXFP8.depth or not launched(QUANTIZE, hidden, transpose=transpose,
+                                            whole=launched_whole(joined)):
         return None
-    return gated_launch(jax.lax.stop_gradient(joined), activation, out_dtype=out_dtype,
-                        interpret=interpreted(), tiled=tiled, kept=kept, codec=codec)
+    whole = tiled and formats.whole_scale_tiles(hidden, MXFP8.depth, transpose=transpose)
+    codes, scales, *values = gated_launch(
+        jax.lax.stop_gradient(joined), activation, out_dtype=out_dtype, interpret=interpreted(),
+        tiled=whole, kept=kept, codec=codec, transpose=transpose)
+    return codes, formats.laid_scales(scales, tiled, whole), *values
 
 
 def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, tiled: bool = False,
-                 tile: tuple[int, int] | None = None, warps: int | None = None, kept: bool = False, codec=None
-                 ) -> tuple[jax.Array, ...]:
+                 tile: tuple[int, int] | None = None, warps: int | None = None, kept: bool = False,
+                 codec=None, transpose: bool = False) -> tuple[jax.Array, ...]:
     """`launch`'s quantization of `activation(gate, up)`, each value the activation of the joined product's
     gate and up columns (`joined`, `[..., rows, 2 * width]`) in `out_dtype` (a gated MLP's hidden activation
     as its layer stores it, `activations.gated_product`'s): one launch reading both halves of each tile
@@ -159,18 +164,23 @@ def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, t
     scales `[..., rows, width / 32]` or, `tiled`, in their block-scale tiles; where `kept`, the activation
     `[..., rows, width]` in `out_dtype` too, stored by the same launch (`map_blocks`' `kept`: a gated MLP's
     hidden activation a remat policy names, row 17029). A recipe can supply its own `codec` returning
-    these same E4M3 codes and E8M0 scale bytes, as the blockwise recipe does for a grouped down product."""
+    these same E4M3 codes and E8M0 scale bytes, as the blockwise recipe does for a grouped down product.
+    With `transpose`, block along tokens for the down weight gradient, keeping whole codec
+    groups on the tile's reduction axis in both orientations."""
     from dew.nn.kernels.templates import rows
 
     dtype = jnp.dtype(out_dtype)
     encode = _coded if codec is None else codec
+    if transpose and tile is None:
+        height, width = rows.block_shape(MXFP8.depth)
+        tile = width, height
 
     def coded(gate, up):
         hidden = activation(gate.astype(dtype), up.astype(dtype)).astype(dtype)
         return (*encode(hidden.astype(jnp.float32)), *((hidden,) if kept else ()))
 
     codes, scales, *hidden = rows.map_blocks(joined, coded, block=MXFP8.depth, name="mx_gated_quantize",
-                                             transpose=False, interpret=interpret,
+                                             transpose=transpose, interpret=interpret,
                                              code_dtype=jnp.float8_e4m3fn, tile=tile, warps=warps,
                                              tiled=tiled, parts=2, kept=dtype if kept else None)
     return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale), *hidden

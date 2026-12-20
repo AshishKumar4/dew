@@ -291,7 +291,7 @@ def test_a_receipts_hook_states_its_own_form_whatever_scope_first_asks():
     assert not list(routes), list(routes)
 
 
-def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
+def test_a_promoted_products_route_is_its_precisions_not_a_receipts(monkeypatch):
     """`templates.product.promoted`: XLA's dot sums as the tensor cores do, not each partial apart, so
     no declaration holds `Kind.promoted` cells; unpromoted, a reference kind's XLA (an A10's, `BEHIND`;
     row 15757)."""
@@ -306,7 +306,7 @@ def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
     for gpu in ("sm80", "sm90", "sm103"):
         assert [_route(_dense_case(gpu, forward, (2560, 4096), 12288, jnp.float32, stored=jnp.float32,
                                    groups=groups)) for groups in (1, 8)] == ["xla", "mosaic"], gpu
-    _check_narrow_kernel_gradient_pricing()
+    _check_narrow_kernel_gradient_pricing(monkeypatch)
     from dew.nn.kernels import gemm, tuning
 
     def modes(hook):
@@ -328,8 +328,11 @@ def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
         assert modes(lambda acc: acc + widened(acc)) == modes(None) == [True]
 
 
-def _check_narrow_kernel_gradient_pricing() -> None:
+def _check_narrow_kernel_gradient_pricing(monkeypatch) -> None:
     """Check forced kernel selection and the stored types and work of the narrow gradients."""
+    from test_tuning_store import _timed
+
+    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates.product import declared
 
     dw = grouped_cells.Made.KERNEL_GRADIENT
@@ -337,7 +340,24 @@ def _check_narrow_kernel_gradient_pricing() -> None:
         case = _dense_case("sm103", dw, matrix, 32768, jnp.bfloat16, stored=stored)
         with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"):
             assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
-    # Full-region pricing checks via `_tgmm_region` + `fused_gemm.priced`:
+        op, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
+        with generation.assumed("sm103"):
+            tile = op.taken(bound)
+            assert tile is not None
+            with tuning.pinned({type(op): tile}):
+                assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
+            keyed = op.keyed(bound)
+            cache = op.get_autotuning_cache()
+            with tuning.reading(), monkeypatch.context() as picks:
+                picks.delitem(cache, keyed.autotuning_cache_key, raising=False)
+                assert selection.decided(grouped_matmul.GROUPED, case).kernel == "xla"
+                # A measured choice wins even where the derived launch loses.
+                picked = next(config for config in keyed.autotuning_configs
+                              if op.pinnable(bound, op.completed(bound, config)))
+                picks.setitem(cache, keyed.autotuning_cache_key, tuning.Timings({picked: _timed(1.)}))
+                assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
+                assert op.taken(bound) == op.completed(bound, picked)
+    # Full-region pricing checks via `_padded_region` + `fused_gemm.priced`:
     # (1) A rank-1 BF16 projection forces `gemm_xla.direct_dtype` to FP32 + `stored_through` convert, while
     #     width=2 takes direct BF16 with no trailing convert consumer.
     # (2) A BF16-rounded epilogue stored into an FP32 master gradient traces `stored_through`'s final FP32
@@ -357,9 +377,9 @@ def _check_narrow_kernel_gradient_pricing() -> None:
         rank2_bare = grouped_matmul.tgmm_call(
             jax.ShapeDtypeStruct((256, 2560), bf16), jax.ShapeDtypeStruct((256, 2), bf16), sizes,
             out_dtype=bf16, interpret=False, dense=True, promoted=prod_bf16.promoted)
-        rank1_built = grouped_matmul._tgmm_region(
+        rank1_built = grouped_matmul._padded_region(
             grouped_matmul.grouped_case(*rank1_bare, product=prod_bf16, whole=True))
-        rank2_built = grouped_matmul._tgmm_region(
+        rank2_built = grouped_matmul._padded_region(
             grouped_matmul.grouped_case(*rank2_bare, product=prod_bf16, whole=True))
         assert rank1_built is not None and rank1_built[0].result == f32
         assert rank1_built[0].consumers is not None
@@ -373,18 +393,69 @@ def _check_narrow_kernel_gradient_pricing() -> None:
             jax.ShapeDtypeStruct((32768, 8192), bf16), jax.ShapeDtypeStruct((32768, 4), bf16), sizes,
             out_dtype=f32, interpret=False, dense=True, promoted=prod_f32.promoted,
             hooks=Hooks(epilogue=lambda acc: acc.astype(bf16)))
-        bare_built = grouped_matmul._tgmm_region(
+        bare_built = grouped_matmul._padded_region(
             grouped_matmul.grouped_case(*bare_measured, product=prod_f32, whole=True))
-        rounded_built = grouped_matmul._tgmm_region(
+        rounded_built = grouped_matmul._padded_region(
             grouped_matmul.grouped_case(*rounded_to_f32, product=prod_f32, whole=True))
         assert bare_built is not None and rounded_built is not None
         assert rounded_built[0].consumers is not None
         out_aval = rounded_built[0].consumers.outvars[0].aval
         assert isinstance(out_aval, ShapedArray) and out_aval.dtype == f32
-        _, bare_xla, _ = fused_gemm.priced(*bare_built)
-        _, rounded_xla, _ = fused_gemm.priced(*rounded_built)
+        _, bare_xla, _ = fused_gemm.priced(bare_built[0], generation.gpu_target())
+        _, rounded_xla, _ = fused_gemm.priced(rounded_built[0], generation.gpu_target())
         assert bare_xla is not None and rounded_xla is not None and rounded_xla > bare_xla
     _check_narrow_dw_lowerings()
+
+
+def test_a_dense_projection_with_a_short_injection_has_no_padded_activation():
+    """A low-rank projection and a four-column injection share a matrix.
+    No projection or gradient needs the padded copy when the direct dot wins."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import gemm
+
+    def train(x, matrix, dy):
+        y, pull = jax.vjp(lambda a, b: gemm.gemm(a, b, out_dtype=a.dtype), x, matrix)
+        return y, pull(dy)
+
+    args = tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16)
+                 for s in ((32768, 8192), (8192, 324), (32768, 324)))
+    with jax.default_matmul_precision("tensorfloat32"):
+        compiled = lowered_for(train, args, "sm103").compile()
+    # A single padded copy of the smallest operand already exceeds this.
+    assert compiled.memory_analysis().temp_size_in_bytes < args[1].size * args[1].dtype.itemsize
+
+
+def test_a_narrow_gradient_compares_the_workspace_of_the_configured_split():
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.nn.kernels import gemm, options
+    from dew.nn.kernels.lowered import kernel_launches
+
+    def gradient(x, dy):
+        return gemm.gemm_t(x, dy, None, out_dtype=jnp.float32)
+
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", 1), ("data",))
+    with compiling_for("sm103", mesh), jax.default_matmul_precision("default"):
+        for rows, depth, width, split, triton, winner in (
+                (12288, 16, 8192, 1, True, "xla"), (12288, 16, 8192, 1, False, "mosaic"),
+                (32768, 8192, 4, 256, False, "xla"),
+                (32768, 8192, 4, 256, True, "mosaic")):
+            args = tuple(jax.ShapeDtypeStruct((rows, n), jnp.bfloat16) for n in (depth, width))
+            flags = {"xla_gpu_experimental_force_split_k": split, "xla_gpu_enable_triton_gemm": triton}
+
+            with options.compiled_with(flags):
+                program = dew.jit(gradient)
+            lowered = program.lower(*args)
+            launches = sum(count for call, count in kernel_launches(lowered)
+                           if call.name.startswith("dew_tgmm"))
+            assert launches == (1 if winner == "mosaic" else 0)
+            auto = lowered.compile().memory_analysis()
+            other = "mosaic" if winner == "xla" else "xla"
+            with generation.chosen(grouped_matmul=other):
+                forced = program.lower(*args).compile().memory_analysis()
+            assert auto.temp_size_in_bytes < forced.temp_size_in_bytes
 
 
 def _check_narrow_dw_lowerings() -> None:
@@ -436,6 +507,36 @@ def _check_narrow_dw_lowerings() -> None:
         ).lower()
         wide_calls = [call.name.split("__")[0] for call in kernel_calls(wide_low, unrun=True)]
         assert "dew_tgmm" in wide_calls, wide_calls
+
+        # Other row counts, store dtypes and widths exercise the same padded walk.
+        # Even a four-column result can otherwise materialize nine 64-column partials.
+        for rows, k, n, stored in ((8192, 8, 8192, f32), (12288, 8192, 16, bf16),
+                                   (32768, 8192, 4, bf16), (32768, 4, 8192, f32),
+                                   (32768, 32, 8192, bf16)):
+            args = (jax.ShapeDtypeStruct((rows, k), bf16), jax.ShapeDtypeStruct((rows, n), bf16))
+            gradient = functools.partial(gemm.gemm_t, group_sizes=None, out_dtype=stored)
+            with generation.routes() as routes:
+                lowered = jax.jit(gradient).trace(*args).lower()
+            assert [r.kernel for r in routes if r.choice == "grouped_matmul"] == ["xla"], routes
+            assert not list(kernel_calls(lowered, unrun=True))
+            if stored == f32:
+                selected = lowered.compile().memory_analysis()
+                with generation.chosen(grouped_matmul="mosaic"):
+                    padded = jax.jit(gradient).trace(*args).lower().compile().memory_analysis()
+                assert selected.temp_size_in_bytes < padded.temp_size_in_bytes
+
+        # Reversing the orientation can leave the template unsplit. The unpadded
+        # dot's split reduction then holds more memory than the padded launch.
+        # A vector reduction can also materialize all its products in fp32.
+        for rows, depth, width, stored in ((12288, 16, 8192, bf16), (12288, 16, 8192, f32),
+                                           (2048, 1, 4096, bf16)):
+            inputs = tuple(jax.ShapeDtypeStruct((rows, n), bf16) for n in (depth, width))
+            gradient = functools.partial(gemm.gemm_t, group_sizes=None, out_dtype=stored)
+            with generation.chosen(grouped_matmul="mosaic"):
+                padded = jax.jit(gradient).trace(*inputs).lower().compile().memory_analysis()
+            selected = jax.jit(gradient).trace(*inputs).lower().compile().memory_analysis()
+            assert selected.output_size_in_bytes == padded.output_size_in_bytes
+            assert selected.temp_size_in_bytes <= padded.temp_size_in_bytes
 
         # A valid sided epilogue hook at the measured (8192, 4) FP32 shape stays on Mosaic through public
         # `gemm.gemm_t` without tripping side-free receipt tracing.

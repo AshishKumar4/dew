@@ -1000,13 +1000,39 @@ def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain
     for generation_name in ("sm90", "sm80"):
         with generation.assumed(generation_name):
             assert gemm_route._keeps_launch(cotangents[1], second, sizes, gemm._added, (prior,),
-                                            (jnp.bfloat16,), (jnp.bfloat16,), options), generation_name
+                                            (jnp.bfloat16,), (jnp.bfloat16,), options,
+                                            consumer=gemm_route.Consumer.PRIOR_ADD), generation_name
         # Interpreted on the host's CPU, whatever GPU it has (row 7130).
         with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
               jax.default_device(jax.devices("cpu")[0])):
             [d_tokens] = jax.vjp(paired, tokens)[1](cotangents)
         np.testing.assert_array_equal(np.asarray(d_tokens), np.asarray(wide.astype(jnp.bfloat16)),
                                       err_msg=generation_name)
+
+    # A scatter makes both products gather the upstream rows. One wide
+    # partial must survive across launches, but the second can add it directly
+    # even where the hooked walk uses a different tile.
+    shape = jax.ShapeDtypeStruct
+    rows = shape((65536, 2048), jnp.bfloat16)
+    bank = shape((256, 2048, 512), jnp.bfloat16)
+    dy = shape((65536, 512), jnp.bfloat16)
+
+    def pull(x, gate, up, counts, order, dg, du):
+        def project(x):
+            return gemm.gemm(x, gate, counts, scatter=order, paired=up, out_dtype=x.dtype,
+                             out_dtypes=(x.dtype, x.dtype))
+
+        return jax.vjp(project, x)[1]((dg, du))[0]
+
+    with (generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"),
+          jax.default_matmul_precision("tensorfloat32"), tuning.seen() as launches):
+        result = jax.eval_shape(pull, rows, bank, bank, shape((256,), jnp.int32),
+                                shape((65536,), jnp.int32), dy, dy)
+    stores = [jnp.dtype(call.arguments.arguments["out_dtype"]) for call in launches
+              if isinstance(call.op, grouped_matmul.MosaicGmm)
+              and call.op._generated_extents(call.arguments)[-1] == rows.shape[1]]
+    assert result.dtype == rows.dtype
+    assert stores.count(jnp.dtype(jnp.float32)) == stores.count(rows.dtype) == 1
 
 
 def test_a_gated_products_cotangent_is_stored_as_its_vjp_reads_it():

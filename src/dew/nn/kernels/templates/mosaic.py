@@ -80,13 +80,14 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
            scratch: tuple = (), cluster: int = 1, cost: pl.CostEstimate | Stated | None = None,
            model_flops: int | None = None, prefetched: Callable | None = None, roles: bool = False,
            model: resources.RegisterModel | None = None, emulated: exponentials.Emulation | None = None,
-           settled: tuple[int, ...] = ()) -> Callable:
+           settled: tuple[int, ...] = (), aliases: tuple[tuple[int, int], ...] = ()) -> Callable:
     """Build and check a per-shard Mosaic GPU launch. Warpgroup programs name their thread
     axis even at size one. A single consumer using the lane-level pipeline has no such axis
     (`warpgroups=None`). Only native launches need the compiler's cost and register model. `emulated` splits
     its body's exponentials over the special-function units and lanes (`exponentials.Emulation`).
     `settled`, the places among its call's operands of those it reads ahead of its wait
-    (`compiling.settled_declared`)."""
+    (`compiling.settled_declared`). Each `aliases` pair names an operand and output
+    sharing storage as in `launches.kernel`."""
     from dew.nn.kernels.templates import launch_names
 
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
@@ -99,7 +100,8 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
                             interpret=bodies.interpreted(interpret), kernel_name=took,
-                            cost_estimate=emission.built_with(cost), **axes)
+                            cost_estimate=emission.built_with(cost), input_output_aliases=dict(aliases),
+                            **axes)
     built = built if emulated is None else exponentials.split_launch(built, *emulated)
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,

@@ -339,7 +339,7 @@ class _PairBiased(FieldHook):
         return pair if self.then is None else self.then(*pair)
 
 
-def _paired_form(*, dense: bool, unclamped_swiglu: bool, biased: bool) -> str:
+def _paired_form(rows, down, *, dense: bool, unclamped_swiglu: bool, biased: bool) -> str:
     """The paired product's epilogue form under the call's remat policy: 'plain' where an ordinary SwiGLU
     owns its gate/up pull, the pair rounded alone and its gated product formed after it; 'retained' where
     an explicit save keeps the gated product, the gate and up the pair's residuals (`_RetainedPair`), the
@@ -349,8 +349,22 @@ def _paired_form(*, dense: bool, unclamped_swiglu: bool, biased: bool) -> str:
     so its reverse would form the pair again; rounded, the down product's prologue differentiates the gated
     product at the kept gate and up."""
     if dense and unclamped_swiglu and RECOMPUTED.value == () and not RETAINED.value:
-        # Ordinary SwiGLU owns its gate/up pull; keep its projection labels available to outer remat.
-        return 'plain'
+        if down is None or "tcgen05" not in gpu_target().architecture.issuers:
+            return 'plain'
+        # The immediate pair pull reads gate, up and dY and writes dGate and dUp.
+        # Its sibling dW consumes the hidden activation. XLA schedules dW first
+        # when it frees more than its result costs, otherwise the activation
+        # overlaps that pull as well. Apart, the down gradients are both formed
+        # before SwiGLU's pull reads dHidden. Compare the two peaks in elements
+        # of the common product dtype, excluding the input held by both.
+        hidden, width = down.shape
+        activation = rows.shape[0] * hidden
+        output = rows.shape[0] * width
+        kept = activation if activation <= hidden * width else 0
+        rounded_peak = 4 * activation + output + kept
+        apart_peak = max(4 * activation + output, 5 * activation)
+        if rounded_peak > apart_peak:
+            return 'plain'
     # Even a decoder with no local remat installs an empty recompute list. Only an explicit save
     # distinguishes its hidden operand from a caller's checkpoint retaining just gate and up.
     if dense and not biased and kept_gated_product(explicit=True) is not None and not _recomputes_gate_up():
@@ -470,7 +484,7 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
     hidden = jax.ShapeDtypeStruct((sorted_rows, gate_3d.shape[-1]), dtype)
     first = jax.ShapeDtypeStruct((), jnp.int32) if layered else None
 
-    form = _paired_form(dense=dense, unclamped_swiglu=unclamped_swiglu,
+    form = _paired_form(rows, down, dense=dense, unclamped_swiglu=unclamped_swiglu,
                         biased=any(bias is not None and bias.fn is not None for bias in biases[:2]))
     launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
     epilogue = None if launch is None else launch.fn
@@ -527,7 +541,22 @@ _BIAS_ADDED = Requirement[GatedCase](
     "adds it past the product)", row=INHERENT, kind='handoff')
 """Both fused forms add each projection's bias in an epilogue (`_bias_epilogues`)."""
 
+
+def separate_activation(activation: activations.GatedActivation) -> bool:
+    """Keep the activation between projections when the caller requests
+    separate products or names its activation kernel."""
+    return forced(Choice.GATED_MLP) == "apart" or (
+        activation == "swiglu" and forced(Choice.SWIGLU) is not None)
+
+
+_ACTIVATION = Requirement[GatedCase](
+    'activation', lambda case: case.gated is None or not separate_activation(case.gated[0]),
+    "a named SwiGLU implementation requires a separate activation, incompatible with a fused gated MLP",
+    row=INHERENT)
+
+
 FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
+    _ACTIVATION,
     *projection_requirements(lambda case: case.projections, "the fused MLP"),
     Requirement('uniform', lambda case: case.uniform,
                 "the projections differ in dtype, precision or promotion", row=INHERENT, kind='handoff'),
@@ -550,6 +579,7 @@ FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS)
 """The three products on the template's hooks (`fused_products`)."""
 
 WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
+    _ACTIVATION,
     *projection_requirements(lambda case: case.projections, "the wide fused MLP"),
     Requirement('dense', lambda case: not case.grouped,
                 "the wide split-epilogue product takes dense projections alone", row=INHERENT,
@@ -605,8 +635,8 @@ def _price_operands(case: GatedCase) -> tuple | None:
     each a requirement both fused forms state."""
     from dew.algebra.cost import pricing_key
 
-    if (case.kernels is None or case.hook is None or case.gated is None or not case.uniform
-            or not case.paired):
+    if (case.kernels is None or case.hook is None or case.gated is None or not _ACTIVATION.holds(case)
+            or not case.uniform or not case.paired):
         return None
     (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
     # A grouped launch multiplies the rows it gathers from its tokens (each token once a routed expert),
@@ -620,7 +650,8 @@ def _price_operands(case: GatedCase) -> tuple | None:
     # The epilogue form the call declares under its remat policy and the gate's and up's biases (abstract:
     # their functions and their sides' types), priced as its launch runs them (`_paired_launch`).
     biases = case.biases[:2]
-    executed = _paired_form(dense=not case.grouped, unclamped_swiglu=case.unclamped_swiglu,
+    executed = _paired_form(case.rows, case.kernels[1], dense=not case.grouped,
+                            unclamped_swiglu=case.unclamped_swiglu,
                             biased=any(bias is not None and bias.fn is not None for bias in biases))
     return (case.gated, executed, biases, rows, depth, hidden, groups, gathered, case.prologue, case.dtype,
             precision, pricing_key(gpu_target()))
@@ -892,7 +923,7 @@ def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
 
 
 def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, *,
-              limit: float | None = None, names: tuple[str, str, str] | None = None) -> jax.Array | None:
+              limit: float | None = None, names: tuple[str, str, str] | None = None, squares: bool = False):
     """Select and run the gated MLP once. None leaves the projections to their own calls; a fused route
     uses the kernels, dtype and placement already read for its admission. Empty contractions belong
     to the projections themselves; the templates don't flatten or launch them."""
@@ -923,8 +954,8 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
                                 names=names, biases=epilogues)
         else:
             out = fused_products(rows, (gate, up, down), activation, limit=limit, precision=case.precision,
-                                 names=names, biases=epilogues)
-        return out.reshape(*inputs.shape[:-1], out.shape[-1])
+                                 names=names, biases=epilogues, squares=squares)
+        return jax.tree.map(lambda a: a.reshape(*inputs.shape[:-1], a.shape[-1]), out)
 
     # Each device reads its own rows and gathers the kernels and biases, so gradients are reduce-scattered
     # back, a bias's summed over the devices where a gathered loop holds it replicated.
@@ -1078,8 +1109,8 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
 
 def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Array], activation: str, *,
                    limit: float | None = None, precision=None, names: tuple[str, str, str] | None = None,
-                   interpret_on_cpu: bool = False,
-                   biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)) -> jax.Array:
+                   interpret_on_cpu: bool = False, squares: bool = False,
+                   biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)):
     """`rows`' output through a gated MLP's kernels (gate, up, down; `[in, hidden]`, `[in, hidden]`,
     `[hidden, out]`), via a paired producer (the module's docstring). `names` are the projection outputs'
     checkpoint names. `interpret_on_cpu` is GEMM's interpreter switch. `biases`, each projection's bias as
@@ -1088,7 +1119,8 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
     dtype = rows.dtype
     hook = activations.gated_hook(activation, limit)
     down_bias = NO_HOOK if biases[2] is None else biases[2]
-    form = _paired_form(dense=True, unclamped_swiglu=activation == "swiglu" and limit is None,
+    form = _paired_form(rows, kernels[2], dense=True,
+                        unclamped_swiglu=activation == "swiglu" and limit is None,
                         biased=any(bias is not None and bias.fn is not None for bias in biases[:2]))
     launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
     retained = form == 'retained'
@@ -1096,9 +1128,9 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
                      out_dtype=dtype, out_dtypes=output_dtypes,
                      named=names[:2] if retained and names is not None else (), precision=precision,
                      interpret_on_cpu=interpret_on_cpu)
+    options = {}
     if retained:
-        out = gemm.gemm(checkpoint_name(pair[0], Residual.GATED_PRODUCT), kernels[2], epilogue=down_bias,
-                        out_dtype=dtype, precision=precision, interpret_on_cpu=interpret_on_cpu)
+        hidden = checkpoint_name(pair[0], Residual.GATED_PRODUCT)
     else:
         gate, up = pair[:2]
         if names is not None:
@@ -1110,13 +1142,19 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
             # lower; XLA's product is its arithmetic, every order of its derivative the kernel's.
             implementation = "xla" if xla_products.interpreted(interpret_on_cpu) else "auto"
             hidden = activations.gated_product(activation, implementation=implementation)(gate, up)
-            out = gemm.gemm(hidden, kernels[2], epilogue=down_bias, out_dtype=dtype, precision=precision,
-                            interpret_on_cpu=interpret_on_cpu)
         else:
-            out = gemm.gemm(gate, kernels[2], prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
-                            epilogue=down_bias, applied=pair[2], applied_name=kept_gated_product(),
-                            out_dtype=dtype, precision=precision, interpret_on_cpu=interpret_on_cpu)
-    return out if names is None else checkpoint_name(out, names[2])
+            hidden = gate
+            options.update(prologue=Hook(hook, (Side(up, ('rows', 'depth')),)),
+                           applied=pair[2], applied_name=kept_gated_product())
+    name = None if names is None else names[2]
+    if squares and down_bias.fn is None:
+        squared = projections.squared_product(hidden, kernels[2], name, precision=precision,
+                                              interpret_on_cpu=interpret_on_cpu, **options)
+        if squared is not None:
+            return squared
+    out = gemm.gemm(hidden, kernels[2], epilogue=down_bias, out_dtype=dtype, precision=precision,
+                    interpret_on_cpu=interpret_on_cpu, **options)
+    return out if name is None else checkpoint_name(out, name)
 
 
 def kept_gated_product(*, explicit: bool = False) -> Residual | None:

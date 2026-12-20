@@ -128,14 +128,27 @@ def fp8_block_scale(amax):
     return _power_of_two_ceil(jnp.maximum(amax, AMAX_FLOOR) * jnp.float32(1 / E4M3_MAX))
 
 
+def fp8_scale_input(x):
+    """Read magnitudes at storage width when each floating value has its own word."""
+    if jnp.issubdtype(x.dtype, jnp.floating) and jnp.finfo(x.dtype).bits >= 8:
+        return x
+    return x.astype(at_least_fp32(x.dtype))
+
+
 def fp8_scaled_blocks(x, block: int):
     """`x` in fp32 blocks of `block` channels and each block's power-of-two scale (`fp8_block_scale`),
     resolving any Explicit `unreduced` partial sums before computing block scales (row 18766)."""
     from dew.nn.sharding import sums_taken
 
     x = sums_taken(x)
-    blocks = x.astype(at_least_fp32(x.dtype)).reshape(*x.shape[:-1], -1, block)
-    return blocks, bitwise(lambda local: fp8_block_scale(largest_magnitude(local, -1, keepdims=True)), blocks)
+    wide = at_least_fp32(x.dtype)
+    blocks = fp8_scale_input(x).reshape(*x.shape[:-1], -1, block)
+
+    def scales(local):
+        peak = largest_magnitude(local, -1, keepdims=True)
+        return fp8_block_scale(peak.astype(wide))
+
+    return blocks.astype(wide), bitwise(scales, blocks)
 
 
 def fp8_codes(values, *, transposed: bool = False, stored: bool = False):
