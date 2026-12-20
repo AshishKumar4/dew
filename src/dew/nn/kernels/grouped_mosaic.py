@@ -1605,10 +1605,12 @@ class MosaicGmm(_Mosaic):
                 and not call.get('beside') and not call.get('chained'))
 
     def _stages_narrower(self, ba, family: mosaic.Family) -> bool:
-        # A depth-major matrix (`_matrix_transposed`), or a plain walk's in parts on a family taking them.
+        # WGMMA can stage a narrower matrix even when the epilogue stores its
+        # partial row sums. The store's block size constrains the legal widths.
         from .templates.gemm import allocations
 
-        return self._matrix_transposed(ba) or (self._plain(ba) and allocations.takes_parts(family))
+        staged = self._plain(ba) or bool(ba.arguments['hooks'].out_forms)
+        return self._matrix_transposed(ba) or (staged and allocations.takes_parts(family))
 
     def _whole(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether every store the launch at `config` makes is a whole tile from its window's first row

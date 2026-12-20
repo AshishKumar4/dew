@@ -355,7 +355,7 @@ class MosaicTgmm(_Mosaic):
         side operands' bytes an output element beside it (a momentum's fp32 tile, a column's vectors: read
         whatever hides their latency), and each tile's wait on them, staged whole a share a tile
         (`mosaic_tgmm._side_tiles`), where its family copies them as it finishes (`pricing.side_awaits`)."""
-        from .templates.gemm import mosaic_gpu, mosaic_tgmm, pricing
+        from .templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, row_tiles
         from .templates.gemm.locality import effective_hooks
 
         tail = self._planned_tail(ba, tile, target)
@@ -373,7 +373,7 @@ class MosaicTgmm(_Mosaic):
         whole = whole_steps or self.K_MAJOR
         family = self.launch_family(ba, tile, target)
         counts, starts = self._stated_walks(ba, tile, target)
-        layout = dict(unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']))
+        layout = {'unstaged': self.unstaged(ba), 'interpret': bool(ba.arguments['interpret'])}
         walk = mosaic_tgmm.tgmm_walked(
             tile, family, rows=rows, m=depth, n=width, groups=groups, per=None if whole else groups,
             dense=bool(ba.arguments.get('dense')), whole_steps=whole_steps, group_steps=counts, **layout)
@@ -382,7 +382,7 @@ class MosaicTgmm(_Mosaic):
             # windows, clipped at the padded extent where a bounded copy reads zeros.
             multiple = mosaic_tgmm.tgmm_row_multiple(tile, family, **layout)
             limit = -(-rows // multiple) * multiple
-            rows = sum(min(n * tile.block_k, limit - start) for n, start in zip(counts, starts, strict=True))
+            rows, _ = row_tiles.gradient_reads(counts, starts, tile.block_k, limit)
         part = (tile.share, pricing.tile_columns(tile, family))
         hooks = effective_hooks(ba)
         dtype = jnp.dtype(ba.arguments['out_dtype'])

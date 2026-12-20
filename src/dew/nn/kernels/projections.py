@@ -579,7 +579,7 @@ def as_mx(codes: jax.Array, scales: jax.Array, per: int = 1, *, tiled: bool = Fa
 
 
 def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_blocks, out_dtype, interpret,
-                            sources: tuple, *, epilogue: Hook | None = None):
+                            sources: tuple, *, epilogue: Hook | None = None) -> tuple[jax.Array, ...]:
     """A blockwise FP8 product of quantized rows (E4M3 codes `[rows, depth]` and their 1 x 128 scales
     `[depth / 128, rows]`) by quantized matrices (K-major codes `[groups, width, depth]` and their 128 x 128
     scales `[groups, depth / 128, width / 128]`), each group `group_blocks` whole 128-row blocks: on
@@ -589,26 +589,28 @@ def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_bloc
     operands were quantized from, place the call with its group sizes (`launched_whole`)."""
     from dew.nn.kernels.templates.gemm import quantized
 
-    finish = {} if epilogue is None else dict(
-        epilogue=epilogue, out_dtypes=(out_dtype, jnp.uint8, jnp.float32),
-        out_forms=(None, *quantized.rows_forms("blockwise_fp8")), dense=True)
+    dtypes = () if epilogue is None else (out_dtype, jnp.uint8, jnp.float32)
+    forms = None if epilogue is None else (None, *quantized.rows_forms("blockwise_fp8"))
     taken = mxfp8_takes(MxFp8.laid(rows), MxFp8.laid(blocks), group_blocks,
                         out_dtype=out_dtype, whole=launched_whole(*sources, group_blocks),
-                        interpret_on_cpu=interpret, op=BLOCKWISE_MX, **finish)
+                        interpret_on_cpu=interpret, op=BLOCKWISE_MX, epilogue=epilogue,
+                        out_dtypes=dtypes, out_forms=forms, dense=epilogue is not None)
     if taken is None:
         sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
         if epilogue is None:
-            return blockwise_fp8_product(rows, blocks, sizes, rows_scales, blocks_scales,
-                                         out_dtype=out_dtype, interpret_on_cpu=interpret)
+            return (blockwise_fp8_product(rows, blocks, sizes, rows_scales, blocks_scales,
+                                          out_dtype=out_dtype, interpret_on_cpu=interpret),)
         return blockwise_fp8_finished(rows, blocks, sizes, rows_scales, blocks_scales,
-                                      interpret_on_cpu=interpret, **finish)
+                                      epilogue=epilogue, out_dtypes=dtypes, out_forms=forms,
+                                      dense=True, interpret_on_cpu=interpret)
     lhs = as_mx(rows, rows_scales.T, tiled=True)
     matrices = as_mx(blocks, blocks_scales.swapaxes(1, 2), SCALE_DEPTH, tiled=True)
     if epilogue is None:
-        return mxfp8_product(lhs, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
-                             decoded=jnp.bfloat16, taken=taken)
+        return (mxfp8_product(lhs, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                              decoded=jnp.bfloat16, taken=taken),)
     return mxfp8_finished(lhs, matrices, group_blocks, decoded=jnp.bfloat16, taken=taken,
-                          interpret_on_cpu=interpret, **finish)
+                          epilogue=epilogue, out_dtypes=dtypes, out_forms=forms, dense=True,
+                          interpret_on_cpu=interpret)
 
 
 def _quantized_rows_product(rows, rows_scales, w, group_blocks, out_dtype, interpret) -> jax.Array:
@@ -616,8 +618,9 @@ def _quantized_rows_product(rows, rows_scales, w, group_blocks, out_dtype, inter
     128, rows]`) by `w` (grouped, `as_groups`): the one statement a projection, a chain's gate and its down
     projection read (`_blockwise_rows_product`)."""
     blocks, scales = blocks_quantized(as_groups(w), k_major=True)
-    return _blockwise_rows_product(rows, rows_scales, blocks, scales, group_blocks, out_dtype, interpret,
-                                   (rows, w))
+    (product,) = _blockwise_rows_product(rows, rows_scales, blocks, scales, group_blocks, out_dtype,
+                                         interpret, (rows, w))
+    return product
 
 
 def _projection_value(x, w, group_blocks, out_dtype, interpret):
@@ -634,8 +637,8 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
     dy, dy_scales = rows_quantized(cotangent)
     blocks, blocks_scales = blocks_quantized(as_groups(w))
     # The matrices `[groups, depth, width]`: the input gradient's, K-major over the width it contracts.
-    d_x = _blockwise_rows_product(dy, dy_scales.T, blocks, jnp.swapaxes(blocks_scales, 1, 2), group_blocks,
-                                  x.dtype, interpret, (cotangent, w))
+    (d_x,) = _blockwise_rows_product(dy, dy_scales.T, blocks, jnp.swapaxes(blocks_scales, 1, 2),
+                                     group_blocks, x.dtype, interpret, (cotangent, w))
     rows_t, rows_t_scales = rows_quantized(x.T)
     dy_t, dy_t_scales = rows_quantized(cotangent.T)
     # One group is every row (its rows 128 times its blocks, `blockwise_fp8_projection`): a dense call's.

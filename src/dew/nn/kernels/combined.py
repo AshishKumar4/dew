@@ -188,17 +188,24 @@ def through(launch: Callable) -> Callable:
     return combined
 
 
-def read(cotangent, scatter, *, epilogue, first) -> tuple:
-    """A scattered product's cotangent (`gemm`'s `scatter`) and the table its gradients' launches read it
+def read(cotangent, saved, scatter, *, epilogue, first, named) -> tuple:
+    """A scattered product's cotangent, named outputs and the table its gradients' launches read it
     through: read where its rows landed (row 1376), or gathered here for an epilogue's derivative, which
     reads it row by row, or a stack's layer's input gradient, whose launch reads no slots, no table then; a
     combined product's tokens' cotangent read through each slot's token (`Combined.rows`), of a call of no
     epilogue and no stacked layer, whose reverse weighs the slots' rows (`pulled`, `scaled_operand`)."""
-    if isinstance(scatter, Combined):
-        return cotangent, scatter.rows
-    if scatter is None or (epilogue is None and first is None):
-        return cotangent, scatter
     from dew.nn.kernels.templates.gemm import hooks, quantized
 
-    return quantized.on_rows(cotangent, hooks.stated_forms(epilogue),
-                             lambda d: rows_permuted(d, scatter)), None
+    if isinstance(scatter, Combined):
+        return cotangent, saved, scatter.rows
+    if scatter is None:
+        return cotangent, saved, None
+    forms = hooks.stated_forms(epilogue)
+
+    def gather(value):
+        return rows_permuted(value, scatter)
+
+    saved = quantized.on_rows(saved, forms, gather, indices=named)
+    if epilogue is None and first is None:
+        return cotangent, saved, scatter
+    return quantized.on_rows(cotangent, forms, gather), saved, None

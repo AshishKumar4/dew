@@ -707,7 +707,7 @@ def _walk(tiles: Tiles, family, shape: tuple, rows: int | None, table, lhs, join
     host's as it traces, `row_tiles.census`, whatever its table), its statement's work (rows 17902, 17903),
     less the bytes of its operands that census reads none of: of its rows `lhs` and `joined` (a call
     gathering them at `gather`, none: its table's rows the gather's slots, not its rows'), those past every
-    routed tile's window (`Census.unread_rows`: a pair's last tile reads its whole window, past its routed
+    routed tile's window (a pair's last tile reads its whole window, past its routed
     rows), and of its banks (`rhs`, a `paired` one, its `formed` parts and the matrices `beside` it, each a
     matrix a group), those of no routed group (row 17904)."""
     m, n, k, g, census = shape
@@ -719,7 +719,8 @@ def _walk(tiles: Tiles, family, shape: tuple, rows: int | None, table, lhs, join
         (joined, census.reached),)))
     banks = tuple(each for each in (rhs, paired, *(formed or ()), *beside) if each is not None)
     return dataclasses.replace(walk, unread=sum(
-        census.unread_rows(each.shape[0], reached) * unit_cost.stored(each) for each, reached in read) + sum(
+        row_tiles.unread_fraction(each.shape[0], reached) * unit_cost.stored(each)
+        for each, reached in read) + sum(
         census.unread_matrices(bank.shape[0]) * unit_cost.stored(bank) for bank in banks))
 
 
@@ -2013,8 +2014,10 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
     # tile over a 200-deep dense forward; a B200's 64 x 64 tcgen05 tile over a frontier step's reverse, 144
     # deep: "a multiple of its tiling 32"), so each is padded; a matrix's block narrower than a step stages
     # its columns narrower still.
+    # The TMA descriptor addresses each CTA's matrix stream (`allocations.gmm`).
+    # The two-CTA product joins the two blocks only after the copies.
     columns = tile_columns(tiles, family)
-    block = (columns, tiles.block_k) if transpose_rhs else (tiles.block_k, columns)
+    block = (tiles.block_n, tiles.block_k) if transpose_rhs else (tiles.block_k, tiles.block_n)
     stated = ring_family.staged_swizzle(block, dtype, tiles.sharing)
     swizzle = family.right_swizzle(dtype, block[-1]) if stated is None else stated
     staged = swizzling.swizzle_columns(dtype, swizzle)

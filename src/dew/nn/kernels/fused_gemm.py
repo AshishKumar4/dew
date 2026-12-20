@@ -62,7 +62,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
-from dew.nn.kernels.templates import emission
+from dew.nn.kernels.templates import emission, swizzling
 from dew.nn.kernels.templates.gemm import (
     gather_rows,
     locality,
@@ -335,6 +335,13 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     written = region.rows * region.width * jnp.dtype(region.result).itemsize
     xla = algebra_cost.fused(target)
 
+    def materialized(work: cost.Work) -> float:
+        # A pass reading a materialized array depends on at least one device
+        # load. Its bandwidth alone can quote less than the latency of one copy
+        # on a short grid. The fixed launch in XLA's price already covers it
+        # where longer, so use the same lower bound for each arm.
+        return max(xla(work), 0.0 if target.copy_latency is None else target.copy_latency[0])
+
     def counted(body: jax_core.Jaxpr | None, forms: Mapping | None = None) -> cost.Work:
         # A program's work counted as a kernel's body is (`emission.emitted`): each operation of the CUDA
         # cores, of the special-function units (in `forms` where given, else one MUFU an element) and each
@@ -368,22 +375,25 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
         # A block-summed output. XLA reduces the stored fp32 partials after the launch.
         # On the unfused arm the consumer writes the final vector directly.
         final = region.rows * jnp.dtype(jnp.float32).itemsize
-        work = cost.Work(device_bytes=region.finished_bytes + final, kernels=1.0,
-                         operations=region.finished_bytes / jnp.dtype(jnp.float32).itemsize)
-        fused_seconds += xla(work)
-        fused_work += work
+        if region.finished_bytes > final:
+            # One block a row is already the result. Removing its singleton
+            # axis is a view and requires no launch or additional memory pass.
+            work = cost.Work(device_bytes=region.finished_bytes + final, kernels=1.0,
+                             operations=region.finished_bytes / jnp.dtype(jnp.float32).itemsize)
+            fused_seconds += materialized(work)
+            fused_work += work
         output_bytes += final - region.finished_bytes
     for apart in (region.permuted_bytes, *region.extra_passes):
         if apart:
             passed = cost.Work(device_bytes=apart, kernels=1.0)
-            fused_seconds += xla(passed)
+            fused_seconds += materialized(passed)
             fused_work = fused_work + passed
     unfused_seconds = forming + max(cost.seconds(launch_unfused, target), walked_unfused or 0.0)
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
     if region.consumers is not None:
         chain = counted(region.separate if region.separate is not None else region.consumers) + cost.Work(
             device_bytes=written + region.captured_bytes + output_bytes, kernels=1.0)
-        unfused_seconds += xla(chain)
+        unfused_seconds += materialized(chain)
         unfused_work += chain
     no_more = fused_work.unpriced_operations <= unfused_work.unpriced_operations
     return fused_seconds, unfused_seconds, fused_seconds < unfused_seconds and no_more
@@ -691,9 +701,10 @@ class LastStage:
         raise NotImplementedError
 
 
-SUMMED = quantized.Form(64, transposed=True, summed=True)
-"""A summing consumer's summed value as its launch stores it (`Summing`): each 64-column block's fp32 row
-sums, `[columns // 64, rows]`, which tcgen05's 64-column read-out and a warpgroup tile's chunks hold whole."""
+SUMMED = quantized.Form(swizzling.swizzle_columns(jnp.float32, swizzling.SWIZZLE_BYTES),
+                        transposed=True, summed=True)
+"""A summing consumer's row sums (`Summing`), one per fp32 swizzle. Both a
+narrow WGMMA tile and each tcgen05 read-out hold complete blocks."""
 
 
 @dataclasses.dataclass(frozen=True)

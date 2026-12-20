@@ -33,6 +33,7 @@ from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, grouped_launch, tuning
 from dew.nn.kernels.templates import axes, mosaic, outputs, rings, tail as tail_of
 from dew.nn.kernels.templates.gemm import row_tiles, rows_padded, sides_padded, step_scales as scales_of
@@ -179,6 +180,12 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     walk = tgmm_walked(tiles, family, rows=k, m=m, n=n, groups=g, group_steps=steps,
                        per=None if k_major or whole_steps else g // runs, dense=dense,
                        whole_steps=whole_steps, unstaged=unstaged, interpret=bool(interpret))
+    if steps:
+        limit = axes.whole(k, multiple)
+        _, reached = row_tiles.gradient_reads(steps, schedule[4], block_k, limit)
+        direct = [v for v, table in zip((lhs, rhs), tables, strict=True) if table is None]
+        unread = row_tiles.unread_fraction(limit, reached) * unit_cost.stored(*direct, *beside)
+        walk = dataclasses.replace(walk, unread=unread)
     prologue_operands = sides_padded(prologue_operands, prologue_axes, multiple)
     prologue, prologue_operands = _sector_read(family, prologue, prologue_operands, prologue_axes, 'rows')
     bounded = family.bounded_loads and not interpret and tables[0] is None

@@ -1626,7 +1626,7 @@ def _summing(equation: jcore.JaxprEqn, made: set[jcore.Var], shape: tuple[int, .
              rows: tuple[int, ...] | None) -> bool:
     """Whether `equation` sums a matrix product's epilogue value of its shape over its columns
     (`jnp.sum(f(x @ W), axis=-1)`): a region's last stage, the template's summing epilogue
-    (`fused_gemm.Summing`: each 64 columns' row sums stored, `fused_gemm.SUMMED`, and summed after the
+    (`fused_gemm.Summing`: each block's row sums stored, `fused_gemm.SUMMED`, and summed after the
     launch), its sum the region's output and no value of the product's width written for it. A floating
     sum alone: the partials are fp32, which an integer sum past 2^24 does not hold."""
     return (rows is None and len(shape) == 2 and equation.primitive is jax.lax.reduce_sum_p

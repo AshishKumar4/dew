@@ -788,6 +788,16 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
     assert many_flops == few_flops, estimates
     assert 0 <= many_bytes - few_bytes < depth * width * 2, estimates
 
+    def gradient(x, dy):
+        return gemm.gemm_t(x, dy, np.asarray([256, 0, 512], np.int32), out_dtype=bf16)
+
+    # Extra capacity changes neither the walk nor the memory touched by dW.
+    def cost(rows):
+        operands = tuple(jax.ShapeDtypeStruct((rows, n), bf16) for n in (depth, width))
+        return _stated_work(gradient, operands, generation_name)
+
+    assert cost(768) == cost(1024)
+
 
 def _stated_work(fn, shapes: tuple, generation_name: str, pin: tiling.Tiles | None = None) -> tuple:
     """The flops and device bytes `fn`'s launches state on `generation_name`'s GPU as their emission counts

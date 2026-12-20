@@ -88,7 +88,6 @@ from dew.nn.kernels.templates.gemm import (
     quantized,
     routed_rows,
     rows_gathered_wide,
-    rows_permuted,
     scattered,
     sides as hook_sides,
 )
@@ -389,12 +388,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
      applied, own_beside, gathered) = operands
     # The matrices as the launches read them, each kernel gradient given back in its matrix's own shape.
     rhs, paired, beside = _matrices_grouped(own_rhs, own_paired, own_beside)
-    # Gathered rows are read where they lie (row 1376), their cotangent summed back into the tokens.
-    cotangent, read = combined.read(cotangent, scatter, epilogue=epilogue, first=first)
-    # The forward's named outputs (`named`), stored where their rows landed, read in the product's row order.
-    if isinstance(scatter, jax.Array):
-        saved = quantized.on_rows(saved, stated_forms(epilogue), lambda v: rows_permuted(v, scatter),
-                                  indices=call.named)
+    cotangent, saved, read = combined.read(cotangent, saved, scatter, epilogue=epilogue, first=first,
+                                          named=call.named)
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
     # matrix's kernel gradient, or an operand no reverse pass reaches, is never formed.
     hooked = () if hook is None or operand == 0 else (operand,) if isinstance(operand, int) else operand

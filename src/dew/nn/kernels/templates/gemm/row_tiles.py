@@ -226,15 +226,22 @@ class Census(NamedTuple):
         """The row tiles its launch stores and finishes: its products' and its unrouted rows'."""
         return self.tiles + self.unrouted
 
-    def unread_rows(self, rows: int, reached: int) -> float:
-        """The share of a rows operand of `rows` rows its walk reads none of: those past the rows its loads
-        reach (`reached` or `rows_reached`), wherever the operand is laid past its table's rows."""
-        return max(0.0, 1.0 - min(reached, rows) / rows) if rows else 0.0
-
     def unread_matrices(self, held: int) -> float:
         """The share of a bank of `held` matrices (its matrix, a paired one's, each a matrix a group) its walk
         reads none of: those of no routed group."""
-        return max(0.0, 1.0 - self.matrices / held) if held else 0.0
+        return unread_fraction(held, self.matrices)
+
+
+def unread_fraction(held: int, reached: int) -> float:
+    """Fraction of an operand outside every window its launch reads."""
+    return max(held - reached, 0) / held if held else 0.0
+
+
+def gradient_reads(steps, starts, block_k: int, limit: int) -> tuple[int, int]:
+    """Rows a stated gradient reads, including overlapping boundary windows, and
+    rows reached at least once. Bounded loads beyond the padded limit read zeros."""
+    ends = np.minimum(np.asarray(starts, np.int64) + np.asarray(steps) * block_k, limit)
+    return int((ends - starts).sum()), int(ends.max(initial=0))
 
 
 def census(sizes, rows: int, tile: int, unit: int, matrices: int, share: int, first=None, *, table=None,

@@ -742,7 +742,7 @@ def test_a_launch_quantizing_its_epilogue_stores_the_quantizes_bytes():
 def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
     """A region ending in a sum over the product's columns of its epilogue's value (`jnp.sum(..., axis=-1)`,
     a hyper-connection write's or a norm's row reduction): its epilogue fused, the summed value stored as
-    each 64-column block's fp32 row sums (`fused_gemm.Summing`, `quantized.Form.summed`), their sum after the
+    each block's fp32 row sums (`fused_gemm.Summing`, `quantized.Form.summed`), their sum after the
     launch the row's, on par with the region unfused (check 1) against float64, its gradients too (each
     row's cotangent pulled back through the blocks' store); priced below it, the `[rows, width]` value never
     stored; a grouped product's refused, its partials a dense launch's alone to store transposed; an integer
