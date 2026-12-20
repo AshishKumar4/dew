@@ -999,7 +999,11 @@ def test_a_memorys_timing_is_recorded_and_stated_where_a_saved_rule_states_none(
     (`tasks.record_needs_memory_timing`) and stated (`tasks.with_record_memory_timing`), a rule stating its
     own, one of no lanes and a messaged loop's `CrossPass` left as they are (row 17554: a writer's
     checkpoint's record states none, which reads as the reader's)."""
-    from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+    from dew.inference.tasks import (
+        record_needs_memory_timing,
+        stated_memory_timing,
+        with_record_memory_timing,
+    )
 
     for refused in ({"memory_timing": "writer"}, {"memory_lanes": 2, "memory_timing": "later"}):
         with pytest.raises(ValueError):
@@ -1030,18 +1034,25 @@ def test_a_memorys_timing_is_recorded_and_stated_where_a_saved_rule_states_none(
     assert isinstance(read, ResidualReads) and read.memory_timing == "reader"
     bare = entry(saved, "rule", "fields")
     assert isinstance(bare, dict)
-    nested: JSON = {"model": {"fields": {"loop": saved, "rules": [bare]}}}
+    explicit = to_record(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), memory_lanes=2)), Loop)
+    untouched: JSON = {"untouched": [{"a": 1}]}
+    nested: JSON = {"model": {"fields": {"loop": saved, "rules": [bare, explicit], "other": untouched}}}
     assert record_needs_memory_timing(nested)
+    assert stated_memory_timing(nested) == "reader"
+    assert stated_memory_timing(saved) is None
     stated = with_record_memory_timing(nested, "writer")
     assert not record_needs_memory_timing(stated)
+    assert stated_memory_timing(stated) == "writer"
     assert from_record(Loop, entry(stated, "model", "fields", "loop")) == loop
     assert entry(stated, "model", "fields", "rules", 0) == {**bare, "memory_timing": "writer"}
-    kept = [to_record(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), memory_lanes=2)), Loop),
+    assert entry(stated, "model", "fields", "rules", 1) is explicit
+    assert entry(stated, "model", "fields", "other") is untouched
+    kept = [explicit,
             untimed(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3)))),
             to_record(Loop(3, step_norm=False, messages=CrossPass(block_size=1, memory_lanes=2)), Loop)]
     for held in kept:
         assert not record_needs_memory_timing(held)
-        assert with_record_memory_timing(held, "writer") == held
+        assert with_record_memory_timing(held, "writer") is held
 
 
 WALK_SEEDS = 8

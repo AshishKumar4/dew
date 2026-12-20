@@ -39,7 +39,16 @@ from ..nested import nested
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
-from ..sharding import placed_for_map, placed_zeros, resharded_as, rows_on_mesh, typed_mesh, whole_along
+from ..sharding import (
+    placed_for_map,
+    placed_zeros,
+    resharded_as,
+    rows_on_mesh,
+    spec_partitions,
+    typed_mesh,
+    whole_along,
+    with_partitions,
+)
 
 if TYPE_CHECKING:
     from .decoder_stack import Loop
@@ -890,12 +899,12 @@ def _slots_as(rows: jax.Array, like: jax.Array) -> jax.Array:
     held, own = explicit_placement(jax.typeof(like)), explicit_placement(jax.typeof(rows))
     if held is None or own is None:
         return rows
-    split = (*held.spec.partitions, None, None)[1]
+    split = spec_partitions(held.spec, 2)[1]
     if split is None:
         return rows
-    entries = (*own.spec.partitions, *(None,) * rows.ndim)[:rows.ndim]
+    entries = spec_partitions(own.spec, rows.ndim)
     return jax.sharding.reshard(
-        rows, NamedSharding(own.mesh, own.spec.update(partitions=(entries[0], split, *entries[2:]))))
+        rows, NamedSharding(own.mesh, with_partitions(own.spec, (entries[0], split, *entries[2:]))))
 
 
 def _placed_groups(grouped: jax.Array, like: jax.Array) -> jax.Array:
@@ -905,12 +914,12 @@ def _placed_groups(grouped: jax.Array, like: jax.Array) -> jax.Array:
     target, held = explicit_placement(jax.typeof(like)), explicit_placement(jax.typeof(grouped))
     if target is None or held is None:
         return grouped
-    lead = (*target.spec.partitions, None)[0]
-    own = (*held.spec.partitions, *(None,) * grouped.ndim)[:grouped.ndim]
+    lead = spec_partitions(target.spec, 1)[0]
+    own = spec_partitions(held.spec, grouped.ndim)
     if mesh_axes(own[0]) == mesh_axes(lead):
         return grouped
     return jax.sharding.reshard(
-        grouped, NamedSharding(target.mesh, held.spec.update(partitions=(lead, *own[1:]))))
+        grouped, NamedSharding(target.mesh, with_partitions(held.spec, (lead, *own[1:]))))
 
 
 def _numbers_blocks(node) -> bool:

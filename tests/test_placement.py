@@ -317,3 +317,303 @@ def test_a_function_traced_under_a_layouts_empty_rule_table_traces_again_under_n
         assert int(counted(0)) == 0
     with bound_rules(None):
         assert int(counted(0)) == len(DEFAULT_RULES)
+
+
+def _check_sharding_transform_specs(mesh, P, uk_max) -> None:
+    """Verify sharding-transform helpers across Training, Distributed, Checkpoints, Inference, and NN
+    accept Explicit `PartitionSpec`s carrying `reduced`/`unreduced` metadata and preserve it."""
+    from dew.checkpoints._legacy import row_free
+    from dew.checkpoints._state_trees import _planes_sharding
+    from dew.decision.walking import _placing
+    from dew.inference.banks import bank_sharding, row_sharding
+    from dew.nn.backbones.layer_names import StoredRow
+    from dew.nn.projections import _leading_whole
+    from dew.training.diloco import on_groups, shared_by_groups
+    from dew.training.memory import splits_parameter
+    from dew.training.narrow import GATHERED_COPY, handed_in
+    from dew.training.stages import _piece_sharding, _sharded
+
+    def spec_of(sharding):
+        assert isinstance(sharding, NamedSharding), type(sharding)
+        return sharding.spec
+
+    reduced_spec = P("fsdp", None, reduced={"data"})
+    unreduced_spec = P("fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+    s_red = NamedSharding(mesh, reduced_spec)
+    s_unred = NamedSharding(mesh, unreduced_spec)
+
+    leaf_red = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=s_red)
+    assert splits_parameter(leaf_red) is True
+    assert handed_in({GATHERED_COPY: {"k": s_red}}) is not None
+    stored_row = StoredRow(jax.ShapeDtypeStruct((2, 4, 8), jnp.float32, sharding=NamedSharding(
+        mesh, P(None, "fsdp", None, reduced={"data"}))), (0,))
+    assert spec_of(stored_row.sharding) == reduced_spec
+    assert spec_of(row_free(s_unred, axis=0)) == P(None, None, unreduced={"data"}, unreduced_kind=uk_max)
+    assert spec_of(_planes_sharding(s_unred)) == P(
+        None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+    _, put_offsets = _placing(s_red)
+    assert spec_of(put_offsets(jax.ShapeDtypeStruct((2, 4, 8), jnp.float32)).sharding) == P(
+        None, "fsdp", None, reduced={"data"})
+    banked = bank_sharding(s_unred, memory_kind=None)
+    assert banked.spec == P(None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+    assert row_sharding(banked).spec == unreduced_spec
+    assert spec_of(_leading_whole(s_unred, 2)) == P(
+        None, None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+    assert _piece_sharding(s_unred, mesh, 2).spec == P(
+        None, None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+    assert _sharded(s_red, mesh, ("fsdp",)).spec == P("fsdp", reduced={"data"})
+    sub_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("fsdp",),
+                                 axis_types=(jax.sharding.AxisType.Explicit,))
+    assert _sharded(s_unred, sub_mesh, ("fsdp",)).spec == P("fsdp")
+
+    # Layout.check and Layout.validate handle reduced specs without crashing.
+    from flax import linen as nn
+
+    layout = Layout(min_shard=1)
+    boxed_w = nn.Partitioned(jax.ShapeDtypeStruct((4, 8), jnp.float32), ("embed", None))
+    layout.check({"params": {"w": boxed_w}}, {"params": {"w": s_red}}, mesh)
+    report = layout.validate(mesh, {"variables": {"params": {"w": leaf_red}}})
+    assert "variables/params/w" in report.leaves
+
+    # DiLoCo shared_by_groups and on_groups preserve unrelated reduced metadata.
+    ax = jax.sharding.AxisType.Explicit
+    diloco_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("diloco", "data"),
+                                    axis_types=(ax, ax))
+    d_sharding = NamedSharding(diloco_mesh, P(None, None, reduced={"data"}))
+    assert shared_by_groups(d_sharding, jax.ShapeDtypeStruct((4, 8), jnp.float32)).spec == P(
+        "diloco", None, reduced={"data"})
+    assert on_groups(d_sharding).spec == P("diloco", None, None, reduced={"data"})
+
+    # Live resident BF16 window encoding preserves reduced metadata and materializes unequal unreduced terms.
+    from dew.nn.kernels.formats import Bf16Window
+    from dew.quantization import QUANTIZATION, _resident_window, bf16_windows
+
+    w_sharding = NamedSharding(mesh, P(None, "fsdp", reduced={"data"}))
+    kernel = jax.device_put(jnp.ones((128, 4), jnp.bfloat16), w_sharding)
+    windowed = _resident_window(kernel, w_sharding, "w", agree=False)
+    assert isinstance(windowed.words, jax.Array) and isinstance(windowed.words.sharding, NamedSharding)
+    assert windowed.words.sharding.spec == P("fsdp", None, reduced={"data"})
+    part0 = jnp.broadcast_to(jnp.asarray([1.0, 1.25, 1.5, 1.75], jnp.bfloat16), (128, 4))
+    part1 = jnp.broadcast_to(jnp.asarray([2.0, 2.5, 3.0, 3.5], jnp.bfloat16), (128, 4))
+    kernel_unred = jax.shard_map(
+        lambda x: x[0],
+        mesh=mesh,
+        in_specs=P("data", None, "fsdp"),
+        out_specs=P(None, "fsdp", unreduced={"data"}),
+        check_vma=False,
+    )(jax.device_put(jnp.stack([part0, part1], axis=0), NamedSharding(mesh, P("data", None, "fsdp"))))
+    assert isinstance(kernel_unred.sharding, NamedSharding)
+    res_unred = _resident_window(kernel_unred, kernel_unred.sharding, "w", agree=False)
+    assert isinstance(res_unred.words, jax.Array) and isinstance(res_unred.words.sharding, NamedSharding)
+    assert isinstance(res_unred.meta, jax.Array) and isinstance(res_unred.meta.sharding, NamedSharding)
+    assert res_unred.words.sharding.spec == P("fsdp", None)
+    assert res_unred.meta.sharding.spec == P("fsdp", None)
+    np.testing.assert_array_equal(np.asarray(res_unred.decoded()), np.asarray(part0 + part1))
+    pub_vars = bf16_windows({"params": {"w": {"kernel": kernel_unred}}}, sites=("w",))
+    pub_win = pub_vars[QUANTIZATION]["w"]["kernel"]
+    assert isinstance(pub_win, Bf16Window)
+    np.testing.assert_array_equal(np.asarray(pub_win.decoded()), np.asarray(part0 + part1))
+
+
+def _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax) -> None:
+    """Verify unreduced Explicit logits/FP8 inputs materialize logical sums before nonlinear ops and
+    preserve compiled Blackwell (sm100) packed u32 word barriers for reduced and unreduced inputs."""
+    from test_compile_ahead import gpus
+
+    from dew.nn.fake_quant import fp8_codes
+    from dew.sampling.decoding import _vocabulary_axes, nucleus_kept, top_k_kept, top_k_top_p_kept
+    from dew.telemetry import hlo
+    from dew.telemetry.instrumentation import _element
+
+    with jax.set_mesh(mesh):
+        # Live multi-device Explicit sampling over vocabulary split + reduced data axis.
+        raw_scores = jnp.asarray([[0.1, 2.0, 0.5, 1.5], [1.2, 0.3, 2.5, 0.4]], jnp.float32)
+        scores_red = jax.device_put(raw_scores, NamedSharding(mesh, P(None, "fsdp", reduced={"data"})))
+        assert _vocabulary_axes(scores_red) == "fsdp"
+        got_kept = jax.jit(lambda s: top_k_top_p_kept(s, 2, 0.2))(scores_red)
+        assert isinstance(got_kept.sharding, NamedSharding)
+        assert got_kept.sharding.spec == P(None, "fsdp", reduced={"data"})
+        ref_kept = top_k_top_p_kept(jax.device_put(raw_scores, NamedSharding(mesh, P())), 2, 0.2)
+        np.testing.assert_array_equal(np.asarray(got_kept), np.asarray(ref_kept))
+
+        # Live unreduced Explicit sampling: materializes logical sums before nonlinear ranking/nucleus.
+        part0 = jnp.asarray([[0.0, 5.0, 4.0, 0.0], [1.0, 0.0, 0.0, 5.0]], jnp.float32)
+        part1 = jnp.asarray([[6.0, -4.0, -3.0, 5.0], [4.0, 6.0, 0.0, -4.0]], jnp.float32)
+        stacked_scores = jax.device_put(
+            jnp.stack([part0, part1], axis=0), NamedSharding(mesh, P("data", None, "fsdp"))
+        )
+        scores_unred = jax.shard_map(
+            lambda x: x[0],
+            mesh=mesh,
+            in_specs=P("data", None, "fsdp"),
+            out_specs=P(None, "fsdp", unreduced={"data"}),
+            check_vma=False,
+        )(stacked_scores)
+        logical_scores = jax.device_put(part0 + part1, NamedSharding(mesh, P()))
+        got_unred = jax.jit(lambda s: top_k_top_p_kept(s, 2, 0.2))(scores_unred)
+        assert isinstance(got_unred.sharding, NamedSharding)
+        assert got_unred.sharding.spec == P(None, "fsdp")
+        np.testing.assert_array_equal(
+            np.asarray(got_unred), np.asarray(top_k_top_p_kept(logical_scores, 2, 0.2))
+        )
+        np.testing.assert_array_equal(
+            np.asarray(jax.jit(lambda s: nucleus_kept(s, 0.2))(scores_unred)),
+            np.asarray(nucleus_kept(logical_scores, 0.2)),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(jax.jit(lambda s: top_k_kept(s, 2))(scores_unred)),
+            np.asarray(top_k_kept(logical_scores, 2)),
+        )
+
+        # Live unreduced Explicit FP8 quantization materializes sums before nonlinear clip/rounding.
+        fp8_partials = jax.device_put(
+            jnp.stack([jnp.full((4, 16), 500.0, jnp.float32), jnp.full((4, 16), -499.0, jnp.float32)]),
+            NamedSharding(mesh, P("data", "fsdp", None)),
+        )
+        fp8_unred = jax.shard_map(
+            lambda x: x[0],
+            mesh=mesh,
+            in_specs=P("data", "fsdp", None),
+            out_specs=P("fsdp", None, unreduced={"data"}),
+            check_vma=False,
+        )(fp8_partials)
+        got_fp8 = jax.jit(fp8_codes)(fp8_unred)
+        assert isinstance(got_fp8.sharding, NamedSharding)
+        assert not got_fp8.sharding.spec.unreduced
+        np.testing.assert_array_equal(np.asarray(got_fp8), np.full((4, 16), 1.0, np.float32))
+        fp8_red = jax.device_put(
+            jnp.full((4, 16), 1.5, jnp.float32),
+            NamedSharding(mesh, P("fsdp", None, reduced={"data"})),
+        )
+        got_red = jax.jit(fp8_codes)(fp8_red)
+        assert isinstance(got_red.sharding, NamedSharding)
+        assert got_red.sharding.spec == P("fsdp", None, reduced={"data"})
+        np.testing.assert_array_equal(np.asarray(got_red), np.full((4, 16), 1.5, np.float32))
+
+    # Compiled Blackwell (sm100) packing parity: reduced and unreduced inputs emit packed u32 word
+    # fusions without degrading to byte stores, with all-reduce only on unreduced inputs.
+    b200_mesh = jax.sharding.Mesh(
+        np.asarray(gpus("sm100", 4)).reshape(2, 2), ("fsdp", "data"), axis_types=(ax, ax)
+    )
+    with jax.set_mesh(b200_mesh):
+        def _check_blackwell_fp8(spec, *, expect_all_reduce: bool):
+            abstract = jax.ShapeDtypeStruct((4, 16), jnp.float32, sharding=NamedSharding(b200_mesh, spec))
+            compiled = jax.jit(fp8_codes).lower(abstract).compile()
+            (module,) = compiled.runtime_executable().hlo_modules()
+            instructions = list(hlo.instructions(module))
+            fusions = [
+                (_element(inst.proto.shape), tuple(inst.proto.shape.dimensions))
+                for inst in instructions
+                if inst.entry and inst.opcode == "fusion"
+            ]
+            assert any(elem == "u32" and int(np.prod(dims)) == 8 for elem, dims in fusions), fusions
+            assert not any(elem == "f8e4m3fn" for elem, _ in fusions), fusions
+            assert any(inst.opcode == "all-reduce" for inst in instructions) is expect_all_reduce
+            return compiled.output_shardings
+
+        plain_out = _check_blackwell_fp8(P("fsdp", None), expect_all_reduce=False)
+        red_out = _check_blackwell_fp8(P("fsdp", None, reduced={"data"}), expect_all_reduce=False)
+        unred_out = _check_blackwell_fp8(P("fsdp", None, unreduced={"data"}), expect_all_reduce=True)
+        assert isinstance(plain_out, NamedSharding) and plain_out.spec == P("fsdp", None)
+        assert isinstance(red_out, NamedSharding) and red_out.spec == P("fsdp", None, reduced={"data"})
+        assert isinstance(unred_out, NamedSharding) and not unred_out.spec.unreduced
+
+
+@pytest.mark.mesh(devices=4)
+def test_explicit_specs_with_reduced_and_unreduced_axes_preserve_metadata_across_consumers():
+    """Explicit `PartitionSpec`s carrying non-empty `reduced` or `unreduced` axes never raise on direct
+    spec indexing/unpacking across Models, Training, Distributed, Sampling, Quantization, Checkpoints, and
+    Inference, and preserve `reduced`/`unreduced`/`unreduced_kind` metadata (row 17984)."""
+    from jax.sharding import AxisType, Mesh, PartitionSpec as P, UnreducedKind
+
+    from dew.nn.aligned import _may_split
+    from dew.nn.attention_masks import whole_beside
+    from dew.nn.backbones.loop_stopping import _placed_groups, _slots_as
+    from dew.nn.fake_quant import _held_codes
+    from dew.nn.linear import _row_split
+    from dew.nn.mixers.mamba import _readout
+    from dew.nn.norms import _cuts_groups
+    from dew.nn.precision import _spread
+    from dew.nn.scatter import token_placed
+
+    ax = AxisType.Explicit
+    uk_max = UnreducedKind.max
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("fsdp", "data"), axis_types=(ax, ax))
+    _check_sharding_transform_specs(mesh, P, uk_max)
+
+    # Traced Explicit mesh consumers (`scatter`, `linear`, `aligned`, `loop_stopping`, `decoding`).
+    with jax.set_mesh(mesh):
+        like = jax.ShapeDtypeStruct((2, 4, 8), jnp.float32,
+                                    sharding=NamedSharding(mesh, P(None, "fsdp", None, reduced={"data"})))
+        vals = jax.ShapeDtypeStruct((2, 4, 8), jnp.float32, sharding=NamedSharding(
+            mesh, P(None, None, None, unreduced={"data"}, unreduced_kind=uk_max)))
+        placed_tok = jax.eval_shape(token_placed, vals, like)
+        assert isinstance(placed_tok.sharding, NamedSharding)
+        assert placed_tok.sharding.spec == P(
+            None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+
+        slots_out = jax.eval_shape(_slots_as, vals, like)
+        assert isinstance(slots_out.sharding, NamedSharding)
+        assert slots_out.sharding.spec == P(
+            None, "fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+
+        grp_like = jax.ShapeDtypeStruct((2, 4), jnp.float32,
+                                        sharding=NamedSharding(mesh, P("fsdp", None, reduced={"data"})))
+        grp_vals = jax.ShapeDtypeStruct((2, 4), jnp.float32, sharding=NamedSharding(
+            mesh, P(None, None, unreduced={"data"}, unreduced_kind=uk_max)))
+        grp_out = jax.eval_shape(_placed_groups, grp_vals, grp_like)
+        assert isinstance(grp_out.sharding, NamedSharding)
+        assert grp_out.sharding.spec == P("fsdp", None, unreduced={"data"}, unreduced_kind=uk_max)
+
+        row_x = jax.ShapeDtypeStruct((2, 4, 8), jnp.float32,
+                                     sharding=NamedSharding(mesh, P("fsdp", None, None, reduced={"data"})))
+        assert jax.eval_shape(lambda x: jnp.asarray(_row_split(x) is None), row_x) is not None
+
+        red_limb = jax.ShapeDtypeStruct((2, 4), jnp.float32,
+                                        sharding=NamedSharding(mesh, P(None, None, reduced={"data"})))
+        unred_limb = jax.ShapeDtypeStruct((2, 4), jnp.float32,
+                                          sharding=NamedSharding(mesh, P(None, None, unreduced={"data"})))
+        seen_split: list[bool] = []
+        jax.eval_shape(lambda a, b: (seen_split.extend([_may_split([a]), _may_split([b])]), a)[1],
+                       red_limb, unred_limb)
+        assert seen_split == [False, True], seen_split
+
+        # Sibling NN consumers (`attention_masks`, `fake_quant`, `norms`, `precision`, `mamba`).
+        q_red = jax.ShapeDtypeStruct(
+            (2, 4, 2, 4),
+            jnp.float32,
+            sharding=NamedSharding(mesh, P(None, "fsdp", None, None, reduced={"data"})),
+        )
+        k_unred = jax.ShapeDtypeStruct(
+            (2, 4, 2, 4),
+            jnp.float32,
+            sharding=NamedSharding(
+                mesh, P(None, "fsdp", None, None, unreduced={"data"}, unreduced_kind=uk_max)
+            ),
+        )
+        k_whole = jax.eval_shape(whole_beside, q_red, k_unred)
+        assert isinstance(k_whole.sharding, NamedSharding)
+        assert k_whole.sharding.spec == P(
+            None, None, None, None, unreduced={"data"}, unreduced_kind=uk_max)
+
+        fp8_reduced = jax.ShapeDtypeStruct(
+            (4, 16), jnp.float8_e4m3fn, sharding=NamedSharding(mesh, P("fsdp", None, reduced={"data"}))
+        )
+        held_reduced = jax.eval_shape(_held_codes, fp8_reduced)
+        assert held_reduced.shape == (4, 16)
+        assert isinstance(held_reduced.sharding, NamedSharding)
+        assert held_reduced.sharding.spec == P("fsdp", None, reduced={"data"})
+        assert jax.eval_shape(lambda x: jnp.asarray(_cuts_groups(x, -2, 2)), row_x) is not None
+        spread_in = jax.ShapeDtypeStruct(
+            (4, 1), jnp.float32, sharding=NamedSharding(mesh, P("fsdp", None, reduced={"data"}))
+        )
+        assert jax.eval_shape(lambda x: _spread(x, (4, 8), None), spread_in).shape == (4, 8)
+        states_red = jax.ShapeDtypeStruct(
+            (2, 4, 4, 2),
+            jnp.float32,
+            sharding=NamedSharding(mesh, P("fsdp", None, None, None, reduced={"data"})),
+        )
+        c_plain = jax.ShapeDtypeStruct((2, 4, 2), jnp.float32, sharding=NamedSharding(mesh, P()))
+        assert jax.eval_shape(lambda s, c: _readout(4, s, c), states_red, c_plain).shape == (2, 4, 4)
+
+    _check_unreduced_sampling_and_blackwell_fp8_packing(mesh, P, ax)

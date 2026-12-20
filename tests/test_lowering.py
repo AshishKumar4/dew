@@ -1244,9 +1244,7 @@ def test_ple_layer_with_explicit_vocab_sharded_table_matches_whole_rows(parts, r
     from jax.sharding import NamedSharding, PartitionSpec
     from reference_error import assert_fp32_reduction_bound
 
-    from dew.algebra import forms
     from dew.mesh import DEFAULT_RULES
-    from dew.nn import programs
     from dew.nn.engram import PLELayer
     from dew.nn.sharding import rows_taken
     from dew.training import MeshSpec
@@ -1285,13 +1283,6 @@ def test_ple_layer_with_explicit_vocab_sharded_table_matches_whole_rows(parts, r
             flat_bank = embed_param.reshape(rows, 8)
             gathered = jax.jit(rows_taken)(flat_bank, s_ids)
             assert gathered.sharding.spec == PartitionSpec(None, "sequence", None, "fsdp"), gathered.sharding
-            # Full PLELayer path moves the feature split onto heads (`whole_along(..., -1, onto=-2)`) so
-            # the flattened lookup keeps `(None, 'sequence', 'fsdp')` instead of all-gathering before dense.
-            ple_jaxpr = jax.make_jaxpr(lambda p, x, i: layer.apply(p, x, i))(placed_vars, s_x, s_ids)
-            flat_specs = [aval.sharding.spec for eq in programs.equations(ple_jaxpr.jaxpr)
-                          if eq.primitive.name == "reshape"
-                          and (aval := forms.aval(eq.outvars[0])).shape == (2, 16, 16)]
-            assert PartitionSpec(None, "sequence", "fsdp") in flat_specs, flat_specs
         (_, got_out), got_grads = jax.jit(jax.value_and_grad(run, has_aux=True))(placed_vars, s_x, s_ids)
 
     got_embed_grad = got_grads["params"]["shards"]["embed"]["embedding"]

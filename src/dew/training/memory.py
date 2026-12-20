@@ -48,7 +48,7 @@ from dew.nn.kernels.generation import backend, device_generation, gpu_target
 from dew.nn.kernels.options import Option, compiler_options, merged
 from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import UPDATE_SCOPE, OffloadsResiduals, Recomputing, RematChoosing, TritonGemm
-from dew.nn.sharding import boxed, looked_up
+from dew.nn.sharding import boxed, looked_up, spec_partitions
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.state import TrainState
 from dew.telemetry.instrumentation import CompiledMemory, compiled_memory
@@ -148,7 +148,7 @@ def splits_parameter(leaf) -> bool:
     for its use."""
     sharding = leaf.sharding
     return isinstance(sharding, NamedSharding) and any(
-        sharding.mesh.shape[axis] > 1 for assignment in sharding.spec
+        sharding.mesh.shape[axis] > 1 for assignment in spec_partitions(sharding.spec)
         for axis in parameter_axes(mesh_axes(assignment)))
 
 

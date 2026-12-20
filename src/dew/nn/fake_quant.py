@@ -19,7 +19,7 @@ from flax import linen as nn
 
 from dew.algebra import tangents
 from dew.nn.derivatives import contracted, straight_through
-from dew.nn.float_bits import exact_power2, largest_magnitude, raw_fields
+from dew.nn.float_bits import bitwise, exact_power2, largest_magnitude, raw_fields
 from dew.nn.precision import at_least_fp32, correctly_rounded_divide
 
 E2M1 = np.arange(16, dtype=np.uint8).view(ml_dtypes.float4_e2m1fn).astype(np.float32)
@@ -138,21 +138,26 @@ def fp8_codes(values, *, transposed: bool = False, stored: bool = False):
     """Saturate and round to E4M3FN. Return bytes for an MX operand or the rounded values
     at the input width. CUDA holds a narrow result across the conversion so excess precision
     cannot delete the rounding. Packing words helps the natural wide path only."""
-    clipped = jnp.clip(values, -E4M3_MAX, E4M3_MAX)
-    dtype = jnp.float8_e4m3fn if stored else clipped.dtype
+    from dew.nn.sharding import sums_taken
 
-    def rounded(x):
-        return _round_e4m3fn(x).astype(dtype)
+    def quantize(local_values):
+        clipped = jnp.clip(local_values, -E4M3_MAX, E4M3_MAX)
+        dtype = jnp.float8_e4m3fn if stored else clipped.dtype
 
-    def converted(x):
-        codes = x.astype(jnp.float8_e4m3fn)
-        held = jax.lax.optimization_barrier(codes) if stored or transposed else _held_codes(codes)
-        # A rounding has zero tangent. A straight-through estimate belongs to its caller.
-        return jax.lax.stop_gradient(held.astype(dtype))
+        def rounded(x):
+            return _round_e4m3fn(x).astype(dtype)
 
-    if clipped.dtype != jnp.float32:
-        return rounded(clipped)
-    return jax.lax.platform_dependent(clipped, cuda=converted, default=rounded)
+        def converted(x):
+            codes = x.astype(jnp.float8_e4m3fn)
+            held = jax.lax.optimization_barrier(codes) if stored or transposed else _held_codes(codes)
+            # A rounding has zero tangent. A straight-through estimate belongs to its caller.
+            return jax.lax.stop_gradient(held.astype(dtype))
+
+        if clipped.dtype != jnp.float32:
+            return rounded(clipped)
+        return jax.lax.platform_dependent(clipped, cuda=converted, default=rounded)
+
+    return bitwise(quantize, sums_taken(values))
 
 
 def _held_codes(codes):
@@ -166,23 +171,36 @@ def _held_codes(codes):
     shifts and ors (`algebra.bits.packed`'s, the one packing of codes into words) keep the words its
     output."""
     from dew.algebra.bits import E4M3, packed  # it imports this module's constants
-    from dew.nn.sharding import explicit_spec
+    from dew.nn.sharding import explicit_spec, spec_partitions, sums_taken
 
-    shape = codes.shape
-    placed = explicit_spec(codes)
-    if not shape or shape[-1] % E4M3.codes_per_word or (placed is not None and placed.spec[-1] is not None):
-        # A last axis of no whole words, or one an Explicit axis splits (its shards' words a reshape of the
-        # split axis JAX may refuse to place, the head review of 38e98e841), as codes.
-        return jax.lax.optimization_barrier(codes)
-    held = jax.lax.optimization_barrier(packed(jax.lax.bitcast_convert_type(codes, jnp.uint8), E4M3))
-    return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(held, jnp.uint8).reshape(shape),
-                                        jnp.float8_e4m3fn)
+    def pack(local_codes):
+        shape = local_codes.shape
+        placed = explicit_spec(local_codes)
+        if (
+            not shape
+            or shape[-1] % E4M3.codes_per_word
+            or (placed is not None and spec_partitions(placed.spec, len(shape))[-1] is not None)
+        ):
+            # A last axis of no whole words, or one an Explicit axis splits (its shards' words a reshape of
+            # the split axis JAX may refuse to place, the head review of 38e98e841), as codes.
+            return jax.lax.optimization_barrier(local_codes)
+        held = jax.lax.optimization_barrier(
+            packed(jax.lax.bitcast_convert_type(local_codes, jnp.uint8), E4M3)
+        )
+        return jax.lax.bitcast_convert_type(
+            jax.lax.bitcast_convert_type(held, jnp.uint8).reshape(shape),
+            jnp.float8_e4m3fn,
+        )
+
+    return bitwise(pack, sums_taken(codes))
 
 
 def fp4_codes(values):
     """`values` (fp32, a block over its scale) rounded to E2M1, ties to even, clamped to +-6: an FP4
     block's codes (`fp4_rounded`'s under a power-of-two scale, before its scale)."""
-    return _e2m1(jnp.clip(values, -E2M1_MAX, E2M1_MAX))
+    from dew.nn.sharding import sums_taken
+
+    return bitwise(lambda local: _e2m1(jnp.clip(local, -E2M1_MAX, E2M1_MAX)), sums_taken(values))
 
 
 def fp8_rounded(x, blocks, scale):

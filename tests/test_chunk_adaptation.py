@@ -17,7 +17,7 @@ import pytest
 from affine_run import Replaying
 from flax import linen as nn
 from model_support import attending
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, assert_computes_the_oracle, widened, with_gradients
 
 from dew.batch import TEXT_KEY
 from dew.nn.activations import _SLOPES, HIDDEN_ACT
@@ -513,6 +513,103 @@ def test_a_frozen_tree_steps_as_its_dict_does(select, rate):
     held = objective.token_scores(variables, tokens).losses
     frozen = objective.token_scores(freeze(variables), tokens).losses
     np.testing.assert_array_equal(np.asarray(frozen), np.asarray(held))
+
+
+def assert_probability_weighted_matches_explicit(objective: LMObjective, unweighted: LMObjective,
+                                                 variables, tokens, window: int, explicit_fn,
+                                                 label: str, *, roundings: int = 10_000):
+    """Hold a probability-weighted adapted objective's loss, later-window logits, and gradients in
+    float64 to its direct weighted-step reference, and check that weighting moves those logits."""
+    from dew.objectives.base import Step
+
+    step = Step(jnp.asarray(0), jax.random.key(0), None)
+
+    def dew_loss(params):
+        stats, _, pred = objective.predict(params, {TEXT_KEY: tokens}, step, train=True, logits=True)
+        loss, _ = objective.reduce_loss(stats)
+        assert pred.logits is not None
+        return loss, pred.logits[:, window:]
+
+    (got_loss, got_logits1), got_grad = jax.value_and_grad(dew_loss, has_aux=True)(variables)
+    (exp_loss, exp_logits1), exp_grad = jax.value_and_grad(explicit_fn, has_aux=True)(variables)
+    plain_logits1 = unweighted.token_scores(variables, tokens, logits=True).logits[:, window:]
+    assert not np.array_equal(np.asarray(got_logits1), np.asarray(plain_logits1))
+    assert_computes_the_oracle(np.asarray(got_logits1), np.asarray(exp_logits1),
+                               f"{label} logits", roundings=roundings)
+    assert_computes_the_oracle(np.asarray(got_loss), np.asarray(exp_loss),
+                               f"{label} loss", roundings=roundings)
+    for (path, g_got), g_exp in zip(jax.tree_util.tree_leaves_with_path(got_grad),
+                                    jax.tree.leaves(exp_grad), strict=True):
+        assert_computes_the_oracle(np.asarray(g_got), np.asarray(g_exp),
+                                   f"{label} gradient at {jax.tree_util.keystr(path)}",
+                                   roundings=roundings)
+    return exp_logits1
+
+
+@attending("xla")
+def test_probability_weighted_chunk_adaptation_matches_explicit_weighted_update():
+    """A probability-weighted language-model objective with `ChunkAdaptation` applies the same detached
+    probability weight inside the continuum level's inner update as the outer loss, and persists that
+    weighting into `InContextDecoder`."""
+    from dew.inference.tasks import TextGeneration
+    from dew.objectives.lm.chunked import ProbabilityWeights, logits_cross_entropy
+
+    window, seq_len, rate = 3, 6, 0.5
+    weighing = ProbabilityWeights(floor=0.1)
+    adaptation = ChunkAdaptation(window=window, rate=rate)
+    with jax.enable_x64(new_val=True):
+        wide_model = MODEL.clone(dtype=jnp.float64)
+        objective = LMObjective(wide_model, seq_len, adaptation=adaptation, token_weights=weighing,
+                                ema_decay=None)
+        unweighted = LMObjective(wide_model, seq_len, adaptation=adaptation, ema_decay=None)
+        variables = widened(drawn_variables(3, scale=0.35))
+        tokens = jnp.asarray(np.random.default_rng(7).integers(0, VOCAB, (2, seq_len + 1), dtype=np.int32))
+
+        def explicit_second_window(params):
+            hidden = wide_model.apply(params, tokens[:, :-1], method="hidden_states")
+            targets = tokens[:, 1:]
+            start = wide_model.in_context_level(params)
+            assert start is not None
+
+            def window0_weighted_loss(level_per_row):
+                def row_loss(level, h, tgt):
+                    held = wide_model.with_in_context_level(params, level)
+                    passed = wide_model.apply(held, h[None], method="continuum_states")
+                    logits = wide_model.apply(held, passed, method="head_logits")[0]
+                    ce, _, _ = logits_cross_entropy(logits, tgt, predict=False)
+                    return jnp.sum(weighing.held(ce) * ce)
+                return jnp.sum(jax.vmap(row_loss)(level_per_row, hidden[:, :window], targets[:, :window]))
+
+            batched = jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (2, *leaf.shape)), start)
+            grad0 = jax.grad(window0_weighted_loss)(batched)
+            stepped = jax.tree.map(lambda p, g: p - rate * g, batched, grad0)
+
+            def row_logits(level, h):
+                held = wide_model.with_in_context_level(params, level)
+                passed = wide_model.apply(held, h[None], method="continuum_states")
+                return wide_model.apply(held, passed, method="head_logits")[0]
+
+            logits0 = jax.vmap(row_logits)(batched, hidden[:, :window])
+            logits1 = jax.vmap(row_logits)(stepped, hidden[:, window:])
+            all_logits = jnp.concatenate([logits0, logits1], axis=1)
+            ce, _, _ = logits_cross_entropy(all_logits, targets, predict=False)
+            return jnp.sum(weighing.held(ce) * ce) / ce.size, logits1
+
+        exp_logits1 = assert_probability_weighted_matches_explicit(
+            objective, unweighted, variables, tokens, window, explicit_second_window,
+            "probability-weighted chunk adaptation",
+        )
+        settings = objective.task_settings()
+        assert settings is not None
+        built = TextGeneration.from_settings(wide_model, variables, settings, processor=None)
+        decoded_logits = built.model.apply(variables, tokens[:, :-1])
+        assert_computes_the_oracle(np.asarray(decoded_logits[:, window:]), np.asarray(exp_logits1),
+                                   "InContextDecoder weighted logits", roundings=10_000)
+        live_logits = objective.policy(variables).model.apply(variables, tokens[:, :-1])
+        unweighted_policy_logits = unweighted.policy(variables).model.apply(variables, tokens[:, :-1])
+        np.testing.assert_array_equal(np.asarray(live_logits), np.asarray(decoded_logits))
+        assert not np.array_equal(np.asarray(live_logits[:, window:]),
+                                  np.asarray(unweighted_policy_logits[:, window:]))
 
 
 def _qwix(pattern: str, calibration: str = "absmax", bwd_qtype: str | None = None, **options

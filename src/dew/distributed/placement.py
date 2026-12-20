@@ -43,7 +43,7 @@ from dew.mesh import (
     mesh_axes,
     spec_axes,
 )
-from dew.nn.sharding import boxed, boxed_axes, current_boxes, declared_axes, ruled_boxes
+from dew.nn.sharding import boxed, boxed_axes, current_boxes, declared_axes, ruled_boxes, spec_partitions
 from dew.state import VARIABLE_FIELDS
 
 if TYPE_CHECKING:
@@ -741,7 +741,8 @@ class Layout:
                 continue
             shardable_elements += elements
             if any(axis in mesh_axes(assignment)
-                   for assignment in sharding.spec for axis in parameter_axes(mesh.axis_names)):
+                   for assignment in spec_partitions(sharding.spec)
+                   for axis in parameter_axes(mesh.axis_names)):
                 continue
             replicated.append((elements, jax.tree_util.keystr(path), param.shape))
 
@@ -812,7 +813,7 @@ class Layout:
         for index, (path, leaf) in enumerate(flat):
             sharding = leaf.sharding
             if sharding.mesh == mesh and _within_variables(path) is not None:
-                entries = tuple(sharding.spec) + (None,) * (leaf.ndim - len(sharding.spec))
+                entries = spec_partitions(sharding.spec, leaf.ndim)
                 apart = mesh_axes(entries[banks[index]]) if index in banks else ()
                 split |= {axis for axis in spec_axes(sharding.spec)
                           if not (axis == EXPERT_AXIS and axis in apart)}

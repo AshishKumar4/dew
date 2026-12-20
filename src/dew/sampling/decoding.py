@@ -43,6 +43,7 @@ from dew.layout import valid_order
 from dew.mesh import explicit_placement, row_axes, spec_axes
 from dew.nn import categorical
 from dew.nn.scatter import DROPPED, gather_positions
+from dew.nn.sharding import spec_partitions, sums_taken, with_partitions
 from dew.sampling.vocabulary import (
     Referencing,
     Tokenizing,
@@ -265,6 +266,7 @@ def top_k_kept(scores: jax.Array, k: int) -> jax.Array:
     """`scores` over their last axis with all but the `k` highest removed (`FILTER`), every score tied at
     the cutoff kept and `k` past the axis's width keeping all, as `TopKLogitsWarper`: the one filter a
     sampler's `TopK` and a masked diffusion's reveal (`dew.diffusion.discrete.Confident`) read."""
+    scores = sums_taken(scores)
     cutoff = lax.top_k(scores, min(k, scores.shape[-1]))[0][..., -1:]
     return jnp.where(scores < cutoff, FILTER, scores)
 
@@ -301,6 +303,7 @@ class TopP(_Numerical):
 
     @staticmethod
     def apply(excluded_mass: float, state: StepState, logits: jax.Array) -> jax.Array:
+        logits = sums_taken(logits)
         if _vocabulary_axes(logits) is not None:
             # No row's sort spans an Explicitly split vocabulary (`argsort` refuses it): its tail found where
             # its entries lie (row 17469).
@@ -340,7 +343,7 @@ def _vocabulary_axes(scores: jax.Array):
     """The Explicit axes splitting `scores` `[rows, vocab]`'s vocabulary (`explicit_placement`), None where
     none does."""
     placed = explicit_placement(jax.typeof(scores))
-    return None if placed is None else (*placed.spec, None, None)[1]
+    return None if placed is None else spec_partitions(placed.spec, 2)[1]
 
 
 def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
@@ -378,9 +381,9 @@ def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
     an Auto axis splits (a mixed mesh's data) split over the axes a batch's rows take (`row_axes`), mapped as
     they lie and left split (row 17384: a map that held the Auto axis whole gathered its rows into each
     group)."""
+    scores = sums_taken(scores)
     placed = explicit_placement(jax.typeof(scores))
-    spec = (*placed.spec, None, None) if placed is not None else (None, None)
-    rows, vocab = spec[0], spec[1]
+    rows, vocab = spec_partitions(placed.spec, 2)[:2] if placed is not None else (None, None)
     if placed is not None and rows is None:
         automatic = set(placed.mesh.axis_names) - set(placed.mesh.explicit_axes)
         taken = row_axes(scores.shape[0], mesh=placed.mesh)
@@ -388,9 +391,10 @@ def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
         rows = tuple(kept) if kept else None
     if placed is None or (rows is None and vocab is None):
         return filtered(scores, None)
-    split = jax.sharding.PartitionSpec(rows, vocab)
+    split = with_partitions(placed.spec, (rows, vocab))
+    axes = frozenset(spec_axes(split)) | split.reduced
     return jax.shard_map(lambda values: filtered(values, vocab), mesh=placed.mesh, in_specs=split,
-                         out_specs=split, axis_names=frozenset(spec_axes(split)), check_vma=False)(scores)
+                         out_specs=split, axis_names=axes, check_vma=False)(scores)
 
 
 _PIVOT_BITS = 4
