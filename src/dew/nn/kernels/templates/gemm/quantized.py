@@ -332,11 +332,11 @@ class QuantizedRows:
             yield hidden
         yield from codec(hidden.astype(jnp.float32), *scale)
 
-    def fragment(self, rows, columns, inputs):
+    def fragment(self, rows, columns, inputs, *, grouped=False):
         """Specialize the arbitrary activation, not the trusted format's coordinate-respecting codec."""
         from .hooks import column_local
         from .locality import DenseProgram, RowProgram
-        if self.activation is None or column_local(self.activation):
+        if self.activation is None or (not grouped and column_local(self.activation)):
             # A declared column-local activation (a gated MLP's SwiGLU) computes any fragment of its own
             # tiles as it is, so the codec stays column-local through its binding (`hooks.column_local`): a
             # tcgen05 launch reads it out a narrower chunk (`pricing.hook_stagings`, the pin's 32 columns).
@@ -349,8 +349,8 @@ class QuantizedRows:
         args = (*sides, value)
         if any(a.shape != value.shape for a in args):
             return None
-        act = DenseProgram(RowProgram(self.activation, args, ((0,1),)*len(args), 1))
-        return dataclasses.replace(self, activation=act)
+        row = RowProgram(self.activation, args, ((0, 1),) * len(args), 1)
+        return dataclasses.replace(self, activation=row if grouped else DenseProgram(row))
 
     def fits(self, shape):
         from .locality import DenseProgram

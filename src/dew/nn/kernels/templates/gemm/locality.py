@@ -440,7 +440,9 @@ def _program(hook):
     if isinstance(hook, ColumnLocal):
         hook = hook.hook
     if isinstance(hook, QuantizedRows):
-        return hook if hook.activation is None or isinstance(hook.activation, DenseProgram) else None
+        activation = hook.activation
+        return hook if (activation is None or isinstance(activation, (DenseProgram, RowProgram))
+                        or isinstance(activation, ColumnLocal) and activation.rows_local) else None
     return hook if isinstance(hook, (RowProgram, DenseProgram)) else None
 
 
@@ -774,8 +776,8 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
             source = hook.source if isinstance(hook, tuning.Prepared) else hook
             # A stated epilogue's own function (`StatedEpilogue.fn`: a fused region's quantizing stage).
             source = source.fn if isinstance(source, StatedEpilogue) else source
-            if ba.get('dense') and isinstance(source, QuantizedRows):
-                recipe = source.fragment(rows, columns, inputs)
+            if isinstance(source, QuantizedRows):
+                recipe = source.fragment(rows, columns, inputs, grouped=not ba.get('dense'))
                 if recipe is not None:
                     return tuning.prepared_as(recipe)
             rule = RowProgram(program, tuple(inputs), tuple(axes), unit)

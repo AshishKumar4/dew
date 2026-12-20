@@ -1113,7 +1113,7 @@ def bounded_registers(family: mosaic.Family, config: "Tiles", dtype, *, dense: b
 
 
 def _busiest_gradient(steps: tuple[int, ...], stores: int, splits: int, wave: int, sms: int, *,
-                      per_step=1, clipped=(), commit=0, load=0):
+                      per_step: float = 1, clipped: tuple = (), commit: float = 0, load: float = 0):
     """The longest CTA walk on a stated gradient. Split runs differ by at most one step
     (`row_tiles.sliced`). The schedule orders them longest first and reflects alternate
     waves (`mosaic_tgmm._segmented`). Count full waves once and only visit the two ends
@@ -1285,8 +1285,7 @@ class SplitWalk:
             per_tile = moved / (self.stores // len(self.group_steps))
             return busiest, unit_cost.streamed(per_tile, 1, self.bandwidth,
                                                self.multiprocessors) / self.step_seconds
-        else:
-            running = unit_cost.busiest_programs(programs, self.wave, self.multiprocessors)
+        running = unit_cost.busiest_programs(programs, self.wave, self.multiprocessors)
         # The busiest multiprocessor's programs' shares of the operands, at its share of the memory's rate.
         stream = unit_cost.streamed(self.operand_bytes / programs, running, self.bandwidth,
                                     self.multiprocessors) / self.step_seconds

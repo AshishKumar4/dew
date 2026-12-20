@@ -19,8 +19,8 @@ import numpy as np
 from jax import lax
 from jax._src.lib.mlir.dialects import llvm, math as mlir_math, nvvm
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
-from jax.experimental.mosaic.gpu import fragmented_array as fa, utils
 from jax.experimental import pallas as pl
+from jax.experimental.mosaic.gpu import fragmented_array as fa, utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref, scf, vector

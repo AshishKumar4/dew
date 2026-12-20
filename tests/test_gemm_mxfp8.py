@@ -638,6 +638,20 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes, preset):
         np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
     assert not np.any(np.asarray(ran[0][0][int(np.sum(sizes)):], np.float32))
 
+    if preset == FP8:
+        from dew.nn import moe
+        from dew.nn.activations import gated_hook
+
+        def expert(x, *banks):
+            return moe._recipe_chain(x, banks, gated_hook("swiglu"), sizes, x.dtype)
+
+        with generation.assumed("sm103"), generation.run_precision(FP8), tuning.seen() as calls:
+            result = jax.eval_shape(expert, rows, gate, up, down)
+        assert result.shape == rows.shape
+        assert any(isinstance(c.op, grouped_quantized.MosaicMxGmm)
+                   and c.arguments.arguments["hooks"].out_forms
+                   and not c.arguments.arguments["dense"] for c in calls)
+
     # fp32 masters taken in bf16 (`rounded_to`, an expert layer's), the up bank bf16 already: the chain of
     # their rounded copies, value and gradients, no copy of a bank made.
     from dew.nn.precision import rounded_operand

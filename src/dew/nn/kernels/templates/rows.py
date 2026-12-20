@@ -1114,7 +1114,11 @@ def _grouped_reduce_rows(arrays: list, weight, statistics, terms: Callable, fini
             if saved is None:
                 scan.grouped_store(extra, block_idx, other, height, interpret=interpret)
                 return accumulated
-            return accumulated + jnp.where(mask, other, 0) if partial else accumulated
+            if not partial:
+                return accumulated
+            if size % height:
+                other = jnp.where(mask, other, jnp.zeros_like(other))
+            return accumulated + other
 
         initial = (gpu.layout_cast(jnp.zeros(total, jnp.float32), scan.blocked(total)) if partial else None)
         whole, rest = divmod(blocks, groups)

@@ -26,7 +26,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterator
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -746,7 +746,7 @@ def _weighed(call: base.Call, kernel: str, *, bare: bool = False) -> Weighed:
         return Weighed(kernel, None, None)
     template, ba = bound
     target = generation.gpu_target()
-    tile = template.configured(ba)
+    tile = cast(tiling.Tiles | None, template.configured(ba))
     if tile is None:
         tile = template.derived(ba, target)
     seconds = (template._walk_seconds(ba, tile, target)
