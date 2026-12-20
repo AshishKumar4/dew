@@ -13,7 +13,6 @@ import test_contracts_gemm as contracts_gemm
 import test_declared_cells_memory as declared_cells_memory
 import test_fed_walks as fed_walks
 import test_gemm_blockwise as gemm_blockwise
-import test_gemm_converted as gemm_converted
 import test_gemm_gather as gemm_gather
 import test_gemm_nvfp4 as gemm_nvfp4
 import test_gemm_nvfp4_chain as gemm_nvfp4_chain
@@ -32,8 +31,8 @@ from reference_error import ahead_arm, assert_as_exact
 from test_gemm_template import rms_norm as template_rms_norm
 
 from dew.algebra import bits
-from dew.nn.kernels import fused_gemm, generation
-from dew.nn.kernels.templates.gemm import tiling
+from dew.nn.kernels import fused_gemm, gemm, generation, grouped_matmul, tuning
+from dew.nn.kernels.templates.gemm import converted, tiling
 from dew.nn.norms import rms_normalized
 
 pytestmark = pytest.mark.gpu(reason="the GEMM template's and the Mosaic toolkit's kernels, compiled")
@@ -119,7 +118,6 @@ def native_hopper_cluster2_multiwave_input_gradient_tail_holds_check_1():
 def _cluster2_tail_holds_check_1(rows: int, depth: int, width: int, *, transpose_rhs: bool, seed: int,
                                  rows_scale: float, label: str) -> None:
     """`grouped_matmul.MosaicGmm`'s Hopper `cluster=2` tail, as exact as XLA's against float64 truth."""
-    from dew.nn.kernels import gemm, grouped_matmul, tuning
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
     launch = grouped_matmul.MosaicGmm()
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
@@ -149,7 +147,6 @@ def _cluster2_tail_holds_check_1(rows: int, depth: int, width: int, *, transpose
 def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
     """Qwen3.5-4B q outlier, 80 tiles on 66 GH200 pairs: tail first partials a slot a tile (`tail.slots`).
     bf16, as a bf16 model's weights take it: fp32 sums exactly, its tail refused (`BALANCED_TAILS`)."""
-    from dew.nn.kernels import gemm, grouped_matmul, tuning
     tile = tiling.Tiles(128, 256, 64, 4, 8, warpgroups=2, cluster=2, family="wgmma")
     launch, bf16 = grouped_matmul.MosaicTgmm(), functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     ba = launch.bind(bf16((8192, 2560)), bf16((8192, 2048)), jax.ShapeDtypeStruct((1,), jnp.int32),
@@ -175,8 +172,6 @@ def native_hopper_cluster2_balanced_tail_kernel_gradient_holds_check_1():
 def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
     """`gemm_xla.direct_dtype`: the template's XLA fallback stores bf16 directly (row 12898).
     XLA's dot is Dense's, the reference's bf16 product; rows cancel below a bf16 ulp of their terms."""
-    from dew.nn.kernels import gemm
-
     def draw(seed):
         rng = np.random.default_rng(12898 + seed)
         x = rng.normal(size=(512, 1024))
@@ -197,14 +192,39 @@ def an_xla_fallbacks_dense_bf16_product_holds_check_1_against_xlas_own_dot():
                     truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
 
+def _converted_product(name, dtype, orientation, tile):
+    """Convert FP8 codes in each stage and compare both orientations against the widened product."""
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (rng.normal(size=(8 if tile.swapped else 72, 200)).astype(dtype),
+                rng.normal(size=(136, 200)).astype(dtype))
+
+    def product(kernel, lhs, rhs):
+        with generation.chosen(grouped_matmul=kernel):
+            return gemm.fp8_codes_product(lhs, rhs, out_dtype=jnp.float32)
+
+    def truth(lhs, rhs):
+        return jnp.asarray(lhs, jnp.float64) @ jnp.asarray(rhs, jnp.float64).T
+
+    with generation.routes() as routes, tuning.pinned({converted.MosaicConvertedGmm: tile}):
+        assert_as_exact(jax.jit(functools.partial(product, "mosaic")),
+                        jax.jit(functools.partial(product, "xla")), draw,
+                        f"fp8 codes product {name} {orientation}", seeds=8, truth_fn=truth)
+    assert ("grouped_matmul", "mosaic") in {(route.choice, route.kernel) for route in routes}
+
+
 def _converted_cells() -> tuple[Cell, ...]:
     """The converting FP8 codes product's check 1 on an A100, each format's (row 8548): its first native
     run qualifies the accuracy its receipt's timing rests on."""
-    on_par = gemm_converted.an_fp8_codes_product_through_the_converting_template_is_on_par
+    formats = {"e4m3": jnp.float8_e4m3fn, "e5m2": jnp.float8_e5m2}
+    orientations = {
+        "unswapped": tiling.Tiles(64, 64, 64, 4, 2, family="mma.sync", programs=2),
+        "swapped": tiling.Tiles(64, 32, 64, 4, 1, family="mma.sync", programs=2, swapped=True),
+    }
     return tuple(Cell(f"an fp8 codes product through the converting template is on par ({name}, {form})",
-                      functools.partial(on_par, name, orientation=form), "sm80", mosaic=True,
+                      functools.partial(_converted_product, name, dtype, form, tile), "sm80", mosaic=True,
                       native={"launch": "converted fp8 gmm", "format": name, "orientation": form})
-                 for name in gemm_converted.FORMATS for form in gemm_converted.ORIENTATIONS)
+                 for name, dtype in formats.items() for form, tile in orientations.items())
 
 
 def _scale_edge_cells() -> tuple[Cell, ...]:

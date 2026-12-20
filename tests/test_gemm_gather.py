@@ -1106,15 +1106,18 @@ def test_a_b200s_gathered_decode_of_tokens_eight_rows_do_not_divide_compiles():
     _compile_tiles("sm100", launch.op, launch.arguments, [("gathered decode of 63 tokens", tile)])
 
 
-def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model(monkeypatch):
+def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model(tmp_path):
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
     a chunk of columns at a time, `ColumnLocal`): its first rung the producer's cap leaving the consumers
     their model's registers (`resources.stated_producer`), which the launch takes (`legal`), so a compile
     holding it keeps the tile. Its top first, the consumers' entry share below their model, an H100's every
     rung spilled to 128 and the one that held, at 120, was past the model's, the call stepped down."""
+    import contextlib
+
     from dew.nn.activations import gated_hook, rounded_gated
-    from dew.nn.kernels.templates import assembled, report, resources
+    from dew.nn.kernels import verdict_store
+    from dew.nn.kernels.templates import report, resources
     from dew.nn.kernels.templates.gemm import producers
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
@@ -1133,19 +1136,23 @@ def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model(mo
         assert op.legal(ba, first, target), (needed, first.producers)
 
     # Reject the first offer during this trace. The price must follow the launch to the accepted rung.
-    tried = []
+    class FirstSpill:
+        compiling = staticmethod(contextlib.nullcontext)
+        refused = False
 
-    def certify(launch, arguments, config):
-        if isinstance(launch, grouped_matmul.MosaicGmm) and arguments.arguments.get("paired") is not None:
-            tried.append(config)
-            if len(tried) == 1:
-                return (assembled.Binary(launch.KERNEL, None, 255, 64, "mosaic_gpu"),)
-        return ()
+        def __call__(self, kernels):
+            if not self.refused:
+                self.refused = True
+                return {key: (module, dataclasses.replace(binary, spilled=64))
+                        for key, (module, binary) in kernels.items()}
+            return kernels
 
-    monkeypatch.setattr(report, "certified", certify)
-    with refusals.scope(), grouped_matmul.weighed_facts() as billed:
+    judge = FirstSpill()
+    with (refusals.scope(), verdict_store.verdicts_kept_in(str(tmp_path)),
+          refusals.certifying(generation.compile_only_gpus("sm90")[0]),
+          report.judging("first spill", judge), grouped_matmul.weighed_facts() as billed):
         _, _, actual = _gathered_pair(Hook(gated), 2048)
-    assert tried[0] != actual == tried[-1] == billed[-1].mosaic
+    assert judge.refused and derived != actual == billed[-1].mosaic
 
 
 def _gathered_launch(name: str) -> tuple[grouped_matmul.MosaicGmm, object]:
