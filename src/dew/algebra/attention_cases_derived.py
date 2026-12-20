@@ -37,25 +37,25 @@ from jax import lax
 
 from dew.algebra import _generated
 from dew.algebra.shared_derived import (
-    shared_component_20,
+    shared_component_19,
     shared_component_25,
     shared_component_29,
+    shared_component_48,
     shared_component_49,
-    shared_component_50,
     shared_component_58,
     shared_component_59,
 )
 
 
 def _key_dropped_cotangents_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
-    v15, v21, v46 = shared_component_20(
+    v15, v21, v46 = shared_component_19(
         x3, x1, x1, x4, x2, x7, x5, x9, x6, x8, (x1.shape[1],), (), (x1.shape[0], x1.shape[1]), (1,),
         (1, x1.shape[1]))
     return (v15, v21, v46)
 
 
 def _key_weights_0(x1, x2, x3):
-    v9, v15 = shared_component_49(
+    v9, v15 = shared_component_48(
         x2, x1, x1, x3, (x1.shape[1],), (), (x1.shape[0], x1.shape[1]), (1,), (1, x1.shape[1]))
     return (v9, v15)
 
@@ -102,20 +102,20 @@ def _queries_cotangent_0(x1, x2, x3, x4, x5, x6, x7, x8):
         np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype), shape=(x1.shape[0], x1.shape[1]),
         broadcast_dimensions=(), sharding=None)
     v20 = lax.broadcast_in_dim_p.bind(x5, shape=(x1.shape[0], 1), broadcast_dimensions=(0,), sharding=None)
-    v26, = shared_component_50(x2, v20, x8, v19, x6, v17, v12, (x1.shape[0], 1), (0,))
+    v26, = shared_component_49(x2, v20, x8, v19, x6, v17, v12, (x1.shape[0], 1), (0,))
     v27 = _generated.bound(lax.select_n_p, x7, v19, v26)
     return (v12, v18, v27)
 
 
 def _query_dropped_cotangents_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
-    v15, v21, v46 = shared_component_20(
+    v15, v21, v46 = shared_component_19(
         x3, x1, x1, x4, x2, x7, x5, x9, x6, x8, (x1.shape[0],), (), (x1.shape[0], x1.shape[1]), (0,),
         (x1.shape[0], 1))
     return (v15, v21, v46)
 
 
 def _query_weights_0(x1, x2, x3):
-    v9, v15 = shared_component_49(
+    v9, v15 = shared_component_48(
         x2, x1, x1, x3, (x1.shape[0],), (), (x1.shape[0], x1.shape[1]), (0,), (x1.shape[0], 1))
     return (v9, v15)
 

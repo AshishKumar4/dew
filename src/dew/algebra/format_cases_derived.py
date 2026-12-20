@@ -42,13 +42,14 @@ from dew.algebra import _generated
 from dew.algebra.shared_derived import (
     shared_component_4,
     shared_component_14,
-    shared_component_15,
+    shared_component_20,
     shared_component_21,
     shared_component_30,
     shared_component_31,
     shared_component_37,
     shared_component_38,
     shared_component_43,
+    shared_component_50,
     shared_component_51,
     shared_component_52,
     shared_component_53,
@@ -65,7 +66,7 @@ def _decode_e4m3_0(x1):
     v15 = _generated.bound(
         lax.mul_p, v14, np.array(float.fromhex('0x1.0000000000000p-9'), dtype=jnp.dtype('float32')),
         out_dtype=None)
-    v20, v21 = shared_component_51(v4, v7, v15, v13, v2, 0, jnp.dtype('uint32'), 127)
+    v20, v21 = shared_component_50(v4, v7, v15, v13, v2, 0, jnp.dtype('uint32'), 127)
     v29, = shared_component_43(
         v21, v7, v20, 126, jnp.dtype('uint32'), 0, lax.shift_left_p, 31, 2143289344, jnp.dtype('float32'))
     return (v29,)
@@ -78,7 +79,7 @@ def _decode_e5m2_0(x1):
     v15 = _generated.bound(
         lax.mul_p, v14, np.array(float.fromhex('0x1.0000000000000p-16'), dtype=jnp.dtype('float32')),
         out_dtype=None)
-    v20, v21 = shared_component_51(v4, v7, v15, v13, v2, 0, jnp.dtype('uint32'), 127)
+    v20, v21 = shared_component_50(v4, v7, v15, v13, v2, 0, jnp.dtype('uint32'), 127)
     v22 = _generated.bound(lax.or_p, v7, np.array(2139095040, dtype=jnp.dtype('uint32')))
     v23 = lax.bitcast_convert_type_p.bind(v22, new_dtype=jnp.dtype('float32'))
     v24 = _generated.bound(lax.eq_p, v21, np.array(124, dtype=jnp.dtype('uint32')))
@@ -125,18 +126,48 @@ def _e8m0_exponents_0(x1):
 
 
 def _fp8_epilogue_0(x1):
-    v2, v26, v218 = shared_component_15(
-        x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (x1.shape[0], 1, x1.shape[1]), jnp.dtype('uint32'),
-        2147483648, (2,), (0, 1), (x1.shape[0], x1.shape[1]), lax.shift_right_logical_p, 23, 255, 8388607,
-        jnp.dtype('int32'), 127, 0, (), lax.shift_left_p, 254, jnp.dtype('uint8'), jnp.dtype('float8_e4m3fn'))
-    return (v2, v218, v26)
+    v2 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('bfloat16'), weak_type=False, sharding=None)
+    v3 = lax.convert_element_type_p.bind(v2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v4 = lax.bitcast_convert_type_p.bind(v3, new_dtype=jnp.dtype('uint32'))
+    v5 = _generated.bound(lax.and_p, v4, np.array(2147483648, dtype=jnp.dtype('uint32')))
+    v6 = _generated.bound(lax.xor_p, v4, v5)
+    v7 = lax.reduce_max_p.bind(v6, axes=(1,), out_sharding=None)
+    v8 = lax.bitcast_convert_type_p.bind(v7, new_dtype=jnp.dtype('float32'))
+    v23, v37 = shared_component_21(
+        v8, x1, jnp.dtype('uint32'), lax.shift_right_logical_p, 23, 255, 8388607, jnp.dtype('int32'), 127, 0,
+        (x1.shape[0],), (), lax.shift_left_p, jnp.dtype('float32'), 254, 2147483648)
+    v38 = lax.broadcast_in_dim_p.bind(
+        v37, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
+    v39 = _generated.bound(lax.mul_p, v3, v38, out_dtype=None)
+    v40 = lax.bitcast_convert_type_p.bind(v39, new_dtype=jnp.dtype('uint32'))
+    v214, = shared_component_4(
+        v40, lax.shift_right_logical_p, 31, jnp.dtype('uint32'), 2147483647, (x1.shape[0], x1.shape[1]), (),
+        0, 1138753536, 2139095040, 23, 4294967176, jnp.dtype('int32'), lax.shift_left_p, 21, 20, 32, 127, 7)
+    v215 = lax.convert_element_type_p.bind(v214, new_dtype=jnp.dtype('uint8'), weak_type=False, sharding=None)
+    v216 = lax.broadcast_in_dim_p.bind(
+        v23, shape=(x1.shape[0], x1.shape[1]), broadcast_dimensions=(0,), sharding=None)
+    v217 = lax.bitcast_convert_type_p.bind(v215, new_dtype=jnp.dtype('float8_e4m3fn'))
+    return (v2, v217, v216)
 
 
 def _fp8_epilogue_1(x1):
-    v2, v26, v218 = shared_component_15(
-        x1, jnp.dtype('bfloat16'), jnp.dtype('float32'), (x1.shape[0], 2, 128), jnp.dtype('uint32'),
-        2147483648, (2,), (0, 1), (x1.shape[0], x1.shape[1]), lax.shift_right_logical_p, 23, 255, 8388607,
-        jnp.dtype('int32'), 127, 0, (), lax.shift_left_p, 254, jnp.dtype('uint8'), jnp.dtype('float8_e4m3fn'))
+    v2 = lax.convert_element_type_p.bind(x1, new_dtype=jnp.dtype('bfloat16'), weak_type=False, sharding=None)
+    v3 = lax.convert_element_type_p.bind(v2, new_dtype=jnp.dtype('float32'), weak_type=False, sharding=None)
+    v4 = lax.reshape_p.bind(v3, new_sizes=(x1.shape[0], 2, 128), dimensions=None, sharding=None)
+    v5 = lax.bitcast_convert_type_p.bind(v4, new_dtype=jnp.dtype('uint32'))
+    v11, = shared_component_51(
+        v5, 2147483648, jnp.dtype('uint32'), (2,), jnp.dtype('float32'), (x1.shape[0], 2, 128), (0, 1),
+        (x1.shape[0], x1.shape[1]))
+    v26, v40 = shared_component_21(
+        v11, x1, jnp.dtype('uint32'), lax.shift_right_logical_p, 23, 255, 8388607, jnp.dtype('int32'), 127, 0,
+        (x1.shape[0], x1.shape[1]), (), lax.shift_left_p, jnp.dtype('float32'), 254, 2147483648)
+    v41 = _generated.bound(lax.mul_p, v3, v40, out_dtype=None)
+    v42 = lax.bitcast_convert_type_p.bind(v41, new_dtype=jnp.dtype('uint32'))
+    v216, = shared_component_4(
+        v42, lax.shift_right_logical_p, 31, jnp.dtype('uint32'), 2147483647, (x1.shape[0], x1.shape[1]), (),
+        0, 1138753536, 2139095040, 23, 4294967176, jnp.dtype('int32'), lax.shift_left_p, 21, 20, 32, 127, 7)
+    v217 = lax.convert_element_type_p.bind(v216, new_dtype=jnp.dtype('uint8'), weak_type=False, sharding=None)
+    v218 = lax.bitcast_convert_type_p.bind(v217, new_dtype=jnp.dtype('float8_e4m3fn'))
     return (v2, v218, v26)
 
 
@@ -214,7 +245,7 @@ def _mxfp8_scale_0(x1):
 
 
 def _nvfp4_scale_0(x1):
-    v71, = shared_component_21(
+    v71, = shared_component_20(
         x1, jnp.dtype('uint32'), lax.shift_right_logical_p, 3, lax.shift_left_p, 20, 27, 2280652800,
         jnp.dtype('float32'), jnp.dtype('int32'), 127, 128, 0, 31, 2143289344)
     v72 = lax.bitcast_convert_type_p.bind(v71, new_dtype=jnp.dtype('uint32'))
