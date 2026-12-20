@@ -8,7 +8,7 @@ tests a task cuts a file by are session.py's (`session.groups`), which ci.py han
 import math
 import re
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import NamedTuple
 
 CUT = re.compile(r"(\d+)/(\d+)")
@@ -30,95 +30,47 @@ def cut_setup(tests: list[float], seconds: float, cut: int, *,
     return max(seconds - basis, 0.0) / cut
 
 
-def _effective_units(
+def _observed_prior(
     tests: list[float],
-    prior_runs: list[range],
+    raw_prior: list[range],
     setup: float,
     measured_shards: Mapping[int, float] | None,
-    keep_limit: float,
-    unit_work: Sequence[float | None] | None = None,
-) -> tuple[list[float], bool, list[tuple[range, float]]]:
-    """Per-unit lower-bound seconds for `tests`, whether any prior observed shard exceeded its
-    recorded estimate plus `setup`, and any multi-unit prior shards that exceeded `keep_limit`
-    without per-unit `pytest_work` attribution (`(run, observed_seconds)`).
-
-    When per-unit `pytest_work` attributes every unit in a prior shard, those real per-unit times
-    drive unit lower bounds directly. When attribution is unavailable for a multi-unit over-budget
-    shard, excess is spread proportionally only to guide canonical split selection into smaller
-    shards/singletons, while `unattributed_over` preserves the honest observed ceiling on every
-    overlapping candidate shard so an unattributed timeout is never hidden below budget."""
-    effective = list(tests)
-    any_excess = False
-    unattributed_over: list[tuple[range, float]] = []
-    if not measured_shards or not prior_runs:
-        return effective, False, unattributed_over
-    has_work = unit_work is not None and len(unit_work) == len(tests)
-    for index, run in enumerate(prior_runs, start=1):
+) -> tuple[list[range], list[float], list[float], list[tuple[range, float]]]:
+    """For a prior multi-shard cut's `raw_prior` ranges (preserving 1-based indices across empty
+    trailing ranges after test deletions), return `(non_empty_runs, est_weights, obs_weights,
+    indexed_observations)` where each non-empty run's observed weight is `max(est, obs)`."""
+    runs: list[range] = []
+    est_weights: list[float] = []
+    obs_weights: list[float] = []
+    observed: list[tuple[range, float]] = []
+    for index, run in enumerate(raw_prior, start=1):
         if not run:
             continue
-        obs = measured_shards.get(index)
-        if obs is None:
-            continue
-        recorded_run = sum(tests[run.start:run.stop])
-        attributed = has_work and unit_work is not None and all(
-            unit_work[unit] is not None for unit in range(run.start, run.stop)
-        )
-        if attributed and unit_work is not None:
-            for unit in range(run.start, run.stop):
-                measured_u = unit_work[unit]
-                if measured_u is not None and measured_u > effective[unit]:
-                    effective[unit] = measured_u
-                    any_excess = True
-            attr_run = sum(effective[run.start:run.stop])
-            if round(obs * 1000) > round((attr_run + setup) * 1000):
-                any_excess = True
-                target_work = max(obs - setup, attr_run)
-                if attr_run > 0:
-                    factor = target_work / attr_run
-                    for unit in range(run.start, run.stop):
-                        effective[unit] = effective[unit] * factor
-                else:
-                    share = target_work / (run.stop - run.start)
-                    for unit in range(run.start, run.stop):
-                        effective[unit] = share
-            continue
-        if round(obs * 1000) > round((recorded_run + setup) * 1000):
-            any_excess = True
-            target_work = max(obs - setup, recorded_run)
-            if recorded_run > 0:
-                factor = target_work / recorded_run
-                for unit in range(run.start, run.stop):
-                    effective[unit] = tests[unit] * factor
-            else:
-                share = target_work / (run.stop - run.start)
-                for unit in range(run.start, run.stop):
-                    effective[unit] = share
-            if (run.stop - run.start) > 1 and obs > keep_limit:
-                unattributed_over.append((run, obs))
-    return effective, any_excess, unattributed_over
+        est = sum(tests[run.start:run.stop]) + setup
+        obs = measured_shards.get(index) if measured_shards else None
+        runs.append(run)
+        est_weights.append(est)
+        if obs is not None:
+            observed.append((run, obs))
+            obs_weights.append(max(est, obs))
+        else:
+            obs_weights.append(est)
+    return runs, est_weights, obs_weights, observed
 
 
-def _apply_unattributed_floors(
-    runs: list[range],
-    weights: list[float],
-    unattributed_over: Sequence[tuple[range, float]],
-) -> list[float]:
-    """Floor every canonical group overlapping an unattributed over-budget prior shard to that shard's
-    observed duration so unattributed timeouts stay visible to scheduling and `told_over_cap`."""
-    if not unattributed_over:
-        return weights
-    out = list(weights)
-    for idx, run in enumerate(runs):
-        for hot_run, hot_obs in unattributed_over:
-            if run.start < hot_run.stop and hot_run.start < run.stop and hot_obs > out[idx]:
-                out[idx] = hot_obs
-    return out
+def _coarse_floor(run: range, observed: list[tuple[range, float]]) -> float:
+    """Lower bound on a coarsened group `run` from any overlapping or contained observed prior shards."""
+    contained = sum(obs for prior, obs in observed if run.start <= prior.start and prior.stop <= run.stop)
+    overlapping = max(
+        (obs for prior, obs in observed if run.start < prior.stop and prior.start < run.stop),
+        default=0.0,
+    )
+    return max(contained, overlapping)
 
 
 def split(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
           measured_tests: float | None = None,
-          measured_shards: Mapping[int, float] | None = None,
-          unit_work: Sequence[float | None] | None = None) -> list[float]:
+          measured_shards: Mapping[int, float] | None = None) -> list[float]:
     """The weights of the groups a file that took `seconds` as `cut` groups runs as. Of those
     seconds, what its recorded tests on the same warm/cold basis (`measured_tests`, else `sum(tests)`)
     leave is what each group paid besides its tests (its module's fixtures, imports and compiles, which
@@ -132,12 +84,10 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
     while that cut's heaviest group (applying `measured_shards` when provided, complete or partial),
     setup included, stays within `_keep_limit` and it is no finer than twice what its seconds need,
     `KEPT` of the target left to each group (`needed`), provided coarsening does not exceed
-    `_keep_limit` against observed shard floors. When an observed shard exceeds `_keep_limit`, every
-    candidate count is priced strictly on the worker's canonical `session.groups(tests, count)`
-    boundaries; real per-unit `unit_work` attributes hot units when available, and any unattributed
-    over-budget observation still recuts to isolate its tests while preserving its observed floor on
-    overlapping shards so unresolved timeouts stay visible. With no standing node durations, observed
-    indexed shard durations are preserved directly."""
+    `_keep_limit` against observed shard floors. When an observed shard exceeds `_keep_limit` without
+    recorded per-test weights explaining the excess, the known cut is retained once with its exact
+    observed shard weights so the unresolved deadline stays visible without cloning additive work.
+    With no standing node durations, observed indexed shard durations are preserved directly."""
     test_total = sum(tests)
     if test_total <= 0:
         if cut > 1 and measured_shards:
@@ -153,63 +103,29 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
     total = max(seconds, test_total + cut * setup) if measured_tests is not None and basis < test_total else seconds
     keep_limit = _keep_limit(session, target)
     raw_prior = session.groups(tests, cut) if cut > 1 else []
-    prior_runs = [run for run in raw_prior if run]
-    effective, any_excess, unattributed_over = _effective_units(
-        tests, raw_prior, setup, measured_shards if cut > 1 else None, keep_limit, unit_work=unit_work,
+    prior_runs, est_prior, obs_prior, observed = _observed_prior(
+        tests, raw_prior, setup, measured_shards if cut > 1 else None,
     )
-
-    def canonical_groups(count: int) -> tuple[list[range], list[float]]:
-        runs = [run for run in session.groups(tests, count) if run]
-        return runs, [sum(effective[run.start:run.stop]) + setup for run in runs]
-
     needed = math.ceil(session.KEPT * total / target)
     if cut > 2 * needed:
         coarse_runs = [run for run in session.groups(tests, needed) if run]
-        if not any_excess:
-            return [total * sum(tests[run.start:run.stop]) / test_total for run in coarse_runs]
-        coarse_weights = _apply_unattributed_floors(
-            coarse_runs,
-            [
-                max(total * sum(tests[run.start:run.stop]) / test_total,
-                    sum(effective[run.start:run.stop]) + setup)
-                for run in coarse_runs
-            ],
-            unattributed_over,
-        )
-        if coarse_weights and max(coarse_weights) <= keep_limit:
+        coarse_weights = [
+            max(total * sum(tests[run.start:run.stop]) / test_total, _coarse_floor(run, observed))
+            for run in coarse_runs
+        ]
+        if coarse_weights and (not observed or max(coarse_weights) <= keep_limit):
             return coarse_weights
-    prior_weights = _apply_unattributed_floors(
-        prior_runs,
-        [sum(effective[run.start:run.stop]) + setup for run in prior_runs],
-        unattributed_over,
-    )
-    if prior_weights and max(prior_weights) <= keep_limit:
-        return prior_weights
-    if not any_excess:
-        room = min(max(target - setup, target / 2), max(session.WALL_CAP - setup, 0.0))
-        count = len(session.starts(session.milliseconds(tests), round(room * 1000)))
-        return [sum(tests[run.start:run.stop]) + setup for run in session.groups(tests, count) if run]
-    recut_target = min(target, session.WALL_CAP * session.WALL_FILL)
-    keep_fit: tuple[list[range], list[float]] | None = None
-    best: tuple[list[range], list[float]] | None = None
-    best_max = math.inf
-    seen_counts: set[int] = set()
-    for candidate in range(1, len(tests) + 1):
-        runs, weights = canonical_groups(candidate)
-        if not weights or len(weights) in seen_counts:
-            continue
-        seen_counts.add(len(weights))
-        heaviest = max(weights)
-        if heaviest <= recut_target:
-            return _apply_unattributed_floors(runs, weights, unattributed_over)
-        if keep_fit is None and heaviest <= keep_limit:
-            keep_fit = (runs, weights)
-        if heaviest < best_max or (heaviest == best_max and len(weights) == len(prior_runs)):
-            best_max = heaviest
-            best = (runs, weights)
-    chosen = keep_fit if keep_fit is not None else best
-    assert chosen is not None
-    return _apply_unattributed_floors(chosen[0], chosen[1], unattributed_over)
+    if prior_runs and max(obs_prior) <= keep_limit:
+        return obs_prior
+    # Recorded per-test times do not prove a recut improves an unattributed shard timeout: keep the
+    # known cut once with its exact observed shard weights so `told_over_cap` surfaces it directly.
+    if prior_runs and max(est_prior) <= keep_limit:
+        return obs_prior
+    room = min(max(target - setup, target / 2), max(session.WALL_CAP - setup, 0.0))
+    count = len(session.starts(session.milliseconds(tests), round(room * 1000)))
+    if prior_runs and count <= len(prior_runs):
+        return obs_prior
+    return [sum(tests[run.start:run.stop]) + setup for run in session.groups(tests, count) if run]
 
 
 
@@ -251,6 +167,22 @@ class Imputed(NamedTuple):
     shard_times: Mapping[int, float] | None = None
 
 
+def _imputed_for(session, count: int, held: Mapping[int, float], tests: list[float]) -> Imputed:
+    recorded = [sum(tests[run.start:run.stop]) for run in session.groups(tests, count)] if tests else []
+    their = sum(recorded[index - 1] for index in held) if recorded else 0.0
+    pace = sum(held.values()) / their if their > 0 else None
+    middle = statistics.median(held.values())
+    missing = [index for index in range(1, count + 1) if index not in held]
+    imputed = [recorded[index - 1] * pace if pace is not None else middle for index in missing]
+    return Imputed(
+        sum(held.values()) + sum(imputed),
+        count,
+        len(missing),
+        max(held.values()),
+        dict(held) if count > 1 else None,
+    )
+
+
 def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imputed | None:
     """A file some groups of a cut of which armada measured, but no cut whole (`measured_rows` reads none), by
     its rows' seconds by their `groups`: the cut most of whose groups have rows (the finer of two alike), each
@@ -267,30 +199,47 @@ def imputed_cut(session, groups: Mapping[str, float], tests: list[float]) -> Imp
     if not counts:
         return None
     count = max(counts, key=lambda each: (len(counts[each]), each))
-    held = counts[count]
-    recorded = [sum(tests[run.start:run.stop]) for run in session.groups(tests, count)] if tests else []
-    their = sum(recorded[index - 1] for index in held) if recorded else 0.0
-    pace = sum(held.values()) / their if their > 0 else None
-    middle = statistics.median(held.values())
-    missing = [index for index in range(1, count + 1) if index not in held]
-    imputed = [recorded[index - 1] * pace if pace is not None else middle for index in missing]
-    return Imputed(
-        sum(held.values()) + sum(imputed),
-        count,
-        len(missing),
-        max(held.values()),
-        dict(held) if count > 1 else None,
-    )
+    return _imputed_for(session, count, counts[count], tests)
+
+
+def heavier_partial_cut(
+    session,
+    groups: Mapping[str, float],
+    tests: list[float],
+    *,
+    heavier_than: float,
+    exclude_cut: int | None = None,
+) -> Imputed | None:
+    """Return an imputed cut for a multi-shard partial observation in `groups` (other than `exclude_cut`)
+    whose heaviest observed shard exceeds `heavier_than` and either comes from a finer cut than
+    `exclude_cut` or exceeds the wall budget, so older whole-file or complete-cut rows never mask a
+    newer shard deadline (rows 19049, 19056)."""
+    counts: dict[int, dict[int, float]] = {}
+    for group, seconds in groups.items():
+        if found := CUT.fullmatch(group):
+            total = int(found[2])
+            if total > 1 and total != exclude_cut:
+                counts.setdefault(total, {})[int(found[1])] = seconds
+    wall_budget = session.WALL_CAP * session.WALL_FILL
+    candidates = [
+        (max(held.values()), count, held)
+        for count, held in counts.items()
+        if max(held.values()) > heavier_than
+        and (exclude_cut is None or count > exclude_cut or max(held.values()) > wall_budget)
+    ]
+    if not candidates:
+        return None
+    _, count, held = max(candidates, key=lambda item: (item[0], item[1]))
+    return _imputed_for(session, count, held, tests)
 
 
 def weighed(session, tests: list[float], seconds: float, target: float,
             measured: tuple[float, int] | None, *, measured_tests: float | None = None,
-            measured_shards: Mapping[int, float] | None = None,
-            unit_work: Sequence[float | None] | None = None) -> list[float]:
+            measured_shards: Mapping[int, float] | None = None) -> list[float]:
     """The weights of the groups the plan runs a file as, from its recorded `tests`: cut from the seconds and
     the cut its rows were `measured` at (`measured_cut`, `split`), deriving per-group setup against
     `measured_tests` when the prior cut was timed on a different warm/cold basis and applying
-    `measured_shards` and `unit_work` to retained-cut admission. Where no run measured it at
+    `measured_shards` to retained-cut admission. Where no run measured it at
     a cut of two groups or more, from the `seconds` it is estimated or measured whole at (ci.py's `weights`),
     spread over its tests as one group that paid nothing besides: an estimate's excess over the record is no
     one group's setup, and taken for one, every group the file was then cut into paid it again (2026-11-12:
@@ -302,7 +251,7 @@ def weighed(session, tests: list[float], seconds: float, target: float,
     record of 809 s, nine groups of 932 to 996 s)."""
     if measured is not None and measured[1] > 1:
         return split(session, tests, measured[0], target, measured[1],
-                     measured_tests=measured_tests, measured_shards=measured_shards, unit_work=unit_work)
+                     measured_tests=measured_tests, measured_shards=measured_shards)
     seconds = seconds if measured is None else measured[0]
     total = sum(tests)
     return split(session, [each * seconds / total for each in tests] if total > 0 else tests, seconds, target)

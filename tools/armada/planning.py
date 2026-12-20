@@ -780,10 +780,7 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         timings = ci.borrowed(timings, python)
         planned_files = file_weights(files, timings, python, recorded)
         timed = {name: item.seconds for name, item in planned_files.items()}
-        groups = file_groups(
-            planned_files, min(target, budget), recorded,
-            timings=timings, python=python, census=stamped["census"],
-        )
+        groups = file_groups(planned_files, min(target, budget), recorded)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
         marked = {name: shards[name] for name in files if name in shards}
         rows_of = [(name, "") for name in timed if name not in groups] + [
@@ -967,9 +964,13 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
         )
         whole = _project_whole(measured_item.seconds, measured_item.cut, units, basis=basis,
                                heaviest=measured_item.heaviest, cold_floor=cold_floor)
+        exclude_cut: int | None = None
+        heaviest_seen = 0.0
         if measured_item.row_shards is not None:
             row_sec = sum(measured_item.row_shards.values())
             row_shards = len(measured_item.row_shards)
+            exclude_cut = row_shards
+            heaviest_seen = max(measured_item.row_shards.values())
             row_basis = (
                 basis if measured_item.source == "rows"
                 else (_measured_basis(timings, python, name, row_shards, recorded)
@@ -977,48 +978,22 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
             )
             cut_rec = _resolved_cut(row_sec, row_shards, row_basis, cold_floor, measured_item.row_shards)
         else:
-            # Preserve partial multi-shard observations (e.g., a 900 s deadline shard with a missing
-            # sibling) independently even when an older whole-file timing exists in `files` (row 19049).
-            partial = ci.cuts.imputed_cut(ci.session, grouped.get((python, name), {}), units or [])
-            if partial is not None and partial.cut is not None and partial.cut > 1:
-                whole = max(whole, partial.heaviest or 0.0)
-                cut_rec = _resolved_cut(partial.seconds, partial.cut, None, cold_floor, partial.shard_times)
-            else:
-                cut_rec = None
+            cut_rec = None
+        # Resolve partial multi-shard deadline observations independently even when an older
+        # whole-file timing or older complete cut exists in `timings` (rows 19049, 19056).
+        partial = ci.cuts.heavier_partial_cut(
+            ci.session, grouped.get((python, name), {}), units or [],
+            heavier_than=heaviest_seen, exclude_cut=exclude_cut,
+        )
+        if partial is not None and partial.cut is not None and partial.cut > 1:
+            whole = max(whole, partial.heaviest or 0.0)
+            cut_rec = _resolved_cut(partial.seconds, partial.cut, None, cold_floor, partial.shard_times)
         resolved[name] = PlannedFile(whole, cut_rec)
     return resolved
 
 
-def _unit_work(
-    name: str,
-    recorded,
-    timings: Mapping[str, Any] | None,
-    python: str | None,
-    census: str,
-) -> list[float | None] | None:
-    """Per-unit `pytest_work` seconds matching `execution_seconds`, or None when unavailable."""
-    if not timings or not python:
-        return None
-    work = timings.get("pytest_work")
-    unit_nodes = getattr(recorded, "unit_nodes", {}).get(name)
-    if not work or not unit_nodes:
-        return None
-    prefix = f"{python}:{census}:"
-    found: list[float | None] = [
-        (
-            sum((float(work[prefix + node]) for node in nodes), 0.0)
-            if nodes and all(prefix + node in work for node in nodes)
-            else None
-        )
-        for nodes in unit_nodes
-    ]
-    return found if any(value is not None for value in found) else None
-
-
-def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded, *,
-                timings: Mapping[str, Any] | None = None,
-                python: str | None = None,
-                census: str = "0") -> dict[str, list[tuple[str, float]]]:
+def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
+                ) -> dict[str, list[tuple[str, float]]]:
     """Cut each file of `planned` heavier than `held` seconds using its pre-resolved `ResolvedCut`."""
     groups = {}
     for name, item in planned.items():
@@ -1026,9 +1001,8 @@ def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded, *,
             measured = None if item.cut is None else (item.cut.seconds, item.cut.shards)
             basis = None if item.cut is None else item.cut.basis
             shard_times = None if item.cut is None else item.cut.shard_times
-            work = _unit_work(name, recorded, timings, python, census)
             cut = ci.cuts.weighed(ci.session, recorded.units.get(name, []), item.seconds, held, measured,
-                                  measured_tests=basis, measured_shards=shard_times, unit_work=work)
+                                  measured_tests=basis, measured_shards=shard_times)
             if len(cut) == 1:
                 groups[name] = [("", max(cut[0], item.seconds))]
             else:

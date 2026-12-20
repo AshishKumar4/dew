@@ -8,7 +8,6 @@ import re
 import subprocess
 from collections.abc import Collection, Mapping
 from pathlib import Path
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
@@ -20,18 +19,16 @@ loader state as it loads it (`ci._sibling`)."""
 
 
 class RecordedPlan(NamedTuple):
-    """Standing non-site tests' recorded unit weights, cold-time floors, warm-basis unit weights, and
-    per-unit node IDs by file."""
+    """Standing non-site unit weights, cold-time floors, and warm-basis unit weights by file."""
 
     units: dict[str, list[float]]
     cold_floors: dict[str, float]
     warm_units: dict[str, list[float]]
-    unit_nodes: Mapping[str, list[list[str]]] = MappingProxyType({})
 
 
 def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
-    """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units`), per-unit
-    node IDs, and, for each file with at least one standing cold entry, its cold-time floor (sum of
+    """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units` computed once
+    per file) and, for each file with at least one standing cold entry, its cold-time floor (sum of
     `max(warm, cold)` unit weights) and its warm-basis per-unit weights so setup inferred from prior warm or
     mixed fleet cuts is measured on each prior row's actual warm/cold basis before adding cold test weights.
     When `only` is given, unrelated files in the duration record are skipped before reading marks or shared
@@ -40,21 +37,23 @@ def recorded_plan(only: Collection[str] | None = None) -> RecordedPlan:
     recorded: dict[str, list[float]] = {}
     cold_floors: dict[str, float] = {}
     warm_units: dict[str, list[float]] = {}
-    unit_nodes: dict[str, list[list[str]]] = {}
     for name, tests in parted.items():
         if only is not None and name not in only:
             continue
         if not (own := ci.run_keys.own_tests(name, tests)):
             continue
         nodes = list(own)
-        units = ci.session.unit_seconds(nodes, list(own.values()))
+        unit_groups = ci.session.units(nodes)
+        cold_vals = list(own.values())
+        units = [sum((float(cold_vals[index]) for index in group), 0.0) for group in unit_groups]
         recorded[name] = units
-        unit_nodes[name] = [[nodes[index] for index in unit] for unit in ci.session.units(nodes)]
         if any(node in cold for node in own):
             cold_floors[name] = sum(units)
             warm_map = warmed[name]
-            warm_units[name] = ci.session.unit_seconds(nodes, [warm_map[node] for node in nodes])
-    return RecordedPlan(recorded, cold_floors, warm_units, unit_nodes)
+            warm_units[name] = [
+                sum((float(warm_map[nodes[index]]) for index in group), 0.0) for group in unit_groups
+            ]
+    return RecordedPlan(recorded, cold_floors, warm_units)
 
 
 def recorded_tests() -> dict[str, list[float]]:
