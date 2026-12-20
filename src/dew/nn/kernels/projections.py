@@ -660,8 +660,16 @@ def _block_banks(matrices, *, k_major=False):
             jnp.concatenate([s for _, s in banks], axis=2))
 
 
+def _bank_dtype(matrices):
+    """One gradient store for the joined banks. With different master
+    dtypes each bank rounds from the accumulator after the split."""
+    first = matrices[0].dtype
+    return first if all(w.dtype == first for w in matrices) else at_least_fp32(
+        first, *(w.dtype for w in matrices[1:]))
+
+
 def _blockwise_backward(x, matrices, group_blocks, cotangent, interpret):
-    dtype = jnp.result_type(*matrices)
+    dtype = _bank_dtype(matrices)
     dy, dy_scales = rows_quantized(cotangent)
     blocks, blocks_scales = _block_banks(matrices)
     # The matrices `[groups, depth, width]`: the input gradient's, K-major over the width it contracts.
@@ -695,15 +703,6 @@ _blockwise_projection = bind(
     Statement("test_a_recipe_projection_holds_every_reverse_order",
               law=Reverse(_projection_forward, _projection_backward), nondiff_argnums=(3, 4)),
     Realization(_projection_value, kind=Surrogate()))
-
-
-def _blockwise_joined_backward(out_dtype, interpret, residuals, cotangents):
-    """Use the same contraction and rounding as the gate and up projection joined by the layer."""
-    del out_dtype
-    x, matrices, groups = residuals
-    d_x, d_w = _blockwise_backward(x, matrices, groups, jnp.concatenate(cotangents, axis=-1), interpret)
-    return d_x, tuple(part.astype(w.dtype) for part, w in zip(jnp.split(d_w, len(matrices), axis=-1),
-                                                              matrices, strict=True))
 
 
 def _blockwise_gated_value(rows, rows_scales, w_ins, w_down, group_blocks, activation, out_dtype,
@@ -831,8 +830,8 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     projection's rows and the first projections' cotangents, as the projections apart pad them: the down
     kernel gradient and the first ones quantize their rows along the tokens, which an activation of the
     padding (nonzero, or of a nonfinite derivative at zero) would enter. Where its first projections run as
-    one product (a grouped chain's), their reverse mode that one's (`joined`, the recipe's,
-    `_mx_joined_backward`): the rows' cotangent one product of theirs side by side, as the joined
+    one product (a grouped chain's), their reverse mode that one's (`joined`): the rows' cotangent
+    one product of theirs side by side, as the joined
     projection apart forms it. A kept hidden activation (`_chain_forward`'s) the down projection's rows as
     the forward stored them, none formed again."""
     x, w_ins, w_down, group_blocks, products, *hidden = residuals
@@ -845,8 +844,10 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     d_products = tuple(jnp.where(kept, d_product, jnp.zeros((), d_product.dtype))
                        for d_product in pulled(d_activated))
     if joined is not None:
-        d_x, d_w_ins = joined(out_dtype, interpret, (x, w_ins, group_blocks), d_products)
-        return d_x, d_w_ins, d_w_down
+        dy = jnp.concatenate(d_products, axis=-1)
+        d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret)
+        pieces = jnp.split(d_w, len(w_ins), axis=-1)
+        return d_x, tuple(part.astype(w.dtype) for part, w in zip(pieces, w_ins, strict=True)), d_w_down
     pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks), d_product)
                    for w_in, d_product in zip(w_ins, d_products, strict=True)]
     d_x = functools.reduce(jnp.add, [d_rows for d_rows, *_ in pulled_back])
@@ -998,30 +999,19 @@ def _one_group_tokens(x: jax.Array, group_blocks: jax.Array) -> tuple[jax.Array,
 def _mx_backward(out_dtype, interpret, residuals, cotangent, rounded=None):
     del out_dtype
     x, w, group_blocks = residuals
-    d_x = _mx_input_gradient(x, (w,), group_blocks, cotangent, interpret, rounded)
-    return (*with_gradients_formed(d_x, _matrix_gradient(x, w, group_blocks, cotangent, interpret)), None)
+    return (*_mx_gradients(x, (w,), group_blocks, cotangent, interpret, rounded), None)
 
 
-def _mx_joined_backward(out_dtype, interpret, residuals, cotangents, rounded=None) -> tuple:
-    """The gradients of MX projections of the same rows by matrices side by side (`residuals`' `(x, w_ins,
-    group_blocks)`; each matrix's cotangent of `cotangents`) as one projection of the matrices joined takes
-    them (`recipe_joined`'s): the rows' one product of the cotangents side by side and the matrices'
-    quantizations joined (`_mx_input_gradient`), each matrix's its own projection's
-    (`_matrix_gradient`, the joined one's columns bitwise). The rows' gradient and the matrices'."""
-    del out_dtype
-    x, w_ins, group_blocks = residuals
-    d_x = _mx_input_gradient(x, w_ins, group_blocks, jnp.concatenate(cotangents, axis=-1), interpret, rounded)
-    return with_gradients_formed(d_x, tuple(_matrix_gradient(x, w, group_blocks, cotangent, interpret)
-                                            for w, cotangent in zip(w_ins, cotangents, strict=True)))
-
-
-def _mx_input_gradient(x, matrices: tuple, group_blocks, cotangent, interpret, rounded) -> jax.Array:
-    """An MX projection's rows' gradient: the cotangent (`[rows, width]`, the matrices' columns side by side)
-    quantized along the width times the matrices quantized along it (`_mx_quantized_product`), in `x`'s
-    dtype."""
-    return _mx_quantized_product(cotangent, tuple(as_groups(w) for w in matrices), group_blocks,
-                                 transpose=False, rounded=rounded, out_dtype=x.dtype, interpret=interpret,
-                                 decoded=_mx_decoded(cotangent.dtype, *(w.dtype for w in matrices)))
+def _mx_gradients(x, matrices: tuple, group_blocks, cotangent, interpret, rounded=None):
+    """Both gradients use the same joined cotangent. Its columns are
+    independent when quantizing and contracting over tokens."""
+    banks = tuple(as_groups(w) for w in matrices)
+    d_x = _mx_quantized_product(cotangent, banks, group_blocks, transpose=False, rounded=rounded,
+                                out_dtype=x.dtype, interpret=interpret,
+                                decoded=_mx_decoded(cotangent.dtype, *(w.dtype for w in matrices)))
+    shape = (*matrices[0].shape[:-1], cotangent.shape[-1])
+    bank = jax.ShapeDtypeStruct(shape, _bank_dtype(matrices))
+    return with_gradients_formed(d_x, _matrix_gradient(x, bank, group_blocks, cotangent, interpret))
 
 
 _UNSLICED = ((), ())
@@ -1029,7 +1019,11 @@ _CROSS_TERMS = ((0, 0, 1), (0, 1, 0))
 """Left and right slices along K. The contraction sums A₀B₀ + A₀B₁ + A₁B₀ in one accumulator."""
 
 
-def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), order=_UNSLICED):
+def _column_scales(width):
+    return Side(jax.ShapeDtypeStruct((width,), jnp.float32), ("columns",))
+
+
+def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), order=_UNSLICED, spans=None):
     """Contract over each group's tokens. A single bank can use the ordinary product with
     the unused rows masked. NVFP4 carries the tensor scales from the forward and input
     gradient. An off-template MXFP8 gradient quantizes directly to decoded values."""
@@ -1048,26 +1042,28 @@ def _matrix_gradient(x, w, group_blocks, cotangent, interpret, *, scales=(), ord
     def encoded(tiled, live=None):
         if scales:
             rows = NvFp4Block.quantized(x, scales[0], transpose=True, slices=order[0], tiled=tiled)
-            dy = NvFp4Block.quantized(tokens, scales[1], transpose=True, live=live, slices=order[1],
-                                       tiled=tiled)
-            return rows, dy, (rows.scale, dy.scale)
+            dy, _, sides = _nvfp4_columns(tokens, scales[1], spans, order[1], tiled, live=live)
+            if one is None:
+                sides = (rows.scale, *(sides or (dy.scale,)))
+            return rows, dy, sides
         return (MxFp8.quantized(x, transpose=True, tiled=tiled),
                 MxFp8.quantized(tokens, transpose=True, tiled=tiled, live=live), ())
 
     if one is not None:
         live, blocks = one
+        columns = None if spans is None else _column_scales(cotangent.shape[-1])
         plan = scaled_plan(left, right, blocks, interpret=interpret, whole=whole, dtypes=(w.dtype,),
-                           decoded=decoded)
+                           decoded=decoded, weight_factors=columns)
         if scales or plan.tiled:
-            rows, dy, _ = encoded(plan.tiled, live)
-            (value,) = plan(rows, dy)
+            rows, dy, sides = encoded(plan.tiled, live)
+            (value,) = plan(rows, dy, *sides)
             return as_given(value[None], w)
     else:
         counts = group_blocks * len(order[0]) if order[0] else group_blocks
         finish = NO_HOOK
         if scales:
             vectors = (Side(jax.ShapeDtypeStruct((x.shape[1],), jnp.float32), ("rows",)),
-                       Side(jax.ShapeDtypeStruct((cotangent.shape[1],), jnp.float32), ("columns",)))
+                       _column_scales(cotangent.shape[1]))
             finish = Hook(ColumnLocal(quantized.tensor_scaled, rows_local=True), vectors)
         plan = gradient_plan(left, right, counts, op, interpret, whole, w.dtype, epilogue=finish)
         if scales or plan.tiled:
@@ -1200,19 +1196,18 @@ def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
     own, each exactly as known when it is quantized. `spans`, where given, the widths of the projections
     whose matrices `w`'s columns hold side by side (`joined_columns`, row 16536): each quantized as its own
     matrix at its own tensor scale and its cotangent at its own, the forward one product of them all, each
-    span's columns scaled by its own after the sums, and its gradients each span's own (`_nvfp4_spanned`).
+    span's columns scaled by its own after the sums, and its gradients each span's own (`_nvfp4_columns`).
     With `sliced`, each operand contributes both its quantization and its quantized residual. The forward
     and both gradients include the two first-order corrections in the same product (`_CROSS_TERMS`)."""
     if spans is not None and weight_scale is not None:
         raise ValueError("a matrix's columns joined as several projections' (`spans`) take each one's own "
                          "tensor scale, not one of a whole matrix (`kept_columns`)")
-    return _nvfp4_projection(x, w, group_blocks, tensor_scale, weight_scale, jnp.dtype(out_dtype),
-                             interpret_on_cpu, spans, _CROSS_TERMS if sliced else _UNSLICED)
+    return _nvfp4_projection(x, w, group_blocks, tensor_scale, weight_scale, spans,
+                             _CROSS_TERMS if sliced else _UNSLICED, jnp.dtype(out_dtype), interpret_on_cpu)
 
 
-def _nvfp4_value(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret, spans, order):
-    return _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret, spans,
-                          order)[0]
+def _nvfp4_value(*args):
+    return _nvfp4_forward(*args)[0]
 
 
 @whole_first
@@ -1273,23 +1268,17 @@ def _nvfp4_plan(x, matrix, groups, out_dtype, interpret, order, *, transpose=Tru
                        dtypes=(out_dtype,), weight_factors=weight_factors)
 
 
-def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret, spans, order):
+def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, spans, order, out_dtype, interpret):
     """The NVFP4 projection's value and its residuals: the operands and the tensor scales its quantization
     took (`x`'s own where no delayed scale was given, `w`'s own where no whole matrix's was, each span's own
-    where `w` joins several, `_nvfp4_spanned`), which its backward quantizes the same tensors at again, each
+    where `w` joins several, `_nvfp4_columns`), which its backward quantizes the same tensors at again, each
     scale one reduction of its tensor a step, not one a quantization (row 14083)."""
     bank = as_groups(w)
-    factors = (None if spans is None else
-               Side(jax.ShapeDtypeStruct((bank.shape[-1],), jnp.float32), ("columns",)))
+    factors = None if spans is None else _column_scales(bank.shape[-1])
     plan = _nvfp4_plan(x, bank, group_blocks, out_dtype, interpret, order, weight_factors=factors)
     rows = NvFp4Block.quantized(x, tensor_scale, slices=order[0], tiled=plan.tiled)
     x_scale = rows.scale if tensor_scale is None else None
-    if spans is None:
-        matrices = NvFp4Block.quantized(bank, weight_scale, transpose=True, slices=order[1], tiled=plan.tiled)
-        scales, sides = matrices.scale, ()
-    else:
-        matrices, scales, columns = _nvfp4_spanned(bank, spans, order[1], plan.tiled)
-        sides = (columns,)
+    matrices, scales, sides = _nvfp4_columns(bank, weight_scale, spans, order[1], plan.tiled)
     (value,) = plan(rows, matrices, *sides)
     return value, (x, w, group_blocks, (x_scale, scales))
 
@@ -1300,68 +1289,61 @@ def _span_edges(spans: Sequence[int]) -> list[tuple[int, int]]:
     return list(zip([0, *ends[:-1]], ends, strict=True))
 
 
-def _nvfp4_spanned(matrices: jax.Array, spans: Sequence[int], right: tuple, tiled: bool):
-    """Join independently quantized columns. The epilogue reads a scale per
-    column and the reverse reuses the same scalars one projection at a time."""
+def _nvfp4_columns(matrices, scales, spans, right, tiled, *, live=None):
+    """Encode the columns of a bank or its cotangent. Each joined member
+    keeps its own tensor scale, broadcast over its columns in the epilogue."""
     from dew.nn.kernels.templates.mosaic_sm100 import SCALE_ROWS
 
+    if spans is None:
+        bank = NvFp4Block.quantized(matrices, scales, transpose=True, slices=right, tiled=tiled, live=live)
+        return bank, bank.scale, ()
     tiled = tiled and all(width % SCALE_ROWS == 0 for width in spans)
-    members = [NvFp4Block.quantized(matrices[..., start:end], transpose=True, slices=right, tiled=tiled)
-               for start, end in _span_edges(spans)]
+    given = (None,) * len(spans) if scales is None else scales
+    members = [NvFp4Block.quantized(matrices[..., start:end], scale, transpose=True, slices=right,
+                                     tiled=tiled, live=live)
+               for (start, end), scale in zip(_span_edges(spans), given, strict=True)]
     codes = jnp.concatenate([member.codes for member in members], axis=-2)
     factors = jnp.concatenate([member.scales for member in members], axis=-4 if tiled else -2)
     scales = tuple(member.scale for member in members)
     columns = jnp.concatenate([jnp.broadcast_to(scale, (width,))
                                for scale, width in zip(scales, spans, strict=True)])
-    return NvFp4Block(codes, factors, jnp.float32(1), tiled), scales, columns
+    return NvFp4Block(codes, factors, jnp.float32(1), tiled), scales, (columns,)
 
 
-def _nvfp4_backward(out_dtype, interpret, residuals, cotangent, order=_UNSLICED):
-    """The NVFP4 projection's gradients (`nvfp4_projection`'s surrogate). `residuals`, `_nvfp4_forward`'s,
-    or a chain's operands alone (`_chain_pulled`), whose tensor scales are their own here; the cotangent's
-    tensor scale taken once for both its quantizations (row 14083)."""
+def _nvfp4_backward(spans, order, out_dtype, interpret, residuals, cotangent):
+    """Quantize each cotangent at its own scale. Input gradients round
+    independently, then sum in reverse projection order. Weight gradients
+    contract the common rows once, with the same scale per span of columns."""
     del out_dtype
     x, w, group_blocks, *held = residuals
     x_scale, w_scale = held[0] if held else (None, None)
-    d_x, d_w = _nvfp4_gradients(x, w, group_blocks, x_scale, w_scale, cotangent, interpret, order)
-    return (*with_gradients_formed(d_x, d_w), None, None, None)
 
+    def input_gradient(matrix, scale, dy):
+        bank = as_groups(matrix)
+        dx = _nvfp4_plan(dy, bank, group_blocks, x.dtype, interpret, order, transpose=False)
+        pulled = NvFp4Block.quantized(dy, slices=order[0], tiled=dx.tiled)
+        weights = NvFp4Block.quantized(bank, scale, slices=order[1], tiled=dx.tiled)
+        (gradient,) = dx(pulled, weights)
+        return gradient, pulled.scale
 
-def _nvfp4_projection_backward(out_dtype, interpret, spans, order, residuals, cotangent):
-    """`nvfp4_projection`'s gradients: `_nvfp4_backward`'s, or where its matrix joins several projections'
-    (`spans`) each span's as apart (each its matrix's and its cotangent's own tensor scales), the input's
-    summed over them as a layer's autodiff sums its projections' (the last first), the matrix's side by
-    side."""
     if spans is None:
-        return _nvfp4_backward(out_dtype, interpret, residuals, cotangent, order)
-    x, w, group_blocks, (x_scale, scales) = residuals
-    parts = [_nvfp4_gradients(x, w[..., start:end], group_blocks, x_scale, scale, cotangent[..., start:end],
-                              interpret, order)
-             for (start, end), scale in zip(_span_edges(spans), scales, strict=True)]
-    d_x = functools.reduce(jnp.add, [d_x for d_x, _ in reversed(parts)])
-    d_w = jnp.concatenate([d_w for _, d_w in parts], axis=-1)
+        d_x, dy_scale = input_gradient(w, w_scale, cotangent)
+    else:
+        gradients = (input_gradient(w[..., start:end], scale, cotangent[..., start:end])
+                     for (start, end), scale in zip(_span_edges(spans), w_scale, strict=True))
+        parts, dy_scale = zip(*gradients, strict=True)
+        d_x = functools.reduce(jnp.add, reversed(parts))
+    d_w = _matrix_gradient(x, w, group_blocks, cotangent, interpret, scales=(x_scale, dy_scale),
+                           order=order, spans=spans)
     return (*with_gradients_formed(d_x, d_w), None, None, None)
 
-
-def _nvfp4_gradients(x, w, group_blocks, x_scale, w_scale, cotangent, interpret, order):
-    """The NVFP4 projection's input and matrix gradients (`_nvfp4_backward`'s, before they are formed): its
-    cotangent quantized at its own tensor scale, taken once for both its quantizations (row 14083)."""
-    bank = as_groups(w)
-    dx = _nvfp4_plan(cotangent, bank, group_blocks, x.dtype, interpret, order, transpose=False)
-    pulled = NvFp4Block.quantized(cotangent, slices=order[0], tiled=dx.tiled)
-    matrices = NvFp4Block.quantized(bank, w_scale, slices=order[1], tiled=dx.tiled)
-    (d_x,) = dx(pulled, matrices)
-
-    d_w = _matrix_gradient(x, w, group_blocks, cotangent, interpret, scales=(x_scale, pulled.scale),
-                           order=order)
-    return d_x, d_w
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor
 # scales constants of the step (a delayed recipe's, its history's; a whole matrix's), no gradient through
 # them.
 _nvfp4_projection = bind(
     Statement("test_a_recipe_projection_holds_every_reverse_order",
-              law=Reverse(_nvfp4_forward, _nvfp4_projection_backward), nondiff_argnums=(5, 6, 7, 8)),
+              law=Reverse(_nvfp4_forward, _nvfp4_backward), nondiff_argnums=(5, 6, 7, 8)),
     Realization(_nvfp4_value, kind=Surrogate()))
 
 
@@ -1385,10 +1367,10 @@ class _Chain(NamedTuple):
     joined: Callable | None = None
 
 
-_CHAINS = {"blockwise_fp8": _Chain(_chain_value, _projection_backward, _blockwise_joined_backward),
-           "mxfp8": _Chain(functools.partial(_scaled_chain_value, "mxfp8"), _mx_backward,
-                            _mx_joined_backward),
-           "nvfp4": _Chain(functools.partial(_scaled_chain_value, "nvfp4"), _nvfp4_backward)}
+_CHAINS = {"blockwise_fp8": _Chain(_chain_value, _projection_backward, _blockwise_backward),
+           "mxfp8": _Chain(functools.partial(_scaled_chain_value, "mxfp8"), _mx_backward, _mx_gradients),
+           "nvfp4": _Chain(functools.partial(_scaled_chain_value, "nvfp4"),
+                            functools.partial(_nvfp4_backward, None, _UNSLICED))}
 """The recipe chains (`recipe_chain`, `_chained`) by their recipe's name (`RECIPES`'): an MLP's projections
 whose down projection's rows its up projection's epilogue quantizes, each block's scale its own columns'
 (blockwise FP8's 128, MXFP8's 32, NVFP4's 16), whole in every tile an epilogue reads out. Current-scaled

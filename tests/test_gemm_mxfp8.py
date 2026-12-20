@@ -775,6 +775,7 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them, and
     its gate and up banks joined as their codes alone (`MxFp8.concatenated`), never copied whole."""
     from dew.nn import programs
+    from dew.nn.kernels.lowered import kernel_launches
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
     (rows, gate, up, down, _), activation = _gated_experts(sizes)
@@ -785,9 +786,15 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
 
     specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
-          generation.run_precision(preset), projection_role("experts"), generation.routes() as routes):
-        lowered = jax.jit(step).lower(*specs)
-        program = jax.make_jaxpr(step)(*specs)
+          generation.run_precision(preset), projection_role("experts")):
+        with generation.routes() as routes:
+            lowered = jax.jit(step).lower(*specs)
+            program = jax.make_jaxpr(step)(*specs)
+        trained = jax.jit(with_gradients(step)).lower(*specs, specs[0])
+    # The down matrix and the joined gate/up bank each contract the routed rows once.
+    gradients = [(shape, count) for call, count in kernel_launches(trained)
+                 if call.name.startswith("dew_tgmm") for shape, _ in call.signature[1]]
+    assert sorted(gradients) == [((3, 128, 512), 1), ((3, 256, 128), 1)]
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
