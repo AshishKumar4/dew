@@ -237,7 +237,8 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
     cpu_mesh = MeshSpec().build(jax.devices("cpu"))
     cpu_trainer = fine_tune(cpu_mesh, dtype="float32")
     cpu_state, _, _ = cpu_trainer.place()
-    compiled = cpu_trainer.compile(cpu_state, batch)
+    with cpu_trainer._compiler.recording_pretrace():
+        compiled = cpu_trainer.compile(cpu_state, batch)
     assert compiled is not None and cpu_trainer._compiler._last_pretrace is not None
     assert cpu_trainer._shape.split is not None
     cpu_devices = list(cpu_mesh.devices.flat)
@@ -248,7 +249,7 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         pre_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
         links=cpu_links, gathered=pre_info.gathered, inspection=pre_info.inspection,
         sampled_passes=pre_info.sampled_passes, staging_sites=pre_info.staging_sites,
-        split=cpu_trainer._shape.split, rung=pre_info.rung)
+        split=cpu_trainer._shape.split, rung=pre_info.rung, examples=pre_info.examples)
     assert cpu_key is not None
     exe = cpu_trainer.executable
     assert exe is not None
@@ -322,7 +323,8 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
     with pytest.raises(ValueError):
         AheadOfTime.load(broken_path)
 
-    # Row 18790: when any peer rank disagrees on local pre-trace eligibility, no rank calls `loaded`.
+    # Row 18790 & 18879: when any peer rank disagrees on local pre-trace eligibility (voted inside
+    # `agreed_values`), no rank calls `loaded`.
     diverged = fine_tune(cpu_mesh, dtype="float32", ahead=synthetic_ahead)
     load_attempts = 0
 
@@ -331,13 +333,13 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
         load_attempts += 1
         raise AssertionError("Executable.loaded must not run after peer pretrace disagreement")
 
-    def peer_local_miss(value):
-        if isinstance(value, dict) and "ready" in value:
-            return [value, value]
-        return [value, None]
+    def peer_local_miss(phase, operation, said):
+        assert phase == "pre-trace key"
+        local = operation()
+        return local, [said(local), None]
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(compiler_mod, "from_every_process", peer_local_miss)
+        mp.setattr(compiler_mod, "agreed_values", peer_local_miss)
         mp.setattr(Executable, "loaded", forbid_load)
         div_state, _, _ = diverged.place()
         assert diverged._compiler.pretrace_admit(
@@ -348,14 +350,16 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
     # both pre-trace load AND drop the divergent artifact so both ranks take one shared live fallback.
     split_diverged = fine_tune(cpu_mesh, dtype="float32", ahead=synthetic_ahead)
 
-    def peer_different_split(value):
-        if isinstance(value, dict) and isinstance(value.get("id"), dict):
-            other_id = {**value["id"], "program": "peer-split-2", "split": 2}
-            return [value, {**value, "id": other_id}]
-        return [value, True]
+    def peer_different_split(phase, operation, said):
+        assert phase == "pre-trace key"
+        local = operation()
+        spoken = said(local)
+        assert isinstance(spoken, dict) and isinstance(spoken.get("id"), dict)
+        other_id = {**spoken["id"], "program": "peer-split-2", "split": 2}
+        return local, [spoken, {**spoken, "id": other_id}]
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(compiler_mod, "from_every_process", peer_different_split)
+        mp.setattr(compiler_mod, "agreed_values", peer_different_split)
         mp.setattr(Executable, "loaded", forbid_load)
         sd_state, _, _ = split_diverged.place()
         assert split_diverged._compiler.pretrace_admit(
@@ -385,16 +389,53 @@ def _check_pretrace_fit_and_migration(cpu_mesh, batch, synthetic_ahead, tmp_path
 
 
 def _check_pretrace_fit_and_rollback(cpu_mesh, batch) -> None:
-    """Row 18791: fresh public `Trainer.fit` with a matching pre-trace artifact performs zero loss traces,
-    validates local eligibility once, judges unplaced memory with `placed=False` through `Unplaced`, and
-    leaves the ladder/base rung pristine when a stale artifact misses."""
+    """Rows 18791, 18875, 18876, 18878, 18879, 18880: verify zero loss traces on public `Trainer.fit`,
+    unplaced/placed admission, rung rollback on miss, packaging-only pre-trace metadata without repeated
+    `layer_gathers`, `examples` budget keying, TPU compiler sealing, pre-links rank agreement, and
+    `agreed_values` error propagation."""
     from dew.nn.kernels.generation import gpu_target
+    from dew.training import compiler as compiler_mod
     from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for
     from dew.training.planning import Planned, Room
 
+    # Row 18880: live `Trainer.fit` skips `_record_pretrace` and never invokes a second `layer_gathers`.
+    live_gathers, live_digests = 0, 0
+    real_gathers = compiler_mod.layer_gathers
+    real_digest = compiler_mod.step_digest
+
+    def spy_gathers(*args, **kwargs):
+        nonlocal live_gathers
+        live_gathers += 1
+        return real_gathers(*args, **kwargs)
+
+    def spy_digest(*args, **kwargs):
+        nonlocal live_digests
+        live_digests += 1
+        return real_digest(*args, **kwargs)
+
+    plain_fit = fine_tune(cpu_mesh, dtype="float32")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(compiler_mod, "layer_gathers", spy_gathers)
+        mp.setattr(compiler_mod, "step_digest", spy_digest)
+        plain_fit.fit(batch, steps=1, log_every=1)
+    assert plain_fit._compiler._last_pretrace is None
+    assert live_digests == 0, live_digests
+
+    # Packaging (`recording_pretrace`) captures `_last_pretrace` while reusing the accepted candidate's
+    # cached gather size (same `layer_gathers` call count as live fit, no extra `jax.eval_shape`).
+    pack_gathers = 0
+
+    def spy_pack_gathers(*args, **kwargs):
+        nonlocal pack_gathers
+        pack_gathers += 1
+        return real_gathers(*args, **kwargs)
+
     fit_base = fine_tune(cpu_mesh, dtype="float32")
-    fit_base.fit(batch, steps=1, log_every=1)
+    with pytest.MonkeyPatch.context() as mp, fit_base._compiler.recording_pretrace():
+        mp.setattr(compiler_mod, "layer_gathers", spy_pack_gathers)
+        fit_base.fit(batch, steps=1, log_every=1)
     assert fit_base.executable is not None and fit_base._compiler._last_pretrace is not None
+    assert pack_gathers == live_gathers, (pack_gathers, live_gathers)
     assert fit_base._shape.split is not None
     fit_exe = fit_base.executable
     fit_info = fit_base._compiler._last_pretrace
@@ -405,7 +446,8 @@ def _check_pretrace_fit_and_rollback(cpu_mesh, batch) -> None:
         fit_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
         links=fit_links, gathered=fit_info.gathered, inspection=fit_info.inspection,
         sampled_passes=fit_info.sampled_passes, staging_sites=fit_info.staging_sites,
-        split=fit_base._shape.split, rung=fit_info.rung)
+        split=fit_base._shape.split, rung=fit_info.rung, examples=fit_info.examples)
+    assert fit_key is not None
     fit_ahead = AheadOfTime(
         cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "synthetic",
         Executable.of(fit_exe), flops=fit_base.step_flops, argument_bytes=0, output_bytes=0,
@@ -436,6 +478,208 @@ def _check_pretrace_fit_and_rollback(cpu_mesh, batch) -> None:
             unplaced=refused_start.unplaced(cpu_mesh)) is None
     assert refused_trainer._compiler.ahead is fit_ahead and refused_trainer._compiler.unplaced is None
     _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe)
+    _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead)
+    _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe)
+
+
+def _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead) -> None:
+    """Rows 18875, 18876: verify changing only `examples` invalidates pre-trace reuse in public
+    `Trainer.fit(examples=N)` and TPU pre-trace admission seals `libtpu` via `tpu_compiler_identity`."""
+    from dew.data import Memory
+    from dew.data.pipeline import Pipeline
+    from dew.nn.kernels.generation import compile_only_tpus, gpu_target, tpu_topology
+    from dew.training import ahead as ahead_mod, compiler as compiler_mod
+    from dew.training.ahead import (
+        AheadOfTime,
+        BuildTarget,
+        Executable,
+        NotTheStepCompiledAhead,
+        pretrace_key_for,
+    )
+
+    # Row 18875: build pre-trace artifact from `Trainer.fit(examples=8)` on a streamed Dataset chain
+    # (`.read("streamed")` keeps `order_records=None` so `Stepping.shape.examples == 8`) and verify
+    # `examples=8` hits with zero `candidate_for` traces while `examples=16` (changing only budget) misses.
+    text_rows = np.asarray(batch["text"])
+    n_rows = int(text_rows.shape[0])
+    dataset = Pipeline(Memory({"text": np.concatenate([text_rows, text_rows], axis=0)})).read(
+        "streamed").batch(n_rows)
+    ex_trainer = fine_tune(cpu_mesh, dtype="float32")
+    with ex_trainer._compiler.recording_pretrace():
+        ex_trainer.fit(dataset, examples=n_rows, log_every=1)
+    assert ex_trainer.executable is not None and ex_trainer._compiler._last_pretrace is not None
+    assert ex_trainer._shape.split is not None
+    ex_info = ex_trainer._compiler._last_pretrace
+    assert ex_info.examples == n_rows
+    cpu_devices = list(cpu_mesh.devices.flat)
+    cpu_target = gpu_target()
+    ex_links = ex_trainer._compiler.links(cpu_mesh)
+    ex_key = pretrace_key_for(
+        ex_info.digest, target=cpu_target, devices=cpu_devices, mesh_shape=cpu_mesh.shape,
+        links=ex_links, gathered=ex_info.gathered, inspection=ex_info.inspection,
+        sampled_passes=ex_info.sampled_passes, staging_sites=ex_info.staging_sites,
+        split=ex_trainer._shape.split, rung=ex_info.rung, examples=ex_info.examples)
+    assert ex_key is not None and ex_key["examples"] == n_rows
+    ex_exe = ex_trainer.executable
+    ahead_ex = AheadOfTime(
+        cpu_target.generation, len(cpu_devices), dict(cpu_mesh.shape), "synthetic-ex",
+        Executable.of(ex_exe), flops=ex_trainer.step_flops, argument_bytes=0, output_bytes=0,
+        alias_bytes=0, temp_bytes=0, code_bytes=0, links=dict(ex_links),
+        target=cpu_target, plan=ex_trainer.plan,
+        built=BuildTarget.of(cpu_devices), pretrace_key=ex_key, copies=())
+    real_cand = compiler_mod.candidate_for
+
+    def run_budget(examples: int, *, expect_mismatch: bool) -> tuple[int, int]:
+        traces, loads = 0, 0
+
+        def count_cand(*args, **kwargs):
+            nonlocal traces
+            traces += 1
+            return real_cand(*args, **kwargs)
+
+        def count_load(self, devices):
+            nonlocal loads
+            loads += 1
+            return ex_exe
+
+        runner = fine_tune(cpu_mesh, dtype="float32", ahead=ahead_ex)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(compiler_mod, "candidate_for", count_cand)
+            mp.setattr(Executable, "loaded", count_load)
+            mp.setattr(AheadOfTime, "derived_for", lambda self, _device: self.target)
+            if expect_mismatch:
+                with pytest.raises(NotTheStepCompiledAhead):
+                    runner.fit(dataset, examples=examples, log_every=1)
+            else:
+                runner.fit(dataset, examples=examples, log_every=1)
+        return traces, loads
+
+    assert run_budget(n_rows, expect_mismatch=False) == (0, 1)
+    miss_traces, miss_loads = run_budget(2 * n_rows, expect_mismatch=True)
+    assert miss_traces > 0 and miss_loads == 0, (miss_traces, miss_loads)
+
+    # Row 18876: TPU pre-trace keys and admission seal `libtpu` via `dew._builds.tpu_compiler_identity`.
+    tpu_devices = compile_only_tpus(tpu_topology("v5e", 1))
+    tpu_built = BuildTarget.of(tpu_devices)
+    live_tpu_key = pretrace_key_for(
+        "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
+        gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1, rung={})
+    assert live_tpu_key is not None and isinstance(live_tpu_key["tpu_compiler"], str)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ahead_mod, "tpu_compiler_identity", lambda: "libtpu:build-a")
+        key_a = pretrace_key_for(
+            "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
+            gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1, rung={})
+        assert key_a is not None and key_a["tpu_compiler"] == "libtpu:build-a"
+        tpu_ahead = dataclasses.replace(fit_ahead, built=tpu_built, pretrace_key=key_a)
+        assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is True
+        mp.setattr(ahead_mod, "tpu_compiler_identity", lambda: "libtpu:build-b")
+        key_b = pretrace_key_for(
+            "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
+            gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1, rung={})
+        assert key_b is not None and key_b["tpu_compiler"] == "libtpu:build-b"
+        assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is False
+        assert tpu_ahead.pretrace_admits(key_b, devices=tpu_devices, has_sampled=False) is False
+        mp.setattr(ahead_mod, "tpu_compiler_identity", lambda: None)
+        assert pretrace_key_for(
+            "tpu-digest", target=cpu_target, devices=tpu_devices, mesh_shape={"data": 1}, links={},
+            gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1,
+            rung={}) is None
+        assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is False
+
+
+def _check_pretrace_links_and_errors(cpu_mesh, batch, fit_ahead, fit_exe) -> None:
+    """Rows 18878, 18879, 18907: `_plan` agrees on `self.ahead` before calling `self.links(mesh)`, never
+    caches rejected artifact links in `_ahead_links`/`_bandwidths`, wraps local key validation errors inside
+    `agreed_values`, catches `CommunicatorRoom` on load via `admitted_or_missed`, and defers `unplaced()`
+    until `fits()` succeeds."""
+    from dew import communicators
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import Link
+    from dew.training import ahead as ahead_mod, compiler as compiler_mod
+    from dew.training.ahead import Executable
+    from dew.training.planning import Planned, Room
+
+    tp_mesh = MeshSpec(tensor=2).build(compile_only_gpus("sm90", 2))
+    artifact_link = Link(1.23e11, 1.0e15)
+    linked_ahead = dataclasses.replace(fit_ahead, links={"tensor": artifact_link})
+    tp_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=linked_ahead)
+    tp_trainer.place()
+    assert tp_trainer._compiler.links(tp_mesh)["tensor"].bytes_per_second == artifact_link.bytes_per_second
+    assert (tp_mesh, "tensor") not in tp_trainer._compiler._bandwidths
+    tp_trainer._compiler.ahead = None
+    assert tp_trainer._compiler._ahead_links == {}
+    assert tp_trainer._compiler.links(tp_mesh)["tensor"].bytes_per_second != artifact_link.bytes_per_second
+
+    order_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=linked_ahead)
+    order_state, _, _ = order_trainer.place()
+    events: list[tuple[str, bool]] = []
+    real_links = compiler_mod.StepCompiler.links
+
+    def spy_links(self, mesh_arg):
+        events.append(("links", self.ahead is None))
+        return real_links(self, mesh_arg)
+
+    def peer_missing_ahead(value):
+        events.append(("vote", order_trainer._compiler.ahead is None))
+        return [value, {"id": None, "ready": False}]
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(compiler_mod.StepCompiler, "links", spy_links)
+        mp.setattr(compiler_mod, "from_every_process", peer_missing_ahead)
+        order_trainer.compile(order_state, batch)
+    assert events and events[0][0] == "vote", events
+    links_events = [cleared for kind, cleared in events if kind == "links"]
+    assert links_events and all(links_events), events
+    assert order_trainer._compiler.ahead is None and order_trainer._compiler._ahead_links == {}
+
+    err_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
+    err_state, _, _ = err_trainer.place()
+    agreed_phases: list[str] = []
+    real_agreed_values = compiler_mod.agreed_values
+
+    def spy_agreed_values(phase, operation, said):
+        agreed_phases.append(phase)
+        return real_agreed_values(phase, operation, said)
+
+    def failing_autotune(_devices):
+        raise FileNotFoundError("transient autotune cache entry vanished")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(compiler_mod, "agreed_values", spy_agreed_values)
+        mp.setattr(ahead_mod, "autotune_digest", failing_autotune)
+        with pytest.raises(FileNotFoundError):
+            err_trainer._compiler.pretrace_admit(
+                err_trainer._stepping(), err_state, batch, err_state.variables)
+    assert agreed_phases == ["pre-trace key"], agreed_phases
+
+    # Row 18907: `CommunicatorRoom` during pre-trace load falls back cleanly via `admitted_or_missed`, and
+    # a restoring `unplaced` callback is NOT invoked when `fits()` refuses admission.
+    comm_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
+    comm_state, _, _ = comm_trainer.place()
+
+    def raise_comm_room(self, devices):
+        raise communicators.CommunicatorRoom("insufficient communicator headroom")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Executable, "loaded", raise_comm_room)
+        assert comm_trainer._compiler.pretrace_admit(
+            comm_trainer._stepping(), comm_state, batch, comm_state.variables) is None
+    assert comm_trainer._compiler.ahead is fit_ahead
+
+    restore_calls = 0
+
+    def spy_restore():
+        nonlocal restore_calls
+        restore_calls += 1
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Executable, "loaded", lambda self, devices: fit_exe)
+        mp.setattr(Planned, "fits", lambda self, *a, **kw: Room(fit=False, headroom=-1))
+        assert comm_trainer._compiler.pretrace_admit(
+            comm_trainer._stepping(), comm_state, batch, comm_state.variables,
+            unplaced=spy_restore) is None
+    assert restore_calls == 0, restore_calls
 
 
 def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) -> None:
@@ -451,7 +695,7 @@ def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) 
     in_agreed = False
     real_loss_shape = Trainer._loss_shape
     real_cand = compiler_mod.candidate_for
-    real_agreed = compiler_mod.agreed
+    real_agreed = compiler_mod.agreed_values
     real_admits = AheadOfTime.pretrace_admits
 
     def spy_loss_shape(self, *args, **kwargs):
@@ -488,7 +732,7 @@ def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(Trainer, "_loss_shape", spy_loss_shape)
         mp.setattr(compiler_mod, "candidate_for", spy_cand)
-        mp.setattr(compiler_mod, "agreed", spy_agreed)
+        mp.setattr(compiler_mod, "agreed_values", spy_agreed)
         mp.setattr(AheadOfTime, "pretrace_admits", spy_admits)
         mp.setattr(Planned, "fits", spy_fits)
         mp.setattr(Executable, "loaded", spy_load)

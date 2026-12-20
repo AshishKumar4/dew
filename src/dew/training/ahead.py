@@ -69,6 +69,7 @@ from jax.experimental import serialize_executable
 from jaxlib import xla_client
 
 from dew import _xla_flags, communicators
+from dew._builds import tpu_compiler_identity
 from dew._cache import carried, cuda_libraries, outside_pricing, plugin_builds, topology_digest, uncached
 from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu, device_memory
 from dew._records import JSON, boolean, record
@@ -543,7 +544,8 @@ class AheadOfTime:
     def pretrace_admits(self, live_key: dict[str, JSON] | None, *, devices: Sequence,
                         has_sampled: bool) -> bool:
         """Whether this artifact's local pre-trace key, target, and build facts match `live_key` and
-        `devices` without deserializing executables (checked across ranks before loading, row 18790)."""
+        `devices` without deserializing executables (checked across ranks before loading, rows 18790,
+        18876)."""
         if (self.pretrace_key is None or live_key is None or live_key != self.pretrace_key
                 or self.built is None or (has_sampled and self.sampled is None)):
             return False
@@ -552,6 +554,10 @@ class AheadOfTime:
             return False
         if self.built.differences(BuildTarget.of(found)):
             return False
+        if found and found[0].platform == "tpu":
+            tpu_compiler = tpu_compiler_identity()
+            if tpu_compiler is None or self.pretrace_key.get("tpu_compiler") != tpu_compiler:
+                return False
         return not (found and found[0].platform == "gpu" and not self._supports_device(gpu_target()))
 
     def load_pretraced(self, *, devices: Sequence,
@@ -601,18 +607,25 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
                      mesh_shape: Mapping[str, int], links: Mapping[str, Link],
                      gathered: int | None, inspection: bool, sampled_passes: bool,
                      staging_sites: Sequence[str], split: int,
-                     rung: Mapping[str, JSON]) -> dict[str, JSON] | None:
+                     rung: Mapping[str, JSON], examples: int | None = None) -> dict[str, JSON] | None:
     """Build the validated pre-trace cache key stored on `AheadOfTime` and compared before tracing
-    (row 18761). Returns None when `digest` is unestablished."""
+    (rows 18761, 18875, 18876). Returns None when `digest` is unestablished or TPU compiler identity is
+    unsealable."""
     if digest is None:
         return None
+    found = list(devices)
+    tpu_compiler: str | None = None
+    if found and found[0].platform == "tpu":
+        tpu_compiler = tpu_compiler_identity()
+        if tpu_compiler is None:
+            return None
     mesh_record: dict[str, JSON] = {axis: int(size) for axis, size in mesh_shape.items()}
     topology_record: dict[str, JSON] = {
         "generation": target.generation,
         "multiprocessors": target.multiprocessors,
-        "devices": len(devices),
+        "devices": len(found),
         "mesh": mesh_record,
-        "chips": tpu_chips(devices),
+        "chips": tpu_chips(found),
     }
     link_records: list[JSON] = [
         [axis, link.bytes_per_second, link.flops_per_second] for axis, link in sorted(links.items())
@@ -623,9 +636,11 @@ def pretrace_key_for(digest: str | None, *, target: GpuTarget, devices: Sequence
         "program": digest,
         "xla_flags": " ".join(computation_flags()),
         "topology": topology_record,
-        "autotune": autotune_digest(devices),
+        "tpu_compiler": tpu_compiler,
+        "autotune": autotune_digest(found),
         "links": link_records,
         "gathered": gathered,
+        "examples": examples,
         "inspection": inspection,
         "sampled_passes": sampled_passes,
         "staging_sites": sites_record,
@@ -1952,8 +1967,11 @@ def _planned_ahead[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Ba
                 start.placing, start.initializer, shapes_of(start.key),
                 start.abstract, start.shardings, trainer.device_mesh)
             stepped = step_batch(trainer, batch)
-            # Its layers' gathers sized over the variables as placed, as a run's own start sizes them.
-            planned = trainer._compiled_plan(start.abstract, stepped, None, frontier, start.placed_variables)
+            # Its layers' gathers sized over the variables as placed, as a run's own start sizes them; record
+            # pre-trace packaging metadata only for this compile-ahead build (row 18880).
+            with trainer._compiler.recording_pretrace():
+                planned = trainer._compiled_plan(start.abstract, stepped, None, frontier,
+                                                 start.placed_variables)
             with attempting(begun):
                 starts = started(trainer, start, planned, plan)
     except Unlowerable as refused:
@@ -1986,7 +2004,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
             mesh_shape=trainer.device_mesh.shape, links=trainer._compiler.links(trainer.device_mesh),
             gathered=pretrace_info.gathered, inspection=pretrace_info.inspection,
             sampled_passes=pretrace_info.sampled_passes, staging_sites=pretrace_info.staging_sites,
-            split=planned.split, rung=pretrace_info.rung)
+            split=planned.split, rung=pretrace_info.rung, examples=pretrace_info.examples)
     copies = tuple((tuple(path), jax.numpy.dtype(dtype).name)
                    for path, dtype in sorted(planned.candidate.copies.items()))
     return AheadOfTime(
