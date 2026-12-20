@@ -47,6 +47,7 @@ from jax.sharding import PartitionSpec
 from dew.algebra import forms, parted, terms, views
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, plain_call, spread_scalar, stages_bound
 from dew.nn.derivative_kinds import KernelGlue, marked_call_p
+from dew.nn.kernels.templates.placements import PLACEMENTS
 from dew.nn.programs import entrywise, narrower, shape_of
 
 LIVE = 3
@@ -576,6 +577,24 @@ def _replay_chain(index: Index, first: jcore.Var, chain: Sequence[_Step], place_
     return _PlannedChain(tuple(hooked), kept, stored, laying, tie, viewed, fenced, made)
 
 
+def _result_store(index: Index, var: jcore.Var) -> bool:
+    """A returned buffer, including a return through unchanged placements.
+    A different placement can require its own allocation or collective."""
+    while var not in index.escaping:
+        readers = index.readers.get(var, ())
+        if len(readers) != 1:
+            return False
+        at, = readers
+        reader = index.jaxpr.eqns[at]
+        if reader.primitive not in PLACEMENTS:
+            return False
+        out = reader.outvars[reader.invars.index(var)]
+        if var.aval != out.aval:
+            return False
+        var = out
+    return True
+
+
 def _finish_region(index: Index, place: int, pullback: _Reached, places: tuple[int, ...],
                    base_inputs: tuple[jcore.Var, ...], bounded_base: tuple[jcore.Var, ...],
                    kept: tuple[jcore.Var, ...], tie: views.Fence | None,
@@ -588,8 +607,8 @@ def _finish_region(index: Index, place: int, pullback: _Reached, places: tuple[i
     # temporary lives across the other bank stores and any further
     # passes until its sum or reduce-scatter. Let that reader widen
     # the tile instead of doubling every live partial.
-    if pullback.matrix and any(var not in index.escaping and narrower(
-            forms.aval(pullback.first).dtype, forms.aval(var).dtype) for var in kept):
+    if pullback.matrix and any(narrower(forms.aval(pullback.first).dtype, forms.aval(var).dtype)
+                               and not _result_store(index, var) for var in kept):
         return None
     tied = (() if tie is None else tuple(
         var for var in tie.equation.outvars
