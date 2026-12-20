@@ -669,15 +669,21 @@ class KernelOp(tokamax.Op):
         return refusals.Exhausted(f"no config of {type(self).__name__} holds this call: none fits, or "
                                 f"certification refused each that did (refusals.misses names them)")
 
-    def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
-              admission: tuning_evidence.Admission | None = None) -> Hashable | None:
-        """An explicit pin precedes a measured pick. Only a derivation is certified here."""
+    def chosen(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
+               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
+        """An explicit pin or an active measured pick for `ba`, or None when derivation chooses."""
         if (pin := self.pinned(ba)) is not None:
             return self._checked(ba, pin)
         if _READING.get():
             pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission)
-            if (selected := self._measured_pick(ba, pick)) is not None:
-                return selected
+            return self._measured_pick(ba, pick)
+        return None
+
+    def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
+              admission: tuning_evidence.Admission | None = None) -> Hashable | None:
+        """An explicit pin precedes a measured pick. Only a derivation is certified here."""
+        if (selected := self.chosen(ba, keyed=keyed, admission=admission)) is not None:
+            return selected
         derived = self.remaining(ba)
         return None if derived is None else self._certified(ba, derived)
 
