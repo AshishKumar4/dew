@@ -415,6 +415,9 @@ class Transport[Allocated, Opened](abc.ABC):
     warpgroup's threads, 128 elements at least ('CP_ASYNC requires the number of elements to be a multiple
     of 128'): a step reads a side vector it does not copy from global memory instead."""
 
+    load_completions: bool = True
+    """Whether a staged side load needs a completion per copy. Register loads finish at issue."""
+
     adds_through_shared: bool = True
     """Whether `added` reads its value through its `smem` (TMA's reduction from a staged tile), which is then
     live wherever a walk adds; an atomic add from registers (cp.async's `red.global`) reads none, so a tile
@@ -822,6 +825,10 @@ class Transport[Allocated, Opened](abc.ABC):
         allocation (a GPU's barriers, a TPU's DMA semaphores)."""
         return plgpu.Barrier(num_barriers=count)
 
+    def completion(self, barriers, index):
+        """The signal for one copy into a staging slot, absent for a synchronous load."""
+        return barriers.at[index] if self.load_completions else None
+
     def staging(self, name: str, shaped, consumers: int, slots: int | Sequence[int] = 1, *,
                 pieces: Sequence[int] | None = None) -> dict:
         """The scoped allocations of each consumer's staging of each operand a tile reads whole (`shaped`:
@@ -836,7 +843,8 @@ class Transport[Allocated, Opened](abc.ABC):
         held = [(consumers,) if count == 1 else (consumers, count) for count in counts]
         return {f'{name}_smems': [self.staged_memory((*each, *shape), gmem.dtype)
                                   for each, (shape, gmem) in zip(held, shaped, strict=True)],
-                f'{name}_barriers': [self.load_barriers(consumers * count * number) if number else None
+                f'{name}_barriers': [self.load_barriers(consumers * count * number)
+                                    if self.load_completions else None
                                     for count, number in zip(counts, copies, strict=True)]}
 
     def staged_memory(self, shape: tuple[int, ...], dtype, swizzle: int | None = None):

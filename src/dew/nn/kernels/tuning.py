@@ -583,15 +583,12 @@ class KernelOp(tokamax.Op):
             return moded(*args, **kwargs)
         return self.run_bound(self.bind(*args, **kwargs))
 
-    def run_bound(self, ba: tokamax.BoundArguments):
-        """Execute this op on its bound arguments, including config selection and launch observation."""
-        from dew.nn.kernels.templates import launch_names, report
-
+    def resolve_bound(self, ba: tokamax.BoundArguments) -> tuple:
+        """Select once for a bound launch, retaining its tuning key and admission for observation."""
         config = self.config
-        collected = keyed = admission = None
+        keyed = admission = None
         if config is None:
-            collected = _cache.KERNEL_SEEN.value
-            keyed = self.keyed(ba) if collected is not None else None
+            keyed = self.keyed(ba) if _cache.KERNEL_SEEN.value is not None else None
             if keyed is not None and self.candidate_dependent() and tuning_evidence.observing():
                 admission = tuning_evidence.admission(self, _live_bucket(self, keyed), ba)
             config = self.taken(ba, keyed=keyed, admission=admission)
@@ -599,11 +596,18 @@ class KernelOp(tokamax.Op):
                 raise self.exhausted(ba)
         else:
             config = self._checked(ba, self.completed(ba, config))
+        return config, keyed, admission
+
+    def run_bound(self, ba: tokamax.BoundArguments, *, resolved: tuple | None = None):
+        """Execute and observe the selected launch, using its priced resolution where already made."""
+        from dew.nn.kernels.templates import launch_names, report
+
+        config, keyed, admission = self.resolve_bound(ba) if resolved is None else resolved
         # The launch runs on its bound arguments (the facts a template's `bind` states from its operands, as
         # its key reads them); its kernels carry it in their names, so a compile's reports name it
         # (`launch_names.launching`).
         with launch_names.launching(self, ba, config) as hooks:
-            if collected is not None and keyed is not None:
+            if keyed is not None and (collected := _cache.KERNEL_SEEN.value) is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it, which `tune` joins to the calls a run may make.
                 knobs = self.tuning_config(config)
@@ -663,20 +667,14 @@ class KernelOp(tokamax.Op):
     def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
         """An explicit pin precedes a measured pick. Only a derivation is certified here."""
-        if (selected := self.configured(ba, keyed=keyed, admission=admission)) is not None:
-            return selected
-        derived = self.remaining(ba)
-        return None if derived is None else self._certified(ba, derived)
-
-    def configured(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
-                   admission: tuning_evidence.Admission | None = None) -> Hashable | None:
-        """A requested configuration or a measured winner, before derivation or certification."""
         if (pin := self.pinned(ba)) is not None:
             return self._checked(ba, pin)
         if _READING.get():
             pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission)
-            return self._measured_pick(ba, pick)
-        return None
+            if (selected := self._measured_pick(ba, pick)) is not None:
+                return selected
+        derived = self.remaining(ba)
+        return None if derived is None else self._certified(ba, derived)
 
     def _checked(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
         if not self.pinnable(ba, config):

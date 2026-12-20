@@ -1182,7 +1182,7 @@ def test_a_whole_column_side_crosses_the_copy_boundary_in_one_launch(chip, n):
     np.testing.assert_array_equal(y, jnp.broadcast_to(128 + table[0] + table[-1], y.shape))
 
     from dew.nn.kernels.templates import axes
-    from dew.nn.kernels.templates.gemm import allocations, pricing
+    from dew.nn.kernels.templates.gemm import allocations, linear_ce, pricing, syrk
 
     [call] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
     tile = call.config
@@ -1191,8 +1191,15 @@ def test_a_whole_column_side_crosses_the_copy_boundary_in_one_launch(chip, n):
         tile, family, dtype=x.dtype, rhs_dtype=w.dtype, transpose_rhs=False,
         prologue_axes=(), prologue_dtypes=(), epilogue_axes=((axes.whole_axis(n), 'columns'),),
         epilogue_dtypes=(table.dtype,), dtypes=(y.dtype,))
-    [barrier] = plan.staged[1]
-    assert (barrier is None) == (chip == "sm80")
+    gradient = allocations.tgmm_allocations(
+        tile, family, lhs_dtype=x.dtype, rhs_dtype=w.dtype, out_dtype=y.dtype,
+        prologue_axes=(('depth',),), prologue_dtypes=(table.dtype,),
+        epilogue_axes=(('columns',),), epilogue_dtypes=(table.dtype,))
+    loss = linear_ce.linear_ce_allocations(tile, family, dtype=x.dtype, transpose_rhs=True, has_bias=True)
+    gram = syrk.syrk_allocations(tile, family, dtype=x.dtype, out_dtype=y.dtype,
+                                 transpose=False, polynomial=True)
+    signals = [*plan.staged[1], *gradient.staged[1], *gradient.staged[3], *loss.staged[1], *gram.staged[1]]
+    assert len(signals) == 6 and all((value is None) == (chip == "sm80") for value in signals)
 
 
 @pytest.mark.mesh(devices=2)

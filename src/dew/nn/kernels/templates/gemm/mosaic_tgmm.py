@@ -862,7 +862,7 @@ def _sides_loaded(family: mosaic.Family, side_gmems: list, prologue_axes: tuple,
     smems, barriers = held
     family.loaded([(side_gmems[i].at[axes.named(prologue_axes[i], {'depth': depth} | (
                         axes.at_group(prologue_axes[i], side_gmems[i].shape, group)))], smem.at[wg],
-                    barrier.at[wg])
+                    family.completion(barrier, wg))
                    for i, smem, barrier in zip(fixed, smems, barriers, strict=True)])
 
 

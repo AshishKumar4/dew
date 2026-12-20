@@ -135,7 +135,7 @@ def unbuilt():
     launch binds it (`fused_gemm._fuse`'s fusible, called afresh with its fusions)."""
     token = _UNBUILT.set(True)
     try:
-        with _cache.KERNEL_BOUND(None):
+        with _cache.trial():
             yield
     finally:
         _UNBUILT.reset(token)

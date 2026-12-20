@@ -1131,7 +1131,7 @@ def _fixed_loaded(family: mosaic.Family, prologue_gmems, prologue_axes: tuple, f
                   rows) -> None:
     """Dew: a consumer's prologue side tiles without depth (`fixed`: loaded once a tile, at its `rows`) into
     its `refs`, each in the layout of its own axes (`Family.loaded`)."""
-    family.loaded([(prologue_gmems[i].at[rows], ref, barrier.at[wg])
+    family.loaded([(prologue_gmems[i].at[rows], ref, family.completion(barrier, wg))
                    for i, ref, barrier in zip(fixed, refs, barriers, strict=True)],
                   axes=tuple(axes.held(prologue_axes[i]) for i in fixed))
 
@@ -1151,7 +1151,7 @@ def _side_copies(family, sides: tuple, origins: dict, group, wg, slot: jax.Array
             at = indices if box is None else (box, *indices[1:])
             ref = stage if box is None else stage.at[box]
             done = first if len(boxes) == 1 else first * len(boxes) + i
-            copies.append((gmem.at[at], ref, None if barrier is None else barrier.at[done]))
+            copies.append((gmem.at[at], ref, family.completion(barrier, done)))
             held.append(axes.held(axes.entry_axes(side_axes) if isinstance(box, int) else side_axes))
     return copies, {'axes': tuple(held)}
 

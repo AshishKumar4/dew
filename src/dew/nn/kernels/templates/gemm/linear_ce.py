@@ -22,7 +22,7 @@ from dew.nn.kernels import generation, grouped_launch, selection, targets, tunin
 from dew.nn.kernels.templates import bundles, mosaic, mosaic_sm100, outputs, resources, rings, tail as tail_of
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
-from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, side_shapes, typed
+from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, side_staging
 from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     APPROX_MATH,
     MOVES,
@@ -88,11 +88,9 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     rhs_block = (block_n, block_k) if transpose_rhs else (block_k, block_n)
     blocks = {"rows": ((block_m, block_k), dtype), "matrix": (rhs_block, dtype)}
     names, dtypes = zip(*_side_vectors(has_bias), strict=True)
-    _, shapes = side_shapes(family, (tiles.share, columns), None, names)
-    side_specs = [(shape, typed(dt)) for shape, dt in zip(shapes, dtypes, strict=True)]
-    sides = family.staging("side", side_specs, tiles.warpgroups)
+    sides = side_staging(tiles, family, (tiles.share, columns), names, dtypes)
     stored = (((tiles.share, columns), dtype),) if logits else ()
-    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"]), stored,
+    return Allocations(blocks, sides, stored,
                        (((tiles.share, columns), jnp.float32),), ("matrix",), (), copied=('rows',))
 
 
@@ -167,9 +165,11 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
     row_start, ni, col_tile = tile
     part_row = row_start + tiles.share_row(wg)
     row_slice = pl.ds(part_row, tiles.share)
-    loads = [(targets_gmem.at[row_slice], side_smems[0].at[wg], side_barriers[0].at[wg])]
+    views = [targets_gmem.at[row_slice]]
     if bias_gmem is not None:
-        loads.append((bias_gmem.at[pl.ds(col_tile, columns)], side_smems[1].at[wg], side_barriers[1].at[wg]))
+        views.append(bias_gmem.at[pl.ds(col_tile, columns)])
+    loads = [(view, smem.at[wg], family.completion(barriers, wg))
+             for view, smem, barriers in zip(views, side_smems, side_barriers, strict=True)]
     family.loaded(loads, axes=tuple(names for names, _ in _side_vectors(bias_gmem is not None)))
     bias_smem = None if bias_gmem is None else side_smems[1].at[wg]
 

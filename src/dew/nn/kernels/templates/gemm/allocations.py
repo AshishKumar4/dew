@@ -235,11 +235,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **(_scale_tiles(block_m, part[1], block_k, dtype) if block_scaled else {}),
               **{f'side_{i}': (axes.named(axes.held(prologue_axes[i]), extent), prologue_dtypes[i])
                  for i in stepped}}
-    plan, side_tiles = side_shapes(family, part, read, epilogue_axes)
-    sides = family.staging('side', [(shape, typed(side))
-                                    for shape, side in zip(side_tiles, epilogue_dtypes, strict=True)],
-                            tiles.warpgroups, plan.slots(tiles.side_slots),
-                            pieces=plan.copies if family.copies_vectors else (0,) * len(side_tiles))
+    sides = side_staging(tiles, family, part, epilogue_axes, epilogue_dtypes, read=read)
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     shared = packing.shared_decode(tiles, interpret=interpret)
@@ -258,8 +254,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                   MATRIX_TAIL: ((block_k, parts[1]), rhs_dtype)}
         accumulators = tuple(((part[0], width), jnp.float32) for width in parts)
     windows = [] if loads is None else scales_of.window_buffers(family, tiles, block_n, loads)
-    return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
-                                held['fixed_barriers'], decoded, windows),
+    return Allocations(blocks, (*sides, held['fixed_smems'], held['fixed_barriers'], decoded, windows),
                        quantized.outputs(part, dtypes, forms, family.sliced_columns), accumulators,
                        tuple(name for name in ('matrix', MATRIX_TAIL, 'paired', *formed_streams(formed))
                              if name in blocks),
@@ -399,6 +394,15 @@ def side_shapes(family: mosaic.Family, part: tuple[int, int], read: int | None, 
         for side_axes in axes_of)
 
 
+def side_staging(tiles: "Tiles", family: mosaic.Family, part: tuple[int, int], axes_of: tuple,
+                 dtypes: tuple, *, read: int | None = None) -> tuple:
+    """The side buffers and completions of one consumer share, as the transport loads it."""
+    plan, shapes = side_shapes(family, part, read, axes_of)
+    specs = [(shape, typed(dtype)) for shape, dtype in zip(shapes, dtypes, strict=True)]
+    sides = family.staging('side', specs, tiles.warpgroups, plan.slots(tiles.side_slots), pieces=plan.copies)
+    return sides['side_smems'], sides['side_barriers']
+
+
 def copied_early(family: mosaic.Family, *, whole: bool) -> bool:
     """Whether a tile's epilogue side tiles are copied under its products (`mosaic_gpu._SideAwaits.early`):
     staged whole (`whole`), in a role that finishes the tile issuing them before it awaits the products:
@@ -462,12 +466,10 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     parted = () if formed is None else tuple(
         family.staged_memory((tiles.warpgroups, formed, block_k, columns), jnp.bfloat16)
         for columns in (tiles.share, block_n))
-    sides = family.staging('side', [(axes.named(axes.held(side_axes), {'rows': part[0], 'columns': part[1]}),
-                                     typed(side)) for side_axes, side in zip(epilogue_axes, epilogue_dtypes,
-                                                                             strict=True)], tiles.warpgroups)
+    sides = side_staging(tiles, family, part, epilogue_axes, epilogue_dtypes)
     windows = [] if scale_loads is None else scales_of.window_buffers(family, tiles, part[1], scale_loads)
-    return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
-                                held['fixed_barriers'], list(parted), windows, *meeting),
+    return Allocations(blocks, (*sides, held['fixed_smems'], held['fixed_barriers'], list(parted), windows,
+                                *meeting),
                        ((part, jnp.dtype(out_dtype)),),
                        tuple(((tiles.share, width), jnp.float32) for width in columns),
                        shared, () if interpret else gathered_rings(gathered, ranges),
