@@ -26,7 +26,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterator
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -746,14 +746,16 @@ def _weighed(call: base.Call, kernel: str, *, bare: bool = False) -> Weighed:
         return Weighed(kernel, None, None)
     template, ba = bound
     target = generation.gpu_target()
-    tile = cast(tiling.Tiles | None, template.configured(ba))
+    tile = template.configured(ba)
     if tile is None:
         tile = template.derived(ba, target)
+    dtype = jnp.dtype(ba.arguments["tokens"].dtype)
+    if not isinstance(tile, tiling.Tiles):
+        return Weighed(kernel, None, dtype)
     seconds = (template._walk_seconds(ba, tile, target)
-               if kernel == MosaicGmm.name and tile is not None and isinstance(template, MosaicGmm)
+               if kernel == MosaicGmm.name and isinstance(template, MosaicGmm)
                and not targets.tpu(target) else None)
-    return Weighed(kernel, tile, jnp.dtype(ba.arguments["tokens"].dtype),
-                   None if seconds is None or math.isinf(seconds) else seconds)
+    return Weighed(kernel, tile, dtype, None if seconds is None or math.isinf(seconds) else seconds)
 
 
 _cache.collecting(_cache.KERNEL_WEIGHED, "facts")
