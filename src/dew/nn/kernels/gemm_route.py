@@ -161,7 +161,8 @@ def _projection_seconds(case, target, *, concatenated: bool) -> float | None:
 
 
 def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed_as: tuple,
-                  options: dict, *, side_axes: tuple | None = None, combined_rows: bool = False) -> bool:
+                  options: dict, *, side_axes: tuple | None = None, combined_rows: Callable | None = None
+                  ) -> bool:
     """Whether `lhs @ rhs` with `hook` its epilogue over `sides` (`_added`'s prior product, a prologue's
     pulled-back tiles) runs on the launch its plain product runs on (`grouped_matmul.GROUPED`'s choice, read
     without reporting it: `selection.selected`) without shrinking a Mosaic launch's derived residency, output
@@ -552,7 +553,8 @@ def prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior,
 
 
 def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: tuple, group_sizes, compute,
-                    options: dict, combine: combined.Combined) -> tuple | None:
+                    options: dict, combine: combined.Combined, *, matrix_live: bool, retained
+                    ) -> tuple | None:
     """A combined product's (`combined.Combined`) reverse through its input gradient's epilogue
     (`PulledCombined`): `d` (each slot's token's cotangent, read through `options`' table) times the one
     matrix, each slot's row times its weight pulled back through the entrywise prologue (`gemm._entrywise`) to
@@ -567,25 +569,41 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
     if (len(matrices) != 1 or {jnp.dtype(lhs.dtype), jnp.dtype(d.dtype)} != {dtype}
             or not _entrywise(lhs, prologue, arrays, axes_of, {**options, 'gather': None})):
         return None
-    outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays), dtype,
-            jnp.dtype(jnp.float32))
+    outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays),
+            *((dtype,) if matrix_live else ()), jnp.dtype(jnp.float32))
+    meaning = _meaning_of(prologue)
+
+    def separate():
+        # As in _made_kernel_gradient, a single column tile can form the
+        # weighted rows in the kernel. A longer walk reads them formed once.
+        in_kernel = False
+        if matrix_live:
+            inputs = ((lhs, prologue, arrays, axes_of) if retained is None else (retained, None, (), ()))
+            source, weighing, sides, axes = combined.scaled_operand(inputs, combine)
+            with _cache.trial():
+                in_kernel = _prologue_keeps_launch(
+                    source, d, group_sizes, weighing, sides, axes, matrices[0].dtype,
+                    {**options, 'gather': (None, options['gather'])})
+        return meaning, combine.weights.dtype, retained, matrix_live, in_kernel
+
     # The input gradient's product: `d` times the matrix the forward multiplied, its orientation turned.
     options = {**options, 'transpose_rhs': not options['transpose_rhs']}
     block = _weight_block(d, matrices[0], group_sizes, lhs.shape[1], outs[0], dtype, options)
     found = None if block is None else _pulled_launch(
-        prologue, PulledCombined(_meaning_of(prologue), dtype, prior=False, grouped=not options['dense'],
-                                 emit_operand=True, gradients=1 + len(arrays), block=block),
+        prologue, PulledCombined(meaning, dtype, prior=False, grouped=not options['dense'],
+                                 emit_operand=matrix_live, gradients=1 + len(arrays), block=block),
         (lhs, *arrays, combine.scales), (('rows', 'columns'),) * (1 + len(arrays)) + (('rows',),), d,
-        matrices[0], group_sizes, outs, options)
+        matrices[0], group_sizes, outs, options, separate=separate)
     if found is None:
         return None
     d_lhs, *found = found
-    *d_sides, weighed, sums = found
-    return d_lhs, tuple(d_sides), weighed, combined.routed_weights(jnp.sum(sums, axis=0), combine)
+    sums = found.pop()
+    weighed = found.pop() if matrix_live else None
+    return d_lhs, tuple(found), weighed, combined.routed_weights(jnp.sum(sums, axis=0), combine)
 
 
 def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group_sizes, outs: tuple,
-                   options: dict) -> list | None:
+                   options: dict, *, separate: Callable | None = None) -> list | None:
     """`d @ matrix` with `pulled` its epilogue over `sides` (each laid on `axes`) and, a grouped call's, its
     row mask (`routed_rows`), its outputs `outs`: `_gemm`'s, where it runs on the launch its plain product
     runs on (`_keeps_launch`), else None; None too where a block names the prologue's pullback
@@ -601,14 +619,14 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
         active = routed_rows(group_sizes, sides[0].shape[0]).astype(jnp.int32)
         sides, axes = (*sides, active), (*axes, ('rows',))
     if not _keeps_launch(d, matrix, group_sizes, hook, sides, outs, (pulled.dtype,), options,
-                         side_axes=axes, combined_rows=isinstance(pulled, PulledCombined)):
+                         side_axes=axes, combined_rows=separate):
         return None
     return list(_gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, outs, several=True,
                       summed_as=(pulled.dtype,), **options))
 
 
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase, *,
-                combined_rows: bool = False) -> bool:
+                combined_rows: Callable | None = None) -> bool:
     """Whether `hooked`'s Mosaic launch keeps `plain`'s family, decode orientation/splits and scheduled wave
     count, and on multi-wave calls its residency and ring depth: pulling a multi-side epilogue into a
     compute-bound GEMM collapses Hopper's 128x256 s4 tile to 128x64 or 128x128 s3, multiplying waves and
@@ -640,7 +658,7 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
         from dew.nn.kernels import fused_gemm
 
         with generation.as_target(plain.call.target):
-            region = fused_gemm.combined_region(hooked, h_tile, plain, p_tile)
+            region = fused_gemm.combined_region(hooked, h_tile, plain, p_tile, *combined_rows())
             if all(each is not None for each in region.launches):
                 return fused_gemm.priced(region, plain.call.target)[2]
     if h_tile.splits < p_tile.splits:

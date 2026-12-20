@@ -377,12 +377,18 @@ class MosaicTgmm(_Mosaic):
         walk = mosaic_tgmm.tgmm_walked(
             tile, family, rows=rows, m=depth, n=width, groups=groups, per=None if whole else groups,
             dense=bool(ba.arguments.get('dense')), whole_steps=whole_steps, group_steps=counts, **layout)
+        reads = rows, rows
         if counts:
             # Neighbouring groups can read the same rows at a boundary. Count both
             # windows, clipped at the padded extent where a bounded copy reads zeros.
             multiple = mosaic_tgmm.tgmm_row_multiple(tile, family, **layout)
             limit = -(-rows // multiple) * multiple
-            rows, _ = row_tiles.gradient_reads(counts, starts, tile.block_k, limit)
+            direct, _ = row_tiles.gradient_reads(counts, starts, tile.block_k, limit)
+            # The gather's table extends through the last step. Its clamped
+            # entries still issue loads even where a bounded direct copy ends.
+            indirect = sum(counts) * tile.block_k
+            reads = tuple(direct if table is None else indirect
+                          for table in ba.arguments.get('gather') or (None, None))
         part = (tile.share, pricing.tile_columns(tile, family))
         hooks = effective_hooks(ba)
         dtype = jnp.dtype(ba.arguments['out_dtype'])
@@ -395,7 +401,7 @@ class MosaicTgmm(_Mosaic):
                                      tail=None if tail is None else tail.tail)
         # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.moved`).
         read = _side_bytes(ba, groups * depth, width)
-        return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
+        return walk.priced(operand_bytes=reads[0] * depth * itemsizes[0] + reads[1] * width * itemsizes[1],
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
                            stored=dtype.itemsize + (0.0 if awaits.moved else read),
                            copied=read if awaits.moved else 0.0,

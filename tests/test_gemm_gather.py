@@ -798,6 +798,21 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
 
     assert cost(768) == cost(1024)
 
+    # One 104-row group at 64 rows a step. The indirect operand
+    # issues two complete gathers, the direct copy stops at row 104.
+    tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
+    op = grouped_matmul.MosaicTgmm()
+    table = jax.ShapeDtypeStruct((104,), jnp.int32)
+    with generation.assumed(generation_name):
+        for left, right in ((table, None), (None, table), (table, table)):
+            lhs = jax.ShapeDtypeStruct((104 if left is None else 52, 256), bf16)
+            rhs = jax.ShapeDtypeStruct((104 if right is None else 52, 512), bf16)
+            ba = op.bind(lhs, rhs, np.asarray([104, 0], np.int32), (), (left, right),
+                         interpret=False, out_dtype="bfloat16")
+            walk = op._priced(ba, tile, generation.gpu_target())
+            read = 256 * (104 if left is None else 128) + 512 * (104 if right is None else 128)
+            assert walk is not None and walk.operand_bytes == read * 2
+
 
 def _stated_work(fn, shapes: tuple, generation_name: str, pin: tiling.Tiles | None = None) -> tuple:
     """The flops and device bytes `fn`'s launches state on `generation_name`'s GPU as their emission counts

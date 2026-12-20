@@ -461,7 +461,8 @@ class PulledCombined(PulledPrologue):
     def out_forms(self) -> tuple:
         from dew.nn.kernels.templates.gemm.quantized import Form
 
-        return (None,) * (self.gradients + 1) + (Form(self.block, transposed=True, summed=True),)
+        return (None,) * (self.gradients + self.emit_operand) + (
+            Form(self.block, transposed=True, summed=True),)
 
     def __call__(self, acc, *sides):
         tiles, scales, active = ((sides[:-2], sides[-2], sides[-1]) if self.grouped
@@ -470,8 +471,9 @@ class PulledCombined(PulledPrologue):
         wide = jnp.result_type(acc.dtype, weight.dtype)
         product, weighed = acc.astype(wide), weight.astype(wide)
         operand, pull = jax.vjp(self._formed, *tiles)
+        rows = ((operand.astype(wide) * weighed).astype(self.dtype),) if self.emit_operand else ()
         outputs = (*pull((product * weighed).astype(acc.dtype).astype(self.dtype)),
-                   (operand.astype(wide) * weighed).astype(self.dtype), product * operand.astype(wide))
+                   *rows, product * operand.astype(wide))
         if active is None:
             return outputs
         live = jnp.reshape(active, (active.shape[0], 1)) != 0

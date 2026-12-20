@@ -421,7 +421,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
         read_options = {**options, 'gather': read}  # the input gradient's products' call options
         fused = (combined_pulled(prologue, pulled_lhs, prologue_arrays, prologue_axes, d_products[0],
-                                 matrices, group_sizes, compute, read_options, scatter)
+                                 matrices, group_sizes, compute, read_options, scatter,
+                                 matrix_live=1 in live, retained=applied if call.keep_applied else None)
                  if isinstance(scatter, combined.Combined) and gather is None and narrow[0] else None)
         if fused is not None:
             # Its weighing's and the prologue's pullbacks the input gradient's epilogue, its kernel gradient's

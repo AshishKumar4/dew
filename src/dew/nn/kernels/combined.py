@@ -137,9 +137,15 @@ def pulled(product: jax.Array, operand: jax.Array, combined: Combined) -> tuple[
     once to the weights' dtype, as Dew's products sum: a CPU's over the fp32 terms widened exactly and
     rounded once (`precision.widened_reduction`), where its loop over the row rounded each step, a route
     weight's cotangent past twice the plain formula's error; wider terms its plain sum on every platform."""
-    wide = at_least_fp32(product.dtype, operand.dtype, combined.weights.dtype)
+    gradient, per_slot = slot_gradients(product, operand, combined.scales, combined.weights.dtype)
+    return gradient, routed_weights(per_slot, combined)
+
+
+def slot_gradients(product, operand, scales, weights_dtype):
+    """The independent slot derivatives before returning each weight to its route."""
+    wide = at_least_fp32(product.dtype, operand.dtype, weights_dtype)
     (per_slot,) = widened_reduction(_slot_sums, product.astype(wide), operand.astype(wide))
-    return scaled(product, combined.scales), routed_weights(per_slot, combined)
+    return scaled(product, scales), per_slot
 
 
 def routed_weights(per_slot: jax.Array, combined: Combined) -> jax.Array:

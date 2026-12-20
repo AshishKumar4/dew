@@ -739,7 +739,7 @@ def test_a_launch_quantizing_its_epilogue_stores_the_quantizes_bytes():
         np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
 
-def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
+def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials(monkeypatch):
     """A region ending in a sum over the product's columns of its epilogue's value (`jnp.sum(..., axis=-1)`,
     a hyper-connection write's or a norm's row reduction): its epilogue fused, the summed value stored as
     each block's fp32 row sums (`fused_gemm.Summing`, `quantized.Form.summed`), their sum after the
@@ -779,10 +779,32 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
         out, pull = jax.vjp(summed, *(a.astype(jnp.float64) for a in (x, w)))
         return out, *pull(dy.astype(jnp.float64))
 
+    from jax.extend import core
+
     x, w, _ = draw(0)
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+    priced, prices = fused_gemm.priced, []
+
+    def observe(quote, target):
+        prices.append(quote)
+        return priced(quote, target)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), monkeypatch.context() as spy:
+        spy.setattr(fused_gemm, "priced", observe)
         found = fused_gemm.analysis(region(), x, w)
         grouped = fused_gemm.analysis(region(jnp.asarray([256], jnp.int32)), x, w[None])
+    [quote] = [q for q in prices if q.finished_bytes]
+    # Evaluate the programs priced for both arms. Each has to do its own
+    # reduction before the final merge of the stored partials.
+    product = x.astype(jnp.float32) @ w.astype(jnp.float32)
+
+    def run(program):
+        return core.jaxpr_as_fun(core.Jaxpr(program, []))(product)[0]
+
+    blocks = run(quote.consumers)
+    values = jax.nn.silu(product)
+    np.testing.assert_allclose(blocks, values.reshape(256, -1, fused_gemm.SUMMED.divisor).sum(-1).T,
+                               atol=1e-5)
+    np.testing.assert_allclose(run(quote.separate), values.sum(-1), atol=1e-5)
     assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
     assert found.fused_seconds < found.unfused_seconds, found
     assert (grouped.epilogue.kernel, grouped.epilogue.refusal.code) == ("xla", "summed_grouped"), grouped

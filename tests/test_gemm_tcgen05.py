@@ -1228,7 +1228,7 @@ def _packed_shift(sources: int, knots: int = 3):
                      *(bf16((tokens, width)),) * sources)
 
 
-def _combined_pulled(tokens=4096, experts=32):
+def _combined_pulled(tokens=4096, experts=32, *, train_matrix=True):
     """A mixture's down projection of a SwiGLU its prologue (`activations.gated_hook`, the up its side) at a
     B300 step's shapes (4096 tokens of 8 routes over 32 experts, 512 to 2048), its rows weighed and summed
     into their tokens (`combined.Combined`), differentiated: its input gradient's epilogue pulls each slot's
@@ -1247,7 +1247,7 @@ def _combined_pulled(tokens=4096, experts=32):
         return jnp.sum(out.astype(jnp.float32) * cotangent)
 
     slots = jax.ShapeDtypeStruct((tokens * top_k, hidden), jnp.bfloat16)
-    return jax.grad(loss, argnums=(0, 1, 2, 3)), (
+    return jax.grad(loss, argnums=(0, 1, 2, 3) if train_matrix else (0, 1, 3)), (
         slots, slots, jax.ShapeDtypeStruct((experts, hidden, width), jnp.bfloat16),
         jax.ShapeDtypeStruct((tokens, top_k), jnp.float32),
         jax.ShapeDtypeStruct((tokens * top_k,), jnp.int32),
@@ -1317,7 +1317,14 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
         # honor the region price when both products fit.
         fused, apart, _ = priced(region, target)
         assert fused is not None and apart is not None and region.finished_bytes > 0
-        assert region.separate.outvars[-1].aval.shape == (region.rows,)
+        # The first pass returns the activation cotangent and the slot sums.
+        # A second pass differentiates the prologue. The matrix gradient reads
+        # the weighted operand formed separately for this multi-tile width.
+        shape = (region.rows, region.width)
+        assert [v.aval.shape for v in region.separate.outvars] == [shape, (region.rows,)]
+        pull, weigh = region.following
+        assert [v.aval.shape for v in pull.outvars] == [shape, shape]
+        assert [v.aval.shape for v in weigh.outvars] == [shape]
         assert region.consumers.outvars[-1].aval.shape == (region.finished_bytes // (4 * region.rows),
                                                           region.rows)
         return priced(dataclasses.replace(region, launches=(fused + apart, region.launches[1])), target)
@@ -1340,6 +1347,13 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
         jax.eval_shape(gradient, *shapes)
     assert any(isinstance(each.op, grouped_matmul.MosaicGmm)
                and each.arguments.arguments["out_dtype"] == "float32" for each in separate), separate
+    # Freezing the matrix leaves no reader of the weighted activation.
+    with generation.assumed("sm103"), tuning.seen() as frozen:
+        gradient, shapes = _combined_pulled(8192, 256, train_matrix=False)
+        jax.eval_shape(gradient, *shapes)
+    [stored] = [forms for each in frozen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                if (forms := each.arguments.arguments["hooks"].out_forms) and forms[-1].summed]
+    assert len(stored) == 3  # gate and up cotangents, plus the route-weight partials
 
 
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, rank: int = 256, interpret: bool = False,

@@ -286,8 +286,12 @@ class Region:
     """Additional XLA device-memory copy passes (each in bytes) the fused arm runs outside its launch, such
     as alignment pad and slice copies around a padded kernel-gradient walk."""
     separate: jax_core.Jaxpr | None = None
-    """The consumer on a materialized product where it differs from the launch's epilogue.
-    A routed pullback sums each full row here, and each block in the epilogue."""
+    """The consumer of the materialized product where it differs from the epilogue."""
+    following: tuple[jax_core.Jaxpr, ...] = ()
+    """Further standalone launches on the separate path, each with its own inputs and stores."""
+    in_gradient: jax_core.Jaxpr | None = None
+    """Where the separate arm forms its weighted rows inside the matrix gradient,
+    the prologue that replaces the direct read of the fused arm's weighted rows."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -370,7 +374,6 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     launch_unfused = product + cost.Work(device_bytes=operands + written)
     walked_fused, walked_unfused = region.launches
     fused_seconds = sides + max(cost.seconds(launch_fused, target), walked_fused or 0.0)
-    output_bytes = region.output_bytes
     if region.finished_bytes:
         # A block-summed output. XLA reduces the stored fp32 partials after the launch.
         # On the unfused arm the consumer writes the final vector directly.
@@ -382,7 +385,6 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
                              operations=region.finished_bytes / jnp.dtype(jnp.float32).itemsize)
             fused_seconds += materialized(work)
             fused_work += work
-        output_bytes += final - region.finished_bytes
     for apart in (region.permuted_bytes, *region.extra_passes):
         if apart:
             passed = cost.Work(device_bytes=apart, kernels=1.0)
@@ -390,19 +392,36 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             fused_work = fused_work + passed
     unfused_seconds = forming + max(cost.seconds(launch_unfused, target), walked_unfused or 0.0)
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
-    if region.consumers is not None:
-        chain = counted(region.separate if region.separate is not None else region.consumers) + cost.Work(
-            device_bytes=written + region.captured_bytes + output_bytes, kernels=1.0)
+    if region.separate is not None:
+        for stage in (region.separate, *region.following):
+            moved = cost.stored(*(v.aval for v in (*stage.invars, *stage.outvars)))
+            chain = counted(stage) + cost.Work(device_bytes=moved, kernels=1.0)
+            unfused_seconds += materialized(chain)
+            unfused_work += chain
+        if (stage := region.in_gradient) is not None:
+            # The first input replaces the other arm's weighted rows. Only the
+            # other operands and the work forming them are additional, no store.
+            extra = cost.stored(*(v.aval for v in stage.invars[1:]))
+            work = counted(stage, region.forms) + cost.Work(device_bytes=extra)
+            unfused_seconds += cost.seconds(work, target)
+            unfused_work += work
+    elif region.consumers is not None:
+        chain = counted(region.consumers) + cost.Work(
+            device_bytes=written + region.captured_bytes + region.output_bytes, kernels=1.0)
         unfused_seconds += materialized(chain)
         unfused_work += chain
     no_more = fused_work.unpriced_operations <= unfused_work.unpriced_operations
     return fused_seconds, unfused_seconds, fused_seconds < unfused_seconds and no_more
 
 
-def combined_region(hooked, h_tile, plain, p_tile) -> Region:
+def combined_region(hooked, h_tile, plain, p_tile, meaning, weights_dtype, retained, matrix_live: bool,
+                    in_kernel: bool) -> Region:
     """A combined input gradient and its separate fp32 product, at their selected tiles.
     The slot-weight derivative reduces per-column contributions, stored as block sums on
     the fused arm. Trace the whole consumer at abstract shapes, including its row mask."""
+    from dew.nn.kernels import combined
+    from dew.nn.kernels.templates.gemm.hooks import PulledPrologue
+
     rows, depth, width = hooked.extents
     target = hooked.call.target
     launch, bound = hooked.call.bound["mosaic"]
@@ -419,18 +438,37 @@ def combined_region(hooked, h_tile, plain, p_tile) -> Region:
     def partial(*args):
         return quantized.stored_all(after(*args), hook.out_forms, dtypes=hook.out_dtypes)
 
-    def complete(*args):
-        *outputs, terms = after(*args)
-        return (*outputs, terms.sum(axis=-1))
-
     program = jax.make_jaxpr(partial)(acc, *sides).jaxpr
-    separate = jax.make_jaxpr(complete)(acc, *sides).jaxpr
+    grouped = not options['dense']
+    *tiles, scales = sides[:-1] if grouped else sides
+    mask = sides[-1:] if grouped else ()
+    dtype = jnp.dtype(hooked.product.compute)
+    pull = PulledPrologue(meaning, dtype, prior=False, grouped=grouped, emit_operand=False)
+    inputs = tiles if retained is None else [jax.ShapeDtypeStruct(retained.shape, retained.dtype)]
+
+    def slots(product, scale, *values):
+        operand = pull._formed(*values) if retained is None else values[0]
+        grad, weights = combined.slot_gradients(product, operand, scale, weights_dtype)
+        return grad.astype(dtype), weights
+
+    separate = jax.make_jaxpr(slots)(acc, scales, *inputs).jaxpr
+    reverse = jax.make_jaxpr(pull)(jax.ShapeDtypeStruct(acc.shape, dtype), *tiles, *mask).jaxpr
+    following = [reverse]
+    inside = None
+    if matrix_live:
+        weigh = combined.Weighed(meaning if retained is None else None)
+        weighted = jax.make_jaxpr(weigh)(*inputs, scales).jaxpr
+        if in_kernel:
+            inside = weighted
+        else:
+            following.append(weighted)
     outputs = quantized.output_bytes(hook.out_dtypes, hook.out_forms)
     partials = quantized.output_bytes(hook.out_dtypes[-1:], hook.out_forms[-1:])
     return Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
                   cost.stored(*args[:2]), program, cost.stored(*sides), rows * width * outputs,
                   forms=hook_forms(launch.launch_family(bound, h_tile, target)),
-                  finished_bytes=rows * width * partials, separate=separate,
+                  finished_bytes=rows * width * partials, separate=separate, following=tuple(following),
+                  in_gradient=inside,
                   launches=(None if fused is None else fused.seconds(h_tile.splits),
                             None if bare is None else bare.seconds(p_tile.splits)))
 
@@ -565,6 +603,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     whole = dense and gather is None and scatter is None
     last = None if prefetch else _quantizing(*traced, acc, dense=whole)
     last = _summing(*traced, acc, dense=whole) if last is None and not prefetch else last
+    separate = traced[0].jaxpr if isinstance(last, Summing) else None
     staged, values, traced = ((last.head, last.read(given), None)
                               if isinstance(last, LastStage) else (consumer, given, traced))
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
@@ -602,7 +641,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
             rows_count, lhs.shape[-1], width, operands, jnp.dtype(out_dtype), precision,
             operand_bytes, program, float(sum(side.value.size * side.value.dtype.itemsize for side in sides)),
             float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed, forms=forms,
-            resident=resident, widened=compute is not None, launches=walks,
+            resident=resident, widened=compute is not None, launches=walks, separate=separate,
             permuted_bytes=0.0 if scatter is None else float(sum(
                 2 * side.value.size * side.value.dtype.itemsize + scatter.size * scatter.dtype.itemsize
                 for side in sides if 'rows' in side.axes)),
@@ -642,6 +681,11 @@ def _launched_epilogue(rewritten: "_Rewritten", values, axes: tuple, names: tupl
     if isinstance(last, LastStage):
         dtypes = last.stored(dtypes)
         out_forms = last.forms(len(dtypes))
+    if isinstance(last, Summing):
+        def stored(*args):
+            return quantized.stored_all(_head_outputs(staged, treedef, *args), out_forms, dtypes=dtypes)
+
+        program = jax.make_jaxpr(stored)(*leaves, acc).jaxpr
     if isinstance(last, Quantizing):
         # The quantize's values, the consumer's outputs' last, its codes and block scales in its forms;
         # NVFP4's supplied tensor scale a side one a row (`quantized.QuantizedRows`').
