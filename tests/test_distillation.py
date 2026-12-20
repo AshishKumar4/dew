@@ -987,6 +987,14 @@ class _ResumedStudent(LMObjective):
         return dataclasses.replace(stats, total=stats.total * self._student_scale), aux, pred
 
 
+class _ShadowedNumericsDistillation(DistillationObjective):
+    """Module-level `DistillationObjective` subclass carrying a public `numerics` attribute (row 17996)."""
+
+    def __init__(self, student, teacher, *, numerics: str = "custom", **kw):
+        super().__init__(student, teacher, **kw)
+        self.numerics = numerics
+
+
 def _check_resumed_student_handoff(tmp_path, tiny: CausalTransformer, batch: dict) -> None:
     """A student whose own `resumed` hook changes its loss, enables `passes_progress`, and updates `ema`
     has every wrapper capability rebound by plain `DistillationObjective` on producing and receiving
@@ -1037,6 +1045,28 @@ def _check_resumed_student_handoff(tmp_path, tiny: CausalTransformer, batch: dic
         _PROGRESS_ACTIVE[0] = False
     assert prod_w_loss == 4.0 * fresh_w_loss and cold_w_loss == 4.0 * fresh_w_loss, (
         fresh_w_loss, prod_w_loss, cold_w_loss)
+
+    # 17996: a DistillationObjective subclass carrying a public `numerics` attribute must not mask the
+    # authoritative checkpoint `numerics` field handed to `self.student.resumed` / `resumed_training`.
+    shadowed = _ShadowedNumericsDistillation(_ResumedStudent(progress_tiny, 8, ema_decay=0.9),
+                                             LMObjective(tiny.clone(), 8, ema_decay=None), alpha=0.0)
+    shadowed_dir = tmp_path / "shadowed_student"
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(PhasePasses, "training_record", legacy_student)
+        Trainer(shadowed, optax.sgd(0.0), key=jax.random.key(0),
+                checkpoints=Checkpoints(str(shadowed_dir))).fit(fixed(batch), steps=1, checkpoint_every=1,
+                                                                log_every=100)
+    shadowed_prod = Trainer(shadowed, optax.sgd(0.0), key=jax.random.key(0),
+                            checkpoints=Checkpoints(str(shadowed_dir)))
+    shadowed_state, _, _ = shadowed_prod.place()
+    assert shadowed_prod.objective.passes_progress is True
+    shadowed_cold = Trainer(shadowed, optax.sgd(0.0), key=jax.random.key(0))
+    _PROGRESS_ACTIVE[0] = True
+    try:
+        shadowed_loss = float(shadowed_cold.compile(shadowed_state, batch)(shadowed_state, batch)[1])
+    finally:
+        _PROGRESS_ACTIVE[0] = False
+    assert shadowed_loss == 4.0 * fresh_w_loss, (fresh_w_loss, shadowed_loss)
 
 
 def _check_looped_resumed_ahead(tmp_path, numerics, tokens, one_row, unnamed) -> None:
