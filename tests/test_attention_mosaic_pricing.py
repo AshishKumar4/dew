@@ -180,7 +180,7 @@ def _check_backward_categories_and_work():
 
     from dew.nn.kernels.templates import across, resources
     from dew.nn.kernels.templates.attention_mosaic_derivation import backward_price_work
-    from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations
+    from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _statistics_layout
     from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL
     from dew.nn.kernels.templates.attention_mosaic_program import BackwardTiles, bundle_of, launch_scope
 
@@ -214,7 +214,8 @@ def _check_backward_categories_and_work():
                             dkv_blocks=(128, 256), dkv_consumers=2, dkv_stages=1)
         fam = bundle_of(cfg.dkv, q64.dtype, target=sm90)
         walk_only = resources.shared_bytes(fam, launch_scope(
-            fam, _dkv_allocations(fam, cfg.dkv, 64, 64, q64.dtype, stages=1), 0, reduces=True))
+            fam, _dkv_allocations(fam, cfg.dkv, 64, 64, q64.dtype, stages=1,
+                                  stats=_statistics_layout(fam, folded=False)), 0, reduces=True))
         sum_only = resources.shared_bytes(fam, resources.Scope(
             program=(fam.staged_memory((256, 64), jnp.float32), across.summing((256, 64), 2)), reduces=True))
         planned = op.staged_bytes(ba, cfg, sm90)

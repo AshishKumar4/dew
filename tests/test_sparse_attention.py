@@ -622,21 +622,28 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
                                                     jnp.ones(docs.shape, docs.dtype), method=choose))
     with generation.assumed("sm103"):
         traced = jax.make_jaxpr(lambda v, x, d: indexer.apply(v, x, d, method=choose))(variables, x, docs)
-    equations = list(programs.equations(traced.jaxpr))
+    flat, _, _ = programs.flattened(traced.jaxpr)
+    equations = flat.eqns
     size = length * (length // spec.indexer_compress_ratio)
 
     def selection_sized(var) -> bool:
         aval = getattr(var, "aval", None)
         return getattr(aval, "size", 0) == size and aval.dtype in (jnp.int8, jnp.bool_)
 
+    by_out = {out: eq for eq in equations for out in eq.outvars}
     kernels = [str(eq.params.get("name")) for eq in equations if eq.primitive in programs.NATIVE_KERNELS]
     assert any(name.startswith("top_k_mask") for name in kernels), kernels
-    copies = [(eq.primitive.name, str(eq.invars[0].aval), str(eq.outvars[0].aval)) for eq in equations
-              if eq.primitive.name in ("ne", "convert_element_type")
-              and any(map(selection_sized, eq.invars)) and any(map(selection_sized, eq.outvars))]
-    # The copies left the keep's alone (the staged kernel's int8 operand): no `!= 0` of the choice, no
-    # conversion back for the packer, and no standalone selection-sized `int32` order-key buffer.
-    assert [name for name, *_ in copies] == ["convert_element_type"], (copies, kernels)
+    packers = [eq for eq in equations
+               if eq.primitive in programs.NATIVE_KERNELS and eq.params.get("name") == "packed_bits"]
+    assert len(packers) == 1, (packers, kernels)
+    choice_inputs = [v for v in packers[0].invars if selection_sized(v)]
+    assert len(choice_inputs) == 1, (choice_inputs, packers[0])
+    cur = choice_inputs[0]
+    while cur in by_out and by_out[cur].primitive.name in ("reshape", "squeeze", "stop_gradient", "name"):
+        cur = by_out[cur].invars[0]
+    handoff = by_out.get(cur)
+    assert (handoff is not None and handoff.primitive in programs.NATIVE_KERNELS
+            and str(handoff.params.get("name")).startswith("top_k_mask")), (handoff, kernels)
     order_keys = [(eq.primitive.name, str(v.aval)) for eq in equations for v in eq.outvars
                   if getattr(getattr(v, "aval", None), "size", 0) == size
                   and getattr(getattr(v, "aval", None), "dtype", None) == jnp.int32]
