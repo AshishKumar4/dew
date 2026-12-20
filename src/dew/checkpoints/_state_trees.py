@@ -26,7 +26,7 @@ from dew.batch import Variables, under_roots
 from dew.nn.kernels import options
 from dew.nn.kernels.options import program
 from dew.nn.kernels.selection import Unlowerable
-from dew.nn.sharding import spec_partitions
+from dew.nn.sharding import prefix_whole
 
 if TYPE_CHECKING:
     from dew.checkpoints._payloads import _StepFacts
@@ -223,11 +223,7 @@ def _planes_sharding(sharding):
     """Where a leaf's byte planes go: the leaf's placement, with the plane axis
     whole on every device, in device memory."""
     if isinstance(sharding, jax.sharding.NamedSharding):
-        return jax.sharding.NamedSharding(
-            sharding.mesh,
-            sharding.spec.update(partitions=(None, *spec_partitions(sharding.spec))),
-            memory_kind="device",
-        )
+        return prefix_whole(sharding, memory_kind="device")
     return sharding if sharding is None else sharding.with_memory_kind("device")
 
 

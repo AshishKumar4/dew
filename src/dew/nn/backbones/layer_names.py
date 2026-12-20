@@ -19,7 +19,7 @@ from flax import traverse_util
 from dew.batch import Variables, merge, thaw
 from dew.collective import read_home
 from dew.nn.protocols import BankedStacks, StagedStacks
-from dew.nn.sharding import leading_row, spec_partitions
+from dew.nn.sharding import drop_leading, leading_row
 
 if TYPE_CHECKING:
     from .decoder_stack import RowStack
@@ -125,11 +125,7 @@ class StoredRow:
         sharding = self.bank.sharding
         if not isinstance(sharding, jax.sharding.NamedSharding):
             return sharding
-        return jax.sharding.NamedSharding(
-            sharding.mesh,
-            sharding.spec.update(partitions=spec_partitions(sharding.spec)[len(self.index):]),
-            memory_kind=sharding.memory_kind,
-        )
+        return drop_leading(sharding, len(self.index))
 
     def __getitem__(self, index: int) -> StoredRow:
         return StoredRow(self.bank, (*self.index, index))

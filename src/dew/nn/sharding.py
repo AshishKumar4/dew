@@ -74,6 +74,10 @@ from dew.mesh import (
     placed_once,
     row_axes,
     spec_axes,
+    spec_partitions,
+    summed_over as _summed_over,
+    sums_taken,
+    with_partitions,
 )
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, formed_together_at
@@ -596,14 +600,6 @@ def mapped_part(spec: jax.sharding.PartitionSpec, axes: Collection[str]) -> jax.
     return _summed_over(kept_axes(spec, held.__contains__), held)
 
 
-def _summed_over(spec: jax.sharding.PartitionSpec, axes: frozenset[str]) -> jax.sharding.PartitionSpec:
-    """`spec` with its sums still to take (`reduced`, `unreduced`) over `axes` alone, a sum's kind with its
-    axes: none left, none stated."""
-    unreduced = spec.unreduced & axes
-    return spec.update(reduced=spec.reduced & axes, unreduced=unreduced,
-                       unreduced_kind=spec.unreduced_kind if unreduced else None)
-
-
 def placed_for_map[Operands](specs, operands: Operands, manual: Collection[str]) -> Operands:
     """`operands` placed as a map holding the `manual` axes takes them under `specs` (a spec, or None, at
     each operand's node; `manual_map`'s, `dew.nn.moe`'s dispatch's): where an axis it holds manual is
@@ -1059,17 +1055,11 @@ def auto_part(spec: jax.sharding.PartitionSpec,
 
 
 def typed_mesh(value) -> contextlib.AbstractContextManager:
-    """The mesh a kernel's map over `value`'s rows runs on (`norm_swiglu.whole_rows`): the context's, else,
-    where it holds none, the one `value`'s type places it on with an Explicit axis (its devices' when outside
-    any JAX trace via `concrete_mesh`, or its abstract mesh whenever a trace is active where JAX refuses
-    `set_mesh`), so each device's launch reads its own rows, not every row on each device before its outputs
-    are placed back (row 17873, row 17931)."""
-    typed = explicit_placement(jax.typeof(value))
-    if jax.sharding.get_abstract_mesh().axis_names or typed is None:
-        return contextlib.nullcontext()
-    concrete = concrete_mesh(value) if jax_core.trace_state_clean() else None
-    return (jax.set_mesh(concrete) if concrete is not None
-            else jax.sharding.use_abstract_mesh(typed.mesh.abstract_mesh))
+    """The mesh a kernel's map over `value`'s rows runs on (`norm_swiglu.whole_rows`): delegates to the
+    shared single-anchor scope resolver `dew.mesh.anchor_mesh_scope` (rows 17873, 17931, 18822)."""
+    from dew.mesh import anchor_mesh_scope
+
+    return anchor_mesh_scope(value, check_axis_names=True)[0]
 
 
 def concrete_mesh(value) -> jax.sharding.Mesh | None:
@@ -1165,27 +1155,24 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
         return manual_map(local, (spec,) * len(operands) + (every,) * len(whole), spec)(*operands, *whole)
 
 
-def spec_partitions(spec: jax.sharding.PartitionSpec, ndim: int | None = None) -> tuple:
-    """Dimension entries of `spec` without iterating `spec` directly (which JAX refuses when `unreduced` or
-    `reduced` is non-empty), padded with trailing `None`s to `ndim` when given."""
-    parts = tuple(spec.partitions)
-    if ndim is None or len(parts) >= ndim:
-        return parts
-    return (*parts, *(None,) * (ndim - len(parts)))
+def prefix_whole(sharding: jax.sharding.NamedSharding, count: int = 1, *,
+                 memory_kind: str | None = None,
+                 keep_memory: bool = True) -> jax.sharding.NamedSharding:
+    """`sharding` with `count` leading whole (`None`) dimensions prefixed before its partitions, preserving
+    `reduced`, `unreduced`, and `unreduced_kind` metadata (rows 18807, 17537)."""
+    parts = (*(None,) * count, *spec_partitions(sharding.spec))
+    kind = sharding.memory_kind if keep_memory and memory_kind is None else memory_kind
+    return jax.sharding.NamedSharding(sharding.mesh, with_partitions(sharding.spec, parts),
+                                      memory_kind=kind)
 
 
-def with_partitions(spec: jax.sharding.PartitionSpec, partitions: tuple) -> jax.sharding.PartitionSpec:
-    """`spec` with `partitions`, preserving `reduced`, `unreduced`, and `unreduced_kind` on axes not placed
-    in `partitions` (never iterating `spec` directly)."""
-    used = {axis for entry in partitions for axis in mesh_axes(entry)}
-    reduced = spec.reduced - used
-    unreduced = spec.unreduced - used
-    if reduced == spec.reduced and unreduced == spec.unreduced:
-        return spec.update(partitions=partitions)
-    return jax.sharding.PartitionSpec(
-        *partitions, reduced=reduced, unreduced=unreduced,
-        **({"unreduced_kind": spec.unreduced_kind} if unreduced else {}),
-    )
+def drop_leading(sharding: jax.sharding.NamedSharding, count: int = 1, *,
+                 memory_kind: str | None = None) -> jax.sharding.NamedSharding:
+    """`sharding` with `count` leading dimensions dropped, preserving reduction metadata (row 18807)."""
+    parts = spec_partitions(sharding.spec)[count:]
+    kind = sharding.memory_kind if memory_kind is None else memory_kind
+    return jax.sharding.NamedSharding(sharding.mesh, with_partitions(sharding.spec, parts),
+                                      memory_kind=kind)
 
 
 def leading_row(stacked, index: tuple[int, ...]):
@@ -1307,38 +1294,6 @@ def holds_sum(x: jax.Array) -> bool:
     `reduced` or `unreduced` axes): a value whose spec is no tuple of entries to read (`explicit_spec`),
     which JAX's own rules place."""
     return _holds_sum(explicit_placement(jax.typeof(x)))
-
-
-def sums_taken[T](tree: T) -> T:
-    """`tree` with each array whose type holds partial sums still to take over a mesh axis (`unreduced`:
-    each device its own term) resharded to their sum, its placement otherwise its type's, as a nonlinear
-    operation reads it, which JAX refuses on partial sums; one whose type states a `reduced` axis (its whole
-    value on each device, its cotangent summed over the axis) and every other leaf as it is. A row kernel's
-    operands and its XLA program's take it alike (`activations._dispatched`, `norm_swiglu._per_shard`, row
-    17929)."""
-    summed: dict[int, jax.Array] = {}
-
-    def taken(leaf):
-        if not isinstance(leaf, jax.Array):
-            return leaf
-        concrete = not isinstance(leaf, jax_core.Tracer)
-        sharding = leaf.sharding if concrete else jax.typeof(leaf).sharding
-        if not isinstance(sharding, jax.sharding.NamedSharding) or not sharding.spec.unreduced:
-            return leaf
-        # One sum an operand however often the call passes it, which the call then finds one value.
-        if id(leaf) not in summed:
-            resolved = sharding.spec.update(unreduced=frozenset(), unreduced_kind=None)
-            if concrete:
-                summed[id(leaf)] = jax.sharding.reshard(
-                    leaf,
-                    jax.sharding.NamedSharding(sharding.mesh, resolved, memory_kind=sharding.memory_kind),
-                )
-            else:
-                with jax.sharding.use_abstract_mesh(sharding.mesh.abstract_mesh):
-                    summed[id(leaf)] = jax.sharding.reshard(leaf, resolved)
-        return summed[id(leaf)]
-
-    return jax.tree.map(taken, tree)
 
 
 def sums_first[**Arguments, Result](operation: Callable[Arguments, Result]) -> Callable[Arguments, Result]:

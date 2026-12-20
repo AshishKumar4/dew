@@ -8,10 +8,10 @@ JAX drops an index at or past its axis, on every backend: XLA's deterministic GP
 never written whatever the axis's size.
 """
 
-import math
-
 import jax
 import jax.numpy as jnp
+
+from dew.mesh import slice_sequence
 
 __all__ = [
     "DROPPED",
@@ -22,30 +22,6 @@ __all__ = [
 ]
 
 DROPPED = 2**30
-
-
-def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None = None) -> jax.Array:
-    """Slice `values[:, start:stop]` along axis 1 while handling Explicit sequence splits: gathers axis 1
-    when slicing shifts across shard boundaries (`start % shards != 0`) or yields a width indivisible by
-    axis 1's shard count, restoring the Explicit sequence split whenever the result width divides it
-    (row 18806)."""
-    from dew.mesh import mesh_axes
-    from dew.nn.sharding import explicit_placement, spec_partitions, whole_along
-
-    placed = explicit_placement(jax.typeof(values))
-    if placed is None or values.ndim < 2:
-        return values[:, start:stop]
-    axis_part = spec_partitions(placed.spec, values.ndim)[1]
-    seq_axes = tuple(a for a in mesh_axes(axis_part) if a in placed.mesh.explicit_axes)
-    if not seq_axes:
-        return values[:, start:stop]
-    lo, hi, _ = slice(start, stop).indices(values.shape[1])
-    if lo == 0 and hi == values.shape[1]:
-        return values
-    width = max(0, hi - lo)
-    shards = math.prod(placed.mesh.shape[a] for a in seq_axes)
-    sliced = whole_along(values, 1)[:, lo:hi]
-    return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced
 
 
 def sum_sequence(fn, *operands: jax.Array):

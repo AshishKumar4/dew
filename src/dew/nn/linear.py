@@ -42,7 +42,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew.algebra.scan import RESET_DECAY
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
-from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, inferred_like, logical_spec, mesh_axes
+from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, inferred_like, mesh_axes
 from dew.nn.dense import Dense, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
 from dew.nn.kv_cache import (
@@ -82,14 +82,15 @@ from .sharding import (
     automatic_axes,
     constrain,
     explicit_placement,
-    explicit_spec,
     grouped_heads,
     manual_map,
     on_shards,
+    placed_on_mesh,
     rows_like,
     sequence_heads,
     sequence_shards,
     spec_partitions,
+    sums_taken,
     typed_mesh,
     whole_along,
     with_partitions,
@@ -146,6 +147,9 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
     take an fsdp run's convs too; a mesh splitting the time or channel axis
     leaves the conv to XLA's partitioner.
     """
+    # Resolve partial activation sums before zero-padding and nonlinear activation so both the row-sharded
+    # `manual_map` path and `xla_conv1d` see the true sum and keep the genuine row split (row 18819).
+    x = sums_taken(x)
     dtype = x.dtype if dtype is None else jnp.dtype(dtype)
     rows = _row_split(x)
     if rows is not None:
@@ -168,44 +172,39 @@ def causal_conv1d(x, kernel, activation: bool = True, bias=None, *, valid=None, 
 
 
 def _row_split(x) -> MeshAxes | None:
-    """The mesh axes that split the rows of a conv's `[B, S, D]` operand where they are every axis
-    left to the partitioner that is larger than one, and the context's rules split nothing else of
-    it, as a residual or a feed-forward activation; None otherwise. An axis that left the operand
-    whole on its devices would sum the taps' gradient over copies of the same rows."""
+    """The mesh axes that split the rows of a conv's `[B, S, D]` operand when no non-row axis splits it
+    and no unreduced partial sum enters the nonlinear conv, combining Explicit types with Auto layout on
+    mixed meshes (rows 18819, 18980)."""
     automatic = set(automatic_axes())
     if not automatic:
         return None
-    if jax.sharding.get_abstract_mesh().explicit_axes:
-        # An Explicit axis places the operand by its type, not by the context's rules: its rows split where
-        # its type splits them alone (a whole operand on a mesh whose rules name the rows' axis was mapped
-        # as split, row 15340).
-        placed = explicit_spec(x)
-        if placed is None:
-            return None
-        parts = spec_partitions(placed.spec, x.ndim)
-        if any(entry is not None for entry in parts[1:]):
-            return None
-        rows = parts[0]
-        return rows if rows is not None and automatic <= set(mesh_axes(rows)) else None
-    residual, hidden = (tuple(logical_spec(axes, x.shape)) for axes in (RESIDUAL, MLP_HIDDEN))
+    placed = explicit_placement(jax.typeof(x))
+    if placed is not None and placed.spec.unreduced:
+        return None
+    residual = spec_partitions(placed_on_mesh(x, RESIDUAL), x.ndim)
+    hidden = spec_partitions(placed_on_mesh(x, MLP_HIDDEN), x.ndim)
     if any(entry is not None for spec in (residual, hidden) for entry in spec[1:]):
         return None
-    rows = residual[0] if residual else None
-    return rows if automatic <= set(mesh_axes(rows)) else None
+    rows = residual[0]
+    return rows if rows is not None and set(mesh_axes(rows)) <= automatic else None
 
 
 def _per_row_shard(x, kernel, activation, bias, valid, segments, parts, dtype, rows: MeshAxes):
-    """`causal_conv1d` with each shard of `rows` convolving its own rows (`on_shards`); the taps and
-    bias are whole on every shard, and their gradients sum over the shards' rows."""
-    row = P(rows, None, None)
+    """`causal_conv1d` with each shard of `rows` convolving its own rows (`manual_map`): preserves `x`'s
+    `reduced` metadata on `row` and keeps `valid`/`segments` free of reduction metadata."""
+    placed = explicit_placement(jax.typeof(x))
+    row = P(rows, None, None) if placed is None else with_partitions(placed.spec, (rows, None, None))
     pieces = 1 if parts is None else len(tuple(parts))
 
     def local(x, kernel, bias, valid, segments):
         return causal_conv1d(x, kernel, activation, bias, valid=valid, segments=segments, parts=parts,
                              dtype=dtype)
 
-    return on_shards(local, row, (x, kernel, bias, valid, segments), whole={1, 2},
-                     out_specs=row if parts is None else (row,) * pieces)
+    mask_spec = P(rows, None)
+    in_specs = (row, P(), None if bias is None else P(),
+                None if valid is None else mask_spec, None if segments is None else mask_spec)
+    return manual_map(local, in_specs, row if parts is None else (row,) * pieces)(
+        x, kernel, bias, valid, segments)
 
 
 def _stream_order(valid):
@@ -230,6 +229,9 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
     `documents` `[B, S]` numbers each token's document from 1 (0 on padding) and `valid` marks the real
     tokens, each document's a run of them: a call over forks, each document convolving after its chain's
     last `K - 1` tokens (`forked_conv`). XLA's arithmetic, `xla_conv1d`'s."""
+    # Resolve partial activation sums before zero-padding and nonlinear activation so both the row-sharded
+    # `manual_map` path and `xla_conv1d` see the true sum and keep the genuine row split (row 18819).
+    x = sums_taken(x)
     dtype = x.dtype if dtype is None else jnp.dtype(dtype)
     batch, length, _ = x.shape
     taps_count = kernel.shape[1]

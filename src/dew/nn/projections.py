@@ -315,13 +315,9 @@ def _leading_whole(sharding: jax.sharding.Sharding, count: int) -> jax.sharding.
     if is_single_device_sharding(sharding):
         return sharding
     if isinstance(sharding, NamedSharding):
-        from dew.nn.sharding import spec_partitions
+        from dew.nn.sharding import prefix_whole
 
-        return NamedSharding(
-            sharding.mesh,
-            sharding.spec.update(partitions=(*(None,) * count, *spec_partitions(sharding.spec))),
-            memory_kind=sharding.memory_kind,
-        )
+        return prefix_whole(sharding, count)
     raise TypeError(f"a run's rows placed by {type(sharding).__name__} stack under no stated placement; "
                     "place them on a mesh (NamedSharding) or one device")
 
