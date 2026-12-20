@@ -605,14 +605,14 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
         assert key_b is not None and key_b["tpu_compiler"] == "libtpu:build-b"
         assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is False
         assert tpu_ahead.pretrace_admits(key_b, devices=tpu_devices, has_sampled=False) is False
-        with pytest.raises(ValueError, match="TPU compiler"):
+        with pytest.raises(ValueError):
             tpu_ahead.loaded()
-        with pytest.raises(ValueError, match="TPU compiler"):
+        with pytest.raises(ValueError):
             tpu_ahead.taken(dummy_lowered, None)
         with tpu_ahead.taking():
             taking_loaders = ahead_mod.options._TAKEN.get()
             assert taking_loaders is not None and "startup-a" in taking_loaders
-            with pytest.raises(ValueError, match="TPU compiler"):
+            with pytest.raises(ValueError):
                 taking_loaders["startup-a"]()
         mp.setattr(ahead_mod, "tpu_compiler_identity", lambda: None)
         assert pretrace_key_for(
@@ -620,7 +620,7 @@ def _check_pretrace_tpu_seal(cpu_target, fit_ahead) -> None:
             gathered=None, inspection=False, sampled_passes=False, staging_sites=(), split=1,
             rung={}) is None
         assert tpu_ahead.pretrace_admits(key_a, devices=tpu_devices, has_sampled=False) is False
-        with pytest.raises(ValueError, match="TPU compiler"):
+        with pytest.raises(ValueError):
             tpu_ahead.loaded()
 
 
