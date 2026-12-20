@@ -392,12 +392,15 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
 
 
-@pytest.mark.parametrize(("width", "gated"), [(64, False), (128, True), (256, False), (6656, False)])
-def test_blackwell_norms_share_rows_within_warps_or_stage_their_partials(width, gated):
+@pytest.mark.parametrize(("chip", "width", "gated"), [
+    ("sm80", 64, False), ("sm90", 128, True), ("sm100", 256, False), ("sm103", 128, True),
+    ("sm103", 6656, False)])
+def test_norms_share_rows_within_warps_or_stage_their_partials(chip, width, gated):
     """The normalized rows, their input gradients and their accumulated scale gradient all
     use the same row boundaries, including several different rows sharing one warpgroup."""
     from reference_error import assert_fp32_reduction_bound
 
+    from dew.nn.kernels import norm_swiglu
     from dew.nn.norms import gated_rms_normalized, rms_normalized
 
     def step(x, scale, gate, dy):
@@ -415,10 +418,12 @@ def test_blackwell_norms_share_rows_within_warps_or_stage_their_partials(width, 
     # Vary each row's statistic and each column's scale independently.
     x = x * jnp.asarray(rng.choice([1, 2, 4], (32, 1)), x.dtype)
     args = (x, jnp.asarray(rng.choice([-1, 1], width), jnp.float32), gate, dy)
-    with generation.assumed("sm103", interpreted=True):
+    with generation.assumed(chip, interpreted=True):
         got = step(*args)
-    with generation.assumed("sm90", interpreted=True):
-        want = step(*args)
+        # Same arithmetic on the masked engine: each program owns one row.
+        with tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 8),
+                            norm_swiglu.RmsBackward: norm_swiglu.ReverseConfig(1, x.shape[0], 8)}):
+            want = step(*args)
     for index, (actual, ref) in enumerate(zip(got, want, strict=True)):
         if index == 2:
             # dscale sums one product per row. Normalized inputs, SiLU and dy are
@@ -426,9 +431,9 @@ def test_blackwell_norms_share_rows_within_warps_or_stage_their_partials(width, 
             assert_fp32_reduction_bound(actual, ref, x.shape[0], x.shape[0])
         else:
             np.testing.assert_array_equal(actual, ref)
-    with generation.assumed("sm103"), refusals.scope():
+    with generation.assumed(chip), refusals.scope():
         def lower():
-            return lowered_for(step, tuning.shapes(args), "sm103")
+            return lowered_for(step, tuning.shapes(args), chip)
 
         lowered = lower()
         assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"] * 2
@@ -458,7 +463,7 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
     stream's seam's (its branch joined, both its outputs read): forward and reverse on Triton's masked launch
     at the fewest warps whose threads hold at most `norm_swiglu.ROW_SHARE` of the row each, two at 2560 wide
     and eight at 4096, where four took the row engine's warpgroup walk, which ran slower on an H100 at both;
-    256-wide heads, several rows a program, at four as they were."""
+    256-wide heads, several rows a program, reduced within each of the four warps."""
     from dew.nn.kernels import norm_swiglu
     from dew.nn.norms import rms_normalized, stream_rms_normalized
 
@@ -488,7 +493,7 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
         reverses[width] = {config.programs for config in configs
                            if isinstance(config, norm_swiglu.ReverseConfig)}
     assert found == {2560: ({2}, {2}, ["triton"] * 2), 4096: ({8}, {8}, ["triton"] * 2),
-                     256: ({4}, {4}, ["triton"] * 2)}, found
+                     256: ({4}, {4}, ["mosaic_gpu"] * 2)}, found
     if not stream:
         # A plain norm's one-row reverse: two programs a multiprocessor at 4096 wide, four at 2560.
         assert (reverses[4096], reverses[2560]) == ({2 * count}, {4 * count}), reverses

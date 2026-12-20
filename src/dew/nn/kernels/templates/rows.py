@@ -1055,12 +1055,11 @@ def _reduction_scratch(target, rowed, width, columns, *, partial: bool, pair: bo
 def grouped_height(target, size: int, width: int, period: int, dtype, *, mosaic: bool) -> int | None:
     """Rows reduced together with warp shuffles. Each lane loads up to a 128-bit vector, and
     each row must fit within a warp. The rows of a block share one weight vector."""
-    if (period != 1 or not size or not width or width & (width - 1)
-            or not warpgroups(target, mosaic) or "tcgen05" not in target.architecture.issuers):
+    if period != 1 or not size or not width or width & (width - 1) or not warpgroups(target, mosaic):
         return None
     packed = scan.THREADS * copies.ROW_BYTES // jnp.dtype(dtype).itemsize
     height = min(packed // width, size & -size, scan.THREADS)
-    if height < scan.THREADS // scan.WARP or height * width < scan.THREADS:
+    if height < scan.THREADS // target.multiprocessor.warp_threads or height * width < scan.THREADS:
         return None
     return height
 
