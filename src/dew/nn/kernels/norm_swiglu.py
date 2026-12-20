@@ -330,7 +330,7 @@ def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
     return hooks.lowers(function, (jax.ShapeDtypeStruct(logical.shape, jnp.float32),), target, None)
 
 
-def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
+def rows_placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     """Whether the kernel can run on its `operands`' shards: on a split mesh `spec` places them (`shard_spec`
     or `_packed_specs`), each map's shard its whole rows however the mesh splits them (`whole_rows`). In a
     `shard_map` checking varying axes, each shard its own, the launch states its outputs' varying type
@@ -533,7 +533,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
             x, branch, *(() if inject is None else (inject,))) == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
         # Any placement a map runs on whole rows (`_per_shard`, `_norm_whole`).
-        placed=_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
+        placed=rows_placed((x, scale, branch, gate, inject), shard_spec(axes, x)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
         fp32_statistics=fp32_statistics, activation=activation)
 
@@ -689,7 +689,7 @@ def swiglu_kernel(implementation: str, gate, up, *, axes=None) -> str:
     case = SwigluCase(dtypes=(jnp.dtype(gate.dtype), jnp.dtype(up.dtype)),
                       promotes=jnp.dtype(jnp.result_type(gate, up)),
                       shape_fits=gate.shape == up.shape and bool(gate.shape) and gate.size > 0,
-                      placed=_placed((gate, up), shard_spec(axes, gate)))
+                      placed=rows_placed((gate, up), shard_spec(axes, gate)))
     return _selected(SWIGLU, case, implementation)
 
 
@@ -703,7 +703,7 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
 def _packed_choice(implementation, gate_up, specs) -> str:
     case = SwigluCase(dtypes=(jnp.dtype(gate_up.dtype),), promotes=jnp.dtype(gate_up.dtype),
                       shape_fits=gate_up.ndim >= 2 and gate_up.shape[-2] == 2 and gate_up.size > 0,
-                      placed=_placed((gate_up,), None if specs is None else specs[0]))
+                      placed=rows_placed((gate_up,), None if specs is None else specs[0]))
     return _selected(SWIGLU, case, implementation)
 
 
@@ -2032,7 +2032,7 @@ def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> st
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
                         size_fits=logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0
                         and sinkhorn_checkpoints(size, iters, WARP_MATRICES) is not None,
-                        placed=_placed((logits,), shard_spec(axes, logits)))
+                        placed=rows_placed((logits,), shard_spec(axes, logits)))
     return _selected(SINKHORN, case, implementation)
 
 
@@ -2321,7 +2321,7 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) 
                      shape_fits=(size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
                                  and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
                      lanes_fit=size > 0 and blend_fits(size, _blend_config(size)),
-                     placed=_placed((total, mixing, rate), shard_spec(axes, total)))
+                     placed=rows_placed((total, mixing, rate), shard_spec(axes, total)))
     return _selected(MEMORY_BLEND, case, implementation)
 
 

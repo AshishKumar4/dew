@@ -45,6 +45,12 @@ def native_supported() -> bool:
     return generation.backend() == "gpu" and generation.triton_runs()
 
 
+def portable_requested() -> bool:
+    """An explicit choice of XLA for the stream read or its projection epilogue."""
+    return (selection.forced(Choice.GATED_READ) == "xla"
+            or selection.forced(Choice.GEMM_EPILOGUE) == "xla")
+
+
 @dataclasses.dataclass(frozen=True)
 class GatedReadCase:
     """The stream read's operands and the grid of an independent pointwise walk."""
@@ -84,7 +90,7 @@ def implementation(streams, ways: int, dtype, *, axes=None) -> str:
             local, = shard_shapes((streams,), (jax.sharding.PartitionSpec(*rows, None),))
     grid = pl.cdiv(local.size // ways, block)
     dtypes = jnp.dtype(streams.dtype), jnp.dtype(streams.dtype if dtype is None else dtype)
-    case = GatedReadCase(dtypes, norms._placed((streams,), spec), grid)
+    case = GatedReadCase(dtypes, norms.rows_placed((streams,), spec), grid)
     return select(GATED_READ, case).kernel
 
 

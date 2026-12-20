@@ -654,7 +654,7 @@ def test_an_expert_map_widens_its_local_bank_gradients_at_their_stores(passes):
     params = jax.eval_shape(layer.init, jax.random.key(0), x, weights, routes)["params"]
     mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm103", passes), ("fsdp",),
                              axis_types=(jax.sharding.AxisType.Explicit,))
-    split = P("fsdp")
+    split = P("fsdp") if mesh.size > 1 else P()
 
     def step(p, x, w, ids, dy):
         def call(p, x, w):

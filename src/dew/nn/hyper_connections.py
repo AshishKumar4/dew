@@ -464,6 +464,13 @@ class GatedResidual(nn.Module):
             if inject_proj is not None:
                 injected = inject_proj(normed)
         else:
+            # A choice scoped to this layer may have left Python by the
+            # time the enclosing program rewrites its forward and reverse.
+            if gated_read.portable_requested():
+                from dew.nn.derivative_kinds import Protected
+                from dew.nn.derivatives import bound_span
+
+                gated = bound_span(Protected(), gated)
             read = mapped_with(up_proj, gates, gated, normed)
             if read is None:
                 read = gated(up_proj(gates), normed)
