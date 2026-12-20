@@ -448,7 +448,31 @@ def _check_whole_row_compaction_sm103_hlo() -> None:
         plan_spec = plan_spec._replace(source=sharded_source)
         blk_jaxpr = jax.make_jaxpr(lambda b, p: _blocks_repacked(b, p, 1))(blocks_spec, plan_spec).jaxpr
     blk_prims = {eqn.primitive for eqn in blk_jaxpr.eqns}
-    assert not (blk_prims & {jax.lax.max_p, jax.lax.ge_p}), blk_prims
+    banned = {jax.lax.max_p, jax.lax.ge_p, jax.lax.lt_p, jax.lax.select_n_p, jax.lax.add_p}
+    assert not (blk_prims & banned), blk_prims
+    gather_eqns = [eqn for eqn in blk_jaxpr.eqns if eqn.primitive is jax.lax.gather_p]
+    assert gather_eqns and all(
+        eqn.params["mode"] == jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS for eqn in gather_eqns
+    ), gather_eqns
+    # Document-packed `Repack.gathered` and `compacted` scatter reads also suppress negative-index wraparound.
+    with jax.set_mesh(b300_mesh):
+        doc_plan = jax.eval_shape(
+            lambda lp, hd: repacked(lp, hd, 2, ("data",)), looping_spec, blocks_spec)
+        doc_plan = doc_plan._replace(
+            source=jax.ShapeDtypeStruct(
+                doc_plan.source.shape, doc_plan.source.dtype,
+                sharding=NamedSharding(b300_mesh, PartitionSpec("data", None, None))),
+            placed=jax.ShapeDtypeStruct(
+                doc_plan.placed.shape, doc_plan.placed.dtype,
+                sharding=NamedSharding(b300_mesh, PartitionSpec("data", None, None))),
+        )
+        doc_gather_jaxpr = jax.make_jaxpr(lambda x, p: p.gathered(x, 1))(x_spec, doc_plan).jaxpr
+    doc_prims = {eqn.primitive for eqn in doc_gather_jaxpr.eqns}
+    assert not (doc_prims & {jax.lax.lt_p, jax.lax.select_n_p, jax.lax.add_p}), doc_prims
+    doc_gathers = [eqn for eqn in doc_gather_jaxpr.eqns if eqn.primitive is jax.lax.gather_p]
+    assert doc_gathers and all(
+        eqn.params["mode"] == jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS for eqn in doc_gathers
+    ), doc_gathers
 
     b300_loop = Loop(2, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_at="block",
                      exit_threshold=0.5)
