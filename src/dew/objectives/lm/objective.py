@@ -1853,7 +1853,8 @@ class LMObjective(TokenScorer):
         self.val_passes = tuple(val_passes)
         self.val_primary_pass = val_primary_pass
         if self.val_passes or self.val_primary_pass is not None:
-            loop = self.model.loop if isinstance(self.model, Looped) else None
+            looped = self.model if isinstance(self.model, Looped) else None
+            loop = None if looped is None else looped.loop
             if loop is None:
                 raise ValueError("val_passes and val_primary_pass require a looped model")
             if self.val_passes and (

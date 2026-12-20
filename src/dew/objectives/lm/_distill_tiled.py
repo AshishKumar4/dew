@@ -39,7 +39,8 @@ def _distill_tile_terms(states, matrix, labels, first: int | jax.Array, cap, col
             _, peak, mass, rest, col, held = stored
             logits = held.astype(work)
             target = label_logit(logits, labels - first)
-            return logits, target, peak, mass, rest, ((peak, col + first) if predict else None)
+            return logits, target, peak, mass, rest, (
+                (peak, col + first) if predict and col is not None else None)
     raw = _whole_logits(states, matrix, precision)
     logits = _without(capped_logits(columns.logits(_widened(raw)), cap), first, excluded)
     picked, _, top, (peak, mass, rest) = _row_terms(logits, predict, labels - first, picked=True)

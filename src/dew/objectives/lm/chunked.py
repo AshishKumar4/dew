@@ -1616,8 +1616,12 @@ def head_distillation(hidden, head: OutputTable, targets, weights, reference, re
                                 predict=predict, reference=reference_table, reference_outputs=extra_outputs)
     if gate == "none":
         losses, top, log_z, taught, divergence, finite = outputs
+        assert (losses is not None and log_z is not None and taught is not None
+                and divergence is not None and finite is not None)
         return (losses, top, log_z), Distilled(taught, divergence, finite)
     losses, top, log_z, taught, divergence, gated, finite = outputs
+    assert (losses is not None and log_z is not None and taught is not None
+            and divergence is not None and gated is not None and finite is not None)
     return (losses, top, log_z), Distilled(taught, divergence, finite, gated)
 
 

@@ -587,6 +587,39 @@ def test_a_tiled_distillation_scores_on_a_mesh_whose_every_axis_is_explicit():
     assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves((loss, gradient)))
 
 
+def _placed_axis_tree(params, batch, mesh, axis: str):
+    """Shard leaves with an extent of 64 along `axis` and batch rows along `axis`."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    def put_leaf(leaf):
+        spec = [None] * leaf.ndim
+        if 64 in leaf.shape:
+            spec[leaf.shape.index(64)] = axis
+        return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
+
+    return jax.tree.map(put_leaf, params), jax.device_put(batch, NamedSharding(mesh, P(axis)))
+
+
+def _assistant_role_batch():
+    """Return `(arrays, tokens, roles, batch)` from the shared fixture with assistant targets from index 5."""
+    from dew.data.chat import ROLES_KEY, Role
+
+    arrays = fixture()
+    tokens = jnp.asarray(arrays["tokens"])
+    roles = np.full(tokens.shape, int(Role.USER), dtype=np.int32)
+    roles[:, 5:] = int(Role.ASSISTANT)
+    return arrays, tokens, roles, {TEXT_KEY: tokens, ROLES_KEY: jnp.asarray(roles)}
+
+
+def _eval_loss_and_grads(obj, variables, batch):
+    """Evaluate scalar loss and flattened parameter gradients for `obj` on `batch`."""
+    def loss_fn(p):
+        stats, _ = obj.loss({**variables, "params": p}, batch, step_at(0))
+        return obj.reduce_loss(stats)[0]
+    val, grads = jax.value_and_grad(loss_fn)(variables["params"])
+    return (val, *jax.tree.leaves(grads))
+
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("tied", [True, False], ids=["tied", "untied"])
 @pytest.mark.parametrize("precision", ["default", "highest"])
@@ -600,23 +633,14 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
     `layouts_agree`) (row 17397: the distillation gathered the fp32 parameter whole; its review: the narrow
     read gathered, each rank's cotangent rounded first; row 17558: an untied fp32 table read no narrow copy,
     and gathered fp32)."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
     from placement_parity import layouts_agree, x64
 
     objective, params, batch = mesh_distillation(tied=tied)
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
 
-    def placed(params, batch):
-        def leaf_placed(leaf):
-            spec = [None] * leaf.ndim
-            if 64 in leaf.shape:
-                spec[leaf.shape.index(64)] = "fsdp"
-            return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
-        return jax.tree.map(leaf_placed, params), jax.device_put(batch, NamedSharding(mesh, P("fsdp")))
-
     gradient = functools.partial(student_gradient, objective)
     with jax.default_matmul_precision(precision), jax.set_mesh(mesh):
-        traced = jax.make_jaxpr(gradient)(*placed(params, batch))
+        traced = jax.make_jaxpr(gradient)(*_placed_axis_tree(params, batch, mesh, "fsdp"))
     # The student's 64 x 32 table, half of it on each device, and the frozen teacher's 64 x 48, gathered as
     # its own product reads it too and taking no gradient. Each model's input embedding takes its few rows
     # off its fp32 table gathered whole (`blocks._table_rows`, whose rows weigh less than a shard of it), so
@@ -1306,16 +1330,16 @@ def _check_gated_distill_gate(student_model, teacher_model, student_vars, teache
     def _frozen_gate_f64(variables):
         inp, tgt = tokens[:, :-1], tokens[:, 1:]
         mask = (jnp.asarray(roles[:, 1:]) == int(Role.ASSISTANT)).astype(jnp.float64)
-        t_logits = t64.apply(variables[TEACHER], inp, train=False).astype(jnp.float64)
-        s_logits0 = s64.apply(
-            obj_whole.student_variables(variables), inp, train=True).astype(jnp.float64)
+        t_logits = jnp.asarray(t64.apply(variables[TEACHER], inp, train=False), jnp.float64)
+        s_logits0 = jnp.asarray(
+            s64.apply(obj_whole.student_variables(variables), inp, train=True), jnp.float64)
         ce0 = categorical.cross_entropy(s_logits0, tgt)
         w_frozen = jax.lax.stop_gradient(_ref_gate_f64(s_logits0, ce0, gate_kind))
         mass = jnp.sum(mask)
 
         def loss_fn(p):
             sv = obj_whole.student_variables({**variables, "params": p})
-            s_logits = s64.apply(sv, inp, train=True).astype(jnp.float64)
+            s_logits = jnp.asarray(s64.apply(sv, inp, train=True), jnp.float64)
             ce = categorical.cross_entropy(s_logits, tgt)
             kl = categorical.kl_divergence(s_logits, t_logits)
             total = jnp.sum(mask * (w_frozen * ce + lam * kl)) / mass
@@ -1423,12 +1447,7 @@ def test_gated_additive_distillation_and_depth_validation():
     from dew.objectives.lm import Perplexity
     from dew.training.evaluation import Evaluation, warmed_ahead
 
-    arrays = fixture()
-    tokens = jnp.asarray(arrays["tokens"])
-    batch_rows, seq_plus = tokens.shape
-    roles = np.full((batch_rows, seq_plus), int(Role.USER), dtype=np.int32)
-    roles[:, 5:] = int(Role.ASSISTANT)
-    batch = {TEXT_KEY: tokens, ROLES_KEY: jnp.asarray(roles)}
+    arrays, tokens, roles, batch = _assistant_role_batch()
 
     student_model, teacher_model = models()
     student_vars = tree(arrays, "student/")
@@ -1502,12 +1521,7 @@ def test_gated_tiled_distillation_matches_unsharded_on_fsdp_mesh():
     from dew.data.chat import ROLES_KEY, Role
     from dew.nn import categorical
 
-    arrays = fixture()
-    tokens = jnp.asarray(arrays["tokens"])
-    batch_rows, seq_plus = tokens.shape
-    roles = np.full((batch_rows, seq_plus), int(Role.USER), dtype=np.int32)
-    roles[:, 5:] = int(Role.ASSISTANT)
-    batch = {TEXT_KEY: tokens, ROLES_KEY: jnp.asarray(roles)}
+    arrays, tokens, roles, batch = _assistant_role_batch()
 
     student_model, teacher_model = models()
     s_sh = LMObjective(student_model, SEQ, loss_role=Role.ASSISTANT, head_tile=(4, VOCAB),
@@ -1525,43 +1539,31 @@ def test_gated_tiled_distillation_matches_unsharded_on_fsdp_mesh():
     s64 = student_model.clone(dtype=jnp.float64)
     t64 = teacher_model.clone(dtype=jnp.float64)
     placed_batch = jax.device_put(batch, NamedSharding(mesh, P("fsdp")))
-
-    @jax.jit
-    def _eval_sharded(variables, b):
-        def loss_fn(p):
-            stats, _ = obj.loss({**variables, "params": p}, b, step_at(0))
-            return obj.reduce_loss(stats)[0]
-        val, grads = jax.value_and_grad(loss_fn)(variables["params"])
-        return (val, *jax.tree.leaves(grads))
+    eval_jitted = jax.jit(functools.partial(_eval_loss_and_grads, obj))
 
     @as_given
     def _sharded(variables):
         placed_vars = jax.device_put(variables, NamedSharding(mesh, P()))
         with jax.set_mesh(mesh):
-            return _eval_sharded(placed_vars, placed_batch)
+            return eval_jitted(placed_vars, placed_batch)
 
-    @jax.jit
     def _alone(variables):
-        def loss_fn(p):
-            stats, _ = obj.loss({**variables, "params": p}, batch, step_at(0))
-            return obj.reduce_loss(stats)[0]
-        val, grads = jax.value_and_grad(loss_fn)(variables["params"])
-        return (val, *jax.tree.leaves(grads))
+        return eval_jitted(variables, batch)
 
     @jax.jit
     def _truth_f64(variables):
         inp, tgt = tokens[:, :-1], tokens[:, 1:]
         mask = (jnp.asarray(roles[:, 1:]) == int(Role.ASSISTANT)).astype(jnp.float64)
-        t_logits = t64.apply(variables[TEACHER], inp, train=False).astype(jnp.float64)
-        s_logits0 = s64.apply(
-            obj.student_variables(variables), inp, train=True).astype(jnp.float64)
+        t_logits = jnp.asarray(t64.apply(variables[TEACHER], inp, train=False), jnp.float64)
+        s_logits0 = jnp.asarray(
+            s64.apply(obj.student_variables(variables), inp, train=True), jnp.float64)
         w_frozen = jax.lax.stop_gradient(
             _ref_gate_f64(s_logits0, categorical.cross_entropy(s_logits0, tgt), "entropy_top20"))
         mass = jnp.sum(mask)
 
         def loss_fn(p):
-            s_logits = s64.apply(
-                obj.student_variables({**variables, "params": p}), inp, train=True).astype(jnp.float64)
+            s_logits = jnp.asarray(
+                s64.apply(obj.student_variables({**variables, "params": p}), inp, train=True), jnp.float64)
             ce = categorical.cross_entropy(s_logits, tgt)
             kl = categorical.kl_divergence(s_logits, t_logits)
             return jnp.sum(mask * (w_frozen * ce + lam * kl)) / mass
@@ -1665,27 +1667,20 @@ def test_vocab_tiled_distillation_and_expert_axis_head_gather():
     for eqn in _programs.equations(bwd_jaxpr.jaxpr):
         if eqn.primitive.name == "dot_general":
             for v in eqn.invars:
-                assert t_dim not in v.aval.shape, (eqn, [x.aval.shape for x in eqn.invars])
+                if isinstance(v.aval, jax.core.ShapedArray):
+                    assert t_dim not in v.aval.shape, (eqn, [
+                        x.aval.shape for x in eqn.invars if isinstance(x.aval, jax.core.ShapedArray)])
 
 
 @pytest.mark.mesh(devices=2)
 def test_expert_axis_distillation_gathers_sharded_tables_in_bf16():
     """On an expert-sharded mesh (`fsdp=1, expert=2`), `_sharded_head` reads `state_spec` and gathers bf16."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
     objective, params, batch = mesh_distillation(tied=False)
     mesh = MeshSpec(expert=2).build(jax.devices()[:2])
 
-    def placed(p_tree, b):
-        def put_leaf(leaf):
-            spec = [None] * leaf.ndim
-            if 64 in leaf.shape:
-                spec[leaf.shape.index(64)] = "expert"
-            return jax.device_put(leaf, NamedSharding(mesh, P(*spec)))
-        return jax.tree.map(put_leaf, p_tree), jax.device_put(b, NamedSharding(mesh, P("expert")))
-
     with jax.default_matmul_precision("default"), jax.set_mesh(mesh):
-        traced = jax.make_jaxpr(functools.partial(student_gradient, objective))(*placed(params, batch))
+        traced = jax.make_jaxpr(functools.partial(student_gradient, objective))(
+            *_placed_axis_tree(params, batch, mesh, "expert"))
     bf16, fp32 = jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)
     for size in (64 * 32 // 2, 64 * 48 // 2):
         gathered = collected_dtypes(traced.jaxpr, "all_gather", size)
