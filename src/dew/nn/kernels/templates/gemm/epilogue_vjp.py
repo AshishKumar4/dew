@@ -75,14 +75,15 @@ def passes_cotangent(vjp: tuple, at: int, dtypes: tuple, narrow) -> bool:
 
 
 def converted_from(jaxpr, var) -> list:
-    """`var`, then each value it is converted from (a conversion's operand) or passed out of a call as
-    (`called`: a call's result is its program's, an operand of the call its program's parameter), back to a
-    value `jaxpr` takes or computes otherwise: the chain a value's dtypes run through to it."""
+    """`var`, then each value it is converted from (a conversion's, value-preserving reshape's, or copy's
+    operand) or passed out of a call as (`called`: a call's result is its program's, an operand of the call
+    its program's parameter), back to a value `jaxpr` takes or computes otherwise: the chain a value's dtypes
+    run through to it."""
     chain = [var]
     producers = {out: equation for equation in jaxpr.eqns for out in equation.outvars}
     while computed(var) and var in producers:
         equation = producers[var]
-        if equation.primitive is jax.lax.convert_element_type_p:
+        if equation.primitive in (jax.lax.convert_element_type_p, jax.lax.reshape_p, jax.lax.copy_p):
             var = equation.invars[0]
             chain.append(var)
             continue
