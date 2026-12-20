@@ -40,7 +40,7 @@ from .grouped_cells import (
     BEHIND,
     CUTLASS_FORWARD,
     MEASURED,
-    NARROW_TGMM_RECEIPTS,
+    NARROW_TGMM_CELLS,
     REFERENCE,
     SCOREBOARDS,
     TEMPLATE,
@@ -240,7 +240,9 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     if not families:
         return None
     extents, whole = op._whole_extents(ba, families[0])
-    if whole == extents or op.pinned(ba) is not None:
+    # The launch resolves pins and opt-in tuning picks. A quote based on a
+    # different, derived tile must not preempt that choice.
+    if whole == extents or op.pinned(ba) is not None or tuning.reads_picks():
         return None
     tile = op.eligible_tile(ba, target)
     if tile is None:
@@ -315,11 +317,9 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     has_epilogue = hooks.epilogue is not None
     arithmetic = jnp.dtype(ba.arguments['tokens'].dtype).name
     stored = jnp.dtype(ba.arguments['out_dtype']).name
-    matching = tuple(
-        receipt for receipt in MEASURED.get(
-            (target.generation, Made.KERNEL_GRADIENT, True, False, has_epilogue), ())
-        if receipt in NARROW_TGMM_RECEIPTS
-        and receipt.arithmetic(arithmetic, stored, case.groups))
+    matching = tuple(receipt for chip, receipt in NARROW_TGMM_CELLS
+                     if chip == target.generation and (receipt.epilogue is not None) == has_epilogue
+                     and receipt.arithmetic(arithmetic, stored, case.groups))
     if not matching:
         return None
     forms = tuple(r.epilogue.form for r in matching if r.epilogue is not None)

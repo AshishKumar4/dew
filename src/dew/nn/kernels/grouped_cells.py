@@ -797,14 +797,9 @@ NARROW_TGMM_CELLS: tuple[tuple[str, Timed], ...] = (
     ('sm103', Timed(frozenset(((8192, 4),)), 32768, 32768, stored='float32')),
     ('sm103', Timed(frozenset(((8192, 4),)), 32768, 32768, stored='float32', epilogue=CAST_BF16_TO_F32)),
 )
-"""Measured padded narrow dense kernel-gradient cells where B300 (`sm103`) CUPTI receipts showed unpadded
-XLA/cuBLAS faster than the padded Mosaic launch (`grouped_matmul._preferred_grouped`, rows 17916, 18014):
-indexed in `MEASURED` and qualified by exact output dtype (`stored`) and consumer form (`CONVERTED`,
-`CAST_BF16_TO_F32`)."""
-
-NARROW_TGMM_RECEIPTS: frozenset[Timed] = frozenset(timed for _, timed in NARROW_TGMM_CELLS)
-"""These measurements qualify a comparison of padded and unpadded products in their arithmetic and
-epilogue regimes. Only the original cells count as measured. Each live shape has its own price."""
+"""B300 dense gradient cells where the unpadded dot beat the padded launch. They qualify
+`grouped_matmul._preferred_grouped`'s comparison in their arithmetic and epilogue regimes.
+Only the original cells count as measured. Each live shape has its own price."""
 
 MEASURED = _measured()
 """The products each generation's receipts timed (`timings`, `NARROW_TGMM_CELLS`), by what the product makes,

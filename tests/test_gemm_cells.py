@@ -343,6 +343,8 @@ def _check_narrow_kernel_gradient_pricing() -> None:
             tile = op.eligible_tile(bound, case.call.target)
             with tuning.pinned({type(op): tile}):
                 assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
+            with tuning.reading():
+                assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
     # Full-region pricing checks via `_tgmm_region` + `fused_gemm.priced`:
     # (1) A rank-1 BF16 projection forces `gemm_xla.direct_dtype` to FP32 + `stored_through` convert, while
     #     width=2 takes direct BF16 with no trailing convert consumer.
@@ -454,6 +456,11 @@ def _check_narrow_dw_lowerings() -> None:
                 lowered = jax.jit(gradient).trace(*args).lower()
             assert [r.kernel for r in routes if r.choice == "grouped_matmul"] == ["xla"], routes
             assert not list(kernel_calls(lowered, unrun=True))
+            if stored == f32:
+                selected = lowered.compile().memory_analysis()
+                with generation.chosen(grouped_matmul="mosaic"):
+                    padded = jax.jit(gradient).trace(*args).lower().compile().memory_analysis()
+                assert selected.temp_size_in_bytes < padded.temp_size_in_bytes
 
         # A valid sided epilogue hook at the measured (8192, 4) FP32 shape stays on Mosaic through public
         # `gemm.gemm_t` without tripping side-free receipt tracing.
