@@ -15,6 +15,7 @@ import functools
 import json
 import logging
 import math
+import os
 import statistics
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -240,20 +241,19 @@ def _normalized_row(row: _CalibrationRow) -> _CalibrationRow:
 
 @dataclasses.dataclass(frozen=True)
 class _CellPolicy:
-    """Per-sweep calibration policy for one `(sku, family)` cell, resolved once before scoring candidates."""
+    """Per-sweep calibration policy for one active `(sku, family)` cell, resolved once per sweep."""
 
-    local_gbdt: cost.ResidualCalibrator | None
-    local_bounds: tuple[tuple[float, ...], tuple[float, ...]] | None
-    fallback: tuple[cost.ResidualCalibrator, bool] | None
+    fallback: tuple[cost.ResidualCalibrator, bool]
+    local: tuple[cost.ResidualCalibrator, tuple[float, ...], tuple[float, ...]] | None = None
 
-    def resolve(self, features: tuple[float, ...] | None) -> tuple[cost.ResidualCalibrator, bool] | None:
+    def resolve(self, features: tuple[float, ...] | None) -> tuple[cost.ResidualCalibrator, bool]:
         """Select `(calibrator, use_features)` for candidate `features` in O(dim)."""
-        if self.local_gbdt is not None and self.local_bounds is not None and features is not None:
-            lo, hi = self.local_bounds
+        if self.local is not None and features is not None:
+            local_gbdt, lo, hi = self.local
             if len(features) == len(lo) and all(
                 a <= x <= b for a, x, b in zip(lo, features, hi, strict=True)
             ):
-                return self.local_gbdt, True
+                return local_gbdt, True
         return self.fallback
 
 
@@ -267,7 +267,7 @@ class _Calibration:
         self.rows = [_normalized_row(row) for row in rows]
         self.baseline = baseline
         self._fitted: cost.ResidualCalibrator | None = None
-        self._policies: dict[tuple[str, str], _CellPolicy] = {}
+        self._policies: dict[tuple[str, str], _CellPolicy | None] = {}
 
     def counted(self, family: str) -> int:
         """The configs of `family` measured locally beside their prices."""
@@ -286,16 +286,28 @@ class _Calibration:
                 self._fitted = cost.ResidualCalibrator.pure_physics()
         return self._fitted
 
-    def _policy_for(self, sku: str, family: str) -> _CellPolicy:
+    def _policy_for(self, sku: str, family: str) -> _CellPolicy | None:
         """Resolve fitted calibrators, distinct-feature threshold, and local feature bounding box ONCE
-        per `(sku, family)` until `measured()` adds new rows."""
+        per `(sku, family)` until `measured()` adds new rows; `None` when the cell is uncalibrated."""
         key = (sku, family)
-        if (cached := self._policies.get(key)) is not None:
-            return cached
+        if key in self._policies:
+            return self._policies[key]
         local_fitted = self.fitted() if self.counted(family) >= CALIBRATED else None
         shipped_active = self.baseline is not None and self.baseline.gbdt_active_for(sku=sku, family=family)
-        local_gbdt: cost.ResidualCalibrator | None = None
-        local_bounds: tuple[tuple[float, ...], tuple[float, ...]] | None = None
+        fallback: tuple[cost.ResidualCalibrator, bool] | None = None
+        if shipped_active:
+            assert self.baseline is not None
+            fallback = (self.baseline, True)
+        elif local_fitted is not None:
+            fallback = (local_fitted, False)
+        elif self.baseline is not None:
+            pair = self.baseline.pair_cells.get(key)
+            if pair is not None and pair[2] >= CALIBRATED:
+                fallback = (self.baseline, False)
+        if fallback is None:
+            self._policies[key] = None
+            return None
+        local: tuple[cost.ResidualCalibrator, tuple[float, ...], tuple[float, ...]] | None = None
         if local_fitted is not None and local_fitted.gbdt_active_for(sku=sku, family=family):
             min_distinct = (
                 max(CALIBRATED, self.baseline.feature_cell_counts.get(key, 0))
@@ -309,22 +321,12 @@ class _Calibration:
             ]
             if len(set(vectors)) >= min_distinct:
                 width = len(vectors[0])
-                local_gbdt = local_fitted
-                local_bounds = (
+                local = (
+                    local_fitted,
                     tuple(min(vec[i] for vec in vectors) for i in range(width)),
                     tuple(max(vec[i] for vec in vectors) for i in range(width)),
                 )
-        fallback: tuple[cost.ResidualCalibrator, bool] | None = None
-        if shipped_active:
-            assert self.baseline is not None
-            fallback = (self.baseline, True)
-        elif local_fitted is not None:
-            fallback = (local_fitted, False)
-        elif self.baseline is not None:
-            pair = self.baseline.pair_cells.get(key)
-            if pair is not None and pair[2] >= CALIBRATED:
-                fallback = (self.baseline, False)
-        policy = _CellPolicy(local_gbdt=local_gbdt, local_bounds=local_bounds, fallback=fallback)
+        policy = _CellPolicy(fallback=fallback, local=local)
         self._policies[key] = policy
         return policy
 
@@ -332,7 +334,8 @@ class _Calibration:
         self, sku: str, family: str, *, features: tuple[float, ...] | None = None
     ) -> tuple[cost.ResidualCalibrator, bool] | None:
         """`(calibrator, use_features)` for `(sku, family)` at candidate `features`."""
-        return self._policy_for(sku, family).resolve(features)
+        policy = self._policy_for(sku, family)
+        return None if policy is None else policy.resolve(features)
 
     def measured(self, rows: Sequence[_CalibrationRow]) -> None:
         """`rows` measured here, the next local fit's."""
@@ -363,12 +366,35 @@ def _calibration(kind: str) -> _Calibration:
     return held
 
 
+def _tpu_compiler_identity() -> str | None:
+    """Content identity of the loaded TPU compiler library (`TPU_LIBRARY_PATH` or `libtpu`), or `None`
+    when no TPU library file can be resolved on a TPU host (`18872`)."""
+    import importlib
+    import importlib.util
+
+    from dew.nn.kernels.templates import assemblers
+
+    lib_path = os.environ.get("TPU_LIBRARY_PATH")
+    if not lib_path and importlib.util.find_spec("libtpu") is not None:
+        mod = importlib.import_module("libtpu")
+        getter = vars(mod).get("get_library_path")
+        if callable(getter):
+            lib_path = str(getter())
+        elif mod.__file__:
+            lib_path = os.path.join(os.path.dirname(mod.__file__), "libtpu.so")
+    if not lib_path or not os.path.isfile(lib_path):
+        return None
+    resolved = os.path.realpath(lib_path)
+    st = os.stat(resolved)
+    return f"{os.path.basename(resolved)}:{assemblers._contents_digest(resolved, st.st_size, st.st_mtime_ns)}"
+
+
 def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
     """Content digest tying stored calibration timings to `op_type`'s native lowering code, the
-    analytical quote engine (`emission` + `_rime`), the installed JAX/jaxlib/CUDA plugin build and
-    compiler env (`verdict_store.sealed_key`), and GPU assembler builds (`assemblers.named`),
-    excluding stale binary timings while leaving stored picks readable. Returns `None` when the JAX
-    installation has no sealed build identity or a GPU host's assembler cannot be identified."""
+    analytical quote engine (`emission` + `_rime`), the installed JAX/jaxlib/CUDA/libtpu build and
+    compiler env (`verdict_store.sealed_key`), and backend compiler/assembler builds (`assemblers.named`
+    on GPU, `_tpu_compiler_identity` on TPU), excluding stale binary timings while leaving stored picks
+    readable. Returns `None` when the installation or backend compiler cannot be sealed."""
     from dew import _code
     from dew.nn.kernels import verdict_store
     from dew.nn.kernels.templates import assemblers
@@ -380,10 +406,16 @@ def _calibration_code_of(op_type: type[KernelOp]) -> str | None:
             break
 
     def stated() -> tuple | None:
-        kinds = ("mosaic_gpu", "triton") if jax.default_backend() == "gpu" else ()
-        if (assembling := assemblers.named(kinds)) is None:
-            return None
-        return _code.code_digest(*roots), assembling
+        backend = jax.default_backend()
+        if backend == "gpu":
+            if (compiler := assemblers.named(("mosaic_gpu", "triton"))) is None:
+                return None
+        elif backend == "tpu":
+            if (compiler := _tpu_compiler_identity()) is None:
+                return None
+        else:
+            compiler = []
+        return _code.code_digest(*roots), compiler
 
     return verdict_store.sealed_key(stated)
 
@@ -437,20 +469,13 @@ def _valid_features(raw: JSON) -> tuple[float, ...] | None:
     return tuple(values)
 
 
-def _measured_row(
-    kind: str,
-    family: str,
-    timing: tokamax.BenchmarkData,
-    *,
-    expected_code: str,
+def _native_calibration_row(
+    kind: str, family: str, timing: tokamax.BenchmarkData,
 ) -> _CalibrationRow | None:
-    """A measured pure-native config's calibration row, `(sku, family, priced seconds, median measured
-    seconds[, residual_features])`; None where unpriced, predating `PRICE_VERSION`, missing or mismatched
-    against required `expected_code` (stale native program or quote revision), or mixed with non-native XLA
-    replay work (`xla_seconds > 0`, whose device time is not on the native residual basis)."""
+    """Pure-native calibration row `(sku, family, priced seconds, median measured seconds[, features])`
+    for a freshly timed config in this process; None where unpriced, predating `PRICE_VERSION`, or mixed
+    with non-native XLA replay work (`xla_seconds > 0`)."""
     if timing.metadata.get("price_version") != PRICE_VERSION:
-        return None
-    if timing.metadata.get("calibration_code") != expected_code:
         return None
     xla_seconds = timing.metadata.get("xla_seconds")
     if isinstance(xla_seconds, (int, float)) and not isinstance(xla_seconds, bool) and xla_seconds > 0:
@@ -465,6 +490,20 @@ def _measured_row(
     if features is not None:
         return sku, family, priced, measured, features
     return sku, family, priced, measured
+
+
+def _measured_row(
+    kind: str,
+    family: str,
+    timing: tokamax.BenchmarkData,
+    *,
+    expected_code: str,
+) -> _CalibrationRow | None:
+    """Persisted pure-native calibration row requiring exact `calibration_code == expected_code`
+    provenance (excluding stale native programs or compiler builds across process restarts)."""
+    if timing.metadata.get("calibration_code") != expected_code:
+        return None
+    return _native_calibration_row(kind, family, timing)
 
 
 NVML_CLOCK_SM = 1
@@ -776,16 +815,13 @@ def _ranked(space: Sequence[Hashable], prices: Mapping[Hashable, _Priced | None]
     if not space or not priced_at:
         return list(space), len(space)
     policy = calibration._policy_for(sku, family)
-    if policy.local_gbdt is None and policy.fallback is None:
+    if policy is None:
         return list(space), len(space)
     estimates = []
     for at in priced_at:
         entry = prices[space[at]]
         assert entry is not None
-        resolved = policy.resolve(entry.features)
-        if resolved is None:
-            return list(space), len(space)
-        fitted, use_features = resolved
+        fitted, use_features = policy.resolve(entry.features)
         estimates.append(_estimate_priced(fitted, entry, sku, family, use_features=use_features))
     chosen = cost.select_candidates(estimates, min_prob_best=LIKELY)
     regret = {priced_at[i]: chosen.expected_regret[i] for i in range(len(priced_at))}
@@ -960,12 +996,12 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     evidence = {} if admission is None else admission.programs
     cal_code = _calibration_code(op)
     measured = _benchmarks(read, evidence, prices, clocks, calibration_code=cal_code)
-    # Each config measured beside its price, this process's calibration's from its next sweep.
-    if cal_code is not None:
-        _calibration(kind).measured([
-            row for timing in measured.values()
-            if (row := _measured_row(kind, family, timing, expected_code=cal_code)) is not None
-        ])
+    # Each pure-native config timed in this process feeds in-process calibration even on an unsealed
+    # build (`cal_code is None`); persisted replay (`_stored_rows`) still requires a matching seal.
+    _calibration(kind).measured([
+        row for timing in measured.values()
+        if (row := _native_calibration_row(kind, family, timing)) is not None
+    ])
     return Timings({**timings, **measured})
 
 
