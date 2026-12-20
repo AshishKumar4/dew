@@ -1604,20 +1604,20 @@ def squared_product(rows, matrix, name, *, precision, interpret_on_cpu=False,
 
     after = StatedEpilogue(squared, (), out_forms=(None, fused_gemm.SUMMED))
     outputs = (dtype, jnp.dtype(jnp.float32))
-    options = dict(precision=precision, interpret_on_cpu=interpret_on_cpu, prologue=prologue,
-                   applied=applied, applied_name=applied_name)
     inputs, weight, original, before, held = jax.tree.map(
         lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype), (rows, matrix, epilogue, prologue, applied))
-    key = inputs, weight, original, before, held, applied_name, precision, interpret_on_cpu, choice_context()
+    key = inputs, weight, original, before, held, precision, interpret_on_cpu, choice_context()
 
     def priced():
         return gemm_route.stores_consumer(inputs, weight, original, after, outputs, gemm_route.Consumer.RMS,
-                                         **{**options, "prologue": before, "applied": held})
+                                          prologue=before, applied=held, precision=precision,
+                                          interpret_on_cpu=interpret_on_cpu)
 
     if not _cache.holding(_SQUARES, key, priced, DECISIONS_HELD):
         return None
     out, partials = gemm(rows, matrix, epilogue=Hook(after, epilogue.sides), out_dtype=dtype,
-                         out_dtypes=outputs, summed_as=(dtype,), **options)
+                         out_dtypes=outputs, summed_as=(dtype,), precision=precision, prologue=prologue,
+                         interpret_on_cpu=interpret_on_cpu, applied=applied, applied_name=applied_name)
     # The norm reads both leaves. Saving or offloading the rows without
     # their total would replay the entire projection for that one scalar.
     value = Squared(out, jax.lax.stop_gradient(partials).sum(axis=0)[:, None])

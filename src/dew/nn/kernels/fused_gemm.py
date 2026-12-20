@@ -487,8 +487,12 @@ def consumer_region(hooked, h_tile, plain, p_tile, consumer: gemm_route.Consumer
         return quantized.stored_all(as_tuple(after(*args)), hook.out_forms, dtypes=dtypes)
 
     program = jax.make_jaxpr(partial)(acc, *sides).jaxpr
+    # The launch already reads its prologue sides and the original
+    # projection's bias on either arm. Only additional captures belong
+    # to the consumer. Each walk accounts for its own hook arithmetic.
+    shared = cost.stored(*plain.stated[0][4])
     region = Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
-                    cost.stored(*args[:2]), program, cost.stored(*sides),
+                    cost.stored(*args[:2], *args[3]) + shared, program, cost.stored(*sides) - shared,
                     rows * width * quantized.output_bytes(dtypes, hook.out_forms),
                     forms=hook_forms(launch.launch_family(bound, h_tile, target)),
                     launches=(None if fused is None else fused.seconds(h_tile.splits),

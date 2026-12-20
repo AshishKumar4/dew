@@ -1143,12 +1143,16 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                                       "block (`PairedRing`), or each CTA's own gathered rows "
                                       "(`gathered.Committed`'s `topology`): no copies in pieces")
         # A gathered stream's rows are its load warp's four-row gathers (`gathered.Committed`).
-        layouts = {name: self.stream_swizzle(shape, dtype, (swizzles or {}).get(name))
-                   for name, (shape, dtype) in blocks.items()}
+        # Piecewise row copies address the logical view directly. Only a
+        # whole operand has a physical staging layout for its half tiles.
+        layouts: dict[str, int | None] = {**(swizzles or {})}
+        for name, (shape, dtype) in blocks.items():
+            if (copies or {}).get(name, 1) == 1:
+                layouts[name] = self.stream_swizzle(shape, dtype, layouts.get(name))
         streams = {name: gathered_rows.ring(shape, dtype, stages, released_by_products=True,
-                                            swizzle=layouts[name])
+                                            swizzle=layouts.get(name))
                    if name in gathered else
-                   rings.ring(shape, dtype, stages, swizzle=layouts[name],
+                   rings.ring(shape, dtype, stages, swizzle=layouts.get(name),
                                copies=(copies or {}).get(name, 1), released_by_products=True)
                    for name, (shape, dtype) in blocks.items()}
         # A block-scale stream's steps each pair with the tensor memory their products read them from

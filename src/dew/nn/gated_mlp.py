@@ -997,7 +997,7 @@ class _WideSpec:
 
 
 def _wide_minimal_primal(spec: _WideSpec, rows: jax.Array, combined: jax.Array, down: jax.Array, bias: Hook,
-                         down_bias: Hook) -> jax.Array:
+                         down_bias: Hook):
     """Forward-only primal of minimal-remat `wide_products`: writes only the narrowed hidden output, each
     product's biases in its epilogue (`bias`, the gate's and up's, `_wide_bias`; `down_bias`)."""
     with spec.product_scope():
@@ -1008,7 +1008,7 @@ def _wide_minimal_primal(spec: _WideSpec, rows: jax.Array, combined: jax.Array, 
 
 
 def _wide_minimal_meaning(spec: _WideSpec, rows: jax.Array, combined: jax.Array, down: jax.Array, bias: Hook,
-                          down_bias: Hook) -> jax.Array:
+                          down_bias: Hook):
     """Minimal-remat `wide_products` as its derivatives read it: `(rounded, hidden)` written once, `rounded`
     named under `spec.labels`, formed `hidden` fed into `down`, so `jax.checkpoint` keeps `rounded` only; each
     bias's gradient its epilogue's (`gemm.gemm`'s)."""

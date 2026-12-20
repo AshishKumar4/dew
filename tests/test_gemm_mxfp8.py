@@ -792,17 +792,18 @@ def _wide_concatenations(lowered) -> list:
 @pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
 def test_expert_gate_and_up_share_a_checkpoint_only_when_their_destinations_agree(preset):
     from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
 
+    from dew.nn import moe
     from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.residuals import Residual, chain_names, recomputing
+    from dew.nn.residuals import Residual, recomputing
 
     sizes = jnp.array([100, 0, 256], jnp.int32)
     (rows, gate, up, down, dy), activation = _gated_experts(sizes)
     pair = (Residual.GATE_PROJ, Residual.UP_PROJ)
 
     def chain(rows, gate, up, down):
-        return projections.recipe_chain(rows, up, down, activation, out_dtype=rows.dtype, gate=gate,
-                                        group_sizes=sizes, names=chain_names(grouped=True))
+        return moe._recipe_chain(rows, (gate, up, down), activation, sizes, rows.dtype)
 
     with generation.run_precision(preset), projection_role("experts"):
         reference = jax.jit(with_gradients(chain))(rows, gate, up, down, dy)
@@ -812,7 +813,8 @@ def test_expert_gate_and_up_share_a_checkpoint_only_when_their_destinations_agre
                 step = jax.checkpoint(chain, policy=policy.checkpoint_policy())
                 saved = saved_residuals(step, rows, gate, up, down)
                 result = jax.jit(with_gradients(step))(rows, gate, up, down, dy)
-            products = [a.shape for a, source in saved if any(label in source for label in pair)]
+            products = [a.shape for a, source in saved if isinstance(a, ShapedArray)
+                        and any(label in source for label in pair)]
             assert len(products) == 1 and products[0][-1] == len(keep) * gate.shape[-1], saved
             for got, expected in zip(result, reference, strict=True):
                 np.testing.assert_array_equal(got, expected)
@@ -826,17 +828,16 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     from jax.extend.mlir import ir
     from jax.extend.mlir.dialects import stablehlo
 
-    from dew.nn import programs
+    from dew.nn import moe, programs
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.kernels.lowered import kernel_call, kernel_launches, read_operations
-    from dew.nn.residuals import Residual, chain_names, recomputing
+    from dew.nn.residuals import Residual, recomputing
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
     (rows, gate, up, down, _), activation = _gated_experts(sizes)
 
     def step(rows, gate, up, down):
-        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
-                                        group_sizes=sizes, names=chain_names(grouped=True))
+        return moe._recipe_chain(rows, (gate, up, down), activation, sizes, rows.dtype)
 
     specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
@@ -874,8 +875,8 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     # The pullback reuses the packed gate and up input, whose last reader it is.
     (packed, outputs), = read_operations(trained, reused)
     assert packed[0][-1] == 2 * up.shape[-1] and outputs == (packed,)
-    assert not any(sum(shape[-1] for shape, _ in operands) == packed[0][-1]
-                   and all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
+    assert not any(all(shape[:-1] == packed[0][:-1] and dtype == packed[1] for shape, dtype in operands)
+                   and sum(shape[-1] for shape, _ in operands) == packed[0][-1]
                    for operands in _wide_concatenations(trained))
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes

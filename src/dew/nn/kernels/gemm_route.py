@@ -649,17 +649,16 @@ def _pulled_launch(prologue, pulled, sides: tuple, axes: tuple, d, matrix, group
 
 
 def stores_consumer(rows, matrix, epilogue, after, outputs, consumer, *, precision, interpret_on_cpu,
-                    prologue, applied, applied_name):
+                    prologue, applied):
     """Compare a dense projection and the same projection storing a consumer.
     An already formed operand is the launch's input. Otherwise both arms
     load the prologue's side tiles. The epilogue sides are common to both."""
-    del applied_name  # checkpoint naming does not change the forward operands
     before = (prologue.fn, *hook_sides.split(prologue.sides, "prologue", None))
     if applied is not None:
         rows, before = applied, (None, (), ())
     sides, axes = hook_sides.split(epilogue.sides, "epilogue", None)
-    options = dict(transpose_rhs=False, precision=precision, interpret_on_cpu=interpret_on_cpu,
-                   dense=True, first=None, gather=None, before=before)
+    options = {"transpose_rhs": False, "precision": precision, "interpret_on_cpu": interpret_on_cpu,
+               "dense": True, "first": None, "gather": None, "before": before}
     bank = jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype)
     plain = (epilogue.fn, sides, axes)
     found = _launched(rows, bank, None, after, sides, ((rows.dtype,), outputs), (rows.dtype,), options,

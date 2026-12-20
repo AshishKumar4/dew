@@ -663,7 +663,7 @@ def test_the_fused_norms_and_products_hold_every_order():
     is a normal float32 and the plain formula, the norm and the product as written, is."""
     import test_norm_swiglu as norms
 
-    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels import gated_read, norm_swiglu
     from dew.nn.norms import _rms_body
     from dew.nn.sharding import MLP_HIDDEN, RESIDUAL
 
@@ -696,10 +696,10 @@ def test_the_fused_norms_and_products_hold_every_order():
     (blended,) = normal_draw(2703, (4, 2, 3, 16))
 
     def gated_mean(up, normed):
-        return (jax.nn.sigmoid(up) * normed).reshape(2, 3, 4, 4).mean(-2)
+        return (jax.nn.sigmoid(up) * normed).reshape(*up.shape[:-1], 4, 4).mean(-2)
 
     def read(up, normed):
-        return norm_swiglu.gated_read(up, normed, 4, gated_mean, axes=RESIDUAL)
+        return gated_read.read(up, normed, 4, gated_mean, axes=RESIDUAL)
 
     sites = {
         "a gated stream read": (read, gated_mean, (gate, up), (dgate, dup), cotangent[..., :4]),

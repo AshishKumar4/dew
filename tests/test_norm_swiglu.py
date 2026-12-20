@@ -36,6 +36,7 @@ def evaluated(function, operands, seed):
 
 def test_the_contiguous_stream_read_differentiates_the_gates_in_their_input_layout():
     from dew.nn.hyper_connections import _gated_read
+    from dew.nn.kernels import gated_read
 
     ways, width = 4, 96
     plain = functools.partial(_gated_read, ways)
@@ -46,7 +47,7 @@ def test_the_contiguous_stream_read_differentiates_the_gates_in_their_input_layo
                      for n in (ways * width, ways * width, width))
 
     def read(up, normed):
-        return norm_swiglu.gated_read(up, normed, ways, plain)
+        return gated_read.read(up, normed, ways, plain)
 
     with generation.assumed("sm103", interpreted=True), generation.chosen(gated_read="pallas"):
         assert_as_exact(jax.jit(with_gradients(read)), with_gradients(plain), draw,

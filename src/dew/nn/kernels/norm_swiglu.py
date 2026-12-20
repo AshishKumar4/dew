@@ -75,7 +75,6 @@ from ..sharding import (
     reduced_by,
     spec_partitions,
     summed_to,
-    sums_first,
     typed_mesh,
     whole_along,
 )
@@ -2401,104 +2400,6 @@ def _blend_config(size: int) -> BlockConfig:
     from dew.nn.kernels.templates import scan
 
     return BlockConfig(max(scan.THREADS, ROW_BLOCK // pl.next_power_of_2(size)), 4)
-
-
-@dataclasses.dataclass(frozen=True)
-class GatedReadCase:
-    """The stream read's operands and the grid of an independent pointwise walk."""
-    dtypes: tuple[np.dtype, ...]
-    placed: bool
-    grid: int
-
-
-def _read_preferred(case: GatedReadCase) -> str:
-    # An underfilled grid is cheaper beside the projection in the narrowed
-    # epilogue. The separate walk avoids interleaving the wide residual.
-    target = generation.gpu_target()
-    return ("pallas" if target.tmem_columns and case.grid >= (target.multiprocessors or 1)
-            and selection.forced(Choice.GEMM_EPILOGUE) is None else "xla")
-
-
-def _read_backend(_: GatedReadCase) -> bool:
-    from .templates import rows
-
-    return rows.has_gpu_backend()
-
-
-GATED_READ = Op(Choice.GATED_READ, (
-    Kernel[GatedReadCase]("pallas", (
-        Requirement("capability", _read_backend,
-                    "the stream read needs the GPU row backend", row=INHERENT),
-        *_dtype_requirements("gated read", GatedReadCase),
-        Requirement("placement", lambda case: case.placed,
-                    "the read needs complete rows on each device", row=INHERENT),
-        Requirement("rows", lambda case: case.grid > 0, "the read has no rows", row=INHERENT))),
-    Kernel("xla", (), generic=True)), _read_preferred)
-
-
-def gated_read_kernel(streams, ways: int, dtype, *, axes=None) -> str:
-    """Choose between a row walk and the gate expression the GEMM epilogue can consume."""
-    block = _blend_config(ways).block
-    grid = pl.cdiv(streams.size // ways, block)
-    dtypes = jnp.dtype(streams.dtype), jnp.dtype(streams.dtype if dtype is None else dtype)
-    case = GatedReadCase(dtypes, _placed((streams,), shard_spec(axes, streams)), grid)
-    return select(GATED_READ, case).kernel
-
-
-@dataclasses.dataclass(frozen=True)
-class GatedReadRows(_Blends):
-    """Both directions of a row read share the same stream layout."""
-    ROWS: ClassVar[tuple[str, ...]] = ("up", "streams", "gradient", "sides")
-    HOOKS: ClassVar[tuple[str, ...]] = ("hook",)
-
-    def traced(self, name, value):
-        return formed_rows.traced_cotangent(value) if name == "hook" else super().traced(name, value)
-
-    def _fwd(self, up, streams, gradient=None, sides=(), *, size: int, forms: str, interpret: bool,
-             config: BlockConfig, hook=None, stored_as=(), return_residuals: bool = False):
-        from . import gated_read as reads
-
-        return reads.contiguous(up, streams, gradient, sides, ways=size, hook=hook, stored_as=stored_as,
-                                forms=forms, interpret=interpret, config=config), None
-
-
-_GATED_ROWS = GatedReadRows()
-
-
-@sums_first
-def gated_read(up, streams, ways: int, portable, *, axes=None):
-    """Read contiguous streams and differentiate their gates at the forward precision."""
-    options = dict(size=ways, forms=generation.numerics().forms, interpret=generation.backend() != "gpu")
-
-    def forward(streams, up):
-        result, = _GATED_ROWS(_by_rows(up), _by_rows(streams), **options)
-        return result.reshape(*up.shape[:-1], up.shape[-1] // ways), ()
-
-    def backward(saved, operands, gradient, *, hook=None, stored_as=()):
-        streams, up = operands
-        if (gradient := _cotangent(gradient)) is None:
-            gradient = jnp.zeros((*up.shape[:-1], up.shape[-1] // ways), jnp.result_type(streams, up))
-        sides, form = (), None
-        if hook is not None:
-            if any(side.value.shape != streams.shape or tuple(side.axes) != tuple(range(streams.ndim))
-                   for side in hook.sides):
-                raise selection.KernelRefused(Choice.GATED_READ.value, "pallas", selection.Refusal(
-                    "cotangent_side", "the consumers must read the same stream ranges"), iter(()))
-            sides = tuple(_by_rows(side.value) for side in hook.sides)
-            form = formed_rows.Cotangent(hook.fn, streams.dtype.name, tuple(s.dtype.name for s in sides))
-        dup, *made = _GATED_ROWS(_by_rows(up), _by_rows(streams), _by_rows(gradient), sides,
-                                  hook=form, stored_as=tuple(stored_as), **options)
-        restored = tuple(value.reshape(streams.shape) for value in made)
-        dup = dup.reshape(up.shape)
-        return (restored[0], dup) if hook is None else ((None, dup), restored)
-
-    def meaning(streams, up):
-        return portable(up, streams)
-
-    reverse = _typed(backward, choice=Choice.GATED_READ)
-    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
-                 _realized(forward, reverse, hooking=True))
-    return _per_shard(local, axes, (streams, up), (False, False), whole=1)
 
 
 @dataclasses.dataclass(frozen=True)

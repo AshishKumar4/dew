@@ -430,7 +430,7 @@ class GatedResidual(nn.Module):
 
     @nn.compact
     def __call__(self, streams, branch: Injected | None = None) -> GatedRead:
-        from dew.nn.kernels import norm_swiglu
+        from dew.nn.kernels import gated_read
 
         batch, length, hc, width = streams.shape
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
@@ -445,7 +445,7 @@ class GatedResidual(nn.Module):
         # Evaluate an independent injection last so its reverse contributes
         # to the stream cotangent before the gated read writes it.
         separate = (not self.is_initializing()
-                    and norm_swiglu.gated_read_kernel(normed, hc, self.dtype, axes=RESIDUAL) == "pallas")
+                    and gated_read.implementation(normed, hc, self.dtype, axes=RESIDUAL) == "pallas")
         if separate or inject_proj is None:
             down, injected = down_proj(normed), None
         elif concatenates((down_proj, inject_proj), normed):
@@ -456,12 +456,11 @@ class GatedResidual(nn.Module):
         else:
             down, injected = down_proj(normed), inject_proj(normed)
         gates = silu(down / hc)
-        # Its read as stated, which the algebra pass writes as one product of the up projection whose
-        # epilogue reads the streams in place (`fusion._narrowed`, `wide.Narrowed`): where the projection
-        # runs on each device's rows, the read runs beside it there (`joined.mapped_with`).
+        # A row walk reads adjacent streams in place. A narrowed epilogue
+        # keeps the read beside the projection on each device's rows.
         gated = functools.partial(_gated_read, hc)
         if separate:
-            read = norm_swiglu.gated_read(up_proj(gates), normed, hc, gated, axes=RESIDUAL)
+            read = gated_read.read(up_proj(gates), normed, hc, gated, axes=RESIDUAL)
             if inject_proj is not None:
                 injected = inject_proj(normed)
         else:
