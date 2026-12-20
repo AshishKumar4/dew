@@ -22,6 +22,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product as formats_of
 from dew.nn.kernels.templates.gemm import packed
 from dew.nn.precision import at_least_fp32, rounded_operand
+from dew.nn.sharding import whole_first
 
 NVFP4_STAGE = packed.NVFP4_STEP
 """The depths a stage of the mainloop's NVFP4 decode reads: two groups, so each column's scales are a
@@ -158,14 +159,13 @@ class NvFp4(_Packed):
         return jnp.ndim(self.scale) == jnp.ndim(self.words) - 1
 
     @classmethod
+    @whole_first
     def quantized(cls, x: jax.Array) -> "NvFp4":
         """`x` (`[depth, width]`, or a bank's `[groups, depth, width]`) quantized to NVFP4
         (`bits.nvfp4_quantized`, each matrix: its block scales and tensor scale, each value rounded to E2M1),
         its codes packed in the staged order, resolving Explicit `unreduced` partial sums before scaling
         (row 18766)."""
-        from dew.nn.sharding import sums_taken
-
-        x = sums_taken(jnp.asarray(x))
+        x = jnp.asarray(x)
 
         def one(x):
             codes, scales, scale = bits.nvfp4_coded(jnp.asarray(x, jnp.float32))
@@ -394,6 +394,7 @@ def _source_blocks(x, depth, transpose):
     return x.reshape(*x.shape[:axis], x.shape[axis] // depth, depth, *x.shape[axis + 1:]), axis + 1
 
 
+@whole_first
 def mxfp8_normalized(blocks: jax.Array, axis: int, dtype) -> tuple[jax.Array, jax.Array]:
     """OCP MX's normalization of each block of `blocks` (its values along `axis`): the values times their
     E8M0 scale's exact reciprocal power in `dtype`, the scale their largest binary exponent less eight, and
@@ -401,9 +402,6 @@ def mxfp8_normalized(blocks: jax.Array, axis: int, dtype) -> tuple[jax.Array, ja
     reciprocal is normal: a float32 peak's exponent is at most 127, so its reciprocal scale's lies in [-119,
     127], and float64 holds the whole E8M0 range; no subnormal divisor is formed. Rounding to E4M3 is each
     caller's own (XLA's convert, a launch's saturating one)."""
-    from dew.nn.sharding import sums_taken
-
-    blocks = sums_taken(blocks)
     peak = largest_magnitude(blocks, axis, keepdims=True)
     exponent, stored = mxfp8_scale_bytes(peak.astype(dtype))
     return blocks.astype(dtype) * exact_power2(-exponent, dtype), stored
@@ -507,6 +505,7 @@ class MxFp8:
     tiled: bool = _tiles_field()
 
     @classmethod
+    @whole_first
     def quantized(cls, x: jax.Array, *, transpose: bool = False, live: jax.Array | None = None,
                   rounded_to: DTypeLike | None = None, tiled: bool = False) -> "MxFp8":
         """OCP MX: scale each 32 values by their largest binary exponent less eight,
@@ -520,9 +519,8 @@ class MxFp8:
         from dew.nn import derivative_kinds
         from dew.nn.derivatives import marked
         from dew.nn.kernels import mx_quantize
-        from dew.nn.sharding import sums_taken
 
-        x = sums_taken(jnp.asarray(x))
+        x = jnp.asarray(x)
         rounded = _rounding(x, rounded_to)
 
         def quantize(x, live):
@@ -550,6 +548,7 @@ class MxFp8:
     def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False,
               kept: Literal[True]) -> "tuple[MxFp8, jax.Array]": ...
     @classmethod
+    @whole_first
     def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False,
               kept: bool = False) -> "MxFp8 | tuple[MxFp8, jax.Array]":
         """`quantized(activation(gate, up).astype(out_dtype), tiled=tiled)` of a joined product
@@ -560,9 +559,8 @@ class MxFp8:
         a caller's own differentiates the activation (`projections`' chain). Where `kept`, with the activation
         itself in `out_dtype`, the one launch's or XLA's (`mx_quantize.gated_launch`'s `kept`)."""
         from dew.nn.kernels import mx_quantize
-        from dew.nn.sharding import sums_taken
 
-        joined = sums_taken(jnp.asarray(joined))
+        joined = jnp.asarray(joined)
         hidden = jax.ShapeDtypeStruct((*joined.shape[:-1], joined.shape[-1] // 2), joined.dtype)
         whole = tiled and _in_whole_tiles(hidden, formats_of.MXFP8.depth, transpose=False)
         launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled and whole,
@@ -636,6 +634,7 @@ class MxFp8:
                                          formats_of.MXFP8.scale))
 
     @classmethod
+    @whole_first
     def dequantized(cls, x: jax.Array, *, transpose: bool = False, dtype=jnp.float32) -> jax.Array:
         """`x`'s values quantized (`quantized`'s, along its rows with `transpose`) and decoded (`decoded`'s in
         `dtype`), in `x`'s own layout: one launch where its selector takes the call, the codes never stored
@@ -810,6 +809,7 @@ class NvFp4Block:
     tiled: bool = _tiles_field()
 
     @classmethod
+    @whole_first
     def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *, transpose: bool = False,
                   live: jax.Array | None = None, tiled: bool = False,
                   slices: tuple[int, ...] = ()) -> "NvFp4Block":
@@ -822,9 +822,6 @@ class NvFp4Block:
         from dew.nn import derivative_kinds
         from dew.nn.derivatives import marked
         from dew.nn.kernels import nvfp4_quantize
-        from dew.nn.sharding import sums_taken
-
-        x, tensor_scale = sums_taken((jnp.asarray(x), tensor_scale))
 
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
@@ -862,7 +859,7 @@ class NvFp4Block:
         kind = derivative_kinds.Quantized("nvfp4", formats_of.NVFP4.depth, transpose,
                                           scaled=tensor_scale is not None, masked=live is not None,
                                           tiled=tiled, slices=slices)
-        return marked(kind, quantize)(x, tensor_scale, live)
+        return marked(kind, quantize)(jnp.asarray(x), tensor_scale, live)
 
     @classmethod
     def encoded(cls, codes: jax.Array, scales: jax.Array, scale: jax.Array) -> "NvFp4Block":

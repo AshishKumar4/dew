@@ -66,9 +66,11 @@ from dew.nn.sharding import (
     stacked_axes,
     stored_path,
     sums_taken,
+    whole_first,
 )
 
 
+@whole_first
 def blockwise_fp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
                              interpret_on_cpu: bool = False) -> jax.Array:
     """Each group's rows of `x` (`[rows, depth]`) times its matrix of `w` (`[groups, depth, width]`, or one
@@ -205,7 +207,7 @@ def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | 
         return columns(matrix), {}
     # The whole matrix's tensor scale alone (`NvFp4Block.quantized`'s, of its largest magnitude), no
     # quantization of it.
-    matrix = sums_taken(matrix)
+    matrix = reductions_dropped(sums_taken(matrix))
     largest = jnp.max(jnp.abs(matrix.astype(at_least_fp32(matrix.dtype))))
     return columns(matrix), {"weight_scale": jax.lax.stop_gradient(bits.nvfp4_tensor_scale(largest))}
 
@@ -531,6 +533,7 @@ def rows_quantized(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return fake_quant.fp8_codes(blocks / scale).reshape(x.shape).astype(jnp.float8_e4m3fn), scale[..., 0]
 
 
+@whole_first
 def blocks_quantized(w: jax.Array, *, k_major: bool = False) -> tuple[jax.Array, jax.Array]:
     """`w` (`[groups, depth, width]`) as E4M3 codes a 128 x 128 block at a time and each block's power-of-two
     scale (`[groups, depth / 128, width / 128]` fp32); the codes K-major (`[groups, width, depth]`, as a
@@ -545,7 +548,6 @@ def blocks_quantized(w: jax.Array, *, k_major: bool = False) -> tuple[jax.Array,
     from dew.nn import fake_quant
     from dew.nn.float_bits import largest_magnitude
 
-    w = sums_taken(w)
     groups, depth, width = w.shape
     edge = SCALE_DEPTH
     # A format with no word of its own (an integer's, FP6's) read widened, exactly, as its codes are.
@@ -917,6 +919,7 @@ def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live:
                          interpret, live, None if names is None else tuple(names), rounded, grouped)
 
 
+@whole_first
 def mxfp8_projection(x: jax.Array | MxFp8, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
                      interpret_on_cpu: bool = False, rounded_to: DTypeLike | None = None) -> jax.Array:
     """Each group's rows of `x` (`[rows, depth]`, plain or typed `MxFp8`) times its matrix of `w` (`[groups,
@@ -1174,6 +1177,7 @@ _CROSS_TERMS = ((0, 0, 1), (0, 1, 0))
 """Left and right slices along K. The contraction sums A₀B₀ + A₀B₁ + A₁B₀ in one accumulator."""
 
 
+@whole_first
 def nvfp4_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
                      tensor_scale: jax.Array | None = None, weight_scale: jax.Array | None = None,
                      spans: tuple[int, ...] | None = None, interpret_on_cpu: bool = False,
@@ -1206,13 +1210,15 @@ def _nvfp4_value(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, inte
                           order)[0]
 
 
+@whole_first
 def nvfp4_amax(x: jax.Array) -> jax.Array:
     """`x`'s largest finite magnitude in fp32 (0 for none: an empty `x`, or one all NaN or infinite), no
     gradient through it: the value a delayed-scaling NVFP4 run records in its amax history for the
     projection `x` is the rows of (row 12721), the max over devices its state's to take."""
-    return jax.lax.stop_gradient(_finite_largest(jnp.abs(sums_taken(x).astype(jnp.float32))))
+    return jax.lax.stop_gradient(_finite_largest(jnp.abs(x.astype(jnp.float32))))
 
 
+@whole_first
 def delayed_tensor_scale(history: jax.Array) -> jax.Array:
     """The NVFP4 tensor scale of an amax `history` (its last steps' largest magnitudes): the scale of their
     largest finite one (`bits.nvfp4_tensor_scale`, 1 for none), as Transformer Engine's delayed scaling
@@ -1220,7 +1226,7 @@ def delayed_tensor_scale(history: jax.Array) -> jax.Array:
     steps' rather than infinite or reset to 1."""
     from dew.algebra import bits
 
-    return bits.nvfp4_tensor_scale(_finite_largest(sums_taken(jnp.asarray(history, jnp.float32))))
+    return bits.nvfp4_tensor_scale(_finite_largest(jnp.asarray(history, jnp.float32)))
 
 
 def _finite_largest(values: jax.Array) -> jax.Array:

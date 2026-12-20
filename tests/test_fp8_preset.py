@@ -680,6 +680,8 @@ def test_a_recipes_scales_are_computed_on_the_sum_of_partial_weights():
     """The shards cancel their largest entries. Scaling before the sum loses the logical values."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 
+    from dew.nn.kernels import formats
+
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("tensor",), axis_types=(AxisType.Explicit,))
     rng = np.random.default_rng(18853)
     weight = rng.integers(-3, 4, (128, 128)).astype(np.float32)
@@ -688,7 +690,12 @@ def test_a_recipes_scales_are_computed_on_the_sum_of_partial_weights():
     def read(x, w):
         product = projections.blockwise_fp8_projection(x, w, jnp.array([1]), out_dtype=jnp.float32)
         _, kept = projections.kept_columns(w, lambda value: value[:, :64])
-        return product, kept["weight_scale"], projections.nvfp4_amax(w)
+        _, factors = projections.blocks_quantized(w[None])
+        _, row_scales = projections.rows_quantized(w)
+        mx = formats.MxFp8.quantized(w).decoded()
+        nv = formats.NvFp4Block.quantized(w, slices=(0, 0, 1))
+        return (product, factors, row_scales, mx, nv.decoded(), kept["weight_scale"],
+                projections.nvfp4_amax(w))
 
     with jax.set_mesh(mesh), generation.run_precision(NVFP4), projection_role("mlp"):
         whole = NamedSharding(mesh, P())
@@ -697,11 +704,12 @@ def test_a_recipes_scales_are_computed_on_the_sum_of_partial_weights():
         partial = jax.shard_map(lambda a: a[0], in_specs=split, out_specs=P(None, None, unreduced={"tensor"}),
                                 axis_names={"tensor"}, check_vma=False)(terms)
         x = jax.device_put(np.eye(128, dtype=np.float32), whole)
+        reduced = jax.device_put(weight, NamedSharding(mesh, P(None, None, reduced={"tensor"})))
         logical = jax.jit(read)(x, jax.device_put(weight, whole))
-        got = jax.jit(read)(x, partial)
-    np.testing.assert_array_equal(got[0], weight)
-    for a, b in zip(got, logical, strict=True):
-        np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(logical[0], weight)
+        for operand in (partial, reduced):
+            for a, b in zip(jax.jit(read)(x, operand), logical, strict=True):
+                np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize(("role", "recipe"), [("experts", recipe) for recipe in RECIPE_NUMERICS]
