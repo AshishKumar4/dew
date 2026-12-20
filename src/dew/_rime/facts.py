@@ -265,6 +265,20 @@ def extract_quote_features(
     return tuple(features)
 
 
+def calibration_active(
+    target: TargetLike | str,
+    family: str,
+    *,
+    calibrator: ResidualCalibrator | None = None,
+) -> bool:
+    """Whether Layer 2 GBDT residual calibration is active for `(target, family)`."""
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    if sku is None:
+        return False
+    cal = default_calibrator() if calibrator is None else calibrator
+    return bool(cal.gbdt_active_for(sku=sku, family=family))
+
+
 def calibrated_seconds(
     target: TargetLike | str,
     family: str,
@@ -278,14 +292,27 @@ def calibrated_seconds(
     returns `physics_seconds` unchanged otherwise (Layer 1 is a monotone per-cell multiplier)."""
     if physics_seconds <= 0 or not launches:
         return physics_seconds
-    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
-    cal = default_calibrator() if calibrator is None else calibrator
-    if sku is None or not cal.gbdt_active_for(sku=sku, family=family):
+    if not calibration_active(target, family, calibrator=calibrator):
         return physics_seconds
+    sku = sku_for_device(_device_kind_of(target), pinned_only=True)
+    assert sku is not None
+    cal = default_calibrator() if calibrator is None else calibrator
     features = extract_quote_features(target, launches, physics_seconds, sm_clock_mhz=sm_clock_mhz)
     if features is None:
         return physics_seconds
     return cal.predict(physics_seconds, sku=sku, family=family, features=features).mu_seconds
+
+
+class EmittedLaunch(NamedTuple):
+    """Single typed emitted-launch record shared by `quote_emitted`, `emission.quote_launches`, `merged`,
+    and `attention_mosaic` (row 18914)."""
+
+    name: str
+    work: Work
+    programs: int
+    resident: int
+    warps: float
+    live: tuple[int, ...] = ()
 
 
 class NativeQuote(NamedTuple):
@@ -306,6 +333,26 @@ class NativeQuote(NamedTuple):
     def calibrated(self, target: TargetLike, family: str) -> float:
         """Calibrated whole-product seconds on `target` for `family`."""
         return calibrated_seconds(target, family, self.launches, self.seconds)
+
+
+def quote_emitted(launches: Sequence[EmittedLaunch], target: TargetLike) -> NativeQuote:
+    """Price each `EmittedLaunch` on `target` once, returning total native seconds, canonical residual
+    feature inputs, and per-kernel `(name, seconds)` entries (row 18914)."""
+    total = 0.0
+    launch_inputs: list[LaunchFeatureDict] = []
+    per_kernel: list[tuple[str, float]] = []
+    for launch in launches:
+        seconds = launch_seconds(
+            launch.work, launch.programs, target, resident=launch.resident, warps=launch.warps
+        )
+        total += seconds
+        launch_inputs.append(
+            launch_feature_input(
+                launch.work, launch.programs, launch.resident, launch.warps, launch.live
+            )
+        )
+        per_kernel.append((launch.name, seconds))
+    return NativeQuote(total, tuple(launch_inputs), tuple(per_kernel))
 
 
 @functools.cache
