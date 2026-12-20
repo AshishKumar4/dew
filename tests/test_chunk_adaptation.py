@@ -918,6 +918,7 @@ def _check_multiproc_local_holder_recovery(mp_pers, mp_local, timestamps, weight
     unbound replacement generation is still refused."""
     import json
     import shutil
+    from types import SimpleNamespace
 
     from dew.checkpoints import Checkpoints, _step_records as sr
 
