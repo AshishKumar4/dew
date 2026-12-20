@@ -1566,6 +1566,11 @@ def twice_scaled_operands(product: jax.Array, first: jax.Array,
         magnitude = jnp.abs(value)
         return (magnitude < np.inf) & (magnitude >= tiny)
 
+    # The selection predicates follow the product. Give both cases the same placement even
+    # when the tensor scales are replicated and only the matrix columns are split.
+    if (placed := explicit_spec(product)) is not None:
+        first, second = (jax.sharding.reshard(jnp.broadcast_to(scale, product.shape), placed)
+                         for scale in (first, second))
     keep = normal(product * first) | (product == 0)
     once = product * jnp.where(keep, first, second)
     scales = first * second
