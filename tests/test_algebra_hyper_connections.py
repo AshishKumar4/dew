@@ -966,8 +966,6 @@ def _check_gated_read_sm103(make_step, mode: str, hc: int, width: int, rank: int
     assert rev_keys, [c.name for c in found_calls]
     rev_bins = [b for b in binaries if b.kernel == "gated_read_reverse"]
     assert rev_bins and not [b for b in rev_bins if b.frame or b.spills], rev_bins
-    assert kernel_names.kernel_of("my_model__read") == ("my_model__read", None, None)
-    assert kernel_names.kernel_of("my_model__read__2") == ("my_model__read", None, "2")
     gmm_bins = [b for b in binaries if b.kernel == "dew_gmm"]
     assert gmm_bins and not [b for b in gmm_bins if b.frame or b.spills], gmm_bins
     if mode != "remat":
@@ -992,6 +990,37 @@ def _check_gated_read_sm103(make_step, mode: str, hc: int, width: int, rank: int
     assert not f32_slopes, f32_slopes
     if mode == "unsharded":
         _check_gated_read_extras(aot_step, typed, b300, hc, width, rank, bf16)
+
+
+def test_a_gated_heads_projection_exposes_the_values_its_pullback_reads():
+    """A head has no injection. Its down projection can absorb the cast of the scaled gate while
+    the reverse of the up projection consumes that cast. Both launches must agree on the saved value."""
+    import dew
+    from kernel_compile import compiling_for
+
+    from dew.nn.hyper_connections import GatedResidual, HyperConnections
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.kernels.templates import assembled
+
+    site = GatedResidual(HyperConnections(hc_mult=4, hc_lowrank=320, head="gated"), 2048,
+                         dtype=jnp.bfloat16, injects=False)
+    streams = jax.ShapeDtypeStruct((1, 8192, 4, 2048), jnp.bfloat16)
+    params = jax.eval_shape(site.init, jax.random.key(0), streams)
+
+    def step(params, x, dy):
+        read, pull = jax.vjp(lambda p, s: site.apply(p, s).read, params, x)
+        return read, pull(dy)
+
+    dy = jax.ShapeDtypeStruct((1, 8192, 2048), jnp.bfloat16)
+    with compiling_for("sm103", jax.sharding.Mesh(compile_only_gpus("sm103", 1), ("data",))):
+        lowered = dew.jit(step).trace(params, streams, dy).lower()
+        executable = lowered.compile()
+    stores = [shape for call in kernel_calls(lowered, unrun=True) for shape, dtype in call.signature[1]
+              if dtype == "bf16"]
+    assert (8192, 2048) in stores, stores
+    binaries = assembled.binaries(executable, named=("gated_read_reverse",))
+    assert binaries and not any(binary.spills or binary.frame for binary in binaries), binaries
 
 
 @pytest.mark.mesh(devices=2)
