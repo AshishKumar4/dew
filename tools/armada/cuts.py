@@ -204,7 +204,7 @@ def stale(session, own: dict[str, float], observed: dict[str, float], seconds: f
     nodes = sorted(own)
     recorded = session.unit_seconds(nodes, [own[node] for node in nodes])
     ran = session.unit_seconds(nodes, [observed[node] for node in nodes])
-    setup = max(seconds - sum(ran), 0.0) / cut
+    setup = cut_setup(ran, seconds, cut)
 
     def heaviest(weights: list[float]) -> float:
         count = len(split(session, weights, seconds, target, cut))

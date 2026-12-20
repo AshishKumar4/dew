@@ -729,8 +729,6 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
             parts.append(whole)
         elif nodes and all(prefix + n in work for n in nodes):
             parts.append(sum(work[prefix + n] for n in nodes))
-        elif whole is not None:
-            parts.append(whole / (int(group.split("/")[1]) if group else 1))
         else:
             parts.append(None)
     if complete and members:
@@ -784,10 +782,9 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         files = ([name for name in every if name not in on_emulated] if python == ci.PYTHONS[0] or census
                  else [name for name in every if name in ci.NEWEST_FILES])
         timings = ci.borrowed(timings, python)
-        timed, guessed, cut_info = file_weights(files, timings, python, recorded)
-        # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
-        # its own; a file one group holds runs whole, alone, under its own row.
-        groups = file_groups(timed, min(target, budget), recorded, timings, python, guessed, cut_info)
+        planned_files = file_weights(files, timings, python, recorded)
+        timed = {name: item.seconds for name, item in planned_files.items()}
+        groups = file_groups(planned_files, min(target, budget), recorded)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
         marked = {name: shards[name] for name in files if name in shards}
         rows_of = [(name, "") for name in timed if name not in groups] + [
@@ -893,14 +890,20 @@ def _measured_basis(
     return None if all_cold else basis
 
 
+class PlannedFile(NamedTuple):
+    """Resolved whole-file weight and cut-pricing provenance for one file in a plan."""
+
+    seconds: float | None
+    measured_cut: tuple[float, int] | None
+    basis: float | None
+    imputed: "Imputed | None"
+
+
 def file_weights(files: list[str], timings: dict, python: str, recorded
-                 ) -> tuple[dict[str, float | None], dict[str, "Imputed"],
-                            dict[str, tuple[tuple[float, int], float | None]]]:
-    """Each of `files`' seconds under `python`, as the fleet measured it (`measured_weights`), else as
-    estimated (`estimated`), projected to a one-setup whole-file run floored at its recorded cold total
-    plus per-group setup (`cuts.cut_setup`) where standing non-site tests carry cold entries
-    (`recorded.cold_floors`, `recorded.warm_units`), None where neither; those estimated; and each
-    row-measured split cut's `(measured, basis)` carried directly into `file_groups` without re-deriving."""
+                 ) -> dict[str, PlannedFile]:
+    """Each of `files` resolved once under `python`: whole-file seconds projected onto one setup from
+    `measured_weights` (else `estimated`), floored by `recorded.cold_floors` plus per-group setup where
+    cold entries exist, alongside its measured/imputed cut and warm/cold basis for `file_groups`."""
     timed = ci.measured_weights(files, timings, python)
     guessed = ci.estimated([name for name, item in timed.items() if item is None], timings, python,
                            recorded.units)
@@ -908,66 +911,65 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
         print(f"plan: {python}: {len(guessed)} files weighed by estimate, no measure of theirs whole: "
               + json.dumps({name: [round(each.seconds), each.cut, each.imputed]
                             for name, each in sorted(guessed.items())}), file=sys.stderr)
-    merged: dict[str, float | None] = {
-        **{name: None if item is None else item.seconds for name, item in timed.items()},
-        **{name: each.seconds for name, each in guessed.items()},
-    }
-    cut_info: dict[str, tuple[tuple[float, int], float | None]] = {}
-    if recorded.cold_floors:
-        floored: dict[str, float | None] = {}
-        for name, seconds in merged.items():
+    resolved: dict[str, PlannedFile] = {}
+    for name in files:
+        measured_item = timed.get(name)
+        guess = guessed.get(name)
+        if measured_item is None:
+            seconds = None if guess is None else guess.seconds
             if seconds is not None and name in recorded.cold_floors:
-                if (measured_item := timed.get(name)) is not None:
-                    basis = _measured_basis(
-                        timings, python, name, measured_item.cut, recorded, source=measured_item.source,
-                    )
-                    if measured_item.source == "rows" and measured_item.cut > 1:
-                        cut_info[name] = ((measured_item.seconds, measured_item.cut), basis)
-                    if basis is not None:
-                        setup = ci.cuts.cut_setup(
-                            recorded.units[name], seconds, measured_item.cut, measured_tests=basis,
-                        )
-                        whole_seconds = seconds - (measured_item.cut - 1) * setup
-                        floored[name] = max(whole_seconds, recorded.cold_floors[name] + setup)
-                    elif measured_item.cut > 1:
-                        setup = ci.cuts.cut_setup(recorded.units[name], seconds, measured_item.cut)
-                        whole_seconds = seconds - (measured_item.cut - 1) * setup
-                        floored[name] = max(whole_seconds, recorded.cold_floors[name])
-                    else:
-                        floored[name] = max(seconds, recorded.cold_floors[name])
-                else:
-                    floored[name] = max(seconds, recorded.cold_floors[name])
+                seconds = max(seconds, recorded.cold_floors[name])
+            resolved[name] = PlannedFile(seconds, None, None, guess)
+            continue
+        units = recorded.units.get(name)
+        in_cold = name in recorded.cold_floors
+        basis = (
+            _measured_basis(timings, python, name, measured_item.cut, recorded, source=measured_item.source)
+            if in_cold else None
+        )
+        seconds = measured_item.seconds
+        if measured_item.cut > 1 and units:
+            setup = ci.cuts.cut_setup(units, seconds, measured_item.cut, measured_tests=basis)
+            whole_seconds = seconds - (measured_item.cut - 1) * setup
+            if in_cold:
+                seconds = max(whole_seconds, recorded.cold_floors[name] + (setup if basis is not None else 0.0))
             else:
-                floored[name] = seconds
-        merged = floored
-    return merged, guessed, cut_info
+                seconds = whole_seconds
+        elif in_cold:
+            extra = (
+                ci.cuts.cut_setup(units, seconds, 1, measured_tests=basis)
+                if basis is not None and units else 0.0
+            )
+            seconds = max(seconds, recorded.cold_floors[name] + extra)
+        if measured_item.source == "rows":
+            cut = (measured_item.seconds, measured_item.cut) if measured_item.cut > 1 else None
+            cut_basis = basis if cut is not None else None
+        else:
+            row_cut = ci.measured_cut(timings, python, name)
+            cut = row_cut if row_cut is not None and row_cut[1] > 1 else None
+            cut_basis = (
+                _measured_basis(timings, python, name, cut[1], recorded)
+                if cut is not None and in_cold else None
+            )
+        resolved[name] = PlannedFile(seconds, cut, cut_basis, None)
+    return resolved
 
 
-def file_groups(timed: Mapping[str, float | None], held: float, recorded,
-                timings: dict, python: str, guessed: Mapping[str, "Imputed"],
-                cut_info: Mapping[str, tuple[tuple[float, int], float | None]] | None = None
+def file_groups(planned: Mapping[str, PlannedFile], held: float, recorded
                 ) -> dict[str, list[tuple[str, float]]]:
-    """Each file of `timed` heavier than `held` seconds by the groups it is cut into (`cuts.weighed`), each
-    a row of its own: its group's name (`G/N`, none where one group holds it) and weight, from the cut its
-    rows measured (reusing `cut_info` derived in `file_weights` when available), else the cut its estimate
-    imputed the rest of (`guessed`, `estimated`), which it keeps where its groups still fit, so the groups
-    that ran keep their rows. A file one group holds runs whole, alone, under its own row, and is not here."""
+    """Each file of `planned` heavier than `held` seconds by the groups it is cut into (`cuts.weighed`),
+    reusing the measured/imputed cut and basis resolved in `file_weights`. A file one group holds runs
+    whole, alone, under its own row, and is not here."""
     groups = {}
-    for name, seconds in timed.items():
-        if seconds is not None and seconds > held:
-            if cut_info is not None and name in cut_info:
-                measured, basis = cut_info[name]
-            else:
-                measured = ci.measured_cut(timings, python, name)
-                basis = (_measured_basis(timings, python, name, measured[1], recorded)
-                         if measured is not None and measured[1] > 1 else None)
-            if measured is None and (guess := guessed.get(name)) is not None and guess.cut is not None:
-                measured = (guess.seconds, guess.cut)
-            elif measured is not None and measured[1] == 1:
-                measured = None
+    for name, item in planned.items():
+        if item.seconds is not None and item.seconds > held:
+            measured = item.measured_cut
+            basis = item.basis
+            if measured is None and item.imputed is not None and item.imputed.cut is not None:
+                measured = (item.imputed.seconds, item.imputed.cut)
             if measured is not None and basis is None and name in recorded.cold_floors:
                 measured = (max(measured[0], recorded.cold_floors[name]), measured[1])
-            cut = ci.cuts.weighed(ci.session, recorded.units.get(name, []), seconds, held, measured,
+            cut = ci.cuts.weighed(ci.session, recorded.units.get(name, []), item.seconds, held, measured,
                                   measured_tests=basis)
             groups[name] = [(f"{group}/{len(cut)}" if len(cut) > 1 else "", weight)
                             for group, weight in enumerate(cut, start=1)]
@@ -1062,8 +1064,14 @@ def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], tim
     for index, name in enumerate(files, start=1):
         component_rows = [ci.row(python, *row) for row in rows[name]]
         component_times = [row_times.get(key) for key in component_rows]
-        if component_times and all(value is not None for value in component_times):
-            weight = sum(float(value) for value in component_times if value is not None)
+        known = [float(value) for value in component_times if value is not None]
+        if known and len(known) == len(component_rows):
+            weight = sum(known)
+        elif known:
+            item = measured.get(name)
+            base_key = ci.row(python, name, "")
+            base_missing = base_key in component_rows and row_times.get(base_key) is None
+            weight = sum(known) + (item.seconds if base_missing and item is not None else 0.0)
         else:
             item = measured.get(name)
             weight = item.seconds if item is not None else EMULATED_SECONDS
