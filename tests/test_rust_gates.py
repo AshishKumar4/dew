@@ -300,7 +300,7 @@ def _assert_workflow_uses_canonical_rust_inputs(gates, root: Path, tmp_path: Pat
     push_paths = on_block["push"]["paths"]
     for pattern in expected_globs:
         assert pattern in push_paths, (pattern, push_paths)
-    for job_name in ("warm-cache", "lint-shard", "shards-plan"):
+    for job_name in ("warm-cache", "lint-plan", "shards-plan"):
         steps = workflow["jobs"][job_name]["steps"]
         key_step = next(step for step in steps if step.get("id") == "rust-key")
         assert "tools/rust_inputs.py extension-digest" in key_step["run"], (job_name, key_step)

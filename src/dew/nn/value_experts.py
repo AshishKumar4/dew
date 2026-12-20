@@ -12,7 +12,7 @@ experts one stacked kernel run as grouped matmuls (`expert_dispatch`), as a rout
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -76,6 +76,7 @@ class ValueProjection:
     precision: PrecisionLike
     dtype: Dtype
     delayed: bool
+    accepts_mxfp8: ClassVar[bool] = True
 
     def __call__(self, tokens, sizes, _expert_ids, parameters) -> Projected:
         kernel, *scale = parameters

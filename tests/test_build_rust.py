@@ -6,7 +6,9 @@ import fcntl
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import time
 import types
 from collections.abc import Callable
@@ -96,10 +98,19 @@ def test_local_mirror_publishes_and_serves_cold_checkouts_without_shared_mount_c
     assert unrelated_three.read_text() == "keep-unrelated"
 
     # A warm mirror hit whose required DEW_RUST_PREBUILT write fails must exit nonzero with the
-    # destination error on stderr and NEVER fall through to Cargo.
+    # destination path on stderr (even when platform `mkdir` omits it) and NEVER fall through to Cargo.
     bad_prebuilt = tmp_path / "bad-prebuilt"
     bad_prebuilt.write_text("not-a-directory")
+    terse_bin = tmp_path / "terse-mkdir-bin"
+    terse_bin.mkdir()
+    real_mkdir = shutil.which("mkdir")
+    assert real_mkdir is not None
+    (terse_bin / "mkdir").write_text(
+        f'#!/bin/sh\n{real_mkdir!r} "$@" 2>/dev/null || {{ echo "mkdir: Not a directory" >&2; exit 1; }}\n',
+    )
+    (terse_bin / "mkdir").chmod(0o755)
     bad_pre, bad_pre_env = checkout_of(tmp_path / "bad-pre", kept=kept, prebuilt=bad_prebuilt)
+    bad_pre_env["PATH"] = f"{terse_bin}:{bad_pre_env['PATH']}"
     bad_pre_done = subprocess.run(
         ["sh", "tools/build_rust.sh"], cwd=bad_pre, env=bad_pre_env, capture_output=True, text=True,
     )
@@ -458,6 +469,10 @@ def _install_highs_lock_probes(
     curl_http_status: int | None = None,
     curl_enforce_max_filesize: bool = True,
     curl_broken_exec: bool = False,
+    curl_stderr_bytes: int = 0,
+    curl_stderr_marker: str = "",
+    curl_large_429_hdr_bytes: int = 0,
+    curl_rotate_highs_before_429: Path | None = None,
     curl_retry: int = 2,
     extra_pin_lines: str = "",
 ) -> None:
@@ -496,59 +511,118 @@ def _install_highs_lock_probes(
         f'exec {real_python} "$@"\n',
     )
     (shims / "python3").chmod(0o755)
+    _write_curl_lock_shim(
+        checkout,
+        shims,
+        build_lock,
+        log,
+        real_flock or "flock",
+        curl_payload=curl_payload,
+        curl_fail_first_partial=curl_fail_first_partial,
+        curl_exit_code=curl_exit_code,
+        curl_http_status=curl_http_status,
+        curl_enforce_max_filesize=curl_enforce_max_filesize,
+        curl_broken_exec=curl_broken_exec,
+        curl_stderr_bytes=curl_stderr_bytes,
+        curl_stderr_marker=curl_stderr_marker,
+        curl_large_429_hdr_bytes=curl_large_429_hdr_bytes,
+        curl_rotate_highs_before_429=curl_rotate_highs_before_429,
+    )
+    env["PATH"] = f"{shims}:{env['PATH']}"
+
+
+def _write_curl_lock_shim(
+    checkout: Path,
+    shims: Path,
+    build_lock: Path,
+    log: Path,
+    real_flock: str,
+    *,
+    curl_payload: bytes | None,
+    curl_fail_first_partial: bool,
+    curl_exit_code: int,
+    curl_http_status: int | None,
+    curl_enforce_max_filesize: bool,
+    curl_broken_exec: bool,
+    curl_stderr_bytes: int,
+    curl_stderr_marker: str,
+    curl_large_429_hdr_bytes: int,
+    curl_rotate_highs_before_429: Path | None,
+) -> None:
     if curl_broken_exec:
         (shims / "curl").write_text("#!/nonexistent-interpreter-for-spawn-test\n")
         (shims / "curl").chmod(0o755)
-    elif curl_payload is not None or curl_exit_code != 0:
-        curl_file = checkout / "curl-payload.tar.gz"
-        if curl_payload is not None:
-            curl_file.write_bytes(curl_payload)
-        curl_count = checkout / "curl-count"
-        parse_args = (
-            'hdr=""; maxf=""; prev=""\n'
-            'for a in "$@"; do\n'
-            '  if [ "$prev" = "-D" ]; then hdr="$a"; prev=""\n'
-            '  elif [ "$prev" = "--max-filesize" ]; then maxf="$a"; prev=""\n'
-            '  else prev="$a"; fi\n'
-            'done\n'
-        )
-        fail_first = (
-            f'n=$(( $(cat "{curl_count}" 2>/dev/null || echo 0) + 1 )); echo "$n" > "{curl_count}"\n'
-            'if [ "$n" -eq 1 ]; then\n'
-            '  [ -n "$hdr" ] && printf "HTTP/1.1 429 Too Many Requests\\r\\n\\r\\n" > "$hdr"\n'
-            '  printf "partial-truncated-body"; echo "HTTP 429" >&2; exit 22\n'
-            'fi\n'
-            if curl_fail_first_partial
+        return
+    if curl_payload is None and curl_exit_code == 0:
+        return
+    curl_file = checkout / "curl-payload.tar.gz"
+    if curl_payload is not None:
+        curl_file.write_bytes(curl_payload)
+    curl_count = checkout / "curl-count"
+    parse_args = (
+        'hdr=""; maxf=""; prev=""\n'
+        'for a in "$@"; do\n'
+        '  if [ "$prev" = "-D" ]; then hdr="$a"; prev=""\n'
+        '  elif [ "$prev" = "--max-filesize" ]; then maxf="$a"; prev=""\n'
+        '  else prev="$a"; fi\n'
+        'done\n'
+    )
+    large_hdr_pad = (
+        f'[ -n "$hdr" ] && {{ printf "X-Pad: "; head -c {curl_large_429_hdr_bytes} /dev/zero '
+        '| tr "\\0" "H"; printf "\\r\\n\\r\\n"; } >> "$hdr"\n'
+        if curl_large_429_hdr_bytes > 0
+        else ""
+    )
+    rotate_cmd = (
+        f'mv "$DEW_RUST_HOME/highs" "{curl_rotate_highs_before_429}" && mkdir -p "$DEW_RUST_HOME/highs"\n'
+        if curl_rotate_highs_before_429 is not None
+        else ""
+    )
+    fail_first = (
+        f'n=$(( $(cat "{curl_count}" 2>/dev/null || echo 0) + 1 )); echo "$n" > "{curl_count}"\n'
+        'if [ "$n" -eq 1 ]; then\n'
+        f'  {rotate_cmd}'
+        '  [ -n "$hdr" ] && printf "HTTP/1.1 429 Too Many Requests\\r\\n" > "$hdr"\n'
+        f'  {large_hdr_pad}'
+        '  printf "partial-truncated-body"; echo "HTTP 429" >&2; exit 22\n'
+        'fi\n'
+        if curl_fail_first_partial
+        else ""
+    )
+    stderr_spam = (
+        f'head -c {curl_stderr_bytes} /dev/zero | tr "\\0" "E" >&2\n'
+        + (f'printf "\\n%s\\n" "{curl_stderr_marker}" >&2\n' if curl_stderr_marker else "")
+        if curl_stderr_bytes > 0
+        else ""
+    )
+    if curl_exit_code != 0:
+        status_line = (
+            f'[ -n "$hdr" ] && printf "HTTP/1.1 {curl_http_status}\\r\\n\\r\\n" > "$hdr"\n'
+            if curl_http_status is not None
             else ""
         )
-        if curl_exit_code != 0:
-            status_line = (
-                f'[ -n "$hdr" ] && printf "HTTP/1.1 {curl_http_status}\\r\\n\\r\\n" > "$hdr"\n'
-                if curl_http_status is not None
-                else ""
-            )
-            body = f'{status_line}echo "curl failed" >&2; exit {curl_exit_code}\n'
-        else:
-            maxf_check = (
-                f'if [ -n "$maxf" ] && [ "$(wc -c < "{curl_file}")" -gt "$maxf" ]; then\n'
-                '  echo "Maximum file size exceeded" >&2; exit 63\n'
-                'fi\n'
-                if curl_enforce_max_filesize
-                else ""
-            )
-            body = (
-                f'{maxf_check}'
-                '[ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\n\\r\\n" > "$hdr"\n'
-                f'cat "{curl_file}"\n'
-            )
-        (shims / "curl").write_text(
-            '#!/bin/sh\n'
-            f'{real_flock} -n "{build_lock}" true || {{ echo "locked-curl" >> "{log}"; exit 99; }}\n'
-            f'printf "free-curl:%s\\n" "$*" >> "{log}"\n'
-            f'{parse_args}{fail_first}{body}',
+        err_echo = "" if curl_stderr_marker else 'echo "curl failed" >&2; '
+        body = f'{status_line}{stderr_spam}{err_echo}exit {curl_exit_code}\n'
+    else:
+        maxf_check = (
+            f'if [ -n "$maxf" ] && [ "$(wc -c < "{curl_file}")" -gt "$maxf" ]; then\n'
+            '  echo "Maximum file size exceeded" >&2; exit 63\n'
+            'fi\n'
+            if curl_enforce_max_filesize
+            else ""
         )
-        (shims / "curl").chmod(0o755)
-    env["PATH"] = f"{shims}:{env['PATH']}"
+        body = (
+            f'{maxf_check}{stderr_spam}'
+            '[ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\n\\r\\n" > "$hdr"\n'
+            f'cat "{curl_file}"\n'
+        )
+    (shims / "curl").write_text(
+        '#!/bin/sh\n'
+        f'{real_flock} -n "{build_lock}" true || {{ echo "locked-curl" >> "{log}"; exit 99; }}\n'
+        f'printf "free-curl:%s\\n" "$*" >> "{log}"\n'
+        f'{parse_args}{fail_first}{body}',
+    )
+    (shims / "curl").chmod(0o755)
 
 
 def test_highs_mirror_stages_and_publishes_outside_build_lock_without_aborting_verified_local(
@@ -722,6 +796,16 @@ def _assert_terminal_and_transient_fetch_outcomes(
             ),
         ),
         (
+            "http404-large-stderr",
+            "final-404-marker",
+            1,
+            lambda c, e, lg: _install_highs_lock_probes(
+                c, e, lg, commit, good_sha, archive_url=url,
+                curl_exit_code=22, curl_http_status=404,
+                curl_stderr_bytes=262_144, curl_stderr_marker="final-404-marker", curl_retry=3,
+            ),
+        ),
+        (
             "http429",
             url,
             3,
@@ -752,14 +836,56 @@ def _assert_terminal_and_transient_fetch_outcomes(
         probe(c_fail, env_f, log_f)
         res_f = subprocess.run(
             ["sh", "tools/build_rust.sh"], cwd=c_fail, env=env_f, capture_output=True, text=True,
+            timeout=15,
         )
         assert res_f.returncode != 0
         assert not Path(env_f["SEEN"]).exists()
         assert not (Path(env_f["DEW_RUST_HOME"]) / "highs" / archive_name).exists()
+        assert not list((Path(env_f["DEW_RUST_HOME"]) / "highs").glob("*.err"))
+        assert not list((Path(env_f["DEW_RUST_HOME"]) / "highs").glob("*.hdr"))
         assert expected_err in res_f.stderr, res_f.stderr
         log_lines = log_f.read_text().splitlines()
         assert all(line.startswith("free-") for line in log_lines)
         assert sum(line.startswith("free-curl:") for line in log_lines) == expected_curls, log_lines
+    _assert_large_stderr_and_unwritable_local_outcomes(tmp_path, commit, good_sha, good_bytes, url)
+
+
+def _assert_large_stderr_and_unwritable_local_outcomes(
+    tmp_path: Path, commit: str, good_sha: str, good_bytes: bytes, url: str
+) -> None:
+    archive_name = f"highs-{commit}.tar.gz"
+    # Large stderr (>256 KiB, exceeding Linux's 64 KiB pipe buffer) BEFORE curl writes the valid
+    # archive to stdout must never deadlock `_stream_verify_fd` and must clean up capture files
+    # (row 18745).
+    c_bigerr, env_be = checkout_of(tmp_path / "c-large-stderr-ok", kept=tmp_path / "kept-bigerr")
+    log_be = tmp_path / "log-large-stderr-ok"
+    _install_highs_lock_probes(
+        c_bigerr, env_be, log_be, commit, good_sha, archive_url=url,
+        curl_payload=good_bytes, curl_stderr_bytes=262_144, curl_retry=2,
+    )
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=c_bigerr, env=env_be, check=True, timeout=15)
+    assert Path(env_be["SEEN"]).read_text().splitlines() == [
+        "cargo ran",
+        "local-only=1",
+        "local-present",
+    ]
+    assert (Path(env_be["DEW_RUST_HOME"]) / "highs" / archive_name).read_bytes() == good_bytes
+    assert not list((Path(env_be["DEW_RUST_HOME"]) / "highs").glob("*.err"))
+    assert not list((Path(env_be["DEW_RUST_HOME"]) / "highs").glob("*.hdr"))
+
+    # A 429 followed by >64 KiB of response headers must still be recognized as transient HTTP 429
+    # (streaming `.hdr` line-by-line rather than truncating to a 64 KiB tail) and retry to success.
+    c_bighdr, env_bh = checkout_of(tmp_path / "c-large-hdr-429", kept=tmp_path / "kept-bighdr")
+    log_bh = tmp_path / "log-large-hdr-429"
+    _install_highs_lock_probes(
+        c_bighdr, env_bh, log_bh, commit, good_sha, archive_url=url,
+        curl_payload=good_bytes, curl_fail_first_partial=True,
+        curl_large_429_hdr_bytes=81_920, curl_retry=2,
+    )
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=c_bighdr, env=env_bh, check=True, timeout=15)
+    assert (Path(env_bh["DEW_RUST_HOME"]) / "highs" / archive_name).read_bytes() == good_bytes
+    assert sum(ln.startswith("free-curl:") for ln in log_bh.read_text().splitlines()) == 2
+    assert not list((Path(env_bh["DEW_RUST_HOME"]) / "highs").glob("*.hdr"))
 
     # Unwritable local `$DEW_RUST_HOME/highs` (regular file blocking dir) fails immediately as
     # terminal local I/O with 0 curl calls, reporting the unwritable destination (never the mirror).
@@ -782,6 +908,95 @@ def _assert_terminal_and_transient_fetch_outcomes(
     assert str(kept_valid) not in res_io.stderr, res_io.stderr
     io_lines = log_io.read_text().splitlines()
     assert sum(line.startswith("free-curl:") for line in io_lines) == 0, io_lines
+    _assert_rotated_dir_429_retries_via_inherited_fd(tmp_path, commit, good_sha, good_bytes, url)
+    _assert_sigint_reaps_curl_and_cleans_staging(tmp_path, commit, good_sha, url)
+
+
+def _assert_rotated_dir_429_retries_via_inherited_fd(
+    tmp_path: Path, commit: str, good_sha: str, good_bytes: bytes, url: str
+) -> None:
+    # Rotating `$DEW_RUST_HOME/highs` immediately before curl writes its 429 header must still
+    # deliver the 429 via the inherited `/dev/fd/<n>` descriptor, retry to HTTP 200 success, and
+    # leave zero `.hdr`/`.err`/`.tmp` files in either the rotated or replacement directory (18755).
+    archive_name = f"highs-{commit}.tar.gz"
+    c_rot, env_rot = checkout_of(tmp_path / "c-rot-429", kept=tmp_path / "kept-rot-429")
+    rotated_dir = Path(env_rot["DEW_RUST_HOME"]) / "highs.rotated"
+    log_rot = tmp_path / "log-rot-429"
+    _install_highs_lock_probes(
+        c_rot, env_rot, log_rot, commit, good_sha, archive_url=url,
+        curl_payload=good_bytes, curl_fail_first_partial=True,
+        curl_rotate_highs_before_429=rotated_dir, curl_retry=2,
+    )
+    subprocess.run(["sh", "tools/build_rust.sh"], cwd=c_rot, env=env_rot, check=True, timeout=15)
+    new_highs = Path(env_rot["DEW_RUST_HOME"]) / "highs"
+    assert (new_highs / archive_name).read_bytes() == good_bytes
+    assert [p.name for p in new_highs.iterdir()] == [archive_name]
+    assert rotated_dir.is_dir() and list(rotated_dir.iterdir()) == []
+    assert sum(ln.startswith("free-curl:") for ln in log_rot.read_text().splitlines()) == 2
+
+
+def _assert_sigint_reaps_curl_and_cleans_staging(
+    tmp_path: Path, commit: str, good_sha: str, url: str
+) -> None:
+    # Cancelling a cold fetch via SIGINT (KeyboardInterrupt) must kill/reap curl and remove all
+    # unpublished `.tmp`, `.hdr`, and `.err` files from `$DEW_RUST_HOME/highs` (row 18753).
+    c_int, env_int = checkout_of(tmp_path / "c-sigint", kept=tmp_path / "kept-sigint")
+    _seed_highs_pin(c_int, commit, good_sha, url=url, curl_retry=2)
+    shims = c_int / "sigint-shims"
+    shims.mkdir()
+    pid_file = tmp_path / "sigint-curl.pid"
+    ready_file = tmp_path / "sigint-curl.ready"
+    (shims / "curl").write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "sys.stdout.buffer.write(b'partial-chunk'); sys.stdout.buffer.flush()\n"
+        "sys.stderr.write('partial-stderr\\n'); sys.stderr.flush()\n"
+        f"pathlib.Path({str(ready_file)!r}).write_text('ready')\n"
+        "time.sleep(30)\n",
+    )
+    (shims / "curl").chmod(0o755)
+    env_int["PATH"] = f"{shims}:{env_int['PATH']}"
+    pin_path = c_int / "rust/crates/rime-highs/highs_pin.txt"
+    home_dir = Path(env_int["DEW_RUST_HOME"])
+    runner = (
+        "import runpy, signal, sys; "
+        "signal.signal(signal.SIGINT, signal.default_int_handler); "
+        "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            runner,
+            str(c_int / "rust/crates/rime-highs/highs_archive.py"),
+            "stage",
+            str(pin_path),
+            str(home_dir),
+            env_int["DEW_RUST_KEPT"],
+        ],
+        cwd=c_int,
+        env=env_int,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not ready_file.is_file():
+            assert time.monotonic() < deadline and proc.poll() is None
+            time.sleep(0.05)
+        assert len(list((home_dir / "highs").iterdir())) == 3
+        curl_pid = int(pid_file.read_text().strip())
+        proc.send_signal(signal.SIGINT)
+        _, stderr_out = proc.communicate(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    assert proc.returncode != 0 and "KeyboardInterrupt" in stderr_out
+    with pytest.raises(ProcessLookupError):
+        os.kill(curl_pid, 0)
+    assert list((home_dir / "highs").iterdir()) == []
 
 
 def _assert_paused_curl_waiter_reuses_peers_archive_and_generation(

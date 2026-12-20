@@ -92,7 +92,7 @@ from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import refusals
 from dew.nn.numerics import Numerics
 from dew.nn.protocols import GATHERED_COPY
-from dew.nn.sharding import Link, Schedule, boxed, stacked_axes, tracing
+from dew.nn.sharding import Link, Schedule, boxed, spec_partitions, stacked_axes, tracing
 from dew.objectives.base import (
     Aux,
     Initializer,
@@ -142,6 +142,7 @@ from dew.training._fit import (
     restored,
     restored_or_restarted,
     resumed_on,
+    run_checked_step,
     settled_heap,
     stage_reached,
     staged,
@@ -749,7 +750,9 @@ class Trainer(Generic[Loss, Effects]):
                 return None
             sample = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape[1:], x.dtype), tree)
             layout = batch_shardings(mesh, sample) if batches else self.layout.shardings(mesh, sample)
-            return jax.tree.map(lambda s: NamedSharding(mesh, P(None, *s.spec)), layout)
+            return jax.tree.map(
+                lambda s: NamedSharding(mesh, s.spec.update(partitions=(None, *spec_partitions(s.spec)))),
+                layout)
         # A handed copy's partial sum (a leaf of one more axis than its parameter) stacked as the copy is.
         pending = dataclasses.replace(pending,
             gradient=None if accumulation.gradient is None else jax.tree.map(
@@ -1181,7 +1184,7 @@ class Trainer(Generic[Loss, Effects]):
         devices raised as the step's (`dew.training.memory.first_run_failed`), wherever the program it ran
         raised it: at its own wait or at its admission's (`dew.communicators.called`)."""
         try:
-            return train_step(state, device, sampled=sampled)
+            return run_checked_step(train_step, state, device, sampled=sampled)
         except jax.errors.JaxRuntimeError as error:
             if not self._unproven:
                 raise
@@ -1480,7 +1483,7 @@ class Trainer(Generic[Loss, Effects]):
                 # its peers before they compile or step without it.
                 read = read_batch(run, interval, state, self.rollout, self.device_mesh, run.marked,
                                   self._shape.examples, agree=run.agrees(first=not seen),
-                                  objective=self._step_objective)
+                                  objective=self._step_objective, device_steps=self.phase_passes.steps)
                 if read is None:
                     self._display.note(f"The training data ran out at step {run.current}")
                     break
@@ -2013,10 +2016,8 @@ class Trainer(Generic[Loss, Effects]):
         whole, phases, reads = self.rollout is None, self.phase_passes, run.placing(self.phase_passes)
 
         def prepare(batch: Batch) -> Batch:
-            # Every batch as its loader states it, before it is placed (`Produced`), and as its objective
-            # admits it (`Objective.check`), where no device step of its phase (`PhasePasses.steps`)
-            # reshapes it, else its token ids within its model's table (`InputSpec.bounded`): an id past
-            # the table reads no row; its gather fills NaN.
+            # Check host batches before placement; with device steps, keep token bounds pre-transform and
+            # enforce post-transform admission at `check_inputs` + `Objective.admit_device` (row 18751).
             if produced is not None:
                 produced.checked(batch)
             if whole and not phases.steps(batch):
@@ -2099,9 +2100,9 @@ class Trainer(Generic[Loss, Effects]):
         branch_due = next((b for b in plan.branches if b.due(current, {**counts, "examples": crossed})), None)
         branch = None if branch_due is None else branch_due.pending(current, self.accumulation)
         if branch is not None and checkpoints is not None:
-            # Kept before any due save, midway evaluation, or cooldown wait makes the step look complete
-            # without its pending branch (`Checkpoints.cooldown`; row 17837).
-            checkpoints.cooling(branch)
+            # Kept once at the step boundary, agreed across processes before any due save, midway evaluation,
+            # or cooldown wait makes the step look complete without its pending branch (rows 17837, 18747).
+            agreed("cooldown record", lambda: checkpoints.cooling(branch))
         if not ending and (evaluation_due or scored or branch is not None):
             self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
         if not ending and (evaluation_due or scored):
@@ -2454,9 +2455,10 @@ class Trainer(Generic[Loss, Effects]):
         # Trials here serve only explicitly enabled AutoPGLE, never frontier timing.
         trials = Trials(state, batch)
         if signature not in compiled:
-            if self.rollout is None:
+            if self.rollout is None or self.phase_passes.device:
                 # Each step the run has not compiled checks its batch against what the objective declares, a
-                # later ramp's, schedule's or cooldown's as the first; a rollout writes its own.
+                # later ramp's, schedule's or cooldown's as the first; rollouts with device steps check
+                # post-transform shapes here too.
                 check_inputs(self, batch)
             read_taken(self, run)
             # A process whose reader changed a field or a shape would compile

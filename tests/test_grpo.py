@@ -592,13 +592,192 @@ def test_a_packed_session_carries_each_sampled_ids_head_at_its_column():
     for sessions in ([truncated, headless], [headless], [massless]):
         with pytest.raises(ValueError):
             pack(sessions, 8, rows=2, centered=True)
+    # Empty and all-masked headless packs carry no trained tokens, so public `pack(..., centered=True)` keeps
+    # accepting them (whereas learner admission still requires the head columns the loss reads).
+    truncated_headless = Session("t", "g", 0, 3, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0),),
+                                 Status.TRUNCATED, 1.0)
+    assert HEAD_IDS_KEY not in pack([], 8, rows=2, centered=True)
+    assert HEAD_IDS_KEY not in pack([truncated_headless], 8, rows=1, centered=True)
     completed = Session("t", "g", 0, 0, (call,), Status.COMPLETED, 1.0)
-    np.testing.assert_array_equal(pack([completed], 8, rows=1, centered=True)[HEAD_IDS_KEY],
+    from dew.objectives.rl import pack as exported_pack
+
+    np.testing.assert_array_equal(exported_pack([completed], 8, rows=1, centered=True)[HEAD_IDS_KEY],
                                   packed[HEAD_IDS_KEY])
     for wrong in ({"head_ids": heads[:1], "head_log_probs": logs[:1]},
                   {"head_ids": heads, "head_log_probs": ((-0.25, -1.5, -2.0), logs[1])}):
         with pytest.raises(ValueError):
             Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, **wrong)
+
+
+@pytest.mark.parametrize("ingress", ["handed to it", "made by its rollout"])
+def test_a_run_centering_its_scores_refuses_a_batch_trained_on_ids_of_no_head(ingress):
+    """A GRPO run centering its scores, its batch packed elsewhere and handed to it (`Trainer.fit` over
+    arrays whole) or made by a rollout of its own (any callable, `TrainerAdvanced.rollout`): one whose every
+    trained call recorded its sampler's head (including legitimate `-inf` absence on a nonnegative id) trains,
+    while headless tokens, missing head columns on an empty pack, or mixed finite + NaN/+inf entries on a
+    nonnegative id are refused before placement (`Objective.admit`, `sessions.centered_heads`; rows 17793,
+    17838). `PPOObjective` and `DistillationObjective` delegate admission to their wrapped objective."""
+    import optax
+
+    from dew.objectives.distillation import DistillationObjective
+    from dew.objectives.rl import PPOObjective, ValueHead
+    from dew.objectives.rl.sessions import Call, Session, Status, pack
+    from dew.training import Layout, Trainer
+
+    def session(index: int, **head) -> Session:
+        return Session("t", "g", 0, index, (Call((1, 2, 3), (5, 2), (-0.25, -1.0), "length", 0, **head),),
+                       Status.COMPLETED, 1.0)
+
+    head = {"head_ids": ((3, 5, -1), (7, 2, 1)),
+            "head_log_probs": ((-0.25, -1.5, -np.inf), (-0.5, -1.0, -3.0))}
+
+    def fit_batch(packed):
+        made = None if ingress == "handed to it" else lambda policy, batch, key, *, objective: packed
+        trainer = Trainer(GRPOObjective(TinyHead(vocab_size=16), 7, score_centering=True), optax.sgd(0.1),
+                          key=jax.random.key(0), advanced=TrainerAdvanced(layout=Layout(min_shard=1),
+                                                                          rollout=made))
+        return trainer.fit(packed, steps=1)
+
+    rows = jax.device_count()
+    valid = pack([session(0, **head), session(1, **head)], 8, rows=rows)
+    # Legitimate `-inf` absence on a nonnegative id alongside a finite entry is admitted.
+    with_absent = {**valid, HEAD_LOG_PROBS_KEY: valid[HEAD_LOG_PROBS_KEY].copy()}
+    sampled_pos = np.nonzero(with_absent[RESPONSE_MASK_KEY] != 0)
+    with_absent[HEAD_LOG_PROBS_KEY][sampled_pos[0][0], sampled_pos[1][0], 1] = -np.inf
+    assert int(fit_batch(with_absent).step) == 1
+    with pytest.raises(ValueError):
+        fit_batch(pack([session(0, **head), session(1)], 8, rows=rows))
+    with pytest.raises(ValueError):
+        fit_batch(pack([], 8, rows=rows))
+    for corrupt in (np.nan, np.inf):
+        bad = {**valid, HEAD_LOG_PROBS_KEY: valid[HEAD_LOG_PROBS_KEY].copy()}
+        bad[HEAD_LOG_PROBS_KEY][sampled_pos[0][0], sampled_pos[1][0], 1] = corrupt
+        with pytest.raises(ValueError):
+            fit_batch(bad)
+    valid_pack = pack([session(0, **head)], 8, rows=1)
+    bad_pack = pack([session(0, **head), session(1)], 8, rows=2)
+    ppo = PPOObjective(TinyHead(vocab_size=16), 7, critic=ValueHead(TinyHead(vocab_size=16)),
+                       score_centering=True)
+    distilled = DistillationObjective(
+        student=GRPOObjective(TinyHead(vocab_size=16), 7, score_centering=True),
+        teacher=GRPOObjective(TinyHead(vocab_size=16), 7),
+    )
+    for wrapped in (ppo, distilled):
+        wrapped.check(valid_pack)
+        with pytest.raises(ValueError):
+            wrapped.check(bad_pack)
+
+    # Row 18750: scored logits width (`CausalTransformer.output_vocab`) bounds sampler head ids at learner
+    # admission, while `pack(..., centered=True)` remains model-independent.
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+
+    padded_model = CausalTransformer(vocab_size=32, output_vocab=16, emb_features=16, num_layers=1,
+                                     num_heads=2, mlp_features=32, max_seq_len=16, dtype=jnp.float32)
+    padded_head = {"head_ids": ((3, 16, -1), (7, 2, 1)),
+                   "head_log_probs": ((-0.25, -1.5, -np.inf), (-0.5, -1.0, -3.0))}
+    padded_pack = pack([session(0, **padded_head), session(1, **padded_head)], 8, rows=rows, centered=True)
+
+    def fit_padded(packed):
+        made = None if ingress == "handed to it" else lambda policy, batch, key, *, objective: packed
+        trainer = Trainer(GRPOObjective(padded_model, 7, score_centering=True), optax.sgd(0.1),
+                          key=jax.random.key(0), advanced=TrainerAdvanced(layout=Layout(min_shard=1),
+                                                                          rollout=made))
+        return trainer.fit(packed, steps=1)
+
+    assert int(fit_padded(valid).step) == 1
+    with pytest.raises(ValueError):
+        fit_padded(padded_pack)
+    _check_device_step_centered_admission(padded_model, valid, rows, rollout=ingress != "handed to it")
+
+
+def _check_device_step_centered_admission(padded_model, valid: dict, rows: int, *, rollout: bool) -> None:
+    """Row 18751: a `.batch(...).map(DeviceStep(...))` pipeline (handed or rollout, main loop and
+    `Cooldowns` branch) preserves pre-transform token bounds checks and enforces centered-head schema/values
+    (including `output_vocab`) at the transform-to-learner boundary without running `DeviceStep` eagerly."""
+    import optax
+    from jax.core import Tracer
+
+    from dew.data import Memory
+    from dew.data.pipeline import DeviceStep, Pipeline
+    from dew.training import Cooldowns, Layout, Trainer
+
+    eager_calls = 0
+
+    class AssembleHeads(DeviceStep):
+        def __call__(self, batch):
+            nonlocal eager_calls
+            if not isinstance(batch[IDS_KEY], Tracer):
+                eager_calls += 1
+            mask = batch[RESPONSE_MASK_KEY]
+            ids = jnp.broadcast_to(jnp.asarray([3, 5, -1], jnp.int32), (*mask.shape, 3))
+            lps = jnp.broadcast_to(jnp.asarray([-0.25, -1.5, -jnp.inf], jnp.float32), (*mask.shape, 3))
+            return {**batch, HEAD_IDS_KEY: ids, HEAD_LOG_PROBS_KEY: lps}
+
+    class CorruptHeads(DeviceStep):
+        def __init__(self, mode: str):
+            self.mode = mode
+
+        def __call__(self, batch):
+            if self.mode == "oob_vocab":
+                return {**batch, HEAD_IDS_KEY: batch[HEAD_IDS_KEY].at[..., 0].set(16)}
+            if self.mode == "nan":
+                return {**batch, HEAD_LOG_PROBS_KEY: batch[HEAD_LOG_PROBS_KEY].at[..., 0].set(jnp.nan)}
+            return {**batch, HEAD_LOG_PROBS_KEY: jnp.full_like(batch[HEAD_LOG_PROBS_KEY], -jnp.inf)}
+
+    class CorruptWhenFlagged(DeviceStep):
+        def __call__(self, batch):
+            flag = batch["corrupt_step"][:, None, None] != 0
+            corrupted = jnp.where(flag, jnp.int32(16), batch[HEAD_IDS_KEY])
+            return {k: v for k, v in batch.items() if k != "corrupt_step"} | {HEAD_IDS_KEY: corrupted}
+
+    class DropHeads(DeviceStep):
+        def __call__(self, batch):
+            return {k: v for k, v in batch.items() if k != HEAD_IDS_KEY}
+
+    def run_pipeline(source_batch: dict, step: DeviceStep, *, cooldowns=None,
+                     extra_columns: dict | None = None, returned: dict | None = None,
+                     steps: int = 1, validation=None, tracker=None, log_every: int = 100):
+        columns = {k: np.concatenate([np.asarray(v), np.asarray(v)], axis=0) for k, v in source_batch.items()}
+        if extra_columns:
+            columns |= extra_columns
+        chain = Pipeline(Memory(columns)).repeat().batch(rows).map(step)
+        payload = source_batch if returned is None else returned
+        made = (None if not rollout else
+                lambda policy, batch, key, *, objective, src=payload: {
+                    k: np.asarray(v) for k, v in src.items()})
+        opt = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1) if cooldowns else optax.sgd(0.1)
+        trainer = Trainer(GRPOObjective(padded_model, 7, score_centering=True), opt,
+                          key=jax.random.key(0), tracker=tracker,
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1), rollout=made))
+        return trainer.fit(chain, steps=steps, log_every=log_every, eval_every=100,
+                           cooldowns=cooldowns, validation=validation)
+
+    headless = {k: v for k, v in valid.items() if k not in (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY)}
+    assert int(run_pipeline(headless, AssembleHeads()).step) == 1
+    assert eager_calls == 0
+    for mode in ("oob_vocab", "nan", "empty_mass"):
+        with pytest.raises(ValueError):
+            run_pipeline(valid, CorruptHeads(mode))
+    with pytest.raises(ValueError):
+        run_pipeline(valid, DropHeads())
+    oob_tokens = {**headless, IDS_KEY: np.asarray(headless[IDS_KEY]).copy()}
+    oob_tokens[IDS_KEY][0, 0] = 32
+    with pytest.raises(ValueError):
+        run_pipeline(headless if rollout else oob_tokens, AssembleHeads(),
+                     returned=oob_tokens if rollout else None)
+    if not rollout:
+        from recording import RecordingTracker
+
+        flags = np.concatenate([np.zeros(rows, np.int32), np.ones(rows, np.int32)], axis=0)
+        val = {"val": {PROMPT_KEY: np.asarray(valid[IDS_KEY]), LENGTH_KEY: np.full((rows,), 4, np.int32)}}
+        tracker = RecordingTracker()
+        with pytest.raises(ValueError):
+            run_pipeline(valid, CorruptWhenFlagged(), cooldowns=Cooldowns(at=(1,), length=1),
+                         extra_columns={"corrupt_step": flags}, steps=2, validation=val,
+                         tracker=tracker, log_every=1)
+        assert any(step == 1 for step, _ in tracker.scalars), tracker.scalars
+        assert not any(name.startswith("cooldown/") for _, scalars in tracker.scalars
+                       for name in scalars), tracker.scalars
 
 
 OPRD_GRPO_SEEDS = 16

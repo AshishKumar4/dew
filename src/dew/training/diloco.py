@@ -32,6 +32,7 @@ from dew.distributed.placement import Placement
 from dew.mesh import DILOCO_AXIS
 from dew.nn.kernels.options import owned_program
 from dew.nn.precision import at_least_fp32
+from dew.nn.sharding import spec_partitions, with_partitions
 from dew.state import REPLICA_FIELDS, Replicas, ReplicaState, TrainState
 from dew.training.transaction import example_groups, window_dropped
 
@@ -254,12 +255,14 @@ def shared_by_groups(sharding: NamedSharding, leaf) -> NamedSharding:
     that the groups and the axes already splitting it divide; as it is where none does."""
     groups = sharding.mesh.shape[DILOCO_AXIS]
     shape = jnp.shape(leaf)
-    spec = list(sharding.spec) + [None] * (len(shape) - len(sharding.spec))
+    spec = list(spec_partitions(sharding.spec, len(shape)))
     for dim, size in enumerate(shape):
         names = () if spec[dim] is None else spec[dim] if isinstance(spec[dim], tuple) else (spec[dim],)
         if groups > 1 and size % (groups * math.prod(sharding.mesh.shape[name] for name in names)) == 0:
             spec[dim] = (DILOCO_AXIS, *names)
-            return NamedSharding(sharding.mesh, P(*spec), memory_kind=sharding.memory_kind)
+            return NamedSharding(
+                sharding.mesh, with_partitions(sharding.spec, tuple(spec)), memory_kind=sharding.memory_kind
+            )
     return sharding
 
 
@@ -270,8 +273,8 @@ def on_groups(sharding: NamedSharding) -> NamedSharding:
         names = entry if isinstance(entry, tuple) else (entry,)
         inside = tuple(name for name in names if name not in (None, DILOCO_AXIS))
         return inside if len(inside) > 1 else inside[0] if inside else None
-    return NamedSharding(sharding.mesh, P(DILOCO_AXIS, *map(kept, sharding.spec)),
-                         memory_kind=sharding.memory_kind)
+    updated = with_partitions(sharding.spec, (DILOCO_AXIS, *map(kept, spec_partitions(sharding.spec))))
+    return NamedSharding(sharding.mesh, updated, memory_kind=sharding.memory_kind)
 
 
 def _wide(leaf: jax.Array) -> jax.Array:

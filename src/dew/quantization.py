@@ -648,7 +648,10 @@ def _window(kernel: jax.Array | np.ndarray, site: str):
     from jax.sharding import NamedSharding
 
     from dew.nn.kernels.formats import Bf16Window
+    from dew.nn.sharding import sums_taken
 
+    if isinstance(kernel, jax.Array):
+        kernel = sums_taken(kernel)
     if (isinstance(kernel, jax.Array) and jax.process_count() > 1
             and isinstance(sharding := kernel.sharding, NamedSharding)):
         processes = {device.process_index for device in sharding.device_set}
@@ -668,14 +671,18 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
     name: its window decodes each
     column's depths through one permutation across its groups (`Bf16Window.decoded`), which no device
     holding a part of them can take where it lives. `sharding`, the kernel's, names a mesh (`_window`)."""
-    from jax.sharding import NamedSharding, PartitionSpec, make_single_device_sharding
+    from jax.sharding import NamedSharding, make_single_device_sharding
 
     from dew._coordination import agreed
     from dew.nn.kernels.formats import Bf16Window, window_planes
     from dew.nn.kernels.templates.gemm.packed import WINDOW
+    from dew.nn.sharding import spec_partitions, sums_taken, with_partitions
 
+    kernel = sums_taken(kernel)
+    if isinstance(kernel.sharding, NamedSharding):
+        sharding = kernel.sharding
     depth, width = kernel.shape
-    rows, columns = (*sharding.spec, None, None)[:2]
+    rows, columns = spec_partitions(sharding.spec, 2)[:2]
     # The depth's partition's size: a named axis of one device leaves each column whole.
     named = (rows,) if isinstance(rows, str) else rows or ()
     split = math.prod(sharding.mesh.shape[axis] for axis in named)
@@ -684,7 +691,8 @@ def _resident_window(kernel: jax.Array, sharding: jax.sharding.NamedSharding, si
                          "whole for each column: window it split by its columns alone")
     # The planes placed by the columns alone: a depth name of one device, kept on them, would mark the
     # axis the window's decode permutes as split (an Explicit one's gather refuses it).
-    planes = NamedSharding(sharding.mesh, PartitionSpec(columns, None), memory_kind=sharding.memory_kind)
+    planes = NamedSharding(sharding.mesh, with_partitions(sharding.spec, (columns, None)),
+                           memory_kind=sharding.memory_kind)
 
     def encoded() -> tuple[list[jax.Array], list[jax.Array]]:
         held: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}

@@ -362,10 +362,18 @@ def test_a_checkpoint_due_where_a_failed_validation_warm_ends_the_run_lands_firs
     landed = (list(Checkpoints(str(tmp_path / "run")).committed()), local)
     assert landed == (([], [2]) if is_local else ([2], [])), landed
     if cooldown:
-        # Resuming from the landed step-2 checkpoint must run the pending step-2 cooldown branch first.
+        # Resuming from the landed step-2 checkpoint must run the pending step-2 cooldown branch first and
+        # only clear (never rewrite) its persisted marker on completion (rows 17837, 18747).
         tracker = RecordingTracker()
+        writes: list[object] = []
+
+        class RecordingCheckpoints(Checkpoints):
+            def cooling(self, pending):
+                writes.append(pending)
+                return super().cooling(pending)
+
         resumed = Trainer(Regression(), optimizer, key=jax.random.key(0),
-                          checkpoints=Checkpoints(str(tmp_path / "run"), **tiers), tracker=tracker,
+                          checkpoints=RecordingCheckpoints(str(tmp_path / "run"), **tiers), tracker=tracker,
                           advanced=LOOSE).fit(
             dataset(train=Counting, val=val_batches(3)), steps=6, log_every=1, eval_every=4,
             **persistent, **extra)
@@ -373,6 +381,7 @@ def test_a_checkpoint_due_where_a_failed_validation_warm_ends_the_run_lands_firs
         cooled = [step for step, scalars in tracker.scalars
                   if any(name.startswith("cooldown/") for name in scalars)]
         assert cooled == [2], tracker.scalars
+        assert writes == [None], writes
         assert Checkpoints(str(tmp_path / "run")).cooldown(2) is None
 
 

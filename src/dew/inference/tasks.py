@@ -1255,30 +1255,30 @@ def _memory_rule(held: dict[str, JSON]) -> dict[str, JSON] | None:
     return None if isinstance(lanes, bool) or not isinstance(lanes, int) or lanes < 1 else fields
 
 
-def _untimed_memory(held: dict[str, JSON]) -> dict[str, JSON] | None:
-    """The fields of the residual-read rule of memory lanes `held` records (`_memory_rule`) where they state
-    no `memory_timing`; None for any other mapping."""
-    fields = _memory_rule(held)
-    return None if fields is None or "memory_timing" in fields else fields
-
-
-def _memory_rules(value: JSON) -> Iterator[dict[str, JSON]]:
-    """The fields of each residual-read rule of memory lanes in `value` (a saved record's JSON), at any depth
-    (`_memory_rule`), in order, read where they lie: nothing copied."""
-    if isinstance(value, list):
-        for entry in value:
-            yield from _memory_rules(entry)
-    elif isinstance(value, dict):
-        if (fields := _memory_rule(value)) is not None:
-            yield fields
-        for entry in value.values():
-            yield from _memory_rules(entry)
-
-
-def _untimed_rules(value: JSON) -> Iterator[dict[str, JSON]]:
-    """The fields of each residual-read rule of memory lanes in `value` stating no timing
-    (`_memory_rules`)."""
-    return (fields for fields in _memory_rules(value) if "memory_timing" not in fields)
+def _memory_rule_paths(value: JSON) -> Iterator[tuple[tuple[int | str, ...], dict[str, JSON], bool]]:
+    """Yield `(path, fields, wrapped)` for every residual-read rule of memory lanes in `value`, in order,
+    without allocating intermediate containers. Wrapped class records recurse into their field values rather
+    than re-yielding `fields` as a second bare rule."""
+    stack: list[tuple[tuple[int | str, ...], JSON]] = [((), value)]
+    while stack:
+        path, node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(((*path, index), node[index]) for index in range(len(node) - 1, -1, -1))
+        elif isinstance(node, dict):
+            fields = _memory_rule(node)
+            if fields is not None and fields is not node:
+                yield path, fields, True
+                for key, entry in reversed(list(node.items())):
+                    if key == "fields":
+                        for inner_key, inner_entry in reversed(list(fields.items())):
+                            stack.append(((*path, "fields", inner_key), inner_entry))
+                    else:
+                        stack.append(((*path, key), entry))
+            else:
+                if fields is not None:
+                    yield path, fields, False
+                for key, entry in reversed(list(node.items())):
+                    stack.append(((*path, key), entry))
 
 
 def stated_memory_timing(value: JSON) -> str | None:
@@ -1286,26 +1286,9 @@ def stated_memory_timing(value: JSON) -> str | None:
     inference declaration) states, None where none states one (a record before row 17554's): what a step
     this Dew saved says of its memory's timing before its tables' names are read (`Checkpoints.memory_timing`,
     row 17554's review: a writer resumed and saved under its modern names read as a reader)."""
-    timing = next((fields["memory_timing"] for fields in _memory_rules(value) if "memory_timing" in fields),
-                  None)
+    timing = next((fields["memory_timing"] for _, fields, _ in _memory_rule_paths(value)
+                   if "memory_timing" in fields), None)
     return timing if isinstance(timing, str) else None
-
-
-def _memory_timed(value: JSON, timing: str) -> JSON:
-    """`value` (a saved record's JSON) with each residual-read rule of memory lanes stating no timing in it,
-    at any depth (`_untimed_memory`), stating `timing`: each list or mapping holding none of them the one it
-    was, only the path to one rebuilt."""
-    if isinstance(value, list):
-        walked = [_memory_timed(entry, timing) for entry in value]
-        return value if all(new is old for new, old in zip(walked, value, strict=True)) else walked
-    if not isinstance(value, dict):
-        return value
-    walked = {key: _memory_timed(entry, timing) for key, entry in value.items()}
-    held = value if all(walked[key] is entry for key, entry in value.items()) else walked
-    if (fields := _untimed_memory(value)) is None:
-        return held
-    timed: dict[str, JSON] = {**fields, "memory_timing": timing}
-    return {**held, "fields": timed} if fields is not value else timed
 
 
 def record_needs_memory_timing(value: JSON) -> bool:
@@ -1314,16 +1297,40 @@ def record_needs_memory_timing(value: JSON) -> bool:
     before row 17554's predates): one its checkpoint says the timing of (its memory's tables' names,
     `dew.nn.pass_rules.legacy_named`), which `with_record_memory_timing` states; the first one found ends the
     walk."""
-    return next(_untimed_rules(value), None) is not None
+    return any("memory_timing" not in fields for _, fields, _ in _memory_rule_paths(value))
 
 
 def with_record_memory_timing(value: JSON, timing: str) -> JSON:
     """`value`, a saved record's JSON, with each residual-read rule of memory lanes in it that states no
     `memory_timing` (`record_needs_memory_timing`) stating `timing` ('reader' or 'writer'), by its class
-    record or by its fields alone; a rule stating one, and anything else, as it is."""
+    record or by its fields alone; a rule stating one, and anything else, as it is, rebuilding only ancestors
+    of changed rules."""
     if timing not in ("reader", "writer"):
         raise ValueError(f"a memory's timing is 'reader' or 'writer', got {timing!r}")
-    return _memory_timed(value, timing)
+    targets = {path: wrapped for path, fields, wrapped in _memory_rule_paths(value)
+               if "memory_timing" not in fields}
+    if not targets:
+        return value
+    ancestors = {path[:depth] for path in targets for depth in range(len(path))}
+
+    def rebuild(node: JSON, path: tuple[int | str, ...]) -> JSON:
+        if path in ancestors:
+            if isinstance(node, list):
+                node = [rebuild(entry, child) if (child := (*path, index)) in ancestors or child in targets
+                        else entry for index, entry in enumerate(node)]
+            elif isinstance(node, dict):
+                node = {key: rebuild(entry, child) if (child := (*path, key)) in ancestors or child in targets
+                        else entry for key, entry in node.items()}
+        if (wrapped := targets.get(path)) is None:
+            return node
+        assert isinstance(node, dict)
+        if wrapped:
+            inner = node["fields"]
+            assert isinstance(inner, dict)
+            return {**node, "fields": {**inner, "memory_timing": timing}}
+        return {**node, "memory_timing": timing}
+
+    return rebuild(value, ())
 
 
 _LIGHTNING = "dew.nn.mixers.lightning:LightningAttentionMixer"
@@ -2165,11 +2172,10 @@ class TextGeneration(_NativeTextTask):
         `processor`: the previews' policy and budget become its defaults. A live objective
         (`LMObjective.build_task`) and a saved run (`from_saved`) build it alike."""
         if settings.adaptation is not None:
-            from dew.objectives.lm.adaptation import InContext, InContextDecoder
+            from dew.objectives.lm.adaptation import InContext
             from dew.registry import from_record
 
-            in_context = from_record(InContext, settings.adaptation)
-            model = InContextDecoder(model, in_context.adaptation, pad_id=in_context.pad_id)
+            model = from_record(InContext, settings.adaptation).decoder(model)
         return cls(model, variables, processor, sampling=settings.sampling,
                    max_new_tokens=settings.max_new_tokens or None, prefix=settings.prefix)
 

@@ -54,6 +54,7 @@ from dew.nn.backbones.layer_names import layer_index
 from dew.nn.inspection import unscaled, unscaling
 from dew.nn.kernels.options import Option, owned_program, program
 from dew.training.memory import compiled_if_it_fits, step_options
+from dew.training.model_flops import with_admitted
 from dew.training.transaction import Realization, discovered_probes, placed_as_rows, refuse_unread_probes
 
 if TYPE_CHECKING:
@@ -168,11 +169,14 @@ def _bank_shardings(placed, accelerator, count):
     return jax.tree.map(place, placed)
 
 
-def _after(device: tuple[DeviceStep, ...], loss, variables, batch, execution):
-    """`loss` over the batch the dataset's `device` steps make of `batch`."""
+def _after(device: tuple[DeviceStep, ...], objective, variables, batch, execution):
+    """`objective._loss` over the batch the dataset's `device` steps make of `batch`, carrying any
+    post-`DeviceStep` admission verdict (`Objective.admit_device`, row 18751)."""
     for step in device:
         batch = step(batch)
-    return loss(variables, batch, execution)
+    admitted = objective.admit_device(batch) if device else None
+    stats, aux = objective._loss(variables, batch, execution)
+    return stats, with_admitted(aux, admitted)
 
 
 def _forward(loss, primal, frozen, store, batch, execution, scale=None, *, layout):
@@ -315,7 +319,7 @@ class HostExecution:
         loss, so it holds them (`holds`)."""
         return self.objective.program(
             "host_forward",
-            functools.partial(_forward, functools.partial(_after, self.device, self.objective._loss)),
+            functools.partial(_forward, functools.partial(_after, self.device, self.objective)),
             static_argnames=("layout",), holds=self.device, step=step)
 
     def step_options(self, variables, batch) -> dict[str, Option]:
@@ -469,7 +473,7 @@ class HostExecution:
         primal, frozen, rest, placed, here, layout = self.inputs(variables, batch, step, moved=_Abstract())
         moving = tuple(tuple(entry.key for entry in path) for path, _ in
                        jax.tree_util.tree_leaves_with_path(variables["params"]))
-        loss = functools.partial(_after, self.device, self.objective._loss)
+        loss = functools.partial(_after, self.device, self.objective)
 
         # A watching step's pullback hands its probes' cotangents beside the moving leaves', as a sampled
         # step's realization does (`_realized`'s `probed`): one program holding both, its outputs counted.

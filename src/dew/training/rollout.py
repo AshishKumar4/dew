@@ -136,7 +136,8 @@ def _rollout_metrics(rollout: Rollout) -> Mapping[str, float]:
 def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batch: Batch, mesh: Mesh,
                                 marked: Callable[[Batch], Batch], interval: Interval, run: FitRun, *,
                                 objective: Objective[LossT, EffectsT] | None = None,
-                                examples: int | None = None, closes: bool = False
+                                examples: int | None = None, closes: bool = False,
+                                device_steps: bool = False
                                 ) -> tuple[Batch, _position.Place]:
     """`batch` sampled through `rollout` from `state`, as the run holds it, which its policy reads off
     the mesh (`decoder_stack.off_stages`), its host preparation `marked` and placed on `mesh`
@@ -154,6 +155,7 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
     keeping the rollout's draws off the step's stream; both are checkpointed, so a
     resumed run samples forward.
     """
+    from dew._coordination import agreed
     from dew.distributed.batches import shard_batch
 
     if rollout is None:
@@ -171,6 +173,15 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
         with programs_admitted(mesh, held):
             made = carried(rollout(policy, _unread(batch), key, **further, objective=objective), batch,
                            consumed)
+        # The batch the step trains on, as its objective admits it, a share's refusal every process's
+        # (`Objective.admit`; row 17793). With phase device steps, keep token bounds here and enforce
+        # post-transform admission at `check_inputs` + `admit_device` (row 18751).
+        if device_steps:
+            inputs = objective.inputs
+            if inputs is not None:
+                agreed("rollout admission", lambda: inputs.bounded(made))
+        else:
+            agreed("rollout admission", lambda: objective.admit(made))
         prepared = marked(made)
         # The count the rollout's batch consumes is what it read, as `ConsumedCount`s count it.
         batch = shard_batch(mesh, prepared if CONSUMED_COUNT not in made else {

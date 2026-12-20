@@ -53,7 +53,7 @@ import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 import optax
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew.algebra.terms import parameter_key, parameters_key
 from dew.mesh import STAGE_AXIS, LayoutRefused
@@ -61,7 +61,7 @@ from dew.nn import programs
 from dew.nn.kernels.options import owned_program, program
 from dew.nn.kernels.templates.layout import entrywise
 from dew.nn.programs import branches, cumulative, reduction, scan_body, scan_counts
-from dew.nn.sharding import held_by_stage
+from dew.nn.sharding import held_by_stage, spec_partitions, with_partitions
 
 if TYPE_CHECKING:
     from dew.checkpoints import Checkpoints
@@ -127,7 +127,21 @@ def _stacked_rows(rows: Sequence[jax.Array], shape: tuple[int, ...]) -> jax.Arra
 
 
 def _sharded(sharding: NamedSharding, mesh: Mesh, spec: Sequence) -> NamedSharding:
-    return NamedSharding(mesh, P(*spec), memory_kind=sharding.memory_kind)
+    base = with_partitions(sharding.spec, tuple(spec))
+    axes = frozenset(mesh.axis_names)
+    reduced = base.reduced & axes
+    unreduced = base.unreduced & axes
+    updated = (
+        base
+        if reduced == base.reduced and unreduced == base.unreduced
+        else PartitionSpec(
+            *base.partitions,
+            reduced=reduced,
+            unreduced=unreduced,
+            **({"unreduced_kind": base.unreduced_kind} if unreduced else {}),
+        )
+    )
+    return NamedSharding(mesh, updated, memory_kind=sharding.memory_kind)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -283,7 +297,7 @@ class StageLocal:
 
     def _stacked_sharding(self, row: NamedSharding, stacked: int) -> NamedSharding:
         stage = STAGE_AXIS if STAGE_AXIS in self.mesh.axis_names else None
-        return _sharded(row, self.mesh, (stage, *[None] * (stacked - 1), *row.spec))
+        return _sharded(row, self.mesh, (stage, *[None] * (stacked - 1), *spec_partitions(row.spec)))
 
     def rows_placement(self, placement):
         """`placement`'s stored layers' own: each row the spec its stacked leaf gives it past the stack,
@@ -293,7 +307,7 @@ class StageLocal:
     def _row_shardings(self, path, sharding: NamedSharding, shape: tuple[int, ...]) -> list[NamedSharding]:
         """A stacked leaf's rows' shardings (`RowCut`): each the spec its `sharding` gives it past the
         `shape` of its stack, on every stage."""
-        return [_sharded(sharding, self.mesh, sharding.spec[len(shape):])] * math.prod(shape)
+        return [_sharded(sharding, self.mesh, spec_partitions(sharding.spec)[len(shape):])] * math.prod(shape)
 
     @contextlib.contextmanager
     def held(self, *within: contextlib.AbstractContextManager) -> Iterator[None]:
@@ -407,7 +421,8 @@ class StageLocal:
         def cut(path, leaf: jax.ShapeDtypeStruct, shape: tuple[int, ...]) -> list[jax.ShapeDtypeStruct]:
             count = math.prod(shape) // self.stages
             return [jax.ShapeDtypeStruct(leaf.shape[len(shape):], leaf.dtype, sharding=_sharded(
-                leaf.sharding, stage_mesh(self.mesh, row // count), leaf.sharding.spec[len(shape):]))
+                leaf.sharding, stage_mesh(self.mesh, row // count),
+                spec_partitions(leaf.sharding.spec)[len(shape):]))
                 for row in range(math.prod(shape))]
         return self.layered(shapes, cut)
 
@@ -431,10 +446,11 @@ class StageLocal:
                 held = set(devices.devices.flat)
                 # A process outside the stage holds none of its piece, whose dtype it states (row 10780).
                 piece = jax.make_array_from_single_device_arrays(
-                    (1, *leaf.shape[1:]), _sharded(sharding, devices, (None, *sharding.spec[1:])),
+                    (1, *leaf.shape[1:]),
+                    _sharded(sharding, devices, (None, *spec_partitions(sharding.spec)[1:])),
                     [shard.data for shard in leaf.addressable_shards if shard.device in held],
                     dtype=leaf.dtype)
-                row = _sharded(sharding, devices, sharding.spec[len(shape):])
+                row = _sharded(sharding, devices, spec_partitions(sharding.spec)[len(shape):])
                 # Each row a checkpoint holds on its own stage's devices, on part of a pool (`apart`).
                 rows.extend(program(_cut_piece, static_argnames="stacked", out_shardings=(row,) * count)(
                     piece, stacked=len(shape)))
@@ -552,7 +568,7 @@ def _stacked_piece(rows: list[jax.Array], *, within: tuple[int, ...]) -> jax.Arr
 def _piece_sharding(row: NamedSharding, mesh, stacked: int) -> NamedSharding:
     """A stage's piece of a leaf stacked over `stacked` leading dimensions, on `mesh`, its rows' placement
     after them."""
-    return _sharded(row, mesh, (None, *[None] * (stacked - 1), *row.spec))
+    return _sharded(row, mesh, (None, *[None] * (stacked - 1), *spec_partitions(row.spec)))
 
 
 def _restack(piece_sharding: NamedSharding):

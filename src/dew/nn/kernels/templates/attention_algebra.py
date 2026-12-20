@@ -68,6 +68,13 @@ def folds(scale: float, prescale: float, *, natural: bool, score_mod) -> bool:
     return score_mod is None and factor < 1.0
 
 
+def reduces_exponent_for(*, base2: bool, natural: bool, accurate: bool, approximate: bool) -> bool:
+    """Whether an attention forward walk's exponentials reduce their exponent (`natural_exp`): unfolded,
+    and accurate natural (`compensated`) or fast approximate in non-natural units. Shared by
+    `Forward.reduces_exponent` (emission) and `ForwardRegisters` (pricing, row 17825)."""
+    return not base2 and ((natural and accurate) or (approximate and not natural))
+
+
 @dataclasses.dataclass(frozen=True)
 class Forward:
     """Static trace-time specialization for an attention forward walk."""
@@ -168,8 +175,9 @@ class Forward:
         """Whether its walk's exponentials reduce their exponent (`natural_exp`): unfolded, and `compensated`
         or of approximate math in natural units; else `exp2` (folded) or the native exponential (`power`,
         `raised`). The one reading its emission and its register proposal take
-        (`attention_mosaic_registers.ForwardRegisters.reduced`)."""
-        return not self.base2 and (self.compensated or (self.approximate and not self.natural))
+        (`attention_mosaic_registers.ForwardRegisters._at`)."""
+        return reduces_exponent_for(base2=self.base2, natural=self.natural,
+                                    accurate=self.accurate, approximate=self.approximate)
 
     def power(self, x: jax.Array) -> jax.Array:
         """Step exponential in `spec`'s units (`exp2`/`fold_exp` folded, `natural_exp` where it

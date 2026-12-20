@@ -25,7 +25,7 @@ import optax
 import pytest
 from flax import linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
-from reference_error import as_given, assert_as_exact, equations, widened
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound, equations, widened
 
 from dew.batch import TEXT_KEY
 from dew.data.dataset import Loader, replayed
@@ -677,65 +677,18 @@ def test_a_distillations_record_holds_its_students_and_teachers_settings():
     assert not training_differs(record, distilled(Role.ASSISTANT).training_record())
 
 
-def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
-    """Under a run's low-precision recipe (FP8's blockwise projections), a distillation's student's
-    projections take the recipe and its frozen teacher's none, its targets at its own precision: the
-    distillation's step takes the recipe's products the student's own step takes, no more (row 17561: the
-    teacher's projections were quantized too, and the KL's targets moved). A resume of a step whose record
-    names no teacher's recipe, a Dew's before it named one, computes the teacher in the recipe its numerics
-    state, as that step's did, and records it so, which the saved record reads as (`resumed`, row 17612: such
-    a run, resumed as it was configured, was refused as another computation); one naming none, in none."""
-    from dew.nn.kernels import generation
-    from dew.nn.numerics import FP8
-
-    def model():
-        return CausalTransformer(vocab_size=256, emb_features=128, num_layers=1, num_heads=2,
-                                 mlp_features=256, max_seq_len=16, dtype=jnp.bfloat16)
-
-    objective = DistillationObjective(LMObjective(model(), 8, ema_decay=None),
-                                      LMObjective(model(), 8, ema_decay=None))
-    params = jax.eval_shape(lambda: nn.unbox(objective.init(jax.random.key(0))))
-    batch = {TEXT_KEY: jnp.ones((2, 9), jnp.int32)}
-
-    def taken(loss, variables):
-        with (generation.run_precision(FP8), generation.chosen(qkv="apart", gate_up="apart"),
-              generation.routes() as found):
-            jax.eval_shape(lambda variables: loss(variables, batch, step_at()), variables)
-        return [route for route in found if route.choice == "blockwise_fp8" and route.kernel != "unquantized"]
-
-    own = taken(objective.student.loss, objective.student_variables(params))
-    assert own and len(taken(objective.loss, params)) == len(own), own
-    from dew.nn.numerics import Numerics
-    from dew.training.phase_passes import numerics_record
-    from dew.training.startup import training_differs
-
-    now = objective.training_record()
-    legacy = {name: value for name, value in now.items() if name != "teacher_recipe"}
-    assert now["teacher_recipe"] is None
-    # Each saved record, the numerics it was saved under, and whether its teacher computed in their recipe.
-    for written, policy, in_recipe in ((legacy, FP8, True), (legacy, Numerics("bf16-mixed"), False),
-                                       (now, FP8, False)):
-        with generation.run_precision(policy):
-            saved = {**written, **numerics_record()}
-            resumed = objective.resumed(saved)
-            assert training_differs(saved, resumed.training_record()) == [], policy
-        assert len(taken(resumed.loss, params)) == (2 if in_recipe else 1) * len(own), policy
-    # The objective a resume continues by is its own copy: the one it was taken of computes as it did.
-    assert len(taken(objective.loss, params)) == len(own)
-
-
 @pytest.mark.parametrize("named", [False, True], ids=["before its record named it", "since"])
 def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_step_did(tmp_path, monkeypatch,
                                                                                       named):
-    """A distillation trained under a low-precision recipe (FP8) and resumed as it was configured: a step a
-    Dew saved before its record named its teacher's recipe, whose teacher computed in the run's, resumes
-    (`dew.training.restoring.admit_checkpoint`, `DistillationObjective.resumed`), its teacher computing in
-    that recipe and its later steps recording it so; one saved since, its teacher in none, resumes in none.
-    The same objective handed to a new run afterwards trains its teacher in none, the resume's computation
-    bound to its own fit (row 17612: the first was refused as another computation; its review: the resume
-    changed the objective it was handed for every run after)."""
-    from dew.nn.numerics import FP8
-    from dew.training.phase_passes import PhasePasses
+    """A distillation trained under a low-precision recipe (FP8) and resumed as it was configured: a fresh
+    objective computes its frozen teacher outside the FP8 recipe, matching an independently BF16-evaluated
+    teacher's loss and student parameter updates; a legacy checkpoint saved before `teacher_recipe` was
+    recorded resumes with the teacher in the saved recipe (and in none under BF16), and a fresh run on the
+    same objective still runs its teacher outside the recipe (rows 17561, 17612, 17956)."""
+    from dew.nn.kernels import generation
+    from dew.nn.numerics import FP8, Numerics
+    from dew.training.phase_passes import PhasePasses, numerics_record
+    from dew.training.startup import training_differs
 
     written = PhasePasses.training_record
 
@@ -746,7 +699,18 @@ def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_ste
     model = CausalTransformer(vocab_size=256, emb_features=128, num_layers=1, num_heads=2, mlp_features=256,
                               max_seq_len=16, dtype=jnp.bfloat16)
     objective = DistillationObjective(LMObjective(model, 8, ema_decay=None),
-                                      LMObjective(model.clone(), 8, ema_decay=None))
+                                      LMObjective(model.clone(), 8, ema_decay=None), alpha=1.0)
+    now = objective.training_record()
+    assert now["teacher_recipe"] is None
+    legacy_record = {name: value for name, value in now.items() if name != "teacher_recipe"}
+    for saved_fields, policy, expected_none in ((legacy_record, FP8, False),
+                                                (legacy_record, Numerics("bf16-mixed"), True),
+                                                (now, FP8, True)):
+        with generation.run_precision(policy):
+            saved = {**saved_fields, **numerics_record()}
+            restored = objective.resumed(saved)
+            assert training_differs(saved, restored.training_record()) == [], policy
+            assert (restored.training_record()["teacher_recipe"] is None) is expected_none, policy
 
     def trainer(directory: str) -> Trainer:
         advanced = TrainerAdvanced(numerics=FP8)
@@ -791,15 +755,45 @@ def test_a_distillation_resumed_under_its_recipe_computes_its_teacher_as_its_ste
 
     step_resumed = placing.compile(states[0], tokens)
     resumed_fp8 = fp8_ops(placing.executable)
-    placing.compile(states[1], tokens)
+    step_fresh = placing.compile(states[1], tokens)
     fresh_fp8 = fp8_ops(placing.executable)
-    next_resumed = step_resumed(states[0], tokens)[0]
+    # Snapshot initial states before donated step calls mutate buffers in place.
+    ref_state0 = jax.tree.map(lambda x: jnp.array(x, copy=True) if isinstance(x, jax.Array) else x, states[0])
+    initial_fresh_params = jax.tree.map(np.asarray, states[1].variables["params"])
+    with generation.run_precision(Numerics("bf16-mixed")):
+        bf16_teacher_logits = objective.teacher.model.apply(
+            states[1].variables["teacher"], tokens[TEXT_KEY][:, :-1], train=False)
+    with generation.run_precision(FP8):
+        fp8_teacher_logits = objective.teacher.model.apply(
+            states[1].variables["teacher"], tokens[TEXT_KEY][:, :-1], train=False)
+        fresh_student_logits = objective.student.model.apply(
+            objective.student_variables(states[1].variables), tokens[TEXT_KEY][:, :-1], train=True)
+    # Compare teacher-dependent loss and student parameter updates against an explicit reference teacher
+    # run under BF16 (matching fresh/named) vs FP8 (matching legacy unnamed resume).
+    with generation.run_precision(FP8):
+        ref_obj = objective if named else objective.resumed({**legacy_record, **numerics_record()})
+    _, ref_loss_resumed, *_ = Trainer(
+        ref_obj, optax.sgd(0.1), key=jax.random.key(0), advanced=TrainerAdvanced(numerics=FP8)
+    ).compile(ref_state0, tokens)(ref_state0, tokens)
+    next_resumed, resumed_loss, *_ = step_resumed(states[0], tokens)
+    next_fresh, fresh_loss, *_ = step_fresh(states[1], tokens)
+    np.testing.assert_array_equal(np.asarray(resumed_loss), np.asarray(ref_loss_resumed))
+    t_f32 = jnp.asarray(bf16_teacher_logits, jnp.float32)
+    s_f32 = jnp.asarray(fresh_student_logits, jnp.float32)
+    expected_kl = jnp.mean(jnp.sum(
+        jax.nn.softmax(t_f32) * (jax.nn.log_softmax(t_f32) - jax.nn.log_softmax(s_f32)), axis=-1))
+    assert_fp32_reduction_bound(
+        float(fresh_loss), float(expected_kl), max(abs(float(expected_kl)), 1.0), t_f32.size)
+    assert not np.array_equal(np.asarray(bf16_teacher_logits), np.asarray(fp8_teacher_logits))
+    assert any(not np.array_equal(a, np.asarray(b)) for a, b in zip(
+        jax.tree.leaves(initial_fresh_params),
+        jax.tree.leaves(next_fresh.variables["params"]), strict=True))
     placing.compile(next_resumed, tokens)
     stepped_fp8 = fp8_ops(placing.executable)
     assert fresh_fp8 > 0 and stepped_fp8 == resumed_fp8, (resumed_fp8, fresh_fp8, stepped_fp8)
     assert (resumed_fp8 == fresh_fp8) if named else (resumed_fp8 > fresh_fp8), (
         named, resumed_fp8, fresh_fp8)
-    _check_handoff_and_ahead(tmp_path, objective, FP8, next_resumed, states[1], tokens, fp8_ops,
+    _check_handoff_and_ahead(tmp_path, objective, FP8, next_resumed, next_fresh, tokens, fp8_ops,
                              resumed_fp8, fresh_fp8, unnamed, named=named)
 
 
@@ -995,6 +989,28 @@ class _ShadowedNumericsDistillation(DistillationObjective):
         self.numerics = numerics
 
 
+class _StudentOwnNumerics(_ResumedStudent):
+    """Module-level student objective subclass saving its own `numerics` field under `student`."""
+
+    def __init__(self, model, token_count, *, numerics: str = "fresh-student", **kw):
+        super().__init__(model, token_count, **kw)
+        self.numerics = numerics
+
+    def resumed(self, training):
+        import copy
+
+        if not isinstance(training, dict) or training.get("numerics") != "student-saved":
+            return self
+        variant = copy.copy(self)
+        variant.numerics = "student-saved"
+        variant._student_scale = 2.0
+        return variant
+
+    def resumed_training(self, training):
+        assert isinstance(training, dict) and training.get("numerics") == "student-saved", training
+        return {"numerics": training["numerics"]}
+
+
 def _check_resumed_student_handoff(tmp_path, tiny: CausalTransformer, batch: dict) -> None:
     """A student whose own `resumed` hook changes its loss, enables `passes_progress`, and updates `ema`
     has every wrapper capability rebound by plain `DistillationObjective` on producing and receiving
@@ -1067,6 +1083,30 @@ def _check_resumed_student_handoff(tmp_path, tiny: CausalTransformer, batch: dic
     finally:
         _PROGRESS_ACTIVE[0] = False
     assert shadowed_loss == 4.0 * fresh_w_loss, (fresh_w_loss, shadowed_loss)
+
+    # A student subclass saving its own `numerics` field under `student` must keep that saved value even when
+    # the trainer writes a top-level `numerics` dict and the wrapper also defines `numerics`.
+    colliding = _ShadowedNumericsDistillation(
+        _StudentOwnNumerics(tiny.clone(), 8, numerics="student-saved", ema_decay=None),
+        LMObjective(tiny.clone(), 8, ema_decay=None), alpha=0.0)
+    colliding_dir = tmp_path / "colliding_student"
+    Trainer(colliding, optax.sgd(0.0), key=jax.random.key(0),
+            checkpoints=Checkpoints(str(colliding_dir))).fit(fixed(batch), steps=1, checkpoint_every=1,
+                                                             log_every=100)
+    resumed_colliding = _ShadowedNumericsDistillation(
+        _StudentOwnNumerics(tiny.clone(), 8, numerics="fresh-student", ema_decay=None),
+        LMObjective(tiny.clone(), 8, ema_decay=None), alpha=0.0)
+    col_prod = Trainer(resumed_colliding, optax.sgd(0.0), key=jax.random.key(0),
+                       checkpoints=Checkpoints(str(colliding_dir)))
+    col_state, _, _ = col_prod.place()
+    col_state_cold, _, _ = col_prod.place()
+    col_fresh_state, _, _ = Trainer(resumed_colliding, optax.sgd(0.0), key=jax.random.key(0)).place()
+    col_cold = Trainer(resumed_colliding, optax.sgd(0.0), key=jax.random.key(0))
+    col_fresh_loss = float(col_cold.compile(col_fresh_state, batch)(col_fresh_state, batch)[1])
+    col_prod_loss = float(col_prod.compile(col_state, batch)(col_state, batch)[1])
+    col_cold_loss = float(col_cold.compile(col_state_cold, batch)(col_state_cold, batch)[1])
+    assert col_prod_loss == 2.0 * col_fresh_loss and col_cold_loss == 2.0 * col_fresh_loss, (
+        col_fresh_loss, col_prod_loss, col_cold_loss)
 
 
 def _check_looped_resumed_ahead(tmp_path, numerics, tokens, one_row, unnamed) -> None:

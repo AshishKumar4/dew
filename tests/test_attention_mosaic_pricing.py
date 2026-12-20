@@ -41,6 +41,49 @@ def test_a_fast_natural_forwards_register_proposal_prices_its_native_exponential
             counts[accurate] = op.registers(ba, tiles, target=target)
     assert counts[False] < counts[True], counts
 
+    # Row 17825: hooked unfolded fast forwards finalize `approximate` per tile from the exact in-kernel
+    # score/output programs `_launched` emits: a polynomial score hook enables `natural_exp` reduction tiles
+    # (`reduced=True`, higher registers), a transcendental score or in-kernel output hook disables
+    # `approx_math` (`reduced=False`, native `jnp.exp`), a tile-shape-dependent score hook traces at the
+    # candidate tile `(block_q, block_k)` rather than `(32, 32)`, and a non-pointwise transcendental output
+    # hook deferred outside a column-split kernel leaves that hook-free kernel at `reduced=True`.
+    from dew.nn.kernels.templates.attention import Hooks
+    from dew.nn.kernels.templates.hooks import Hook
+
+    poly_hooks = Hooks(score=Hook(lambda s, q_pos, k_pos: s + (k_pos - q_pos).astype(s.dtype) * 0.01, ()))
+    trans_hooks = Hooks(score=Hook(lambda s, q_pos, k_pos: jnp.tanh(s), ()))
+    tile_dep_hooks = Hooks(score=Hook(lambda s, q_pos, k_pos: jnp.tanh(s) if s.shape[0] >= 64 else s, ()))
+    poly_out_hooks = Hooks(score=poly_hooks.score, output=Hook(lambda out: out * 2.0, ()))
+    trans_out_hooks = Hooks(score=poly_hooks.score, output=Hook(lambda out: jnp.tanh(out), ()))
+    deferred_out_hooks = Hooks(
+        score=poly_hooks.score,
+        output=Hook(lambda out: jnp.tanh(out - jnp.mean(out, axis=-1, keepdims=True)), ()))
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+
+        def price(hooks, *, columns=None, out_dtype=None):
+            op, ba = attention_mosaic.bind_forward(
+                q, k, k, spans, hooks, scale=None, natural=False, out_dtype=out_dtype,
+                residuals=template.Kept.NONE, in_key=False, accurate=False)
+            regs = op.registers(ba, tiles, columns=columns, target=target)
+            assert regs is not None
+            return regs
+
+        regs_poly = price(poly_hooks)
+        regs_trans = price(trans_hooks)
+        regs_tile_dep = price(tile_dep_hooks)
+        assert regs_poly > regs_trans and regs_tile_dep == regs_trans, (regs_poly, regs_trans, regs_tile_dep)
+
+        regs_poly_out = price(poly_out_hooks)
+        regs_trans_out = price(trans_out_hooks)
+        assert regs_poly_out > regs_trans_out, (regs_poly_out, regs_trans_out)
+
+        regs_poly_split = price(poly_hooks, columns=64, out_dtype=jnp.float32)
+        regs_trans_split = price(trans_hooks, columns=64, out_dtype=jnp.float32)
+        regs_deferred_split = price(deferred_out_hooks, columns=64)
+        assert regs_deferred_split == regs_poly_split > regs_trans_split, (
+            regs_deferred_split, regs_poly_split, regs_trans_split)
+
 
 @INTERPRETS
 @pytest.mark.parametrize("kept", list(template.Kept))
@@ -180,7 +223,7 @@ def _check_backward_categories_and_work():
 
     from dew.nn.kernels.templates import across, resources
     from dew.nn.kernels.templates.attention_mosaic_derivation import backward_price_work
-    from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations
+    from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _statistics_layout
     from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL
     from dew.nn.kernels.templates.attention_mosaic_program import BackwardTiles, bundle_of, launch_scope
 
@@ -214,7 +257,8 @@ def _check_backward_categories_and_work():
                             dkv_blocks=(128, 256), dkv_consumers=2, dkv_stages=1)
         fam = bundle_of(cfg.dkv, q64.dtype, target=sm90)
         walk_only = resources.shared_bytes(fam, launch_scope(
-            fam, _dkv_allocations(fam, cfg.dkv, 64, 64, q64.dtype, stages=1), 0, reduces=True))
+            fam, _dkv_allocations(fam, cfg.dkv, 64, 64, q64.dtype, stages=1,
+                                  stats=_statistics_layout(fam, folded=False)), 0, reduces=True))
         sum_only = resources.shared_bytes(fam, resources.Scope(
             program=(fam.staged_memory((256, 64), jnp.float32), across.summing((256, 64), 2)), reduces=True))
         planned = op.staged_bytes(ba, cfg, sm90)

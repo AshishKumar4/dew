@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Mapping
+from typing import ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -21,7 +22,7 @@ from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.gated_mlp import named_gated_product
-from dew.nn.kernels.formats import NvFp4
+from dew.nn.kernels.formats import MxFp8, NvFp4
 from dew.nn.moe import (
     Projected,
     Routes,
@@ -64,8 +65,9 @@ class GptOssProjection:
     precision: PrecisionLike
     dtype: Dtype
     delayed: tuple[bool, bool]
+    accepts_mxfp8: ClassVar[bool] = True
 
-    def __call__(self, tokens: jax.Array, sizes: jax.Array, _expert_ids: jax.Array,
+    def __call__(self, tokens: jax.Array | MxFp8, sizes: jax.Array, _expert_ids: jax.Array,
                  parameters: tuple) -> Projected:
         # Each bias is added to its expert's rows' sums before their one rounding (`expert_projection`);
         # a slot of no expert, past the routed rows, comes back zero from the dispatch. Each bank holding a

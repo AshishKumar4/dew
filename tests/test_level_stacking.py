@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from model_support import attending, stacked as stack_scanned
-from reference_error import assert_as_exact, with_gradients
+from reference_error import assert_as_exact, widened, with_gradients
 
 from dew.layout import Coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
@@ -201,3 +201,56 @@ def test_a_stacked_row_refuses_several_packed_documents():
     with pytest.raises(ValueError):
         stacked_scores(STACKED, variables, inputs, targets, jnp.ones(targets.shape),
                        {"segment_ids": documents}, adaptation, predict=False, logits=False)
+
+
+@attending("xla")
+def test_probability_weighted_stacked_adaptation_matches_explicit_weighted_update():
+    """A probability-weighted language-model objective with stacked `ChunkAdaptation(layers=...)` applies
+    the detached probability weight inside each stacked block's inner chunk update."""
+    from test_chunk_adaptation import assert_probability_weighted_matches_explicit
+
+    from dew.nn.continuum import with_feedforward_levels
+    from dew.objectives.lm import LMObjective
+    from dew.objectives.lm.chunked import ProbabilityWeights, logits_cross_entropy
+
+    window, seq_len, rate = 3, 6, 0.5
+    weighing = ProbabilityWeights(floor=0.1)
+    adaptation = ChunkAdaptation(window=window, rate=rate, layers=(0,))
+    with jax.enable_x64(new_val=True):
+        objective = LMObjective(TRUTH, seq_len, adaptation=adaptation, token_weights=weighing,
+                                ema_decay=None)
+        unweighted = LMObjective(TRUTH, seq_len, adaptation=adaptation, ema_decay=None)
+        raw_vars, full_tokens = draw(2, scale=0.35)
+        variables = widened(raw_vars)
+        tokens = jnp.asarray(full_tokens[:2, :seq_len + 1])
+
+        def explicit_second_window(params):
+            view = TRUTH.stored_view(params)
+            starts = feedforward_levels(view, params, (0,))
+            targets = tokens[:, 1:]
+
+            def row_chunk(level, cache, tok):
+                held = {**with_feedforward_levels(view, params, level), "cache": cache}
+                (_, logits), mutated = TRUTH.apply(
+                    held, tok[None], decode=True, train=False, mutable=["cache"], method="states_and_logits")
+                return logits[0], mutated["cache"]
+
+            def chunk0_loss(batched_levels, caches):
+                logits0, caches0 = jax.vmap(row_chunk)(batched_levels, caches, tokens[:, :window])
+                ce, _, _ = logits_cross_entropy(logits0, targets[:, :window], predict=False)
+                return jnp.sum(weighing.held(ce) * ce), (logits0, caches0)
+
+            cache0 = TRUTH.apply(params, 1, method="init_cache", mutable=["cache"])[1]["cache"]
+            caches = jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (2, *leaf.shape)), cache0)
+            batched = jax.tree.map(lambda leaf: jnp.broadcast_to(leaf, (2, *leaf.shape)), starts)
+            (_, (logits0, caches0)), grad0 = jax.value_and_grad(chunk0_loss, has_aux=True)(batched, caches)
+            stepped = jax.tree.map(lambda p, g: p - rate * g, batched, grad0)
+            logits1, _ = jax.vmap(row_chunk)(stepped, caches0, tokens[:, window:seq_len])
+            all_logits = jnp.concatenate([logits0, logits1], axis=1)
+            ce, _, _ = logits_cross_entropy(all_logits, targets, predict=False)
+            return jnp.sum(weighing.held(ce) * ce) / ce.size, logits1
+
+        assert_probability_weighted_matches_explicit(
+            objective, unweighted, variables, tokens, window, explicit_second_window,
+            "probability-weighted stacked adaptation",
+        )

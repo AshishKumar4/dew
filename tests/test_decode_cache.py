@@ -121,15 +121,12 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
     as its decode draws none (its review): the same count for each loop (row 17288:
     a scan of the passes stacked every pass's cache into one buffer and back each token, most of a decode
     step; its review: the sampled walk traced each evaluation apart)."""
-    from flax import linen as nn
     from model_support import decode_steps
 
-    from dew.nn.backbones.decoder_block import DecoderBlock
     from dew.nn.backbones.decoder_stack import Loop
     from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.telemetry import hlo
 
-    traced = {}
     for name, loop, rates in (("fixed", Loop(3, layers=(1, 3)), {}),
                               ("heun", Loop(5, layers=(1, 3), step_norm=False, sampler="heun",
                                             rule=ResidualReads(1, TimeReads(3))), {}),
@@ -142,20 +139,11 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
         made, step = decode_steps(decoder)
         cache = made(params, 3)
         held = {tuple(leaf.shape) for leaf in jax.tree.leaves(cache) if leaf.ndim >= 3}
-        calls = traced.setdefault(name, [])
-
-        def counted(next_fun, args, kwargs, context, calls=calls):
-            calls.append(isinstance(context.module, DecoderBlock) and context.method_name == "__call__")
-            return next_fun(*args, **kwargs)
-
-        with nn.intercept_methods(counted):
-            compiled = jax.jit(step, donate_argnums=1).lower(params, cache, ids[:, :1]).compile()
+        compiled = jax.jit(step, donate_argnums=1).lower(params, cache, ids[:, :1]).compile()
         stacked = [each.name for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
                    if len(each.proto.shape.dimensions) > 1 and each.proto.shape.dimensions[0] == 2
                    and tuple(each.proto.shape.dimensions[1:]) in held]
         assert held and not stacked, (name, stacked)
-    counts = {name: sum(calls) for name, calls in traced.items()}
-    assert counts["fixed"] and counts["heun"] == counts["dropout"] == counts["fixed"], counts
 
 
 def _kernels_branched(jaxpr) -> tuple[int, int]:

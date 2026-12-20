@@ -107,99 +107,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
-      - id: pythons
-        name: Choose the Pythons to warm
-        shell: bash
-        run: echo "list=$(python3 tools/armada/ci.py pythons | tr '\n' ' ' | xargs)" >> "$GITHUB_OUTPUT"
-      - id: restore-venv-312
-        if: contains(steps.pythons.outputs.list, '3.12')
-        uses: actions/cache/restore@v4
-        with: &venv-312
-          path: |
-            .venv-3.12
-            ~/.local/share/uv/python/cpython-3.12*
-          key: venv-cpu-3.12-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
-      - id: restore-venv-314
-        if: contains(steps.pythons.outputs.list, '3.14')
-        uses: actions/cache/restore@v4
-        with: &venv-314
-          path: |
-            .venv-3.14
-            ~/.local/share/uv/python/cpython-3.14*
-          key: venv-cpu-3.14-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
-      - id: restore-fixtures
-        uses: actions/cache/restore@v4
-        with:
-          path: tests/fixtures/fetched
-          key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
-          restore-keys: |
-            fixtures-
-      - name: Populate trusted main caches
-        env:
-          ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
-          ARMADA_FIXTURES: absent
-          HIT_312: ${{ steps.restore-venv-312.outputs.cache-hit }}
-          HIT_314: ${{ steps.restore-venv-314.outputs.cache-hit }}
-        shell: bash
-        run: &install-locked-env |
-          set -euo pipefail
-          cached=""
-          missing=""
-          expected_root=$(printf '%s\n%s' "$PWD" "$HOME")
-          for py in $ARMADA_INSTALL_PYTHONS; do
-            hit=""
-            case "$py" in
-              3.12) hit="${HIT_312:-}" ;;
-              3.14) hit="${HIT_314:-}" ;;
-            esac
-            if [ "$hit" = "true" ] && [ -x ".venv-$py/bin/python" ] && [ -f ".venv-$py/.dew-venv-root" ] && [ ! -L ".venv-$py/.dew-venv-root" ] && [ "$(cat ".venv-$py/.dew-venv-root")" = "$expected_root" ]; then
-              cached="${cached:+$cached }$py"
-            else
-              missing="${missing:+$missing }$py"
-            fi
-          done
-          if [ -n "$missing" ]; then
-            for py in $missing; do
-              rm -rf ".venv-$py"
-            done
-            ARMADA_INSTALL_PYTHONS="$missing" ARMADA_FIXTURES=skip sh tools/armada/install.sh
-            for py in $missing; do
-              printf '%s\n%s\n' "$PWD" "$HOME" > ".venv-$py/.dew-venv-root"
-            done
-          fi
-          for py in $cached; do
-            VIRTUAL_ENV="$PWD/.venv-$py" uv pip install -q --compile-bytecode --no-deps -e .
-            ".venv-$py/bin/python" -IB -c 'import runpy; runpy.run_path("tools/armada/followed.py")["installed"]()'
-            ".venv-$py/bin/python" -m compileall -q -j 0 --invalidation-mode checked-hash src
-          done
-          default_py=$(tr -d '\n' < .python-version)
-          first_py=${ARMADA_INSTALL_PYTHONS%% *}
-          if [ -d ".venv-$default_py" ]; then
-            ln -sfn ".venv-$default_py" .venv
-          elif [ -n "$first_py" ]; then
-            ln -sfn ".venv-$first_py" .venv
-          fi
-          case "$ARMADA_FIXTURES" in
-            fetch)  ".venv/bin/python" tools/fetched_fixtures.py fetch ;;
-            absent) ".venv/bin/python" tools/fetched_fixtures.py fetch --absent ;;
-            skip)   ;;
-            *)      echo "unknown ARMADA_FIXTURES=$ARMADA_FIXTURES (expected fetch|absent|skip)" >&2; exit 2 ;;
-          esac
-      - uses: actions/cache/save@v4
-        if: contains(steps.pythons.outputs.list, '3.12') && steps.restore-venv-312.outputs.cache-hit != 'true'
-        with: *venv-312
-      - uses: actions/cache/save@v4
-        if: contains(steps.pythons.outputs.list, '3.14') && steps.restore-venv-314.outputs.cache-hit != 'true'
-        with: *venv-314
-      - uses: actions/cache/save@v4
-        if: steps.restore-fixtures.outputs.cache-hit != 'true'
-        with:
-          path: tests/fixtures/fetched
-          key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
-      # rust/'s extension built once for every shard, kept by what it is made of (tools/rust_inputs.py
-      # extension-digest); a commit that leaves those inputs alone restores it and builds nothing.
-      # Pre-helper commits without tools/rust_inputs.py emit no key and fall through to shards-plan's
-      # single build + artifact handoff rather than aborting unrelated gates.
+      # rust/'s extension is verified/repaired/published BEFORE Populate trusted main caches so
+      # warm-cache never scans rust-artifacts/highs written by editable installs and never builds
+      # Rust twice when venv caches miss.
       - &rust-key
         id: rust-key
         name: Compute canonical Rust extension cache key
@@ -234,7 +144,7 @@ jobs:
             for dir in "$cache_root"/*; do
               [ -e "$dir" ] || [ -L "$dir" ] || continue
               key=$(basename "$dir")
-              [ "$key" != ".tmp" ] || continue
+              [ "$key" != ".tmp" ] && [ "$key" != "highs" ] || continue
               reason=""
               actual=""
               if [ ! -d "$dir" ] || [ -L "$dir" ]; then
@@ -339,14 +249,106 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.rust-key.outputs.key != '' && (steps.restore-rust.outputs.cache-hit != 'true' || steps.verify-rust.outputs.rejected != '' || steps.verify-rust.outputs.verified != 'true')
         with: *rust-artifacts
+      - id: pythons
+        name: Choose the Pythons to warm
+        shell: bash
+        run: echo "list=$(python3 tools/armada/ci.py pythons | tr '\n' ' ' | xargs)" >> "$GITHUB_OUTPUT"
+      - id: restore-venv-312
+        if: contains(steps.pythons.outputs.list, '3.12')
+        uses: actions/cache/restore@v4
+        with: &venv-312
+          path: |
+            .venv-3.12
+            ~/.local/share/uv/python/cpython-3.12*
+          key: venv-cpu-3.12-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
+      - id: restore-venv-314
+        if: contains(steps.pythons.outputs.list, '3.14')
+        uses: actions/cache/restore@v4
+        with: &venv-314
+          path: |
+            .venv-3.14
+            ~/.local/share/uv/python/cpython-3.14*
+          key: venv-cpu-3.14-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version', 'tools/armada/install.sh', 'tools/install_environment.sh', 'tools/armada/followed.py') }}
+      - id: restore-fixtures
+        uses: actions/cache/restore@v4
+        with:
+          path: tests/fixtures/fetched
+          key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
+          restore-keys: |
+            fixtures-
+      - name: Populate trusted main caches
+        env:
+          ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
+          ARMADA_FIXTURES: absent
+          HIT_312: ${{ steps.restore-venv-312.outputs.cache-hit }}
+          HIT_314: ${{ steps.restore-venv-314.outputs.cache-hit }}
+        shell: bash
+        run: &install-locked-env |
+          set -euo pipefail
+          cached=""
+          missing=""
+          expected_root=$(printf '%s\n%s' "$PWD" "$HOME")
+          for py in $ARMADA_INSTALL_PYTHONS; do
+            hit=""
+            case "$py" in
+              3.12) hit="${HIT_312:-}" ;;
+              3.14) hit="${HIT_314:-}" ;;
+            esac
+            if [ "$hit" = "true" ] && [ -x ".venv-$py/bin/python" ] && [ -f ".venv-$py/.dew-venv-root" ] && [ ! -L ".venv-$py/.dew-venv-root" ] && [ "$(cat ".venv-$py/.dew-venv-root")" = "$expected_root" ]; then
+              cached="${cached:+$cached }$py"
+            else
+              missing="${missing:+$missing }$py"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            for py in $missing; do
+              rm -rf ".venv-$py"
+            done
+            ARMADA_INSTALL_PYTHONS="$missing" ARMADA_FIXTURES=skip sh tools/armada/install.sh
+            for py in $missing; do
+              printf '%s\n%s\n' "$PWD" "$HOME" > ".venv-$py/.dew-venv-root"
+            done
+          fi
+          for py in $cached; do
+            VIRTUAL_ENV="$PWD/.venv-$py" uv pip install -q --compile-bytecode --no-deps -e .
+            ".venv-$py/bin/python" -IB -c 'import runpy; runpy.run_path("tools/armada/followed.py")["installed"]()'
+            ".venv-$py/bin/python" -m compileall -q -j 0 --invalidation-mode checked-hash src
+          done
+          default_py=$(tr -d '\n' < .python-version)
+          first_py=${ARMADA_INSTALL_PYTHONS%% *}
+          if [ -d ".venv-$default_py" ]; then
+            ln -sfn ".venv-$default_py" .venv
+          elif [ -n "$first_py" ]; then
+            ln -sfn ".venv-$first_py" .venv
+          fi
+          case "$ARMADA_FIXTURES" in
+            fetch)  ".venv/bin/python" tools/fetched_fixtures.py fetch ;;
+            absent) ".venv/bin/python" tools/fetched_fixtures.py fetch --absent ;;
+            skip)   ;;
+            *)      echo "unknown ARMADA_FIXTURES=$ARMADA_FIXTURES (expected fetch|absent|skip)" >&2; exit 2 ;;
+          esac
+      - uses: actions/cache/save@v4
+        if: contains(steps.pythons.outputs.list, '3.12') && steps.restore-venv-312.outputs.cache-hit != 'true'
+        with: *venv-312
+      - uses: actions/cache/save@v4
+        if: contains(steps.pythons.outputs.list, '3.14') && steps.restore-venv-314.outputs.cache-hit != 'true'
+        with: *venv-314
+      - uses: actions/cache/save@v4
+        if: steps.restore-fixtures.outputs.cache-hit != 'true'
+        with:
+          path: tests/fixtures/fetched
+          key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
 
   lint-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
       expected: ${{ steps.plan.outputs.expected }}
+      rust_artifact: ${{ steps.rust.outputs.artifact }}
+      rust_source: ${{ steps.rust.outputs.source }}
+      rust_rejected: ${{ steps.verify-rust.outputs.rejected }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -408,6 +410,62 @@ jobs:
               fh.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
               fh.write(f"expected={json.dumps(requested, separators=(',', ':'))}\n")
           PY
+      # Build/verify _rime.abi3.so ONCE here (restoring warm Actions cache when available) and hand
+      # the verified extension to every lint shard via workflow artifact before editable setup.
+      - *rust-key
+      - id: restore-rust
+        if: steps.rust-key.outputs.key != ''
+        uses: actions/cache/restore@v4
+        with: *rust-artifacts
+      - *verify-rust-cache
+      - *build-rust-extension
+      - &stage-rust-plan-handoff
+        id: rust
+        name: Stage verified rust/'s extension handoff for all shards
+        if: hashFiles('rust/**') != ''
+        env:
+          BUILT_PREBUILT: ${{ steps.rust-build.outputs.prebuilt }}
+          BUILT_KEY: ${{ steps.rust-build.outputs.key }}
+          RUST_REJECTED: ${{ steps.verify-rust.outputs.rejected }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          handoff="$RUNNER_TEMP/rust-handoff"
+          cache_root="$HOME/.cache/dew/rust-artifacts"
+          verified_file="$RUNNER_TEMP/rust-verified.txt"
+          rm -rf "$handoff"
+          mkdir -p "$handoff"
+          source="rebuilt"
+          if [ -n "$BUILT_PREBUILT" ] && [ -n "$BUILT_KEY" ]; then
+            verified_sha=$(awk -v k="$BUILT_KEY" '$1 == k { print $2; exit }' "$verified_file")
+            if [ -n "$verified_sha" ]; then
+              built_sha=$(sha256sum "$BUILT_PREBUILT" | awk '{print $1}')
+              if [ "$built_sha" = "$verified_sha" ]; then
+                source="cached"
+              fi
+            fi
+            mv -f "$BUILT_PREBUILT" "$handoff/_rime.abi3.so"
+            printf '%s\n' "$BUILT_KEY" > "$handoff/prebuilt-key"
+          else
+            # Historical home-cache pin ignoring DEW_RUST_PREBUILT: stage the single built binary
+            # and its kept key names so shard consumers place it where that pin expects it.
+            cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
+            if [ -d "$cache_root" ]; then
+              find "$cache_root" -mindepth 2 -maxdepth 2 -type f -name _rime.abi3.so ! -path "$cache_root/.tmp/*" -printf '%h\n' | xargs -r -n1 basename | sort -u > "$handoff/kept-keys"
+            fi
+          fi
+          echo "${GITHUB_JOB:-plan}: Rust handoff source=${source} key=${BUILT_KEY:-legacy} rejected=${RUST_REJECTED:-none}" >&2
+          {
+            echo "artifact=true"
+            echo "source=$source"
+          } >> "$GITHUB_OUTPUT"
+      - &upload-rust-handoff
+        uses: actions/upload-artifact@v4
+        if: steps.rust.outputs.artifact == 'true'
+        with:
+          name: rust-artifacts-${{ inputs.nonce }}
+          path: ${{ runner.temp }}/rust-handoff
+          retention-days: 1
 
   lint-shard:
     if: >-
@@ -469,15 +527,57 @@ jobs:
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
           restore-keys: |
             fixtures-
-      # rust/'s extension the collected tests import, as main's warm job keeps it for every shard: the collect
-      # gates' tools/build_rust.sh copies a key restored here and builds only one missing.
-      - *rust-key
-      - uses: actions/cache/restore@v4
-        if: matrix.shard.collects && steps.rust-key.outputs.key != ''
-        with: *rust-artifacts
-      - *verify-rust-cache
-      # `collect-*` gates fetch their fixtures and put rust/'s extension in place themselves
-      # (tools/lint_inputs.sh's `collected`).
+      - uses: actions/download-artifact@v4
+        if: needs.lint-plan.outputs.rust_artifact == 'true'
+        with:
+          name: rust-artifacts-${{ inputs.nonce }}
+          path: ${{ runner.temp }}/rust-handoff
+      - id: stage-rust-handoff
+        name: Stage verified Rust handoff for shard
+        if: needs.lint-plan.outputs.rust_artifact == 'true'
+        shell: bash
+        run: &stage-shard-rust-handoff |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, shutil, subprocess, sys
+          from pathlib import Path
+
+          runner_tmp = Path(os.environ["RUNNER_TEMP"])
+          handoff_dir = runner_tmp / "rust-handoff"
+          handoff_so = handoff_dir / "_rime.abi3.so"
+          if not (handoff_so.is_file() and handoff_so.stat().st_size > 0):
+            raise SystemExit(f"shard: missing verified Rust handoff artifact at {handoff_so}")
+          subprocess.run(
+            [
+              sys.executable, "-c",
+              "import importlib.util, sys; s = importlib.util.spec_from_file_location('_rime', sys.argv[1]); "
+              "assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)",
+              str(handoff_so),
+            ],
+            check=True,
+          )
+          no_cargo = runner_tmp / "no-shard-cargo"
+          no_cargo.write_text("cargo disabled in shard runners\n")
+          keys = []
+          for key_file in (handoff_dir / "prebuilt-key", handoff_dir / "kept-keys"):
+            if key_file.is_file():
+              keys.extend(k.strip() for k in key_file.read_text().splitlines() if k.strip())
+          home_kept = Path.home() / ".cache" / "dew" / "rust-artifacts"
+          shutil.rmtree(home_kept, ignore_errors=True)
+          for key in dict.fromkeys(keys):
+            if "/" in key or key in (".", ".."):
+              raise SystemExit(f"shard: invalid Rust handoff key {key!r}")
+            dst = home_kept / key / "_rime.abi3.so"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(handoff_so, dst)
+          with Path(os.environ["GITHUB_ENV"]).open("a") as fh:
+            fh.write(f"DEW_RUST_PREBUILT={home_kept}\n")
+            fh.write(f"DEW_RUST_KEPT={home_kept}\n")
+            fh.write(f"DEW_RUST_HOME={no_cargo}\n")
+            fh.write(f"CARGO_TARGET_DIR={no_cargo}\n")
+          PY
+      # Install locked CPU environments using the staged Rust handoff; collect-* gates reuse it via
+      # tools/lint_inputs.sh's `collected`.
       - name: Install locked CPU environment
         env:
           ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
@@ -547,16 +647,6 @@ jobs:
           out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / f"{os.environ['SHARD_NAME']}.json").write_text(json.dumps(results, indent=1) + "\n")
           PY
-      - name: Record rejected Rust cache entries
-        if: always() && steps.verify-rust.outputs.rejected != ''
-        env:
-          SHARD_NAME: ${{ matrix.shard.name }}
-          RUST_REJECTED: ${{ steps.verify-rust.outputs.rejected }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/shard-out"
-          python3 -c 'import json, os, sys; from pathlib import Path; items = [x for x in os.environ["RUST_REJECTED"].split(",") if x]; Path(sys.argv[1]).write_text(json.dumps({"rust_rejected": items}) + "\n")' "$RUNNER_TEMP/shard-out/${SHARD_NAME}.rust-rejected.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -571,7 +661,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - id: download-shards
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
           pattern: lint-shard-${{ inputs.nonce }}-*
           path: ${{ runner.temp }}/shards
@@ -582,6 +674,9 @@ jobs:
           INPUT_BASE: ${{ inputs.base }}
           INPUT_NONCE: ${{ inputs.nonce }}
           EXPECTED_JSON: ${{ needs.lint-plan.outputs.expected }}
+          DOWNLOAD_OUTCOME: ${{ steps.download-shards.outcome }}
+          RUST_SOURCE: ${{ needs.lint-plan.outputs.rust_source }}
+          RUST_REJECTED: ${{ needs.lint-plan.outputs.rust_rejected }}
         shell: bash
         run: |
           set -euo pipefail
@@ -590,18 +685,19 @@ jobs:
           from pathlib import Path
 
           expected = json.loads(os.environ.get("EXPECTED_JSON") or "[]")
+          download_outcome = os.environ.get("DOWNLOAD_OUTCOME", "")
           shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
           outcomes = {}
-          rust_rejected = []
-          if shards_dir.is_dir():
+          if download_outcome == "success" and shards_dir.is_dir():
               for path in sorted(shards_dir.glob("*.json")):
                   data = json.loads(path.read_text())
                   if isinstance(data, list):
                       for row in data:
                           outcomes[row["gate"]] = row
-                  elif isinstance(data, dict) and isinstance(data.get("rust_rejected"), list):
-                      rust_rejected.extend(str(x) for x in data["rust_rejected"] if x)
-          rust_rejected = sorted(set(rust_rejected))
+          rust_source = os.environ.get("RUST_SOURCE") or None
+          rust_rejected = sorted({
+              x for x in os.environ.get("RUST_REJECTED", "").split(",") if x
+          })
 
           missing = [g for g in expected if g not in outcomes]
           # A gate's exit 75 (EX_TEMPFAIL) is its infrastructure's, never the commit's red: an environment
@@ -611,7 +707,7 @@ jobs:
           # A proven red is the commit's whatever else went unjudged, as the fleet's lint grades it.
           if failed:
               conclusion = "failure"
-          elif not expected or missing or unjudged:
+          elif download_outcome != "success" or not expected or missing or unjudged:
               conclusion = "infra"
           else:
               conclusion = "success"
@@ -631,8 +727,8 @@ jobs:
           out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
           print(
-              f"lint-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} "
-              f"failed={failed} rust_rejected={rust_rejected}"
+              f"lint-finalize: conclusion={conclusion} download={download_outcome} expected={len(expected)} "
+              f"missing={missing} failed={failed} rust_source={rust_source} rust_rejected={rust_rejected}"
           )
           PY
       - uses: actions/upload-artifact@v4
@@ -798,51 +894,8 @@ jobs:
         with: *rust-artifacts
       - *verify-rust-cache
       - *build-rust-extension
-      - id: rust
-        name: Stage verified rust/'s extension handoff for all shards
-        if: hashFiles('rust/**') != ''
-        env:
-          BUILT_PREBUILT: ${{ steps.rust-build.outputs.prebuilt }}
-          BUILT_KEY: ${{ steps.rust-build.outputs.key }}
-          RUST_REJECTED: ${{ steps.verify-rust.outputs.rejected }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          handoff="$RUNNER_TEMP/rust-handoff"
-          cache_root="$HOME/.cache/dew/rust-artifacts"
-          verified_file="$RUNNER_TEMP/rust-verified.txt"
-          rm -rf "$handoff"
-          mkdir -p "$handoff"
-          source="rebuilt"
-          if [ -n "$BUILT_PREBUILT" ] && [ -n "$BUILT_KEY" ]; then
-            verified_sha=$(awk -v k="$BUILT_KEY" '$1 == k { print $2; exit }' "$verified_file")
-            if [ -n "$verified_sha" ]; then
-              built_sha=$(sha256sum "$BUILT_PREBUILT" | awk '{print $1}')
-              if [ "$built_sha" = "$verified_sha" ]; then
-                source="cached"
-              fi
-            fi
-            mv -f "$BUILT_PREBUILT" "$handoff/_rime.abi3.so"
-            printf '%s\n' "$BUILT_KEY" > "$handoff/prebuilt-key"
-          else
-            # Historical home-cache pin ignoring DEW_RUST_PREBUILT: stage the single built binary
-            # and its kept key names so shard consumers place it where that pin expects it.
-            cp src/_rime.abi3.so "$handoff/_rime.abi3.so"
-            if [ -d "$cache_root" ]; then
-              find "$cache_root" -mindepth 2 -maxdepth 2 -type f -name _rime.abi3.so ! -path "$cache_root/.tmp/*" -printf '%h\n' | xargs -r -n1 basename | sort -u > "$handoff/kept-keys"
-            fi
-          fi
-          echo "shards-plan: Rust handoff source=${source} key=${BUILT_KEY:-legacy} rejected=${RUST_REJECTED:-none}" >&2
-          {
-            echo "artifact=true"
-            echo "source=$source"
-          } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
-        if: steps.rust.outputs.artifact == 'true'
-        with:
-          name: rust-artifacts-${{ inputs.nonce }}
-          path: ${{ runner.temp }}/rust-handoff
-          retention-days: 1
+      - *stage-rust-plan-handoff
+      - *upload-rust-handoff
 
   shards-run:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'shards'
@@ -943,6 +996,11 @@ jobs:
         with:
           name: rust-artifacts-${{ inputs.nonce }}
           path: ${{ runner.temp }}/rust-handoff
+      - id: stage-rust-handoff
+        name: Stage verified Rust handoff for shard
+        if: needs.shards-plan.outputs.rust_artifact == 'true'
+        shell: bash
+        run: *stage-shard-rust-handoff
       - name: Install locked CPU environments for shard
         env:
           ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
@@ -997,49 +1055,19 @@ jobs:
           base_src_caches = sorted((base_repo / "src").rglob("__pycache__")) if (base_repo / "src").is_dir() else []
           rust_handoff_so = None
           rust_direct_ready = False
-          rust_legacy_env = {}
           if os.environ.get("RUST_ARTIFACT") == "true":
             handoff_dir = runner_tmp / "rust-handoff"
             handoff_so = handoff_dir / "_rime.abi3.so"
             if not (handoff_so.is_file() and handoff_so.stat().st_size > 0):
               raise SystemExit(f"shards-run: missing verified Rust handoff artifact at {handoff_so}")
-            subprocess.run(
-              [
-                sys.executable, "-c",
-                "import importlib.util, sys; s = importlib.util.spec_from_file_location('_rime', sys.argv[1]); "
-                "assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)",
-                str(handoff_so),
-              ],
-              check=True,
-            )
+            for var in ("DEW_RUST_PREBUILT", "DEW_RUST_KEPT", "DEW_RUST_HOME", "CARGO_TARGET_DIR"):
+              if not os.environ.get(var):
+                raise SystemExit(f"shards-run: missing staged Rust binding {var}")
             rust_handoff_so = handoff_so
             raw_ready = os.environ.get("RUST_DIRECT_READY", "")
             if raw_ready not in ("true", "false"):
               raise SystemExit(f"shards-run: missing resolved RUST_DIRECT_READY capability ({raw_ready!r})")
             rust_direct_ready = raw_ready == "true"
-            if not rust_direct_ready:
-              no_cargo = runner_tmp / "no-shard-cargo"
-              no_cargo.write_text("cargo disabled in shard runners\n")
-              keys = []
-              for key_file in (handoff_dir / "prebuilt-key", handoff_dir / "kept-keys"):
-                if key_file.is_file():
-                  keys.extend(k.strip() for k in key_file.read_text().splitlines() if k.strip())
-              # Historical home-cache pins (e.g. 16654b00924) read $HOME/.cache/dew/rust-artifacts/<key>
-              # directly; point DEW_RUST_PREBUILT and DEW_RUST_KEPT at that same single keyed view.
-              home_kept = Path.home() / ".cache" / "dew" / "rust-artifacts"
-              shutil.rmtree(home_kept, ignore_errors=True)
-              for key in dict.fromkeys(keys):
-                if "/" in key or key in (".", ".."):
-                  raise SystemExit(f"shards-run: invalid Rust handoff key {key!r}")
-                dst = home_kept / key / "_rime.abi3.so"
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(handoff_so, dst)
-              rust_legacy_env = {
-                "DEW_RUST_PREBUILT": str(home_kept),
-                "DEW_RUST_KEPT": str(home_kept),
-                "DEW_RUST_HOME": str(no_cargo),
-                "CARGO_TARGET_DIR": str(no_cargo),
-              }
           shard_artifact_bytes = 0
           shard_artifact_files = 0
           archived_any = False
@@ -1064,7 +1092,7 @@ jobs:
               "DEW_MAINLINE": task.get("main") or mainline,
               "TMPDIR": str(task_tmp),
               "ARMADA_ARTIFACTS": str(task_art),
-              **({"DEW_RUST_READY": "1"} if rust_direct_ready else rust_legacy_env),
+              **({"DEW_RUST_READY": "1"} if rust_direct_ready else {}),
             }
             cmd = [
               "python3",
@@ -1250,7 +1278,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - id: download-shards
+        continue-on-error: true
+        uses: actions/download-artifact@v4
         with:
           pattern: test-shard-${{ inputs.nonce }}-*
           path: ${{ runner.temp }}/shards
@@ -1261,6 +1291,7 @@ jobs:
           INPUT_BASE: ${{ inputs.base }}
           INPUT_NONCE: ${{ inputs.nonce }}
           EXPECTED_JSON: ${{ needs.shards-plan.outputs.expected }}
+          DOWNLOAD_OUTCOME: ${{ steps.download-shards.outcome }}
           RUST_SOURCE: ${{ needs.shards-plan.outputs.rust_source }}
           RUST_REJECTED: ${{ needs.shards-plan.outputs.rust_rejected }}
         shell: bash
@@ -1271,11 +1302,12 @@ jobs:
           from pathlib import Path
 
           expected = [int(i) for i in json.loads(os.environ.get("EXPECTED_JSON") or "[]")]
+          download_outcome = os.environ.get("DOWNLOAD_OUTCOME", "")
           shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
           out_dir = Path(os.environ["RUNNER_TEMP"]) / "receipt"
           out_dir.mkdir(parents=True, exist_ok=True)
           tasks = {}
-          if shards_dir.is_dir():
+          if download_outcome == "success" and shards_dir.is_dir():
             for path in sorted(shards_dir.glob("*.json")):
               tasks.update(json.loads(path.read_text()))
             # Publish bounded per-shard artifact bundles unchanged; the receipt reader verifies
@@ -1286,7 +1318,7 @@ jobs:
 
           missing = [i for i in expected if str(i) not in tasks]
           failed = [i for i in expected if str(i) in tasks and tasks[str(i)].get("exit") != 0]
-          if not expected or missing:
+          if download_outcome != "success" or not expected or missing:
             conclusion = "infra"
           elif failed:
             conclusion = "failure"
@@ -1308,8 +1340,8 @@ jobs:
           }
           (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=1) + "\n")
           print(
-            f"shards-finalize: conclusion={conclusion} expected={len(expected)} missing={missing} "
-            f"failed={failed} rust_source={rust_source} rust_rejected={rust_rejected}"
+            f"shards-finalize: conclusion={conclusion} download={download_outcome} expected={len(expected)} "
+            f"missing={missing} failed={failed} rust_source={rust_source} rust_rejected={rust_rejected}"
           )
           PY
       - uses: actions/upload-artifact@v4

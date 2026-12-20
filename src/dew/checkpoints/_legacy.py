@@ -206,11 +206,15 @@ def row_free(placement, axis: int = 0):
     """`placement` (a sharding, or None) whole along its leaf's rows on `axis`, its other axes placed as it
     places them: a leaf whose rows a migration takes (`migrated`) read in the step's count of them, which
     no placement of the template's count need divide, and none derived for its own."""
-    if not isinstance(placement, jax.sharding.NamedSharding) or len(placement.spec) <= axis:
+    from dew.nn.sharding import spec_partitions
+
+    if not isinstance(placement, jax.sharding.NamedSharding):
         return placement
-    spec = (*placement.spec[:axis], None, *placement.spec[axis + 1:])
-    return jax.sharding.NamedSharding(placement.mesh, jax.sharding.PartitionSpec(*spec),
-                                      memory_kind=placement.memory_kind)
+    parts = spec_partitions(placement.spec)
+    if len(parts) <= axis:
+        return placement
+    spec = placement.spec.update(partitions=(*parts[:axis], None, *parts[axis + 1:]))
+    return jax.sharding.NamedSharding(placement.mesh, spec, memory_kind=placement.memory_kind)
 
 
 def asked_fields(fields: dict, held: Migration, recorded=None) -> dict:
