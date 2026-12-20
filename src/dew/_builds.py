@@ -225,7 +225,7 @@ def _tpu_registered_build_and_version() -> tuple[str | None, str | None]:
 
 def gnu_build_id_from_notes(note_payload: bytes, *, align: int = 4) -> str | None:
     """Extract the GNU build-id hex digest (`NT_GNU_BUILD_ID`) from a raw ELF `PT_NOTE` payload,
-    honoring the segment's 4- or 8-byte alignment (`p_align`)."""
+    aligning absolute name/descriptor ends to the segment's 4- or 8-byte `p_align` (ELF gABI §7.6)."""
     import struct
 
     step = 8 if align == 8 else 4
@@ -234,13 +234,14 @@ def gnu_build_id_from_notes(note_payload: bytes, *, align: int = 4) -> str | Non
     while offset + 12 <= size:
         namesz, descsz, note_type = struct.unpack_from("<III", note_payload, offset)
         name_start = offset + 12
-        desc_start = name_start + -(-namesz // step) * step
+        name_end = name_start + namesz
+        desc_start = -(-name_end // step) * step
         desc_end = desc_start + descsz
         if desc_end > size:
             break
-        if note_type == 3 and note_payload[name_start:name_start + namesz] == b"GNU\x00" and descsz > 0:
+        if note_type == 3 and note_payload[name_start:name_end] == b"GNU\x00" and descsz > 0:
             return note_payload[desc_start:desc_end].hex()
-        offset = desc_start + -(-descsz // step) * step
+        offset = -(-desc_end // step) * step
     return None
 
 

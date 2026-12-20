@@ -1401,8 +1401,11 @@ def _assert_tpu_provenance(tmp_path, monkeypatch, ba, configs, p_native) -> None
     natives_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(natives_mod)
     assert f"elf={natives_mod.build_id(tpu_b)}" in str(res_b["ident"])
-    note_8 = struct.pack("<III", 4, 4, 3) + b"GNU\x00" + b"\x00\x00\x00\x00" + b"\xde\xad\xbe\xef"
-    assert _builds.gnu_build_id_from_notes(note_8, align=8) == "deadbeef"
+    # ELF gABI 7.6 8-byte alignment: preceding 5-byte name note (12+5 -> pad to 24, desc 3 -> pad to 32)
+    # followed by GNU\0 note (offset 32: 12+4=16 already 8-byte aligned -> descriptor directly at +16).
+    other_note = struct.pack("<III", 5, 3, 1) + b"TEST\x00" + b"\x00" * 7 + b"abc" + b"\x00" * 5
+    gnu_note = struct.pack("<III", 4, 4, 3) + b"GNU\x00" + b"\xde\xad\xbe\xef" + b"\x00" * 4
+    assert _builds.gnu_build_id_from_notes(other_note + gnu_note, align=8) == "deadbeef"
 
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
