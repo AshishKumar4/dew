@@ -437,10 +437,10 @@ def _sibling(name: str):
 
 # The definitions this file's code shares, by concern, each in a module of its own.
 packing = _sibling("packing")
-(recorded_tests, weights, measured_cut, estimated, APART, packed, PLACED, PLACED_FILES, policy,
- same_shared, at_commit, borrowed) = (
-    packing.recorded_tests, packing.weights, packing.measured_cut, packing.estimated, packing.APART,
-    packing.packed, packing.PLACED, packing.PLACED_FILES, packing.policy, packing.same_shared,
+(recorded_plan, recorded_tests, weights, measured_cut, estimated, APART, packed, PLACED, PLACED_FILES,
+ policy, same_shared, at_commit, borrowed) = (
+    packing.recorded_plan, packing.recorded_tests, packing.weights, packing.measured_cut, packing.estimated,
+    packing.APART, packing.packed, packing.PLACED, packing.PLACED_FILES, packing.policy, packing.same_shared,
     packing.at_commit, packing.borrowed)
 planning = _sibling("planning")
 (CLASSES, pinned_classes, reusable, stopped_sites, green_record, reused_classes, reused, fresh, STOPPED,

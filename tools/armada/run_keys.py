@@ -451,14 +451,22 @@ def result_pointer(row_: dict, held: str, key: str, *, retry: bytes | None = Non
         row_["result_pointer"] = ref
 
 
+def parted_record_with_cold(
+    path: Path = invocation.DURATIONS,
+) -> tuple[dict[str, dict[str, float]], frozenset[str]]:
+    """The durations record by test file, each file's tests in node-id order, alongside the node ids whose
+    entry carries a recorded cold time (`session.costs_and_cold`)."""
+    parted: dict[str, dict[str, float]] = {}
+    record, cold = session.costs_and_cold(path)
+    for node in sorted(record):
+        parted.setdefault(grading.owning(node), {})[node] = record[node]
+    return parted, cold
+
+
 def parted_record(path: Path = invocation.DURATIONS) -> dict[str, dict[str, float]]:
     """The durations record by test file, each file's tests in node-id order; `path`, the record a task's
     groups are cut by where it is another's (`session.cut_record`: a GPU tier's own seconds)."""
-    parted: dict[str, dict[str, float]] = {}
-    record = durations_record(path)
-    for node in sorted(record):
-        parted.setdefault(grading.owning(node), {})[node] = record[node]
-    return parted
+    return parted_record_with_cold(path)[0]
 
 
 def own_tests(name: str, tests: dict[str, float]) -> dict[str, float]:

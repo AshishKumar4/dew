@@ -18,11 +18,27 @@ ci: Any = __spec__.loader_state
 loader state as it loads it (`ci._sibling`)."""
 
 
+def recorded_plan() -> tuple[dict[str, list[float]], dict[str, float]]:
+    """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units`) and, for
+    each file with at least one standing cold entry, its cold-time floor (the sum of those unit weights,
+    whose entries already carry `max(warm, cold)`): warm fleet measures never under-pack or leave unsplit a
+    file whose recorded cold run outruns the target or wall cap."""
+    parted, cold = ci.run_keys.parted_record_with_cold()
+    recorded: dict[str, list[float]] = {}
+    cold_floors: dict[str, float] = {}
+    for name, tests in parted.items():
+        if not (own := ci.run_keys.own_tests(name, tests)):
+            continue
+        units = ci.session.unit_seconds(list(own), list(own.values()))
+        recorded[name] = units
+        if any(node in cold for node in own):
+            cold_floors[name] = sum(units)
+    return recorded, cold_floors
+
+
 def recorded_tests() -> dict[str, list[float]]:
     """Each file's tests' times recorded (`own_tests`), one shared setup's one weight (`session.units`)."""
-    found = {name: ci.run_keys.own_tests(name, tests) for name, tests in ci.run_keys.parted_record().items()}
-    return {name: ci.session.unit_seconds(list(own), list(own.values()))
-            for name, own in found.items() if own}
+    return recorded_plan()[0]
 
 
 def weights(files: list[str], timings: dict, python: str = ci.PYTHONS[0]) -> dict[str, float | None]:
