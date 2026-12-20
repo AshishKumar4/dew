@@ -664,11 +664,15 @@ def _ratios() -> dict[tuple[str, Made, tuple[int, int], str, str | None], tuple[
 
 def _measured() -> dict[Cell, tuple[Timed, ...]]:
     """Each receipt's scope by its cells' generation, what they make, whether they are dense, and whether a
-    prologue forms their rows and an epilogue writes their output (`MEASURED`), from `timings`."""
+    prologue forms their rows and an epilogue writes their output (`MEASURED`), from `timings` and
+    `NARROW_TGMM_CELLS`."""
     measured: dict[Cell, tuple[Timed, ...]] = {}
     for timing in timings():
         key = (timing.generation, timing.made, timing.dense, timing.formed, timing.epilogued)
         measured[key] = (*measured.get(key, ()), timing.timed)
+    for gen, timed in NARROW_TGMM_CELLS:
+        key = (gen, Made.KERNEL_GRADIENT, True, False, timed.epilogue is not None)
+        measured[key] = (*measured.get(key, ()), timed)
     return measured
 
 
@@ -780,28 +784,28 @@ temporaries measured beside it: within `generation.PARITY`), XLA's dot past it, 
 there (row 15790) until it wins them back (§7); its kinds the template's, a lagging product a cell of its
 own."""
 
-MEASURED = _measured()
-"""The products each generation's receipts timed (`timings`), by what the product makes, whether it is dense
-and whether a prologue forms its rows: one of them is a cell of its own (`Kind.matrix` over `Kind.span`) where
-its winner is not its kind's route (`grouped_matmul.DECLARED`), its kind's otherwise
-(`grouped_matmul.GroupedCase.cell`); every other product its kind's."""
-
-
-CAST_F32_TO_BF16 = Epilogue(lambda _, acc: acc.astype(jnp.bfloat16))
-"""A fused FP32-accumulated kernel gradient rounded to BF16 (`acc.astype(bf16)` stored as `bfloat16`)."""
-
 CAST_BF16_TO_F32 = Epilogue(lambda _, acc: acc.astype(jnp.bfloat16).astype(jnp.float32))
 """A BF16 kernel gradient widened to an FP32 master gradient (`_matrix_hooked` on `w_f32.astype(bf16)`)."""
 
 NARROW_TGMM_CELLS: tuple[tuple[str, Timed], ...] = (
     ('sm103', Timed(frozenset(((4, 8192),)), 32768, 32768, stored='bfloat16')),
-    ('sm103', Timed(frozenset(((4, 8192),)), 32768, 32768, stored='bfloat16', epilogue=CAST_F32_TO_BF16)),
+    ('sm103', Timed(frozenset(((4, 8192),)), 32768, 32768, stored='bfloat16', epilogue=CONVERTED)),
     ('sm103', Timed(frozenset(((8192, 4),)), 32768, 32768, stored='float32')),
     ('sm103', Timed(frozenset(((8192, 4),)), 32768, 32768, stored='float32', epilogue=CAST_BF16_TO_F32)),
 )
 """Measured padded narrow dense kernel-gradient cells where B300 (`sm103`) CUPTI receipts showed unpadded
-XLA/cuBLAS faster than the padded Mosaic launch (`grouped_matmul._preferred_grouped`, row 17916): each cell
-is qualified by exact output dtype (`stored`) and consumer form (`epilogue`, bare vs `CAST_BF16_TO_F32`)."""
+XLA/cuBLAS faster than the padded Mosaic launch (`grouped_matmul._preferred_grouped`, rows 17916, 18014):
+indexed in `MEASURED` and qualified by exact output dtype (`stored`) and consumer form (`CONVERTED`,
+`CAST_BF16_TO_F32`)."""
+
+NARROW_TGMM_RECEIPTS: frozenset[Timed] = frozenset(timed for _, timed in NARROW_TGMM_CELLS)
+"""The `Timed` receipts of `NARROW_TGMM_CELLS` that attach full-region pricing in `_preferred_grouped`."""
+
+MEASURED = _measured()
+"""The products each generation's receipts timed (`timings`, `NARROW_TGMM_CELLS`), by what the product makes,
+whether it is dense and whether a prologue forms its rows: one of them is a cell of its own (`Kind.matrix`
+over `Kind.span`) where its winner is not its kind's route (`grouped_matmul.DECLARED`), its kind's otherwise
+(`grouped_matmul.GroupedCase.cell`); every other product its kind's."""
 
 
 class PackedRows(enum.Enum):
