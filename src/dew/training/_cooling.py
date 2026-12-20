@@ -13,6 +13,7 @@ import jax
 import numpy as np
 
 from dew import _position
+from dew._coordination import agreed
 from dew.data.dataset import Position, closed
 from dew.distributed.host import released, snapshot
 from dew.distributed.placement import Placement
@@ -64,8 +65,6 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
     assert run.partition is not None and run.notice is not None
     began, at, held = time.perf_counter(), state.step, held_rates(rated(state))
     trainer._display.note(f"Cooldown branch from step {run.current}: {steps} steps")
-    if checkpoints is not None:
-        checkpoints.cooling(pending)
     moving, frozen = apart(state)
     restore, step_at = snapshot(moving), jax.device_put(np.asarray(int(at), at.dtype), at.sharding)
     reading, run.ahead = run.train is not None, None
@@ -125,7 +124,7 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
                                           trainer._compiler.links(trainer.device_mesh),
                                           examples=trainer._consumed(interval, counted))
     if checkpoints is not None and not cut:
-        checkpoints.cooling(None)
+        agreed("cooldown record", lambda: checkpoints.cooling(None))
     released(apart(cooled)[0])
     restored = together(restore(), frozen)
     if reading:

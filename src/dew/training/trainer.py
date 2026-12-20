@@ -2099,9 +2099,9 @@ class Trainer(Generic[Loss, Effects]):
         branch_due = next((b for b in plan.branches if b.due(current, {**counts, "examples": crossed})), None)
         branch = None if branch_due is None else branch_due.pending(current, self.accumulation)
         if branch is not None and checkpoints is not None:
-            # Kept before any due save, midway evaluation, or cooldown wait makes the step look complete
-            # without its pending branch (`Checkpoints.cooldown`; row 17837).
-            checkpoints.cooling(branch)
+            # Kept once at the step boundary, agreed across processes before any due save, midway evaluation,
+            # or cooldown wait makes the step look complete without its pending branch (rows 17837, 18747).
+            agreed("cooldown record", lambda: checkpoints.cooling(branch))
         if not ending and (evaluation_due or scored or branch is not None):
             self._landed_first(plan, run, interval, state, position, due=saving, full=paused)
         if not ending and (evaluation_due or scored):
