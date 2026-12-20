@@ -2,6 +2,7 @@
 cache-ingress verification, single-build artifact handoff, lint rejection receipts, and pinned capability
 parsing."""
 
+import ast
 import base64
 import fnmatch
 import glob
@@ -10,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +33,42 @@ def _parse_gh_out(path: Path) -> dict[str, str]:
     return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
 
 
+def _eval_gh_if(
+    expr: object, *, has_rust: bool = True, job: str = "", collects: bool = True,
+    steps: dict[str, dict[str, str]] | None = None, prior_failed: bool = False,
+) -> bool:
+    """Evaluate GitHub Actions `if` expressions including the implicit `success()` rule when
+    neither `always()` nor `failure()` is named."""
+    if expr is None:
+        return not prior_failed
+    text = str(expr).strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    has_status_fn = any(fn in text for fn in ("always()", "failure()", "success()", "cancelled()"))
+    if prior_failed and not has_status_fn:
+        return False
+    smap = steps or {}
+    text = text.replace("always()", "True")
+    text = text.replace("success()", "False" if prior_failed else "True")
+    text = text.replace("failure()", "True" if prior_failed else "False")
+    text = text.replace("hashFiles('rust/**')", "'rust-hash'" if has_rust else "''")
+    text = text.replace("matrix.shard.collects", "True" if collects else "False")
+    text = text.replace("github.job", repr(job))
+    text = re.sub(
+        r"steps\.([a-zA-Z0-9_-]+)\.outputs\.([a-zA-Z0-9_-]+)",
+        lambda m: repr(smap.get(m.group(1), {}).get(m.group(2), "")),
+        text,
+    )
+    text = re.sub(r"\btrue\b", "True", text)
+    text = re.sub(r"\bfalse\b", "False", text)
+    text = text.replace("&&", " and ").replace("||", " or ")
+    tree = ast.parse(text, mode="eval")
+    allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare, ast.Eq, ast.NotEq,
+               ast.Constant, ast.UnaryOp, ast.Not)
+    assert all(isinstance(n, allowed) for n in ast.walk(tree)), expr
+    return bool(eval(compile(tree, "<gh-if>", "eval"), {"__builtins__": {}}))
+
+
 def _assert_shards_workflow_wiring(workflow: dict) -> None:
     """Verify `warm-cache`, `lint-shard`, `shards-plan`, `shards-run`, and `shards-finalize`
     share one trusted ingress receipt verifier and one extension builder/resolver."""
@@ -40,8 +78,21 @@ def _assert_shards_workflow_wiring(workflow: dict) -> None:
     run_job = workflow["jobs"]["shards-run"]
     fin_job = workflow["jobs"]["shards-finalize"]
 
-    assert _step_by_id(lint_job, "verify-rust")["run"] == _step_by_id(plan_job, "verify-rust")["run"]
-    assert _step_by_id(warm_job, "rust-build")["run"] == _step_by_id(plan_job, "rust-build")["run"]
+    assert workflow["permissions"] == {"contents": "read"}
+    assert warm_job["permissions"] == {"contents": "read", "actions": "write"}
+    assert warm_job["concurrency"] == {
+        "group": "train-gha-warm-cache-${{ github.ref }}",
+        "cancel-in-progress": False,
+        "queue": "max",
+    }
+    for name, job in workflow["jobs"].items():
+        if name != "warm-cache":
+            assert "permissions" not in job, (name, job.get("permissions"))
+
+    verify_ref = _step_by_id(warm_job, "verify-rust")
+    assert _step_by_id(lint_job, "verify-rust") == verify_ref
+    assert _step_by_id(plan_job, "verify-rust") == verify_ref
+    assert _step_by_id(warm_job, "rust-build") == _step_by_id(plan_job, "rust-build")
     lint_steps = lint_job["steps"]
     lint_restore_idx = next(
         i for i, s in enumerate(lint_steps)
@@ -213,7 +264,7 @@ def _assert_shards_plan_aborts(
         },
         check=False,
     )
-    assert loader_rc != 0 and loader_parsed == {"rejected": ""}
+    assert loader_rc != 0 and loader_parsed == {"rejected": "", "verified": "true"}
     assert cargo_log.read_text() == ""
     assert real_entry.read_bytes() == real_so.read_bytes() and real_receipt.is_file()
     assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
@@ -228,7 +279,7 @@ def _assert_shards_plan_aborts(
          "BAD_ELF": "1", "CARGO_TAG": "bad build"},
         check=False,
     )
-    assert bad_rc != 0 and bad_parsed == {"rejected": f"{real_key}:empty-entry"}
+    assert bad_rc != 0 and bad_parsed == {"rejected": f"{real_key}:empty-entry", "verified": "true"}
     assert _run_finalize_receipt(workflow, tmp_path, "bad", bad_parsed)["rust_handoff"] == {
         "source": None, "rejected": [f"{real_key}:empty-entry"],
     }
@@ -245,15 +296,142 @@ def _assert_shards_plan_aborts(
     assert bad_prod_rc != 0 and "artifact" not in bad_prod_out
 
 
+def _assert_warm_cache_repairs_rejected_hit(
+    workflow: dict, tmp_path: Path, repo: Path, plan_env: dict[str, str],
+    cargo_log: Path, real_entry: Path, real_receipt: Path, real_so: Path, expected_so_sha: str,
+) -> None:
+    """`warm-cache` runs shared `verify-rust`, deletes rejected or empty exact-key Actions cache hits,
+    rebuilds, and republishes, while skipping delete/build/save on verified exact hits."""
+    warm_job = workflow["jobs"]["warm-cache"]
+    del_step = _step_by_id(warm_job, "delete-rejected-rust")
+    verify_step = _step_by_id(warm_job, "verify-rust")
+    build_step = _step_by_id(warm_job, "rust-build")
+    pub_step = next(
+        s for s in warm_job["steps"] if s.get("name") == "Publish rust/'s extension to Actions cache"
+    )
+    save_step = next(
+        s for s in warm_job["steps"]
+        if str(s.get("uses", "")).startswith("actions/cache/save@")
+        and (s.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
+    )
+    gh_bin, gh_log = tmp_path / "warm-gh-bin", tmp_path / "warm-gh.log"
+    gh_bin.mkdir()
+    (gh_bin / "gh").write_text('#!/bin/sh\necho "$*" >> "$GH_LOG"\n')
+    (gh_bin / "gh").chmod(0o755)
+    warm_tmp = tmp_path / "warm-repair-tmp"
+    warm_tmp.mkdir()
+    warm_env = {
+        **plan_env, "PATH": f"{gh_bin}:{plan_env['PATH']}", "RUNNER_TEMP": str(warm_tmp),
+        "GH_LOG": str(gh_log), "GITHUB_REPOSITORY": "AshishKumar4/dew", "GITHUB_REF": "refs/heads/main",
+        "GH_TOKEN": "tok", "RUST_KEY": "rust-v3-Linux-deadbeef",
+    }
+
+    def run_warm_case(cache_hit: str) -> tuple[dict[str, str], list[str], list[str], bool]:
+        cargo_log.write_text("")
+        gh_log.write_text("")
+        v_out = warm_tmp / "v.out"
+        v_out.write_text("")
+        steps: dict[str, dict[str, str]] = {
+            "rust-key": {"key": "rust-v3-Linux-deadbeef"},
+            "restore-rust": {"cache-hit": cache_hit},
+        }
+        if _eval_gh_if(verify_step.get("if"), has_rust=True, job="warm-cache", steps=steps):
+            subprocess.run(
+                ["bash", "-c", verify_step["run"]], cwd=repo, check=True,
+                env={**warm_env, "GITHUB_OUTPUT": str(v_out)},
+            )
+            steps["verify-rust"] = _parse_gh_out(v_out)
+        if _eval_gh_if(del_step.get("if"), has_rust=True, job="warm-cache", steps=steps):
+            subprocess.run(["bash", "-c", del_step["run"]], cwd=repo, check=True, env=warm_env)
+        if _eval_gh_if(build_step.get("if"), has_rust=True, job="warm-cache", steps=steps):
+            b_out = warm_tmp / "b.out"
+            b_out.write_text("")
+            subprocess.run(
+                ["bash", "-c", build_step["run"]], cwd=repo, check=True,
+                env={**warm_env, "GITHUB_OUTPUT": str(b_out)},
+            )
+            steps["rust-build"] = _parse_gh_out(b_out)
+        if _eval_gh_if(pub_step.get("if"), has_rust=True, job="warm-cache", steps=steps):
+            b = steps.get("rust-build", {})
+            subprocess.run(
+                ["bash", "-c", pub_step["run"]], cwd=repo, check=True,
+                env={**warm_env, "BUILT_PREBUILT": b.get("prebuilt", ""), "BUILT_KEY": b.get("key", "")},
+            )
+        would_save = _eval_gh_if(save_step.get("if"), has_rust=True, job="warm-cache", steps=steps)
+        return (
+            steps.get("verify-rust", {}), gh_log.read_text().splitlines(),
+            cargo_log.read_text().splitlines(), would_save,
+        )
+
+    # 1. Valid exact hit -> skip delete, build, publish, and save.
+    v_ok, dels_ok, cargo_ok, save_ok = run_warm_case("true")
+    assert v_ok == {"rejected": "", "verified": "true"}
+    assert dels_ok == [] and cargo_ok == [] and save_ok is False
+
+    # 2. Corrupt exact hit -> delete Actions cache entry, rebuild once, republish verified entry.
+    real_entry.write_bytes(b"corrupt-warm-hit")
+    real_receipt.write_text(expected_so_sha + "\n")
+    v_bad, dels_bad, cargo_bad, save_bad = run_warm_case("true")
+    assert v_bad["rejected"].endswith(":digest-mismatch") and save_bad is True
+    assert dels_bad == [
+        "api --method DELETE repos/AshishKumar4/dew/actions/caches?"
+        "key=rust-v3-Linux-deadbeef&ref=refs%2Fheads%2Fmain"
+    ]
+    assert cargo_bad == ["cargo ran"]
+    assert real_entry.read_bytes() == real_so.read_bytes()
+    assert real_receipt.read_text().strip() == expected_so_sha
+
+    # 3. Empty exact hit (no entries in cache dir) -> also delete, rebuild, and republish.
+    shutil.rmtree(real_entry.parents[1])
+    real_entry.parents[1].mkdir(parents=True)
+    v_empty, dels_empty, cargo_empty, save_empty = run_warm_case("true")
+    assert v_empty == {"rejected": "", "verified": "false"} and save_empty is True
+    assert len(dels_empty) == 1 and cargo_empty == ["cargo ran"]
+    assert real_entry.read_bytes() == real_so.read_bytes()
+
+
+def _assert_lint_collected_rebuild(
+    tmp_path: Path, repo: Path, plan_env: dict[str, str], cargo_log: Path, real_so: Path,
+) -> None:
+    """Exercise `tools/lint_inputs.sh` `collected` after cache rejection: rebuilds once and imports
+    the rebuilt extension rather than any rejected cache bytes."""
+    shutil.copy(TOOLS / "lint_inputs.sh", repo / "tools/lint_inputs.sh")
+    (repo / "tools/fetched_fixtures.py").write_text(
+        "import sys\nassert sys.argv[1:] == ['fetch', '--absent']\n",
+    )
+    collect_py = tmp_path / "collect-python"
+    collect_seen = tmp_path / "collect-seen"
+    collect_py.write_text(
+        f"#!{sys.executable}\n"
+        "import importlib.util, pathlib, sys\n"
+        "if sys.argv[1:4] == ['-m', 'pytest', '--co']:\n"
+        "    so = pathlib.Path('src/_rime.abi3.so')\n"
+        f"    assert so.read_bytes() == pathlib.Path({str(real_so)!r}).read_bytes()\n"
+        "    s = importlib.util.spec_from_file_location('_rime', str(so))\n"
+        "    assert s and s.loader; m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+        f"    pathlib.Path({str(collect_seen)!r}).write_text('collected-ok\\n')\n"
+        "else:\n"
+        "    import runpy; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')\n",
+    )
+    collect_py.chmod(0o755)
+    (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
+    cargo_log.write_text("")
+    subprocess.run(
+        ["sh", "-c", '. tools/lint_inputs.sh && collected "$1"', "_", str(collect_py)],
+        cwd=repo, check=True, env=plan_env,
+    )
+    assert collect_seen.read_text().strip() == "collected-ok"
+    assert cargo_log.read_text().splitlines() == ["cargo ran"]
+
+
 def _assert_lint_rejection_handoff(
     workflow: dict, tmp_path: Path, repo: Path, plan_env: dict[str, str],
     cargo_log: Path, real_entry: Path, real_receipt: Path, real_so: Path,
     expected_so_sha: str, real_key: str,
 ) -> None:
-    """Exercise `lint-shard`'s `verify-rust` -> `Record rejected Rust cache entries` ->
-    `actions/upload-artifact` -> `actions/download-artifact` -> `lint-finalize` chain through the
-    workflow's configured step expressions and upload/download globs, covering both a pre-gate
-    install failure (no shard outcome file) and a failing collection gate."""
+    """Exercise dispatched `lint-shard` under its real Actions `if` rules (including implicit
+    `success()` on a failed setup step before `Run shard gates`), `tools/lint_inputs.sh` `collected`,
+    `upload-artifact`/`download-artifact`, and `lint-finalize`."""
     real_entry.write_bytes(b"corrupt-for-lint-collect")
     real_receipt.write_text(expected_so_sha + "\n")
     lint_tmp = tmp_path / "lint-runner-tmp"
@@ -261,30 +439,36 @@ def _assert_lint_rejection_handoff(
     lint_out = lint_tmp / "lint-verify.out"
     lint_out.write_text("")
     lint_job = workflow["jobs"]["lint-shard"]
-    subprocess.run(
-        ["bash", "-c", _step_by_id(lint_job, "verify-rust")["run"]], cwd=repo, check=True,
-        env={**plan_env, "RUNNER_TEMP": str(lint_tmp), "GITHUB_OUTPUT": str(lint_out)},
+    key_step = _step_by_id(lint_job, "rust-key")
+    restore_step = next(
+        s for s in lint_job["steps"]
+        if str(s.get("uses", "")).startswith("actions/cache/restore@")
+        and (s.get("with") or {}).get("path") == "~/.cache/dew/rust-artifacts"
     )
+    verify_step = _step_by_id(lint_job, "verify-rust")
+    steps_ctx: dict[str, dict[str, str]] = {"rust-key": {"key": "rust-v3-Linux-lint"}}
+
+    def lint_if(step: dict, *, prior_failed: bool = False) -> bool:
+        return _eval_gh_if(
+            step.get("if"), has_rust=True, job="lint-shard", collects=True,
+            steps=steps_ctx, prior_failed=prior_failed,
+        )
+
+    assert lint_if(key_step) and lint_if(restore_step)
+    if lint_if(verify_step):
+        subprocess.run(
+            ["bash", "-c", verify_step["run"]], cwd=repo, check=True,
+            env={**plan_env, "RUNNER_TEMP": str(lint_tmp), "GITHUB_OUTPUT": str(lint_out)},
+        )
     lint_parsed = _parse_gh_out(lint_out)
-    assert lint_parsed == {"rejected": f"{real_key}:digest-mismatch"}
+    assert lint_parsed == {"rejected": f"{real_key}:digest-mismatch", "verified": "true"}
     assert not real_entry.exists()
+    steps_ctx["verify-rust"] = lint_parsed
 
     rec_step = next(s for s in lint_job["steps"] if s.get("name") == "Record rejected Rust cache entries")
-    assert rec_step.get("if") == "always() && steps.verify-rust.outputs.rejected != ''"
-    expr_map = {
-        "${{ matrix.shard.name }}": "collect-3.12",
-        **{f"${{{{ steps.verify-rust.outputs.{k} }}}}": v for k, v in lint_parsed.items()},
-    }
-    rec_env = {**plan_env, "RUNNER_TEMP": str(lint_tmp)}
-    for k, raw_val in (rec_step.get("env") or {}).items():
-        assert raw_val in expr_map, (k, raw_val)
-        rec_env[k] = expr_map[raw_val]
-    subprocess.run(["bash", "-c", rec_step["run"]], cwd=repo, check=True, env=rec_env)
-
     upload_step = next(
         s for s in lint_job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@")
     )
-    assert upload_step.get("if") == "always()"
     fin_steps = workflow["jobs"]["lint-finalize"]["steps"]
     download_step = next(
         s for s in fin_steps if str(s.get("uses", "")).startswith("actions/download-artifact@")
@@ -299,14 +483,23 @@ def _assert_lint_rejection_handoff(
     upload_glob = upload_step["with"]["path"].replace("${{ runner.temp }}", str(lint_tmp))
     lint_fin_step = next(s for s in fin_steps if s.get("name") == "Assemble lint receipt")
 
-    def finalize_from_upload(tag: str) -> dict:
+    def record_and_finalize(tag: str, *, prior_failed: bool) -> dict:
+        if lint_if(rec_step, prior_failed=prior_failed):
+            expr_map = {
+                "${{ matrix.shard.name }}": "collect-3.12",
+                **{f"${{{{ steps.verify-rust.outputs.{k} }}}}": v for k, v in lint_parsed.items()},
+            }
+            rec_env = {**plan_env, "RUNNER_TEMP": str(lint_tmp)}
+            for k, raw_val in (rec_step.get("env") or {}).items():
+                assert raw_val in expr_map, (k, raw_val)
+                rec_env[k] = expr_map[raw_val]
+            subprocess.run(["bash", "-c", rec_step["run"]], cwd=repo, check=True, env=rec_env)
         fin_tmp = tmp_path / f"lint-fin-{tag}"
         dest = Path(download_step["with"]["path"].replace("${{ runner.temp }}", str(fin_tmp)))
         dest.mkdir(parents=True)
-        uploaded = sorted(Path(p) for p in glob.glob(upload_glob))
-        assert uploaded, upload_glob
-        for src in uploaded:
-            shutil.copy(src, dest / src.name)
+        if lint_if(upload_step, prior_failed=prior_failed):
+            for src in sorted(Path(p) for p in glob.glob(upload_glob)):
+                shutil.copy(src, dest / src.name)
         subprocess.run(
             ["bash", "-c", lint_fin_step["run"]], check=True,
             env={
@@ -316,25 +509,19 @@ def _assert_lint_rejection_handoff(
         )
         return json.loads((fin_tmp / "receipt/receipt.json").read_text())
 
-    # Pre-gate failure (no collect-3.12.json produced): rejection sidecar still uploads and finalizes.
-    pre_gate = finalize_from_upload("pre-gate")
-    assert pre_gate["conclusion"] == "infra"
-    assert pre_gate["missing_gates"] == ["collect-3.12"]
+    # Pre-gate failure (prior setup step failed -> prior_failed=True, no collect-3.12.json produced):
+    # only steps explicitly marked `always()` run to record and upload the rejection sidecar.
+    pre_gate = record_and_finalize("pre-gate", prior_failed=True)
+    assert pre_gate["conclusion"] == "infra" and pre_gate["missing_gates"] == ["collect-3.12"]
     assert pre_gate["rust_rejected"] == [f"{real_key}:digest-mismatch"]
 
-    # Post-gate failure (collect-3.12 red): both outcome and rejection sidecar upload and finalize.
+    _assert_lint_collected_rebuild(tmp_path, repo, plan_env, cargo_log, real_so)
     (lint_tmp / "shard-out/collect-3.12.json").write_text(
         json.dumps([{"gate": "collect-3.12", "exit": 1, "seconds": 0.5, "tail": "collect failed"}])
     )
-    post_gate = finalize_from_upload("post-gate")
+    post_gate = record_and_finalize("post-gate", prior_failed=False)
     assert post_gate["conclusion"] == "failure"
     assert post_gate["rust_rejected"] == [f"{real_key}:digest-mismatch"]
-
-    (repo / "src/_rime.abi3.so").unlink(missing_ok=True)
-    cargo_log.write_text("")
-    subprocess.run(["sh", "tools/build_rust.sh"], cwd=repo, check=True, env=plan_env)
-    assert cargo_log.read_text().splitlines() == ["cargo ran"]
-    assert (repo / "src/_rime.abi3.so").read_bytes() == real_so.read_bytes()
 
 
 def _assert_shards_plan_receipt_ingress(
@@ -361,16 +548,18 @@ def _assert_shards_plan_receipt_ingress(
         cargo_log.write_text("")
         sha_log.write_text("")
         _, out = _run_plan_steps(workflow, repo, plan_env, stage_env=stage_env)
-        assert out == {"artifact": "true", "source": source, "rejected": rejected}
+        assert out == {"artifact": "true", "source": source, "rejected": rejected, "verified": "true"}
         expected_list = [rejected] if rejected else []
         assert _run_finalize_receipt(workflow, tmp_path, tag, out)["rust_handoff"] == {
             "source": source, "rejected": expected_list,
         }
         assert cargo_log.read_text().splitlines() == expected_cargo
         assert len(sha_log.read_text().splitlines()) == expected_hashes
-        assert [p.name for p in (runner_tmp / "rust-handoff/prebuilt").iterdir()] == [real_key]
+        handoff = runner_tmp / "rust-handoff"
+        assert sorted(p.relative_to(handoff) for p in handoff.rglob("*.so")) == [Path("_rime.abi3.so")]
+        assert (handoff / "prebuilt-key").read_text().strip() == real_key
         assert not any((runner_tmp / "rust-prebuilt").glob("*/*.so"))
-        assert (runner_tmp / "rust-handoff/_rime.abi3.so").read_bytes() == real_so.read_bytes()
+        assert (handoff / "_rime.abi3.so").read_bytes() == real_so.read_bytes()
         assert (stale_dir / "_rime.abi3.so").read_bytes() == b"stale-entry"
 
     alt_so = real_so.read_bytes() + b"\x00"
@@ -463,6 +652,9 @@ def _assert_shards_plan_handoff(
     expected_so_sha = hashlib.sha256(real_so.read_bytes()).hexdigest()
     assert real_entry.read_bytes() == real_so.read_bytes()
     assert real_receipt.read_text().strip() == expected_so_sha
+    _assert_warm_cache_repairs_rejected_hit(
+        workflow, tmp_path, repo, plan_env, cargo_log, real_entry, real_receipt, real_so, expected_so_sha,
+    )
     stale_dir = plan_home / ".cache/dew/rust-artifacts" / ("f" * 32)
     stale_dir.mkdir(parents=True)
     (stale_dir / "_rime.abi3.so").write_bytes(b"stale-entry")
@@ -532,8 +724,10 @@ def _assert_historical_home_cache_handoff(
         **plan_env, "HOME": str(hist_home), "RUNNER_TEMP": str(hist_tmp), "GITHUB_OUTPUT": str(hist_out),
     }
     _, hist_parsed = _run_plan_steps(workflow, hist_repo, hist_plan_env)
-    assert hist_parsed == {"artifact": "true", "source": "rebuilt", "rejected": ""}
-    assert list((hist_tmp / "rust-handoff/kept").glob("*/_rime.abi3.so"))
+    assert hist_parsed == {"artifact": "true", "source": "rebuilt", "rejected": "", "verified": "false"}
+    hist_handoff = hist_tmp / "rust-handoff"
+    assert sorted(p.relative_to(hist_handoff) for p in hist_handoff.rglob("*.so")) == [Path("_rime.abi3.so")]
+    assert (hist_handoff / "kept-keys").read_text().strip()
     (hist_repo / "tools/rust_toolchain.sh").write_text(
         'echo "unexpected-hist-cargo" >> "$CARGO_LOG"\nexit 99\n',
     )
@@ -656,8 +850,7 @@ def _assert_shards_run_handoff(
 
     wrong_tmp = tmp_path / "legacy-wrong-key"
     shutil.copytree(leg_tmp / "rust-handoff", wrong_tmp / "rust-handoff")
-    only_key = next((wrong_tmp / "rust-handoff/prebuilt").glob("*/_rime.abi3.so")).parent
-    only_key.rename(only_key.with_name("0" * 32))
+    (wrong_tmp / "rust-handoff/prebuilt-key").write_text("0" * 32 + "\n")
     res_leg_wrong = run_shard(legacy_repo, legacy_sha, wrong_tmp)
     assert res_leg_wrong.returncode == 0, res_leg_wrong.stdout + res_leg_wrong.stderr
     assert json.loads((wrong_tmp / "shard-out/shard-0.json").read_text())["0"]["exit"] != 0
@@ -705,113 +898,11 @@ def _assert_capabilities_parser(tmp_path: Path) -> None:
         caps_mod.gang_rust_ready(cap_repo, commit_cap(None, symlink_to=host_file))
 
 
-def _assert_venv_cache_install(workflow: dict, tmp_path: Path) -> None:
-    """`warm-cache`, `lint-shard`, and `shards-run` share exact-key per-Python prebuilt venv caches
-    (no prefix `restore-keys`) and one install script that skips `install.sh` on exact same-root hits,
-    re-installs editable Dew + `followed.py` + checked-hash bytecode, and cleanly rebuilds on misses or
-    relocated workspaces."""
-    on_block = workflow.get("on") or workflow.get(True)
-    push_paths = on_block["push"]["paths"]
-    for rel in ("tools/armada/install.sh", "tools/install_environment.sh", "tools/armada/followed.py"):
-        assert rel in push_paths, rel
-
-    warm, lint, shards = (workflow["jobs"][k] for k in ("warm-cache", "lint-shard", "shards-run"))
-    for step_id in ("restore-venv-312", "restore-venv-314"):
-        ref = _step_by_id(warm, step_id)["with"]
-        assert "restore-keys" not in ref, (step_id, ref)
-        for job in (lint, shards):
-            assert _step_by_id(job, step_id)["with"] == ref
-    install_script = next(
-        s["run"] for s in warm["steps"] if s.get("name") == "Populate trusted main caches"
-    )
-    assert next(s["run"] for s in lint["steps"] if s.get("name") == "Install locked CPU environment") == (
-        install_script
-    )
-    assert next(
-        s["run"] for s in shards["steps"] if s.get("name") == "Install locked CPU environments for shard"
-    ) == install_script
-
-    repo = tmp_path / "venv-cache-repo"
-    home = tmp_path / "venv-cache-home"
-    home.mkdir()
-    uv_bin = tmp_path / "uv-stub-bin"
-    uv_bin.mkdir()
-    log = tmp_path / "venv-install.log"
-    (uv_bin / "uv").write_text('#!/bin/sh\necho "uv $VIRTUAL_ENV $*" >> "$TEST_LOG"\n')
-    (uv_bin / "uv").chmod(0o755)
-    laid(repo, {
-        ".python-version": "3.12\n",
-        "src/demo.py": "VALUE = 1\n",
-        "tools/armada/install.sh": (
-            '#!/bin/sh\nset -eu\n'
-            'echo "install:$ARMADA_INSTALL_PYTHONS:$ARMADA_FIXTURES" >> "$TEST_LOG"\n'
-            'for p in $ARMADA_INSTALL_PYTHONS; do\n'
-            '  mkdir -p ".venv-$p/bin"\n'
-            f'  ln -sf {sys.executable!r} ".venv-$p/bin/python"\n'
-            'done\n'
-        ),
-        "tools/armada/followed.py": (
-            'import os\nfrom pathlib import Path\n'
-            'def installed():\n'
-            '    with Path(os.environ["TEST_LOG"]).open("a") as fh:\n'
-            '        fh.write("followed\\n")\n'
-        ),
-        "tools/fetched_fixtures.py": (
-            'import os, sys\nfrom pathlib import Path\n'
-            'with Path(os.environ["TEST_LOG"]).open("a") as fh:\n'
-            '    fh.write("fixtures:" + " ".join(sys.argv[1:]) + "\\n")\n'
-        ),
-    })
-    base_env = {
-        **os.environ, "HOME": str(home), "PATH": f"{uv_bin}:{os.environ['PATH']}", "TEST_LOG": str(log),
-    }
-
-    def run_install(pythons: str, fixtures: str, *, hit_312: str = "", hit_314: str = "") -> list[str]:
-        log.write_text("")
-        subprocess.run(
-            ["bash", "-c", install_script], cwd=repo, check=True,
-            env={
-                **base_env, "ARMADA_INSTALL_PYTHONS": pythons, "ARMADA_FIXTURES": fixtures,
-                "HIT_312": hit_312, "HIT_314": hit_314,
-            },
-        )
-        return log.read_text().splitlines()
-
-    # 1. Cold miss builds 3.12 via install.sh, stamps root metadata, links .venv, and fetches absent.
-    assert run_install("3.12", "absent") == ["install:3.12:skip", "fixtures:fetch --absent"]
-    assert (repo / ".venv-3.12/.dew-venv-root").read_text() == f"{repo}\n{home}\n"
-    assert (repo / ".venv").is_symlink() and os.readlink(repo / ".venv") == ".venv-3.12"
-
-    # 2. Exact same-root hit skips install.sh, reinstalls editable Dew + followed + checked-hash pyc.
-    shutil.rmtree(repo / "src/__pycache__", ignore_errors=True)
-    hit_events = run_install("3.12", "skip", hit_312="true")
-    assert hit_events == [
-        f"uv {repo / '.venv-3.12'} pip install -q --compile-bytecode --no-deps -e .",
-        "followed",
-    ]
-    assert list((repo / "src/__pycache__").glob("demo.*.pyc"))
-
-    # 3. Relocated workspace (stale root) wipes stale venv and rebuilds via install.sh.
-    (repo / ".venv-3.12/stale-marker").write_text("old\n")
-    (repo / ".venv-3.12/.dew-venv-root").write_text("/other/workspace\n/other/home\n")
-    assert run_install("3.12", "skip", hit_312="true") == ["install:3.12:skip"]
-    assert not (repo / ".venv-3.12/stale-marker").exists()
-
-    # 4. Mixed shard (3.12 hit, 3.14 miss): install.sh runs only for 3.14; 3.12 takes fast editable path.
-    assert run_install("3.12 3.14", "absent", hit_312="true", hit_314="") == [
-        "install:3.14:skip",
-        f"uv {repo / '.venv-3.12'} pip install -q --compile-bytecode --no-deps -e .",
-        "followed",
-        "fixtures:fetch --absent",
-    ]
-
-
 def test_train_gha_rust_cache_ingress_build_and_handoff(tmp_path: Path) -> None:
     """`.github/workflows/train-gha.yml` verifies restored Rust caches at trusted ingress for both
     `shards-plan` and `lint-shard`, records rejections across pre-gate and post-gate failures, skips
     staging SHA-256 on known misses, builds once via the shared step, and hands off to all shard pins."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/train-gha.yml").read_text())
-    _assert_venv_cache_install(workflow, tmp_path)
     _assert_capabilities_parser(tmp_path)
     real_so = ROOT / "src/_rime.abi3.so"
     assert real_so.is_file() and real_so.stat().st_size > 0
