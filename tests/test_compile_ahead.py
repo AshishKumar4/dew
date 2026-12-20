@@ -280,7 +280,7 @@ def _check_pretrace_fit_and_migration(
     import pickle
 
     from dew.training import compiler as compiler_mod
-    from dew.training.ahead import AheadOfTime, Executable
+    from dew.training.ahead import AheadOfTime, Executable, step_batch
 
     # Row 18795: base-produced AheadOfTime file (without `pretrace_key`/`copies`) migrates cleanly.
     legacy = copy.copy(fit_ahead)
@@ -370,7 +370,7 @@ def _check_pretrace_fit_and_rollback(
     admission, rung rollback on miss, `examples` budget keying, single-source TPU compiler sealing,
     pre-links rank agreement, `agreed_values` error propagation, content-addressed autotune cache dir,
     cross-host `_handed_ahead` agreement, stateful `b1` horizons, and resume-aware AOT lowering."""
-    from dew.training.ahead import Executable
+    from dew.training.ahead import Executable, step_batch
     from dew.training.planning import Planned, Room
 
     # Stale artifact carrying stricter rung settings must not mutate the compiler's base rung on miss.
