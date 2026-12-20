@@ -53,21 +53,40 @@ def recorded_tests() -> dict[str, list[float]]:
     return recorded_plan().units
 
 
-def weights(files: list[str], timings: dict, python: str = ci.PYTHONS[0]) -> dict[str, float | None]:
-    """Each file's seconds on the fleet under `python`, as its runs measured them: armada's estimate of its
-    whole runs, or its rows' sum at the cut they name where the timings hold none (`measured_cut`: the fleet
-    keeps a plan's rows from run to run, and drops the file timings a run did not itself measure, ledger
-    5579); None for a file the fleet has not timed whole or at every group of a cut, which the plan estimates
-    (`estimated`). No record's seconds weigh it as measured: the durations record times tests on the hosts
-    and caches of the runs it folded, and the fleet measured what its tasks take
-    (829caf4ff's cold suite: groups weighed by the record and a flat cold charge ran a median 13% of their
-    weight)."""
-    measured: dict[str, float | None] = {}
+class MeasuredWeight(NamedTuple):
+    """A file's measured fleet duration paired with its winning source table (`'files'` or `'rows'`) and cut."""
+
+    seconds: float
+    source: str
+    cut: int
+
+
+def measured_weights(
+    files: list[str], timings: dict, python: str = ci.PYTHONS[0],
+) -> dict[str, MeasuredWeight | None]:
+    """Each file's seconds on the fleet under `python`, paired with the source table (`'files'` or `'rows'`)
+    and cut count that supplied it: armada's estimate of its whole runs, or its rows' sum at the cut they
+    name where the timings hold none (`measured_cut`: the fleet keeps a plan's rows from run to run, and
+    drops the file timings a run did not itself measure, ledger 5579); None for a file the fleet has not
+    timed whole or at every group of a cut, which the plan estimates (`estimated`)."""
+    measured: dict[str, MeasuredWeight | None] = {}
+    whole_files = timings.get("files", {})
     for name in files:
-        held = timings.get("files", {}).get(ci.row(python, name, ""))
-        cut = ci.measured_cut(timings, python, name) if held is None else None
-        measured[name] = held if held is not None else cut[0] if cut is not None else None
+        held = whole_files.get(ci.row(python, name, ""))
+        if held is not None:
+            measured[name] = MeasuredWeight(held, "files", 1)
+        else:
+            cut = ci.measured_cut(timings, python, name)
+            measured[name] = None if cut is None else MeasuredWeight(cut[0], "rows", cut[1])
     return measured
+
+
+def weights(files: list[str], timings: dict, python: str = ci.PYTHONS[0]) -> dict[str, float | None]:
+    """Each file's measured fleet seconds under `python` (`measured_weights`), without source provenance."""
+    return {
+        name: None if item is None else item.seconds
+        for name, item in measured_weights(files, timings, python).items()
+    }
 
 
 def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | None:

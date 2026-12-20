@@ -862,10 +862,12 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     return ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
 
 
-def _measured_basis(timings: dict, python: str, name: str, cut: int, recorded) -> float | None:
+def _measured_basis(
+    timings: dict, python: str, name: str, cut: int, recorded, *, source: str = "rows",
+) -> float | None:
     """The recorded test-work sum on the same warm/cold basis as `name`'s prior measured `cut` rows:
-    None when every prior row of the cut is marked cold in `timings['cold_rows']` (or `'cold_files'`
-    for a whole-file `timings['files']` measure), else the sum over each group's cold or warm unit
+    None when every prior row of the cut is marked cold in its own provenance table (`'cold_files'`
+    when `source == 'files'`, else `'cold_rows'`), else the sum over each group's cold or warm unit
     weights matching its own tag."""
     if name not in recorded.warm_units:
         return None
@@ -873,7 +875,7 @@ def _measured_basis(timings: dict, python: str, name: str, cut: int, recorded) -
     warm = recorded.warm_units[name]
     if cut <= 1:
         key = ci.row(python, name, "")
-        cold_whole = set(timings.get("cold_files", ())) if key in timings.get("files", {}) else cold_rows
+        cold_whole = set(timings.get("cold_files", ())) if source == "files" else cold_rows
         return None if key in cold_whole else sum(warm)
     cold = recorded.units[name]
     groups = [run for run in ci.session.groups(cold, cut) if run]
@@ -893,28 +895,30 @@ def _measured_basis(timings: dict, python: str, name: str, cut: int, recorded) -
 
 def file_weights(files: list[str], timings: dict, python: str, recorded
                  ) -> tuple[dict[str, float | None], dict[str, "Imputed"]]:
-    """Each of `files`' seconds under `python`, as the fleet measured it (`weights`), else as estimated
-    (`estimated`), floored at its recorded cold total plus any warm-measured setup where standing non-site
-    tests carry cold entries (`recorded.cold_floors`, `recorded.warm_totals`), None where neither; and those
-    estimated, each named on stderr as an estimate with its cut and how many of its groups were imputed, never
-    taken for a measure."""
-    timed = ci.weights(files, timings, python)
-    guessed = ci.estimated([name for name, seconds in timed.items() if seconds is None], timings, python,
+    """Each of `files`' seconds under `python`, as the fleet measured it (`measured_weights`), else as
+    estimated (`estimated`), floored at its recorded cold total plus any warm-measured setup where standing
+    non-site tests carry cold entries (`recorded.cold_floors`, `recorded.warm_units`), None where neither;
+    and those estimated, each named on stderr as an estimate with its cut and how many of its groups were
+    imputed, never taken for a measure."""
+    timed = ci.measured_weights(files, timings, python)
+    guessed = ci.estimated([name for name, item in timed.items() if item is None], timings, python,
                            recorded.units)
     if guessed:
         print(f"plan: {python}: {len(guessed)} files weighed by estimate, no measure of theirs whole: "
               + json.dumps({name: [round(each.seconds), each.cut, each.imputed]
                             for name, each in sorted(guessed.items())}), file=sys.stderr)
-    merged = {**timed, **{name: each.seconds for name, each in guessed.items()}}
+    merged: dict[str, float | None] = {
+        **{name: None if item is None else item.seconds for name, item in timed.items()},
+        **{name: each.seconds for name, each in guessed.items()},
+    }
     if recorded.cold_floors:
         floored: dict[str, float | None] = {}
         for name, seconds in merged.items():
             if seconds is not None and name in recorded.cold_floors:
-                if timed.get(name) is not None:
-                    has_whole = ci.row(python, name, "") in timings.get("files", {})
-                    measured = None if has_whole else ci.measured_cut(timings, python, name)
-                    cut = measured[1] if measured is not None else 1
-                    basis = _measured_basis(timings, python, name, cut, recorded)
+                if (measured_item := timed.get(name)) is not None:
+                    basis = _measured_basis(
+                        timings, python, name, measured_item.cut, recorded, source=measured_item.source,
+                    )
                     extra = max(seconds - basis, 0.0) if basis is not None else 0.0
                     floored[name] = max(seconds, recorded.cold_floors[name] + extra)
                 else:
