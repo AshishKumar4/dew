@@ -4,11 +4,26 @@ ends, so the task's next attempt, recalled while it ran, sets them aside and goe
 (tools/armada/ci.py `resumed`, armada's ARMADA_RESUME). Loaded by a CI task's pytest beside executed.py;
 writes nothing outside a task."""
 
+import importlib.util
 import json
 import os
+import sys
 import types
 from collections.abc import Callable
 from pathlib import Path
+
+
+def _peaks() -> types.ModuleType:
+    """Load `peaks.py` beside this module without relying on `sys.path` or pulling it into `WHOLE_HARNESS`."""
+    loaded = sys.modules.get("armada_peaks")
+    if loaded is not None:
+        return loaded
+    spec = importlib.util.spec_from_file_location("armada_peaks", Path(__file__).with_name("peaks.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["armada_peaks"] = module
+    spec.loader.exec_module(module)
+    return module
 
 PROGRESS = "progress.jsonl"
 """The file of the tests a task passed, a JSON line each: its node id, its seconds (its setup's, call's and
@@ -77,19 +92,13 @@ def pytest_runtest_logreport(report) -> None:
 
 
 def task_scoped() -> bool:
-    """Whether this process runs inside an isolated per-task cgroup (never a shared runner VM such as
-    GitHub Actions running concurrent shard workers inside one shared cgroup)."""
-    return os.environ.get("GITHUB_ACTIONS") != "true" and os.environ.get("DEW_SHARED_CGROUP") != "1"
+    """Delegate peak isolation check to `peaks.py` (outside `WHOLE_HARNESS`)."""
+    return _peaks().task_scoped()
 
 
 def task_peak(host: types.ModuleType) -> int | None:
-    """This task's resident peak in bytes so far: its isolated cgroup's (cgroup v2's memory.peak), read by
-    Dew's one cgroup reader through `host`. None on shared runner cgroups (`task_scoped`) or where the
-    cgroup states no peak."""
-    if not task_scoped():
-        return None
-    reader = host.cgroups()
-    return reader.memory_peak(reader.own(host.cgroup_root()))
+    """Delegate isolated cgroup peak reading to `peaks.py` (outside `WHOLE_HARNESS`)."""
+    return _peaks().task_peak(host)
 
 
 

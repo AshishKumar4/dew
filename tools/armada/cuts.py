@@ -8,7 +8,7 @@ tests a task cuts a file by are session.py's (`session.groups`), which ci.py han
 import math
 import re
 import statistics
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import NamedTuple
 
 CUT = re.compile(r"(\d+)/(\d+)")
@@ -36,18 +36,40 @@ def _observed_prior(
     setup: float,
     keep_limit: float,
     measured_shards: Mapping[int, float] | None,
-) -> tuple[list[range], list[float], list[float], list[tuple[range, float]], float | None]:
-    """For a prior multi-shard cut's `raw_prior` ranges (preserving 1-based indices across empty
-    trailing ranges after test deletions), return `(non_empty_runs, est_weights, obs_weights,
-    indexed_observations, orphaned_deadline)` where `orphaned_deadline` captures any over-budget
-    observation whose historical index now maps to an empty or out-of-range shard."""
+    unit_nodes: list[frozenset[str]] | None = None,
+    shard_members: Mapping[int, Collection[str]] | None = None,
+) -> tuple[list[range], list[float], list[float], list[tuple[range, float]],
+           float | None, list[tuple[frozenset[str], float]]]:
+    """Map prior `measured_shards` onto current `raw_prior` ranges without falsely assigning a shifted
+    deadline to a different surviving test (row 19072):
+    - When `shard_members` provides original node membership for shard `index`, resolve that shard against
+      `unit_nodes` by actual surviving member IDs (`member_deadlines`) rather than numeric index.
+    - When `shard_members` is absent and `raw_prior` has any empty range (test deletion shifted indices),
+      retain every over-budget observation as file-scope `orphaned_deadline` instead of binding it to a
+      shifted index.
+    - Otherwise (intact shard count without explicit member history), match positionally."""
     runs: list[range] = []
     est_weights: list[float] = []
     obs_weights: list[float] = []
     observed: list[tuple[range, float]] = []
     orphaned: list[float] = []
+    member_deadlines: list[tuple[frozenset[str], float]] = []
+    shifted = any(not run for run in raw_prior)
+    handled: set[int] = set()
+    if measured_shards and shard_members and unit_nodes:
+        for index, obs in measured_shards.items():
+            if index not in shard_members:
+                continue
+            handled.add(index)
+            if obs <= keep_limit:
+                continue
+            surviving = frozenset(
+                node for unit in unit_nodes for node in unit if node in shard_members[index]
+            )
+            if surviving:
+                member_deadlines.append((surviving, obs))
     for index, run in enumerate(raw_prior, start=1):
-        obs = measured_shards.get(index) if measured_shards else None
+        obs = None if index in handled else (measured_shards.get(index) if measured_shards else None)
         if not run:
             if obs is not None and obs > keep_limit:
                 orphaned.append(obs)
@@ -56,15 +78,19 @@ def _observed_prior(
         runs.append(run)
         est_weights.append(est)
         if obs is not None:
-            observed.append((run, obs))
-            obs_weights.append(max(est, obs))
+            if shifted and obs > keep_limit:
+                orphaned.append(obs)
+                obs_weights.append(est)
+            else:
+                observed.append((run, obs))
+                obs_weights.append(max(est, obs))
         else:
             obs_weights.append(est)
     if measured_shards:
         for index, obs in measured_shards.items():
-            if (index < 1 or index > len(raw_prior)) and obs > keep_limit:
+            if index not in handled and (index < 1 or index > len(raw_prior)) and obs > keep_limit:
                 orphaned.append(obs)
-    return runs, est_weights, obs_weights, observed, max(orphaned, default=None)
+    return runs, est_weights, obs_weights, observed, max(orphaned, default=None), member_deadlines
 
 
 def _coarse_floor(run: range, observed: list[tuple[range, float]]) -> float:
@@ -142,15 +168,20 @@ def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float
 def baseline_setup(session, tests: list[float], seconds: float, cut: int, *,
                    limit: float | None = None, measured_tests: float | None = None,
                    measured_shards: Mapping[int, float] | None = None,
+                   shard_basis: Mapping[int, float] | None = None,
                    raw_prior: list[range] | None = None) -> float:
-    """Reusable per-group setup derived from non-over-budget shard observations when a cut mixes normal
-    and over-budget shards, otherwise `cut_setup` against `measured_tests` (shared by `split_plan` and
-    cross-cut baseline projection in `planning.file_weights`)."""
+    """Reusable per-group setup derived strictly from matched non-over-budget shard observations when a
+    cut mixes normal and over-budget shards (honoring per-shard warm/cold `shard_basis` on mixed cuts,
+    row 19073), otherwise `cut_setup` against `measured_tests`."""
     cap = session.WALL_CAP * session.WALL_FILL if limit is None else limit
-    if cut > 1 and measured_shards and measured_tests is None:
+    if cut > 1 and measured_shards and (measured_tests is None or shard_basis is not None):
         prior = session.groups(tests, cut) if raw_prior is None else raw_prior
         normal = [
-            (obs, sum(tests[run.start:run.stop]))
+            (
+                obs,
+                shard_basis[idx] if shard_basis is not None and idx in shard_basis
+                else sum(tests[run.start:run.stop]),
+            )
             for idx, run in enumerate(prior, start=1)
             if run and (obs := measured_shards.get(idx)) is not None and obs <= cap
         ]
@@ -159,8 +190,31 @@ def baseline_setup(session, tests: list[float], seconds: float, cut: int, *,
     return cut_setup(tests, seconds, cut, measured_tests=measured_tests)
 
 
+def _apply_member_deadlines(
+    runs: list[range],
+    groups: list[CutGroup],
+    unit_nodes: list[frozenset[str]] | None,
+    member_deadlines: list[tuple[frozenset[str], float]],
+) -> list[CutGroup]:
+    """Attach exact surviving-member deadlines onto `runs`: full containment floors the single owning
+    group's weight; split membership attaches non-additive `unresolved_deadline` to overlapping groups."""
+    if not member_deadlines or not unit_nodes:
+        return groups
+    run_sets = [frozenset().union(*unit_nodes[run.start:run.stop]) for run in runs]
+    weights = [g.weight for g in groups]
+    unresolved = [g.unresolved_deadline for g in groups]
+    for members, obs in member_deadlines:
+        hit = [idx for idx, nodes in enumerate(run_sets) if nodes & members]
+        if len(hit) == 1:
+            weights[hit[0]] = max(weights[hit[0]], obs)
+        elif len(hit) > 1:
+            for idx in hit:
+                unresolved[idx] = max(unresolved[idx] or 0.0, obs)
+    return [CutGroup(w, u) for w, u in zip(weights, unresolved, strict=True)]
+
+
 def _with_orphan(groups: list[CutGroup], orphaned_deadline: float | None) -> list[CutGroup]:
-    """Attach a file-scope `orphaned_deadline` when a deletion emptied an over-budget shard's range."""
+    """Attach a file-scope `orphaned_deadline` when a deletion shifted or emptied an over-budget shard."""
     if orphaned_deadline is None:
         return groups
     return [
@@ -171,13 +225,14 @@ def _with_orphan(groups: list[CutGroup], orphaned_deadline: float | None) -> lis
 
 def _finer_groups(tests: list[float], runs: list[range], setup: float, keep_limit: float,
                   observed: list[tuple[range, float]],
-                  orphaned_deadline: float | None = None) -> list[CutGroup]:
+                  orphaned_deadline: float | None = None,
+                  unit_nodes: list[frozenset[str]] | None = None,
+                  member_deadlines: Sequence[tuple[frozenset[str], float]] = ()) -> list[CutGroup]:
     """Build finer-recut groups preserving contained floors on additive weights and attaching non-additive
     `unresolved_deadline` provenance whenever an over-cap observed shard is split or orphaned."""
+    kept_runs = [run for run in runs if run]
     groups: list[CutGroup] = []
-    for run in runs:
-        if not run:
-            continue
+    for run in kept_runs:
         est = sum(tests[run.start:run.stop]) + setup
         contained = sum(obs for prior, obs in observed if run.start <= prior.start and prior.stop <= run.stop)
         unresolved = max(
@@ -190,17 +245,18 @@ def _finer_groups(tests: list[float], runs: list[range], setup: float, keep_limi
             default=None,
         )
         groups.append(CutGroup(max(est, contained), unresolved))
+    groups = _apply_member_deadlines(kept_runs, groups, unit_nodes, list(member_deadlines))
     return _with_orphan(groups, orphaned_deadline)
 
 
 def split_plan(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
                measured_tests: float | None = None,
-               measured_shards: Mapping[int, float] | None = None) -> list[CutGroup]:
+               measured_shards: Mapping[int, float] | None = None,
+               shard_basis: Mapping[int, float] | None = None,
+               unit_nodes: list[frozenset[str]] | None = None,
+               shard_members: Mapping[int, Collection[str]] | None = None) -> list[CutGroup]:
     """The planned groups (`CutGroup`: additive weight plus optional non-additive `unresolved_deadline`
-    provenance) for a file that took `seconds` as `cut` groups. Retains the cut while its heaviest observed
-    group fits `_keep_limit`, preserves observed floors when unattributed timeouts cannot be improved by
-    recutting, and carries `unresolved_deadline` provenance when recorded weights drive a finer recut across
-    an over-cap observed shard or when test deletion empties a historical over-cap shard range."""
+    provenance) for a file that took `seconds` as `cut` groups."""
     keep_limit = _keep_limit(session, target)
     test_total = sum(tests)
     if test_total <= 0:
@@ -209,15 +265,17 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
     raw_prior = session.groups(tests, cut) if cut > 1 else []
     setup = baseline_setup(
         session, tests, seconds, cut, limit=keep_limit,
-        measured_tests=measured_tests, measured_shards=measured_shards, raw_prior=raw_prior,
+        measured_tests=measured_tests, measured_shards=measured_shards,
+        shard_basis=shard_basis, raw_prior=raw_prior,
     )
     total = (
         max(seconds, test_total + cut * setup)
         if measured_tests is not None and basis < test_total
         else seconds
     )
-    prior_runs, est_prior, obs_prior, observed, orphaned = _observed_prior(
+    prior_runs, est_prior, obs_prior, observed, orphaned, member_deadlines = _observed_prior(
         tests, raw_prior, setup, keep_limit, measured_shards if cut > 1 else None,
+        unit_nodes=unit_nodes, shard_members=shard_members,
     )
     needed = math.ceil(session.KEPT * total / target)
     if cut > 2 * needed:
@@ -226,15 +284,25 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
             max(total * sum(tests[run.start:run.stop]) / test_total, _coarse_floor(run, observed))
             for run in coarse_runs
         ]
-        if coarse_weights and orphaned is None and (not observed or max(coarse_weights) <= keep_limit):
+        if (coarse_weights and orphaned is None and not member_deadlines
+                and (not observed or max(coarse_weights) <= keep_limit)):
             return [CutGroup(weight) for weight in coarse_weights]
     if prior_runs and (max(obs_prior) <= keep_limit or max(est_prior) <= keep_limit):
-        return _with_orphan([CutGroup(weight) for weight in obs_prior], orphaned)
+        groups = _apply_member_deadlines(
+            prior_runs, [CutGroup(weight) for weight in obs_prior], unit_nodes, member_deadlines,
+        )
+        return _with_orphan(groups, orphaned)
     room = min(max(target - setup, target / 2), max(session.WALL_CAP - setup, 0.0))
     count = len(session.starts(session.milliseconds(tests), round(room * 1000)))
     if prior_runs and count <= len(prior_runs):
-        return _with_orphan([CutGroup(weight) for weight in obs_prior], orphaned)
-    return _finer_groups(tests, session.groups(tests, count), setup, keep_limit, observed, orphaned)
+        groups = _apply_member_deadlines(
+            prior_runs, [CutGroup(weight) for weight in obs_prior], unit_nodes, member_deadlines,
+        )
+        return _with_orphan(groups, orphaned)
+    return _finer_groups(
+        tests, session.groups(tests, count), setup, keep_limit, observed, orphaned,
+        unit_nodes=unit_nodes, member_deadlines=member_deadlines,
+    )
 
 
 def split(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
@@ -344,11 +412,17 @@ def deadline_observation(
 
 def weighed_groups(session, tests: list[float], seconds: float, target: float,
                    measured: tuple[float, int] | None, *, measured_tests: float | None = None,
-                   measured_shards: Mapping[int, float] | None = None) -> list[CutGroup]:
+                   measured_shards: Mapping[int, float] | None = None,
+                   shard_basis: Mapping[int, float] | None = None,
+                   unit_nodes: list[frozenset[str]] | None = None,
+                   shard_members: Mapping[int, Collection[str]] | None = None) -> list[CutGroup]:
     """The planned groups (`CutGroup`) the plan runs a file as, from its recorded `tests`."""
     if measured is not None and measured[1] > 1:
-        return split_plan(session, tests, measured[0], target, measured[1],
-                          measured_tests=measured_tests, measured_shards=measured_shards)
+        return split_plan(
+            session, tests, measured[0], target, measured[1],
+            measured_tests=measured_tests, measured_shards=measured_shards,
+            shard_basis=shard_basis, unit_nodes=unit_nodes, shard_members=shard_members,
+        )
     seconds = seconds if measured is None else measured[0]
     total = sum(tests)
     return split_plan(
@@ -366,21 +440,29 @@ def weighed(session, tests: list[float], seconds: float, target: float,
     )]
 
 
+def complete_rows(held_: list[dict], *, require_tests: bool = False) -> list[dict] | None:
+    """One canonical complete-cut classifier (shared by `complete`, warm `verdicts.folded`, and cold
+    `fold.entries`, row 19078): returns `held_` in group order iff every row is green (and carries
+    `tests` when `require_tests=True`) and covers either the whole file (`""`) or exact `1/N..N/N`."""
+    if not held_ or any(row["exitCode"] != 0 or (require_tests and "tests" not in row) for row in held_):
+        return None
+    groups = {row["name"].partition("#")[2]: row for row in held_}
+    if set(groups) == {""}:
+        return [groups[""]]
+    matched = {CUT.fullmatch(group) for group in groups}
+    counts = {int(each[2]) for each in matched if each}
+    if None not in matched and len(counts) == 1 and len(groups) == (count := counts.pop()):
+        return [groups[f"{group}/{count}"] for group in range(1, count + 1)]
+    return None
+
+
 def complete(rows: Mapping[str, list[dict]]) -> dict[str, list[dict]]:
     """Each test file main's CI ran whole or as every group of one cut, from its rows by file (ci.py's
     `verdict_rows`), every row green: its rows in group order (one, its whole row, where it ran whole)."""
     found: dict[str, list[dict]] = {}
     for name, held_ in rows.items():
-        if any(row["exitCode"] != 0 for row in held_):
-            continue
-        groups = {row["name"].partition("#")[2]: row for row in held_}
-        if set(groups) == {""}:
-            found[name] = [groups[""]]
-            continue
-        matched = {CUT.fullmatch(group) for group in groups}
-        counts = {int(each[2]) for each in matched if each}
-        if None not in matched and len(counts) == 1 and len(groups) == (count := counts.pop()):
-            found[name] = [groups[f"{group}/{count}"] for group in range(1, count + 1)]
+        if (ordered := complete_rows(held_)) is not None:
+            found[name] = ordered
     return found
 
 
