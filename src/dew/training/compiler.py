@@ -9,7 +9,7 @@ import functools
 import json
 import logging
 import time
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent import futures
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -17,7 +17,7 @@ import jax
 import numpy as np
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
-from dew._coordination import agreed, agreed_count, from_every_process
+from dew._coordination import agreed, agreed_count, agreed_values, from_every_process
 from dew._records import JSON, boolean, integer, json_value, listed, record
 from dew.algebra.fusion import fit_analysis
 from dew.batch import CLOSES_WINDOW, LOOP_PASSES, Batch, Variables, at_path, placed_at
@@ -84,6 +84,7 @@ from dew.training.distributed import (
 from dew.training.guided import Trials, guided_compile
 from dew.training.memory import (
     admission,
+    admitted_or_missed,
     ceiling_headroom,
     climb_to,
     code_bytes,
@@ -770,11 +771,34 @@ def _ahead_identity(ahead: AheadOfTime | None, has_sampled: bool) -> dict[str, J
     return {"program": ahead.program, "sampled": sampled, "split": split}
 
 
+def _gather_sizer(objective, placed_vars: Variables, devices: int) -> Callable[[Mapping], int | None]:
+    """Memoize `layer_gathers` per distinct copy map within one `_planned` call so `FitSearch` and
+    `_record_pretrace` reuse the accepted candidate's gather size without re-tracing (row 18880)."""
+    cached: dict[tuple[tuple[tuple[str, ...], str], ...], int | None] = {}
+
+    def sized(copies: Mapping) -> int | None:
+        cache_key = tuple(sorted((tuple(path), jax.numpy.dtype(dt).name) for path, dt in copies.items()))
+        if cache_key not in cached:
+            cached[cache_key] = layer_gathers(objective, placed_vars, devices, copies=copies)
+        return cached[cache_key]
+
+    return sized
+
+
+def _log_frontier_probes(above, below) -> None:
+    """Log frontier rungs discovered above and below the accepted plan."""
+    for probe in above or ():
+        _log.info("above the plan, fitting at fewer microbatches: %s", probe.named())
+    for probe in below or ():
+        _log.info("below the plan, a lighter rung its search passed over that fits: %s", probe.named())
+
+
 class _PretraceInfo(NamedTuple):
     """Typed pre-trace metadata saved by `StepCompiler._planned` for `compile_ahead` packaging."""
 
     digest: str | None
     gathered: int | None
+    examples: int | None
     inspection: bool
     sampled_passes: bool
     staging_sites: tuple[str, ...]
@@ -823,9 +847,20 @@ class StepCompiler[L, E](Ladder[L, E]):
         # The loss's shape-only traces (`loss_shaped`), until the next plan is made: the run's fit check's
         # (`Trainer._whole_validated`) and its plan's candidates' read one trace.
         self._loss_shapes: dict[Hashable, tuple[tuple, bool]] = {}
-        # Pre-trace cache metadata recorded when `_planned` finishes so `compile_ahead` packages it, and any
-        # pre-trace AOT plan admitted during `Trainer._opened` before state placement (row 18791).
+        # Pre-trace cache metadata recorded only while packaging compile-ahead builds (`recording_pretrace`,
+        # row 18880), and any pre-trace AOT plan admitted during `Trainer._opened` before state placement.
         self._last_pretrace: _PretraceInfo | None = None
+        self._recording_pretrace = False
+
+    @contextlib.contextmanager
+    def recording_pretrace(self) -> Iterator[None]:
+        """Enable `_last_pretrace` metadata capture for a `compile_ahead` packaging call (row 18880)."""
+        previous = self._recording_pretrace
+        self._recording_pretrace = True
+        try:
+            yield
+        finally:
+            self._recording_pretrace = previous
 
     def checkpoint_rung(self) -> dict[str, JSON]:
         """The rung a checkpoint records: the run's own, which every newly met
@@ -923,9 +958,10 @@ class StepCompiler[L, E](Ladder[L, E]):
         self.loop_gathered = boolean(fields.get("loop_gathered", False), "rung loop_gathered")
         self._resumed_rung = self.current()
 
-    @functools.cached_property
+    @property
     def _ahead_links(self) -> dict[str, Link]:
-        """The links the step compiled ahead traced with, at the run's first trace (`AheadOfTime.over`)."""
+        """The links the step compiled ahead traced with (`AheadOfTime.over`), cleared immediately whenever
+        `self.ahead` is dropped or consumed (row 18878)."""
         return {} if self.ahead is None else self.ahead.over(self.stated_links)
 
     @property
@@ -951,10 +987,12 @@ class StepCompiler[L, E](Ladder[L, E]):
         for axis in (TENSOR_AXIS, SEQUENCE_AXIS):
             if mesh.shape.get(axis, 1) == 1:
                 continue
-            stated = self._ahead_links.get(axis, self.stated_links.get(axis))
+            ahead_links = self._ahead_links
+            stated = ahead_links.get(axis, self.stated_links.get(axis))
             if stated is not None:
                 links[axis] = Link(stated.bytes_per_second, stated.flops_per_second)
-                self._bandwidths[mesh, axis] = stated.bytes_per_second
+                if axis not in ahead_links:
+                    self._bandwidths[mesh, axis] = stated.bytes_per_second
                 continue
             if not all(device in jax.devices() for device in devices):
                 links[axis] = Link(None, peak)
@@ -1154,12 +1192,42 @@ class StepCompiler[L, E](Ladder[L, E]):
             return False
         return all(bool(vote.get("ready")) for vote in votes)
 
+    def _probe_pretrace(
+        self, stepping: Stepping[L, E], state: TrainState, batch: Batch, mesh: Mesh,
+        candidates: Sequence[int], links: Mapping[str, Link], placed: Variables, *,
+        unplaced: int | Restoring | None, consume: bool,
+    ) -> tuple[Planned, StepFlops | None, JSON, Validation, Callable[[], None]] | None:
+        """Probe pre-trace AOT admission without tracing loss or mutating the compiler rung on miss
+        (rows 18790, 18791, 18878)."""
+        settings = stepping.settings
+        saved_rung, saved_resumed = self.rung_now(), self._resumed_rung
+        hit = None
+        try:
+            with stepping.traced_on(mesh, links):
+                record_path, key, recorded, source, policy = self._search_start(
+                    state, batch, candidates, mesh, settings)
+                recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
+                self.climb_to(recorded)
+                self.loop_gathered = self.stated_gathering(stepping, state.variables)
+                first = None if recorded is None else record(recorded, 'recorded plan').get('split', 1)
+                placement = batch_shardings(mesh, batch)
+                hit = self._try_pretrace_ahead(
+                    stepping, state, batch, mesh, placement, candidates, first, placed, policy,
+                    record_path, key, recorded, frontier=False, unplaced=unplaced, consume=consume,
+                    agreed_ready=True, links=links)
+        finally:
+            if hit is None or not consume:
+                self.at(saved_rung)
+                self.phase_passes.restored(self.objective)
+                self._resumed_rung = saved_resumed
+        return hit
+
     def pretrace_admit(self, stepping: Stepping[L, E], state: TrainState, batch: Batch,
                        placed: Variables,
                        unplaced: int | Restoring | None = None) -> Validation | None:
         """Admit a matching `AheadOfTime` artifact at `Trainer._opened` without tracing the loss, caching the
         provisional plan in `_unplaced` under unplaced byte accounting and restoring all ladder/objective
-        state on miss or until placed acceptance (rows 18790, 18791)."""
+        state on miss or until placed acceptance (rows 18790, 18791, 18878)."""
         settings = stepping.settings
         if (settings.host_master or settings.lower_for is not None
                 or pgle_runs() or settings.tune_kernels):
@@ -1170,24 +1238,8 @@ class StepCompiler[L, E](Ladder[L, E]):
         mesh = settings.device_mesh
         candidates = splits(stepping.shape.rows, counted, mesh, settings.microbatches, stepping.shape.split)
         links = self.links(mesh)
-        saved_rung, saved_resumed = self.rung_now(), self._resumed_rung
-        try:
-            with stepping.traced_on(mesh, links):
-                record_path, key, recorded, source, policy = self._search_start(
-                    state, counted, candidates, mesh, settings)
-                recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
-                self.climb_to(recorded)
-                self.loop_gathered = self.stated_gathering(stepping, state.variables)
-                first = None if recorded is None else record(recorded, 'recorded plan').get('split', 1)
-                placement = batch_shardings(mesh, counted)
-                hit = self._try_pretrace_ahead(
-                    stepping, state, counted, mesh, placement, candidates, first, placed, policy,
-                    record_path, key, recorded, frontier=False, unplaced=unplaced, consume=False,
-                    agreed_ready=True)
-        finally:
-            self.at(saved_rung)
-            self.phase_passes.restored(self.objective)
-            self._resumed_rung = saved_resumed
+        hit = self._probe_pretrace(stepping, state, counted, mesh, candidates, links, placed,
+                                   unplaced=unplaced, consume=False)
         if hit is None:
             return None
         planned, flops, plan_dict, validation, keep = hit
@@ -1367,8 +1419,25 @@ class StepCompiler[L, E](Ladder[L, E]):
         (`FitSearch.provisional`)."""
         settings = stepping.settings
         mesh = settings.device_mesh
-        links = self.links(mesh)
         batch, trials = self.counted(batch), self.counted_trials(trials)
+        # Agree on `self.ahead` across ranks before reading `self.links(mesh)` so mismatched ranks drop
+        # `self.ahead` together and never enter divergent `link_figure` collectives or cache rejected
+        # artifact links into live planning (row 18878).
+        agreed_ready = self._agreed_pretrace_ready(settings.inspection is not None)
+        if (agreed_ready and not frontier and not settings.host_master and settings.lower_for is None
+                and not pgle_runs() and not settings.tune_kernels):
+            candidates = splits(stepping.shape.rows, batch, mesh, settings.microbatches,
+                                stepping.shape.split)
+            ahead_links = self.links(mesh)
+            placed_vars = state.variables if placed is None else placed
+            if (hit := self._probe_pretrace(stepping, state, batch, mesh, candidates, ahead_links,
+                                            placed_vars, unplaced=unplaced, consume=True)) is not None:
+                planned, flops, plan, validation, keep = hit
+                memory = memory_record(planned.executable, local_devices(mesh), planned.candidate.held,
+                                       fits=True)
+                return planned, Compiled(planned.split, plan, memory, planned.executable,
+                                         flops and planned.split * flops, ahead_links, validation), keep
+        links = self.links(mesh)
         shaped = self.at_base_rung(batch)
         resumed, self._resumed_rung = self._resumed_rung if shaped is None else shaped, None
         try:
@@ -1530,9 +1599,6 @@ class StepCompiler[L, E](Ladder[L, E]):
                 stepping.settings, ns_group=ns_group, gathered=gathered, loop_gathered=loop_gathered))
             return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow)
 
-        agreed_ready = (not frontier and not settings.host_master and settings.lower_for is None
-                        and not pgle_runs() and not settings.tune_kernels
-                        and self._agreed_pretrace_ready(settings.inspection is not None))
         record_path, key, recorded, source, policy = self._search_start(
             state, batch, candidates, mesh, settings)
         before = self.current()
@@ -1552,11 +1618,6 @@ class StepCompiler[L, E](Ladder[L, E]):
         first = None if recorded is None else record(recorded, 'recorded plan').get('split', 1)
         placed_vars = state.variables if placed is None else placed
         index = candidates.index(first) if isinstance(first, int) and first in candidates else 0
-        if agreed_ready and (pretraced := self._try_pretrace_ahead(
-                stepping, state, batch, mesh, placement, candidates, first, placed_vars, policy,
-                record_path, key, recorded, frontier, unplaced=unplaced, consume=True,
-                agreed_ready=True)) is not None:
-            return pretraced
         cold = recorded is None and resumed is None and self.ahead is None
         templated = functools.partial(head_templated, stepping, state, batch, placement, candidates[index])
         start = tiled_start(self.objective, templated) if cold else None
@@ -1566,10 +1627,11 @@ class StepCompiler[L, E](Ladder[L, E]):
             (tile, fused), (rung, fields) = start, self._base_rung
             self._base_rung = (dataclasses.replace(rung, tile=tile, fused=fused), {
                 **fields, 'head_tile': None if tile is None else list(tile), 'head_fused': fused})
+        gathered_for = _gather_sizer(self.objective, placed_vars, mesh.devices.size)
         search = FitSearch(
             lower, lambda candidate: step_options(
                 self.objective, candidate.micro, candidate.prepared.variables, mesh,
-                layer_gathers(self.objective, placed_vars, mesh.devices.size, copies=candidate.copies)),
+                gathered_for(candidate.copies)),
             self.objective, mesh, self.xla_defaults, self.narrow, self.ns_group,
             None if self._base_rung is None else self._base_rung[0].tile, resumed,
             remat=self.remat, ahead=self.ahead,
@@ -1598,10 +1660,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         with compiling.read_offline():
             above = search.above(candidates, planned.split) if frontier else None
             below = search.below(candidates, origin, planned.at) if frontier else None
-        for probe in above or ():
-            _log.info("above the plan, fitting at fewer microbatches: %s", probe.named())
-        for probe in below or ():
-            _log.info("below the plan, a lighter rung its search passed over that fits: %s", probe.named())
+        _log_frontier_probes(above, below)
         # Consume the artifact only after its program was accepted; a refusal leaves it pending.
         self.ahead = search.ahead
         self.at(planned.at)
@@ -1626,9 +1685,11 @@ class StepCompiler[L, E](Ladder[L, E]):
         search.told(planned)
         if planned.split != candidates[0]:
             _log.info("the step fits the devices in the plan %s", plan)
-        self._record_pretrace(stepping, state, batch, mesh, placement, candidates,
-                              layer_gathers(self.objective, placed_vars, mesh.devices.size,
-                                            copies=planned.candidate.copies), policy, rung)
+        if self._recording_pretrace:
+            self._record_pretrace(stepping, state, batch, mesh, placement, candidates,
+                                  gathered_for(planned.candidate.copies), policy, rung)
+        else:
+            self._last_pretrace = None
         return planned, flops, plan, validation, keep
 
     def _record_pretrace(self, stepping: Stepping, state: TrainState, batch: Batch, mesh: Mesh, placement,
@@ -1643,6 +1704,7 @@ class StepCompiler[L, E](Ladder[L, E]):
                 settings=settings, policy=policy, device=self.phase_passes.device,
                 gather_rate=self.gather_rate, device_independent=True),
             gathered=gathered,
+            examples=stepping.shape.examples,
             inspection=settings.inspection is not None,
             sampled_passes=stepping.sampled_passes,
             staging_sites=sites,
@@ -1710,9 +1772,11 @@ class StepCompiler[L, E](Ladder[L, E]):
         candidates: Sequence[int], first, placed_vars: Variables, policy: tuple,
         record_path, key, recorded: JSON, frontier: bool, *,
         unplaced: int | Restoring | None = None, consume: bool = True, agreed_ready: bool = False,
+        links: Mapping[str, Link] | None = None,
     ) -> tuple[Planned, StepFlops | None, JSON, Validation, Callable[[], None]] | None:
         """Load a validated `AheadOfTime` executable without tracing JAX, Rime, or Mosaic when its
-        `pretrace_key` matches live inputs, topology, autotune state, links, and rung (rows 18761, 18790)."""
+        `pretrace_key` matches live inputs, topology, autotune state, links, examples budget, and rung
+        (rows 18761, 18790, 18875, 18878, 18879)."""
         ahead = self.ahead
         settings = stepping.settings
         if frontier or pgle_runs() or settings.tune_kernels:
@@ -1724,37 +1788,42 @@ class StepCompiler[L, E](Ladder[L, E]):
         devices = list(mesh.devices.flat)
         on_cpu = bool(devices) and devices[0].platform == "cpu"
         has_sampled = settings.inspection is not None
-        local_admits = False
-        live_key: dict[str, JSON] | None = None
-        if isinstance(first, int) and first in candidates:
+        resolved_links = self.links(mesh) if links is None else links
+
+        def build_local_choice() -> dict[str, JSON] | None:
+            if not (isinstance(first, int) and first in candidates):
+                return None
+            ahead_target = ahead.target
+            assert ahead_target is not None
             scope = contextlib.nullcontext() if on_cpu else handed_ahead(ahead)
             sites = tuple("/".join((*site.root, *site.namespace)) for site in stepping.staging.sites)
             ahead_copies = {path: jax.numpy.dtype(name) for path, name in ahead.copies}
             gathered = layer_gathers(self.objective, placed_vars, mesh.devices.size, copies=ahead_copies)
             with scope:
-                target_key = jax.default_backend() if on_cpu else ahead.target._rime_handle.semantic_key()
+                target_key = jax.default_backend() if on_cpu else ahead_target._rime_handle.semantic_key()
                 pretrace_args = (as_placed(stepping, state), placed_shapes(batch, placement))
                 live_digest = step_digest(
                     self.objective.program_key(), pretrace_args, candidates, mesh, settings.step, self.remat,
                     settings=settings, policy=search_policy(), device=self.phase_passes.device,
                     gather_rate=self.gather_rate, target_key=target_key, device_independent=True)
                 live_key = pretrace_key_for(
-                    live_digest, target=ahead.target, devices=devices, mesh_shape=mesh.shape,
-                    links=self.links(mesh), gathered=gathered, inspection=has_sampled,
+                    live_digest, target=ahead_target, devices=devices, mesh_shape=mesh.shape,
+                    links=resolved_links, gathered=gathered, inspection=has_sampled,
                     sampled_passes=stepping.sampled_passes, staging_sites=sites,
-                    split=first, rung=self.current())
-                local_admits = ahead.pretrace_admits(live_key, devices=devices, has_sampled=has_sampled)
-        # Agree on the exact artifact identity, microbatch split, and validated pre-trace key across all
-        # ranks before any rank loads; on artifact/split disagreement, drop `self.ahead` so every rank falls
-        # back together to one shared live plan (row 18790).
-        local_choice: dict[str, JSON] | None = None
-        if local_admits and isinstance(first, int) and live_key is not None:
-            local_choice = {
-                "id": _ahead_identity(ahead, has_sampled),
-                "split": first,
-                "key": json.dumps(live_key, sort_keys=True),
-            }
-        choices = from_every_process(local_choice)
+                    split=first, rung=self.current(), examples=stepping.shape.examples)
+                if not ahead.pretrace_admits(live_key, devices=devices, has_sampled=has_sampled):
+                    return None
+                assert live_key is not None
+                return {
+                    "id": _ahead_identity(ahead, has_sampled),
+                    "split": first,
+                    "key": json.dumps(live_key, sort_keys=True),
+                }
+
+        # Compute and vote on local key validation inside `agreed_values` so a rank-local autotune I/O
+        # failure propagates to peers instead of stranding them (row 18879); on artifact/split disagreement,
+        # drop `self.ahead` so every rank falls back together to one shared live plan (row 18790).
+        local_choice, choices = agreed_values("pre-trace key", build_local_choice, lambda choice: choice)
         if local_choice is None or any(choice != local_choice for choice in choices):
             selected = {
                 json.dumps({"id": choice.get("id"), "split": choice.get("split")}, sort_keys=True)
@@ -1764,15 +1833,17 @@ class StepCompiler[L, E](Ladder[L, E]):
                 self.ahead = None
             return None
         assert isinstance(first, int)
-        scope = contextlib.nullcontext() if on_cpu else handed_ahead(ahead)
-        with scope:
-            step_exe, sampled_exe = agreed(
-                "pre-trace ahead load",
-                lambda: ahead.load_pretraced(devices=devices, has_sampled=has_sampled))
-        in_moving = step_exe.in_avals[0][0]
-        in_shardings = step_exe.input_shardings[0][0]
-        valid_types = isinstance(in_moving, TrainState) and isinstance(in_shardings, TrainState)
-        if not all(from_every_process(valid_types)):
+        loaded_pair = self._load_pretraced_pair(ahead, devices, has_sampled, on_cpu)
+        if loaded_pair is None:
+            # Actual communicator/memory load refusal on an admitted artifact: retire it and its links so
+            # live planning measures fresh links and never retries the rejected binary (rows 18878, 18907).
+            self.ahead = None
+            return None
+        step_exe, sampled_exe = loaded_pair
+        in_moving, in_shardings = step_exe.in_avals[0][0], step_exe.input_shardings[0][0]
+        if not all(from_every_process(isinstance(in_moving, TrainState)
+                                      and isinstance(in_shardings, TrainState))):
+            self.ahead = None
             return None
         assert isinstance(in_moving, TrainState) and isinstance(in_shardings, TrainState)
         candidate, prepared = self._pretraced_candidate(
@@ -1780,14 +1851,16 @@ class StepCompiler[L, E](Ladder[L, E]):
         sampled = None if sampled_exe is None else Companion(None, sampled_exe)
         rung = self.current()
         planned = Planned(first, candidate, step_exe, None, rung, self.rung_now(), sampled=sampled)
+        # Land any in-flight checkpoint restore before judging the allocator (matching `FitSearch.fitting`),
+        # so live allocator stats include restored model/optimizer bytes without double-counting (row 18907).
         if callable(unplaced):
             unplaced()
-            extra = 0
+            extra, is_placed = 0, True
         else:
-            extra = unplaced or 0
-        room = planned.fits(mesh, candidate.held + extra, candidate.built + extra,
-                            placed=unplaced is None)
+            extra, is_placed = (0, True) if unplaced is None else (unplaced, False)
+        room = planned.fits(mesh, candidate.held + extra, candidate.built + extra, placed=is_placed)
         if not room.fit:
+            self.ahead = None
             return None
         validation = stepping.validation(prepared)
         flops, counted = plan_flops(recorded, step_exe)
@@ -1803,6 +1876,29 @@ class StepCompiler[L, E](Ladder[L, E]):
                 self._keep_plan(batch, rung, first, policy)
                 write_rung()
         return planned, flops, ahead.plan, validation, keep
+
+    @staticmethod
+    def _load_pretraced_pair(
+        ahead: AheadOfTime, devices: list, has_sampled: bool, on_cpu: bool,
+    ) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None] | None:
+        """Deserialize an admitted AOT step (and optional sampled companion) under `agreed_values`."""
+        scope = contextlib.nullcontext() if on_cpu else handed_ahead(ahead)
+
+        def load_admitted() -> tuple[jax.stages.Compiled, jax.stages.Compiled | None] | None:
+            refusals: list[Exception] = []
+            step_loaded = admitted_or_missed(lambda: ahead.executable.loaded(devices), refusals)
+            if step_loaded is None:
+                return None
+            sampled_ahead = ahead.sampled
+            if not has_sampled or sampled_ahead is None:
+                return step_loaded, None
+            sampled_loaded = admitted_or_missed(lambda: sampled_ahead.executable.loaded(devices), refusals)
+            return None if sampled_loaded is None else (step_loaded, sampled_loaded)
+
+        with scope:
+            loaded_pair, loaded_ok = agreed_values(
+                "pre-trace ahead load", load_admitted, lambda pair: pair is not None)
+        return loaded_pair if loaded_pair is not None and all(loaded_ok) else None
 
     def _replayable(self, recorded: JSON, source: str, *, staged: bool) -> JSON:
         """`recorded`, a saved plan (an ahead step's, a checkpoint's), where this run may take it; None, its
