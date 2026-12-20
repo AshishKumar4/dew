@@ -151,11 +151,13 @@ def xla_mainloop(config: XlaConfig, lhs, rhs, group_sizes, prologue, prologue_ar
         accs = tuple(accs)
     accs = (functools.reduce(jnp.add, accs),) if chained else accs
     outs = accs if epilogue is None else as_tuple(epilogue(*accs, *epilogue_arrays))
-    # `astype` passes an array already of its strong dtype through; a weak one an epilogue made takes it.
-    outs = tuple(out.astype(dtype) for out, dtype in zip(outs, dtypes, strict=True))
-    # Each output as the launch stores it where its epilogue states forms (`hooks.stated_forms`: block scales
-    # one a row a block, codes two a byte): the same outputs whichever route runs the call.
-    outs = quantized.stored_all(outs, hooks.stated_forms(epilogue) if several else None)
+    return stored_outputs(outs, dtypes, epilogue, several=several)
+
+
+def stored_outputs(values, dtypes, epilogue, *, several: bool):
+    """Store whole-program results as their launch does, including block sums and packed codes."""
+    forms = hooks.stated_forms(epilogue) if several else None
+    outs = quantized.stored_all(values, forms, dtypes=dtypes)
     return outs if several else outs[0]
 
 

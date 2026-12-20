@@ -2006,9 +2006,10 @@ class MosaicGmm(_Mosaic):
         summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
         tail = self._planned_tail(ba, tile, target)
         read_columns = self._read(ba, unswapped, family)
-        stored = quantized.output_bytes(_stored_dtypes(ba), ba.arguments['hooks'].out_forms)
-        loaded = pricing.read_out_seconds(unswapped, family, target, read=read_columns,
-                                          accumulators=ba.arguments['hooks'].accumulators, stored=stored)
+        dtypes, hooks = _stored_dtypes(ba), ba.arguments['hooks']
+        stored = quantized.output_bytes(dtypes, hooks.out_forms)
+        loaded = pricing.read_out_seconds(unswapped, family, target, read=read_columns, dtypes=dtypes,
+                                          accumulators=hooks.accumulators, forms=hooks.out_forms)
         awaits = pricing.side_awaits(family, (unswapped.share, pricing.tile_columns(unswapped, family)),
                                      read_columns, _epilogue_sides(ba), target,
                                      turns=pricing.walk_turns(unswapped, family), slots=unswapped.side_slots,
@@ -2022,7 +2023,8 @@ class MosaicGmm(_Mosaic):
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
                            tail=tail, finishing=finishing, loaded=loaded, awaited=awaits,
-                           partial_load=pricing.read_out_seconds(unswapped, family, target, stored=4))
+                           partial_load=pricing.read_out_seconds(unswapped, family, target,
+                                                                 dtypes=(jnp.float32,)))
 
     def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
                       outputs: int) -> tuple[float, float]:

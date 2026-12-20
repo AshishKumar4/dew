@@ -166,6 +166,8 @@ class Walk:
     census: "Census | None" = None
     stores: int | None = None
     unread: float = 0.0
+    group_steps: tuple[int, ...] = ()
+    """A kernel gradient's stated steps per group, including empty groups that still store."""
 
     def stated(self, *arrays, alike: tuple[tuple[int, ...], ...] | None = None) -> unit_cost.Stated:
         """The launch's statement of its cost (`cost.Stated`): the steps its walk takes, every share of its
@@ -230,7 +232,7 @@ class Walk:
                          awaited_tiles=awaits.tiles, awaited_early=awaits.early,
                          awaited_pieces=awaits.pieces, awaited_bytes=awaits.moved, stores=stores,
                          copied=held * width * copied / bandwidth / step_seconds,
-                         partial_load=partial_load / step_seconds)
+                         partial_load=partial_load / step_seconds, group_steps=self.group_steps)
 
 
 def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | None, width: int,
@@ -266,21 +268,33 @@ def gmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, called: int | 
                 census=stated, stores=None if stated is None else stated.stores * columns)
 
 
-def read_out_seconds(tiles: Tiles, family: mosaic.Family, target, *, stored: float,
+def read_out_seconds(tiles: Tiles, family: mosaic.Family, target, *, dtypes: tuple = (), forms=(),
                      read: int | None = None, accumulators: int = 1) -> float:
-    """A consumer's waits for its accumulator loads and staged stores. Each chunk pays the fixed latency
-    once, including a short last chunk. The byte term spans exactly the tile, with all the accumulators
-    loaded together and the outputs at their stored widths. Only measured latencies enter the quote."""
+    """Charge each accumulator read and each output buffer's commit separately. A read
+    piece can fill several store buffers, including a short final piece."""
+    from dew.nn.kernels.templates import stores
+    from dew.nn.kernels.templates.gemm import quantized
+
     columns = tile_columns(tiles, family)
     if not family.tensor_columns(columns, 1):
         return 0.0
     native = family.chunk_columns(columns)
     chunk = native if read is None else min(native, read)
-    chunks, values = -(-columns // chunk), tiles.share * columns
-    return sum(chunks * latency[0] + values * size * latency[1]
-               for latency, size in ((target.tmem_load_latency, 4 * accumulators),
-                                     (target.fence_latency, stored))
-               if latency is not None and size)
+    pieces = stores.column_spans(columns, chunk)
+    size = tiles.share * columns
+    seconds = 0.0
+    if target.tmem_load_latency is not None:
+        fixed, per_byte = target.tmem_load_latency
+        seconds = accumulators * (len(pieces) * fixed + size * 4 * per_byte)
+    if dtypes and target.fence_latency is not None:
+        fixed, per_byte = target.fence_latency
+        outputs = quantized.outputs((tiles.share, columns), dtypes, forms, family.sliced_columns)
+        buffers = family.output_staging(outputs, tiles.warpgroups, tiles.staging)
+        for output, buffer in zip(map(stores.Output.of, outputs), buffers, strict=True):
+            span = buffer.shape[-2 if output.transposed else -1] * output.divisor
+            commits = sum(-(-width // span) for _, width in pieces)
+            seconds += commits * fixed + size * jnp.dtype(output.dtype).itemsize / output.divisor * per_byte
+    return seconds
 
 
 def finishing_seconds(work: unit_cost.Work | None, values: int, target) -> float:
@@ -307,7 +321,8 @@ def tiled_walk(tiles: "Tiles", family: mosaic.Family, walked: int, steps: int) -
 
 
 def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, depth: int,
-              called: int, groups: int, per: int | None, bounded: bool) -> Walk:
+              called: int, groups: int, per: int | None, bounded: bool,
+              group_steps: tuple[int, ...] = ()) -> Walk:
     """`tgmm`'s walk (`Walk`) of `groups` output sets each `rows` by `width`, its grid a set's cluster row
     tiles by its column tiles, every grid tile walked over the steps all its sets take together: `depth`
     rows (`called`, the call's) in steps, whole ones where no group starts within a step, else at most one
@@ -316,7 +331,12 @@ def tgmm_walk(tiles: "Tiles", family: mosaic.Family, *, rows: int, width: int, d
     tiles over an even share of the call's rows, each set its own slot."""
     grid = (row_grid(tiles, family, rows), width // tile_columns(tiles, family))
     steps = walked_tiles(depth, tiles.block_k, per, called)
-    sets = grid[0] * grid[1] * groups
+    count = grid[0] * grid[1]
+    sets = count * groups
+    if group_steps:
+        return Walk(tiles, grid, count, sum(group_steps), count * sum(n > 0 for n in group_steps),
+                    max(group_steps), sets, turns=walk_turns(tiles, family), stores=sets,
+                    group_steps=group_steps)
     routed_steps = -(-called // max(groups, 1) // tiles.block_k)
     return Walk(tiles, grid, grid[0] * grid[1], steps, sets, routed_steps, sets, bounded=bounded,
                 turns=walk_turns(tiles, family))
@@ -1081,6 +1101,42 @@ def bounded_registers(family: mosaic.Family, config: "Tiles", dtype, *, dense: b
         family, config, dtype, dense=dense, staged_rows=staged_rows) else 0
 
 
+def _busiest_gradient(steps: tuple[int, ...], stores: int, splits: int, wave: int, sms: int) -> int:
+    """The longest CTA walk on a stated gradient. Split runs differ by at most one step
+    (`row_tiles.sliced`). The schedule orders them longest first and reflects alternate
+    waves (`mosaic_tgmm._segmented`). Count full waves once and only visit the two ends
+    of each remaining interval, even for large matrices."""
+    per_group = stores // len(steps)
+    runs: dict[int, int] = {}
+    for count in steps:
+        each, extra = divmod(count, splits)
+        runs[each + 1] = runs.get(each + 1, 0) + extra
+        runs[each] = runs.get(each, 0) + splits - extra
+    slots = min(wave, stores * splits)
+    deltas = [0] * (slots + 1)
+    first = common = 0
+    for length in sorted(runs, reverse=True):
+        end = first + runs[length] * per_group
+        while first < end:
+            turn, lo = divmod(first, slots)
+            if lo == 0 and end - first >= slots:
+                rounds = (end - first) // slots
+                common += rounds * length
+                first += rounds * slots
+                continue
+            size = min(slots, stores * splits - turn * slots)
+            hi = min(size, end - turn * slots)
+            first += hi - lo
+            if turn % 2:
+                lo, hi = size - hi, size - lo
+            deltas[lo] += length
+            deltas[hi] -= length
+    loads = [0] * min(slots, sms)
+    for program, extra in enumerate(itertools.accumulate(deltas[:-1])):
+        loads[program % sms] += common + extra
+    return max(loads)
+
+
 @dataclasses.dataclass(frozen=True)
 class SplitWalk:
     """Dew: a contraction's walk at a tile as its planner prices it (`Walk.priced`): its `output` tiles
@@ -1153,6 +1209,7 @@ class SplitWalk:
     beside its reads and stores, where a serial walk's chain waits on them (`finished`)."""
     partial_load: float = 0.0
     """A split's bare fp32 accumulator read and store fences, in steps per consumer tile."""
+    group_steps: tuple[int, ...] = ()
 
     def holds(self, splits: int) -> bool:
         """Whether `splits` slices' partials stay within their budget (`within_split_budget`): one slice
@@ -1178,6 +1235,8 @@ class SplitWalk:
         of the multiprocessor's rate (`walk`'s products, at any step's own price)."""
         if not self.output:
             return 0
+        if self.group_steps:
+            return _busiest_gradient(self.group_steps, self.stores, splits, self.wave, self.multiprocessors)
         running = unit_cost.busiest_programs(self.output * splits, self.wave, self.multiprocessors)
         return running * -(-self.steps // splits)
 
@@ -1187,11 +1246,18 @@ class SplitWalk:
         programs = self.output * splits
         if not programs:
             return 0.0, 0.0
-        running = unit_cost.busiest_programs(programs, self.wave, self.multiprocessors)
+        busiest = self.busiest(splits)
+        if self.group_steps:
+            # Each CTA's share of the operand stream follows its steps, including a partial
+            # final step. Empty groups contribute no reads.
+            programs = (self.stores // len(self.group_steps)) * sum(self.group_steps)
+            running = busiest
+        else:
+            running = unit_cost.busiest_programs(programs, self.wave, self.multiprocessors)
         # The busiest multiprocessor's programs' shares of the operands, at its share of the memory's rate.
         stream = unit_cost.streamed(self.operand_bytes / programs, running, self.bandwidth,
                                     self.multiprocessors) / self.step_seconds
-        return self.busiest(splits), stream
+        return busiest, stream
 
     def finished(self, *, copies: bool = True) -> float:
         """Its epilogue's work as the busiest multiprocessor's consumers issue it, in steps: its tiles' shares
@@ -1287,7 +1353,8 @@ class SplitWalk:
         their chain's alone (row 17914's review)."""
         added = 2 * splits * self.passes + 2 * self.launch if splits > 1 else 0.0
         waited = self.busiest(splits) * self.serial
-        waves = unit_cost.spread(self.output * splits, self.wave)
+        walked = self.stores if self.group_steps else self.output
+        waves = unit_cost.spread(walked * splits, self.wave)
         saved = self.saved if splits == 1 else 0.0
         if splits > 1:
             # Each slice emits a bare fp32 partial. Its read-out and fences run once per
@@ -1304,7 +1371,7 @@ class SplitWalk:
         if not overlapped or waves < 2 or splits > 1:
             return (self.walk(splits) + finished + waited + self.stored + added) * self.step_seconds - saved
         products, stream = self._walked(splits)
-        drained = self.stored * (self.output - (waves - 1) * self.wave) / self.output
+        drained = self.stored * (walked - (waves - 1) * self.wave) / walked
         consumed = max(products + finished / waves, finished + products / waves)
         # The memory's stream carries the copies' bytes (`copied`); their latency alone on its finish.
         latency = self.finished(copies=False)

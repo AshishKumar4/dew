@@ -749,9 +749,11 @@ def stored_bytes(dtypes: tuple, forms: tuple | None) -> float:
                for dtype, form in zip(dtypes, forms or (None,) * len(dtypes), strict=True))
 
 
-def stored_all(outs, forms: tuple | None):
+def stored_all(outs, forms: tuple | None, *, dtypes: tuple | None = None):
     """A call's outputs each as its form stores it (`stored`), the outputs as they are where none states
     one: a several-output call's alone (`forms_of`)."""
+    if dtypes is not None:
+        outs = tuple(out.astype(dtype) for out, dtype in zip(outs, dtypes, strict=True))
     if not forms:
         return outs
     return tuple(stored(out, form) for out, form in zip(outs, forms, strict=True))

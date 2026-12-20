@@ -429,8 +429,8 @@ def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_st
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-@pytest.mark.parametrize("held", [(256, 256), (384, 384), (512, 0, 1024)],
-                         ids=["walks of two steps", "walks of three steps", "uneven, one empty"])
+@pytest.mark.parametrize("held", [(256, 256), (384, 384), (512, 0, 1024), (128, 0, 384)],
+                         ids=["walks of two steps", "walks of three steps", "uneven, one empty", "skewed"])
 def test_an_mx_kernel_gradient_of_stated_groups_derives_a_tile_legal_for_their_walks(generation_name, held):
     """Rows 16429, 17457: an MXFP8 kernel gradient at the 4B's up projection's widths whose groups' sizes the
     call states (host constants, which its span's candidates and its price read, `MosaicTgmm._stated_walks`,
@@ -447,7 +447,11 @@ def test_an_mx_kernel_gradient_of_stated_groups_derives_a_tile_legal_for_their_w
         [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
                                      if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
         assert isinstance(config, tiling.Tiles), config
-        assert op.legal(arguments, config, generation.gpu_target()), config
+        target = generation.gpu_target()
+        assert op.legal(arguments, config, target), config
+        walk = op._priced(arguments, config, target)
+        assert walk.stores * sum(size > 0 for size in held) == walk.output * len(held)
+        assert walk.steps == max(held) // config.block_k
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
@@ -1086,6 +1090,28 @@ def test_a_b300s_kernel_gradient_prices_its_side_reads_whether_or_not_their_wait
     assert updated.seconds(1) > bare.seconds(1), (updated, bare)
 
 
+def test_a_b300s_read_out_prices_each_outputs_commits_independently():
+    from dew.nn.kernels.templates.gemm.hooks import Hooks
+
+    with generation.assumed("sm103"):
+        target = generation.gpu_target().replace(fence_latency=(1.0, 0.0), tmem_load_latency=None)
+        # Keep total output bytes and loads fixed. Two distinct bf16 stores issue two
+        # fences where a single fp32 output of the same width issues one.
+        tile = dataclasses.replace(TILE, staging=(32, 2))
+        launch = grouped_matmul.MosaicGmm()
+        x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
+        w = jax.ShapeDtypeStruct((1, 256, 128), jnp.bfloat16)
+
+        def commits(hooks):
+            args = launch.bind(x, w, np.asarray([256], np.int32), hooks=hooks, dense=True,
+                               trans_rhs=False, interpret=False, out_dtype="float32")
+            walk = launch._priced(args, tile, target)
+            return round(walk.loaded * walk.step_seconds)
+
+        both = Hooks(epilogue=ColumnLocal(lambda a: (a, -a)), out_dtypes=("bfloat16",) * 2)
+        assert (commits(Hooks()), commits(both)) == (4, 8)
+
+
 def test_a_b300s_kernel_gradient_charges_its_side_reads_once():
     """A B300's kernel gradient through a column-local momentum update at 37 x 4 tiles, one wave
     (`_column_local_gradient`, row 17765), its accumulators in two turns, its whole side tiles copied as each
@@ -1261,13 +1287,23 @@ def test_a_b300s_adapted_shift_copies_each_side_tile_once_at_its_multiprocessors
 
 
 @COMPILES_ON_CPU
-def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_tcgen05_pair():
+def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_tcgen05_pair(monkeypatch):
     """A B300's combined mixture's input gradient (`_combined_pulled`) takes its pullback's epilogue on the
     launch its plain product takes (`gemm_route._keeps_tile`): the pair's tcgen05 family, the SwiGLU's
     pullback read out of tensor memory as narrow as its traced live set asks (`grouped_mosaic._read_out`:
     at 64 columns every tile spilled), its weights' sums over blocks its tile's chunks hold whole
     (`pricing.summed_block`), its tile's ptxas registers spill-free (`COMPILED`'s case)."""
+    from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates.gemm import quantized
+
+    priced = fused_gemm.priced
+
+    def separate_better(region, target):
+        # Replay the decision with a losing fused arm. The pullback must still
+        # honor the region price when both products fit.
+        fused, apart, _ = priced(region, target)
+        assert fused is not None and apart is not None and region.finished_bytes > 0
+        return priced(dataclasses.replace(region, launches=(fused + apart, region.launches[1])), target)
 
     for tokens, experts in ((4096, 32), (8192, 256)):
         gradient, shapes = _combined_pulled(tokens, experts)
@@ -1280,6 +1316,12 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
         if experts == 32:
             assert all(isinstance(config, tiling.Tiles) and config.family == "tcgen05.pair"
                        for config in summed), (summed, launches)
+    with monkeypatch.context() as patch, generation.assumed("sm103"), tuning.seen() as separate:
+        patch.setattr(fused_gemm, "priced", separate_better)
+        gradient, shapes = _combined_pulled(8192, 256)
+        jax.eval_shape(gradient, *shapes)
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm)
+               and each.arguments.arguments["out_dtype"] == "float32" for each in separate), separate
 
 
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, rank: int = 256, interpret: bool = False,

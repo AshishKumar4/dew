@@ -1128,16 +1128,24 @@ def test_a_hook_reading_a_whole_side_and_its_whole_row_runs_on_every_route(name,
     bound and qualified as the bare product (an A100's stages no side held whole); exactly the plain
     program's output, where binding the launch refused the hook before either route was chosen, and an
     A100 refused every tile of the side it no longer reads (row 18021)."""
+    from dew.nn.kernels.templates.gemm import hooks, quantized
+
     draw = np.random.default_rng(18021)
     x = jnp.asarray(draw.integers(-2, 3, (256, 64)), jnp.bfloat16)
     w = jnp.asarray(draw.integers(-2, 3, (2, 64, 128)), jnp.bfloat16)
     tables = jnp.asarray(draw.integers(-3, 4, (6, 128)), jnp.float32)
     sizes = jnp.asarray([100, 156], jnp.int32)
     hook = Hook(_first_table_centred, (Side(tables, ("whole", "columns")),))
+    summed = hooks.StatedEpilogue(_first_table_centred, (), out_forms=(
+        quantized.Form(32, transposed=True, summed=True),))
     with generation.assumed(name), generation.chosen(grouped_matmul=route):
         got = gemm.gemm(x, w, sizes, epilogue=hook, out_dtype=jnp.float32, interpret_on_cpu=True)
+        partials = gemm.gemm(x, w, sizes, epilogue=Hook(summed, hook.sides), out_dtype=jnp.float32,
+                             interpret_on_cpu=True)
     acc = jax.lax.ragged_dot(x.astype(jnp.float32), w.astype(jnp.float32), sizes)
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(_first_table_centred(acc, tuple(tables))))
+    expected = np.asarray(_first_table_centred(acc, tuple(tables)))
+    np.testing.assert_array_equal(got, expected)
+    np.testing.assert_array_equal(partials, expected.reshape(256, 4, 32).sum(axis=-1).T)
 
 
 @pytest.mark.mesh(devices=2)

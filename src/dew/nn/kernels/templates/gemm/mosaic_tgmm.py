@@ -183,7 +183,9 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     # a step, else at most one more for each group starting after the first and no more groups nonempty than
     # the call's rows (`pricing.walked_tiles`), a split's runs of a group none. A group's steps from its own
     # first row (`group_blocks` at `origin`) are no more than the block grid's steps over its rows.
-    walk = tgmm_walked(tiles, family, rows=k, m=m, n=n, groups=g,
+    schedule = row_tiles.walk_tables(sizes, block_k, origin)
+    steps = tuple(map(int, schedule[3])) if row_tiles.static(sizes) else ()
+    walk = tgmm_walked(tiles, family, rows=k, m=m, n=n, groups=g, group_steps=steps,
                        per=None if k_major or whole_steps else g // runs, dense=dense,
                        whole_steps=whole_steps, unstaged=unstaged, interpret=bool(interpret))
     prologue_operands = sides_padded(prologue_operands, prologue_axes, multiple)
@@ -194,7 +196,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         # interpreted slice clamps, and cp.async reads past it (a gathered operand's producer's too,
         # `gathered.Ring`), so their depth is padded (`ragged_rows`).
         lhs = rows_padded(lhs, 1, block_m)
-    walk_tables = _stacked_groups(row_tiles.walk_tables(sizes, block_k, origin))
+    walk_tables = _stacked_groups(schedule)
     # A tile summed across programs adds their exact partials by IEEE adds (`Family.fixed_up`), as a split's.
     # Cotangents side by side a tile one program stores: no partials fixed up (side tiles: `_tgmm_finishing`).
     tail = _dense_tail(tiles, lhs.dtype, (m, n, k), (lhs.dtype.itemsize, rhs.dtype.itemsize), multiprocessors,
@@ -329,13 +331,14 @@ def tgmm_row_multiple(tiles: Tiles, family: mosaic.Family, *, unstaged: bool, in
 
 
 def tgmm_walked(tiles: Tiles, family: mosaic.Family, *, rows: int, m: int, n: int, groups: int,
-                per: int | None, dense: bool, whole_steps: bool, unstaged: bool, interpret: bool) -> Walk:
+                per: int | None, dense: bool, whole_steps: bool, unstaged: bool, interpret: bool,
+                group_steps: tuple[int, ...] = ()) -> Walk:
     """`tgmm`'s walk (`pricing.tgmm_walk`) of `groups` outputs `m` by `n` over its `rows` padded as it pads
     them (`tgmm_row_multiple`), each group past the first of `per` starting a step more at most: the walk its
     kernel states, and its planner sizes its ring by (`grouped_matmul.MosaicTgmm._steps`, row 15607)."""
     depth = axes.whole(rows, tgmm_row_multiple(tiles, family, unstaged=unstaged, interpret=interpret))
     return tgmm_walk(tiles, family, rows=m, width=n, depth=depth, called=rows, groups=groups, per=per,
-                     bounded=not (dense or whole_steps))
+                     bounded=not (dense or whole_steps), group_steps=group_steps)
 
 
 def tgmm_states_steps(*, dense: bool, tailed: bool, gather: tuple | None) -> bool:

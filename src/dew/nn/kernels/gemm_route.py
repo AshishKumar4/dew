@@ -637,26 +637,12 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
     if not (isinstance(p_tile, tiling.Tiles) and isinstance(h_tile, tiling.Tiles)):
         return False
     if combined_rows:
-        # A change of tile can still save a full pass. Apart, the pullback reads the fp32 product
-        # and all its sides and writes the gradients and weighted rows. Fused, only the weight
-        # gradient's block sums need a finishing reduction. Both paths write the final weights.
-        from dew._rime import facts as cost
-        from dew.nn.kernels.templates.gemm import quantized
+        from dew.nn.kernels import fused_gemm
 
-        target = plain.call.target
-        with generation.as_target(target):
-            bare = p_template._priced(p_ba, p_tile, target)
-            fused = h_template._priced(h_ba, h_tile, target)
-        if bare is not None and fused is not None:
-            hooks = h_ba.arguments['hooks']
-            rows, _, columns = hooked.extents
-            values = rows * columns
-            sides = cost.stored(*h_ba.arguments['epilogue_operands'])
-            writes = quantized.output_bytes(hooks.out_dtypes[:-1], hooks.out_forms[:-1])
-            sums = quantized.output_bytes(hooks.out_dtypes[-1:], hooks.out_forms[-1:])
-            read = jnp.dtype(p_ba.arguments['out_dtype']).itemsize
-            apart = bare.seconds(p_tile.splits) + (sides + values * (read + writes)) / bare.bandwidth
-            return fused.seconds(h_tile.splits) + values * sums / fused.bandwidth <= apart
+        with generation.as_target(plain.call.target):
+            region = fused_gemm.combined_region(hooked, h_tile, plain, p_tile)
+            if all(each is not None for each in region.launches):
+                return fused_gemm.priced(region, plain.call.target)[2]
     if h_tile.splits < p_tile.splits:
         return False
     p_waves, p_area = _tile_waves(plain, p_ba, p_tile)

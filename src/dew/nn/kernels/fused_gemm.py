@@ -360,7 +360,17 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     launch_unfused = product + cost.Work(device_bytes=operands + written)
     walked_fused, walked_unfused = region.launches
     fused_seconds = sides + max(cost.seconds(launch_fused, target), walked_fused or 0.0)
-    for apart in (region.permuted_bytes, region.finished_bytes, *region.extra_passes):
+    output_bytes = region.output_bytes
+    if region.finished_bytes:
+        # A block-summed output. XLA reduces the stored fp32 partials after the launch.
+        # On the unfused arm the consumer writes the final vector directly.
+        final = region.rows * jnp.dtype(jnp.float32).itemsize
+        work = cost.Work(device_bytes=region.finished_bytes + final, kernels=1.0,
+                         operations=region.finished_bytes / jnp.dtype(jnp.float32).itemsize)
+        fused_seconds += xla(work)
+        fused_work += work
+        output_bytes += final - region.finished_bytes
+    for apart in (region.permuted_bytes, *region.extra_passes):
         if apart:
             passed = cost.Work(device_bytes=apart, kernels=1.0)
             fused_seconds += xla(passed)
@@ -369,11 +379,37 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
     if region.consumers is not None:
         chain = counted(region.consumers) + cost.Work(
-            device_bytes=written + region.captured_bytes + region.output_bytes, kernels=1.0)
+            device_bytes=written + region.captured_bytes + output_bytes, kernels=1.0)
         unfused_seconds += xla(chain)
         unfused_work += chain
     no_more = fused_work.unpriced_operations <= unfused_work.unpriced_operations
     return fused_seconds, unfused_seconds, fused_seconds < unfused_seconds and no_more
+
+
+def combined_region(hooked, h_tile, plain, p_tile) -> Region:
+    """A combined input gradient and its separate fp32 product, at their selected tiles.
+    The slot-weight derivative reduces per-column contributions, stored as block sums on
+    the fused arm. Trace the whole consumer at abstract shapes, including its row mask."""
+    rows, depth, width = hooked.extents
+    target = hooked.call.target
+    launch, bound = hooked.call.bound["mosaic"]
+    p_launch, p_bound = plain.call.bound["mosaic"]
+    bare = p_launch._priced(p_bound, p_tile, target)
+    fused = launch._priced(bound, h_tile, target)
+    args, options = hooked.stated
+    hook = options["hooks"]
+    sides = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args[4])
+    result = jnp.dtype(p_bound.arguments["out_dtype"])
+    acc = jax.ShapeDtypeStruct((rows, width), result)
+    program = jax.make_jaxpr(hook.after())(acc, *sides).jaxpr
+    outputs = quantized.output_bytes(hook.out_dtypes, hook.out_forms)
+    partials = quantized.output_bytes(hook.out_dtypes[-1:], hook.out_forms[-1:])
+    return Region(rows, depth, width, hooked.product.compute, result, hooked.product.precision,
+                  cost.stored(*args[:2]), program, cost.stored(*sides), rows * width * outputs,
+                  forms=hook_forms(launch.launch_family(bound, h_tile, target)),
+                  finished_bytes=rows * width * partials,
+                  launches=(None if fused is None else fused.seconds(h_tile.splits),
+                            None if bare is None else bare.seconds(p_tile.splits)))
 
 
 @tuning.one_call

@@ -64,6 +64,7 @@ from dew.nn.kernels.gemm_xla import (
     XlaConfig,
     as_tuple,
     gathered as _gathered,
+    stored_outputs,
     stored_through as _stored_through,
     transposed_mainloop,
     xla_mainloop,
@@ -1367,10 +1368,7 @@ def _finished(summed: jax.Array, sides: tuple, epilogue: Callable | None, dtypes
     sums (`blockwise_fp8_finished`'s, `nvfp4_block_finished`'s)."""
 
     outputs = summed if epilogue is None else epilogue(summed, *sides)
-    outputs = outputs if isinstance(outputs, tuple) else (outputs,)
-    forms = out_forms or (None,) * len(dtypes)
-    return tuple(quantized.stored(value.astype(dtype), form)
-                 for value, dtype, form in zip(outputs, dtypes, forms, strict=True))
+    return quantized.stored_all(as_tuple(outputs), out_forms, dtypes=dtypes)
 
 
 def blockwise_fp8_kernel_gradient(lhs_t: jax.Array, rhs_t: jax.Array, group_blocks: jax.Array,
@@ -1577,9 +1575,10 @@ def _run_gradient(lhs, rhs, group_blocks, launch, case, route, interpret_on_cpu,
         return (summed if hooks.epilogue is None else hook_sides.gradient_epilogue(
             hooks.epilogue, summed, values, hooks.epilogue_axes).astype(stored))
 
-    def mosaic(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes, *values, interpret):
+    def mosaic(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes_arg, *values, interpret):
         tiled = (_in_tiles(lhs_scales, lhs.tiled), _in_tiles(rhs_scales, rhs.tiled))
-        return launch(lhs_codes.T, rhs_codes.T, sizes, (), None, (), values, out_dtype=stored.name,
+        groups = sizes if isinstance(sizes, np.ndarray) else sizes_arg
+        return launch(lhs_codes.T, rhs_codes.T, groups, (), None, (), values, out_dtype=stored.name,
                       interpret=interpret, mx_scales=tiled, hooks=hooks)
 
     # Either route's decoded product a protected span the algebra pass keeps whole (`_block_scaled`'s).
@@ -1595,12 +1594,14 @@ def _gradient_case(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out
     launch = grouped_quantized.MosaicMxTgmm()
     sides, axes = hook_sides.gradient_sides(epilogue.sides)
     hooks = Hooks(epilogue=epilogue.fn, epilogue_axes=axes)
+    schedule = ((group_blocks * SCALE_DEPTH).astype(np.int32) if isinstance(group_blocks, np.ndarray)
+                else jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32))
 
     def bound():
         specs = [(_abstract(each.scales)[0], each.tiled) for each in (lhs, rhs)]
         codes = (jax.ShapeDtypeStruct(each.codes.shape[::-1], each.codes.dtype) for each in (lhs, rhs))
         return launch.bind(
-            *codes, jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32), (), None, (), _abstract(*sides),
+            *codes, schedule, (), None, (), _abstract(*sides),
             hooks=hooks, out_dtype=jnp.dtype(out_dtype).name, interpret=interpret, dense=dense,
             mx_scales=tuple(_in_tiles(*each) for each in specs))
 
@@ -2307,8 +2308,7 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
         rows = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
         sides = hook_sides.rows(epilogue_arrays, epilogue_axes, group_sizes, rows)
         products = _tupled(epilogue, *products, *sides)
-    outs = tuple(out.astype(dtype) for out, dtype in zip(products, dtypes, strict=True))
-    return outs if several else outs[0]
+    return stored_outputs(products, dtypes, epilogue, several=several)
 
 
 def _prologued(prologue, prologue_meaning, prologue_tiling):

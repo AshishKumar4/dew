@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from . import generation
 from .grouped_launch import INTERPRETED, _gradient_sides, walked_rows
@@ -112,16 +111,22 @@ class MosaicTgmm(_Mosaic):
 
         return mosaic_tgmm.walked_family(config, self._operand_dtype(ba), target)
 
-    def _stated_walks(self, ba, tile: tiling.Tiles) -> tuple[int, ...] | None:
+    def _stated_walks(self, ba, tile: tiling.Tiles, target) -> tuple[int, ...] | None:
         """Each group's walk's whole steps at `tile` where the call states its sizes (host constants, read
         from the call as bound: its probes' stand-ins, `_aligned`, hold its sizes' shape alone), else None:
         the one statement its span's candidates (`_spanned_steps`) and its price (`_span_walks`) read."""
-        from .templates.gemm import row_tiles
+        from .templates.gemm import boundaries, row_tiles
 
         sizes = ba.arguments['sizes']
         if ba.arguments.get('dense') or not row_tiles.static(sizes):
             return None
-        return tuple(-(-int(size) // tile.block_k) for size in np.asarray(sizes))
+        family = self.launch_family(ba, tile, target)
+        unit = row_tiles.row_unit(family, ba.arguments['tokens'].dtype)
+        origin = boundaries.step_origin(family, unit, tile.block_k,
+                                        whole=self.K_MAJOR or bool(ba.arguments.get('step_scales')),
+                                        sides=ba.arguments.get('prologue_operands', ()),
+                                        sides_axes=ba.arguments['hooks'].prologue_axes)
+        return tuple(map(int, row_tiles.group_blocks(sizes, tile.block_k, origin)[2]))
 
     def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
         # A tile's walks: a dense call's one of its stated steps; a grouped call's each group's rows its own
@@ -129,7 +134,7 @@ class MosaicTgmm(_Mosaic):
         # else their total the rows' steps (`walked_rows`), each walk's length set as it runs.
         if ba.arguments.get('dense'):
             return SpanWalks((steps,), steps, 1)
-        if (stated := self._stated_walks(ba, tile)) is not None:
+        if (stated := self._stated_walks(ba, tile, target)) is not None:
             return SpanWalks(stated, sum(stated), len(stated))
         ran, tile = self._ran(ba, tile, target)
         rows = walked_rows(ran.arguments['tokens'], ran.arguments.get('gather'), gradient=True)
@@ -139,7 +144,7 @@ class MosaicTgmm(_Mosaic):
         # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:
         # `mosaic_tgmm.tgmm_stated`); a grouped call's a group's on average, whose rows set its walks as they
         # run, each walk's slots its own (`mosaic.ScaleSpans.ragged`).
-        if (walks := self._stated_walks(ba, tile)) is not None:
+        if (walks := self._stated_walks(ba, tile, target)) is not None:
             # Stated groups: spans up to the longest walk's steps, each walk's slots its own.
             return max(walks) or None
         ran, tile = self._ran(ba, tile, target)
@@ -365,15 +370,16 @@ class MosaicTgmm(_Mosaic):
         whole_steps = bool(ba.arguments.get('whole_steps'))
         # Its steps whole where its runs' are or its operands lie rows-contiguous (`mosaic_tgmm.tgmm`'s).
         whole = whole_steps or self.K_MAJOR
-        walk = pricing.tgmm_walk(tile, pricing.family_of(tile, jnp.bfloat16, target), rows=depth, width=width,
-                                 depth=rows, called=rows, groups=groups, per=None if whole else groups,
-                                 bounded=not (bool(ba.arguments.get('dense')) or whole_steps))
         family = self.launch_family(ba, tile, target)
+        walk = mosaic_tgmm.tgmm_walked(
+            tile, family, rows=rows, m=depth, n=width, groups=groups, per=None if whole else groups,
+            dense=bool(ba.arguments.get('dense')), whole_steps=whole_steps, unstaged=self.unstaged(ba),
+            interpret=bool(ba.arguments['interpret']), group_steps=self._stated_walks(ba, tile, target) or ())
         part = (tile.share, pricing.tile_columns(tile, family))
         hooks = effective_hooks(ba)
         dtype = jnp.dtype(ba.arguments['out_dtype'])
         columns = mosaic_tgmm.gradient_read_columns(family, tile, dtype, hooks.after())
-        loaded = pricing.read_out_seconds(tile, family, target, read=columns, stored=dtype.itemsize)
+        loaded = pricing.read_out_seconds(tile, family, target, read=columns, dtypes=(dtype,))
         finishing = pricing.finishing_seconds(_hook_work(hooks, 'epilogue', family), groups * depth * width,
                                               target)
         awaits = pricing.side_awaits(family, part, None, _epilogue_sides(ba), target,
@@ -390,7 +396,7 @@ class MosaicTgmm(_Mosaic):
                            partial_bytes=self._slice_bytes(ba, tile, target),
                            serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
                            else 0.0, tail=tail, awaited=awaits, finishing=finishing, loaded=loaded,
-                           partial_load=pricing.read_out_seconds(tile, family, target, stored=4))
+                           partial_load=pricing.read_out_seconds(tile, family, target, dtypes=(jnp.float32,)))
 
     def _partials(self, ba):
         """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a

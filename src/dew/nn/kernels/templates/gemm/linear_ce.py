@@ -497,13 +497,18 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
     walked = padded // tile_rows(tiles, family) * column_tiles
     finish = unit_cost.Work(operations=FINISH_OPERATIONS + BEST_OPERATIONS * best, exponentials=1)
     stored = itemsize if logits else 0.0
+    loaded = read_out_seconds(tiles, family, target, dtypes=(dtype,)) if logits else 0.0
+    if isinstance(family, mosaic_sm100.Tcgen05Issuer) and family.native_reads:
+        loaded += read_out_seconds(tiles, family, target, read=mosaic_sm100.LOAD_COLUMNS)
+    elif not logits:
+        loaded = read_out_seconds(tiles, family, target)
     walk = tiled_walk(tiles, family, walked, -(-k // tiles.block_k)).priced(
         operand_bytes=k * (m + v) * itemsize, held=m, width=v, stored=stored,
         uniform_depth=True, itemsizes=(itemsize, itemsize), multiprocessors=target.multiprocessors or 1,
         step_seconds=step_seconds(tiles, target, (itemsize, itemsize), issued=dtype),
         bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
         finishing=finishing_seconds(finish, m * v, target),
-        loaded=read_out_seconds(tiles, family, target, stored=stored))
+        loaded=loaded)
     summaries = (4 + best) * jnp.dtype(jnp.float32).itemsize * (padded + m) * column_tiles
     return math.inf if walk is None else walk.seconds(1) + summaries / target.memory_rate
 
