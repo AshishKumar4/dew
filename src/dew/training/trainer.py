@@ -2144,8 +2144,6 @@ class Trainer(Generic[Loss, Effects]):
         run held (`HeldBest`)."""
         checkpoints = self.checkpoints
         if checkpoints is None:
-            if run.checkpoint_due and isinstance(plan.checkpoint_every, datetime.timedelta):
-                run.last_checkpoint = time.perf_counter()
             return run.best.state(final)
         checkpoints.wait()  # the best may be the last step's save, still in flight
         template = {name: jax.tree.map(

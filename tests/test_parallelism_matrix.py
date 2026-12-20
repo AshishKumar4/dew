@@ -99,6 +99,56 @@ def accumulated_layouts():
     assert GATHERED_COPY in queried, queried.keys()
     q_leaves = jax.tree.leaves(queried[GATHERED_COPY])
     assert any("tensor" in str(leaf.sharding.spec) for leaf in q_leaves), q_leaves
+    _check_tp_and_mixed_dim_handed_copies()
+
+
+def _check_tp_and_mixed_dim_handed_copies() -> None:
+    """Row 17651: `handed_over` retains tensor-parallel shards on Auto and mixed meshes via canonical leaf
+    placement, and mixed `(fsdp, tensor)` dimensions (such as `q_proj` / `gate_proj` heads) move once at
+    handoff and invert cleanly at `with_partials` / `folded_partials` without silently excluding them."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.nn.backbones.loop_gathering import handed_copy
+    from dew.nn.sharding import explicit_over, handed_over
+    from dew.training import MeshSpec
+    from dew.training.narrow import HandedCopies
+    from dew.training.transaction import folded_partials, with_partials
+
+    weight = np.arange(64, dtype=np.float32).reshape(8, 8)
+    own_grad = np.arange(1, 65, dtype=np.float32).reshape(8, 8)
+    columns = np.arange(32, dtype=np.float32).reshape(4, 8)
+    for explicit in ((), ("fsdp",), ("fsdp", "tensor")):
+        mesh = MeshSpec(fsdp=2, tensor=2, explicit=explicit).build(jax.devices()[:4])
+        for spec in (P("fsdp", "tensor"), P(("fsdp", "tensor"), None), P(("tensor", "fsdp"), None)):
+            with jax.set_mesh(mesh):
+                held = jax.device_put(weight, NamedSharding(mesh, spec))
+                own = jax.device_put(own_grad, NamedSharding(mesh, spec))
+                rows = jax.device_put(columns, NamedSharding(mesh, P("fsdp", None)))
+                copy = jax.jit(lambda w, m=mesh, s=spec: handed_copy(w, {"fsdp"}, m, spec=s))(held)
+                expected_tp = (P(("fsdp",), None, "tensor") if spec == P("fsdp", "tensor")
+                               else P(("fsdp",), "tensor", None))
+                assert copy.shape == (2, 8, 8)
+                assert copy.sharding.spec == expected_tp, (explicit, spec, copy.sharding.spec)
+
+                seen_inside: list[P] = []
+
+                def read_inside(r, c=copy, s=spec, seen=seen_inside):
+                    w = handed_over(c, {"fsdp"}, spec=s)
+                    seen.append(jax.typeof(w).sharding.spec)
+                    return r @ w.T
+
+                out = jax.jit(lambda r, fn=read_inside: explicit_over(fn, r))(rows)
+                np.testing.assert_array_equal(np.asarray(out), columns @ weight.T)
+                assert any("tensor" in str(p) for p in seen_inside), (explicit, spec, seen_inside)
+
+                shares = jax.jit(jax.grad(
+                    lambda c, r, s=spec: jnp.sum(explicit_over(
+                        lambda x: x @ handed_over(c, {"fsdp"}, spec=s).T, r))))(copy, rows)
+                handed = HandedCopies((("w",),), ("fsdp",), mesh)
+                laid = {"w": NamedSharding(mesh, spec)}
+                total = jax.jit(lambda o, sh, h=handed, ld=laid: folded_partials(
+                    with_partials({"w": o}, {"w": sh}, h, ld), h, ld))(own, shares)["w"]
+                np.testing.assert_array_equal(np.asarray(total), own_grad + np.asarray(shares).sum(0))
 
 
 def test_a_layouts_step_read_back_from_the_compilation_cache_runs_as_compiled(tmp_path):
