@@ -256,13 +256,16 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
     slot = jnp.where(documents > 0, slot, -1)
     rows = jnp.arange(batch)[:, None]
     history = jnp.asarray(held).astype(wide)
+    out_sharding = explicit_placement(jax.typeof(x))
 
     def read(tap):
         """The token `K - 1 - tap` before each, of its own document, else of the history it enters."""
         inside = padded[:, tap:tap + length]
         if tap == taps_count - 1:
             return inside
-        behind = history[rows, jnp.maximum(slot, 0), jnp.clip(tap + rank, 0, taps_count - 2)]
+        indices = (rows, jnp.maximum(slot, 0), jnp.clip(tap + rank, 0, taps_count - 2))
+        behind = (history.at[indices].get(out_sharding=out_sharding)
+                  if out_sharding is not None else history[indices])
         behind = jnp.where((slot >= 0)[..., None], behind, 0)
         return jnp.where((rank >= taps_count - 1 - tap)[..., None], inside, behind)
 
