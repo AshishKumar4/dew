@@ -104,9 +104,12 @@ def dew_cache_dir() -> str:
     )
 
 
-INSTALLED = ("jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt")
-"""The distributions whose code lowers and compiles Dew's kernels: JAX, jaxlib and the CUDA plugins Dew's
-extras install (pyproject.toml's `cuda12` and `cuda13`)."""
+INSTALLED = (
+    "jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt",
+    "libtpu", "libtpu-nightly",
+)
+"""The distributions whose code lowers and compiles Dew's kernels: JAX, jaxlib, the CUDA plugins, and
+libtpu (pyproject.toml's `cuda12`, `cuda13`, and `tpu` extras)."""
 
 
 @functools.cache

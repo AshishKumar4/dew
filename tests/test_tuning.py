@@ -1167,6 +1167,40 @@ def _assert_stored_rows_provenance(tmp_path, monkeypatch, ba, p_native, p_padded
             assert tuning_run._calibration_code(ba.op) is None
             assert tuning_run._stored_rows("NVIDIA B200") == []
 
+        # Unsealed build (`_builds.installation() is None`) skips persisted replay while still
+        # feeding freshly timed pure-native rows into in-process calibration (`18870`).
+        with monkeypatch.context() as mp:
+            mp.setattr(_cache, "keeps_picks", lambda: True)
+            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
+            mp.setattr(_builds, "installation", lambda: None)
+            assert tuning_run._calibration_code(ba.op) is None
+            assert tuning_run._stored_rows("NVIDIA B200") == []
+            fresh_bm = tuning_run._benchmarks(
+                {configs[0]: (fake_run, 1.0, 2.0), configs[3]: (fake_run, 1.0, 2.0)}, {},
+                {configs[0]: p_native, configs[3]: p_padded}, calibration_code=None,
+            )
+            fresh_row = tuning_run._native_calibration_row("NVIDIA B200", "gemm", fresh_bm[configs[0]])
+            padded_row = tuning_run._native_calibration_row("NVIDIA B200", "gemm", fresh_bm[configs[3]])
+            assert fresh_row is not None and padded_row is None
+
+        # On TPU hosts, replacing `TPU_LIBRARY_PATH` changes `_calibration_code` and excludes stale
+        # TPU timings from `_stored_rows` while keeping stored picks readable (`18872`).
+        tpu_a = tmp_path / "libtpu_a.so"
+        tpu_b = tmp_path / "libtpu_b.so"
+        tpu_a.write_bytes(b"libtpu-build-a")
+        tpu_b.write_bytes(b"libtpu-build-b")
+        with monkeypatch.context() as mp:
+            mp.setattr(_cache, "keeps_picks", lambda: True)
+            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
+            mp.setattr(jax, "default_backend", lambda: "tpu")
+            mp.setenv("TPU_LIBRARY_PATH", str(tpu_a))
+            tpu_code_a = tuning_run._calibration_code(ba.op)
+            mp.setenv("TPU_LIBRARY_PATH", str(tpu_b))
+            tpu_code_b = tuning_run._calibration_code(ba.op)
+            assert tpu_code_a is not None and tpu_code_b is not None and tpu_code_a != tpu_code_b
+            assert len(pick_store._stored_picks("NVIDIA B200")) == 1
+            assert tuning_run._stored_rows("NVIDIA B200") == []
+
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
     """Verify native splitless-GBDT rejection, per-candidate local support vs shipped fallback on B200,
