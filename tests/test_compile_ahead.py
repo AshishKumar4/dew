@@ -313,12 +313,16 @@ def _check_pretrace_fit_and_migration(
         local = operation()
         return local, [said(local), None]
 
+    def _fit_pretrace(trainer):
+        trainer._fit_plan(batch, steps=1, log_every=1)
+        state, _, _ = trainer.place()
+        return trainer._compiler.pretrace_admit(
+            trainer._stepping(), state, step_batch(trainer, batch), state.variables)
+
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod, "agreed_values", peer_local_miss)
         mp.setattr(Executable, "loaded", forbid_load)
-        div_state, _, _ = diverged.place()
-        assert diverged._compiler.pretrace_admit(
-            diverged._stepping(), div_state, batch, div_state.variables) is None
+        assert _fit_pretrace(diverged) is None
     assert load_attempts == 0 and diverged._compiler.ahead is fit_ahead
 
     # Row 18790: two ranks holding different compatible AOT artifacts (e.g. splits 1 vs 2) must reject
@@ -336,9 +340,7 @@ def _check_pretrace_fit_and_migration(
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod, "agreed_values", peer_different_split)
         mp.setattr(Executable, "loaded", forbid_load)
-        sd_state, _, _ = split_diverged.place()
-        assert split_diverged._compiler.pretrace_admit(
-            split_diverged._stepping(), sd_state, batch, sd_state.variables) is None
+        assert _fit_pretrace(split_diverged) is None
     assert load_attempts == 0 and split_diverged._compiler.ahead is None
 
     # Row 18790: a rank holding a legacy artifact (`pretrace_key=None`) of the same program/split still
@@ -354,9 +356,7 @@ def _check_pretrace_fit_and_migration(
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod, "from_every_process", spy_legacy_vote)
         mp.setattr(Executable, "loaded", forbid_load)
-        leg_state, _, _ = legacy_rank.place()
-        assert legacy_rank._compiler.pretrace_admit(
-            legacy_rank._stepping(), leg_state, batch, leg_state.variables) is None
+        assert _fit_pretrace(legacy_rank) is None
     assert len(legacy_votes) == 1 and isinstance(legacy_votes[0], dict)
     assert legacy_votes[0]["ready"] is False and legacy_rank._compiler.ahead is migrated
     assert load_attempts == 0
@@ -378,10 +378,12 @@ def _check_pretrace_fit_and_rollback(
     stale_ahead = dataclasses.replace(
         fit_ahead, plan=stricter_plan, pretrace_key={**fit_key, "split": 999})
     stale_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=stale_ahead)
+    stale_trainer._fit_plan(batch, steps=1, log_every=1)
     stale_state, _, _ = stale_trainer.place()
     before_rung = stale_trainer._compiler.rung_now()
     assert stale_trainer._compiler.pretrace_admit(
-        stale_trainer._stepping(), stale_state, batch, stale_state.variables) is None
+        stale_trainer._stepping(), stale_state, step_batch(stale_trainer, batch),
+        stale_state.variables) is None
     # Lookup-only miss (mismatched pre-trace key) leaves `ahead` pending for trace-and-verify and keeps
     # the ladder/base rung pristine.
     assert stale_trainer._compiler.ahead is stale_ahead
