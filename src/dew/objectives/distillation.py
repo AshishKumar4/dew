@@ -304,6 +304,14 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         """Delegate batch value admission to the student objective (`Objective.admit`)."""
         self.student.admit(batch)
 
+    def admit_shapes(self, batch: Batch) -> None:
+        """Delegate post-`DeviceStep` shape admission to the student objective."""
+        self.student.admit_shapes(batch)
+
+    def admit_device(self, batch: Batch) -> jax.Array | None:
+        """Delegate post-`DeviceStep` value admission to the student objective."""
+        return self.student.admit_device(batch)
+
     def model_flops(self, model, batch: Batch) -> float:
         """The student's forward, the frozen teacher's and the feature projections' on the batch's real
         tokens; `model` is unread, each component counting its own."""

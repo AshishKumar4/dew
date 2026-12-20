@@ -1079,39 +1079,85 @@ def _heads(built: Sequence[_Chain], slots, shape: tuple[int, int], size: int | N
     return {HEAD_IDS_KEY: ids, HEAD_LOG_PROBS_KEY: log_probs}
 
 
-def centered_heads(packed: Mapping[str, object], *, require_columns: bool = True) -> None:
+def _shape_of(value) -> tuple[int, ...]:
+    """Shape of an array or abstract `ShapeDtypeStruct` without materializing concrete values."""
+    shape = getattr(value, "shape", None)
+    return np.asarray(value).shape if shape is None else tuple(shape)
+
+
+def _centered_head_invalid(xp, packed: Mapping[str, object], vocab_size: int | None):
+    """Per-position boolean mask of trained sampled ids whose sampler head lacks finite mass, carries
+    NaN/+inf at a nonnegative id, or indexes past `vocab_size` (shared by host `centered_heads` and
+    traced `centered_heads_valid`)."""
+    from dew.batch import VALID_ROWS
+
+    trained = xp.asarray(packed[RESPONSE_MASK_KEY]) != 0
+    if VALID_ROWS in packed:
+        trained = trained & xp.asarray(packed[VALID_ROWS], bool).reshape(-1, 1)
+    ids, log_probs = xp.asarray(packed[HEAD_IDS_KEY]), xp.asarray(packed[HEAD_LOG_PROBS_KEY])
+    finite_mass = (ids >= 0) & xp.isfinite(log_probs)
+    nonfinite_entry = (ids >= 0) & ~xp.isfinite(log_probs) & ~xp.isneginf(log_probs)
+    invalid = ~xp.any(finite_mass, axis=-1) | xp.any(nonfinite_entry, axis=-1)
+    if vocab_size is not None:
+        invalid = invalid | xp.any(ids >= vocab_size, axis=-1)
+    return trained & invalid
+
+
+def centered_heads_schema(packed: Mapping[str, object], *, require_columns: bool = True) -> bool:
+    """Validate score-centering column presence and `[rows, width, K]` shapes on concrete or abstract
+    (`ShapeDtypeStruct`) batches. Returns False only when `require_columns` is False, both head columns are
+    omitted, and no token trains (`pack(..., centered=True)` on empty/all-masked inputs)."""
+    from dew.batch import VALID_ROWS
+
+    if RESPONSE_MASK_KEY not in packed:
+        raise ValueError(f"score centering reads {RESPONSE_MASK_KEY!r} beside {HEAD_IDS_KEY!r} and "
+                         f"{HEAD_LOG_PROBS_KEY!r}")
+    mask_shape = _shape_of(packed[RESPONSE_MASK_KEY])
+    missing = [key for key in (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY) if key not in packed]
+    if missing:
+        if not require_columns and len(missing) == 2:
+            trained = np.asarray(packed[RESPONSE_MASK_KEY]) != 0
+            if VALID_ROWS in packed:
+                trained &= np.asarray(packed[VALID_ROWS], bool).reshape(-1, 1)
+            if not trained.any():
+                return False
+        raise ValueError(f"score centering reads each trained sampled id's sampler head, which the batch's "
+                         f"{missing} columns carry: roll out under Sampling(head=K)")
+    ids_shape, lp_shape = _shape_of(packed[HEAD_IDS_KEY]), _shape_of(packed[HEAD_LOG_PROBS_KEY])
+    if len(ids_shape) != 3 or ids_shape != lp_shape or ids_shape[:2] != mask_shape:
+        raise ValueError(f"score centering expects [rows, width, K] sampler head columns beside "
+                         f"{RESPONSE_MASK_KEY} {mask_shape}; got {ids_shape} and {lp_shape}")
+    return True
+
+
+def centered_heads_valid(packed: Mapping[str, object], *, vocab_size: int | None = None) -> jax.Array:
+    """Traced boolean scalar asserting `centered_heads` value invariants on a post-`DeviceStep` batch
+    without moving rows to host or re-running transforms (rows 18750, 18751)."""
+    centered_heads_schema(packed, require_columns=True)
+    return ~jnp.any(_centered_head_invalid(jnp, packed, vocab_size))
+
+
+def centered_heads(packed: Mapping[str, object], *, require_columns: bool = True,
+                   vocab_size: int | None = None) -> None:
     """Refuse a packed batch a step centering its scores (`GRPOObjective.score_centering`) cannot read:
     missing head columns (`HEAD_IDS_KEY`, `HEAD_LOG_PROBS_KEY`, required by learner admission whenever
     `require_columns` is True and whenever any token trains), malformed `[rows, width, K]` shapes, or a
-    trained sampled id (`RESPONSE_MASK_KEY`, of a real row) whose head holds no finite mass or holds NaN/+inf
-    at a nonnegative id (legitimate `-inf` absence is allowed; rows 17775, 17793, 17838). Shared by
-    `pack(..., centered=True)` and learner admission (`GRPOObjective.admit`)."""
-    from dew.batch import VALID_ROWS
-
-    trained = np.asarray(packed[RESPONSE_MASK_KEY]) != 0
-    if VALID_ROWS in packed:
-        trained &= np.asarray(packed[VALID_ROWS], bool).reshape(-1, 1)
-    missing = [key for key in (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY) if key not in packed]
-    if missing:
-        if not require_columns and len(missing) == 2 and not trained.any():
-            return
-        raise ValueError(f"score centering reads each trained sampled id's sampler head, which the batch's "
-                         f"{missing} columns carry: roll out under Sampling(head=K)")
-    ids, log_probs = np.asarray(packed[HEAD_IDS_KEY]), np.asarray(packed[HEAD_LOG_PROBS_KEY])
-    if ids.ndim != 3 or ids.shape != log_probs.shape or ids.shape[:2] != trained.shape:
-        raise ValueError(f"score centering expects [rows, width, K] sampler head columns beside "
-                         f"{RESPONSE_MASK_KEY} {trained.shape}; got {ids.shape} and {log_probs.shape}")
-    finite_mass = (ids >= 0) & np.isfinite(log_probs)
-    nonfinite_entry = (ids >= 0) & ~np.isfinite(log_probs) & ~np.isneginf(log_probs)
-    rows, columns = np.nonzero(trained & (~finite_mass.any(axis=-1) | nonfinite_entry.any(axis=-1)))
+    trained sampled id (`RESPONSE_MASK_KEY`, of a real row) whose head holds no finite mass, holds NaN/+inf
+    at a nonnegative id (legitimate `-inf` absence is allowed), or indexes past `vocab_size` (the policy's
+    declared scored logits width; rows 17775, 17793, 17838, 18750). Shared by `pack(..., centered=True)` and
+    learner admission (`GRPOObjective.admit`)."""
+    if not centered_heads_schema(packed, require_columns=require_columns):
+        return
+    rows, columns = np.nonzero(_centered_head_invalid(np, packed, vocab_size))
     if rows.size:
         named = SESSION_INDEX_KEY in packed and CALL_INDEX_KEY in packed
         owners = sorted({(int(np.asarray(packed[SESSION_INDEX_KEY])[row, column]),
                           int(np.asarray(packed[CALL_INDEX_KEY])[row, column])) if named else (row, column)
                          for row, column in zip(rows.tolist(), columns.tolist(), strict=True)})
-        raise ValueError(f"score centering reads each trained sampled id's sampler head, which the "
+        bound = "" if vocab_size is None else f" within scored vocabulary {vocab_size}"
+        raise ValueError(f"score centering reads each trained sampled id's sampler head{bound}, which the "
                          f"{'(session, call)s' if named else '(row, column)s'} {owners} recorded none of, or "
-                         "nonfinite or empty mass: roll out under Sampling(head=K)")
+                         "nonfinite, out-of-vocabulary, or empty mass: roll out under Sampling(head=K)")
 
 
 def _empty_heads(shape: tuple[int, int], size: int) -> tuple[np.ndarray, np.ndarray]:

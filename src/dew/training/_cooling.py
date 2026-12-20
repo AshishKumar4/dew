@@ -18,7 +18,7 @@ from dew.distributed.host import released, snapshot
 from dew.distributed.placement import Placement
 from dew.optim_schedules import held_rates, scaled_rates
 from dew.state import TrainState, apart, together
-from dew.training._fit import FitPlan, FitRun, counted_step, read_batch
+from dew.training._fit import FitPlan, FitRun, counted_step, read_batch, run_checked_step
 from dew.training.cooldown import Pending, decay, resolved, schedule_ended
 from dew.training.diloco import rated, rates_set
 from dew.training.interval import Interval, TokenClock
@@ -94,7 +94,8 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
                 trainer._scheduled(plan, branched)
                 read = read_batch(branched, counted, cooled, trainer.rollout, trainer.device_mesh, run.marked,
                                   trainer._shape.examples, agree=branched.agrees(first=not done),
-                                  phase="cooldown read", branch=True, objective=trainer._step_objective)
+                                  phase="cooldown read", branch=True, objective=trainer._step_objective,
+                                  device_steps=trainer.phase_passes.steps)
                 if read is None:
                     break
                 (batch, device, _), read = read, None
@@ -102,8 +103,9 @@ def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: I
                 step, _, cooled = trainer._compiled_for(run.compiled, cooled, device, branched, counted,
                                                      reported=run.current)
                 factor = decay(shape, done // trainer.accumulation, steps // trainer.accumulation)
-                cooled, loss, aux, finite, _, committed = step(
-                    rates_set(cooled, functools.partial(scaled_rates, held=held, factor=factor)), device)
+                cooled, loss, aux, finite, _, committed = run_checked_step(
+                    step, rates_set(cooled, functools.partial(scaled_rates, held=held, factor=factor)),
+                    device)
                 counted_step(counted, branched, trainer.objective.row_tokens, batch, device, None, loss,
                              finite, committed, aux)
                 done, branched.current = done + 1, branched.current + 1

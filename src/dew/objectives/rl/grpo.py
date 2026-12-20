@@ -30,7 +30,7 @@ from dew.layout import real_slots
 from dew.nn.inputs import rotate_rows
 from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress
-from dew.nn.protocols import head_table
+from dew.nn.protocols import LogitsWidth, StatesVocabulary, head_table, logits_width
 from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown
 from dew.objectives.lm.chunked import (
     centered_score_loss,
@@ -71,6 +71,8 @@ from .sessions import (
     SUPPORT_KEY,
     TEACHER_LOG_PROBS_KEY,
     centered_heads,
+    centered_heads_schema,
+    centered_heads_valid,
     packed_coordinates,
     routing_of,
 )
@@ -502,13 +504,27 @@ class GRPOObjective(TokenScorer):
         return self._over_head(variables, terms, oprd_surrogate_loss, logits_oprd_surrogate_loss, targets,
                                support, teacher, ascent)
 
+    def _scored_vocab(self) -> int | None:
+        """Policy's declared scored logits width (`CausalTransformer.output_vocab` when set, else
+        `vocab_size`; row 18750)."""
+        return logits_width(self.model) if isinstance(self.model, LogitsWidth | StatesVocabulary) else None
+
     def admit(self, batch: Batch) -> None:
-        """`Objective.admit`, and under score centering each trained sampled id's sampler head of some mass
-        (`sessions.centered_heads`): every batch the run trains on, handed to it packed or made by a rollout
-        (row 17793: a batch packed elsewhere reached the loss unadmitted)."""
+        """`Objective.admit`, and under score centering each trained sampled id's sampler head of finite mass
+        within the policy's scored vocabulary (`sessions.centered_heads`; rows 17793, 18750)."""
         super().admit(batch)
         if self.score_centering:
-            centered_heads(batch)
+            centered_heads(batch, vocab_size=self._scored_vocab())
+
+    def admit_shapes(self, batch: Batch) -> None:
+        """Validate post-`DeviceStep` centered-head column presence and shapes (`check_inputs`, row 18751)."""
+        super().admit_shapes(batch)
+        if self.score_centering:
+            centered_heads_schema(batch)
+
+    def admit_device(self, batch: Batch) -> jax.Array | None:
+        """Validate post-`DeviceStep` centered-head values inside the compiled step (rows 18750, 18751)."""
+        return centered_heads_valid(batch, vocab_size=self._scored_vocab()) if self.score_centering else None
 
     def centered_scores(self, variables: Variables, batch, terms: _Terms, effective: jax.Array,
                         keep: jax.Array, importance=None) -> tuple[jax.Array, dict[str, jax.Array]]:

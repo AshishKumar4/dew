@@ -57,7 +57,7 @@ from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
-from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
+from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs, with_admitted
 from dew.training.narrow import (
     HandedCopies,
     at_copies,
@@ -819,9 +819,12 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
         has_batch_stats = (split > 1 and current.window is not None
                            and current.window.batch_statistics is not None)
         whole = model_inputs(stepping.device, batch) if has_batch_stats else None
+        transformed = model_inputs(stepping.device, micro)
+        admitted = settings.objective.admit_device(transformed) if stepping.device else None
         advanced, loss, aux, committed = body(stepping.fetched(current, shardings),
-                                              model_inputs(stepping.device, micro), part, batch_tokens(micro),
+                                              transformed, part, batch_tokens(micro),
                                               micro.get(CLOSES_WINDOW), whole)
+        aux = with_admitted(aux, admitted)
         stepped, *rest = outcome(current, advanced, loss, aux, committed, batch, part == split - 1,
                                  batch_consumed(micro), split=split, part=micro,
                                  passes=loop_passes_given(micro))
