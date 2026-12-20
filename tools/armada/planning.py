@@ -784,8 +784,6 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
         timings = ci.borrowed(timings, python)
         planned_files = file_weights(files, timings, python, recorded)
         timed = {name: item.seconds for name, item in planned_files.items()}
-        # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
-        # its own; a file one group holds runs whole, alone, under its own row.
         groups = file_groups(planned_files, min(target, budget), recorded)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
         marked = {name: shards[name] for name in files if name in shards}
