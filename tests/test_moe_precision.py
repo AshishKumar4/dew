@@ -517,6 +517,7 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
     (row 17029); its value and gradients the same either way."""
     from dew import kernels
     from dew.nn import programs
+    from dew.nn.kernels import norm_swiglu
     from dew.nn.moe import ExpertMLP
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
     from dew.nn.residuals import Residual, recomputing
@@ -547,9 +548,9 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
         assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
         with recomputing((), retained=(kept,)):
             assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
-        with kernels.use(swiglu="pallas"), generation.routes() as routes:
+        with kernels.use(swiglu="pallas"), tuning.seen() as launches:
             trained = jax.make_jaxpr(step)(params, x)
-        assert [r.kernel for r in routes if r.choice == "swiglu"] == ["pallas"]
+        assert {norm_swiglu.SwigluForward, norm_swiglu.SwigluBackward} <= {type(t.op) for t in launches}
         assert not gated_launches(trained)
 
     with generation.run_precision(numerics):
