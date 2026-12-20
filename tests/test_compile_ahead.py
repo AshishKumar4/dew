@@ -850,6 +850,8 @@ def _check_prepare_code_pretrace_and_streaming(
     adm_tr = Trainer(LMObjective(make_model(), 7), optax.sgd(0.1), mesh=one_mesh, key=jax.random.key(0),
                      split=2, advanced=TrainerAdvanced(layout=Layout(min_shard=1), ahead=ahead_split))
     adm_tr.phase_passes.read(((_NoopDeviceStep(),),))
+    adm_tr._handed_ahead()
+    assert adm_tr._compiler.ahead is ahead_split
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(compiler_mod, "from_every_process", lambda vote: [
             vote, {"id": {**vote["id"], "prepare": "prog-prep-other"}, "ready": True}])
