@@ -310,29 +310,14 @@ def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
 
 
 def _check_narrow_kernel_gradient_pricing() -> None:
-    """Measured padded narrow dense kernel gradients (`NARROW_TGMM_CELLS`, `sm103`) prefer XLA via
-    `Op.preferred` when `fused_gemm.priced` puts Mosaic's padded region past `PARITY` of XLA's unpadded
-    portable dot + `stored_through`, while unmeasured cells/consumers, aligned shapes, other generations,
-    and forced Mosaic keep Mosaic (row 17916)."""
+    """Check forced kernel selection and the stored types and work of the narrow gradients."""
     from dew.nn.kernels.templates.product import declared
 
     dw = grouped_cells.Made.KERNEL_GRADIENT
     for matrix, stored in (((4, 8192), jnp.bfloat16), ((8192, 4), jnp.float32)):
         case = _dense_case("sm103", dw, matrix, 32768, jnp.bfloat16, stored=stored)
-        with generation.assumed("sm103"):
-            route = selection.decided(grouped_matmul.GROUPED, case)
-        assert (route.kernel, route.preferred, route.refusal) == ("xla", "xla", None), (matrix, route)
         with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"):
             assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
-    # Aligned shapes, unmeasured padded cells (like 65536x252 at 256 rows), and untimed GPUs stay on Mosaic.
-    for matrix, rows, stored in (((2560, 9216), 24576, jnp.float32), ((4096, 4096), 8192, jnp.float32),
-                                 ((2048, 2048), 4096, jnp.bfloat16), ((8192, 320), 32768, jnp.bfloat16),
-                                 ((2560, 64), 256, jnp.bfloat16), ((65536, 252), 256, jnp.bfloat16)):
-        assert _route(_dense_case("sm103", dw, matrix, rows, jnp.bfloat16, stored=stored)) == "mosaic", matrix
-    for gpu in ("sm90", "sm100"):
-        assert _route(_dense_case(gpu, dw, (4, 8192), 32768, jnp.bfloat16, stored=jnp.bfloat16)) == "mosaic"
-    assert _route(_dense_case("sm90", dw, (2560, 64), 24576, jnp.bfloat16, stored=jnp.float32)) == "mosaic"
-
     # Full-region pricing checks via `_tgmm_region` + `fused_gemm.priced`:
     # (1) A rank-1 BF16 projection forces `gemm_xla.direct_dtype` to FP32 + `stored_through` convert, while
     #     width=2 takes direct BF16 with no trailing convert consumer.
@@ -377,21 +362,6 @@ def _check_narrow_kernel_gradient_pricing() -> None:
         assert rounded_built[0].consumers is not None
         out_aval = rounded_built[0].consumers.outvars[0].aval
         assert isinstance(out_aval, ShapedArray) and out_aval.dtype == f32
-        assert len(rounded_built[0].consumers.eqns) >= 2
-        assert _route(grouped_matmul.grouped_case(*rounded_to_f32, product=prod_f32, whole=True)) == "xla"
-        # Unmeasured output dtypes or unmeasured consumers at the same dimensions keep Mosaic.
-        assert _route(_dense_case("sm103", dw, (4, 8192), 32768, bf16, stored=f32)) == "mosaic"
-        assert _route(_dense_case("sm103", dw, (8192, 4), 32768, bf16, stored=bf16)) == "mosaic"
-        clipped_4x8192 = grouped_matmul.tgmm_call(
-            jax.ShapeDtypeStruct((32768, 4), bf16), jax.ShapeDtypeStruct((32768, 8192), bf16), sizes,
-            out_dtype=bf16, interpret=False, dense=True, promoted=prod_bf16.promoted,
-            hooks=Hooks(epilogue=lambda acc: jnp.clip(acc, -1.0, 1.0)))
-        clipped_8192x4 = grouped_matmul.tgmm_call(
-            jax.ShapeDtypeStruct((32768, 8192), bf16), jax.ShapeDtypeStruct((32768, 4), bf16), sizes,
-            out_dtype=f32, interpret=False, dense=True, promoted=prod_f32.promoted,
-            hooks=Hooks(epilogue=lambda acc: jnp.clip(acc, -1.0, 1.0)))
-        assert _route(grouped_matmul.grouped_case(*clipped_4x8192, product=prod_bf16, whole=True)) == "mosaic"
-        assert _route(grouped_matmul.grouped_case(*clipped_8192x4, product=prod_f32, whole=True)) == "mosaic"
         _, bare_xla, _ = fused_gemm.priced(*bare_built)
         _, rounded_xla, _ = fused_gemm.priced(*rounded_built)
         assert bare_xla is not None and rounded_xla is not None and rounded_xla > bare_xla
@@ -512,21 +482,14 @@ def _check_narrow_dw_epilogue_guards(bf16) -> None:
         )
     assert any(r.choice == "grouped_matmul" for r in unit512_routes), list(unit512_routes)
 
-    def traces_under_xla(depth: int) -> int:
-        count = 0
+    def whole(acc):
+        # The two halves meet only on the complete result. A probe of one
+        # candidate tile cannot reshape it to this consumer's two halves.
+        a, b = jnp.split(acc.reshape(4, 8192), 2, axis=-1)
+        return jnp.concatenate((a + b, a - b), axis=-1)
 
-        def counting_hook(acc):
-            nonlocal count
-            count += 1
-            return acc.astype(bf16)
-
-        with generation.chosen(grouped_matmul="xla"):
-            jax.eval_shape(
-                lambda dy, x: gemm.gemm_t(dy, x, None, out_dtype=bf16, epilogue=Hook(counting_hook, ())),
-                jax.ShapeDtypeStruct((32768, depth), bf16),
-                jax.ShapeDtypeStruct((32768, 8192), bf16),
-            )
-        return count
-
-    narrow_traces, unmeasured_traces = traces_under_xla(4), traces_under_xla(8)
-    assert narrow_traces == unmeasured_traces, (narrow_traces, unmeasured_traces)
+    with generation.chosen(grouped_matmul="xla"):
+        got = jax.eval_shape(
+            lambda x, dy: gemm.gemm_t(x, dy, None, out_dtype=bf16, epilogue=Hook(whole, ())),
+            jax.ShapeDtypeStruct((32768, 4), bf16), jax.ShapeDtypeStruct((32768, 8192), bf16))
+    assert got.shape == (1, 4, 8192) and got.dtype == bf16

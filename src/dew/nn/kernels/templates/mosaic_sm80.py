@@ -1355,6 +1355,7 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
     stores_through_registers = True
 
+    load_completions = False
     copies_vectors = False  # cp.async spreads a copy over the warpgroup's threads, 128 elements at least
     gathers_rows = True  # its one warpgroup's cp.async copies gather a step's rows (`_Gathered`)
     # `_streamed` would allocate a folded once block a slot per stage in the walk's scope, where its

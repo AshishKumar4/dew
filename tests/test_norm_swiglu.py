@@ -1010,6 +1010,43 @@ def test_a_swiglu_split_by_its_type_beside_logical_features_runs_each_devices_ro
 
 
 @pytest.mark.mesh(devices=4)
+def test_a_norm_moves_the_feature_split_without_losing_the_sequence_shards():
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.sharding import RESIDUAL
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("sequence", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Explicit))
+    with jax.set_mesh(mesh), generation.assumed("sm90"), tuning.seen() as seen:
+        place = NamedSharding(mesh, PartitionSpec(None, None, "tensor"))
+        x = jax.ShapeDtypeStruct((2, 6, 4096), jnp.bfloat16, sharding=place)
+        w = jax.ShapeDtypeStruct((4096,), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec()))
+        jax.eval_shape(functools.partial(rms_normalized, epsilon=1e-6, dtype=x.dtype, scale_offset=False,
+                                         scale_after_cast=False, fp32_statistics=True,
+                                         implementation="pallas", axes=RESIDUAL), x, w)
+    assert {c.arguments.args[0].shape for c in seen if isinstance(c.op, norm_swiglu.RmsForward)} == {
+        (3, 4096)}
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_packed_swiglu_splits_the_rows_left_after_an_explicit_split():
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 2, 2), ("data", "fsdp", "tensor"),
+                axis_types=(AxisType.Auto, AxisType.Auto, AxisType.Explicit))
+    with jax.set_mesh(mesh), generation.assumed("sm90"), tuning.seen() as seen:
+        placement = NamedSharding(mesh, PartitionSpec("tensor", None, None))
+        pair = jax.ShapeDtypeStruct((4, 2, 256), jnp.bfloat16, sharding=placement)
+        product = packed_gated_product("swiglu", axes=("activation_batch", "activation_mlp"))
+        program = jax.make_jaxpr(product)(pair)
+    rows = [e.params["in_specs"][0].partitions[0] for e in equations(program)
+            if e.primitive.name == "shard_map"]
+    assert rows and all(set(mesh_axes(entry)) == {"tensor", "data"} for entry in rows)
+    assert {c.arguments.args[0].shape for c in seen if isinstance(c.op, norm_swiglu.SwigluForward)} == {
+        (1, 512)}
+
+
+@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("packed", [False, True], ids=["its gate and up", "their packed pair"])
 def test_a_swiglus_map_keeps_its_rows_in_the_batch_rules_order(packed):
     """A bf16 SwiGLU's `[tokens, features]` operands split along their tokens by an Explicit data axis of two

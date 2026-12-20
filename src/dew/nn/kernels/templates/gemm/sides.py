@@ -117,22 +117,6 @@ def _squeezed(array, where: tuple[int, ...]):
     return jnp.squeeze(array, where)
 
 
-def whole_refusal(axes_of: tuple, family) -> str | None:
-    """Why a launch on `family` reads none of its epilogue's sides on `axes_of` held whole along their
-    leading axis (`axes.whole_axis`): one asynchronous copy stages each with its tile (`ring_family`'s TMA,
-    `mosaic.Family.copy_extent`; none elsewhere: mma.sync's copies go through registers, a TPU's its own),
-    its whole extent at most one copy's. None where it reads none."""
-    for axes in axes_of:
-        extent = side_axes_of.whole_of(axes[0]) if axes else None
-        if extent is None:
-            continue
-        if family.copy_extent is None:
-            return f"{family.name} stages no side held whole by one copy"
-        if extent > family.copy_extent:
-            return f"a side held whole along {extent} entries passes one copy's {family.copy_extent}"
-    return None
-
-
 def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:
     """Why a launch on `family` whose epilogue reads `runs` sides (`axes.run_axis`, sides on `axes_of`)
     reads none at tiles whose columns are read out in `pieces` (its tile's, each piece its issuer reads out
@@ -215,19 +199,6 @@ def gradient_tile(axes: tuple, tile: tuple[int, int]) -> tuple[int, ...]:
     gradient, as every launch and XLA's program hand it (`gradient_epilogue`): a tile, a row's value a row,
     or a column's a column (row 17735)."""
     return tuple(tile[dim] for dim in tile_dims(axes))
-
-
-def gradient_probe(epilogue: Callable, sides: tuple, axes_of: tuple) -> tuple[jax.ShapeDtypeStruct, ...]:
-    """The operands a kernel gradient's `epilogue` is traced at for what it stores (`gemm._summed_dtype`): an
-    fp32 tile of 8 rows by 8 columns as the hook takes one (`locality.dense_hook_shape`: whole units of a
-    unit it is declared local at, a block-wise update's 32), and each of `sides` at that tile on its axes
-    (`gradient_tile`)."""
-    from dew.nn.kernels.templates.gemm.locality import dense_hook_shape
-
-    tile = dense_hook_shape(epilogue, (8, 8))
-    return (jax.ShapeDtypeStruct(tile, jnp.float32), *(
-        jax.ShapeDtypeStruct(gradient_tile(axes, tile), side.dtype)
-        for side, axes in zip(sides, axes_of, strict=True)))
 
 
 def tile_dims(axes: tuple) -> tuple[int, ...]:

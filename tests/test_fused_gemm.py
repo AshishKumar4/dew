@@ -181,6 +181,25 @@ def test_a_regions_arms_are_priced_no_faster_than_their_launches_walks_at_their_
     assert walked is not None and walked >= fused, (walked, fused)
 
 
+def test_a_fused_regions_walk_is_the_one_the_caller_pins():
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
+
+    def region(x, w):
+        return jax.nn.silu(fused_gemm.product(x, w, out_dtype=jnp.bfloat16))
+
+    x, w = (jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 512), (512, 512)))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        for n in (64, 128):
+            tile = tiling.Tiles(64, n, 64, 3, 1, family="wgmma")
+            with tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+                quote = fused_gemm.analysis(region, x, w)
+                with grouped_matmul.weighed_facts() as reads:
+                    jax.eval_shape(functools.partial(fused_gemm.fused, region), x, w)
+            assert reads[-1].mosaic == tile
+            assert quote.fused_seconds >= reads[-1].seconds > 0
+
+
 def test_a_formed_single_outputs_launch_seconds_are_its_launchs_own():
     """`fused_gemm.launch_seconds` of a wide gated product (`wide.gated_product`: one output, the narrowed
     gated product its epilogue's form states) at the walk its own launch takes on an H100: its output stored
@@ -792,7 +811,16 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials(monkey
         spy.setattr(fused_gemm, "priced", observe)
         found = fused_gemm.analysis(region(), x, w)
         grouped = fused_gemm.analysis(region(jnp.asarray([256], jnp.int32)), x, w[None])
-    [quote] = [q for q in prices if q.finished_bytes]
+        def narrow(x, w):
+            return jax.lax.reduce_sum(fused_gemm.product(x, w, out_dtype=jnp.bfloat16), axes=(1,))
+
+        fused_gemm.analysis(narrow, x, w[:, :fused_gemm.SUMMED.divisor])
+    [quote, narrow_quote] = [q for q in prices if q.finish is not None]
+    # A single partial is already the row sum, but still needs the declared cast.
+    row = jnp.arange(256, dtype=jnp.float32)[None] + 0.25
+    (cast,) = core.jaxpr_as_fun(core.Jaxpr(narrow_quote.finish, []))(row)
+    assert cast.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(cast, row[0].astype(jnp.bfloat16))
     # Evaluate the programs priced for both arms. Each has to do its own
     # reduction before the final merge of the stored partials.
     product = x.astype(jnp.float32) @ w.astype(jnp.float32)

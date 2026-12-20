@@ -69,36 +69,17 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     `group_sizes`' sum) zeros; None where XLA's pullback runs. Interpreted where the rows' launches are
     (`routed.interpreted`) or where its call asks `interpret_on_cpu` and the context places it on a CPU
     (`xla_products.interpreted`), as the call's own launches are."""
-    from dew.algebra import forms
     from dew.nn.kernels import routed, xla_products
     from dew.nn.kernels.templates import rows
 
-    cuda = generation.capability(generation.device_generation())
     floating = (d_operand, lhs, *sides)
-    whole = launched_whole(*floating, *(() if group_sizes is None else (group_sizes,)))
-    spec = None if whole else _shared_spec(floating)
-    grouped = group_sizes is not None
-    # A grouped call's unrouted rows zeros by its row mask, a value a row (`rows.Scalars`, spread along its
-    # row by the launch): its type alone for the route and its program (its program's output's, placed and
-    # varying as its sizes are), its value made only where the launch runs.
-    masks = (_row_mask_type(group_sizes, lhs.shape[0]),) if grouped else ()
-    # The fused epilogue's arithmetic as one program of the whole operands, traced on their own abstract
-    # values (their placements, the axes a map's body varies them over, their weak types: `forms.typed`, as
-    # the algebra binds a region's inputs), so its branches read them as its caller's do; each tile its
-    # restriction, on unplaced ones.
-    program = RowProgram(PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped,
-                                        emit_operand=False),
-                         tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (*floating, *masks)),
-                         ((0, 1),) * len(floating) + ((0, None),) * len(masks), 1,
-                         tuple(forms.typed(each, weak=True) for each in (*floating, *masks)))
-    case = PulledCase(cuda is not None and cuda >= (8, 0), whole or spec is not None,
-                      frozenset(jnp.dtype(each.dtype) for each in floating), program)
+    case, spec = plan(meaning, dtype, floating, group_sizes)
     if select(PULLED, case).kernel != 'pallas':
         return None
-    active = (_row_mask(group_sizes, lhs.shape[0]),) if grouped else ()
+    active = () if group_sizes is None else (_row_mask(group_sizes, lhs.shape[0]),)
 
     def launch(*operands):
-        return _pulled(*operands, transform=program,
+        return _pulled(*operands, transform=case.program,
                        parts=(1,) * len(floating) + (rows.Scalars(1),) * len(active),
                        output_parts=(1,) * (1 + len(sides)),
                        dtypes=tuple(each.dtype for each in floating[1:]),
@@ -111,6 +92,25 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     rows_only = jax.sharding.PartitionSpec(spec[0], None)
     return manual_map(launch, (spec,) * len(floating) + (rows_only,) * len(active),
                       (spec,) * (1 + len(sides)))(*floating, *active)
+
+
+def plan(meaning, dtype, floating, group_sizes):
+    """The selector case and placement for both the emitted launch and its region quote.
+    The row mask has the variance of the group sizes. Only a running kernel needs its value."""
+    from dew.algebra import forms
+
+    cuda = generation.capability(generation.device_generation())
+    whole = launched_whole(*floating, *(() if group_sizes is None else (group_sizes,)))
+    spec = None if whole else _shared_spec(floating)
+    grouped = group_sizes is not None
+    masks = (_row_mask_type(group_sizes, floating[0].shape[0]),) if grouped else ()
+    program = RowProgram(PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped,
+                                        emit_operand=False),
+                         tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (*floating, *masks)),
+                         ((0, 1),) * len(floating) + ((0, None),) * len(masks), 1,
+                         tuple(forms.typed(each, weak=True) for each in (*floating, *masks)))
+    return PulledCase(cuda is not None and cuda >= (8, 0), whole or spec is not None,
+                      frozenset(jnp.dtype(each.dtype) for each in floating), program), spec
 
 
 @tuning.lowered_once(('transform', 'parts', 'output_parts', 'dtypes', 'interpret'))

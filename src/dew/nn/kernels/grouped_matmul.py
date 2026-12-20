@@ -246,8 +246,7 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     if not whole or whole == extents:
         return None
     walk = op._priced(ba, tile, target)
-    derived = op._walk_seconds(ba, tile, target)
-    if walk is None or math.isinf(derived):
+    if walk is None:
         return None
     from dew.nn.precision import at_least_fp32
 
@@ -291,7 +290,7 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
         rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
         precision=case.product.precision, operand_bytes=operand_bytes, consumers=consumers,
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
-        launches=(derived, None), extra_passes=extra_passes), target
+        launches=(walk.seconds(tile.splits), None), extra_passes=extra_passes), target
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
@@ -617,19 +616,26 @@ def _output_launch(call, route, arguments, options
     # A restriction restores the squeezed side dimensions itself (`locality.RowProgram`); the restricted
     # launch reads its own exact pin, keyed by the program it emits (row 15303).
     hooks = dataclasses.replace(options['hooks'], epilogue=checked, epilogue_broadcast=())
-    return route, functools.partial(implementation, *arguments, **{**options, 'hooks': hooks})
+    rebound = implementation.bind(*arguments, **{**options, 'hooks': hooks})
+    return route, _bound_launch(implementation, rebound)
 
 
 def _bound_launch(implementation, ba) -> Callable:
     """The launch running `implementation` on its binding `ba` as bound, its hooks prepared once and its
     launch observed (`KernelOp.run_bound`), where calling the op binds and prepares them again; an op a
     gradient's trace runs pulled (`KernelOp.moded`) binds the call as its own."""
-    def launch():
-        if (op := implementation.moded()) is not implementation:
-            return op(*ba.args, **ba.kwargs)
-        return tuning.one_call(implementation.run_bound)(ba)
-
-    return launch
+    op = implementation.moded()
+    if op is not implementation:
+        ba = op.bind(*ba.args, **ba.kwargs)
+    collected, bare = _cache.KERNEL_WEIGHED.value, _cache.KERNEL_BARE.value
+    resolved = None
+    if op.name == MosaicGmm.name and (collected is not None or bare is not None):
+        resolved = op.resolve_bound(ba)
+        fact = _weighed(op.name, op, ba, resolved[0])
+        for block in (collected, bare):
+            if block is not None:
+                block.facts.append(fact)
+    return functools.partial(tuning.one_call(op.run_bound), ba, resolved=resolved)
 
 
 def _hands_off(call) -> bool:
@@ -666,15 +672,16 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
     if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
         selected, finish = _output_launch(case.call, selected, *case.stated)
     route = generation.published(selected)
-    collected, bare = _cache.KERNEL_WEIGHED.value, _cache.KERNEL_BARE.value
-    if collected is not None or bare is not None:
-        # A Mosaic launch's derived tile is its binding's: derived once for both collections.
-        weighed = _weighed(case.call, route.kernel)
-        if collected is not None:
-            collected.facts.append(weighed)
-        if bare is not None:
-            bare.facts.append(weighed if route.kernel == MosaicGmm.name
-                              else _weighed(case.call, route.kernel, bare=True))
+    if route.kernel != MosaicGmm.name:
+        empty = Weighed(route.kernel, None, None)
+        if (collected := _cache.KERNEL_WEIGHED.value) is not None:
+            collected.facts.append(empty)
+        if (bare := _cache.KERNEL_BARE.value) is not None:
+            # This arm runs no Mosaic launch. Its unhooked binding still gives a residency baseline.
+            if (binding := case.call.bound.get(MosaicGmm.name)) is not None:
+                template, ba = binding
+                empty = _weighed(route.kernel, template, ba, template.derived(ba, generation.gpu_target()))
+            bare.facts.append(empty)
     if (bound := _cache.KERNEL_BOUND.value) is not None:
         bound.found.append((case.call, route.kernel))
     if finish is not None:
@@ -711,8 +718,8 @@ def takes_launch(case: GroupedCase, *, selected: generation.Route | None = None)
 class Weighed(NamedTuple):
     """A call a weighing collected (`weighed_facts`) as a pass weighing a region reads it
     (`fused_gemm.hooked_resident`, `fused_gemm.special_forms`): the launch it selected (a template's name,
-    'xla' or `APART`'s), the tile its Mosaic binding derives on the target it was traced for
-    (`Template.derived`; None where it binds none or derives none) and its tokens' dtype. Data alone, taken
+    'xla' or `APART`'s), the tile its Mosaic launch takes (a bare product's residency baseline where it
+    runs elsewhere) and its tokens' dtype. Data alone, taken
     while the call is bound: no binding, hook or closure of the trace that made it, so a held trace keeps it
     as it is (`_cache.collecting`)."""
 
@@ -739,20 +746,14 @@ class _Bound:
         self.found: list[tuple[base.Call, str]] = []
 
 
-def _weighed(call: base.Call, kernel: str, *, bare: bool = False) -> Weighed:
-    """`call`, which selected `kernel`, as a weighing reads it (`Weighed`): its derived tile where its launch
-    is the Mosaic template's, the one a weighing reads (`fused_gemm._mosaic_launch`); with `bare`, its Mosaic
-    binding's whatever its launch, what a hooked launch's residency is judged against (`bare_facts`)."""
-    if (kernel != MosaicGmm.name and not bare) or (bound := call.bound.get(MosaicGmm.name)) is None:
-        return Weighed(kernel, None, None)
-    template, ba = bound
+def _weighed(kernel, template, ba, tile) -> Weighed:
+    """Price the selected binding, including its restricted hook and certified tile."""
     target = generation.gpu_target()
-    tile = template.derived(ba, target)
+    dtype = jnp.dtype(ba.arguments["tokens"].dtype)
     seconds = (template._walk_seconds(ba, tile, target)
                if kernel == MosaicGmm.name and tile is not None and isinstance(template, MosaicGmm)
                and not targets.tpu(target) else None)
-    return Weighed(kernel, tile, jnp.dtype(ba.arguments["tokens"].dtype),
-                   None if seconds is None or math.isinf(seconds) else seconds)
+    return Weighed(kernel, tile, dtype, None if seconds is None or math.isinf(seconds) else seconds)
 
 
 _cache.collecting(_cache.KERNEL_WEIGHED, "facts")

@@ -128,6 +128,18 @@ def test_linear_cross_entropy_compiles_spill_free(gpu: str, tile, with_bias: boo
 
 
 
+def test_a_heads_walk_reads_its_targets_and_each_bias_tile():
+    tile = Tiles(128, 128, 64, 3, 1, family="tcgen05")
+    with generation.assumed("sm103"):
+        target = generation.gpu_target()
+        quote = functools.partial(linear_ce._walk_seconds, tile, shape=(128, 1024, 256),
+                                  dtype=jnp.bfloat16, target=target, logits=False)
+        plain = quote()
+        assert target.copy_latency is not None
+        assert plain > target.copy_latency[0]
+        assert quote(has_bias=True) > plain
+
+
 @lowers("sm90")
 def test_a_4b_heads_fused_loss_keeps_its_derived_warpgroup_tile_on_sm90():
     """`MOSAIC_LINEAR_CE` at a 4B model's head (8192 tokens of 2560 features into 151936 words, bf16) compiled

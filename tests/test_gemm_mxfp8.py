@@ -22,6 +22,20 @@ from dew.nn.numerics import DTYPE_PRESETS, FP8, MXFP8, NVFP4, LowPrecision, Nume
 def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
     """The recipe's dense entry, its padding and per-device row count deciding its tiles: each product the
     template plans, every row count's, the template's unnamed, and a gated MLP's chain's alike."""
+    from dew.nn.mlp import GatedMLP
+
+    # An ungated layer's blockwise recipe takes the quantizing launch from the
+    # operand shapes alone. Trace both parameter creation and application.
+    mlp = GatedMLP(hidden_features=256, out_features=128, activation="gelu", dtype=jnp.bfloat16)
+    inputs = jax.ShapeDtypeStruct((2, 128, 128), jnp.bfloat16)
+    params = jax.eval_shape(mlp.init, jax.random.key(0), inputs)
+    with (generation.assumed("sm103"), generation.run_precision(FP8), projection_role("mlp"),
+          tuning.seen() as seen):
+        result = jax.eval_shape(mlp.apply, params, inputs)
+    assert result.shape == inputs.shape
+    assert any(isinstance(each.op, grouped_quantized.MosaicMxGmm)
+               and each.arguments.arguments["hooks"].out_forms for each in seen)
+
     def train(x, w, g):
         y, pull = jax.vjp(lambda x, w: projections.recipe_projection(x, w, out_dtype=x.dtype), x, w)
         return y, pull(g)
@@ -558,6 +572,11 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     for got_each, want_each in zip(kept, (*launched[False], hidden), strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                       np.asarray(want_each).view(np.uint8))
+    blockwise = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True,
+                                         tiled=True, kept=True, codec=projections._blockwise_mx_codes)
+    coded = projections.as_mx(*projections.rows_quantized(hidden), tiled=True)
+    for mine, theirs in zip(blockwise, (coded.codes, coded.scales, hidden), strict=True):
+        np.testing.assert_array_equal(np.asarray(mine).view(np.uint8), np.asarray(theirs).view(np.uint8))
     # An fp32 activation of bf16 halves: each route multiplies the halves in fp32.
     exact = 1.015625 + rng.integers(0, 4, joined.shape) / 64
     joined = jnp.asarray(exact, jnp.bfloat16)
@@ -596,8 +615,9 @@ def _gated_experts(sizes):
 
 
 @pytest.mark.parametrize("sizes", [(100, 0, 200, 37), (128,)], ids=["banks", "one bank"])
-def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes):
-    """`projections.recipe_chain`'s `group_sizes` under MXFP8: a gated expert MLP's rows laid in each group's
+@pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
+def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes, preset):
+    """`projections.recipe_chain`'s `group_sizes` under either FP8 recipe: a gated MLP's rows in each group's
     blocks once, its gate and up one product, its hidden activation quantized from their halves
     (`MxFp8.gated`), value and gradients bitwise its projections apart as an expert layer runs them
     (`recipe_joined` of its gate and up, so the rows' gradient is one product of both cotangents, the
@@ -617,7 +637,7 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes):
         hidden = activation(*joined).astype(jnp.bfloat16)
         return projections.recipe_projection(hidden, down, sizes, out_dtype=jnp.bfloat16)
 
-    with generation.run_precision(MXFP8), projection_role("mlp"):
+    with generation.run_precision(preset), projection_role("experts"):
         ran = [jax.jit(with_gradients(form))(rows, gate, up, down, cotangent) for form in (chained, apart)]
     for mine, theirs in zip(*ran, strict=True):
         np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
@@ -637,14 +657,15 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes):
     def copied(rows, gate, up, down):
         return chained(rows, *(rounded_operand(each, jnp.bfloat16) for each in (gate, up, down)))
 
-    with generation.run_precision(MXFP8), projection_role("mlp"):
+    with generation.run_precision(preset), projection_role("experts"):
         ran = [jax.jit(with_gradients(form))(rows, *masters, cotangent) for form in (read, copied)]
     for mine, theirs in zip(*ran, strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
 @pytest.mark.parametrize("sizes", [(100, 0, 200, 37), (300,)], ids=["banks", "dense"])
-def test_a_gated_mx_chains_named_hidden_activation_is_the_residual_its_policy_saves(sizes):
+@pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
+def test_a_gated_mx_chains_named_hidden_activation_is_the_residual_its_policy_saves(sizes, preset):
     """`recipe_chain`'s third name (row 17029): a gated MXFP8 chain's hidden activation, which the launch
     quantizing it stores beside its codes, a residual of that name the backward reads as the down
     projection's rows. A policy saving that name alone saves it, one `[rows, hidden]` value, and the chain's
@@ -670,7 +691,7 @@ def test_a_gated_mx_chains_named_hidden_activation_is_the_residual_its_policy_sa
         return chained(rows, gate, up, down, named=names)
 
     pinned = jax.checkpoint(kept, policy=jax.checkpoint_policies.save_only_these_names(names[2]))
-    with generation.run_precision(MXFP8), projection_role("mlp"):
+    with generation.run_precision(preset), projection_role("mlp"):
         held = saved_residuals(pinned, rows, gate, up, down)
         ran = [jax.jit(with_gradients(form))(rows, gate, up, down, cotangent) for form in (pinned, chained)]
         assert projections.recipe_chain(rows, up[0], down[0], activation, out_dtype=jnp.bfloat16,
@@ -748,7 +769,8 @@ def _wide_concatenations(lowered) -> list:
     return lowered_ops.read_operations(lowered, wide)
 
 
-def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch():
+@pytest.mark.parametrize("preset", [MXFP8, FP8], ids=["mx", "blockwise"])
+def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch(preset):
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
     quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them, and
     its gate and up banks joined as their codes alone (`MxFp8.concatenated`), never copied whole."""
@@ -763,16 +785,21 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
 
     specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
-          generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
+          generation.run_precision(preset), projection_role("experts"), generation.routes() as routes):
         lowered = jax.jit(step).lower(*specs)
         program = jax.make_jaxpr(step)(*specs)
-    assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 2, routes
+    choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
+    assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
              for eqn in programs.equations(program.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
     assert sum("mx_gated_quantize" in name for name in names) == 1, names
 
-    assert not _scale_swizzles(lowered)
-    assert not _wide_concatenations(lowered)
+    if preset == MXFP8:
+        assert not _scale_swizzles(lowered)
+        assert not _wide_concatenations(lowered)
+    else:
+        # Blockwise banks join their fp32 scales as well as their codes.
+        assert all(dtype == "f32" for operands in _wide_concatenations(lowered) for _, dtype in operands)
 
 
 def _dense_chain(rows, gate, up, down):

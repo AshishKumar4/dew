@@ -429,7 +429,7 @@ def _side_tiles(family: mosaic.Family, sides: tuple, wg, origins: dict, group, r
     depth rows or columns at its group, a side of its groups alone its value over the tile's rows); copied
     as its walk met the tile where `awaited` takes them so (`mosaic_gpu._SideAwaits.awaited`)."""
     def late() -> None:
-        copies, held = _side_copies(sides, origins, group, wg)
+        copies, held = _side_copies(family, sides, origins, group, wg)
         family.loaded(copies, **held)
 
     if awaited is None:
@@ -862,7 +862,7 @@ def _sides_loaded(family: mosaic.Family, side_gmems: list, prologue_axes: tuple,
     smems, barriers = held
     family.loaded([(side_gmems[i].at[axes.named(prologue_axes[i], {'depth': depth} | (
                         axes.at_group(prologue_axes[i], side_gmems[i].shape, group)))], smem.at[wg],
-                    barrier.at[wg])
+                    family.completion(barrier, wg))
                    for i, smem, barrier in zip(fixed, smems, barriers, strict=True)])
 
 

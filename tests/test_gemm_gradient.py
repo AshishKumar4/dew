@@ -147,6 +147,27 @@ def test_a_grouped_kernel_gradients_clipped_zeroing_compiles_within_its_resource
     _compile_tiles(name, op, ba, [(f"a grouped kernel gradient of {tile.block_n} columns", tile)])
 
 
+def test_a_swapped_gradient_prices_its_actual_walk_and_the_output_transpose():
+    op = grouped_matmul.MosaicTgmm()
+    x, dy = (jax.ShapeDtypeStruct((8192, n), jnp.bfloat16) for n in (2560, 1024))
+    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        opts = {"out_dtype": "bfloat16", "interpret": False, "dense": True}
+        forward = op.bind(x, dy, sizes, **opts)
+        reverse = op.bind(dy, x, sizes, **opts)
+        tile = tiling.Tiles(128, 160, 64, 3, 1, family="wgmma")
+        swapped = dataclasses.replace(tile, swapped=True)
+        assert op.legal(forward, swapped, target) and op.legal(reverse, tile, target)
+        direct = op._priced(reverse, tile, target)
+        turned = op._priced(forward, swapped, target)
+        assert direct is not None and turned is not None
+        moved = 2 * 2560 * 1024 * jnp.dtype(jnp.bfloat16).itemsize
+        assert target.memory_rate is not None and target.launch_seconds is not None
+        transpose = moved / target.memory_rate + target.launch_seconds
+        assert turned.seconds(1) == direct.seconds(1) + transpose
+
+
 def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
     """`tgmm_call`'s `beside`, a split refused by `beside.refusal` as `MosaicTgmm._legal` judges it:
     a split's runs would write partials no side-by-side output takes."""

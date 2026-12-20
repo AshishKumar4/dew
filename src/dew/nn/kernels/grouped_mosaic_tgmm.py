@@ -297,20 +297,6 @@ class MosaicTgmm(_Mosaic):
         family = pricing.family_of(tile, self._operand_dtype(ba), target)
         return family.products_overlap and family.bounded_loads
 
-    def _walk_seconds(self, ba, tile: tiling.Tiles, target) -> float:
-        # A swapped tile's walk is the swapped call's at the tile unswapped and its output's transpose after
-        # (`_fwd`): one pass reading and writing the output, its own launch.
-        if not tile.swapped:
-            return super()._walk_seconds(ba, tile, target)
-        swapped = self._swapped(ba, target)
-        if swapped is None or target.memory_rate is None:
-            return math.inf
-        depth, _, width = self._generated_extents(ba)
-        stored = jnp.dtype(ba.arguments['out_dtype']).itemsize
-        moved = 2 * ba.arguments['sizes'].shape[0] * depth * width * stored
-        return (super()._walk_seconds(swapped, dataclasses.replace(tile, swapped=False), target)
-                + moved / target.memory_rate + (target.launch_seconds or 0.0))
-
     def _split_tile(self, ba, target, fits: Callable[[int, int], bool] | None = None) -> tiling.Tiles | None:
         """The derived tile for `ba` at `target` (of the shapes `fits` takes, where given), split across depth
         where unsplit underfills a wave and the single-pass split walk (`pricing.best_splits`) prices
@@ -358,6 +344,18 @@ class MosaicTgmm(_Mosaic):
         from .templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, row_tiles
         from .templates.gemm.locality import effective_hooks
 
+        transpose_seconds = 0.0
+        if tile.swapped:
+            # As _fwd executes it: align and walk the exchanged operands, then
+            # transpose the unpadded result. Both selectors use this one quote.
+            swapped = self._swapped(ba, target)
+            if swapped is None or target.memory_rate is None:
+                return None
+            depth, _, width = self._generated_extents(ba)
+            stored = jnp.dtype(ba.arguments['out_dtype']).itemsize
+            moved = 2 * ba.arguments['sizes'].shape[0] * depth * width * stored
+            transpose_seconds = moved / target.memory_rate + (target.launch_seconds or 0.0)
+            ba, tile = swapped, dataclasses.replace(tile, swapped=False)
         tail = self._planned_tail(ba, tile, target)
         ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
@@ -377,7 +375,9 @@ class MosaicTgmm(_Mosaic):
         walk = mosaic_tgmm.tgmm_walked(
             tile, family, rows=rows, m=depth, n=width, groups=groups, per=None if whole else groups,
             dense=bool(ba.arguments.get('dense')), whole_steps=whole_steps, group_steps=counts, **layout)
-        reads = rows, rows
+        row_bytes = depth * itemsizes[0], width * itemsizes[1]
+        operands = rows * sum(row_bytes)
+        clipped = ()
         if counts:
             # Neighbouring groups can read the same rows at a boundary. Count both
             # windows, clipped at the padded extent where a bounded copy reads zeros.
@@ -386,9 +386,11 @@ class MosaicTgmm(_Mosaic):
             direct, _ = row_tiles.gradient_reads(counts, starts, tile.block_k, limit)
             # The gather's table extends through the last step. Its clamped
             # entries still issue loads even where a bounded direct copy ends.
-            indirect = sum(counts) * tile.block_k
-            reads = tuple(direct if table is None else indirect
-                          for table in ba.arguments.get('gather') or (None, None))
+            gathered = ba.arguments.get('gather') or (None, None)
+            bounded = sum(size for size, table in zip(row_bytes, gathered, strict=True) if table is None)
+            clipped = tuple((n * tile.block_k - read) * bounded
+                            for n, read in zip(counts, direct, strict=True))
+            operands = sum(counts) * tile.block_k * sum(row_bytes) - sum(clipped)
         part = (tile.share, pricing.tile_columns(tile, family))
         hooks = effective_hooks(ba)
         dtype = jnp.dtype(ba.arguments['out_dtype'])
@@ -401,8 +403,11 @@ class MosaicTgmm(_Mosaic):
                                      tail=None if tail is None else tail.tail)
         # Its sides' bytes the stored stream's, but where its finish's copies charge them (`Awaits.moved`).
         read = _side_bytes(ba, groups * depth, width)
-        return walk.priced(operand_bytes=reads[0] * depth * itemsizes[0] + reads[1] * width * itemsizes[1],
+        return walk.priced(operand_bytes=operands, clipped=clipped,
+                           tmem=pricing.read_out_seconds(tile, family, target, read=columns),
+                           partial_tmem=pricing.read_out_seconds(tile, family, target),
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
+                           transpose_seconds=transpose_seconds,
                            stored=dtype.itemsize + (0.0 if awaits.moved else read),
                            copied=read if awaits.moved else 0.0,
                            itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,

@@ -439,7 +439,7 @@ def test_gathered_prologued_paired_stacked_layer_runs_fused(gpu: str, request):
                     seeds=marked_seeds(request), truth_fn=functools.partial(run_plain, wide=jnp.float64))
 
 
-def _gathered_pair(epilogue: Hook, depth: int) -> tuple[grouped_matmul.MosaicGmm, object]:
+def _gathered_pair(epilogue: Hook, depth: int):
     """A gathered gated pair's forward launch on an H100 and its bound call: 512 tokens read through a
     table as 1024 rows of two groups, by two `[depth, 512]` matrices, through `epilogue` into three bf16
     outputs."""
@@ -455,12 +455,12 @@ def _gathered_pair(epilogue: Hook, depth: int) -> tuple[grouped_matmul.MosaicGmm
               jax.ShapeDtypeStruct((2, depth, 512), bf16))
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
         jax.make_jaxpr(paired)(*shapes)
-    [ba] = [observed.arguments for observed in launches
-            if observed.arguments.arguments.get("paired") is not None
-            and not observed.arguments.arguments.get("trans_rhs")]
+    [call] = [observed for observed in launches if observed.arguments.arguments.get("paired") is not None
+              and not observed.arguments.arguments.get("trans_rhs")]
+    ba = call.arguments
     op = ba.op
     assert isinstance(op, grouped_matmul.MosaicGmm), op
-    return op, ba
+    return op, ba, call.config
 
 
 @pytest.mark.parametrize("depth", [512, 511], ids=["whole", "padded"])
@@ -471,7 +471,7 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
     from dew.nn.activations import gated_hook, rounded_gated
     from dew.nn.kernels.templates.gemm import producers
 
-    op, ba = _gathered_pair(Hook(rounded_gated(gated_hook("swiglu"), jnp.bfloat16)), depth)
+    op, ba, _ = _gathered_pair(Hook(rounded_gated(gated_hook("swiglu"), jnp.bfloat16)), depth)
     with generation.assumed("sm90"), refusals.scope():
         target = generation.gpu_target()
         tile = op.derived(ba, target)
@@ -813,6 +813,20 @@ def test_a_launchs_statement_of_its_stated_groups_counts_the_matrices_and_tiles_
             read = 256 * (104 if left is None else 128) + 512 * (104 if right is None else 128)
             assert walk is not None and walk.operand_bytes == read * 2
 
+        # Each group occupies one CTA. The first reads 200 rows across its
+        # two steps. The second reads just eight. Both commit, even a third
+        # group without a product, which needs no tensor memory load.
+        tile = dataclasses.replace(tile, block_k=128, stages=2)
+        x = jax.ShapeDtypeStruct((200, 128), bf16)
+        ba = op.bind(x, x, np.asarray([192, 8, 0], np.int32), interpret=False, out_dtype="bfloat16")
+        walk = op._priced(ba, tile, generation.gpu_target())
+        assert walk is not None
+        _, stream = walk._walked(1)
+        assert round(stream * walk.step_seconds * walk.bandwidth / walk.multiprocessors) == 200 * 256 * 2
+        # Isolate the waits: one SM, three commits of one step, two loads of two.
+        serial = dataclasses.replace(walk, wave=1, multiprocessors=1, loaded=3., tmem=2.)
+        assert serial.finished() == 7.
+
 
 def _stated_work(fn, shapes: tuple, generation_name: str, pin: tiling.Tiles | None = None) -> tuple:
     """The flops and device bytes `fn`'s launches state on `generation_name`'s GPU as their emission counts
@@ -1092,20 +1106,23 @@ def test_a_b200s_gathered_decode_of_tokens_eight_rows_do_not_divide_compiles():
     _compile_tiles("sm100", launch.op, launch.arguments, [("gathered decode of 63 tokens", tile)])
 
 
-def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
+def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model(tmp_path):
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
     a chunk of columns at a time, `ColumnLocal`): its first rung the producer's cap leaving the consumers
     their model's registers (`resources.stated_producer`), which the launch takes (`legal`), so a compile
     holding it keeps the tile. Its top first, the consumers' entry share below their model, an H100's every
     rung spilled to 128 and the one that held, at 120, was past the model's, the call stepped down."""
+    import contextlib
+
     from dew.nn.activations import gated_hook, rounded_gated
-    from dew.nn.kernels.templates import resources
+    from dew.nn.kernels import verdict_store
+    from dew.nn.kernels.templates import report, resources
     from dew.nn.kernels.templates.gemm import producers
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     gated = ColumnLocal(rounded_gated(gated_hook("swiglu"), jnp.bfloat16), rows_local=True)
-    op, ba = _gathered_pair(Hook(gated), 2048)
+    op, ba, _ = _gathered_pair(Hook(gated), 2048)
     with generation.assumed("sm90"), refusals.scope():
         target = generation.gpu_target()
         derived = op.derived(ba, target)
@@ -1117,6 +1134,25 @@ def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
         refusals.refuse([(refusals._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
         first = next(producers.rungs(op, ba, tile, target))
         assert op.legal(ba, first, target), (needed, first.producers)
+
+    # Reject the first offer during this trace. The price must follow the launch to the accepted rung.
+    class FirstSpill:
+        compiling = staticmethod(contextlib.nullcontext)
+        refused = False
+
+        def __call__(self, kernels):
+            if not self.refused:
+                self.refused = True
+                return {key: (module, dataclasses.replace(binary, spilled=64))
+                        for key, (module, binary) in kernels.items()}
+            return kernels
+
+    judge = FirstSpill()
+    with (refusals.scope(), verdict_store.verdicts_kept_in(str(tmp_path)),
+          refusals.certifying(generation.compile_only_gpus("sm90")[0]),
+          report.judging("first spill", judge), grouped_matmul.weighed_facts() as billed):
+        _, _, actual = _gathered_pair(Hook(gated), 2048)
+    assert judge.refused and derived != actual == billed[-1].mosaic
 
 
 def _gathered_launch(name: str) -> tuple[grouped_matmul.MosaicGmm, object]:
@@ -1171,8 +1207,8 @@ def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_a_refused_bu
 
     gated = rounded_gated(gated_hook("swiglu"), jnp.bfloat16)
     modelled = start == "stated-model"
-    op, ba = _gathered_pair(Hook(ColumnLocal(gated, rows_local=True) if modelled else gated),
-                            2048 if modelled else 512)
+    op, ba, _ = _gathered_pair(Hook(ColumnLocal(gated, rows_local=True) if modelled else gated),
+                               2048 if modelled else 512)
     with generation.assumed("sm90"), refusals.scope():
         target = generation.gpu_target()
         derived = op.derived(ba, target)
