@@ -73,7 +73,7 @@ DEW_GROUPS: list[tuple[str, list[str]]] = [
               "dew.data.audio", "dew.data.preferences", "dew.data.prompts", "dew.data.processors",
               "dew.data.image_codec"]),
     ("Models", ["dew.registry", "dew.quantization", "dew.nn.backbones", "dew.nn.backbones.causal_transformer",
-                "dew.nn.backbones.decoder_block", "dew.nn.backbones.layer_plan",
+                "dew.nn.backbones.decoder_block", "dew.nn.backbones.spanned", "dew.nn.backbones.layer_plan",
                 "dew.nn.backbones.layer_names", "dew.nn.kv_cache", "dew.nn.mixers.parallel",
                 "dew.nn.backbones.edm2", "dew.nn.backbones.joint", "dew.nn.backbones.flux",
                 "dew.nn.backbones.flux2",
@@ -81,9 +81,10 @@ DEW_GROUPS: list[tuple[str, list[str]]] = [
                 "dew.nn.backbones.z_image", "dew.nn.mp", "dew.nn.fourier",
                 "dew.nn.diffusion_gemma", "dew.nn.gemma3n", "dew.nn.multimodal", "dew.nn.cross_attention",
                 "dew.nn.dex", "dew.nn.progress", "dew.nn.memory", "dew.nn.ngpt", "dew.nn.hyper_connections",
-                "dew.nn.engram", "dew.nn.moe",
+                "dew.nn.engram", "dew.nn.moe", "dew.nn.expert_exchange",
                 "dew.nn.autoencoders", "dew.nn.vision", "dew.nn.categorical", "dew.nn.inputs", "dew.nn.flops",
-                "dew.nn.mixers.attention", "dew.nn.mlp", "dew.nn.protocols", "dew.nn.kernels", "dew.algebra",
+                "dew.nn.mixers.attention", "dew.nn.mlp", "dew.nn.protocols", "dew.nn.kernels",
+                "dew.nn.kernels.targets", "dew.algebra",
                 "dew.nn.sharding",
                 "dew.nn.wrapping", "dew.nn.scatter", "dew.nn.precision", "dew.nn.derivatives", "dew.nn.nested",
                 "dew.lora", "dew.nn.norms", "dew.kernels"]),
@@ -1118,7 +1119,7 @@ def at_commit(commit: str) -> tuple[griffe.Module, dict[str, Page], dict[str, st
 def iter_modules(module: griffe.Module) -> Iterator[griffe.Module]:
     yield module
     for member in module.members.values():
-        if not member.is_alias and member.is_module:
+        if not member.is_alias and member.is_module and not member.name.startswith("_"):
             yield from iter_modules(member)
 
 
