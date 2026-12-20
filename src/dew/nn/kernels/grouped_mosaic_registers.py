@@ -17,7 +17,6 @@ from .templates.gemm.hooks import Hooks
 
 if TYPE_CHECKING:
     from .grouped_mosaic import _Mosaic
-    from .templates import mosaic
 
 
 def _held_tiles(hooks: Hooks) -> int | None:
@@ -49,7 +48,7 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
     from .grouped_mosaic import _stored_dtypes
     from .templates import across, resources, stores, swizzling
     from .templates.gemm import pricing, quantized
-    from .templates.gemm.hooks import local_unit
+    from .templates.gemm.hooks import read_out
 
     dtype = ba.arguments['tokens'].dtype
     family = template.launch_family(ba, config, target)
@@ -59,14 +58,13 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
         return None
     stored = _stored_dtypes(ba)
     hooks = ba.arguments['hooks']
-    # The columns its epilogue reads out at once (`pricing.read_out_columns`, its kernel's `read_out`): a
+    # The columns its epilogue reads out at once (its kernel's `read_out`): a
     # tensor-memory accumulator's consumer loads those alone, both accumulators of a pair alike; one held
     # in registers stays whole, and an exact sum's promotion reads the issuer's native chunk (row 14311).
     native = family.chunk_columns(columns)
-    read = pricing.read_out_columns(family, columns, config.staging,
-                                    quantized.forms_of(hooks.out_forms, stored),
-                                    local=None if hooks.epilogue is None else local_unit(hooks.after()))
-    held_columns = min(native, read) if _reads_out_narrow(family, columns) else native
+    forms = quantized.forms_of(hooks.out_forms, stored)
+    read = read_out(family, (config.share, columns), stored, forms, config.staging, hooks.after()).columns
+    held_columns = (read or native) if family.tensor_columns(columns, 1) else native
     plain = resources.tile_registers(family, config.sharing, block, dtype,
                                      accumulator_columns=held_columns, stored=stored,
                                      rhs_transposed=template._matrix_transposed(ba),
@@ -116,7 +114,7 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
     merged = min(accumulator, across.MERGED_REGISTERS) if merging else 0
     rewrite_role = template._prologue_rewritten(ba, family)
     phases = [staged, 0 if rewrite_role else prologue, merged,
-              _epilogue_registers(template, ba, config, stored, target)]
+              _epilogue_registers(ba, config, family, columns, stored, forms, read, target)]
     rewrite_need = family.scalar_registers() + prologue if rewrite_role else 0
     held_second = -(-config.share * held_columns // resources.THREADS)
     paired = ba.arguments.get('paired') is not None
@@ -125,7 +123,7 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
     # of both accumulators while the next chunk's are loaded: under JAX 0.12.1.post4's ptxas an sm100
     # SwiGLU pair at 128 x 128 (two chunks of 64) spilled past its register model, where one chunk (128 x
     # 64), the unhooked pair at two and the pair read out 32 columns at a time compiled spill-free.
-    loading = 2 * held_second if paired and hooks.epilogue is not None and read < columns else 0
+    loading = 2 * held_second if paired and read is not None and read < columns else 0
     plain += second + loading
     if ba.arguments.get('exact_sums') and family.sums_in_persist:
         chunk = -(-config.share * native // resources.THREADS)
@@ -137,13 +135,6 @@ def consumer_registers(template: _Mosaic, ba, config: tiling.Tiles, *, merging: 
         return max(2 * (accumulator + second) + parts + resources.CONTROL_REGISTERS, held + max(phases),
                    rewrite_need)
     return max(plain + max(phases), rewrite_need)
-
-def _reads_out_narrow(family: mosaic.Family, columns: int) -> bool:
-    """Whether the launch's finish reads its tensor-memory accumulators out at a hook's narrowed read-out
-    (`hooks.read_out`), which its register model then holds (row 14311): a product's
-    (`mosaic_gpu._finished`) and a kernel gradient's (`mosaic_tgmm._stored_chunks`) alike, on a family
-    keeping them in tensor memory, the one read-out its pricing and its traced epilogue read (row 17765)."""
-    return bool(family.tensor_columns(columns, 1))
 
 def _prologue_registers(template: _Mosaic, ba, config: tiling.Tiles, target=None) -> int:
     """A prologue's transform of a consumer's share of the rows' stage: that share and each side tile of
@@ -180,24 +171,18 @@ def _prologue_registers(template: _Mosaic, ba, config: tiling.Tiles, target=None
     copies = 1 + in_flight + (family.operands_in_registers and not template.STAGED_ROWS)
     return -(-share * (tiles * 4 + copies * stored) // (4 * resources.THREADS))
 
-def _epilogue_registers(template: _Mosaic, ba, config: tiling.Tiles, stored: tuple, target=None) -> int:
+def _epilogue_registers(ba, config, family, columns, stored, forms, read, target) -> int:
     """The epilogue's values beyond the mainloop's held set, delegated to `pricing.epilogue_registers`
     (row 11982)."""
     from .templates.axes import held as held_axes, is_whole, run_index
     from .templates.gemm import pricing, quantized
-    from .templates.gemm.hooks import epilogue_live_registers, held_entries, read_out
+    from .templates.gemm.hooks import epilogue_live_registers, held_entries
 
     hooks = ba.arguments['hooks']
-    family = pricing.family_of(config, template._operand_dtype(ba), target)
-    columns = pricing.tile_columns(config, family)
     if hooks.epilogue is None:
         return pricing.epilogue_registers(family, config.share, columns, stored, staging=config.staging)
-    out_dtypes = hooks.out_dtypes or stored
-    forms = quantized.forms_of(hooks.out_forms, out_dtypes)
-    hooked = read_out(family, (config.share, columns), out_dtypes, forms, config.staging, hooks.after())
     # A column side's slice the hook reads beside each read-out (row 14311); a pair's allowance whole.
-    sliced = (hooked.columns if hooked.columns is not None and _reads_out_narrow(family, columns)
-              else columns)
+    sliced = read if read is not None and family.tensor_columns(columns, 1) else columns
     # A column side's slice and a row side's rows, each held beside the chunk while the hook runs (an adapted
     # read's six sources' row weights and scales, uncounted, spilled 304 bytes at a modelled 253 registers); a
     # side held whole along a leading axis its entries the hook holds at once (`held_entries`).
@@ -215,15 +200,15 @@ def _epilogue_registers(template: _Mosaic, ba, config: tiling.Tiles, stored: tup
         return family.column_registers(sliced, side.dtype) if columned else 0
 
     vectors = sum(registers(side, axes) for side, axes in sides)
-    vectors += held_entries(hooks, family, config, out_dtypes, target,
+    vectors += held_entries(hooks, family, config, stored, target,
                             lambda entry, axes: registers(entry, axes, whole=True))
     vectors += family.column_registers(columns, jnp.float32) if hooks.accumulators > 1 else 0
     # A `runs` side's runs together one tile (`axes.run_axis`: each a `runs`-th of its columns).
     tiles = tuple(side.dtype for side, axes in sides if len(held_axes(axes)) > 1 and run_index(axes) == 0)
-    traced = epilogue_live_registers(hooks, family, config, out_dtypes, target)
+    traced = epilogue_live_registers(hooks, family, config, stored, target)
     # A reduced or summed output's write masks the slices a block's columns touch, a chunk at a time.
-    staged = quantized.outputs((config.share, columns), out_dtypes, forms, family.sliced_columns)
+    staged = quantized.outputs((config.share, columns), stored, forms, family.sliced_columns)
     written = quantized.written_registers(staged, config.share, (config.staging or (columns,))[0])
-    return pricing.epilogue_registers(family, config.share, columns, out_dtypes, vectors=vectors,
+    return pricing.epilogue_registers(family, config.share, columns, stored, vectors=vectors,
                                       tiles=tiles, has_hook=True, staging=config.staging,
-                                      hooked=hooked.columns, traced=traced, written=written, forms=forms)
+                                      hooked=read, traced=traced, written=written, forms=forms)

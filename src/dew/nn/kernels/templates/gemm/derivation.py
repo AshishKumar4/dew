@@ -22,7 +22,7 @@ import functools
 import math
 from collections.abc import Callable
 
-from jax import numpy as jnp
+from jax import dtypes, numpy as jnp
 
 from dew._rime.facts import stored_bytes
 from dew.nn.kernels import generation
@@ -169,8 +169,8 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
 
     padded = grouped and not dense
     if step is None:
-        step = functools.partial(pricing.step_seconds, target=target, issued=dtype,
-                                 itemsizes=(jnp.dtype(dtype).itemsize,) * 2)
+        size = dtypes.itemsize_bits(dtype) / 8
+        step = functools.partial(pricing.step_seconds, target=target, issued=dtype, itemsizes=(size, size))
     price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
         _tile_cost, family=family, rows=rows, width=width, padded=padded, step=step, walk=ranked))
     # What a row of its tiles reads besides the callables its caller answers alike (`derived`'s `placed`).

@@ -830,21 +830,23 @@ class NvFp4Block:
                 return cls.packed(codes, _laid(scales, tiled, whole), scale, tiled=tiled)
             blocks, axis = _source_blocks(live_rows(x, live), formats_of.NVFP4.depth, transpose)
             blocks = blocks.astype(at_least_fp32(x.dtype))
+
             def encode(values, scale):
                 return bits.nvfp4_blocks(values, axis, scale, encoded=True)
 
             def restore(codes, scales):
                 return bits.decoded(codes, bits.E2M1) * jnp.expand_dims(scales.astype(blocks.dtype), axis)
 
-            codes, scales, scale = bits.nvfp4_slices(blocks, tensor_scale, slices, encode=encode,
-                                                     restore=restore)
+            terms, scale = bits.nvfp4_slices(blocks, tensor_scale, slices, encode=encode, restore=restore)
+            codes, scales = terms[0]
             shape = list(x.shape)
-            if len(slices) > 1:
-                shape[axis - 1] *= len(slices)
-                scale_shape = list(scales[0].shape)
-                scale_shape[axis - 1] *= len(slices)
-                codes = jnp.stack(codes, axis=axis)
-                scales = jnp.stack(scales, axis=axis).reshape(scale_shape)
+            if len(terms) > 1:
+                shape[axis - 1] *= len(terms)
+                scale_shape = list(scales.shape)
+                scale_shape[axis - 1] *= len(terms)
+                packed, factors = zip(*terms, strict=True)
+                codes = jnp.stack(packed, axis=axis)
+                scales = jnp.stack(factors, axis=axis).reshape(scale_shape)
             codes = codes.reshape(shape)
             if transpose:
                 codes, scales = codes.swapaxes(-1, -2), scales.swapaxes(-1, -2)

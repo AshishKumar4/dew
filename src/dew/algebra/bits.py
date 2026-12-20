@@ -1053,10 +1053,8 @@ def nvfp4_slices(blocks, tensor, slices: tuple[int, ...], *, encode: Callable, r
     The two storage layouts supply their code and scale representation. A
     repeated term reuses its bytes at each requested contraction position."""
     codes, scales, tensor = encode(blocks, tensor)
-    if not slices:
-        return codes, scales, tensor
     terms = [(codes, scales)]
-    for _ in range(max(slices)):
+    for _ in range(max(slices, default=0)):
         value = restore(codes, scales)
         # The decoded block's six significant bits multiply either half
         # exactly, so contracting a multiply-add cannot change the next code.
@@ -1069,10 +1067,7 @@ def nvfp4_slices(blocks, tensor, slices: tuple[int, ...], *, encode: Callable, r
             blocks = (blocks - value * high) - value * (tensor - high)
         codes, scales, _ = encode(blocks, tensor)
         terms.append((codes, scales))
-    if len(slices) == 1:
-        return *terms[slices[0]], tensor
-    codes, scales = zip(*(terms[i] for i in slices), strict=True)
-    return codes, scales, tensor
+    return tuple(terms[i] for i in slices or (0,)), tensor
 
 
 def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, encoded: bool = False,

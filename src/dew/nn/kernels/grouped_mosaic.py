@@ -639,7 +639,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             held = hooks.accumulators + sum(len(held_axes(axes)) > 1 and run_index(axes) == 0
                                             for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, self._operand_dtype(ba), target)
-            forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
+            stored = _stored_dtypes(ba)
+            forms = quantized.forms_of(hooks.out_forms, stored)
+            # A replay can return several independent full-width tiles from
+            # one accumulator (the gate and its rounded logits). Their live
+            # vectors share a chunk just as the inputs do before the hook.
+            held = max(held, forms.count(None) if forms else len(stored))
             tile = self._read_out(ba, tile, pricing.hook_stagings(tile, family, held, forms, unit), target)
         return self._parts_staged(ba, tile, target)
 

@@ -96,7 +96,8 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
             decoded = bits.decoded(codes.reshape(blocks.shape), bits.E2M1)
             return decoded * bits.scales_decoded(scales)[..., None]
 
-        return bits.nvfp4_slices(blocks, scale, slices, encode=quantize, restore=restore)[:2]
+        terms, _ = bits.nvfp4_slices(blocks, scale, slices, encode=quantize, restore=restore)
+        return terms[0] if len(terms) == 1 else tuple(zip(*terms, strict=True))
 
     codes, scales = rows.map_blocks(x, coded, block=NVFP4.depth, name="nvfp4_quantize", transpose=transpose,
                                     interpret=interpret, code_dtype=jnp.uint8, pack=2, tensor=tensor,

@@ -462,7 +462,8 @@ def test_an_mx_kernel_gradient_of_stated_groups_derives_a_tile_legal_for_their_w
         assert walk is not None
         assert walk.stores * sum(size > 0 for size in held) == walk.output * len(held)
         assert walk.steps == max(held) // config.block_k
-        assert walk.operand_bytes == sum(held) * (depth + width)
+        entries = sum(held) * (depth + width)
+        assert walk.operand_bytes == entries + entries // 32
         # Replay the launch's longest-first order. Odd rounds visit their programs in
         # reverse, including a short last round. Every empty group's tile still stores.
         per_group = walk.stores // len(held)
@@ -1113,6 +1114,30 @@ def test_a_b300s_read_out_prices_each_outputs_commits_independently():
         assert target.fence_latency is not None
         fixed, _ = target.fence_latency
         assert round((wait(both) - wait(Hooks())) / fixed) == 4
+
+
+@COMPILES_ON_CPU
+def test_two_resident_programs_store_the_gate_and_its_logits_without_spilling():
+    """Replaying a gated read stores both arrays for the reverse pass. A
+    two-CTA pair must stage them at a width that leaves both programs resident."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+
+    def gate(acc):
+        logits = acc.astype(jnp.bfloat16)
+        return logits, (1 / (1 + jnp.exp(-logits.astype(jnp.float32)))).astype(logits.dtype)
+
+    def product(x, w):
+        return gemm.gemm(x, w, out_dtype=x.dtype, out_dtypes=(x.dtype, x.dtype),
+                         epilogue=Hook(ColumnLocal(gate)))
+
+    args = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 256), (256, 8192)))
+    tile = dataclasses.replace(PAIRED, block_n=64, stages=2, grid_block_n=16, programs=2)
+    with (generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}),
+          jax.default_matmul_precision("tensorfloat32")):
+        binary, = assembled.binaries(lowered_for(product, args, "sm103").compile(), spills=True)
+    assert not binary.frame and not binary.spills
 
 
 def test_a_b300s_kernel_gradient_charges_its_side_reads_once():
