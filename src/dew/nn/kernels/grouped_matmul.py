@@ -212,8 +212,7 @@ def _side_free_tgmm(case: GroupedCase):
             or case.kind.promoted or case.kind.gathered or case.paired):
         return None
     target = case.call.target
-    if (targets.tpu(target) or target.memory_rate is None or not target.memory_rate
-            or not target.multiprocessors):
+    if targets.tpu(target) or not target.memory_rate or not target.multiprocessors:
         return None
     bound = case.call.bound.get(MosaicGmm.name)
     if bound is None:
@@ -236,14 +235,24 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     if checked is None:
         return None
     op, ba, target, memory_rate = checked
-    assert isinstance(op, MosaicTgmm)
     hooks = ba.arguments['hooks']
     families = op._families(ba, target)
-    tile = op.eligible_tile(ba, target) if families else None
-    if tile is None:
+    if not families:
         return None
     extents, whole = op._whole_extents(ba, families[0])
-    if not whole or whole == extents:
+    if whole == extents or op.pinned(ba) is not None:
+        return None
+    tile = op.eligible_tile(ba, target)
+    if tile is None:
+        return None
+    # A swapped walk aligns in the exchanged orientation. Read the actual launch's
+    # abstract operands, then account for their padding in the caller's order.
+    ran, _ = op._ran(ba, tile, target)
+    whole_depth, _, whole_width = op._generated_extents(ran)
+    if tile.swapped:
+        whole_depth, whole_width = whole_width, whole_depth
+    rows, depth, width = case.extents
+    if (whole_depth, whole_width) == (depth, width):
         return None
     walk = op._priced(ba, tile, target)
     if walk is None:
@@ -255,14 +264,13 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     from .templates.gemm.hooks import hook_forms
 
     tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']
-    rows, depth, width = case.extents
     tok_sz = jnp.dtype(tokens.dtype).itemsize
     cot_sz = jnp.dtype(cotangent.dtype).itemsize
     out_dtype = jnp.dtype(ba.arguments['out_dtype'])
     out_sz = out_dtype.itemsize
     epilogue = hooks.epilogue
     wide = at_least_fp32(case.product.compute)
-    direct = not ba.arguments['interpret'] and not targets.tpu(target)
+    direct = not ba.arguments['interpret']
     dot_dtype = jnp.dtype(
         gemm_xla.direct_dtype(tokens, 0, cotangent, 0, out_dtype, case.product.precision, wide)
         if direct and epilogue is None else wide)
@@ -280,11 +288,13 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
         )(jax.ShapeDtypeStruct((depth, width), dot_dtype)).jaxpr
     else:
         consumers = None
-    whole_depth, whole_width = whole['depth'], whole['width']
+    # The final transpose or reduction trims the result in the same pass. Only
+    # a direct store of a padded matrix needs a separate slice.
+    trim = tile.splits == 1 and not tile.swapped
     extra_passes = tuple(float(moved) for moved in (
         rows * (depth + whole_depth) * tok_sz if whole_depth != depth else 0,
         rows * (width + whole_width) * cot_sz if whole_width != width else 0,
-        (whole_depth * whole_width + depth * width) * out_sz,
+        (whole_depth * whole_width + depth * width) * out_sz if trim else 0,
     ) if moved)
     return fused_gemm.Region(
         rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
@@ -294,32 +304,27 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
-    """Prefer XLA for measured padded memory-bound dense kernel gradients (`grouped_cells.NARROW_TGMM_CELLS`,
-    matched lazily here via `MEASURED`/`Timed.holds` so explicit `chosen(...)` and `gemm_route._bound_whole`
-    never trace raw epilogues, row 18040) when `fused_gemm.priced` prices Mosaic's full region past
-    `generation.PARITY` of XLA's unpadded portable region (rows 17916, 18014). Unmeasured cells/consumers,
-    aligned shapes, compute-bound shapes, other generations, and explicit kernel selections stay on Mosaic."""
+    """Compare the selected padded walk with the unpadded dot for memory-bound dense gradients.
+    Receipts qualify the hardware and arithmetic. The current operands determine the cost. Raw
+    hooks are traced only on automatic selection and only at their actual matrix shape."""
     checked = _side_free_tgmm(case)
     if checked is None:
         return None
     _, ba, target, _ = checked
     hooks = ba.arguments['hooks']
     has_epilogue = hooks.epilogue is not None
-    rows, depth, width = case.extents
-    matrix = (depth, width)
     arithmetic = jnp.dtype(ba.arguments['tokens'].dtype).name
     stored = jnp.dtype(ba.arguments['out_dtype']).name
     matching = tuple(
         receipt for receipt in MEASURED.get(
             (target.generation, Made.KERNEL_GRADIENT, True, False, has_epilogue), ())
         if receipt in NARROW_TGMM_RECEIPTS
-        and receipt.holds_operands(matrix, rows, arithmetic, stored, case.groups))
+        and receipt.arithmetic(arithmetic, stored, case.groups))
     if not matching:
         return None
-    stated = given_hook(hooks.epilogue) if has_epilogue else None
-    if isinstance(stated, StatedEpilogue) and not any(
-            r.holds(matrix, rows, arithmetic, stored, epilogue=stated.consumers, groups=case.groups)
-            for r in matching):
+    forms = tuple(r.epilogue.form for r in matching if r.epilogue is not None)
+    stated = given_hook(hooks.epilogue)
+    if isinstance(stated, StatedEpilogue) and stated.consumers not in forms:
         return None
     built = _tgmm_region(case, checked=checked)
     if built is None:
@@ -330,12 +335,9 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     from .templates.gemm.hooks import consumer_form
 
     region, target = built
-    if has_epilogue and not isinstance(stated, StatedEpilogue):
-        if region.consumers is None:
-            return None
+    if has_epilogue and not isinstance(stated, StatedEpilogue) and region.consumers is not None:
         form = consumer_form(programs.flattened(region.consumers)[0], 0)
-        if not any(r.holds(matrix, rows, arithmetic, stored, epilogue=form, groups=case.groups)
-                   for r in matching):
+        if form not in forms:
             return None
     mosaic_region_s, xla_region_s, _ = fused_gemm.priced(region, target)
     if mosaic_region_s is None or xla_region_s is None:

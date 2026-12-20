@@ -330,6 +330,7 @@ def test_a_promoted_products_route_is_its_precisions_not_a_receipts():
 
 def _check_narrow_kernel_gradient_pricing() -> None:
     """Check forced kernel selection and the stored types and work of the narrow gradients."""
+    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates.product import declared
 
     dw = grouped_cells.Made.KERNEL_GRADIENT
@@ -337,6 +338,11 @@ def _check_narrow_kernel_gradient_pricing() -> None:
         case = _dense_case("sm103", dw, matrix, 32768, jnp.bfloat16, stored=stored)
         with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"):
             assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
+        op, bound = case.call.bound[grouped_matmul.MosaicGmm.name]
+        with generation.assumed("sm103"):
+            tile = op.eligible_tile(bound, case.call.target)
+            with tuning.pinned({type(op): tile}):
+                assert selection.decided(grouped_matmul.GROUPED, case).kernel == "mosaic"
     # Full-region pricing checks via `_tgmm_region` + `fused_gemm.priced`:
     # (1) A rank-1 BF16 projection forces `gemm_xla.direct_dtype` to FP32 + `stored_through` convert, while
     #     width=2 takes direct BF16 with no trailing convert consumer.
@@ -436,6 +442,18 @@ def _check_narrow_dw_lowerings() -> None:
         ).lower()
         wide_calls = [call.name.split("__")[0] for call in kernel_calls(wide_low, unrun=True)]
         assert "dew_tgmm" in wide_calls, wide_calls
+
+        # Other row counts, store dtypes and widths exercise the same padded walk.
+        # Even a four-column result can otherwise materialize nine 64-column partials.
+        for rows, k, n, stored in ((8192, 8, 8192, f32), (12288, 8192, 16, bf16),
+                                   (32768, 8192, 4, bf16), (32768, 4, 8192, f32),
+                                   (32768, 32, 8192, bf16)):
+            args = (jax.ShapeDtypeStruct((rows, k), bf16), jax.ShapeDtypeStruct((rows, n), bf16))
+            gradient = functools.partial(gemm.gemm_t, group_sizes=None, out_dtype=stored)
+            with generation.routes() as routes:
+                lowered = jax.jit(gradient).trace(*args).lower()
+            assert [r.kernel for r in routes if r.choice == "grouped_matmul"] == ["xla"], routes
+            assert not list(kernel_calls(lowered, unrun=True))
 
         # A valid sided epilogue hook at the measured (8192, 4) FP32 shape stays on Mosaic through public
         # `gemm.gemm_t` without tripping side-free receipt tracing.
