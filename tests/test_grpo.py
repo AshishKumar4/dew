@@ -280,6 +280,48 @@ def test_a_synchronous_collection_rescores_a_ratio_read_at_another_temperature()
     for proximal, scored in seen:
         np.testing.assert_array_equal(proximal, scored)
 
+    # Row 17805: PPOObjective's actor sampling_temperature and reward_kl flow through PPORollout /
+    # RolloutScheduler: PPORollout rescores old_log_probs at the actor's temperature and wires the reference
+    # KL penalty into token_rewards before GAE.
+    from episode_support import build_ppo
+
+    from dew.objectives.rl.ppo import RETURNS_KEY, PPOObjective
+    from dew.objectives.rl.sessions import RESPONSE_MASK_KEY, TOKEN_REWARDS_KEY
+
+    ppo_plain, plain_rollout = build_ppo(sampling_temperature=0.7)
+    ppo_kl, kl_rollout = build_ppo(sampling_temperature=0.7, reward_kl=0.5)
+    assert isinstance(ppo_plain.objective, PPOObjective) and isinstance(ppo_kl.objective, PPOObjective)
+    assert not plain_rollout.reads_reference(ppo_plain.objective)
+    assert kl_rollout.reads_reference(ppo_kl.objective)
+    plain_state, _, _ = ppo_plain.place()
+    task_batch = {"task_id": np.asarray([31, 32], np.int32)}
+    ppo_packed = plain_rollout(plain_state, task_batch, jax.random.key(5), objective=ppo_plain.objective)
+    rescored = scored_rows(ppo_plain.objective.actor, plain_state.variables, ppo_packed,
+                           Progress(plain_state.updates), subtree="policy")
+    np.testing.assert_array_equal(np.asarray(ppo_packed[OLD_LOG_PROBS_KEY]), rescored)
+
+    import dataclasses
+
+    kl_state, _, _ = ppo_kl.place()
+    # Perturb live policy away from frozen EMA reference so old_log_probs != ref_log_probs.
+    shifted_policy = jax.tree.map(
+        lambda a: a + jnp.asarray(0.25, a.dtype) if jnp.issubdtype(a.dtype, jnp.floating) else a,
+        kl_state.variables["params"]["policy"])
+    diverged_params = {**kl_state.variables["params"], "policy": shifted_policy}
+    diverged = dataclasses.replace(kl_state, variables={**kl_state.variables, "params": diverged_params})
+    unpenalized_batch = plain_rollout(diverged, task_batch, jax.random.key(5), objective=ppo_plain.objective)
+    penalized_batch = kl_rollout(diverged, task_batch, jax.random.key(5), objective=ppo_kl.objective)
+    ref_lp = scored_rows(ppo_kl.objective.actor, diverged.averaged, penalized_batch,
+                         Progress(diverged.updates), subtree="policy")
+    sampled_mask = np.asarray(penalized_batch[RESPONSE_MASK_KEY]) > 0
+    expected_rewards = np.array(unpenalized_batch[TOKEN_REWARDS_KEY], np.float32, copy=True)
+    expected_rewards[sampled_mask] -= (
+        0.5 * (np.asarray(penalized_batch[OLD_LOG_PROBS_KEY], np.float64)[sampled_mask]
+               - np.asarray(ref_lp, np.float64)[sampled_mask])).astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(penalized_batch[TOKEN_REWARDS_KEY]), expected_rewards)
+    assert not np.array_equal(np.asarray(penalized_batch[RETURNS_KEY]),
+                              np.asarray(unpenalized_batch[RETURNS_KEY]))
+
 
 COUNT_HIGH = 11
 """The counting language's top id over test_scenario_learning's rule (`counted`): eight ids, each token
@@ -532,6 +574,503 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     params, batch = drawn(0)
     with pytest.raises(ValueError):
         loss(centering, params, {key: value for key, value in batch.items() if key != HEAD_IDS_KEY})
+    # Row 18765: non-integer `head_ids` (e.g. float32 3.5) are refused across host & compiled admission.
+    from dew.objectives.rl.sessions import centered_heads, centered_heads_valid
+
+    float_heads = {**batch, HEAD_IDS_KEY: np.asarray(batch[HEAD_IDS_KEY], np.float32) + 0.5}
+    with pytest.raises(ValueError):
+        centered_heads(float_heads)
+    with pytest.raises(ValueError):
+        centered_heads_valid(float_heads)
+    with pytest.raises(ValueError):
+        centering.admit(float_heads)
+
+
+def _score_selected_table(h, mat, sc, bi, t_arg, hi_arg, hl_arg, lp_arg, as_arg, *,
+                          tied: bool, temperature: float):
+    """Shared `centered_score_loss` table scorer for Explicit vocab/embed sharding witnesses."""
+    from dew.nn.protocols import OutputTable
+    from dew.objectives.lm.chunked import centered_score_loss
+
+    return centered_score_loss(
+        h, OutputTable(mat, vocab_major=tied, scale=sc, bias=bi),
+        t_arg, hi_arg, hl_arg, lp_arg, as_arg, temperature=temperature)[0]
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("tied", [True, False], ids=["tied", "untied"])
+def test_a_grpo_step_centering_its_scores_on_an_explicit_vocab_mesh(tied):
+    """Row 17804: vocab/embed-sharded `OutputTable` with `centered_score_loss` (`_selected_scoring`) under
+    ordinary `DEFAULT_RULES` Explicit FSDP (`fsdp=4`) and 2D (`fsdp=2, tensor=2`) meshes accumulates
+    unrounded partial contractions before one shared head epilogue (preserving BF16 untied/tied forward and
+    backward parity), co-places FSDP `hidden` with replicated `ids`, chooses ring vs once-outside-scan table
+    gather by byte cost, and avoids full-table all-gather on Blackwell `8x B300` FSDP."""
+    import functools
+
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import assert_computes_the_oracle
+
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    vocab, embed, rows, width, temperature = 512, 16, 4, 12, 0.7
+    raw = _centered_batch(17804)
+
+    def pad_r(arr):
+        return np.concatenate([arr, arr[:1]], axis=0)
+
+    rng = np.random.default_rng(17804 + int(tied))
+    targets = jnp.asarray(rng.integers(0, vocab, size=(rows, width - 1), dtype=np.int32))
+    head_ids = jnp.asarray(rng.integers(0, vocab, size=(rows, width - 1, 4), dtype=np.int32))
+    head_lp_np = np.asarray(pad_r(raw[HEAD_LOG_PROBS_KEY])[:, 1:], np.float64)
+    log_probs_np = np.asarray(rng.normal(size=(rows, width - 1)) - 2.0, np.float64)
+    ascent_np = np.asarray(pad_r(raw[ADVANTAGES_KEY])[:, 1:] * pad_r(raw[RESPONSE_MASK_KEY])[:, 1:],
+                           np.float64)
+    score = functools.partial(_score_selected_table, tied=tied, temperature=temperature)
+
+    with jax.enable_x64(new_val=True):
+        head_lp = jnp.asarray(head_lp_np, jnp.float64)
+        log_probs = jnp.asarray(log_probs_np, jnp.float64)
+        ascent = jnp.asarray(ascent_np, jnp.float64)
+        hidden = jnp.asarray(rng.normal(size=(rows, width - 1, embed)) * 0.3, jnp.float64)
+        matrix = jnp.asarray(
+            rng.normal(size=(vocab, embed) if tied else (embed, vocab)) * 0.3, jnp.float64)
+        scale = jnp.asarray(rng.uniform(0.5, 1.5, size=(vocab,)), jnp.float64)
+        bias = jnp.asarray(rng.normal(size=(vocab,)) * 0.1, jnp.float64)
+        ref_val, ref_grads = jax.jit(jax.value_and_grad(score, argnums=(0, 1, 2, 3)))(
+            hidden, matrix, scale, bias, targets, head_ids, head_lp, log_probs, ascent)
+        cases = (
+            (MeshSpec(fsdp=4, explicit=("fsdp",)).build(jax.devices()[:4]),
+             P("fsdp", None),
+             P("fsdp") if tied else P()),
+            (MeshSpec(fsdp=2, tensor=2, explicit=("fsdp", "tensor")).build(jax.devices()[:4]),
+             P(("fsdp", "tensor"), None) if tied else P("fsdp", "tensor"),
+             P(("fsdp", "tensor")) if tied else P("tensor")),
+        )
+        for mesh, m_spec, vec_spec in cases:
+            h_sh = jax.device_put(hidden, NamedSharding(mesh, P("fsdp", None, None)))
+            m_sh = jax.device_put(matrix, NamedSharding(mesh, m_spec))
+            s_sh = jax.device_put(scale, NamedSharding(mesh, vec_spec))
+            b_sh = jax.device_put(bias, NamedSharding(mesh, vec_spec))
+            t_sh = jax.device_put(targets, NamedSharding(mesh, P("fsdp", None)))
+            hi_sh = jax.device_put(head_ids, NamedSharding(mesh, P("fsdp", None, None)))
+            hl_sh = jax.device_put(head_lp, NamedSharding(mesh, P("fsdp", None, None)))
+            lp_sh = jax.device_put(log_probs, NamedSharding(mesh, P("fsdp", None)))
+            as_sh = jax.device_put(ascent, NamedSharding(mesh, P("fsdp", None)))
+            with jax.set_mesh(mesh):
+                sh_val, sh_grads = jax.jit(jax.value_and_grad(score, argnums=(0, 1, 2, 3)))(
+                    h_sh, m_sh, s_sh, b_sh, t_sh, hi_sh, hl_sh, lp_sh, as_sh)
+                compiled_sh = jax.jit(jax.value_and_grad(score, argnums=(0, 1, 2, 3))).lower(
+                    h_sh, m_sh, s_sh, b_sh, t_sh, hi_sh, hl_sh, lp_sh, as_sh).compile()
+            vocab_gathers = [inst for inst in hlo_instructions(compiled_sh).values()
+                             if inst.op == "all-gather" and vocab in inst.dims and embed in inst.dims]
+            assert not vocab_gathers, (mesh.shape, m_spec, vocab_gathers)
+            assert_computes_the_oracle(np.asarray(sh_val), np.asarray(ref_val), f"loss tied={tied}",
+                                       roundings=128)
+            for name, got, want in zip(("hidden", "matrix", "scale", "bias"), sh_grads, ref_grads,
+                                       strict=True):
+                assert_computes_the_oracle(np.asarray(got), np.asarray(want), f"{name} tied={tied}",
+                                           roundings=128)
+
+    _check_bf16_coplaced_and_sm103_selected_head(
+        tied, vocab, embed, width, temperature, targets, head_ids,
+        jnp.asarray(head_lp_np, jnp.float32), jnp.asarray(log_probs_np, jnp.float32),
+        jnp.asarray(ascent_np, jnp.float32))
+
+
+def _check_bf16_coplaced_and_sm103_selected_head(
+    tied: bool, vocab: int, embed: int, width: int, temperature: float,
+    targets, head_ids, head_lp, log_probs, ascent,
+) -> None:
+    """Row 17804: verify BF16 untied/tied single-rounding forward+backward parity on `DEFAULT_RULES`
+    Explicit FSDP with FSDP-sharded `hidden` beside replicated `ids` (co-placement), plus Blackwell
+    `8x B300` (`sm103`) compiled forward+backward HLO communication and memory bounds."""
+    import functools
+
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import dew_path
+
+    from dew.mesh import DEFAULT_RULES, logical_spec
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.training import MeshSpec
+
+    rows = targets.shape[0]
+    fsdp_mesh = MeshSpec(fsdp=4, explicit=("fsdp",)).build(jax.devices()[:4])
+    model = CausalTransformer(vocab_size=vocab, emb_features=embed, num_layers=1, num_heads=2,
+                              head_dim=embed // 2, mlp_features=32, max_seq_len=width,
+                              tie_embeddings=tied, dtype="bfloat16")
+    obj = GRPOObjective(model, width - 1, score_centering=True)
+    params = obj.init(jax.random.key(17804))
+    head_box = (params["params"]["embed_tokens"]["embedding"] if tied
+                else params["params"]["lm_head"]["kernel"])
+    head_axes = getattr(head_box, "names", ("vocab", "embed") if tied else ("embed", "vocab"))
+    head_spec = logical_spec(head_axes, (vocab, embed) if tied else (embed, vocab),
+                             rules=DEFAULT_RULES, mesh=fsdp_mesh)
+    row3_spec = logical_spec(("activation_batch", None, None), (rows, width - 1, embed),
+                             rules=DEFAULT_RULES, mesh=fsdp_mesh)
+    vec_spec = P("fsdp") if tied else P()
+    assert "fsdp" in head_spec and "fsdp" in row3_spec, (head_spec, row3_spec)
+    rep = NamedSharding(fsdp_mesh, P())
+    hl_f32, lp_f32, as_f32 = (x.astype(jnp.float32) for x in (head_lp, log_probs, ascent))
+    score = functools.partial(_score_selected_table, tied=tied, temperature=temperature)
+    vg = jax.value_and_grad(score, argnums=(0, 1, 2, 3))
+
+    def unsharded_bf16(h, mat, sc, bi, hl, lp, as_):
+        return vg(h, mat, sc, bi, targets, head_ids, hl, lp, as_)
+
+    def sharded_bf16(h, mat, sc, bi, hl, lp, as_):
+        # Co-placement witness: FSDP-sharded `hidden` beside REPLICATED `targets`/`head_ids` (`P()`).
+        out, grads = vg(
+            jax.sharding.reshard(h, NamedSharding(fsdp_mesh, row3_spec)),
+            jax.sharding.reshard(mat, NamedSharding(fsdp_mesh, head_spec)),
+            jax.sharding.reshard(sc, NamedSharding(fsdp_mesh, vec_spec)),
+            jax.sharding.reshard(bi, NamedSharding(fsdp_mesh, vec_spec)),
+            jax.sharding.reshard(targets, rep), jax.sharding.reshard(head_ids, rep),
+            jax.sharding.reshard(hl, rep), jax.sharding.reshard(lp, rep),
+            jax.sharding.reshard(as_, rep))
+        return jax.sharding.reshard(out, rep), tuple(jax.sharding.reshard(g, rep) for g in grads)
+
+    def draw_bf16(seed):
+        r = np.random.default_rng(17804 + seed)
+        return (
+            jnp.asarray(r.normal(size=(rows, width - 1, embed)) * 0.3, jnp.bfloat16),
+            jnp.asarray(r.normal(size=(vocab, embed) if tied else (embed, vocab)) * 0.3, jnp.bfloat16),
+            jnp.asarray(r.uniform(0.5, 1.5, size=(vocab,)), jnp.float32),
+            jnp.asarray(r.normal(size=(vocab,)) * 0.1, jnp.float32),
+            hl_f32, lp_f32, as_f32,
+        )
+
+    with jax.default_matmul_precision("default"), jax.set_mesh(fsdp_mesh):
+        assert_as_exact(sharded_bf16, dew_path(unsharded_bf16), draw_bf16,
+                        f"bf16 explicit fsdp selected head tied={tied}", seeds=8)
+    _check_spanning_bf16_and_jvp(tied, vocab, embed, rows, fsdp_mesh, head_spec, row3_spec, score)
+    if tied:
+        _check_oprd_support_only_overlap(vocab, embed, rows)
+    _check_sm103_selected_head_hlo(tied, head_axes, score)
+
+
+def _check_spanning_bf16_and_jvp(
+    tied: bool, vocab: int, embed: int, rows: int, fsdp_mesh, head_spec, row3_spec, score,
+) -> None:
+    """Row 17804: verify BF16 hidden AND table gradient single-rounding across all 4 shards (orthogonal
+    opposing-sign `span_h` and `mat_np` -> `dot == 0`, so both `d_states` across vocab shards and `d_table`
+    across row shards suffer BF16 cancellation if rounded per hop), forward-mode `jax.jvp`, and conflicting
+    Explicit specs (`P("fsdp", None, None)` vs `P(None, "fsdp")`)."""
+    import math
+
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import dew_path
+
+    seq4 = 4
+    shard_v, half = vocab // 4, embed // 2
+    span_ids = jnp.broadcast_to(jnp.asarray([0, shard_v, 2 * shard_v, 3 * shard_v], jnp.int32),
+                                (rows, seq4, 4))
+    span_tg = jnp.ones((rows, seq4), jnp.int32)
+    span_hl = jnp.full((rows, seq4, 4), -math.log(4.0), jnp.float32)
+    span_lp = jnp.full((rows, seq4), -2.0, jnp.float32)
+    span_as = jnp.ones((rows, seq4), jnp.float32)
+    h_np = np.zeros((rows, seq4, embed), np.float32)
+    for row_i, val in enumerate((64.0, 0.25, -64.0, 0.25)):
+        h_np[row_i, :, :half] = val
+    span_h = jnp.asarray(h_np, jnp.bfloat16)
+    mat_np = np.zeros((vocab, embed), np.float32)
+    mat_np[0, half:] = 64.0
+    mat_np[shard_v, half:] = 0.25
+    mat_np[2 * shard_v, half:] = -64.0
+    mat_np[3 * shard_v, half:] = 0.25
+    span_mat = jnp.asarray(mat_np if tied else mat_np.T, jnp.bfloat16)
+    span_vg = jax.value_and_grad(score, argnums=(0, 1))
+    conflict_2d = NamedSharding(fsdp_mesh, P(None, "fsdp"))
+    conflict_3d = NamedSharding(fsdp_mesh, P(None, "fsdp", None))
+    rep = NamedSharding(fsdp_mesh, P())
+    row3_sh = NamedSharding(fsdp_mesh, row3_spec)
+    head_sh = NamedSharding(fsdp_mesh, head_spec)
+
+    def plain_jvp(h_, m_, dh_, dm_, hl_, lp_, as_):
+        return jax.jvp(lambda h2, m2: score(h2, m2, None, None, span_tg, span_ids, hl_, lp_, as_),
+                       (h_, m_), (dh_, dm_))[1]
+
+    def sharded_jvp(h_, m_, dh_, dm_, hl_, lp_, as_):
+        sh_tg = jax.sharding.reshard(span_tg, conflict_2d)
+        sh_ids = jax.sharding.reshard(span_ids, conflict_3d)
+        sh_hl = jax.sharding.reshard(hl_, conflict_3d)
+        sh_lp = jax.sharding.reshard(lp_, conflict_2d)
+        sh_as = jax.sharding.reshard(as_, conflict_2d)
+        tan = jax.jvp(
+            lambda h2, m2: score(h2, m2, None, None, sh_tg, sh_ids, sh_hl, sh_lp, sh_as),
+            (jax.sharding.reshard(h_, row3_sh), jax.sharding.reshard(m_, head_sh)),
+            (jax.sharding.reshard(dh_, row3_sh), jax.sharding.reshard(dm_, head_sh)),
+        )[1]
+        return jax.sharding.reshard(tan, rep)
+
+    def draw_jvp(seed):
+        r = np.random.default_rng(178049 + seed)
+        return (
+            span_h, span_mat,
+            jnp.asarray(r.normal(size=span_h.shape) * 0.25, jnp.bfloat16),
+            jnp.asarray(r.normal(size=span_mat.shape) * 0.125, jnp.bfloat16),
+            span_hl, span_lp, span_as,
+        )
+
+    for mode in ("default", "highest"):
+        with jax.default_matmul_precision(mode):
+            ref_span_val, (ref_span_dh, ref_span_dm) = span_vg(
+                span_h, span_mat, None, None, span_tg, span_ids, span_hl, span_lp, span_as)
+            _, (_, ref_span_dm_f32) = span_vg(
+                span_h, span_mat.astype(jnp.float32), None, None,
+                span_tg, span_ids, span_hl, span_lp, span_as)
+            with jax.set_mesh(fsdp_mesh):
+                sh_h = jax.sharding.reshard(span_h, row3_sh)
+                sh_m = jax.sharding.reshard(span_mat, head_sh)
+                sh_tg = jax.sharding.reshard(span_tg, conflict_2d)
+                sh_ids = jax.sharding.reshard(span_ids, conflict_3d)
+                sh_hl = jax.sharding.reshard(span_hl, conflict_3d)
+                sh_lp = jax.sharding.reshard(span_lp, conflict_2d)
+                sh_as = jax.sharding.reshard(span_as, conflict_2d)
+                sh_span_val, (sh_span_dh, sh_span_dm) = jax.jit(span_vg)(
+                    sh_h, sh_m, None, None, sh_tg, sh_ids, sh_hl, sh_lp, sh_as)
+                assert_as_exact(sharded_jvp, dew_path(plain_jvp), draw_jvp,
+                                f"bf16 selected ring jvp tied={tied} mode={mode}", seeds=8)
+        np.testing.assert_array_equal(np.asarray(sh_span_val), np.asarray(ref_span_val))
+        np.testing.assert_array_equal(np.asarray(sh_span_dh), np.asarray(ref_span_dh))
+        np.testing.assert_array_equal(np.asarray(sh_span_dm), np.asarray(ref_span_dm))
+        np.testing.assert_array_equal(
+            np.asarray(sh_span_dm), np.asarray(ref_span_dm_f32.astype(jnp.bfloat16)))
+    _check_multiblock_and_bf16_terms(tied, vocab, embed, rows, fsdp_mesh, head_spec, row3_spec, score)
+
+
+def _check_multiblock_and_bf16_terms(
+    tied: bool, vocab: int, embed: int, rows: int, fsdp_mesh, head_spec, row3_spec, score,
+) -> None:
+    """Row 17804: verify wide FP32 cotangent accumulation across MULTIPLE `SUPPORT_BLOCK` scan blocks,
+    repeated-owner gathers in `support_log_probs`, and BF16 trainable `scale`/`bias` (as on
+    `CausalTransformer(head_bias=True)` with `Dtypes.params='bfloat16'`) on both plain and Explicit FSDP."""
+    import math
+
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    import dew.objectives.lm.chunked as chunked_mod
+    from dew.nn.protocols import OutputTable
+    from dew.objectives.lm.chunked import support_log_probs
+
+    seq4, half, shard_v = 4, embed // 2, vocab // 4
+    row3_sh = NamedSharding(fsdp_mesh, row3_spec)
+    head_sh = NamedSharding(fsdp_mesh, head_spec)
+    row2_sh = NamedSharding(fsdp_mesh, P("fsdp", None))
+    k3_sh = NamedSharding(fsdp_mesh, P("fsdp", None, None))
+    vec_sh = NamedSharding(fsdp_mesh, P("fsdp"))
+    # Opposing-sign `(64, 0.25, -64, 0.25)` across the 4 sequence positions (each its own scan block when
+    # `SUPPORT_BLOCK=20`) AND across FSDP shards: any per-block or per-hop BF16 narrowing of `d_table`,
+    # `d_scale`, `d_bias`, or `d_hidden` drops the `0.25` terms. Column `-1` gives `dot == 1.0` so `d_scale`
+    # also carries the full opposing-sign sum across blocks.
+    h_np = np.zeros((rows, seq4, embed), np.float32)
+    h_np[:, :, :half] = 1.0
+    h_np[:, :, -1] = 1.0
+    mb_h = jnp.asarray(h_np, jnp.bfloat16)
+    mat_np = np.zeros((vocab, embed), np.float32)
+    for k_i, val in enumerate((64.0, 0.25, -64.0, 0.25)):
+        mat_np[k_i * shard_v, half:-1] = val
+    mat_np[:, -1] = 1.0
+    mb_mat = jnp.asarray(mat_np if tied else mat_np.T, jnp.bfloat16)
+    mb_sc = jnp.ones((vocab,), jnp.bfloat16)
+    mb_bs = jnp.zeros((vocab,), jnp.bfloat16)
+    mb_ids = jnp.broadcast_to(jnp.asarray([0, shard_v, 2 * shard_v, 3 * shard_v], jnp.int32),
+                              (rows, seq4, 4))
+    mb_tg = jnp.ones((rows, seq4), jnp.int32)
+    mb_hl = jnp.full((rows, seq4, 4), -math.log(4.0), jnp.float32)
+    mb_lp = jnp.full((rows, seq4), -2.0, jnp.float32)
+    as_np = np.zeros((rows, seq4), np.float32)
+    for t_i, val in enumerate((64.0, 0.25, -64.0, 0.25)):
+        as_np[:, t_i] = val
+    mb_as = jnp.asarray(as_np, jnp.float32)
+
+    vg_all = jax.value_and_grad(score, argnums=(0, 1, 2, 3))
+
+    def sup_loss(h, mat, sc, bs, tg, s_ids, s_cols):
+        lp, _ = support_log_probs(
+            h, OutputTable(mat, scale=sc, bias=bs, vocab_major=tied), tg, s_ids, s_cols, temperature=1.0)
+        return jnp.sum(lp)
+
+    vg_sup = jax.value_and_grad(sup_loss, argnums=(0, 1, 2, 3))
+    # 4 candidates for owner token 0 split across 4 scan blocks (`block=1` with `SUPPORT_BLOCK=4`):
+    # candidates `(0, shard_v, 2*shard_v, 3*shard_v)` carry opposing-sign `(64, 0.25, -64, 0.25)` rows in
+    # `mb_mat`, testing repeated-owner `take_along_axis` hidden gradient AND multi-block `d_table`/`d_bias`.
+    sup_ids = jnp.broadcast_to(jnp.asarray([0, shard_v, 2 * shard_v, 3 * shard_v], jnp.int32), (rows, 4))
+    sup_cols = jnp.zeros((rows, 4), jnp.int32)
+    sup_tg = jnp.zeros((rows, seq4), jnp.int32)
+
+    orig_block = chunked_mod.SUPPORT_BLOCK
+    try:
+        chunked_mod.SUPPORT_BLOCK = rows * 5  # 1 sequence token per block -> 4 scan blocks
+        with jax.default_matmul_precision("default"):
+            _, (ref_dh_w, ref_dm_w, ref_ds_w, ref_db_w) = vg_all(
+                mb_h.astype(jnp.float32), mb_mat.astype(jnp.float32),
+                mb_sc.astype(jnp.float32), mb_bs.astype(jnp.float32),
+                mb_tg, mb_ids, mb_hl, mb_lp, mb_as)
+            _, (pl_dh, pl_dm, pl_ds, pl_db) = vg_all(
+                mb_h, mb_mat, mb_sc, mb_bs, mb_tg, mb_ids, mb_hl, mb_lp, mb_as)
+            with jax.set_mesh(fsdp_mesh):
+                _, (sh_dh, sh_dm, sh_ds, sh_db) = jax.jit(vg_all)(
+                    jax.sharding.reshard(mb_h, row3_sh), jax.sharding.reshard(mb_mat, head_sh),
+                    jax.sharding.reshard(mb_sc, vec_sh), jax.sharding.reshard(mb_bs, vec_sh),
+                    jax.sharding.reshard(mb_tg, row2_sh), jax.sharding.reshard(mb_ids, k3_sh),
+                    jax.sharding.reshard(mb_hl, k3_sh), jax.sharding.reshard(mb_lp, row2_sh),
+                    jax.sharding.reshard(mb_as, row2_sh))
+            for got, ref_w in ((pl_dh, ref_dh_w), (pl_dm, ref_dm_w), (pl_ds, ref_ds_w), (pl_db, ref_db_w),
+                               (sh_dh, ref_dh_w), (sh_dm, ref_dm_w), (sh_ds, ref_ds_w), (sh_db, ref_db_w)):
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(ref_w.astype(jnp.bfloat16)))
+
+            chunked_mod.SUPPORT_BLOCK = rows  # 1 candidate per block -> 4 scan blocks for owner token 0
+            _, (sref_dh_w, sref_dm_w, sref_ds_w, sref_db_w) = vg_sup(
+                mb_h.astype(jnp.float32), mb_mat.astype(jnp.float32),
+                mb_sc.astype(jnp.float32), mb_bs.astype(jnp.float32), sup_tg, sup_ids, sup_cols)
+            _, (spl_dh, spl_dm, spl_ds, spl_db) = vg_sup(
+                mb_h, mb_mat, mb_sc, mb_bs, sup_tg, sup_ids, sup_cols)
+            with jax.set_mesh(fsdp_mesh):
+                _, (ssh_dh, ssh_dm, ssh_ds, ssh_db) = jax.jit(vg_sup)(
+                    jax.sharding.reshard(mb_h, row3_sh), jax.sharding.reshard(mb_mat, head_sh),
+                    jax.sharding.reshard(mb_sc, vec_sh), jax.sharding.reshard(mb_bs, vec_sh),
+                    jax.sharding.reshard(sup_tg, row2_sh), jax.sharding.reshard(sup_ids, row2_sh),
+                    jax.sharding.reshard(sup_cols, row2_sh))
+            for got, ref_w in ((spl_dh, sref_dh_w), (spl_dm, sref_dm_w),
+                               (spl_ds, sref_ds_w), (spl_db, sref_db_w),
+                               (ssh_dh, sref_dh_w), (ssh_dm, sref_dm_w),
+                               (ssh_ds, sref_ds_w), (ssh_db, sref_db_w)):
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(ref_w.astype(jnp.bfloat16)))
+    finally:
+        chunked_mod.SUPPORT_BLOCK = orig_block
+
+
+def _check_oprd_support_only_overlap(vocab: int, embed: int, rows: int) -> None:
+    """Row 17804: verify OPRD with `states=P("data", None, None)`, support/teacher
+    `P("data", None, "tensor")`, and tied vocab-sharded `table=P("tensor", None)` reduces `d_states`
+    across the support-only `"tensor"` overlap axis and supports both reverse and forward-mode `jax.jvp`."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from reference_error import dew_path
+
+    from dew.nn.protocols import OutputTable
+    from dew.objectives.lm.chunked import oprd_surrogate_loss
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(tensor=2, explicit=("data", "tensor")).build(jax.devices()[:4])
+    seq, k_sup = 4, 4
+    rng = np.random.default_rng(178040)
+    sup_ids = jnp.asarray(rng.integers(0, vocab, size=(rows, seq, k_sup)), jnp.int32)
+    targets = sup_ids[:, :, 0]
+    teacher_lp = jnp.asarray(rng.normal(size=(rows, seq, k_sup)) * 0.5 - 1.0, jnp.float32)
+    ascent = jnp.asarray(rng.uniform(0.2, 1.0, size=(rows, seq)), jnp.float32)
+    rep = NamedSharding(mesh, P())
+    s_sh, t_sh = NamedSharding(mesh, P("data", None, None)), NamedSharding(mesh, P("tensor", None))
+    k_sh, r2_sh = NamedSharding(mesh, P("data", None, "tensor")), NamedSharding(mesh, P("data", None))
+
+    def oprd(h, mat, tg, ids, tlp, asc):
+        return oprd_surrogate_loss(h, OutputTable(mat, vocab_major=True), tg, ids, tlp, asc,
+                                   temperature=0.7)[0]
+
+    vg = jax.value_and_grad(oprd, argnums=(0, 1))
+
+    def unsharded(h, mat, dh, dm, tlp, asc):
+        val, grads = vg(h, mat, targets, sup_ids, tlp, asc)
+        _, tan = jax.jvp(lambda h_, m_: oprd(h_, m_, targets, sup_ids, tlp, asc), (h, mat), (dh, dm))
+        return val, grads, tan
+
+    def sharded(h, mat, dh, dm, tlp, asc):
+        h_s, m_s = jax.sharding.reshard(h, s_sh), jax.sharding.reshard(mat, t_sh)
+        tg_s, ids_s = jax.sharding.reshard(targets, r2_sh), jax.sharding.reshard(sup_ids, k_sh)
+        tlp_s, asc_s = jax.sharding.reshard(tlp, k_sh), jax.sharding.reshard(asc, r2_sh)
+        val, grads = vg(h_s, m_s, tg_s, ids_s, tlp_s, asc_s)
+        _, tan = jax.jvp(
+            lambda h_, m_: oprd(h_, m_, tg_s, ids_s, tlp_s, asc_s),
+            (h_s, m_s), (jax.sharding.reshard(dh, s_sh), jax.sharding.reshard(dm, t_sh)))
+        return (jax.sharding.reshard(val, rep),
+                tuple(jax.sharding.reshard(g, rep) for g in grads),
+                jax.sharding.reshard(tan, rep))
+
+    def draw(seed):
+        r = np.random.default_rng(178041 + seed)
+        return (
+            jnp.asarray(r.normal(size=(rows, seq, embed)) * 0.3, jnp.bfloat16),
+            jnp.asarray(r.normal(size=(vocab, embed)) * 0.3, jnp.bfloat16),
+            jnp.asarray(r.normal(size=(rows, seq, embed)) * 0.1, jnp.bfloat16),
+            jnp.asarray(r.normal(size=(vocab, embed)) * 0.1, jnp.bfloat16),
+            teacher_lp, ascent,
+        )
+
+    with jax.default_matmul_precision("default"), jax.set_mesh(mesh):
+        assert_as_exact(sharded, dew_path(unsharded), draw, "bf16 oprd support-only overlap", seeds=8)
+
+
+def _check_sm103_selected_head_hlo(tied: bool, head_axes: tuple[str, ...], score) -> None:
+    """Row 17804: verify Blackwell `8x B300` (`sm103`) compiled forward+backward HLO communication and
+    memory bounds on `DEFAULT_RULES` Explicit FSDP for both centering (`centered_score_loss`, ring route)
+    and top-k=50 support replay (`support_log_probs`, gather-once route based on expanded payload)."""
+    import math
+
+    from jax.sharding import NamedSharding
+
+    from dew.mesh import DEFAULT_RULES, logical_spec
+    from dew.nn.kernels.generation import assumed
+    from dew.objectives.lm.chunked import OutputTable, support_log_probs
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+    from dew.training.ahead import compile_only_gpus
+    from dew.training.memory import compiled_memory
+
+    sm103_mesh = MeshSpec(fsdp=8, explicit=("fsdp",)).build(compile_only_gpus("sm103", 8))
+    b_v, b_d, b_rows, b_seq, b_k = 65536, 1024, 8, 256, 4
+    b_head_spec = logical_spec(head_axes, (b_v, b_d) if tied else (b_d, b_v),
+                               rules=DEFAULT_RULES, mesh=sm103_mesh)
+    b_row3 = logical_spec(("activation_batch", None, None), (b_rows, b_seq, b_d),
+                          rules=DEFAULT_RULES, mesh=sm103_mesh)
+    b_row2 = logical_spec(("activation_batch", None), (b_rows, b_seq),
+                          rules=DEFAULT_RULES, mesh=sm103_mesh)
+    b_args = (
+        jax.ShapeDtypeStruct((b_rows, b_seq, b_d), jnp.bfloat16, sharding=NamedSharding(sm103_mesh, b_row3)),
+        jax.ShapeDtypeStruct((b_v, b_d) if tied else (b_d, b_v), jnp.bfloat16,
+                             sharding=NamedSharding(sm103_mesh, b_head_spec)),
+        None, None,
+        jax.ShapeDtypeStruct((b_rows, b_seq), jnp.int32, sharding=NamedSharding(sm103_mesh, b_row2)),
+        jax.ShapeDtypeStruct((b_rows, b_seq, b_k), jnp.int32, sharding=NamedSharding(sm103_mesh, b_row3)),
+        jax.ShapeDtypeStruct((b_rows, b_seq, b_k), jnp.float32, sharding=NamedSharding(sm103_mesh, b_row3)),
+        jax.ShapeDtypeStruct((b_rows, b_seq), jnp.float32, sharding=NamedSharding(sm103_mesh, b_row2)),
+        jax.ShapeDtypeStruct((b_rows, b_seq), jnp.float32, sharding=NamedSharding(sm103_mesh, b_row2)),
+    )
+    coll_ops = ("collective-permute", "all-gather", "all-reduce", "reduce-scatter", "all-to-all")
+
+    def total_coll(insts) -> float:
+        return sum(math.prod(inst.dims) * (2 if inst.element == "bf16" else 4) * inst.runs
+                   for inst in insts.values() if inst.op in coll_ops)
+
+    with assumed("sm103"), jax.set_mesh(sm103_mesh):
+        compiled_sm103 = jax.jit(jax.value_and_grad(score, argnums=(0, 1))).lower(*b_args).compile()
+    insts = hlo_instructions(compiled_sm103)
+    sm103_table_gathers = [inst for inst in insts.values()
+                           if inst.op == "all-gather" and b_v in inst.dims and b_d in inst.dims]
+    assert not sm103_table_gathers, sm103_table_gathers
+    table_bytes = b_v * b_d * 2
+    mem = compiled_memory(compiled_sm103)
+    assert mem is not None and mem.temp < table_bytes, (mem, table_bytes)
+    assert total_coll(insts) < 2 * table_bytes, (total_coll(insts), table_bytes)
+
+    # Top-k=50 support log-probs (`support_log_probs`): expanded `[B, S*50, D]` payload exceeds single-gather
+    # cost, so `_selected_scoring` selects gather-once outside the block map instead of blind ring traffic.
+    kept_support = b_seq * 50
+
+    def support_fn(h, mat, tg, s_ids, s_cols):
+        lp, _ = support_log_probs(h, OutputTable(mat, vocab_major=tied), tg, s_ids, s_cols, temperature=1.0)
+        return jnp.sum(lp)
+
+    support_args = (
+        b_args[0], b_args[1], b_args[4],
+        jax.ShapeDtypeStruct((b_rows, kept_support), jnp.int32, sharding=NamedSharding(sm103_mesh, b_row2)),
+        jax.ShapeDtypeStruct((b_rows, kept_support), jnp.int32, sharding=NamedSharding(sm103_mesh, b_row2)),
+    )
+    with assumed("sm103"), jax.set_mesh(sm103_mesh):
+        compiled_support = jax.jit(
+            jax.value_and_grad(support_fn, argnums=(0, 1))).lower(*support_args).compile()
+    support_insts = hlo_instructions(compiled_support)
+    assert not [inst for inst in support_insts.values() if inst.op == "collective-permute"], support_insts
+    assert total_coll(support_insts) < 2 * table_bytes, (total_coll(support_insts), table_bytes)
 
 
 def test_a_packed_rollout_batch_counts_its_tokens_as_its_scorer_lays_them_out():

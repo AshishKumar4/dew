@@ -47,7 +47,7 @@ from dew.state import TrainState
 from ..lm.objective import _predicted, _target_predecessors
 from .episodes import EpisodeCollector, EpisodeInference
 from .grpo import GRPOObjective, onto_ids
-from .scheduler import RolloutScheduler, SchedulerRecord, Synchronous, task_ids
+from .scheduler import RolloutScheduler, SchedulerRecord, Synchronous, _rescores, task_ids
 from .sessions import (
     ADVANTAGES_KEY,
     CALL_INDEX_KEY,
@@ -314,6 +314,11 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
         return (self.actor.shares_prefixes(train) and isinstance(self.critic, ForkedCalls)
                 and self.critic.prefix_sharing_refusal(train) is None)
 
+    def rollout_actor(self) -> tuple[GRPOObjective, str | None]:
+        """Expose the underlying `GRPOObjective` actor and its `"policy"` variable subtree so
+        `RolloutScheduler` honors `sampling_temperature`, `score_centering`, and `reward_kl` (row 17805)."""
+        return self.actor, self._model_part
+
     def policy(self, variables: Variables) -> EpisodeInference:
         """Return the actor's episode inference task, whose `bind` reads only a tree's `policy` subtree."""
         return _Policy(self.actor.policy(part(variables, "policy")))
@@ -492,8 +497,13 @@ class PPORollout:
             raise ValueError("PPO gamma and lam must be finite values in [0, 1]")
         if self.objective.seq_len != self.episodes.width - 1:
             raise ValueError("PPO objective and episode token budgets must agree")
-        object.__setattr__(self, "rollout", RolloutScheduler(Synchronous(self.episodes), groups=self.groups,
-                                                             log=self.log, scorer=self.objective))
+        object.__setattr__(self, "rollout", RolloutScheduler(
+            Synchronous(self.episodes, rescores=_rescores(self.objective)),
+            groups=self.groups, log=self.log, scorer=self.objective))
+
+    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool:
+        """Delegate reference-weight requirement (`reward_kl`) to the underlying scheduler (row 17805)."""
+        return self.rollout.reads_reference(objective)
 
     @property
     def metrics(self) -> Mapping[str, float]:

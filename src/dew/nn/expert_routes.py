@@ -4,14 +4,20 @@ order (`_routes`), each token's routed rows weighed and summed back into it (`_c
 row's slots so (`_slot_sums`, a combined exchange's pairs'), no scatter of rows either way (`dew.nn.moe`'s
 dispatch reads them)."""
 
+import functools
+import math
+
 import jax
 import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
+
+from dew.mesh import mesh_axes, spec_axes
 
 from .derivatives import Realization, Statement, bind
 from .kernels.combined import Combined, weighted
 from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
 from .precision import at_least_fp32
+from .sharding import explicit_placement, mapped_part, spec_partitions, with_partitions
 
 
 def _permute(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
@@ -50,6 +56,75 @@ def expert_order(ids: jax.Array, bound: int, **sort) -> jax.Array:
 def _inverted(order: jax.Array) -> jax.Array:
     """The inverse of the permutation `order` (`inverted[order] == arange`), each place written once."""
     return jnp.zeros_like(order).at[order].set(jnp.arange(order.size, dtype=order.dtype), unique_indices=True)
+
+
+def _local_capacity_positions(indices: jax.Array, num_experts: int) -> tuple[jax.Array, jax.Array]:
+    local_len, top_k = indices.shape[-2], indices.shape[-1]
+    flat = indices.reshape(-1, local_len * top_k)
+    order = expert_order(flat, num_experts, axis=-1, stable=True)
+    queued = jnp.take_along_axis(flat, order, axis=-1)
+    counts = jax.vmap(functools.partial(jnp.bincount, length=num_experts))(flat)
+    starts = jnp.cumsum(counts, axis=-1) - counts
+    places = jnp.arange(local_len * top_k) - jnp.take_along_axis(starts, queued, axis=-1)
+    rows = jnp.arange(flat.shape[0])[:, None]
+    positions = jnp.zeros(flat.shape, places.dtype).at[rows, order].set(places, unique_indices=True)
+    return positions.reshape(indices.shape), counts
+
+
+def capacity_positions(indices: jax.Array, num_experts: int,
+                       capacity_factor: float) -> tuple[jax.Array, int]:
+    """Each routed slot's place in its expert's queue, and how many places a
+    queue keeps.
+
+    `indices` is `[..., length, top_k]`, each leading row one sequence. A
+    sequence queues its slots at each expert in token order (a token's choices
+    are distinct experts). A queue keeps MaxText's `expert_capacity_per_batch`
+    (`layers/moe.py` `generate_masks`): `max(ceil(length * top_k / num_experts)
+    * capacity_factor, capacity_factor)`, truncated. Counting within a sequence
+    makes the dropped slots a property of the batch and not of its placement;
+    under Explicit sequence sharding, each shard walks locally and adds exact
+    earlier-shard count prefixes so no full `[..., length, top_k]` index gather
+    is needed (row 17826).
+    """
+    *_, length, top_k = indices.shape
+    capacity = int(max(math.ceil(length * top_k / num_experts) * capacity_factor, capacity_factor))
+    placed = explicit_placement(jax.typeof(indices))
+    if placed is None:
+        return _local_capacity_positions(indices, num_experts)[0], capacity
+    parts = spec_partitions(placed.spec, indices.ndim)
+    explicit = set(placed.mesh.explicit_axes)
+    topk_axes = tuple(name for name in mesh_axes(parts[-1]) if name in explicit)
+    work_spec = with_partitions(placed.spec, (*parts[:-1], None)) if topk_axes else placed.spec
+    work = (jax.sharding.reshard(indices, jax.sharding.NamedSharding(placed.mesh, work_spec))
+            if topk_axes else indices)
+    manual = frozenset(name for name in spec_axes(work_spec) if name in explicit)
+    if not manual:
+        positions = _local_capacity_positions(work, num_experts)[0]
+    else:
+        seq_axes = tuple(name for name in mesh_axes(parts[-2]) if name in explicit)
+        shards = math.prod(placed.mesh.shape[name] for name in seq_axes)
+        map_spec = mapped_part(work_spec, manual)
+
+        def per_shard(local_indices: jax.Array) -> jax.Array:
+            local_pos, counts = _local_capacity_positions(local_indices, num_experts)
+            if not seq_axes:
+                return local_pos
+            totals = counts[None]
+            for seq_axis in reversed(seq_axes):
+                totals = jax.lax.all_gather(totals, seq_axis, axis=0, tiled=True)
+            index = jnp.asarray(0, jnp.int32)
+            for seq_axis in seq_axes:
+                index = index * placed.mesh.shape[seq_axis] + jax.lax.axis_index(seq_axis)
+            earlier = (jnp.arange(shards, dtype=jnp.int32) < index)[:, None, None]
+            offset = jnp.sum(jnp.where(earlier, totals, 0), axis=0, dtype=local_pos.dtype)
+            local_flat = local_indices.reshape(-1, local_indices.shape[-2] * top_k)
+            return local_pos + jnp.take_along_axis(offset, local_flat, axis=-1).reshape(local_indices.shape)
+
+        positions = jax.shard_map(per_shard, mesh=placed.mesh, in_specs=map_spec, out_specs=map_spec,
+                                  axis_names=manual, check_vma=False)(work)
+    if topk_axes:
+        positions = jax.sharding.reshard(positions, jax.sharding.NamedSharding(placed.mesh, placed.spec))
+    return positions, capacity
 
 
 def _routes(tokens: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:

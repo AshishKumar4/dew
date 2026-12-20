@@ -84,6 +84,51 @@ def test_a_fast_natural_forwards_register_proposal_prices_its_native_exponential
         assert regs_deferred_split == regs_poly_split > regs_trans_split, (
             regs_deferred_split, regs_poly_split, regs_trans_split)
 
+    # Row 18772: verify Blackwell (`sm100`, `sm103`) causal `attention_mosaic.forward` with deferred
+    # non-pointwise `tanh` output hook emits `attention_forward` with zero register spills and matches
+    # interpreted reference output.
+    from kernel_compile import kernel_calls
+
+    from dew.nn.kernels.templates import assembled
+
+    q_sm, k_sm, v_sm = _sd(1, 256, 8, 128), _sd(1, 256, 2, 128), _sd(1, 256, 2, 128)
+    spans_sm = template.spans(256, 256, 1, causal=True)
+    for chip in ("sm100", "sm103"):
+        def fwd_deferred(q_in, k_in, v_in):
+            return attention_mosaic.forward(
+                q_in, k_in, v_in, spans_sm, hooks=deferred_out_hooks, natural=False, accurate=False)
+
+        with generation.assumed(chip), refusals.scope():
+            low = lowered_for(fwd_deferred, (q_sm, k_sm, v_sm), chip)
+            calls = {c.name.split("__")[0] for c in kernel_calls(low, unrun=True)}
+            exe = low.compile()
+            bins = assembled.binaries(exe)
+        assert "attention_forward" in calls, (chip, calls)
+        assert bins and not any(b.spills or b.frame for b in bins), (chip, bins)
+
+    from reference_error import assert_as_exact
+
+    spans_ref = template.spans(128, 128, 1, causal=True)
+
+    def draw_sm(seed):
+        rng_sm = np.random.default_rng([0x18772, seed])
+        return tuple(
+            jnp.asarray(rng_sm.normal(size=shape) * 0.5, jnp.bfloat16)
+            for shape in ((1, 128, 4, 64), (1, 128, 2, 64), (1, 128, 2, 64))
+        )
+
+    def ours_deferred(q_in, k_in, v_in):
+        with generation.assumed("sm100", interpreted=True):
+            return attention_mosaic.forward(
+                q_in, k_in, v_in, spans_ref, hooks=deferred_out_hooks, natural=False, accurate=False,
+                interpret=True)
+
+    def ref_deferred(q_in, k_in, v_in):
+        return template.reference(q_in, k_in, v_in, spans_ref, deferred_out_hooks)
+
+    assert_as_exact(jax.jit(ours_deferred), jax.jit(ref_deferred), draw_sm,
+                    "sm100 deferred tanh output hook forward", seeds=8)
+
 
 @INTERPRETS
 @pytest.mark.parametrize("kept", list(template.Kept))
