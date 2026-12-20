@@ -1107,10 +1107,12 @@ def _assert_stored_rows_provenance(tmp_path, monkeypatch, ba, p_native, p_padded
     pure-native rows."""
     import types
 
-    from dew import _cache
+    from dew import _builds, _cache
     from dew.nn.kernels import pick_store
+    from dew.nn.kernels.templates import assemblers
 
     op_code = tuning_run._calibration_code(ba.op)
+    assert op_code is not None
     fake_run = [[types.SimpleNamespace(name="k", milliseconds=p_native.seconds * 1.2e3)]]
     with generation.assumed("sm100"):
         configs = list(ba.autotuning_configs)[:4]
@@ -1141,7 +1143,29 @@ def _assert_stored_rows_provenance(tmp_path, monkeypatch, ba, p_native, p_padded
             [read_timings] = next(iter(stored.values())).values()
             assert len(read_timings) == 4
             rows = tuning_run._stored_rows("NVIDIA B200")
-    assert len(rows) == 1 and len(rows[0]) == 5 and rows[0][0] == "b200"
+            assert len(rows) == 1 and len(rows[0]) == 5 and rows[0][0] == "b200"
+
+            # Switching compiler installation or GPU assembler build keeps picks readable while excluding
+            # prior binary timings from calibration (`18864`).
+            mp.setattr(_builds, "installation", lambda: "alt-jaxlib-cuda-build")
+            assert tuning_run._calibration_code(ba.op) != op_code
+            assert len(pick_store._stored_picks("NVIDIA B200")) == 1
+            assert tuning_run._stored_rows("NVIDIA B200") == []
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_cache, "keeps_picks", lambda: True)
+            mp.setattr(_cache, "kernel_picks_path", lambda _kind: str(picks_path))
+            mp.setattr(jax, "default_backend", lambda: "gpu")
+            mp.setattr(assemblers, "named", lambda _kinds: [("ptxas", "build-v1")])
+            gpu_code_v1 = tuning_run._calibration_code(ba.op)
+            assert gpu_code_v1 is not None and gpu_code_v1 != op_code
+            mp.setattr(assemblers, "named", lambda _kinds: [("ptxas", "build-v2")])
+            gpu_code_v2 = tuning_run._calibration_code(ba.op)
+            assert gpu_code_v2 is not None and gpu_code_v2 != gpu_code_v1
+            assert tuning_run._stored_rows("NVIDIA B200") == []
+            mp.setattr(assemblers, "named", lambda _kinds: None)
+            assert tuning_run._calibration_code(ba.op) is None
+            assert tuning_run._stored_rows("NVIDIA B200") == []
 
 
 def _assert_local_takeover_and_support(cal, shipped, p_native, p_large) -> None:
