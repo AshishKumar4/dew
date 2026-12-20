@@ -471,25 +471,22 @@ def _check_pretrace_fit_and_rollback(cpu_mesh, batch) -> None:
     assert stale_trainer._compiler.rung_now() == before_rung
     assert stale_trainer._compiler._base_rung is None and stale_trainer._compiler._resumed_rung is None
 
-    # Resource rejection (unplaced memory refusal on an admitted artifact) retires `ahead` and leaves
-    # `_unplaced` empty so live planning does not retry the rejected binary or keep its links.
+    # Resource rejection (unplaced memory refusal on an admitted artifact) retires `ahead` and falls back
+    # cleanly to live planning in public `Trainer.fit` without retrying the rejected binary.
     refused_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
-    refused_trainer._shape = fit_base._shape
-    refused_start = refused_trainer._started()
+    real_fits = Planned.fits
     refused_fits = 0
 
-    def refuse_fit(self, *args, **kwargs):
+    def refuse_once(self, *args, **kwargs):
         nonlocal refused_fits
         refused_fits += 1
-        return Room(fit=False, headroom=-1)
+        return Room(fit=False, headroom=-1) if refused_fits == 1 else real_fits(self, *args, **kwargs)
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(Executable, "loaded", lambda self, devices: fit_exe)
-        mp.setattr(Planned, "fits", refuse_fit)
-        assert refused_trainer._compiler.pretrace_admit(
-            refused_trainer._stepping(), refused_start.abstract, batch, refused_start.placed_variables,
-            unplaced=refused_start.unplaced(cpu_mesh)) is None
-    assert refused_fits == 1, refused_fits
+        mp.setattr(Planned, "fits", refuse_once)
+        refused_done = refused_trainer.fit(batch, steps=1, log_every=1)
+    assert int(refused_done.step) == 1 and refused_fits >= 1, refused_fits
     assert refused_trainer._compiler.ahead is None and refused_trainer._compiler.unplaced is None
     _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe)
     _check_pretrace_examples_and_tpu(cpu_mesh, batch, fit_ahead)
@@ -746,6 +743,8 @@ def _check_pretrace_resource_refusal_and_restore(
     assert comm_trainer._compiler.ahead is None and comm_trainer._compiled is not None
     assert comm_trainer._compiled.links["tensor"].bytes_per_second == live_link.bytes_per_second
 
+    from types import SimpleNamespace
+
     mib = 1 << 20
     step_mem = CompiledMemory(argument=70 * mib, output=10 * mib, alias=10 * mib, temp=40 * mib,
                               generated_code=0)
@@ -767,19 +766,18 @@ def _check_pretrace_resource_refusal_and_restore(
 
         res_trainer = fine_tune(cpu_mesh, dtype="float32", ahead=fit_ahead)
         res_trainer._shape = fit_shape
-        res_state, _, _ = res_trainer.place()
+        res_start = dataclasses.replace(res_trainer._started(),
+                                        restoring=SimpleNamespace(result=land_restore))
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(Executable, "loaded", lambda self, devices: fit_exe)
             mp.setattr(memory_mod, "device_memory", lambda _dev, _res=0: dict(mem_state))
             mp.setattr(memory_mod, "compiled_memory", lambda _exe: step_mem)
-            got = res_trainer._compiler.pretrace_admit(
-                res_trainer._stepping(), res_state, batch, res_state.variables,
-                unplaced=land_restore)
+            res_trainer._admit_fit(res_start.abstract, batch, res_start)
         assert restore_calls == 1, restore_calls
         if expect_admit:
-            assert got is not None and res_trainer._compiler.ahead is fit_ahead
+            assert res_trainer._compiler.unplaced is not None and res_trainer._compiler.ahead is fit_ahead
         else:
-            assert got is None and res_trainer._compiler.ahead is None
+            assert res_trainer._compiler.unplaced is None and res_trainer._compiler.ahead is None
 
 
 def _check_pretrace_public_fit_zero_traces(cpu_mesh, batch, fit_ahead, fit_exe) -> None:
