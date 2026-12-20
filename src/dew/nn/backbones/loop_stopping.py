@@ -491,7 +491,9 @@ def document_any(values: jax.Array, heads: jax.Array | None) -> jax.Array:
     length = values.shape[1]
 
     def row(values, heads):
-        return jnp.zeros(length, bool).at[jnp.where(values, heads, length)].set(True, mode="drop")[heads]
+        held = jnp.zeros(length, bool).at[jnp.where(values, heads, length)].set(
+            True, mode="drop", wrap_negative_indices=False)
+        return _in_bounds(held, heads)
 
     with typed_mesh(values):
         return jax.vmap(row)(whole_along(values, 1), heads)
@@ -504,9 +506,12 @@ def document_mean(values: jax.Array, real: jax.Array, heads: jax.Array) -> jax.A
     among them. A row at a time, as `document_any` reads them."""
     def row(values, real, heads):
         held = jnp.where(real[:, None], values, 0)
-        sums = jnp.zeros_like(held).at[..., heads, :].add(held)
-        counts = jnp.zeros(real.shape, values.dtype).at[heads].add(real.astype(values.dtype))
-        return sums[..., heads, :] / jnp.maximum(counts[heads], 1)[:, None]
+        sums = jnp.zeros_like(held).at[..., heads, :].add(
+            held, mode="promise_in_bounds", wrap_negative_indices=False)
+        counts = jnp.zeros(real.shape, values.dtype).at[heads].add(
+            real.astype(values.dtype), mode="promise_in_bounds", wrap_negative_indices=False)
+        return (_in_bounds(sums, (..., heads, slice(None)))
+                / jnp.maximum(_in_bounds(counts, heads), 1)[:, None])
 
     rows = values.ndim - 3
     with typed_mesh(values):
@@ -619,7 +624,7 @@ class Repack(NamedTuple):
     @property
     def width(self) -> jax.Array:
         """The rows the compacted pass runs, every group's (`Stopping.count`)."""
-        return self.source.shape[0] * jnp.asarray(self.sizes)[self.bucket]
+        return self.source.shape[0] * _in_bounds(jnp.asarray(self.sizes), self.bucket)
 
     def gathered(self, values, size: int) -> jax.Array:
         """`values` `[B, S, ...]` as a compacted pass's `size` rows a group hold them, `[groups * size, S,
@@ -679,15 +684,18 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, axes: tuple[
         # and past its last real slot, where its runs end (`_runs_begun`).
         following = jax.lax.cummin(jnp.where(begins, slots, length), axis=1, reverse=True)
         ends = jnp.concatenate([following[:, 1:], jnp.full((rows, 1), length, jnp.int32)], axis=1)
-        lasts = jnp.zeros((rows, length), jnp.int32).at[owner, heads].max(jnp.where(real, slots + 1, 0))
+        lasts = jnp.zeros((rows, length), jnp.int32).at[owner, heads].max(
+            jnp.where(real, slots + 1, 0), mode="promise_in_bounds", wrap_negative_indices=False)
         starting = begins & looping
         # The documents to place, each by its first slot, then its row.
         order = jnp.sort(jnp.where(starting, slots * rows + owner, length * rows).ravel())
 
         def place(index, carry):
             row_end, real_end, runs, target = carry
-            first, row = order[index] // rows, order[index] % rows
-            last = jnp.maximum(lasts[row, first], first + 1)
+            chosen = _in_bounds(order, index)
+            divisor = jnp.int32(rows)
+            first, row = jax.lax.div(chosen, divisor), jax.lax.rem(chosen, divisor)
+            last = jnp.maximum(_in_bounds(lasts, (row, first)), first + 1)
             # A row fits a document past its end; under a budget, where its runs, the document's and a run of
             # no document's slots before it and after it, stay within it. A document's own row always fits
             # it where no budget binds: its rows are a packing of its group's documents.
@@ -696,18 +704,26 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, axes: tuple[
             if budget is not None:
                 fits = fits & (runs + 1 + gap + (last < length) <= budget)
             at = jnp.argmax(fits)
-            fit = fits[at]
-            return (row_end.at[at].set(jnp.where(fit, ends[row, first], row_end[at])),
-                    real_end.at[at].set(jnp.where(fit, last, real_end[at])),
-                    runs.at[at].add(jnp.where(fit, 1 + gap[at], 0)),
-                    target.at[row, first].set(jnp.where(fit, at, -1)))
+            fit = _in_bounds(fits, at)
+            return (row_end.at[at].set(
+                        jnp.where(fit, _in_bounds(ends, (row, first)), _in_bounds(row_end, at)),
+                        mode="promise_in_bounds", wrap_negative_indices=False),
+                    real_end.at[at].set(
+                        jnp.where(fit, last, _in_bounds(real_end, at)),
+                        mode="promise_in_bounds", wrap_negative_indices=False),
+                    runs.at[at].add(
+                        jnp.where(fit, 1 + _in_bounds(gap, at), 0),
+                        mode="promise_in_bounds", wrap_negative_indices=False),
+                    target.at[row, first].set(
+                        jnp.where(fit, at, -1),
+                        mode="promise_in_bounds", wrap_negative_indices=False))
 
         held = (jnp.zeros(rows, jnp.int32), jnp.zeros(rows, jnp.int32), jnp.zeros(rows, jnp.int32),
                 jnp.full((rows, length), -1, jnp.int32))
         row_end, _, _, target = jax.lax.fori_loop(0, jnp.sum(starting), place, held)
-        placed = jnp.where(looping, target[owner, heads], -1)
+        placed = jnp.where(looping, _in_bounds(target, (owner, heads)), -1)
         source = jnp.full((rows, length), -1, jnp.int32).at[jnp.where(placed >= 0, placed, rows), slots].set(
-            owner, mode="drop")
+            owner, mode="drop", wrap_negative_indices=False)
         # A document no row took leaves every row to run as it is.
         missed = jnp.any(looping & (placed < 0))
         return source, placed, jnp.where(missed, rows, jnp.sum(row_end > 0))
@@ -801,7 +817,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     def scattered(full, part, size: int, axis: int = 0) -> jax.Array:
         if plan.heads is None:
             def back_rows(held, ran, placed):
-                took = _in_bounds(ran, jnp.clip(placed, 0, size - 1))
+                took = _in_bounds(ran, jnp.maximum(placed, 0))
                 return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 1)), took, held)
 
             with typed_mesh(plan.placed):
@@ -809,7 +825,7 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
                                                      plan.placed[:, :, 0]), axis)
 
         def back(held, ran, placed):
-            took = _in_bounds(ran, (jnp.clip(placed, 0, size - 1), slots))
+            took = _in_bounds(ran, (jnp.maximum(placed, 0), slots))
             return jnp.where((placed >= 0).reshape(*placed.shape, *(1,) * (held.ndim - 2)), took, held)
 
         # A compacted row's slot read from its rows whole along their slots, as `Repack.gathered` reads them.
@@ -862,8 +878,8 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
     for size in plan.sizes:
         offsets.append(len(branches))
         branches += [bucket(size, None)] if size == rows else [bucket(size, held) for held in capacities]
-    kept = jnp.asarray([size == rows for size in plan.sizes])[plan.bucket]
-    index = jnp.asarray(offsets)[plan.bucket] + jnp.where(kept, 0, plan.fitted)
+    kept = _in_bounds(jnp.asarray([size == rows for size in plan.sizes]), plan.bucket)
+    index = _in_bounds(jnp.asarray(offsets), plan.bucket) + jnp.where(kept, 0, plan.fitted)
     return sown_switch(index, tuple(branches), module, carry)
 
 
@@ -951,12 +967,14 @@ def _ranked_keys(keys: jax.Array) -> jax.Array:
     """Each slot's key's rank among the distinct keys of its row `[R, S]` (non-negative, -1 none), from 0 in
     their order, wherever along the row each key's slots lie; -1 where none."""
     order = jnp.argsort(keys, axis=1)
-    ordered = jnp.take_along_axis(keys, order, axis=1)
-    ranks = jnp.cumsum(_run_starts(ordered) & (ordered >= 0), axis=1, dtype=jnp.int32) - 1
     # A row at a time, its rows placed as they lie (row 17640).
     with typed_mesh(keys):
+        ordered = jax.vmap(_in_bounds)(keys, order)
+    ranks = jnp.cumsum(_run_starts(ordered) & (ordered >= 0), axis=1, dtype=jnp.int32) - 1
+    with typed_mesh(keys):
         numbered = jax.vmap(
-            lambda order, ranks: jnp.zeros_like(ranks).at[order].set(ranks, unique_indices=True)
+            lambda order, ranks: jnp.zeros_like(ranks).at[order].set(
+                ranks, unique_indices=True, mode="promise_in_bounds", wrap_negative_indices=False)
         )(order, ranks)
     return jnp.where(keys >= 0, numbered, -1)
 
