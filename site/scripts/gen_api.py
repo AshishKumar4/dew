@@ -911,8 +911,8 @@ def _public_methods(entry: Entry) -> list[str]:
 
 
 def _summary_rows(path: str, page: Page, home: dict[str, str], linker: Linker) -> list[str]:
-    """Summary-table rows for `page`, emitting forwarding anchors for re-exported symbols so existing
-    deep links on re-exporting pages keep landing on their symbols."""
+    """Summary-table rows for `page`, emitting forwarding anchors for re-exported symbols and linking
+    each forwarded method anchor to its canonical method URL so existing deep links keep working."""
     anchor = Slugger()
     for entry in page.entries:
         if home[entry.canonical] == path:
@@ -924,10 +924,18 @@ def _summary_rows(path: str, page: Page, home: dict[str, str], linker: Linker) -
         url = linker.by_path.get(entry.canonical, "")
         local = home[entry.canonical] == path
         anchors = ""
+        method_note = ""
         if not local:
-            ids = [anchor(entry.name), *(anchor(f"{entry.name}.{m}") for m in _public_methods(entry))]
-            anchors = "".join(f'<span id="{ident}"></span>' for ident in ids)
-        note = "" if local else f" Documented in [`{home[entry.canonical]}`](/{page_slug(home[entry.canonical])}/)."
+            anchors = f'<span id="{anchor(entry.name)}"></span>'
+            forwarded_methods = []
+            for method_name in _public_methods(entry):
+                method_id = anchor(f"{entry.name}.{method_name}")
+                method_url = linker.by_path.get(f"{entry.canonical}.{method_name}", url)
+                forwarded_methods.append(f'<span id="{method_id}"></span>[`{method_name}`]({method_url})')
+            if forwarded_methods:
+                method_note = f" Methods: {', '.join(forwarded_methods)}."
+        note = ("" if local else
+                f" Documented in [`{home[entry.canonical]}`](/{page_slug(home[entry.canonical])}/).{method_note}")
         rows.append(
             f"| {anchors}[`{entry.name}`]({url}) | "
             f"{escape(first_sentence(entry.obj)).replace('|', '&#124;')}{note} |"

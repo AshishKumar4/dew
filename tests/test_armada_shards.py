@@ -329,6 +329,62 @@ def test_a_sites_map_tasks_are_cut_and_weighed_by_what_its_tasks_measured(ci, tm
     assert [weighed[name] for name in names] == [100.0, 200.0, 200.0]
 
 
+def _assert_cold_setup_and_census_cuts(ci, tmp_path) -> None:
+    """Warm, cold, mixed, and census-borrowed prior cuts all derive the same per-group setup on each
+    row's own warm/cold basis before adding cold test weights."""
+    written(tmp_path, {
+        "test_setup_cold.py": "".join(f"def test_{index}():\n    pass\n" for index in range(8)),
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
+        {f"tests/test_setup_cold.py::test_{index}": [15.0, 80.0, 0] for index in range(8)}))
+    setup_warm = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {"rows": {"3.12:tests/test_setup_cold.py#1/2": 710.0,
+                                          "3.12:tests/test_setup_cold.py#2/2": 710.0}})
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(setup_warm) == 3 and max(weight for _, weight in setup_warm) <= ci.session.WALL_CAP
+    setup_cold = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {
+            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
+            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
+        })
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert setup_cold == setup_warm
+    setup_mixed = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {
+            "rows": {"3.12:tests/test_setup_cold.py#1/2": 710.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
+            "cold_rows": ["3.12:tests/test_setup_cold.py#2/2"],
+        })
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert setup_mixed == setup_warm
+    interpreter(tmp_path, "3.14")
+    census_314 = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {
+            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
+            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
+        }, census=True)
+        if e["python"] == "3.14" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert census_314 == setup_warm
+    # A warm whole-file `files` timing stays on the warm basis even when `cold_rows` holds a cold whole row,
+    # while a `cold_files` tag keeps the whole-file timing on the cold basis across census borrowing too.
+    whole_cold = [
+        (e["split"], e["weight"])
+        for e in ci.plan(675.0, {
+            "files": {"3.12:tests/test_setup_cold.py": 1290.0},
+            "cold_files": ["3.12:tests/test_setup_cold.py"],
+        }, census=True)
+        if e["python"] == "3.14" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(whole_cold) == 2 and all(weight == 645.0 for _, weight in whole_cold)
+
+
 def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(ci, tmp_path):
     """A file of twelve 10 s tests at a 100 s target: a cut more than twice as fine as its seconds need is cut
     afresh into the fewest groups (`cuts.split`; 3,401 groups ran a median 26 to 70 s against 240 s), one
@@ -411,32 +467,7 @@ def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(
         if e["python"] == "3.12" and e["tests"] == "tests/test_wide_cold.py"
     ]
     assert wide_cut == [(f"{group}/3", 640.0) for group in range(1, 4)]
-
-    # Replacement cuts through ci.plan must preserve warm-measured setup when adding cold test weights:
-    # 8 tests at 15 s warm / 80 s cold with two prior warm 710 s groups (650 s setup each) must recut to
-    # 3 groups (<= 890 s <= 900 s WALL_CAP), and the same file already timed cold at 970 s/group (`cold_rows`)
-    # must derive the same 650 s setup without double-counting the cold test delta.
-    written(tmp_path, {
-        "test_setup_cold.py": "".join(f"def test_{index}():\n    pass\n" for index in range(8)),
-    })
-    (tmp_path / "tests/test_durations.json").write_text(json.dumps(
-        {f"tests/test_setup_cold.py::test_{index}": [15.0, 80.0, 0] for index in range(8)}))
-    setup_warm = [
-        (e["split"], e["weight"])
-        for e in ci.plan(675.0, {"rows": {"3.12:tests/test_setup_cold.py#1/2": 710.0,
-                                          "3.12:tests/test_setup_cold.py#2/2": 710.0}})
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert len(setup_warm) == 3 and max(weight for _, weight in setup_warm) <= ci.session.WALL_CAP
-    setup_cold = [
-        (e["split"], e["weight"])
-        for e in ci.plan(675.0, {
-            "rows": {"3.12:tests/test_setup_cold.py#1/2": 970.0, "3.12:tests/test_setup_cold.py#2/2": 970.0},
-            "cold_rows": ["3.12:tests/test_setup_cold.py#1/2", "3.12:tests/test_setup_cold.py#2/2"],
-        })
-        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
-    ]
-    assert setup_cold == setup_warm
+    _assert_cold_setup_and_census_cuts(ci, tmp_path)
 
 
 def test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates(ci):

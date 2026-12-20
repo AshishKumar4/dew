@@ -862,20 +862,33 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     return ci.keyed([ci.session.sized(entry, heavy) for entry in planned])
 
 
-def _measured_basis(timings: dict, python: str, name: str, cut: int,
-                    warm_totals: Mapping[str, float] | None) -> float | None:
+def _measured_basis(timings: dict, python: str, name: str, cut: int, recorded) -> float | None:
     """The recorded test-work sum on the same warm/cold basis as `name`'s prior measured `cut` rows:
-    None when `timings` marks those rows as already measured cold (or the file has no cold/warm gap),
-    else the file's recorded warm test sum."""
-    if not warm_totals or name not in warm_totals:
+    None when every prior row of the cut is marked cold in `timings['cold_rows']` (or `'cold_files'`
+    for a whole-file `timings['files']` measure), else the sum over each group's cold or warm unit
+    weights matching its own tag."""
+    if name not in recorded.warm_units:
         return None
-    cold_rows = timings.get("cold_rows")
-    if cold_rows:
-        prior = ({ci.row(python, name, f"{group}/{cut}") for group in range(1, cut + 1)}
-                 if cut > 1 else {ci.row(python, name, "")})
-        if prior.issubset(cold_rows):
-            return None
-    return warm_totals[name]
+    cold_rows = set(timings.get("cold_rows", ()))
+    warm = recorded.warm_units[name]
+    if cut <= 1:
+        key = ci.row(python, name, "")
+        cold_whole = set(timings.get("cold_files", ())) if key in timings.get("files", {}) else cold_rows
+        return None if key in cold_whole else sum(warm)
+    cold = recorded.units[name]
+    groups = [run for run in ci.session.groups(cold, cut) if run]
+    if len(groups) != cut:
+        prior = {ci.row(python, name, f"{group}/{cut}") for group in range(1, cut + 1)}
+        return None if prior.issubset(cold_rows) else sum(warm)
+    all_cold = True
+    basis = 0.0
+    for index, run in enumerate(groups, start=1):
+        if ci.row(python, name, f"{index}/{cut}") in cold_rows:
+            basis += sum(cold[run.start:run.stop])
+        else:
+            all_cold = False
+            basis += sum(warm[run.start:run.stop])
+    return None if all_cold else basis
 
 
 def file_weights(files: list[str], timings: dict, python: str, recorded
@@ -900,7 +913,7 @@ def file_weights(files: list[str], timings: dict, python: str, recorded
                 if timed.get(name) is not None:
                     measured = ci.measured_cut(timings, python, name)
                     cut = measured[1] if measured is not None else 1
-                    basis = _measured_basis(timings, python, name, cut, recorded.warm_totals)
+                    basis = _measured_basis(timings, python, name, cut, recorded)
                     extra = max(seconds - basis, 0.0) if basis is not None else 0.0
                     floored[name] = max(seconds, recorded.cold_floors[name] + extra)
                 else:
@@ -924,7 +937,7 @@ def file_groups(timed: Mapping[str, float | None], held: float, recorded,
     for name, seconds in timed.items():
         if seconds is not None and seconds > held:
             measured = ci.measured_cut(timings, python, name)
-            basis = (_measured_basis(timings, python, name, measured[1], recorded.warm_totals)
+            basis = (_measured_basis(timings, python, name, measured[1], recorded)
                      if measured is not None and measured[1] > 1 else None)
             if measured is None and (guess := guessed.get(name)) is not None and guess.cut is not None:
                 measured = (guess.seconds, guess.cut)

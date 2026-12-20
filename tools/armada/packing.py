@@ -19,22 +19,22 @@ loader state as it loads it (`ci._sibling`)."""
 
 
 class RecordedPlan(NamedTuple):
-    """Standing non-site tests' recorded unit weights, cold-time floors, and warm-basis totals by file."""
+    """Standing non-site tests' recorded unit weights, cold-time floors, and warm-basis unit weights by file."""
 
     units: dict[str, list[float]]
     cold_floors: dict[str, float]
-    warm_totals: dict[str, float]
+    warm_units: dict[str, list[float]]
 
 
 def recorded_plan() -> RecordedPlan:
     """Each file's standing non-site tests' recorded unit weights (`own_tests`, `session.units`) and, for
     each file with at least one standing cold entry, its cold-time floor (sum of `max(warm, cold)` unit
-    weights) and its warm-basis test total (sum of recorded warm unit weights) so setup inferred from prior
-    warm fleet cuts is measured on the warm basis before adding cold test weights."""
+    weights) and its warm-basis per-unit weights so setup inferred from prior warm or mixed fleet cuts is
+    measured on each prior row's actual warm/cold basis before adding cold test weights."""
     parted, warmed, cold = ci.run_keys.parted_record_with_cold()
     recorded: dict[str, list[float]] = {}
     cold_floors: dict[str, float] = {}
-    warm_totals: dict[str, float] = {}
+    warm_units: dict[str, list[float]] = {}
     for name, tests in parted.items():
         if not (own := ci.run_keys.own_tests(name, tests)):
             continue
@@ -44,8 +44,8 @@ def recorded_plan() -> RecordedPlan:
         if any(node in cold for node in own):
             cold_floors[name] = sum(units)
             warm_map = warmed[name]
-            warm_totals[name] = sum(ci.session.unit_seconds(nodes, [warm_map[node] for node in nodes]))
-    return RecordedPlan(recorded, cold_floors, warm_totals)
+            warm_units[name] = ci.session.unit_seconds(nodes, [warm_map[node] for node in nodes])
+    return RecordedPlan(recorded, cold_floors, warm_units)
 
 
 def recorded_tests() -> dict[str, list[float]]:
@@ -180,19 +180,35 @@ def at_commit(commit: str, name: str) -> bytes | None:
 
 def borrowed(timings: dict, python: str) -> dict:
     """`timings` with each file's and row's time `python` has none of taken from another Python's
-    (the most of theirs): 3.14 runs every file only on the census, and a file weighed by its
-    tests' least recorded times instead is dispatched late by armada's longest-first order (train
-    143: 3.14 tasks of 500-800 s started 550-760 s into the run)."""
-    def filled(times: dict) -> dict:
-        others: dict[str, float] = {}
+    (the most of theirs), carrying `cold_rows`/`cold_files` provenance separately from the winning donor
+    key: secondary Pythons run every file only on the census, and a file weighed by its tests' least
+    recorded times instead is dispatched late by armada's longest-first order."""
+    def filled(times: dict, cold_key: str) -> tuple[dict, list[str]]:
+        cold_source = set(timings.get(cold_key, ()))
+        borrowed_cold = set(cold_source)
+        others: dict[str, tuple[float, str]] = {}
         # A map task's seconds are its own Python's, under its task's name (`site_task`).
         for name, seconds in times.items():
             if ":" not in name:
                 continue
             other, rest = name.split(":", 1)
-            if other != python and f"{python}:{rest}" not in times:
-                others[f"{python}:{rest}"] = max(seconds, others.get(f"{python}:{rest}", 0.0))
-        return {**times, **others}
-    return {**timings, **{key: filled(timings.get(key, {})) for key in ("files", "rows")}}
+            target = f"{python}:{rest}"
+            if other != python and target not in times:
+                prev = others.get(target)
+                if prev is None or seconds > prev[0]:
+                    others[target] = (seconds, name)
+        for target, (_, donor) in others.items():
+            if donor in cold_source:
+                borrowed_cold.add(target)
+        return {**times, **{target: seconds for target, (seconds, _) in others.items()}}, sorted(borrowed_cold)
+
+    files, cold_files = filled(timings.get("files", {}), "cold_files")
+    rows, cold_rows = filled(timings.get("rows", {}), "cold_rows")
+    updated = {**timings, "files": files, "rows": rows}
+    if cold_files:
+        updated["cold_files"] = cold_files
+    if cold_rows:
+        updated["cold_rows"] = cold_rows
+    return updated
 
 
