@@ -44,14 +44,16 @@ def assert_strata(step: list[int], length, shards: int = 1) -> None:
 
 def assert_dealt(given: list[list[int]], length, steps: int, shards: int = 1) -> None:
     """`given`, the rows (by index) of each step a share's balanced read gave over `shards` row shards, its
-    windows of `steps` steps whole, of rows whose work grows with `length(index)`: each step takes one row of
-    each `steps` of like rank in its window, its places strata of like work (`assert_strata`)."""
+    windows of `steps` steps whole, of rows whose work grows with `length(index)`: each step takes one
+    contiguous `batch`-sized block of like-ranked rows in its window, and its places across shards hold
+    contiguous strata of like work (`assert_strata`, row 18905)."""
     for start in range(0, len(given), steps):
         window = given[start:start + steps]
+        batch = len(window[0])
         whole = sorted((index for step in window for index in step), key=lambda index: (length(index), index))
-        blocks = [set(whole[at:at + steps]) for at in range(0, len(whole), steps)]
+        blocks = {frozenset(whole[at:at + batch]) for at in range(0, len(whole), batch)}
+        assert {frozenset(step) for step in window} == blocks, (window, blocks)
         for step in window:
-            assert all(len(block & set(step)) == 1 for block in blocks), (window, blocks)
             assert_strata(step, length, shards)
 
 
@@ -243,6 +245,33 @@ def test_a_balanced_batch_holds_like_work_in_each_microbatch_on_every_device_at_
     assert_dealt(given, lambda index: lengths[index], steps=2, shards=shards)
     assert_microbatched(given, lengths, mesh)
 
+    # Row 18905: contiguous-stratum dealing bounds max-vs-mean attention work across 8 ranks (`batch==shards`,
+    # 1 row per rank), while keeping identical per-step row sets across `(shares, shards)` layouts.
+    from dew.data.balance import balanced_order
+
+    skewed = [(1 + (index % 16)) ** 2 for index in range(64)]
+    bal8 = WorkBalance(steps=8, seed=7)
+    order_8 = balanced_order(skewed, 8, bal8, 0, shares=1, shards=8)
+    order_1 = balanced_order(skewed, 8, bal8, 0, shares=1, shards=1)
+    order_2x4 = balanced_order(skewed, 8, bal8, 0, shares=2, shards=4)
+    ratios, max_works, mean_works = [], [], []
+    for step_idx in range(8):
+        s8 = order_8[step_idx * 8:(step_idx + 1) * 8]
+        s1 = order_1[step_idx * 8:(step_idx + 1) * 8]
+        s24 = order_2x4[step_idx * 8:(step_idx + 1) * 8]
+        assert set(s8) == set(s1) == set(s24), (step_idx, s8, s1, s24)
+        step_works = [skewed[place] for place in s8]
+        step_max = max(step_works)
+        step_mean = sum(step_works) / len(step_works)
+        max_works.append(step_max)
+        mean_works.append(step_mean)
+        ratios.append(step_max / step_mean)
+    # Contiguous strata eliminate cross-rank stragglers across the window (`~1.09x` weighted vs `2.65x`
+    # interleaved); the lightest bucket `[1,1,1,1,4,4,4,4]` has unavoidable discrete ratio `4 / 2.5 = 1.6`.
+    ordered = sorted(ratios)
+    assert sum(max_works) / sum(mean_works) <= 1.15, (max_works, mean_works)
+    assert ordered[-2] <= 1.30 and ordered[-1] <= 1.65, ratios
+
 
 @pytest.mark.mesh(devices=2)
 def test_a_ramped_balanced_batch_holds_like_work_in_each_microbatch_of_every_step_on_every_device():
@@ -381,6 +410,22 @@ def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_ru
     with contextlib.closing(data.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused:
         resumed.set_state(earlier)
     assert "rules.balance" in refused.value.differs, refused.value.differs
+
+    # Legacy `"row-shard-strata"` checkpoints are refused explicitly under `"rules.balance"` too (row 18905).
+    def legacy_rule(value):
+        if isinstance(value, dict):
+            rules = value.get("rules")
+            if isinstance(rules, dict) and rules.get("balance") == WorkBalance.DEALING:
+                value = {**value, "rules": {**rules, "balance": "row-shard-strata"}}
+            return {name: legacy_rule(held) for name, held in value.items()}
+        if isinstance(value, list):
+            return [legacy_rule(held) for held in value]
+        return value
+
+    legacy_bytes = json.dumps(legacy_rule(state)).encode()
+    with contextlib.closing(data.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused2:
+        resumed.set_state(legacy_bytes)
+    assert "rules.balance" in refused2.value.differs, refused2.value.differs
 
 
 LEGACY_SPLIT = json.loads((Path(__file__).parent / "fixtures" / "work_balance_legacy_split.json").read_text())

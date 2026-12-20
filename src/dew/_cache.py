@@ -698,6 +698,10 @@ RETAINED = _context((), priced=False)
 """The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on as
 `RECOMPUTED` is."""
 
+OFFLOADED = _context((), priced=False)
+"""The names a block's remat rung offloads to pinned host memory (`dew.nn.residuals.recomputing`), keyed on
+as `RECOMPUTED` and `RETAINED` are."""
+
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
 (`dew.nn.kernels.tuning.seen`): JAX keys its trace caches on its identity, so a
