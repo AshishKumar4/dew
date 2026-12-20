@@ -101,7 +101,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
     Residualized,
     RowsCotangent,
     StatedPrologue,
-    column_local,
     given_hook,
     held_outputs,
     kept_outputs,
@@ -111,7 +110,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
-from dew.nn.precision import at_least_fp32, stated_algorithm, twice_scaled
+from dew.nn.precision import at_least_fp32, stated_algorithm
 from dew.nn.programs import narrow_reads, read_by
 from dew.nn.sharding import varying_like
 
@@ -1531,6 +1530,10 @@ class Taken[P](NamedTuple):
     prepared: P
     route: generation.Route
 
+    @property
+    def tiled(self) -> bool:
+        return self.route.kernel == "mosaic"
+
 
 def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array | jax.ShapeDtypeStruct, *,
                 out_dtype, whole: bool, epilogue: Hook | None = None, out_dtypes: tuple = (),
@@ -1556,7 +1559,7 @@ def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, o
                                 interpret_on_cpu: bool = False) -> Callable | None:
     """Bind an unhooked gradient on abstract operands. Only the two quantized operands remain to
     be supplied, so the launch keeps the exact output, placement and hook the selector weighed."""
-    route, run = _gradient_case(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense)
+    route, run = gradient_plan(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense)
     return run if route.kernel == 'mosaic' else None
 
 
@@ -1568,8 +1571,8 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
     call has one group containing every row. Where no block-scaled tile runs, `gemm_t` contracts
     the operands in `decoded`."""
     whole = launched_whole(lhs.codes, lhs.scales, rhs.codes, rhs.scales, group_blocks)
-    _, run = _gradient_case(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense,
-                            epilogue, decoded)
+    _, run = gradient_plan(lhs, rhs, group_blocks, op, interpret_on_cpu, whole, out_dtype, dense,
+                           epilogue, decoded)
     return run(lhs, rhs)
 
 
@@ -1599,8 +1602,8 @@ def _run_gradient(lhs, rhs, group_blocks, launch, case, route, interpret_on_cpu,
     return _scaled_run(generation.published(route), case, mosaic, kept, interpret_on_cpu, *operands)
 
 
-def _gradient_case(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_dtype, dense: bool,
-                   epilogue: Hook = NO_HOOK, decoded=jnp.bfloat16) -> tuple:
+def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_dtype, dense: bool,
+                  epilogue: Hook = NO_HOOK, decoded=jnp.bfloat16) -> tuple:
     """Select and bind a gradient from the same code and scale layouts, hook and side operands."""
     from dew.nn.kernels import grouped_quantized
 
@@ -1770,7 +1773,8 @@ NVFP4_BLOCK_OP = _block_scaled_op(generation.Choice.NVFP4_BLOCK, "an NVFP4 produ
 
 
 def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax.Array, *, out_dtype,
-                        interpret_on_cpu: bool = False, gather: jax.Array | None = None) -> jax.Array:
+                        interpret_on_cpu: bool = False, gather: jax.Array | None = None,
+                        taken: Taken[_Scaled] | None = None) -> jax.Array:
     """Each group's rows of `lhs` (`[rows, depth]`) times its matrix of `matrices` (`[groups, width,
     depth]`, K-major), both NVFP4 (`NvFp4Block`): each code times its sixteen depths' scale, every product
     exact in fp32, summed in fp32, times both tensor scales, rounded once to `out_dtype`. Group `g` holds
@@ -1779,20 +1783,32 @@ def nvfp4_block_product(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax
     (`mosaic_gpu.gmm`'s `mx_scales`, `kind::mxf4nvf4`), its tensor scales applied and its output rounded in
     the launch's epilogue (`nvfp4_block_finished`), so no fp32 sums are stored and read back; else the decoded
     operands' product in XLA; `gather` as `mxfp8_product`'s."""
-    (product,) = nvfp4_block_finished(lhs, matrices, group_blocks, epilogue=Hook(SUMMED),
+    (product,) = nvfp4_block_finished(lhs, matrices, group_blocks, epilogue=SUMMED,
                                       out_dtypes=(out_dtype,), interpret_on_cpu=interpret_on_cpu,
-                                      gather=gather)
+                                      gather=gather, taken=taken)
     return product
 
 
-SUMMED = ColumnLocal(jnp.asarray, rows_local=True)
+SUMMED = Hook(ColumnLocal(jnp.asarray, rows_local=True))
+
+
+def nvfp4_plan(lhs: Laid, matrices: Laid, group_blocks, *, whole: bool, interpret: bool,
+               dtypes: tuple, epilogue: Hook = SUMMED, scalars: int = 0, forms=None, dense=False):
+    """Decide the actual consumer before either operand writes its scales."""
+    emit, tiles, axes = quantized.nvfp4_finish(epilogue, 2 + scalars)
+    vectors = (jax.ShapeDtypeStruct(lhs.codes.shape[:1], jnp.float32),) * (2 + scalars)
+    scaled = _scaled(lhs, matrices, group_blocks, interpret, epilogue=emit, side_axes=axes,
+                     sides=(*tiles, *vectors), dtypes=tuple(map(jnp.dtype, dtypes)), out_forms=forms,
+                     dense=dense, whole=whole)
+    return Taken(scaled, selection.decided(NVFP4_BLOCK_OP, scaled.case))
 
 
 def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: jax.Array, *,
                          epilogue: Hook, out_dtypes: tuple, epilogue_scalars: tuple = (),
                          out_forms: tuple | None = None, dense: bool = False, interpret_on_cpu: bool = False,
                          gather: jax.Array | None = None,
-                         apart: Callable[[], tuple] | None = None) -> tuple[jax.Array, ...]:
+                         apart: Callable[[], tuple] | None = None,
+                         taken: Taken[_Scaled] | None = None) -> tuple[jax.Array, ...]:
     """`nvfp4_block_product`'s fp32 sums times both tensor scales (`twice_scaled`) through `epilogue`, its
     several outputs in `out_dtypes`: the template's epilogue on Blackwell's block-scaled tensor cores, its
     sums scaled there before any function of them, XLA's the same function of its sums (a next product's
@@ -1807,28 +1823,14 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
     transposed form's stores need (`quantized.forms_refusal`). `gather`, `mxfp8_product`'s; `apart`,
     `_block_scaled`'s. Each NVFP4 value (a code's at most two significant bits times its E4M3 scale, 2^-10 to
     2688) is exact in bfloat16, its decoded product's dtype in XLA."""
-    from .templates.gemm.quantized import QuantizedRows
-
-    finish, tiles = hook_sides.finished(epilogue)
     rows = lhs.codes.shape[:1] if gather is None else gather.shape
     vectors = tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scalar), rows)
                     for scalar in (lhs.scale, matrices.scale, *epilogue_scalars))
-
-    def scaled(acc, *sides):
-        held, wide = sides[:len(tiles)], [jax.lax.broadcast_in_dim(vector, acc.shape, (0,))
-                                          for vector in sides[len(tiles):]]
-        return finish(twice_scaled(acc, *wide[:2]), *held, *wide[2:])
-
-    # A codec's own rows read out as it states them; any other finish scaled entrywise, column-local where
-    # it is (a tcgen05 hook's chunks, `ColumnLocal`).
-    emit = (dataclasses.replace(finish, scale_vectors_after=len(tiles)) if isinstance(finish, QuantizedRows)
-            else ColumnLocal(scaled, rows_local=isinstance(finish, ColumnLocal) and finish.rows_local)
-            if column_local(finish) else scaled)
-    side_axes = (hook_sides.LAUNCH_AXES['epilogue'],) * len(tiles) + (('rows',),) * len(vectors)
+    emit, tiles, side_axes = quantized.nvfp4_finish(epilogue, len(vectors))
     return _block_scaled(lhs, matrices, group_blocks, NVFP4_BLOCK_OP, interpret_on_cpu, gather, epilogue=emit,
                          decoded=jnp.bfloat16, sides=(*tiles, *vectors), side_axes=side_axes,
                          dtypes=tuple(jnp.dtype(dtype) for dtype in out_dtypes), out_forms=out_forms,
-                         dense=dense, apart=apart)
+                         dense=dense, apart=apart, taken=taken)
 
 
 @combined.through

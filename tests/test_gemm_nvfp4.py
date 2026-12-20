@@ -1368,6 +1368,32 @@ def test_a_b200s_nvfp4_quantize_launch_rounds_its_codes_a_pair_an_instruction():
         assert not launch.frame and not launch.spills
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("sliced", [False, True])
+def test_nvfp4_scales_follow_the_product_that_reads_them(sliced):
+    """A split bank leaves both operands' scales in rows. The whole product reads tensor-core tiles."""
+    from dew.nn import derivative_kinds, programs
+
+    devices = generation.compile_only_gpus("sm103", 2)
+    mesh = jax.sharding.Mesh(np.asarray(devices), ("tensor",), axis_types=(AxisType.Explicit,))
+
+    whole = PartitionSpec()
+
+    def spec(shape, placement=whole, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, placement))
+
+    step = functools.partial(projections.nvfp4_projection, out_dtype=jnp.bfloat16, sliced=sliced)
+    for split in (True, False):
+        columns = PartitionSpec(None, "tensor" if split else None)
+        operands = spec((1024, 512)), spec((512, 1024), columns), spec((1,), dtype=jnp.int32)
+        with jax.default_device(devices[0]), generation.assumed("sm103"), generation.routes() as routes:
+            graph = jax.make_jaxpr(step)(*operands)
+        [kernel] = [r.kernel for r in routes if r.choice == generation.Choice.NVFP4_BLOCK]
+        layouts = [kind.tiled for eq in programs.equations(graph.jaxpr)
+                   if isinstance(kind := eq.params.get("kind"), derivative_kinds.Quantized)]
+        assert (kernel, layouts) == (("xla", [False, False]) if split else ("mosaic", [True, True]))
+
+
 def _projected(x, w, scale, cotangent=None):
     project = functools.partial(projections.nvfp4_projection, group_blocks=jnp.array([1], jnp.int32),
                                 out_dtype=x.dtype, tensor_scale=scale)

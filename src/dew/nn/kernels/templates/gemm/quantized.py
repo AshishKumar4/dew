@@ -238,6 +238,27 @@ def blockwise_tile(values: jax.Array, encode: Callable) -> tuple[jax.Array, jax.
     return encode(values * inverse), scales
 
 
+def nvfp4_finish(epilogue, vectors: int):
+    """Scale the accumulator by the operands' tensor scales before applying the consumer. The
+    same hook and side axes bind the preview on abstract codes and the executed product."""
+    from dew.nn.kernels.templates.gemm import sides as hook_sides
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, column_local
+    from dew.nn.precision import twice_scaled
+
+    finish, tiles = hook_sides.finished(epilogue)
+    count = len(tiles)
+
+    def scaled(acc, *sides):
+        wide = [jax.lax.broadcast_in_dim(vector, acc.shape, (0,)) for vector in sides[count:]]
+        return finish(twice_scaled(acc, *wide[:2]), *sides[:count], *wide[2:])
+
+    emit = (dataclasses.replace(finish, scale_vectors_after=count) if isinstance(finish, QuantizedRows)
+            else ColumnLocal(scaled, rows_local=isinstance(finish, ColumnLocal) and finish.rows_local)
+            if column_local(finish) else scaled)
+    axes = (hook_sides.LAUNCH_AXES['epilogue'],) * count + (('rows',),) * vectors
+    return emit, tiles, axes
+
+
 def _blockwise_fp8_quantized(values: jax.Array) -> tuple[jax.Array, jax.Array]:
     """`values` (`[rows, cols]`, `cols % SCALE_DEPTH == 0`, fp32: the bf16 or fp32 values a recipe quantizes)
     as E4M3 codes a 1 x `SCALE_DEPTH` tile at a time and each tile's power-of-two scale (fp32, broadcast over

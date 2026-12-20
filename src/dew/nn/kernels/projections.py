@@ -31,7 +31,6 @@ from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
     MXFP8,
     NVFP4_BLOCK_OP,
-    block_scaled_gradient,
     block_scaled_gradient_takes,
     blockwise_fp8_finished,
     blockwise_fp8_kernel_gradient,
@@ -39,11 +38,13 @@ from dew.nn.kernels.gemm import (
     epilogue_capable,
     gemm,
     gemm_t,
+    gradient_plan,
     mxfp8_finished,
     mxfp8_product,
     mxfp8_takes,
     nvfp4_block_finished,
     nvfp4_block_product,
+    nvfp4_plan,
 )
 from dew.nn.kernels.templates.gemm import as_given, as_groups, launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -1258,13 +1259,12 @@ requantized operands. DeepSeek-V3's blockwise FP8, its operands E4M3 by 1 x 128 
 each product's contraction; NVFP4, E2M1 under an E4M3 scale every 16 of it and a tensor scale."""
 
 
-def _nvfp4_operands(order):
-    """Write the two operands' scales in tensor-core tile order on block-scaled targets."""
-    from dew.nn.kernels.mx_quantize import takes_launch
-
-    tiled = (takes_launch(generation.device_generation())
-             and generation.kernel_named(generation.Choice.NVFP4_BLOCK) != "xla")
-    return tuple(functools.partial(NvFp4Block.quantized, slices=slices, tiled=tiled) for slices in order)
+def _nvfp4_plan(x, matrix, groups, out_dtype, interpret, order=_UNSLICED, *, transpose=(False, True)):
+    """Select on the actual placement and expanded contraction before laying out the scales."""
+    lhs, rhs = (Laid.of(v, jnp.float4_e2m1fn, transpose=t, slices=s)
+                for v, t, s in zip((x, matrix), transpose, order, strict=True))
+    return nvfp4_plan(lhs, rhs, groups, whole=launched_whole(x, matrix, groups), interpret=interpret,
+                      dtypes=(out_dtype,))
 
 
 def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, interpret, spans, order):
@@ -1272,15 +1272,16 @@ def _nvfp4_forward(x, w, group_blocks, tensor_scale, weight_scale, out_dtype, in
     took (`x`'s own where no delayed scale was given, `w`'s own where no whole matrix's was, each span's own
     where `w` joins several, `_nvfp4_spanned`), which its backward quantizes the same tensors at again, each
     scale one reduction of its tensor a step, not one a quantization (row 14083)."""
-    left, right = _nvfp4_operands(order)
-    rows = left(x, tensor_scale)
+    bank = as_groups(w)
+    plan = _nvfp4_plan(x, bank, group_blocks, out_dtype if spans is None else jnp.float32, interpret, order)
+    rows = NvFp4Block.quantized(x, tensor_scale, slices=order[0], tiled=plan.tiled)
     x_scale = rows.scale if tensor_scale is None else None
     if spans is not None:
-        value, scales = _nvfp4_spanned(rows, as_groups(w), group_blocks, spans, out_dtype, interpret,
-                                        order[1])
+        value, scales = _nvfp4_spanned(rows, bank, group_blocks, spans, out_dtype, interpret, order[1], plan)
         return value, (x, w, group_blocks, (x_scale, scales))
-    matrices = right(as_groups(w), weight_scale, transpose=True)
-    value = nvfp4_block_product(rows, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
+    matrices = NvFp4Block.quantized(bank, weight_scale, transpose=True, slices=order[1], tiled=plan.tiled)
+    value = nvfp4_block_product(rows, matrices, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                                taken=plan)
     return value, (x, w, group_blocks, (x_scale, matrices.scale))
 
 
@@ -1291,22 +1292,25 @@ def _span_edges(spans: Sequence[int]) -> list[tuple[int, int]]:
 
 
 def _nvfp4_spanned(rows: NvFp4Block, matrices: jax.Array, group_blocks: jax.Array, spans: Sequence[int],
-                   out_dtype, interpret: bool, right: tuple) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+                   out_dtype, interpret: bool, right: tuple, plan) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """The NVFP4 product of `rows` and several projections' matrices side by side (`[groups, depth,
     width]`, `spans` their widths) as each apart takes its own: each span's columns quantized as its own
     matrix, at its own tensor scale, their codes and block scales side by side one operand under a unit
     tensor scale, so one product of them sums each column as apart sums it; then each column's sums times
     the rows' tensor scale and its span's (`twice_scaled`, as `nvfp4_block_product` scales them), rounded
     once to `out_dtype`. The product and each span's tensor scale."""
-    members = [NvFp4Block.quantized(matrices[..., start:end], transpose=True, slices=right)
+    from dew.nn.kernels.templates.mosaic_sm100 import SCALE_ROWS
+
+    tiled = plan.tiled and all(width % SCALE_ROWS == 0 for width in spans)
+    members = [NvFp4Block.quantized(matrices[..., start:end], transpose=True, slices=right, tiled=tiled)
                for start, end in _span_edges(spans)]
     unit = jnp.float32(1)
-    joined = NvFp4Block(jnp.concatenate([member.codes for member in members], axis=-2),
-                        jnp.concatenate([member.scales for member in members], axis=-2), unit)
+    factors = jnp.concatenate([member.scales for member in members], axis=-4 if tiled else -2)
+    joined = NvFp4Block(jnp.concatenate([member.codes for member in members], axis=-2), factors, unit, tiled)
     # The unit tensor scales leave each sum as it is (`twice_scaled` of ones); the spans' own scale each
     # column after them, as each apart is scaled.
     summed = nvfp4_block_product(NvFp4Block(rows.codes, rows.scales, unit, rows.tiled), joined, group_blocks,
-                                 out_dtype=jnp.float32, interpret_on_cpu=interpret)
+                                 out_dtype=jnp.float32, interpret_on_cpu=interpret, taken=plan)
     columns = jnp.concatenate([jnp.broadcast_to(member.scale, (end - start,))
                                for member, (start, end) in zip(members, _span_edges(spans), strict=True)])
     return (twice_scaled(summed, rows.scale, columns).astype(out_dtype),
@@ -1350,35 +1354,44 @@ def _tensor_scaled(sums, rows, columns):
 def _nvfp4_gradients(x, w, group_blocks, x_scale, w_scale, cotangent, interpret, order):
     """The NVFP4 projection's input and matrix gradients (`_nvfp4_backward`'s, before they are formed): its
     cotangent quantized at its own tensor scale, taken once for both its quantizations (row 14083)."""
-    left, right = _nvfp4_operands(order)
-    pulled = left(cotangent)
-    matrices = right(as_groups(w), w_scale)
-    d_x = nvfp4_block_product(pulled, matrices, group_blocks, out_dtype=x.dtype, interpret_on_cpu=interpret)
-    # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 16 a scale: a
-    # 128-row group's blocks hold whole 16s.
-    rows = left(x, x_scale, transpose=True)
+    bank = as_groups(w)
+    dx = _nvfp4_plan(cotangent, bank, group_blocks, x.dtype, interpret, order, transpose=(False, False))
+    pulled = NvFp4Block.quantized(cotangent, slices=order[0], tiled=dx.tiled)
+    matrices = NvFp4Block.quantized(bank, w_scale, slices=order[1], tiled=dx.tiled)
+    d_x = nvfp4_block_product(pulled, matrices, group_blocks, out_dtype=x.dtype, interpret_on_cpu=interpret,
+                              taken=dx)
+
+    def encoded(dy, tiled, live=None):
+        rows = NvFp4Block.quantized(x, x_scale, transpose=True, slices=order[0], tiled=tiled)
+        gradients = NvFp4Block.quantized(dy, pulled.scale, transpose=True, live=live, slices=order[1],
+                                        tiled=tiled)
+        return rows, gradients
+
     if (one := _one_group_tokens(x, group_blocks)) is not None:
         # Its tensor scales applied once after the sums as the forward's and the input gradient's are; the
         # zeroed rows whole scale blocks under the cotangent's given tensor scale, the group's codes and
         # scales the grouped path's.
         live, blocks = one
-        cotangents = right(cotangent[None], pulled.scale, transpose=True, live=live)
+        plan = _nvfp4_plan(x, cotangent[None], blocks, w.dtype, interpret, order, transpose=(True, True))
+        rows, cotangents = encoded(cotangent[None], plan.tiled, live)
         d_w = nvfp4_block_product(rows, cotangents, blocks, out_dtype=w.dtype,
-                                  interpret_on_cpu=interpret)[None]
+                                  interpret_on_cpu=interpret, taken=plan)[None]
     else:
         from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
-        cotangents = right(cotangent, pulled.scale, transpose=True)
-        # Each group's products of the block-scaled values, each exact in bfloat16 (`nvfp4_block_product`'s):
-        # the template's on Blackwell, else the decoded values' on a 16-bit route; the tensor scales applied
-        # once to the accumulator before storing it at the matrix's dtype.
-        scales = (Side(jnp.broadcast_to(rows.scale, (x.shape[1],)), ('rows',)),
-                  Side(jnp.broadcast_to(cotangents.scale, (cotangent.shape[1],)), ('columns',)))
-        # Each group owns all copies of its blocks, including the first-order correction terms.
         counts = group_blocks * len(order[0]) if order[0] else group_blocks
-        d_w = block_scaled_gradient(rows, cotangents, counts, NVFP4_BLOCK_OP, out_dtype=w.dtype,
-                                    epilogue=Hook(ColumnLocal(_tensor_scaled, rows_local=True), scales),
-                                    interpret_on_cpu=interpret)
+        left, right = (Laid.of(v, jnp.float4_e2m1fn, transpose=True, slices=s)
+                       for v, s in zip((x, cotangent), order, strict=True))
+        whole = launched_whole(x, cotangent, counts)
+        scales = (Side(jax.ShapeDtypeStruct((x.shape[1],), jnp.float32), ('rows',)),
+                  Side(jax.ShapeDtypeStruct((cotangent.shape[1],), jnp.float32), ('columns',)))
+        route, run = gradient_plan(left, right, counts, NVFP4_BLOCK_OP, interpret=interpret,
+                                   whole=whole, out_dtype=w.dtype, dense=False,
+                                   epilogue=Hook(ColumnLocal(_tensor_scaled, rows_local=True), scales))
+        rows, cotangents = encoded(cotangent, route.kernel == "mosaic")
+        vectors = tuple(jnp.broadcast_to(v.scale, side.value.shape)
+                        for v, side in zip((rows, cotangents), scales, strict=True))
+        d_w = run(rows, cotangents, sides=vectors)
     return d_x, d_w
 
 # The NVFP4 recipe's gradient (`nvfp4_projection`): a derivative of Dew's choosing (`Surrogate`); its tensor
@@ -1401,14 +1414,27 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
     from dew.nn.kernels.templates.gemm import quantized
 
     rows_scale, hidden_scale = tensor_scales
-    left, right = _nvfp4_operands(_UNSLICED)
-    rows = left(x, rows_scale)
-    *gate, up = (right(as_groups(matrix), transpose=True) for matrix in w_ins)
+    banks = tuple(map(as_groups, w_ins))
+    dtypes = (out_dtype, jnp.uint8, jnp.uint8)
+    forms = (None, *quantized.rows_forms("nvfp4"))
+    sides = tuple(jax.ShapeDtypeStruct((x.shape[0], bank.shape[-1]), out_dtype) for bank in banks[:-1])
+    finish = nvfp4_plan(Laid.of(x, jnp.float4_e2m1fn, transpose=False),
+                         Laid.of(banks[-1], jnp.float4_e2m1fn, transpose=True), group_blocks,
+                         whole=launched_whole(x, *banks, group_blocks, *tensor_scales),
+                         epilogue=_rows_hook("nvfp4", activation, out_dtype, sides), scalars=1,
+                         interpret=interpret, dtypes=dtypes, forms=forms, dense=True)
+    plans = [_nvfp4_plan(x, bank, group_blocks, out_dtype, interpret) for bank in banks[:-1]]
+    plans.append(finish if finish.tiled else _nvfp4_plan(x, banks[-1], group_blocks, out_dtype, interpret))
+    rows = NvFp4Block.quantized(x, rows_scale, tiled=all(plan.tiled for plan in plans))
+    *gate, up = (NvFp4Block.quantized(bank, transpose=True, tiled=plan.tiled)
+                 for bank, plan in zip(banks, plans, strict=True))
     gated = tuple(nvfp4_block_product(rows, matrix, group_blocks, out_dtype=out_dtype,
-                                      interpret_on_cpu=interpret) for matrix in gate)
+                                      interpret_on_cpu=interpret, taken=plan)
+                  for matrix, plan in zip(gate, plans[:-1], strict=True))
 
     def apart():
-        product = nvfp4_block_product(rows, up, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
+        product = nvfp4_block_product(rows, up, group_blocks, out_dtype=out_dtype,
+                                      interpret_on_cpu=interpret, taken=plans[-1])
         hidden = NvFp4Block.quantized(activation(*gated, product).astype(out_dtype), hidden_scale)
         # Two codes a byte, the even depth's in its low nibble, as the epilogue's packed form stores them.
         pairs = hidden.codes.reshape(*hidden.codes.shape[:-1], -1, 2)
@@ -1416,13 +1442,15 @@ def _nvfp4_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation
 
     product, codes, scales = nvfp4_block_finished(
         rows, up, group_blocks, epilogue=_rows_hook("nvfp4", activation, out_dtype, gated),
-        out_dtypes=(out_dtype, jnp.uint8, jnp.uint8), epilogue_scalars=(hidden_scale,), dense=True,
-        out_forms=(None, *quantized.rows_forms("nvfp4")),
-        interpret_on_cpu=interpret, apart=apart)
+        out_dtypes=dtypes, epilogue_scalars=(hidden_scale,), dense=True, out_forms=forms,
+        interpret_on_cpu=interpret, apart=apart, taken=finish)
     # The scales cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
     hidden = NvFp4Block.packed(codes, jax.lax.bitcast_convert_type(scales.T, jnp.float8_e4m3fn), hidden_scale)
-    down = right(as_groups(w_down), transpose=True)
-    out = nvfp4_block_product(hidden, down, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret)
+    bank = as_groups(w_down)
+    plan = _nvfp4_plan(hidden.codes, bank, group_blocks, out_dtype, interpret)
+    down = NvFp4Block.quantized(bank, transpose=True, tiled=plan.tiled)
+    out = nvfp4_block_product(hidden, down, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                              taken=plan)
     return out, (*gated, product)
 
 

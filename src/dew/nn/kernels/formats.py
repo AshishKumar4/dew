@@ -628,10 +628,7 @@ class MxFp8:
     def laid(x, *, transpose: bool = False) -> "Laid":
         """`quantized`'s operand of `x` abstract: its codes and scales as shapes and dtypes alone, what a
         product's selector weighs before any quantization runs (`gemm.mxfp8_takes`)."""
-        shape = (*x.shape[:-2], x.shape[-1], x.shape[-2]) if transpose else tuple(x.shape)
-        return Laid(jax.ShapeDtypeStruct(shape, jnp.float8_e4m3fn),
-                    jax.ShapeDtypeStruct((*shape[:-1], shape[-1] // formats_of.MXFP8.depth),
-                                         formats_of.MXFP8.scale))
+        return Laid.of(x, jnp.float8_e4m3fn, transpose=transpose)
 
     @classmethod
     @whole_first
@@ -665,6 +662,15 @@ class Laid(NamedTuple):
     codes: jax.ShapeDtypeStruct
     scales: jax.ShapeDtypeStruct
     tiled: bool = False
+
+    @classmethod
+    def of(cls, x, dtype, *, transpose: bool, slices: tuple = ()) -> "Laid":
+        """The contraction, including each encoded slice, and its block scales before layout."""
+        fmt = formats_of.block_format(dtype)
+        shape = (*x.shape[:-2], x.shape[-1], x.shape[-2]) if transpose else tuple(x.shape)
+        depth = shape[-1] * (len(slices) or 1)
+        return cls(jax.ShapeDtypeStruct((*shape[:-1], depth), dtype),
+                   jax.ShapeDtypeStruct((*shape[:-1], depth // fmt.depth), fmt.scale))
 
 
 def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
