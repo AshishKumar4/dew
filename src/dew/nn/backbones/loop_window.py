@@ -409,7 +409,9 @@ def _strip_endpoints(bank):
 
 def _with_endpoints(bank_no_ep, endpoints):
     if isinstance(bank_no_ep, MemoryBank):
+        assert isinstance(bank_no_ep.point, SpanOffsets)
         return bank_no_ep._replace(point=bank_no_ep.point._replace(endpoints=endpoints))
+    assert isinstance(bank_no_ep, SpanOffsets)
     return bank_no_ep._replace(endpoints=endpoints)
 
 

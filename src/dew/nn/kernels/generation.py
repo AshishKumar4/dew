@@ -19,7 +19,6 @@ import inspect
 import itertools
 import logging
 import math
-import os
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING

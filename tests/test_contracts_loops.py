@@ -12,6 +12,51 @@ from flax import linen as nn
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
 
+def _draw_loop_tangent_sample(model, seed: int, *, offset: int, vocab: int, moved_reads):
+    """Draw `(variables, tokens, cotangent, tangent)` for looped Check-1 VJP/JVP parity."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed + offset)
+    tok = jnp.asarray(rng.integers(1, vocab, (2, 12)), jnp.int32)
+    cot = jax.random.normal(jax.random.key(seed + offset + 1), (*tok.shape, vocab), jnp.float32) * 0.1
+    v = moved_reads(model.init(jax.random.key(seed + offset), tok, train=True), seed + offset)
+    p_leaves, p_def = jax.tree.flatten(v["params"])
+    keys = jax.random.split(jax.random.key(seed + offset + 2), len(p_leaves))
+    tan = p_def.unflatten([jax.random.normal(k, x.shape, x.dtype) * 0.1
+                           for k, x in zip(keys, p_leaves, strict=True)])
+    return v, tok, cot, tan
+
+
+def _run_manual_moe_step(model, variables, tokens, *, passes: int):
+    """Run an all-Manual `shard_map(check_vma=True)` MoE step with `ROUTER_COLLECTION` sows."""
+    import numpy as np
+
+    from dew.nn.kernels import generation
+    from dew.nn.moe import ROUTER_COLLECTION
+
+    manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
+
+    @functools.partial(jax.shard_map, mesh=manual_mesh,
+                       in_specs=(jax.sharding.PartitionSpec(), jax.sharding.PartitionSpec("data")),
+                       out_specs=jax.sharding.PartitionSpec("data"), check_vma=True)
+    def _manual(v_in, batch_tokens):
+        def loss(params):
+            y, st = model.apply({**v_in, "params": params}, batch_tokens, train=True,
+                                mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(passes))
+            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
+                      jnp.asarray(0.0, jnp.float32))
+            return jnp.sum(y ** 2) + 0.01 * aux
+
+        val, grads = jax.value_and_grad(loss)(v_in["params"])
+        return val[None] + sum((jnp.sum(g ** 2) for g in jax.tree.leaves(grads)),
+                               jnp.asarray(0.0, jnp.float32))[None]
+
+    with generation.chosen(layer_scan="scanned"):
+        return _manual(
+            variables, jax.device_put(tokens, jax.sharding.NamedSharding(
+                manual_mesh, jax.sharding.PartitionSpec("data"))))
+
+
 FIRST_ORDERS = ("primal", "jvp", "vjp")
 """The first orders, a function's value and its derivatives forward and back."""
 
@@ -123,15 +168,7 @@ def test_a_cut_residual_read_window_deduplicates_adjacent_endpoints():
     m_f64 = tiny(num_layers=8, dtype="float64", mixture=mix, remat=None, loop=loop_r)
 
     def _draw(seed):
-        rng = np.random.default_rng(seed + 20)
-        tok = jnp.asarray(rng.integers(1, VOCAB, (2, 12)), jnp.int32)
-        cot = jax.random.normal(jax.random.key(seed + 21), (*tok.shape, VOCAB), jnp.float32) * 0.1
-        v = moved_reads(m_dedup.init(jax.random.key(seed + 20), tok, train=True), seed + 20)
-        p_leaves, p_def = jax.tree.flatten(v["params"])
-        keys = jax.random.split(jax.random.key(seed + 22), len(p_leaves))
-        tan = p_def.unflatten([jax.random.normal(k, x.shape, x.dtype) * 0.1
-                               for k, x in zip(keys, p_leaves, strict=True)])
-        return v, tok, cot, tan
+        return _draw_loop_tangent_sample(m_dedup, seed, offset=20, vocab=VOCAB, moved_reads=moved_reads)
 
     def _eval(model, *, wide: bool = False, forward_jvp: bool = False):
         w_dt = jnp.float64 if wide else jnp.float32
@@ -283,31 +320,11 @@ def test_a_cut_residual_read_window_deduplicates_on_fsdp_mesh():
 
     # Checked Manual batch axis (`check_vma=True`): skip zeros, router sows, and reverse
     # accumulators preserve `.varying`.
-    manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
     loop_m = Loop(steps=6, layers=(1, 7), step_norm=False, remat=True, backprop_steps=4,
                   sampler="exp", exits=False, rule=rule)
     m_m = tiny(num_layers=8, dtype="float32", mixture=Mixture(experts=4, top_k=2), remat=pol, loop=loop_m)
     v_m = nn.unbox(m_m.init(jax.random.key(3), toks[:, :12], train=True))
-
-    @functools.partial(jax.shard_map, mesh=manual_mesh,
-                       in_specs=(jax.sharding.PartitionSpec(), jax.sharding.PartitionSpec("data")),
-                       out_specs=jax.sharding.PartitionSpec("data"), check_vma=True)
-    def _manual_step(variables, batch_tokens):
-        def loss(params):
-            y, st = m_m.apply({**variables, "params": params}, batch_tokens, train=True,
-                              mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(2))
-            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
-                      jnp.asarray(0.0, jnp.float32))
-            return jnp.sum(y ** 2) + 0.01 * aux
-
-        val, grads = jax.value_and_grad(loss)(variables["params"])
-        return val[None] + sum((jnp.sum(g ** 2) for g in jax.tree.leaves(grads)),
-                               jnp.asarray(0.0, jnp.float32))[None]
-
-    with generation.chosen(layer_scan="scanned"):
-        manual_out = _manual_step(
-            v_m, jax.device_put(toks[:, :12], jax.sharding.NamedSharding(
-                manual_mesh, jax.sharding.PartitionSpec("data"))))
+    manual_out = _run_manual_moe_step(m_m, v_m, toks[:, :12], passes=2)
     assert np.isfinite(np.asarray(manual_out)).all(), manual_out
 
 
@@ -337,15 +354,7 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     m_f64 = tiny(num_layers=8, dtype="float64", remat=None, loop=loop_cfg)
 
     def _draw(seed):
-        rng = np.random.default_rng(seed + 40)
-        tok = jnp.asarray(rng.integers(1, VOCAB, (2, 12)), jnp.int32)
-        cot = jax.random.normal(jax.random.key(seed + 41), (*tok.shape, VOCAB), jnp.float32) * 0.1
-        v = moved_reads(m_saved.init(jax.random.key(seed + 40), tok, train=True), seed + 40)
-        p_leaves, p_def = jax.tree.flatten(v["params"])
-        keys = jax.random.split(jax.random.key(seed + 42), len(p_leaves))
-        tan = p_def.unflatten([jax.random.normal(k, x.shape, x.dtype) * 0.1
-                               for k, x in zip(keys, p_leaves, strict=True)])
-        return v, tok, cot, tan
+        return _draw_loop_tangent_sample(m_saved, seed, offset=40, vocab=VOCAB, moved_reads=moved_reads)
 
     def _eval(model, *, scan_mode: str, wide: bool = False, forward_jvp: bool = False):
         w_dt = jnp.float64 if wide else jnp.float32
@@ -389,8 +398,8 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     v0, t0, c0, _ = _draw(0)
     with generation.chosen(layer_scan="scanned"):
         vg_jaxpr = jax.make_jaxpr(jax.value_and_grad(
-            lambda p: jnp.sum(m_saved.apply({**v0, "params": p}, t0, train=True,
-                                            loop_passes=jnp.int32(6)).astype(jnp.float32) * c0)
+            lambda p: jnp.sum(jnp.asarray(m_saved.apply(
+                {**v0, "params": p}, t0, train=True, loop_passes=jnp.int32(6)), jnp.float32) * c0)
         ))(v0["params"]).jaxpr
     quad_shape = (2, 2, t0.shape[0], t0.shape[1], m_saved.emb_features)
     bad = [eqn for eqn in equations(vg_jaxpr) if eqn.primitive is jax.lax.scan_p
@@ -515,27 +524,7 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
     from dew.nn.moe import ROUTER_COLLECTION
     from dew.telemetry.instrumentation import hlo_instructions
 
-    manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("data",))
-
-    @functools.partial(jax.shard_map, mesh=manual_mesh,
-                       in_specs=(jax.sharding.PartitionSpec(), jax.sharding.PartitionSpec("data")),
-                       out_specs=jax.sharding.PartitionSpec("data"), check_vma=True)
-    def _manual_offload(v_in, batch_tokens):
-        def loss(params):
-            y, st = model.apply({**v_in, "params": params}, batch_tokens, train=True,
-                                mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(4))
-            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
-                      jnp.asarray(0.0, jnp.float32))
-            return jnp.sum(y ** 2) + 0.01 * aux
-
-        val, grads = jax.value_and_grad(loss)(v_in["params"])
-        return val[None] + sum((jnp.sum(g ** 2) for g in jax.tree.leaves(grads)),
-                               jnp.asarray(0.0, jnp.float32))[None]
-
-    with generation.chosen(layer_scan="scanned"):
-        manual_out = _manual_offload(
-            variables, jax.device_put(tok, jax.sharding.NamedSharding(
-                manual_mesh, jax.sharding.PartitionSpec("data"))))
+    manual_out = _run_manual_moe_step(model, variables, tok, passes=4)
     assert np.isfinite(np.asarray(manual_out)).all(), manual_out
 
     gpu_devs = generation.compile_only_gpus("sm103", 1)

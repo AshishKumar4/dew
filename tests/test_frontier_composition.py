@@ -703,17 +703,62 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
     }
     m_off = CausalTransformer(**common, remat=off_policy)
     m_save = CausalTransformer(**common, remat=save_policy)
+    m_f64 = CausalTransformer(**{**common, "dtype": "float64"}, remat=save_policy)
     tok = jnp.asarray(np.random.default_rng(19027).integers(1, 32, (4, 8)), jnp.int32)
     cot = jax.random.normal(jax.random.key(19027), (4, 8, 32), jnp.float32) * 0.1
     variables = nn.unbox(m_off.init(jax.random.key(19028), tok, train=True))
 
     # Explicit FSDP mesh with `Loop(remat=False) + RematPolicy(offload=...) + Mixture + ROUTER_COLLECTION`.
+    from reference_error import assert_as_exact, dew_path
+
     fsdp_mesh = MeshSpec(fsdp=2, explicit=("fsdp",)).build(jax.devices()[:2])
     row_sh = NamedSharding(fsdp_mesh, P("fsdp", None))
+    cot_sh_spec = NamedSharding(fsdp_mesh, P("fsdp", None, None))
     rep_sh = NamedSharding(fsdp_mesh, P())
-    tok_sh = jax.device_put(tok, row_sh)
-    cot_sh = jax.device_put(cot, NamedSharding(fsdp_mesh, P("fsdp", None, None)))
-    vars_sh = jax.tree.map(lambda a: jax.device_put(a, rep_sh), variables)
+
+    def _eval_fsdp(model, *, wide: bool = False):
+        w_dt = jnp.float64 if wide else jnp.float32
+
+        def _fn(v_in, ids_in, c_in):
+            v_cast = jax.tree.map(lambda a: a.astype(w_dt), v_in) if wide else v_in
+            c_cast = c_in.astype(w_dt)
+
+            def loss(p):
+                y, st = model.apply({**v_cast, "params": p}, ids_in, train=True,
+                                    mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(3))
+                aux = sum((jnp.sum(a.astype(w_dt)) for a in jax.tree.leaves(st)
+                           if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, w_dt))
+                return jnp.sum(y.astype(w_dt) * c_cast) + 0.01 * aux, y
+
+            (_, y), g = jax.value_and_grad(loss, has_aux=True)(v_cast["params"])
+            return (y, *jax.tree.leaves(g))
+
+        jitted = jax.jit(_fn)
+
+        def _run(v_in, ids_in, c_in):
+            with generation.chosen(layer_scan="scanned"), jax.set_mesh(fsdp_mesh):
+                return jitted(
+                    jax.tree.map(lambda a: jax.device_put(a, rep_sh), v_in),
+                    jax.device_put(ids_in, row_sh),
+                    jax.device_put(c_in, cot_sh_spec),
+                )
+
+        return _run
+
+    def _draw_fsdp(seed):
+        t_d = jnp.asarray(np.random.default_rng(19027 + seed).integers(1, 32, (4, 8)), jnp.int32)
+        c_d = jax.random.normal(jax.random.key(19027 + seed), (4, 8, 32), jnp.float32) * 0.1
+        v_d = nn.unbox(m_off.init(jax.random.key(19028 + seed), t_d, train=True))
+        return v_d, t_d, c_d
+
+    assert_as_exact(
+        _eval_fsdp(m_off),
+        dew_path(_eval_fsdp(m_save)),
+        _draw_fsdp,
+        "composed offloaded loop Explicit FSDP MoE",
+        seeds=4,
+        truth_fn=_eval_fsdp(m_f64, wide=True),
+    )
 
     def run_step(model, v_in, ids_in, c_in):
         def loss(p):
@@ -725,13 +770,6 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
 
         (_, y), g = jax.value_and_grad(loss, has_aux=True)(v_in["params"])
         return y, g
-
-    with generation.chosen(layer_scan="scanned"), jax.set_mesh(fsdp_mesh):
-        y_off, g_off = jax.jit(lambda v, x, c: run_step(m_off, v, x, c))(vars_sh, tok_sh, cot_sh)
-        y_save, g_save = jax.jit(lambda v, x, c: run_step(m_save, v, x, c))(vars_sh, tok_sh, cot_sh)
-    np.testing.assert_allclose(np.asarray(y_off), np.asarray(y_save), rtol=1e-4, atol=1e-4)
-    for go, gs in zip(jax.tree.leaves(g_off), jax.tree.leaves(g_save), strict=True):
-        np.testing.assert_allclose(np.asarray(go), np.asarray(gs), rtol=1e-4, atol=1e-4)
 
     # All-Manual `shard_map(check_vma=True)` with `Mixture + ROUTER_COLLECTION + offload`.
     manual_mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
@@ -757,8 +795,8 @@ def _check_offloaded_loop_explicit_fsdp_manual_moe_and_host_defaults() -> None:
     off_obj = LMObjective(m_off, 7, head_chunks=1, ema_decay=None)
     save_obj = LMObjective(m_save, 7, head_chunks=1, ema_decay=None)
     with generation.assumed("sm103"):
-        off_opts = memory_mod.step_compiler_options(off_obj, 512, False, 8)
-        save_opts = memory_mod.step_compiler_options(save_obj, 512, False, 8)
+        off_opts = memory_mod.step_compiler_options(off_obj, 512, frozen=False, devices=8)
+        save_opts = memory_mod.step_compiler_options(save_obj, 512, frozen=False, devices=8)
     assert off_opts is not None and off_opts.get("xla_gpu_enable_pipelined_host_offloading") is True
     assert "xla_gpu_pipeline_all_gather" not in off_opts
     assert save_opts is None or "xla_gpu_enable_pipelined_host_offloading" not in save_opts

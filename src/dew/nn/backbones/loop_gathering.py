@@ -395,7 +395,8 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping 
         def with_rngs(call, scope, x):
             def inner(scope_fn, repack_fn, variable_groups, rng_groups):
                 placed_rngs = jax.tree.map(
-                    lambda value: jax.sharding.reshard(value, whole) if isinstance(value, jax.Array) else value,
+                    lambda value: (jax.sharding.reshard(value, whole)
+                                   if isinstance(value, jax.Array) else value),
                     rng_groups,
                 )
                 own = scope_fn(variable_groups, placed_rngs)
