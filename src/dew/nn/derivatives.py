@@ -46,7 +46,7 @@ from jax._src.api import VJP
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax._src.interpreters import ad
 from jax.ad_checkpoint import checkpoint_name
-from jax.core import Tracer, eval_context, eval_jaxpr
+from jax.core import ShapedArray, Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
 from jax.extend import core as jax_core
 
@@ -240,10 +240,10 @@ def on_own_mesh(leaf) -> contextlib.AbstractContextManager:
     return jax.sharding.use_abstract_mesh(mesh)
 
 
-def _typed(leaf) -> jax.core.ShapedArray | None:
+def _typed(leaf) -> ShapedArray | None:
     """`leaf`'s type: an array's or a `ShapeDtypeStruct`'s (`jax.typeof`, its sharding on its abstract mesh),
     an aval itself; None for a host value."""
-    if isinstance(leaf, jax.core.ShapedArray):
+    if isinstance(leaf, ShapedArray):
         return leaf
     return jax.typeof(leaf) if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) else None
 
@@ -253,7 +253,7 @@ def zero_like(shape) -> jax.Array:
     differ from: JAX's own zero of its type (`zeros_like_aval`), its placement, its manual axes' varying,
     reduced and unreduced parts (a batch-split forward's statistic under `shard_map`, varying as its rows'
     maxima do) and its layout kept, made on the mesh it is typed on (`on_own_mesh`)."""
-    typed = _typed(shape)
+    typed = shape if isinstance(shape, ShapedArray) else jax.typeof(shape)
     with on_own_mesh(typed):
         return ad_util.zeros_like_aval(typed)
 
