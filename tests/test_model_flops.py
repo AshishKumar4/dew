@@ -228,10 +228,11 @@ def _check_rl_fork_and_head_capabilities(model) -> None:
     from flax import linen as nn
 
     from dew.nn.backbones import CausalTransformer
+    from dew.batch import TEXT_KEY
     from dew.nn.flops import counted_flops
     from dew.nn.kernels.formats import TernaryWeights
     from dew.nn.protocols import CountedLogits, CountedSelectedLogits
-    from dew.objectives.lm import LMObjective, TEXT_KEY
+    from dew.objectives.lm import LMObjective
     from dew.objectives.rl import GRPOObjective, PPOObjective, ValueHead
     from dew.objectives.rl.sessions import (
         ADVANTAGES_KEY,
