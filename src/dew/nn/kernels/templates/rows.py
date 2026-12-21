@@ -408,7 +408,7 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     the transform returns ordered code and scale tiles for each block along the contraction."""
     if tiled and decoded:
         raise ValueError("a decoded map stores values in the source's layout, no scales to tile")
-    mapped = _mapped(x, transform, block=block, name=name, outputs=(Coded(transpose, tiled),),
+    mapped = _mapped(x, transform, block=block, name=name, outputs=(Coded(transpose=transpose, tiled=tiled),),
                      interpret=interpret, code_dtype=code_dtype, pack=pack, tensor=tensor, live=live,
                      decoded=decoded, tile=tile, warps=warps, parts=parts, kept=kept, copies=copies)
     if decoded:

@@ -105,8 +105,9 @@ def quantized_both(x: jax.Array, *, live: jax.Array | None = None, rounded_to=No
         return None
     from dew.nn.kernels.templates.rows import Coded
 
-    rows, columns = _codes(jax.lax.stop_gradient(x), (Coded(False, tiled[0]), Coded(True, tiled[1])),
-                           interpret=interpreted(), live=live, rounded_to=rounded_to)
+    outputs = (Coded(transpose=False, tiled=tiled[0]), Coded(transpose=True, tiled=tiled[1]))
+    rows, columns = _codes(jax.lax.stop_gradient(x), outputs, interpret=interpreted(), live=live,
+                           rounded_to=rounded_to)
     return rows, columns
 
 
@@ -142,8 +143,8 @@ def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, i
     columns or, transposed, its rows."""
     from dew.nn.kernels.templates.rows import Coded
 
-    (codes,) = _codes(x, (Coded(transpose, tiled),), interpret=interpret, tile=tile, warps=warps, live=live,
-                      rounded_to=rounded_to)
+    (codes,) = _codes(x, (Coded(transpose=transpose, tiled=tiled),), interpret=interpret, tile=tile,
+                      warps=warps, live=live, rounded_to=rounded_to)
     return codes
 
 
