@@ -44,8 +44,8 @@ def _run_manual_moe_step(model, variables, tokens, *, passes: int):
         def loss(params):
             y, st = model.apply({**v_in, "params": params}, batch_tokens, train=True,
                                 mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(passes))
-            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
-                      jnp.asarray(0.0, jnp.float32))
+            aux = sum((jnp.sum(jnp.square(a)) for a in jax.tree.leaves(st)
+                       if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
             return jnp.sum(y ** 2) + 0.01 * aux
 
         val, grads = jax.value_and_grad(loss)(v_in["params"])
@@ -611,7 +611,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
             def loss(p):
                 y, st = model.apply({**v_in, "params": p}, tok, train=True,
                                     mutable=[ROUTER_COLLECTION], loop_passes=k_passes)
-                aux = sum((jnp.sum(a.astype(w_dt)) for a in jax.tree.leaves(st)
+                aux = sum((jnp.sum(jnp.square(a.astype(w_dt))) for a in jax.tree.leaves(st)
                            if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, w_dt))
                 return jnp.sum(y.astype(w_dt) * c_in) + 0.01 * aux, (y, st)
 
@@ -627,7 +627,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     run_f64 = _eval_win(m_f64, wide=True)
     for k_val in (2, 4):
         assert_as_exact(run_off, run_save, lambda s, _k=k_val: _draw_win(s, _k),
-                        f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64)
+                        f"unrolled offloaded window K={k_val}", seeds=16, truth_fn=run_f64)
 
     # 2. Non-window `counted_step` + dropout RNG split & post-loop counter parity.
     loop_drop = Loop(steps=3, layers=(1, 3), step_norm=False, remat=False, backprop_steps=None,
@@ -696,8 +696,8 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
         def loss(p):
             y, st = model.apply({"params": p}, ids, train=True,
                                 mutable=[ROUTER_COLLECTION], loop_passes=k_passes)
-            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
-                      jnp.asarray(0.0, jnp.float32))
+            aux = sum((jnp.sum(jnp.square(a)) for a in jax.tree.leaves(st)
+                       if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
             return jnp.sum(y * c) + 0.01 * aux
 
         return jax.value_and_grad(loss)(params)
