@@ -33,10 +33,11 @@ from dew.layout import Coordinates, coordinates as built_coordinates, real_slots
 from dew.mesh import explicit_placement, kept_axes, mesh_axes
 
 from ..attention_kernels import FLASH, FLASH_INFERENCE, FLASH_PACKED_SEGMENTS
+from ..derivatives import zero_like
 from ..inputs import AttentionMetadata
 from ..kernels import generation
 from ..nested import nested
-from ..pass_rules import MemoryBank
+from ..pass_rules import MemoryBank, SpanOffsets
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES, ReadsRows
 from ..sharding import (
@@ -846,30 +847,37 @@ def compacted(ran: Callable, module, carry, operands, plan: Repack, length: int,
         def row_of(leaf):
             if _coordinates(leaf):
                 return _coordinates_repacked(leaf, plan, size, capacity)
+            if isinstance(leaf, SpanOffsets):
+                return SpanOffsets(gathered(leaf.entered, size, 1), gathered(leaf.endpoints, size, 1))
             if isinstance(leaf, MemoryBank):
-                # A residual read's offsets lead with their blocks (`[blocks, B, S, D]`), a messaged loop's
-                # summaries with their rows; the lanes and pending total with one axis before their rows.
-                point = 0 if axis_of(leaf.point) == 0 else 1
-                return MemoryBank(gathered(leaf.point, size, point), gathered(leaf.lanes, size, 1),
-                                  gathered(leaf.pending, size, 1))
+                point = (SpanOffsets(gathered(leaf.point.entered, size, 1),
+                                     gathered(leaf.point.endpoints, size, 1))
+                         if isinstance(leaf.point, SpanOffsets)
+                         else gathered(leaf.point, size, 0 if axis_of(leaf.point) == 0 else 1))
+                pending = None if leaf.pending is None else gathered(leaf.pending, size, 1)
+                return MemoryBank(point, gathered(leaf.lanes, size, 1), pending)
             if _numbers_blocks(leaf):
-                # A block router's blocks numbered again along each compacted row (`_blocks_repacked`), every
-                # other field taken as any other.
                 held = taken(dataclasses.replace(leaf, blocks=None), size, capacity)
                 return dataclasses.replace(held, blocks=_blocks_repacked(leaf.blocks, plan, size))
             return leaf if axis_of(leaf) is None else gathered(leaf, size)
         return jax.tree.map(row_of, tree, is_leaf=lambda node: (
-            _coordinates(node) or isinstance(node, MemoryBank) or _numbers_blocks(node)))
+            _coordinates(node) or isinstance(node, (MemoryBank, SpanOffsets)) or _numbers_blocks(node)))
 
     def put(full_tree, part, size: int):
         def placed(full, each):
+            if isinstance(full, SpanOffsets) and isinstance(each, SpanOffsets):
+                return SpanOffsets(scattered(full.entered, each.entered, size, 1),
+                                   scattered(full.endpoints, each.endpoints, size, 1))
             if isinstance(full, MemoryBank):
-                point = 0 if axis_of(full.point) == 0 else 1
-                return MemoryBank(scattered(full.point, each.point, size, point),
-                                  scattered(full.lanes, each.lanes, size, 1),
-                                  scattered(full.pending, each.pending, size, 1))
+                point = (SpanOffsets(scattered(full.point.entered, each.point.entered, size, 1),
+                                     scattered(full.point.endpoints, each.point.endpoints, size, 1))
+                         if isinstance(full.point, SpanOffsets) and isinstance(each.point, SpanOffsets)
+                         else scattered(full.point, each.point, size, 0 if axis_of(full.point) == 0 else 1))
+                pending = None if full.pending is None else scattered(full.pending, each.pending, size, 1)
+                return MemoryBank(point, scattered(full.lanes, each.lanes, size, 1), pending)
             return each if axis_of(full) is None else scattered(full, each, size)
-        return jax.tree.map(placed, full_tree, part, is_leaf=lambda node: isinstance(node, MemoryBank))
+        return jax.tree.map(placed, full_tree, part,
+                            is_leaf=lambda node: isinstance(node, (MemoryBank, SpanOffsets)))
 
     def bucket(size: int, capacity: int | None):
         def run(module, carry):
@@ -1022,7 +1030,7 @@ def _coordinates_repacked(coordinates: Coordinates, plan: Repack, size: int, cap
     return built_coordinates(segments=jnp.cumsum(begun, axis=1), valid=valid, positions=positions,
                              max_segments=capacity)
 
-def sown_switch(index, branches, module, *operands):
+def sown_switch(index, branches, module, *operands, differentiated: bool = True):
     """`nn.switch` over Flax module functions whose last branch, a pass, sows what the others do not (its
     attention's statistics, its routers' loads, captures: what a pass writes beside its state): each other
     branch's collections take the pass's shape, its own entries kept and what it does not sow zero, so
@@ -1047,7 +1055,7 @@ def sown_switch(index, branches, module, *operands):
                 return ran
 
             pure = [functools.partial(branch, function) for function in functions]
-            shaped, sown = jax.eval_shape(pure[-1], *operands)
+            shaped, sown = eval_avals(pure[-1], *operands)
 
             def agreeing(function):
                 def run(*operands):
@@ -1055,12 +1063,18 @@ def sown_switch(index, branches, module, *operands):
                     # Where the branch returns None, the pass's outputs there zero (a None of the pass's own
                     # outputs, an empty tree, stays one).
                     filled = jax.tree.map(
-                        lambda held, shape: jax.tree.map(_zero_like, shape) if held is None else held, out,
+                        lambda held, shape: jax.tree.map(zero_like, shape) if held is None else held, out,
                         shaped, is_leaf=lambda held: held is None)
                     return filled, _shaped_like(variables, sown)
                 return run
 
-            switched = jax.lax.switch(index, [agreeing(function) for function in pure], *operands)
+            agreed = [agreeing(function) for function in pure]
+            from ..host_memory import host_switch, on_host
+            from .spanned import offloads
+
+            switched = (host_switch(index, agreed, *operands)
+                        if differentiated and (offloads(module) or on_host(operands))
+                        else jax.lax.switch(index, agreed, *operands))
             draws.furthest()
             return switched
 
@@ -1126,20 +1140,22 @@ def _shaped_like(value, shape):
     if value is not None:
         return value
     # Any other node (a boxed variable's partitioning, `nn.LogicallyPartitioned`) by its leaves.
-    return jax.tree.map(_zero_like, shape)
+    return jax.tree.map(zero_like, shape)
 
 
-def _zero_like(shape: jax.ShapeDtypeStruct) -> jax.Array:
-    """A zero typed as the pass's own entry `shape` is, which a zero of its shape alone would differ from:
-    varying over the manual axes it varies over (a batch-split forward's statistic under `shard_map`, its
-    rows' maxima), placed as it is on a mesh whose types carry the split."""
-    placed = shape.sharding if isinstance(shape.sharding, NamedSharding) else None
-    zero = jnp.zeros(shape.shape, shape.dtype, out_sharding=placed)
-    manual = shape.manual_axis_type
-    if manual is not None and manual.varying:
-        # Both at once on a mesh of manual and explicit axes (a `shard_map` over one of its axes).
-        return jax.lax.pcast(zero, tuple(sorted(manual.varying)), to="varying")
-    return zero
+def eval_avals(fn: Callable, *args):
+    """Abstract outputs of `fn(*args)` as `ShapeDtypeStruct`s, preserving Explicit `sharding` on mixed
+    Auto/Explicit meshes (where `jax.eval_shape` drops sharding whenever any axis is Auto) and Manual
+    varying axes (`manual_axis_type`)."""
+    from jax.core import ShapedArray
+
+    closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*args)
+    structs = [
+        jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=aval.sharding, manual_axis_type=aval.mat)
+        if isinstance(aval, ShapedArray) else aval
+        for aval in closed.out_avals
+    ]
+    return jax.tree.unflatten(jax.tree.structure(out_shape), structs)
 
 
 def traced_once(stepped: Callable, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:
@@ -1156,6 +1172,9 @@ def traced_once(stepped: Callable, *, exit_stop: bool, enter_stop: bool, exits: 
 
     def program(variable_groups, carry, theta, operands, step):
         scope = held["scope"](variable_groups, ())
+        # Isolate `rng_counters` so pushing child scopes with `rngs=()` never poisons outer scopes' counter
+        # trees with streamless child dicts when later calls outside `traced_once` carry RNG streams.
+        scope = jax.tree.map(lambda s: s.rewound(rewind_rngs=True), scope)
         return held["pass"](scope, carry, theta, operands, step), held["repack"](scope)
 
     # Its equations inlined where each call binds them, from the one trace: the step's program is the passes'

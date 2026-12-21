@@ -24,7 +24,7 @@ from pathlib import Path
 
 from dew import _environment, _xla_flags
 from dew._builds import CUDA_BUILDS, PACKAGE_INDEX, QUERY, listed_gpus, newest_build, runs_on
-from dew._pool import answered, cuda_driver, runs_on_gpu
+from dew._pool import answered, cuda_driver, runs_on_gpu, slurm_tasks_here
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -411,11 +411,55 @@ def pool_bound(*, cuda: bool) -> float | None:
     return pool_share()
 
 
+HOST_PREALLOCATE = "XLA_PJRT_GPU_HOST_MEMORY_PREALLOCATE"
+"""PJRT GPU pinned-host preallocation switch: lazy allocation avoids reserving a giant host buffer pool
+ahead of time when host activation offloading is configured (row 19027)."""
+HOST_LIMIT_MB = "XLA_PJRT_GPU_HOST_MEMORY_LIMIT_MB"
+"""PJRT GPU pinned-host memory cap in MiB, derived from available system RAM per local process (19027)."""
+HOST_MEMORY_SHARE = 0.75
+"""Fraction of process-available system RAM capped for PJRT pinned host offloading by default."""
+
+
+def host_memory_bytes() -> int:
+    """Process-available system RAM in bytes: the minimum of physical RAM, cgroup limits, and RLIMIT_AS."""
+    import resource
+
+    from dew import _cgroups
+
+    limits = [os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
+              *(limit for _, limit in _cgroups.memory_limits())]
+    address, _ = resource.getrlimit(resource.RLIMIT_AS)
+    if address != resource.RLIM_INFINITY:
+        limits.append(address)
+    return min(limits)
+
+
+def _local_process_count() -> int:
+    """Processes sharing this host's system RAM from standard multi-rank launcher environments (PyTorch,
+    Slurm, OpenMPI, MVAPICH, MPICH/PALS/PMI), defaulting to 1."""
+    for name in ("LOCAL_WORLD_SIZE", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE",
+                 "MPI_LOCALNRANKS", "PALS_LOCAL_SIZE", "PMI_LOCAL_SIZE"):
+        raw = os.environ.get(name, "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    if (slurm := slurm_tasks_here()) is not None and slurm > 0:
+        return slurm
+    slurm_per_node = os.environ.get("SLURM_NTASKS_PER_NODE", "").strip()
+    if slurm_per_node:
+        leading = slurm_per_node.split("(", 1)[0].strip()
+        if leading.isdigit() and int(leading) > 0:
+            return int(leading)
+    if os.environ.get("SLURM_NNODES") == "1" or os.environ.get("SLURM_STEP_NUM_NODES") == "1":
+        slurm_tasks = os.environ.get("SLURM_NTASKS", "").strip()
+        if slurm_tasks.isdigit() and int(slurm_tasks) > 0:
+            return int(slurm_tasks)
+    return 1
+
+
 def preallocate_gpu_pool() -> None:
     """Hold XLA's pool to 95% of each GPU (`DEW_SHARE`) for a training process, preallocated, unless the
-    run named its fraction (`FRACTIONS`): a run that names its preallocation or its allocator alone keeps
-    them and is held to Dew's share, where JAX held a pool that grows to 75%; under the platform's
-    allocator, which holds no pool, nothing.
+    run named its fraction (`FRACTIONS`), and configure lazy pinned host memory capped from system RAM for
+    host activation offloading (`HOST_PREALLOCATE`, `HOST_LIMIT_MB`; row 19027).
 
     A pool that grows takes a step's temporaries only in a new region from the part of its limit it has
     not taken (`dew.training.memory.placeable`), so the regions it holds decide what fits: on an H100 SXM,
@@ -430,8 +474,15 @@ def preallocate_gpu_pool() -> None:
     once how to get Dew's."""
     if backend_open():
         return
-    if cuda_plugin() and allocator() != "platform" and not any(name in os.environ for name in FRACTIONS):
+    if not cuda_plugin():
+        return
+    if allocator() != "platform" and not any(name in os.environ for name in FRACTIONS):
         write_share(DEW_SHARE, "dew")
+    os.environ.setdefault(HOST_PREALLOCATE, "false")
+    if HOST_LIMIT_MB not in os.environ:
+        local_ranks = _local_process_count()
+        limit_mb = max(1, int(host_memory_bytes() * HOST_MEMORY_SHARE) // local_ranks // (1024 * 1024))
+        os.environ[HOST_LIMIT_MB] = str(limit_mb)
 
 
 def cuda_builds() -> list[str]:

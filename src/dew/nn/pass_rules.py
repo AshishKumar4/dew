@@ -36,7 +36,7 @@ from .. import _cache
 from .._records import ADDED
 from .activations import logistic
 from .derivative_kinds import Protected
-from .derivatives import contracted, declared_derivative, declared_tangent
+from .derivatives import contracted, declared_tangent
 from .precision import at_least_fp32, rms_statistics
 from .sharding import LogicalAxes, constrained, residual_axes, sums_first
 
@@ -252,6 +252,57 @@ class TimedStep(NamedTuple):
     step: jax.Array | float
 
 
+def split_slots(values: jax.Array, dtype=None) -> tuple[jax.Array, ...]:
+    """Split a leading `[blocks, ...]` axis once via `lax.split` + `squeeze`, casting each slot to `dtype`
+    when given, so JAX's transpose concatenates cotangents instead of emitting per-slot `pad` + `add`."""
+    blocks = values.shape[0]
+    parts = jax.lax.split(values, (1,) * blocks, axis=0)
+    if dtype is None:
+        return tuple(jnp.squeeze(part, axis=0) for part in parts)
+    return tuple(jnp.squeeze(part, axis=0).astype(dtype) for part in parts)
+
+
+def sum_slots(slots: tuple[jax.Array, ...]) -> jax.Array:
+    """Sum a non-empty tuple of FP32 slot arrays using a balanced binary tree matching `jnp.sum` without
+    materializing a stacked `[blocks, ...]` FP32 array."""
+    level = list(slots)
+    while len(level) > 1:
+        nxt = [level[i] + level[i + 1] for i in range(0, len(level) - 1, 2)]
+        if len(level) % 2:
+            nxt.append(level[-1])
+        level = nxt
+    return level[0]
+
+
+class SpanOffsets(NamedTuple):
+    """Compact stream-dtype representation of a spanned pass's FP32 sub-block offsets: carries
+    `(entered, endpoints)` with batch axis at 1 (`[1, ...]` and `[blocks, ...]`, reusing
+    `SPANNED_ENDPOINTS`) instead of duplicating FP32 `[blocks, ...]` offset histories across passes."""
+
+    entered: jax.Array
+    endpoints: jax.Array
+    bundle: object | None = None
+
+    def materialize(self) -> jax.Array:
+        wide = at_least_fp32(self.endpoints.dtype)
+        opened = jnp.concatenate([self.entered, self.endpoints[:-1]], axis=0)
+        return self.endpoints.astype(wide) - opened.astype(wide)
+
+    def slots(self, dtype=None) -> tuple[jax.Array, ...]:
+        """Per-block offsets `(endpoints[i] - opened[i])` via one `lax.split`, avoiding full stacked FP32
+        offset materialization and per-slot pad-add transposes."""
+        wide = at_least_fp32(self.endpoints.dtype)
+        eps = split_slots(self.endpoints)
+        first = jnp.squeeze(self.entered, axis=0)
+        prevs = (first, *eps[:-1])
+        out = tuple(ep.astype(wide) - prev.astype(wide) for ep, prev in zip(eps, prevs, strict=True))
+        return out if dtype is None else tuple(o.astype(dtype) for o in out)
+
+    def total(self) -> jax.Array:
+        """Balanced sum of the FP32 sub-block offsets without stacking a `[blocks, ...]` array."""
+        return sum_slots(self.slots())
+
+
 class MemoryBank(NamedTuple):
     """A bank and the memory lanes beside it, sharing its token axes: a residual-read loop's offsets lead with
     their blocks (`[blocks, B, S, D]`), a messaged loop's summaries with their rows (`[B, S, blocks, D]`); the
@@ -261,13 +312,14 @@ class MemoryBank(NamedTuple):
     reads them (`CrossPassMemory`), so no pass computes an update no pass reads; a first pass leaves its
     lanes at zero."""
 
-    point: jax.Array
+    point: jax.Array | SpanOffsets
     lanes: jax.Array
-    pending: jax.Array
+    pending: jax.Array | None = None
 
 
 def bank_point(bank):
-    return bank.point if isinstance(bank, MemoryBank) else bank
+    raw = bank.point if isinstance(bank, MemoryBank) else bank
+    return raw.materialize() if isinstance(raw, SpanOffsets) else raw
 
 
 def over_streams(weights, ndim: int) -> jax.Array:
@@ -730,16 +782,26 @@ class ResidualReads:
         return grid.reshape((*grid.shape[:-2], self.read_at.rows))
 
 
-def initial_bank(reads: ResidualReads, point: jax.Array, stream):
+def initial_bank(reads: ResidualReads, point: jax.Array | SpanOffsets, stream, *,
+                 keep_pending: bool = True):
     """A first pass's bank of its offsets `point` `[blocks, B, S, D]`: under memory lanes, the lanes at zero
     in the `stream` dtype and the offsets' total pending (`MemoryBank.pending`), which the next evaluation
     moves them toward at its own row; under the writer's timing (`ResidualReads.memory_written`), each lane
-    that total in the `stream` dtype, which the next evaluation reads as it is; a memory-free point alone."""
+    that total in the `stream` dtype, which the next evaluation reads as it is; a memory-free point alone.
+    With `keep_pending=False` (internal `walk.latest` loops), `pending` is omitted and derived from
+    `point`."""
     if not reads.memory_lanes:
         return point
-    pending = jnp.sum(point, axis=0, keepdims=True)
-    start = pending.astype(stream) if reads.memory_written else jnp.zeros_like(pending, stream)
-    lanes = jnp.broadcast_to(start, (reads.memory_lanes, *point.shape[1:]))
+    tail_shape = point.entered.shape[1:] if isinstance(point, SpanOffsets) else point.shape[1:]
+    if reads.memory_written or keep_pending:
+        offsets = point.materialize() if isinstance(point, SpanOffsets) else point
+        total = jnp.sum(offsets, axis=0, keepdims=True)
+        start = total.astype(stream) if reads.memory_written else jnp.zeros_like(total, stream)
+        pending = total if keep_pending else None
+    else:
+        start = jnp.zeros_like(point.entered if isinstance(point, SpanOffsets) else point[:1], stream)
+        pending = None
+    lanes = jnp.broadcast_to(start, (reads.memory_lanes, *tail_shape))
     return MemoryBank(point, lanes, pending)
 
 
@@ -830,8 +892,9 @@ def walked_point(row: Steps, first, latest, slope):
     `latest + h v`, its first stage's slope `v`."""
     if isinstance(latest, MemoryBank):
         # The lanes and the total the latest evaluation wrote, whatever point the walk reads next.
-        return latest._replace(point=_point(row, first.point, latest.point, slope, jnp.where))
-    return _point(row, first, latest, slope, _namespace(first, latest, slope).where)
+        return latest._replace(point=_point(row, bank_point(first), bank_point(latest), slope, jnp.where))
+    return _point(row, bank_point(first), bank_point(latest), slope,
+                  _namespace(bank_point(first), bank_point(latest), slope).where)
 
 
 def _point(row: Steps, first, latest, slope, where):
@@ -844,9 +907,11 @@ def walked_moved(row: Steps, first, latest, slope, offsets):
     """The walk `(latest, slope)` moved by evaluation `row`'s offsets `G`: the new estimate; an Euler step
     `latest + h (G - X)`; a Heun step's slope `v = G - X`, then `latest + h/2 (v + G - X)`."""
     if isinstance(latest, MemoryBank):
-        point, slope = _moved(row, first.point, latest.point, slope, offsets.point, jnp.where)
+        point, slope = _moved(row, bank_point(first), bank_point(latest), slope, bank_point(offsets),
+                              jnp.where)
         return offsets._replace(point=point), slope
-    return _moved(row, first, latest, slope, offsets, _namespace(first, latest, slope, offsets).where)
+    f, l_, o = bank_point(first), bank_point(latest), bank_point(offsets)
+    return _moved(row, f, l_, slope, o, _namespace(f, l_, slope, o).where)
 
 
 def _moved(row: Steps, first, latest, slope, offsets, where):
@@ -937,10 +1002,23 @@ def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weigh
     own `offsets`, the stream's sum of them, its departure by the loop's core read added in the read's launch
     (`DepthAttention.shifted`), its sources' keys the loop's (`loop_core_keys`) where its reads hold keys."""
     stream = state.dtype
-    blocks = offsets.shape[0]
-    previous = jnp.zeros_like(offsets) if point is None else point
-    values = (anchor.astype(stream), *(previous[index].astype(stream) for index in range(blocks)),
-              *(offsets[index].astype(stream) for index in range(blocks)))
+    if isinstance(offsets, SpanOffsets):
+        off_slots = offsets.slots(stream)
+    elif isinstance(offsets, tuple):
+        off_slots = tuple(slot.astype(stream) for slot in offsets)
+    else:
+        off_slots = split_slots(offsets, stream)
+    blocks = len(off_slots)
+    if point is None:
+        zero_slot = jnp.zeros_like(off_slots[0])
+        prev_slots = (zero_slot,) * blocks
+    elif isinstance(point, SpanOffsets):
+        prev_slots = point.slots(stream)
+    elif isinstance(point, tuple):
+        prev_slots = tuple(slot.astype(stream) for slot in point)
+    else:
+        prev_slots = split_slots(point, stream)
+    values = (anchor.astype(stream), *prev_slots, *off_slots)
     valid = None if point is not None else jnp.asarray([1.0, *(0.0,) * blocks, *(1.0,) * blocks], jnp.float32)
     keys = (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
             else None)
@@ -1016,6 +1094,12 @@ def draw_reads(model, x) -> None:
         model.loop_memory.read(jnp.broadcast_to(x, (reads.memory_lanes, *x.shape)), rows)
 
 
+def stacked_zeros(leaf: jax.Array, count: int, dtype=None) -> jax.Array:
+    """`[count, *leaf.shape]` zeros in `dtype` (or `leaf.dtype`), preserving `leaf`'s Explicit/Manual
+    placement (`jnp.zeros_like(leaf, dtype)` broadcast along axis 0)."""
+    return jnp.broadcast_to(jnp.zeros_like(leaf, dtype)[None], (count, *leaf.shape))
+
+
 def exit_buffers(model, x, count: int, states: bool, outputs: bool, gated: bool) -> tuple:
     """A drawn count's passes' exits carried across its scan (`looping._Passes.counted_step`), each zero for
     each of `count` passes, a row a pass: the exit state (`states`, shaped as the pass's input `x`), its
@@ -1025,7 +1109,7 @@ def exit_buffers(model, x, count: int, states: bool, outputs: bool, gated: bool)
     zero = jnp.zeros_like(x)
     normed = model.exit_states(zero) if outputs or gated else None
     exits = (zero if states else None, normed if outputs else None, normed if gated else None)
-    return tuple(None if leaf is None else jnp.zeros((count, *leaf.shape), leaf.dtype) for leaf in exits)
+    return tuple(None if leaf is None else stacked_zeros(leaf, count) for leaf in exits)
 
 
 def scan_left(state: tuple, exited) -> tuple[tuple, tuple]:
@@ -1055,14 +1139,10 @@ def _read(value: jax.Array, tap: jax.Array) -> jax.Array:
     return value
 
 
-def _read_forward(value: jax.Array, tap: jax.Array):
-    # The value handed back as it came (a saving rule's own operand, `derivatives.marked`), so a switch
-    # reading it saves the parameter it was given for its backward, no output of its own.
-    return value, None
-
-
-def _read_backward(residuals, cotangent):
-    return None, cotangent
+def _read_tangent(primals, tangents):
+    # The value handed back as it came, its tangent the tap's alone (`_tapped`): reverse mode transposes to
+    # `(Zero, cotangent)` without saving any residual of its own, and forward mode propagates through taps.
+    return primals[0], tangents[1]
 
 
 def _relay_tangent(primals, tangents):
@@ -1076,13 +1156,38 @@ _tap = contracted("test_a_loops_gradient_taps_hold_every_order")(
 """A zero shaped as a parameter, its tangent the parameter's: where its gradient gathers (`gradient_taps`)."""
 
 _tapped = contracted("test_a_loops_gradient_taps_hold_every_order")(
-    declared_derivative(Protected(), _read, _read_forward, _read_backward))
+    declared_tangent(Protected(), _read, _read_tangent))
 """A parameter read through its tap (`taps_read`): its value, its gradient the tap's alone, the parameter
 itself saved for the backward, never a value of the read's own."""
 
 _relayed = contracted("test_a_loops_gradient_taps_hold_every_order")(
     declared_tangent(Protected(), lambda tap: tap, _relay_tangent))
 """A tap a pass that runs hands on (`taps_relayed`): its value, its tangent a value of its own."""
+
+
+def window_param_trees(model: nn.Module, views: Sequence) -> tuple[dict, dict, Callable]:
+    """The parameter subtrees of `model` read by `views` (each layer in `views` or non-layer loop params),
+    returning `(read_params, unread_params, is_active)` where `is_active(leaf)` selects floating leaves on
+    the active mesh (`gradient_taps`, `loop_window._split_window_params`)."""
+    from .backbones.decoder_stack import PassView
+    from .backbones.layer_names import group_layers
+
+    parts = [part for view in views
+             for part in ((view,) if isinstance(view, PassView) else (view.block, view.coda))]
+    read = {layer for part in parts for layer in range(part.first, part.first + part.count)}
+    mesh = jax.sharding.get_abstract_mesh()
+
+    def is_active(leaf) -> bool:
+        return (isinstance(leaf, jax.Array) and jnp.issubdtype(leaf.dtype, jnp.inexact)
+                and (not mesh.explicit_axes or jax.typeof(leaf).sharding.mesh == mesh))
+
+    selected, rest = {}, {}
+    for name, tree in model.variables.get('params', {}).items():
+        if (run := group_layers(name)) is None or not read.isdisjoint(run):
+            selected[name] = tree
+        else:
+            rest[name] = tree
+    return selected, rest, is_active
 
 
 def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
@@ -1098,30 +1203,22 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
     (`loop_gathering._placed_passes`: the embedding and the head, which no pass reads). A leaf untapped, such
     a one or integer codes (a frozen low-precision bank's), the passes read as it is, None in its place, no
     tap of it carried across them, beside its layer's tapped leaves; None while the parameters are made."""
-    from .backbones.decoder_stack import PassView
-    from .backbones.layer_names import group_layers
-
     if model.is_initializing() or model.is_mutable_collection('params'):
         return None
-    parts = [part for view in views
-             for part in ((view,) if isinstance(view, PassView) else (view.block, view.coda))]
-    read = {layer for part in parts for layer in range(part.first, part.first + part.count)}
-    mesh = jax.sharding.get_abstract_mesh()
-
-    def tapped(leaf):
-        return _tap(leaf) if jnp.issubdtype(leaf.dtype, jnp.inexact) and (
-            not mesh.explicit_axes or jax.typeof(leaf).sharding.mesh == mesh) else None
-
-    taps = {name: jax.tree.map(tapped, tree) for name, tree in model.variables.get('params', {}).items()
-            if (run := group_layers(name)) is None or not read.isdisjoint(run)}
+    selected, _, is_active = window_param_trees(model, views)
+    taps = {name: jax.tree.map(lambda leaf: _tap(leaf) if is_active(leaf) else None, tree)
+            for name, tree in selected.items()}
     return {name: tree for name, tree in taps.items() if jax.tree.leaves(tree)}
 
 
 def _through_taps(read: Callable, params: dict, taps: dict) -> dict:
     """`params` with each tapped leaf (`gradient_taps`) `read(leaf, tap)`, every other as it is."""
-    return {**params, **{name: jax.tree.map(lambda tap, leaf: leaf if tap is None else read(leaf, tap), tap,
-                                            params[name], is_leaf=lambda leaf: leaf is None)
-                         for name, tap in taps.items()}}
+    from dew.batch import dicts
+
+    return {**params, **{
+        name: jax.tree.map(lambda tap, leaf: leaf if tap is None else read(leaf, tap),
+                           dicts(tap), dicts(params[name]), is_leaf=lambda leaf: leaf is None)
+        for name, tap in taps.items()}}
 
 
 def taps_stopped(function: Callable, taps: dict | None) -> Callable:

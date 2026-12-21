@@ -139,6 +139,20 @@ names, so a block reads it without importing a recurrence's kernels."""
 RETAINED = _cache.RETAINED
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
+OFFLOADED = _cache.OFFLOADED
+"""Names a checkpoint rung explicitly offloads to pinned host memory."""
+
+
+def coalesced_context() -> bool:
+    """Whether `ATTENTION_KEPT` and `CONTEXT` share the active rung's retention tier (both saved on device
+    or both offloaded to host), so ungated template attention reuses `ATTENTION_KEPT` without duplicating
+    `CONTEXT`."""
+    retained = RETAINED.value
+    if Residual.ATTENTION_KEPT not in retained or Residual.CONTEXT not in retained:
+        return False
+    offloaded = OFFLOADED.value
+    return (Residual.ATTENTION_KEPT in offloaded) == (Residual.CONTEXT in offloaded)
+
 
 def chain_names() -> tuple[str, ...]:
     """The names a gated MLP's recipe chain keeps its products under (`projections.recipe_chain`'s `names`):
@@ -175,10 +189,12 @@ def recomputed_levels() -> bool:
 
 
 @contextlib.contextmanager
-def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = ()):
-    """Install a rung's recomputed and retained names; None restores a trace with no rung."""
+def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = (),
+                offloaded: tuple[str, ...] = ()):
+    """Install a rung's recomputed, retained and offloaded names; None restores a trace with no rung."""
     with (RECOMPUTED(new_value=None if names is None else tuple(names)),
-          RETAINED(new_value=tuple(retained))):
+          RETAINED(new_value=tuple(retained)),
+          OFFLOADED(new_value=tuple(offloaded))):
         yield
 
 

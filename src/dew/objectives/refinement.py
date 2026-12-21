@@ -543,7 +543,9 @@ def estimate(applied: jax.Array | tuple, at: MemoryBank) -> MemoryBank: ...
 def estimate(applied: jax.Array | tuple, at: FieldPoint) -> FieldPoint:
     """Keep a query's complete state for teacher continuation, and validate its offset and lane geometry."""
     if isinstance(applied, MemoryBank) and isinstance(at, MemoryBank):
-        if all(jnp.shape(made) == jnp.shape(given) for made, given in zip(applied, at, strict=True)):
+        if (jax.tree.structure(applied) == jax.tree.structure(at)
+                and all(jnp.shape(made) == jnp.shape(given)
+                        for made, given in zip(jax.tree.leaves(applied), jax.tree.leaves(at), strict=True))):
             return applied
     elif isinstance(applied, jax.Array) and isinstance(at, jax.Array) and applied.shape == at.shape:
         return applied

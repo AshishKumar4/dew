@@ -925,24 +925,10 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # than every merge site's `[B, S, blocks, D]` one held live to the pass's end (row 11713); every
             # run a pass's bank reaches is one of these, its message blocks' among them (row 11821).
             x, prior_bank = formed_together(x, prior_bank)
-        inputs = None if per_layer_input is None else per_layer_input.span(first, count)
         periodic = isinstance(run, PipelineStage)
-        store = kv_store if count == 1 or specs[first].kv_shared else None
-        if periodic:
-            store = None
-            if inputs is not None:
-                # The layer axis `[B, S, L, ...]`, split into repeats of the period `[B, S, L / period,
-                # period, ...]`, scans over the repeats.
-                period = len(run.specs)
-                inputs = jax.tree.map(lambda leaf, period=period: leaf.reshape(
-                    *leaf.shape[:2], leaf.shape[2] // period, period, *leaf.shape[3:]), inputs)
-
-        read_rows = (prior_bank.rows(first, count) if isinstance(prior_bank, ReadBank | PeriodReads) or (
-            isinstance(prior_bank, SpanReads) and prior_bank.parameters is not None) else None)
-        if periodic and read_rows is not None:
-            period = len(run.specs)
-            read_rows = jax.tree.map(lambda leaf, width=period: leaf.reshape(
-                -1, width, *leaf.shape[1:]), read_rows)
+        inputs, store, read_rows = _run_inputs_and_rows(
+            run, specs[first], first, count, periodic=periodic, kv_store=kv_store,
+            per_layer_input=per_layer_input, prior_bank=prior_bank)
 
         def step(layer, carry, per_layer_input, store, *, row=None, bank=prior_bank):
             # A provider writes its keys and values into the store it is given; inside a lifted
@@ -964,16 +950,20 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 # where its sublayers read apart, the stream before it where its mixer differences against it.
                 bank = (PassRead(applied, None if row.mid is None else bank, row.mid, bank.differential)
                         if row.mid is not None or bank.differential else None)
-            banked = {} if bank is None else {'prior_bank': bank}
-            out = layer(carry, train=train, decode=decode, kv_store=written,
-                        per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)
+            if bank is None:
+                out = layer(carry, train=train, decode=decode, kv_store=written,
+                            per_layer_input=per_layer_input, attention_metadata=attention_metadata)
+            else:
+                out = layer(carry, train=train, decode=decode, kv_store=written,
+                            per_layer_input=per_layer_input, attention_metadata=attention_metadata,
+                            prior_bank=bank)
             if applied is not None:
                 out = applied.unshifted(out)
             changes = {} if written is None or store is None else {
                 name: value for name, value in written.items() if value is not store.get(name)}
             return (out if span is None else span.carried(out)), changes
 
-        stepped = (functools.partial(step, row=jax.tree.map(lambda leaf: leaf[0], read_rows))
+        stepped = (functools.partial(step, row=_first_read_row(prior_bank, read_rows))
                    if count == 1 and read_rows is not None else step)
         if fetching:
             # Scan variables are xs, not closed-over bank slices. Native
@@ -1002,11 +992,11 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                                      first=first, period=len(run.specs) if periodic else 1)
         elif len(runs) == 1 and _spans_alone(prior_bank, run, x, periodic=periodic, train=train,
                                              decode=decode, fetching=fetching, store=store, inputs=inputs):
-            # The pass's one run, each sub-block's endpoint held once for the reverse (`spanned.spanned_run`).
+            kept = _kept_without_a_rung(remat) if remat is None or remat.recompute else None
             return spanned_run(run, x if prior_bank is None else SpanCarry(x, prior_bank.state), prior_bank,
                                read_rows, attention_metadata=attention_metadata, first=first,
-                               period=len(run.specs) if periodic else 1,
-                               kept=_kept_without_a_rung(remat) if remat is None or remat.recompute else None)
+                               period=len(run.specs) if periodic else 1, kept=kept,
+                               chunk=remat.spanned_chunk if isinstance(remat, RematPolicy) else None)
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
@@ -1016,6 +1006,31 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                                  fetching=fetching, train=train, decode=decode, remat=remat,
                                  read_rows=read_rows)
     return x
+
+
+def _run_inputs_and_rows(run, first_spec: LayerSpec, first: int, count: int, *, periodic: bool,
+                         kv_store, per_layer_input, prior_bank):
+    """Prepare per-layer inputs, KV store, and residual-read rows for one scanned or singleton run."""
+    inputs = None if per_layer_input is None else per_layer_input.span(first, count)
+    store = None if periodic else (kv_store if count == 1 or first_spec.kv_shared else None)
+    if periodic and inputs is not None:
+        period = len(run.specs)
+        inputs = jax.tree.map(lambda leaf, period=period: leaf.reshape(
+            *leaf.shape[:2], leaf.shape[2] // period, period, *leaf.shape[3:]), inputs)
+    read_rows = (prior_bank.rows(first, count) if isinstance(prior_bank, ReadBank | PeriodReads) or (
+        isinstance(prior_bank, SpanReads) and prior_bank.parameters is not None) else None)
+    if periodic and read_rows is not None:
+        period = len(run.specs)
+        read_rows = jax.tree.map(lambda leaf, width=period: leaf.reshape(
+            -1, width, *leaf.shape[1:]), read_rows)
+    return inputs, store, read_rows
+
+
+def _first_read_row(prior_bank, read_rows):
+    """Row for a singleton run (`count == 1`): already squeezed when `PeriodReads` pre-split its groups."""
+    if isinstance(prior_bank, PeriodReads) and prior_bank.split_groups:
+        return read_rows
+    return jax.tree.map(lambda leaf: leaf[0], read_rows)
 
 
 def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int, periodic: bool,
@@ -1107,7 +1122,7 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     scanning = nn.scan(scanned, variable_axes={nn.DenyList(apart) if apart else True: 0},
                        variable_broadcast=whole or False, variable_carry='cache' if carried else False,
                        split_rngs={True: True}, length=repeats, metadata_params={nn.PARTITION_NAME: None},
-                       check_constancy_invariants=not decode)
+                       check_constancy_invariants=not decode and run.is_initializing())
     if experts:
         # The expert kernels moved out of the scanned params into the collection it broadcasts.
         scanning = nn.map_variables(scanning, ('params', BANKED_EXPERTS), init=False, mutable=False,
@@ -1450,11 +1465,18 @@ class PipelineStage(nn.Module):
 
     @nn.compact
     def __call__(self, x, per_layer_input=None, attention_metadata=None, *, train: bool | None = None,
-                 decode: bool = False, kv_store=None, prior_bank=None):
+                 decode: bool = False, kv_store=None, prior_bank=None,
+                 layer_slice: tuple[int, int] | None = None):
         # A period's scan calls it as it calls a layer, which leaves nothing a later layer reads.
         assert kv_store is None, "a stage's or a period's layers leave nothing a later layer reads"
+        groups = self.groups
+        if layer_slice is not None:
+            start, stop = layer_slice
+            if len(self.groups) != len(self.specs) or any(count != 1 for _, count in self.groups):
+                raise ValueError("layer_slice requires singleton stage groups")
+            groups = self.groups[start:stop]
         # Singleton layers and scanned runs alike are built from this stage's own indices.
-        return run_stack(self.layers, self._block, self.specs, self.groups, x,
+        return run_stack(self.layers, self._block, self.specs, groups, x,
                          train=self.train if train is None else train, decode=decode, kv_store=None,
                          per_layer_input=per_layer_input, attention_metadata=attention_metadata,
                          prior_bank=prior_bank)

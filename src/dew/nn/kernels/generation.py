@@ -19,7 +19,6 @@ import inspect
 import itertools
 import logging
 import math
-import os
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -1335,23 +1334,13 @@ def gpu_placed() -> bool:
 @_fact
 @functools.cache
 def host_memory_share() -> int:
-    """A CPU device's share of the memory this process can hold, in bytes: the least of its host's physical
-    memory, its control groups' limits (`_cgroups.memory_limits`: a container's, a service's) and its address
-    space's (`RLIMIT_AS`), over the process's CPU devices, which share it (a forced count of them). Read once
-    a process, which none of them changes in, where every attention call a trace sized read the files again
-    (a measurable share of a U-Net layout cell's draws)."""
-    import resource
-
+    """A CPU device's share of the memory this process can hold, in bytes (`dew._devices.host_memory_bytes`),
+    over the process's CPU devices, which share it (a forced count of them)."""
     import jax
 
-    from dew import _cgroups
+    from dew._devices import host_memory_bytes
 
-    limits = [os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
-              *(limit for _, limit in _cgroups.memory_limits())]
-    address, _ = resource.getrlimit(resource.RLIMIT_AS)
-    if address != resource.RLIM_INFINITY:
-        limits.append(address)
-    return min(limits) // max(1, jax.local_device_count('cpu'))
+    return host_memory_bytes() // max(1, jax.local_device_count('cpu'))
 
 
 @_fact

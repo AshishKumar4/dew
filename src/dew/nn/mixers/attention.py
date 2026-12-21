@@ -1809,14 +1809,14 @@ class CausalSelfAttention(nn.Module):
         extra = ({"dropout_rate": self.ctx.attention_dropout_rate, "dropout_rng": self.make_rng("dropout"),
                   "deterministic": False} if dropping else
                  {"implementation": implementation, "max_segments": max_segments})
-        return checkpoint_name(scaled_dot_product_attention(
+        return scaled_dot_product_attention(
             query, key, value, dtype=self.ctx.dtype, precision=self.ctx.precision,
             force_fp32_for_softmax=self.ctx.force_fp32_for_softmax, wide_logits=self.ctx.wide_logits,
             causal=causal, sliding_window=window, mask=mask, bias=bias, sinks=sinks,
             softcap=self.ctx.attn_logit_softcap, segment_ids=documents, block_groups=blocks,
             image_groups=images, key_valid=valid, key_runs=runs, places=held, query_slots=query_slots,
-            query_prologue=query_prologue, key_prologue=key_prologue, output_hook=output_hook, **extra),
-            Residual.CONTEXT)
+            query_prologue=query_prologue, key_prologue=key_prologue, output_hook=output_hook,
+            context_named=True, **extra)
 
     def _decode_step(self, store: KVStore, query_step: jax.Array,
                      dense_kv: tuple[jax.Array, jax.Array] | Callable[[], tuple[jax.Array, jax.Array]],
