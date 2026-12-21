@@ -506,6 +506,7 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
     ctx_mismatched, _, _, _ = run(
         RematPolicy(save=(Residual.ATTENTION_KEPT,), offload=(Residual.CONTEXT,)), output_gate=False)
     assert ctx_ungated == 0 and ctx_gated > 0 and ctx_mismatched > 0
+    _check_grouped_query_context_tag()
     v_leaves = [v for p, v in jax.tree_util.tree_leaves_with_path(g_remat)
                 if "layers_" in "/".join(str(k) for k in p) and "v_proj" in "/".join(str(k) for k in p)]
     assert len(v_leaves) == 4 and all(bool(jnp.any(v != 0)) for v in v_leaves)
@@ -541,3 +542,70 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
             seeds=16,
             truth_fn=_eval(m_f64, "reference", wide=True),
         )
+
+
+def _check_grouped_query_context_tag() -> None:
+    """Row 19268: single-query noncausal grouped-query `attention_kernel(..., context_named=True)` preserves
+    the `Residual.CONTEXT` checkpoint tag on the final regrouped output (with and without an `output_hook`)
+    so a `CONTEXT`-only `RematPolicy` saves or offloads it."""
+    from jax.core import ShapedArray
+
+    from dew.nn.attention import attention_kernel
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.kernels.templates import attention as attn_template
+    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.programs import equations
+
+    key = jax.random.key(19268)
+    k1, k2, k3 = jax.random.split(key, 3)
+    q = jax.random.normal(k1, (2, 1, 4, 16), jnp.float32) * 0.2
+    k = jax.random.normal(k2, (2, 8, 2, 16), jnp.float32) * 0.2
+    v = jax.random.normal(k3, (2, 8, 2, 16), jnp.float32) * 0.2
+    kv_lens = jnp.asarray([5, 7], jnp.int32)
+    gate_val = jnp.full((2, 1, 4, 16), 0.75, jnp.float32)
+    hook = Hook(lambda y, g: y * g, (Side(gate_val, attn_template.Kind.OUTPUT),))
+    save_policy = RematPolicy(save=(Residual.CONTEXT,)).checkpoint_policy()
+    offload_policy = RematPolicy(offload=(Residual.CONTEXT,)).checkpoint_policy()
+
+    for out_hook in (None, hook):
+        def body(qi, ki, vi, h=out_hook):
+            return attention_kernel(
+                qi, ki, vi, causal=False, key_value_seq_lengths=kv_lens,
+                output_hook=h, context_named=True,
+            )
+
+        def block(qi, ki, vi, fn=body):
+            return jnp.tanh(fn(qi, ki, vi))
+
+        traced = jax.make_jaxpr(body)(q, k, v)
+        ctx_eqns = [
+            eqn for eqn in equations(traced.jaxpr)
+            if eqn.primitive.name == "name" and eqn.params.get("name") == Residual.CONTEXT
+        ]
+        assert len(ctx_eqns) == 1, (out_hook, ctx_eqns)
+        aval = ctx_eqns[0].outvars[0].aval
+        assert isinstance(aval, ShapedArray) and tuple(aval.shape) == (2, 1, 4, 16), ctx_eqns[0]
+        # Verify the tagged regrouped context is actually saved/offloaded by CONTEXT-only policies.
+        for label, pol in (("save", save_policy), ("offload", offload_policy)):
+            rematted = jax.checkpoint(block, policy=pol)
+            vjp_jaxpr = jax.make_jaxpr(lambda qi, ki, vi, fn=rematted: jax.vjp(fn, qi, ki, vi)[1](
+                jnp.ones((2, 1, 4, 16), jnp.float32)))(q, k, v)
+            remat_eqns = [e for e in equations(vjp_jaxpr.jaxpr) if e.primitive.name == "remat2"]
+            assert remat_eqns, (label, out_hook)
+            g_remat = jax.grad(lambda qi, ki, vi, fn=rematted: jnp.sum(fn(qi, ki, vi) ** 2))(q, k, v)
+            g_plain = jax.grad(lambda qi, ki, vi, fn=block: jnp.sum(fn(qi, ki, vi) ** 2))(q, k, v)
+            np.testing.assert_array_equal(np.asarray(g_remat), np.asarray(g_plain))
+        # Confirm offload policy emits a host-space `device_put` for the tagged context residual.
+        off_fn = jax.checkpoint(block, policy=offload_policy)
+        off_jaxpr = jax.make_jaxpr(
+            jax.grad(lambda qi, ki, vi, fn=off_fn: jnp.sum(fn(qi, ki, vi) ** 2)))(q, k, v)
+        assert any(
+            e.primitive.name == "device_put"
+            and any(
+                (isinstance(d, jax.sharding.Sharding) and d.memory_kind == "pinned_host")
+                or d == jax.memory.Space.Host
+                or "pinned_host" in str(d)
+                for d in e.params.get("devices", ())
+            )
+            for e in equations(off_jaxpr.jaxpr)
+        ), (out_hook, list(equations(off_jaxpr.jaxpr)))

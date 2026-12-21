@@ -251,6 +251,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
         self._started = False
         self._saved: Mapping[str, object] | None = None
         self._state: Mapping[str, object] | None = None
+        self._balance_dealing: str | None = None
         self._statistics = _PublishedCounts()
         # Its plan's record, which no read moves, held as a shared mapping (`SharedMapping`), its parts each
         # written once; its positions' text, each member's written once while its positions hold it
@@ -283,8 +284,13 @@ class _PerShare(Forwarding, Iterator[Batch]):
         before the first read (a resume's fresh state, `dew.training._fit.resumed_on`) starts none, so a
         replacement whose saved plan `set_state` refuses never started its prefetch (data.md §10)."""
         if self._read is None:
-            made = self._open()
-            self._name(made.rules)
+            from dew.data.balance import using_dealing
+
+            with using_dealing(self._balance_dealing):
+                made = self._open()
+            noted = ({**made.rules, "balance": self._balance_dealing}
+                     if self._balance_dealing is not None else made.rules)
+            self._name(noted)
             self._read = iter(made.read)
             self._started = False
             if self._saved is not None:
@@ -341,7 +347,10 @@ class _PerShare(Forwarding, Iterator[Batch]):
                 ".elastic() on the chain")
         self._plan.check(written, resume=self._resume)
         rules = record(written.get("rules", {}), "saved data plan rules")
-        made = self._open()
+        from dew.data.balance import legacy_dealing, noted_rules, open_with_dealing
+
+        dealing = legacy_dealing(rules)
+        made = open_with_dealing(self._open, dealing)
         # The rules its read takes as it is made, compared before the read restores anything; refused, the
         # reader reads on as it stood.
         lowered_alike(written, made.rules)
@@ -349,7 +358,8 @@ class _PerShare(Forwarding, Iterator[Batch]):
         # Every check passed: the read, the rules its positions name and its position taken together.
         self.close()
         self._statistics.publish(None)
-        self._name(made.rules)
+        self._balance_dealing = dealing
+        self._name(noted_rules(made.rules, dealing))
         self._read, self._started, self._saved = read, False, saved
 
     def _grain_restores(self, made: pygrain.IterDataset[Batch] | pygrain.DatasetIterator[Batch],

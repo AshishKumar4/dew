@@ -411,20 +411,69 @@ def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_ru
         resumed.set_state(earlier)
     assert "rules.balance" in refused.value.differs, refused.value.differs
 
-    # Legacy `"row-shard-strata"` checkpoints are refused explicitly under `"rules.balance"` too (row 18905).
-    def legacy_rule(value):
-        if isinstance(value, dict):
-            rules = value.get("rules")
-            if isinstance(rules, dict) and rules.get("balance") == WorkBalance.DEALING:
-                value = {**value, "rules": {**rules, "balance": "row-shard-strata"}}
-            return {name: legacy_rule(held) for name, held in value.items()}
-        if isinstance(value, list):
-            return [legacy_rule(held) for held in value]
-        return value
+    # Row 19267: saved `"row-shard-strata"` checkpoints are admitted and replayed in their original
+    # dealing order across per-share and global reads (including changed share/shard counts), preserving
+    # `"row-shard-strata"` in subsequent saved cursors while new runs use `"contiguous-shard-strata"`.
+    from dew.data.balance import using_dealing
 
-    legacy_bytes = json.dumps(legacy_rule(state)).encode()
+    def _legacy_state(raw_bytes: bytes) -> bytes:
+        def rewrite(value):
+            if isinstance(value, dict):
+                rules = value.get("rules")
+                if isinstance(rules, dict) and rules.get("balance") == WorkBalance.DEALING:
+                    value = {**value, "rules": {**rules, "balance": WorkBalance.LEGACY_DEALING}}
+                return {name: rewrite(held) for name, held in value.items()}
+            if isinstance(value, list):
+                return [rewrite(held) for held in value]
+            return value
+
+        return json.dumps(rewrite(json.loads(raw_bytes))).encode()
+
+    # 1. Per-share streamed read: save under `LEGACY_DEALING`, resume on default `WorkBalance()`, verify
+    # exact next batches and preserved `LEGACY_DEALING` rule across chained saves.
+    with using_dealing(WorkBalance.LEGACY_DEALING), contextlib.closing(data.train(DataPartition())) as leg:
+        assert len(list(itertools.islice(leg, 2))) == 2
+        leg_saved = _legacy_state(leg.get_state())
+        expected_tail = [np.asarray(b["index"]).tolist() for b in itertools.islice(leg, 4)]
+    with contextlib.closing(data.train(DataPartition())) as resumed:
+        resumed.set_state(leg_saved)
+        got_first = [np.asarray(b["index"]).tolist() for b in itertools.islice(resumed, 2)]
+        chained_state = resumed.get_state()
+        got_rest = [np.asarray(b["index"]).tolist() for b in itertools.islice(resumed, 2)]
+    assert got_first + got_rest == expected_tail
+    assert WorkBalance.LEGACY_DEALING in chained_state.decode()
+    with contextlib.closing(data.train(DataPartition())) as chained:
+        chained.set_state(chained_state)
+        assert [np.asarray(b["index"]).tolist() for b in itertools.islice(chained, 2)] == expected_tail[2:]
+
+    # 2. Global indexed read: save under `LEGACY_DEALING` on 1 share x 2 row shards, resume on 2 shares x 1
+    # row shard; every resumed step matches the exact legacy step row set and preserves `LEGACY_DEALING`.
+    gdata = compile(Memory(rows(48)).batch(8, balance=WorkBalance(steps=3)), read="indexed", loading=READ)
+    with using_dealing(WorkBalance.LEGACY_DEALING), contextlib.closing(
+            gdata.train(DataPartition(row_multiple=2))) as gleg:
+        assert len(list(itertools.islice(gleg, 2))) == 2
+        gleg_saved = _legacy_state(gleg.get_state())
+        expected_steps = [sorted(int(x) for x in np.asarray(b["index"])) for b in itertools.islice(gleg, 3)]
+    # Fresh contiguous dealing differs from legacy strided dealing on the same window.
+    with contextlib.closing(gdata.train(DataPartition(row_multiple=2))) as fresh:
+        assert len(list(itertools.islice(fresh, 2))) == 2
+        fresh_steps = [sorted(int(x) for x in np.asarray(b["index"])) for b in itertools.islice(fresh, 3)]
+    assert fresh_steps != expected_steps
+    with (contextlib.closing(gdata.train(DataPartition(index=0, count=2))) as r0,
+          contextlib.closing(gdata.train(DataPartition(index=1, count=2))) as r1):
+        r0.set_state(gleg_saved)
+        r1.set_state(gleg_saved)
+        resumed_steps = [
+            sorted([int(x) for x in np.asarray(b0["index"])] + [int(x) for x in np.asarray(b1["index"])])
+            for b0, b1 in zip(itertools.islice(r0, 3), itertools.islice(r1, 3), strict=True)
+        ]
+        assert resumed_steps == expected_steps
+        assert WorkBalance.LEGACY_DEALING in r0.get_state().decode()
+
+    # Unknown balance dealing values remain refused under `"rules.balance"`.
+    unknown_bytes = leg_saved.replace(WorkBalance.LEGACY_DEALING.encode(), b"unknown-dealing")
     with contextlib.closing(data.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused2:
-        resumed.set_state(legacy_bytes)
+        resumed.set_state(unknown_bytes)
     assert "rules.balance" in refused2.value.differs, refused2.value.differs
 
 

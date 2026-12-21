@@ -17,16 +17,19 @@ rows given of it, so a resume reads the window again and gives on from where it 
 from __future__ import annotations
 
 import bisect
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
+from dew import _cache
 from dew._records import JSON, integer
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
@@ -159,18 +162,58 @@ def _microbatch_order(works: Sequence[int], batch: int, balance: WorkBalance, wi
     return order + list(range(whole, len(works)))
 
 
+_BALANCE_DEALING: contextvars.ContextVar[str | None] = _cache.untraced(
+    contextvars.ContextVar("balance_dealing", default=None))
+
+
+def active_dealing() -> str:
+    """Balance dealing rule active for lowering (`WorkBalance.DEALING` for new runs, or
+    `WorkBalance.LEGACY_DEALING` while opening a resumed legacy checkpoint; row 19267)."""
+    return _BALANCE_DEALING.get() or WorkBalance.DEALING
+
+
+def legacy_dealing(rules: Mapping[str, object]) -> str | None:
+    """Return `WorkBalance.LEGACY_DEALING` when saved plan `rules` recorded it, else None."""
+    return WorkBalance.LEGACY_DEALING if rules.get("balance") == WorkBalance.LEGACY_DEALING else None
+
+
+def noted_rules(rules: Mapping[str, str], dealing: str | None) -> Mapping[str, str]:
+    """Attach a restored legacy `dealing` rule to lowered `rules` so chained saves keep it."""
+    return {**rules, "balance": dealing} if dealing is not None else rules
+
+
+def open_with_dealing[T](opener: Callable[[], T], dealing: str | None) -> T:
+    """Invoke `opener()` with `using_dealing(dealing)` active."""
+    with using_dealing(dealing):
+        return opener()
+
+
+@contextlib.contextmanager
+def using_dealing(rule: str | None) -> Iterator[None]:
+    """Scope `active_dealing()` during data lowering when restoring a saved balance dealing rule."""
+    if rule is None:
+        yield
+        return
+    token = _BALANCE_DEALING.set(rule)
+    try:
+        yield
+    finally:
+        _BALANCE_DEALING.reset(token)
+
+
 def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, *, shares: int = 1,
-                   shards: int = 1) -> list[int]:
+                   shards: int = 1, dealing: str | None = None) -> list[int]:
     """The places of a window's rows (each of `works`) in the order they are given: each step's `batch`
     rows over `shares` shares (each taking every `shares`-th) and `shards` row shards a share (each taking
-    its consecutive rows), at each place on a row shard a stratum of like work, alike on every shard. The
-    window's steps take one row of each `balance.steps` of like rank, so every step's work is alike and
-    each step holds one set of rows at any count of shares or shards; the window's `window`th draw (by
-    `balance.seed`) orders its steps and deals each stratum's rows among the shards. Its rows past its last
-    whole step keep their order. A balance dealing among microbatches deals as it did then
-    (`_microbatch_order`)."""
+    its consecutive rows), at each place on a row shard a stratum of like work, alike on every shard. New
+    runs (`WorkBalance.DEALING`) deal one contiguous block of `batch` like-ranked rows per step cut into
+    contiguous strata across the shards (row 18905); resumed checkpoints saved under
+    `WorkBalance.LEGACY_DEALING` (`'row-shard-strata'`) replay their original `steps`-strided order across
+    any count of shares or shards (row 19267). Its rows past its last whole step keep their order. A balance
+    dealing among microbatches deals as it did then (`_microbatch_order`)."""
     if balance.split is not None:
         return _microbatch_order(works, batch, balance, window, balance.split, shares=shares)
+    rule = active_dealing() if dealing is None else dealing
     steps = len(works) // batch
     whole, spread = steps * batch, shares * shards
     ranked = sorted(range(whole), key=lambda place: (works[place], place))
@@ -178,10 +221,11 @@ def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, windo
     order = []
     places = batch // spread
     for step in map(int, draws.permutation(steps)):
-        # One contiguous block of `batch` like-ranked rows per step (so each step holds one set of rows at
-        # any count of shares or shards), cut into `places` contiguous strata of `spread` consecutive ranks
-        # dealt across the shards so synchronous microbatches stay balanced across ranks (row 18905).
-        held = ranked[step * batch:(step + 1) * batch]
+        if rule == WorkBalance.LEGACY_DEALING:
+            held = [ranked[at + (step if at // steps % 2 == 0 else steps - 1 - step)]
+                    for at in range(0, whole, steps)]
+        else:
+            held = ranked[step * batch:(step + 1) * batch]
         dealt = [0] * batch
         for at in range(places):
             stratum = held[at * spread:(at + 1) * spread]
@@ -252,6 +296,7 @@ class Balanced(WindowOrder):
     field: str
     shares: int = 1
     shards: int = 1
+    dealing_rule: str = WorkBalance.DEALING
     name: ClassVar[str] = "WorkBalancedDatasetIterator"
 
     def sized(self, window: int) -> int:
@@ -261,7 +306,8 @@ class Balanced(WindowOrder):
         works = [row_work(row, self.field) for row in records]
         batch = self.dealing.window(window)[2]
         return [records[place] for place in balanced_order(works, batch, self.balance, window,
-                                                            shares=self.shares, shards=self.shards)]
+                                                            shares=self.shares, shards=self.shards,
+                                                            dealing=self.dealing_rule)]
 
 
 class WorkBalanced(pygrain.IterDataset[Batch]):
@@ -272,9 +318,10 @@ class WorkBalanced(pygrain.IterDataset[Batch]):
     (`dew.data.ordering.Windowed`)."""
 
     def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, dealing: Dealing, field: str,
-                 *, shares: int = 1, shards: int = 1):
+                 *, shares: int = 1, shards: int = 1, dealing_rule: str | None = None):
         super().__init__(parent)
-        self._rows, self._order = parent, Balanced(balance, dealing, field, shares, shards)
+        rule = active_dealing() if dealing_rule is None else dealing_rule
+        self._rows, self._order = parent, Balanced(balance, dealing, field, shares, shards, rule)
 
     def __iter__(self) -> Windowed:
         return Windowed(self._rows.__iter__(), self._order)
@@ -290,10 +337,12 @@ class WorkBalancedRows[Item](Placed[Item]):
     resumed at another count trains them."""
 
     def __init__(self, given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance,
-                 dealing: Dealing, field: str, *, shares: int = 1, shards: int = 1):
+                 dealing: Dealing, field: str, *, shares: int = 1, shards: int = 1,
+                 dealing_rule: str | None = None):
         super().__init__(given)
         self._given, self._rows, self._balance, self._dealing = given, rows, balance, dealing
         self._field, self._shares, self._shards = field, shares, shards
+        self._dealing_rule = active_dealing() if dealing_rule is None else dealing_rule
         self._window: tuple[int, int, list[int]] | None = None
 
     def __len__(self) -> int:
@@ -309,7 +358,8 @@ class WorkBalancedRows[Item](Placed[Item]):
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
             dealt = number, start, balanced_order(works, batch, self._balance, number,
-                                                  shares=self._shares, shards=self._shards)
+                                                  shares=self._shares, shards=self._shards,
+                                                  dealing=self._dealing_rule)
             self._window = dealt
         _, start, order = dealt
         return start + order[index - start]

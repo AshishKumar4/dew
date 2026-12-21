@@ -350,19 +350,17 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
     Its state, bank and exits as `cut_window` leaves them, and its sows, a row a window step."""
     window = looped.loop.backprop_steps
     steps = cut + jnp.arange(window, dtype=jnp.int32)
-    skips = window > 1
     rows = None if thetas is None else jax.tree.map(
         lambda leaf: jnp.take(leaf, jnp.maximum(steps - 1, 0), axis=0), thetas)
     recomputes_later = looped.loop.remat
-    if skips and recomputes_later and _span_endpoints_of(bank) is not None:
+    if window > 1 and recomputes_later and _span_endpoints_of(bank) is not None:
         deduped = _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers, exits=exits)
         if deduped is not None:
             return deduped
-    taps = (gradient_taps(looped.model, looped.pass_stack(range(1, window + 1), stacked=True)[0].views)
-            if skips else None)
+    taps = gradient_taps(looped.model, looped.pass_stack(range(1, window + 1), stacked=True)[0].views)
 
     def passed(module, carry, rows, step):
-        # The step's pass, its parameters read through their taps where a switch skips it (`taps_read`).
+        # The step's pass, its parameters read through their taps so a skipped step's transpose is identity.
         x, bank, _, taps = carry
         at_cut = step == cut
         state, exited, _ = taps_read(looped.stepped, taps)(
@@ -375,24 +373,15 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
     def later(module, carry, step_inputs):
         rows, step = step_inputs
         index = jnp.maximum(step - 1, 0)
-        if skips:
-            def ran(module, carry):
-                state, exited, taps = passed(module, carry, rows, step)
-                return (*state, exits_filled(carry[2], exited, index), taps)
 
-            def switched(module, carry):
-                return sown_switch((step >= 1).astype(jnp.int32), (lambda module, carry: carry, ran), module,
-                                   carry)
-            return taps_stopped(switched, carry[3])(module, carry), None
-        x, bank, buffers, _ = carry
-        valid = step >= 1
-        state, exited, _ = passed(module, carry, rows, step)
-        x, bank = jax.tree.map(lambda new, old: jnp.where(valid, new, old), state, (x, bank))
-        exited = tuple(None if leaf is None else
-                       jnp.where(valid, leaf.astype(buffer.dtype), jax.lax.dynamic_index_in_dim(
-                           buffer, index, 0, keepdims=False))
-                       for buffer, leaf in zip(buffers, exited, strict=True))
-        return (x, bank, exits_filled(buffers, exited, index), None), None
+        def ran(module, carry):
+            state, exited, taps = passed(module, carry, rows, step)
+            return (*state, exits_filled(carry[2], exited, index), taps)
+
+        def switched(module, carry):
+            return sown_switch((step >= 1).astype(jnp.int32), (lambda module, carry: carry, ran), module,
+                               carry)
+        return taps_stopped(switched, carry[3])(module, carry), None
 
     (state, _), sown = _scanned(looped, later, range(1, window + 1), (x, bank, buffers, taps), (rows, steps))
     return state[:3], sown

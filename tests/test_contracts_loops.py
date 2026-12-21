@@ -13,14 +13,14 @@ from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
 
 
-def _draw_loop_tangent_sample(model, seed: int, *, offset: int, vocab: int, moved_reads):
+def _draw_loop_tangent_sample(init_fn, seed: int, *, offset: int, vocab: int, moved_reads):
     """Draw `(variables, tokens, cotangent, tangent)` for looped Check-1 VJP/JVP parity."""
     import numpy as np
 
     rng = np.random.default_rng(seed + offset)
     tok = jnp.asarray(rng.integers(1, vocab, (2, 12)), jnp.int32)
     cot = jax.random.normal(jax.random.key(seed + offset + 1), (*tok.shape, vocab), jnp.float32) * 0.1
-    v = moved_reads(model.init(jax.random.key(seed + offset), tok, train=True), seed + offset)
+    v = moved_reads(init_fn(jax.random.key(seed + offset), tok), seed + offset)
     p_leaves, p_def = jax.tree.flatten(v["params"])
     keys = jax.random.split(jax.random.key(seed + offset + 2), len(p_leaves))
     tan = p_def.unflatten([jax.random.normal(k, x.shape, x.dtype) * 0.1
@@ -144,7 +144,7 @@ def test_a_cut_residual_read_window_deduplicates_adjacent_endpoints():
     VJP, and JVP across `K=2, 4, 6`, and stores one `[W, blocks, ...]` endpoint history."""
     import dataclasses
 
-    from reference_error import assert_as_exact, dew_path
+    from reference_error import as_given, assert_as_exact, dew_path
     from test_loop import VOCAB, tiny
     from test_residual_reads import moved_reads
 
@@ -167,8 +167,10 @@ def test_a_cut_residual_read_window_deduplicates_adjacent_endpoints():
     m_ref = tiny(num_layers=8, dtype="float32", mixture=mix, remat=None, loop=loop_r)
     m_f64 = tiny(num_layers=8, dtype="float64", mixture=mix, remat=None, loop=loop_r)
 
+    init_dedup = jax.jit(lambda k, tok: m_ref.init(k, tok, train=True))
+
     def _draw(seed):
-        return _draw_loop_tangent_sample(m_dedup, seed, offset=20, vocab=VOCAB, moved_reads=moved_reads)
+        return _draw_loop_tangent_sample(init_dedup, seed, offset=20, vocab=VOCAB, moved_reads=moved_reads)
 
     def _eval(model, *, wide: bool = False, forward_jvp: bool = False):
         w_dt = jnp.float64 if wide else jnp.float32
@@ -198,7 +200,7 @@ def test_a_cut_residual_read_window_deduplicates_adjacent_endpoints():
 
     run_dedup = _eval(m_dedup, forward_jvp=True)
     run_ref = dew_path(_eval(m_ref, forward_jvp=False))
-    run_f64 = _eval(m_f64, wide=True, forward_jvp=False)
+    run_f64 = as_given(_eval(m_f64, wide=True, forward_jvp=False))
     for k_passes in (2, 4, 6):
         k_arr = jnp.int32(k_passes)
         assert_as_exact(
@@ -508,8 +510,10 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     m_ref = tiny(**wide_kw, dtype="float32", remat=None)
     m_f64 = tiny(**wide_kw, dtype="float64", remat=None)
 
+    init_saved = jax.jit(lambda k, tok: m_ref.init(k, tok, train=True))
+
     def _draw(seed):
-        return _draw_loop_tangent_sample(m_saved, seed, offset=40, vocab=VOCAB, moved_reads=moved_reads)
+        return _draw_loop_tangent_sample(init_saved, seed, offset=40, vocab=VOCAB, moved_reads=moved_reads)
 
     def _eval(model, *, scan_mode: str, wide: bool = False, forward_jvp: bool = False):
         w_dt = jnp.float64 if wide else jnp.float32
@@ -595,10 +599,13 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     m_off = tiny(**wide_kw, dtype="float32", mixture=mix, remat=pol_off, loop=loop_win)
     m_f64 = tiny(**wide_kw, dtype="float64", mixture=mix, remat=None, loop=loop_win)
 
+    m_init = tiny(**wide_kw, dtype="float32", mixture=mix, remat=None, loop=loop_win)
+    init_win = jax.jit(lambda k, tok: nn.unbox(m_init.init(k, tok, train=True)))
+
     def _draw_win(seed, k_val):
         tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (4, 8)), jnp.int32)
         cot = jax.random.normal(jax.random.key(seed + 171), (*tok.shape, VOCAB), jnp.float32) * 0.1
-        v = moved_reads(nn.unbox(m_save.init(jax.random.key(seed + 172), tok, train=True)), seed + 172)
+        v = moved_reads(init_win(jax.random.key(seed + 172), tok), seed + 172)
         return v, tok, cot, jnp.int32(k_val)
 
     def _eval_win(model, *, wide: bool = False):
@@ -641,11 +648,14 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
         noise = jax.random.normal(decoder_mod.make_rng("dropout"), y.shape, jnp.float32).astype(y.dtype)
         return y + noise * 0.05
 
+    md_init = tiny(**wide_kw, dtype="float32", attention_dropout_rate=0.2, remat=None, loop=loop_drop)
+    init_drop = jax.jit(
+        lambda pk, dk, tok: nn.unbox(md_init.init({"params": pk, "dropout": dk}, tok, train=True)))
+
     def _draw_drop(seed):
         tok = jnp.asarray(np.random.default_rng(seed + 190).integers(1, VOCAB, (4, 8)), jnp.int32)
         cot = jax.random.normal(jax.random.key(seed + 191), (*tok.shape, VOCAB), jnp.float32) * 0.1
-        init_rngs = {"params": jax.random.key(seed + 192), "dropout": jax.random.key(seed + 193)}
-        v = moved_reads(nn.unbox(md_save.init(init_rngs, tok, train=True)), seed + 192)
+        v = moved_reads(init_drop(jax.random.key(seed + 192), jax.random.key(seed + 193), tok), seed + 192)
         return v, tok, cot, jnp.int32(seed + 194)
 
     def _eval_drop(decoder, *, wide: bool = False):

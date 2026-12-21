@@ -1507,7 +1507,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
             key_value_seq_starts=key_value_seq_starts, wide_logits=wide_logits, scale_logits=scale_logits,
             mask_fill=mask_fill, in_key=in_key, route=route, deciding=deciding, output_hook=packed),
             query, key, value)
-        return out if packed is not None or output_hook is None else _output_applied(out, output_hook)
+        out = out if packed is not None or output_hook is None else _output_applied(out, output_hook)
+        return checkpoint_name(out, Residual.CONTEXT) if context_named else out
     lengths = None if key_value_seq_lengths is None else jnp.asarray(key_value_seq_lengths, jnp.int32)
     starts = None if key_value_seq_starts is None else jnp.asarray(key_value_seq_starts, jnp.int32)
     masked = with_key_starts(

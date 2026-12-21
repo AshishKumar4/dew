@@ -1408,6 +1408,7 @@ class GlobalStream(Cursored):
         # restore made at its offset, which its first batch starts.
         self._noted: Mapping[str, str] = {}
         self._made: tuple[int, Lowered] | None = None
+        self._balance_dealing: str | None = None
         # Each read's Grain position handed on as it is read, a closed reader's as None: what its loading
         # workers' positions carry beside their rows (`dew.data.readers.WorkerMirrors`, row 4339).
         self._published = published
@@ -1428,9 +1429,12 @@ class GlobalStream(Cursored):
 
     def __next__(self) -> Batch:
         if self._reads is None:
+            from dew.data.balance import noted_rules, open_with_dealing
+
             kept, self._made = self._made, None
-            made = kept[1] if kept is not None and kept[0] == self._records else self._open(self._records)
-            self._reads, self._noted = iter(made.read), made.rules
+            made = (kept[1] if kept is not None and kept[0] == self._records
+                    else open_with_dealing(lambda: self._open(self._records), self._balance_dealing))
+            self._reads, self._noted = iter(made.read), noted_rules(made.rules, self._balance_dealing)
         batch = next(self._reads)
         # Counted after the batch: a step the stream did not deliver is not
         # a step a resume may skip.
@@ -1483,21 +1487,23 @@ class GlobalStream(Cursored):
                 f"is a place in one order and another place in another, so resume "
                 f"the corpus, record count and seed the checkpoint was written with"
             )
-        # The read a restore made at this offset, which a phase's own seek there keeps for its first batch.
-        kept = self._made if self._made is not None and self._made[0] == saved.records else None
+        from dew.data.balance import legacy_dealing, noted_rules, open_with_dealing
+
+        dealing = (legacy_dealing(record(saved.plan.get("rules", {}), "saved data plan rules"))
+                   if saved.plan is not None else None)
+        kept = (self._made if self._made is not None and self._made[0] == saved.records
+                and self._balance_dealing == dealing else None)
         if saved.plan is not None and saved.records:
-            # A position the run read into: the rules its read takes as it is made at its offset, compared
-            # before the stream changes; a fresh read's, or a phase's own seek, holds none to compare.
             from dew.data.plan import lowered_alike
 
-            made = self._open(saved.records)
+            made = open_with_dealing(lambda: self._open(saved.records), dealing)
             lowered_alike(saved.plan, made.rules)
             kept = saved.records, made
-        # Every check passed: the read, the rules it names and its offset taken together.
         self.close()
         self.manifest_changes, self._records, self._made = changes, saved.records, kept
-        if kept is not None:
-            self._noted = kept[1].rules
+        self._balance_dealing = dealing
+        if kept is not None or dealing is not None:
+            self._noted = noted_rules(kept[1].rules if kept is not None else {}, dealing)
 
     def close(self) -> None:
         reads, self._reads, self._made = self._reads, None, None
