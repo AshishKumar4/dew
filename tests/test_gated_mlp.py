@@ -236,7 +236,8 @@ def test_priced_sandwich_norm_uses_the_layers_weight_cast_and_epsilon():
     scale = jnp.linspace(-0.7, 0.7, x.shape[1], dtype=jnp.float32)
     with generation.assumed("sm103"):
         norm = _read_for(x, scale_offset=True, scale_after_cast=True, epsilon=0.125)
-        ordinary, projected = fused_gemm._rms_passes(x.dtype, generation.gpu_target(), norm)
+        source = jax.ShapeDtypeStruct(x.shape, x.dtype)
+        ordinary, projected = fused_gemm._rms_passes(source, generation.gpu_target(), norm)
 
     def quoted(weight):
         total = jnp.square(x.astype(jnp.float32)).sum(-1, keepdims=True)

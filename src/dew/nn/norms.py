@@ -477,7 +477,6 @@ class RmsRead:
     scale_offset: bool
     scale_after_cast: bool
     implementation: str
-    rows: jax.ShapeDtypeStruct
     scale: jax.ShapeDtypeStruct | None
 
     def apply(self, x, weight, *, inverse):
@@ -533,17 +532,17 @@ class RMSNorm(nn.Module):
 
     def square_read(self, rows) -> RmsRead | None:
         """Bind the call consuming a projection's FP32 totals on its residual rows."""
-        from .kernels import norm_swiglu
-
         if not (self.fp32_statistics and self.groups == 1 and self.activation is None
                 and type(self).__call__ is RMSNorm.__call__
                 and type(self).seam is RMSNorm.seam):
             return None
         weight = self.weight(rows.shape[-1])
-        local, scale = norm_swiglu.projected_operands(rows, weight, residual_axes(rows))
+        # The projection supplies complete local rows. The norm replicates
+        # the weight and applies it at its stored dtype on every row shard.
+        scale = None if weight is None else jax.ShapeDtypeStruct(weight.shape, weight.dtype)
         dtype = self._norm_result_dtype(weight)
         return RmsRead(self._epsilon(jnp.float32), None if dtype is None else jnp.dtype(dtype).name,
-                       self.scale_offset, self.scale_after_cast, self.implementation, local, scale)
+                       self.scale_offset, self.scale_after_cast, self.implementation, scale)
 
     def _norm_result_dtype(self, scale):
         if self.dtype is not None:

@@ -73,7 +73,6 @@ from ..sharding import (
     on_shards,
     placed_on_mesh,
     reduced_by,
-    shard_shapes,
     spec_partitions,
     summed_to,
     typed_mesh,
@@ -1755,20 +1754,6 @@ def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, porta
     norm = _norm(epsilon, dtype, offset=False, after_cast=False, scale=scale, activation=activation)._replace(
         gate_first=form.startswith('gate first'), rounded=form.endswith('rounded'))
     return _normed(norm, portable, axes, x, gate, scale)
-
-
-def projected_operands(rows, scale, axes):
-    """Flat rows and the whole scale seen by the norm on one device.
-    A map splits only the leading dimensions after placing whole rows."""
-    with typed_mesh(rows):
-        if (spec := shard_spec(axes, rows)) is not None:
-            # Only projections of whole rows can supply a row total. Like
-            # _per_shard, split their leading axes and replicate the scale.
-            entries = spec_partitions(spec, rows.ndim)[:-1]
-            rows, = shard_shapes((rows,), (jax.sharding.PartitionSpec(*entries),))
-    source = jax.ShapeDtypeStruct((math.prod(rows.shape[:-1]), rows.shape[-1]), rows.dtype)
-    weight = None if scale is None else jax.ShapeDtypeStruct(scale.shape, scale.dtype)
-    return source, weight
 
 
 def projected_rms(x, total, weight, epsilon, portable):

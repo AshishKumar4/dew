@@ -1611,9 +1611,12 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     def priced():
         from dew.nn.kernels import norm_swiglu
 
+        # The complete rows of this device's projection, after its map has
+        # gathered the weight. Its quoted norm reads these same rows.
+        source = inputs.update(shape=(inputs.shape[0], weight.shape[-1]))
         with generation.probing():
-            kernel = norm_swiglu.rms_kernel(norm.implementation, norm.rows.update(dtype=dtype), norm.scale,
-                                             norm.dtype or dtype, fp32_statistics=True)
+            kernel = norm_swiglu.rms_kernel(norm.implementation, source, norm.scale, norm.dtype or dtype,
+                                             fp32_statistics=True)
         if kernel != norm_swiglu.FUSED_NORM.name:
             # Only the row launch consumes a supplied total. The portable
             # norm forms its own reduction from the rounded projection.
