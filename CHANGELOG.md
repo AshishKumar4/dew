@@ -17,7 +17,10 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
   the capacity's. `Server.preempted` counts the rows preempted. Speculative blocks (`Speculative`) serve
   over pages too, a server's own or a named `PagedKV` without a prefix cache: each row takes the pages its
   call's blocks reach, a block's rejected keys left past its cursor in its own pages for its next block to
-  write again.
+  write again, and a preempted row seats again holding its last draw unfed, as its next block feeds it. A
+  request is admitted, seated and grown by its write footprint, its prompt and every draw but its last, so a
+  prompt that fills a pool's pages with a budget of one fits them; each part of a pool lays one null page
+  beside the pages `PagedKV` names, which every table entry past a row's pages names.
 - A gathered loop whose step holds bf16 compute copies of its fp32 masters gathers each matrix's copy
   alone, its gradient still summed and reduce-scattered in fp32: the master gathered beside it, which no
   forward read, was a collective XLA kept (a 12-layer block's attention and feed-forward masters, whole in
