@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from generation_support import COMPILES_ON_CPU
 from jax.experimental.pallas import fuser
 
 from dew.nn.kernels import fused_gemm, gemm, generation
@@ -52,6 +53,29 @@ def test_a_vmapped_dense_products_bias_epilogue_keeps_its_hooks_signature():
 def _rows_shaped(acc, b):
     """An epilogue branching on its accumulator's rows: `acc + b` at 64 rows, `acc + 2 b` at any other."""
     return acc + b if acc.shape[0] == 64 else acc + 2 * b
+
+
+@COMPILES_ON_CPU
+def test_a_mapped_widening_keeps_the_prior_sum_in_the_last_launch():
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_launches
+
+    def project(x, w):
+        return fused_gemm.product(x.astype(jnp.float32), w, out_dtype=jnp.float32,
+                                  precision=jax.lax.Precision.HIGHEST)
+
+    def run(x, w):
+        return fused_gemm.fused(project, x, w)
+
+    rows = jax.ShapeDtypeStruct((2, 128, 256), jnp.bfloat16)
+    weights = jax.ShapeDtypeStruct((2, 256, 128), jnp.float32)
+    with generation.chosen(gemm_prologue="fused"):
+        calls = kernel_launches(lowered_for(jax.vmap(run), (rows, weights), "sm90"))
+    # The first term can fold. The other two consume the previous FP32
+    # sum once per batch element, inside a launch rather than an XLA dot.
+    prior = ((128, 128), "f32")
+    assert sum(n for c, n in calls if prior in c.signature[0] and prior in c.signature[1]) == 4
 
 
 def test_a_vmap_over_rows_and_one_over_a_bias_call_the_hook_at_its_own_rows():
