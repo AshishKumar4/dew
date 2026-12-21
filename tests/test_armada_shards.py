@@ -470,12 +470,14 @@ def _assert_one_setup_and_emulated_pricing(ci, tmp_path, monkeypatch, capsys) ->
 def _assert_deadline_floor_and_scoped_plan(ci, tmp_path, monkeypatch, capsys):
     """Heaviest observed shard floors both whole-file projection and single-task recuts; scoped plans ignore
     unrelated malformed siblings even when previously timed."""
+    mid_3 = [f"tests/test_setup_cold.py::test_{index}" for index in (3, 4, 5)]
     deadline_rows = {
         "rows": {
             "3.12:tests/test_setup_cold.py#1/3": 50.0,
             "3.12:tests/test_setup_cold.py#2/3": 900.0,
             "3.12:tests/test_setup_cold.py#3/3": 50.0,
         },
+        "row_members": {"3.12:tests/test_setup_cold.py#2/3": mid_3},
     }
     (tmp_path / "tests/test_durations.json").write_text(json.dumps({
         f"tests/test_setup_cold.py::test_{index}": [18.75, None, 0] for index in range(8)
@@ -538,11 +540,14 @@ def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -
     siblings from any timeout pace."""
     # Partial history missing #3/3 carries the 900 s #2/3 floor alone, beside an older 450 s whole-file
     # timing in `files`, AND beside an older complete 2-way cut at 300 s each (rows 19033, 19049, 19056).
+    mid_3 = [f"tests/test_setup_cold.py::test_{index}" for index in (3, 4, 5)]
+    mid_4 = [f"tests/test_setup_cold.py::test_{index}" for index in (2, 3)]
     partial_deadline = {
         "rows": {
             "3.12:tests/test_setup_cold.py#1/3": 50.0,
             "3.12:tests/test_setup_cold.py#2/3": 900.0,
         },
+        "row_members": {"3.12:tests/test_setup_cold.py#2/3": mid_3},
     }
     complete_plus_partial = {
         "rows": {
@@ -550,6 +555,7 @@ def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -
             "3.12:tests/test_setup_cold.py#2/2": 300.0,
             "3.12:tests/test_setup_cold.py#2/3": 900.0,
         },
+        "row_members": {"3.12:tests/test_setup_cold.py#2/3": mid_3},
     }
     for timing_case in (
         partial_deadline,
@@ -572,6 +578,7 @@ def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -
             "3.12:tests/test_setup_cold.py#2/3": 150.0,
             "3.12:tests/test_setup_cold.py#2/4": 900.0,
         },
+        "row_members": {"3.12:tests/test_setup_cold.py#2/4": mid_4},
     }
     all_partial_cut = [
         (e["split"], e["weight"])
@@ -592,6 +599,7 @@ def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -
                     "3.12:tests/test_setup_cold.py#2/3": 800.0,
                     "3.12:tests/test_setup_cold.py#2/4": 900.0,
                 },
+                "row_members": {"3.12:tests/test_setup_cold.py#2/4": mid_4},
             },
             selected=("3.12", ["tests/test_setup_cold.py"]),
         )
@@ -616,6 +624,7 @@ def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -
                     "3.12:tests/test_setup_cold.py#2/4": 900.0,
                 },
                 "cold_rows": ["3.12:tests/test_setup_cold.py#2/3"],
+                "row_members": {"3.12:tests/test_setup_cold.py#2/4": mid_4},
             },
             selected=("3.12", ["tests/test_setup_cold.py"]),
         )
@@ -623,7 +632,78 @@ def _assert_partial_and_cross_cut_deadlines(ci, tmp_path, monkeypatch, capsys) -
     ]
     assert len(mixed_cross) == 4 and mixed_cross[1][1] >= 900.0
     assert max(mixed_cross[idx][1] for idx in (0, 2, 3)) < 70.0
+    _assert_all_over_budget_setup(ci)
     _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys)
+
+
+def _assert_all_over_budget_setup(ci) -> None:
+    """All-over-budget 2-way mixed cut (`800/800`, one cold and one warm) + newer `#2/3 = 900`: no normal
+    shard exists to infer setup, so unobserved siblings price from recorded work (~50-75 s, row 19083)."""
+    mid_3 = [f"tests/test_setup_cold.py::test_{index}" for index in (3, 4, 5)]
+    all_over_cut = [
+        (e["split"], e["weight"])
+        for e in ci.plan(
+            480.0,
+            {
+                "rows": {
+                    "3.12:tests/test_setup_cold.py#1/2": 800.0,
+                    "3.12:tests/test_setup_cold.py#2/2": 800.0,
+                    "3.12:tests/test_setup_cold.py#2/3": 900.0,
+                },
+                "cold_rows": ["3.12:tests/test_setup_cold.py#1/2"],
+                "row_members": {"3.12:tests/test_setup_cold.py#2/3": mid_3},
+            },
+            selected=("3.12", ["tests/test_setup_cold.py"]),
+        )
+        if e["python"] == "3.12" and e["tests"] == "tests/test_setup_cold.py"
+    ]
+    assert len(all_over_cut) == 3 and all_over_cut[1][1] >= 900.0
+    assert max(all_over_cut[0][1], all_over_cut[2][1]) < 100.0
+
+
+def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
+    """Six equal cases cut into 3 shards (`#2/3 = 900`), then deleting `test_0` leaves 5 cases across 3
+    nonempty shards (`[test_1, test_2], [test_3, test_4], [test_5]`): without `row_members` all 3 shards
+    carry file-scope `unresolved_deadline=900`; with `row_members`, only overlapping shards carry risk
+    (row 19081)."""
+    written(tmp_path, {
+        "test_six_shift.py": "".join(f"def test_{index}():\n    pass\n" for index in range(1, 6)),
+    })
+    (tmp_path / "tests/test_durations.json").write_text(json.dumps({
+        **{f"tests/test_six_shift.py::test_{index}": [50.0, None, 0] for index in range(1, 6)},
+        **{f"tests/test_sixteen_units.py::test_{index}": [10.0, None, 0] for index in range(16)},
+    }))
+    six_rows = {
+        "3.12:tests/test_six_shift.py#1/3": 50.0,
+        "3.12:tests/test_six_shift.py#2/3": 900.0,
+        "3.12:tests/test_six_shift.py#3/3": 50.0,
+    }
+    try:
+        unverified = [
+            e for e in ci.plan(480.0, {"rows": six_rows}, selected=("3.12", ["tests/test_six_shift.py"]))
+            if e["python"] == "3.12" and e["tests"] == "tests/test_six_shift.py"
+        ]
+        assert len(unverified) == 3 and all(e.get("unresolved_deadline") == 900.0 for e in unverified)
+        verified = [
+            (e["split"], e["weight"], e.get("unresolved_deadline"))
+            for e in ci.plan(
+                480.0,
+                {
+                    "rows": six_rows,
+                    "row_members": {
+                        "3.12:tests/test_six_shift.py#2/3": [
+                            "tests/test_six_shift.py::test_2",
+                            "tests/test_six_shift.py::test_3",
+                        ],
+                    },
+                },
+                selected=("3.12", ["tests/test_six_shift.py"]),
+            )
+            if e["python"] == "3.12" and e["tests"] == "tests/test_six_shift.py"
+        ]
+        assert [u for _, _, u in verified] == [900.0, 900.0, None]
+    finally:
+        (tmp_path / "tests/test_six_shift.py").unlink(missing_ok=True)
 
 
 def _assert_shifted_member_deadlines(ci, tmp_path) -> None:
@@ -667,6 +747,7 @@ def _assert_shifted_member_deadlines(ci, tmp_path) -> None:
     ]
     assert shifted_matched[0][1] >= 900.0 and shifted_matched[1][1] < 100.0
     assert shifted_matched[1][2] is None
+    _assert_nonempty_shifted_members(ci, tmp_path)
 
 
 def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:
@@ -712,6 +793,9 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
                         "3.12:tests/test_three_units.py#2/3": 900.0,
                         "3.12:tests/test_three_units.py#3/3": 50.0,
                     },
+                    "row_members": {
+                        "3.12:tests/test_three_units.py#2/3": ["tests/test_three_units.py::test_1"],
+                    },
                 },
                 selected=("3.12", ["tests/test_three_units.py"]),
             )
@@ -729,7 +813,12 @@ def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> 
             (e["split"], e["weight"])
             for e in ci.plan(
                 480.0,
-                {"rows": coarse_rows},
+                {
+                    "rows": coarse_rows,
+                    "row_members": {
+                        "3.12:tests/test_sixteen_units.py#1/16": ["tests/test_sixteen_units.py::test_0"],
+                    },
+                },
                 selected=("3.12", ["tests/test_sixteen_units.py"]),
             )
             if e["python"] == "3.12" and e["tests"] == "tests/test_sixteen_units.py"
@@ -830,6 +919,11 @@ def _assert_grouped_deadline_and_scoped_plan(ci, tmp_path, monkeypatch, capsys) 
                         "3.12:tests/test_setup_cold.py#3/3": 150.0,
                     },
                     "cold_rows": ["3.12:tests/test_setup_cold.py#2/3"],
+                    "row_members": {
+                        "3.12:tests/test_setup_cold.py#2/3": [
+                            f"tests/test_setup_cold.py::test_{index}" for index in (3, 4, 5)
+                        ],
+                    },
                 },
                 selected=("3.12", ["tests/test_setup_cold.py"]),
             )
@@ -858,6 +952,7 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     cuts, and first/real changes do (idempotently), only task-scoped uncached rows update peaks, legacy
     un-scoped >LARGE_FROM peaks are purged, and shared-cgroup samplers omit peak everywhere."""
     from types import SimpleNamespace
+    import xml.etree.ElementTree as ET
 
     f = "tests/test_setup_cold.py"
     record = {
@@ -868,8 +963,16 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
         **{f"tests/test_drift.py::test_{i}": [2.0, 2.0, 400_000_000] for i in range(20)},
         **{f"tests/test_redist.py::test_{i}": [10.0, 140.0, 400_000_000] for i in range(8)},
         **{f"tests/test_mixed_cold.py::test_{i}": [100.0, 140.0, 4_800_000_000] for i in range(8)},
+        **{f"tests/test_recalled_cold.py::test_{i}": [100.0, 140.0, 4_000_000_000, "task"] for i in range(8)},
     }
     kept = {node: ci.session.warm_cold(val)[0] for node, val in record.items()}
+    recalled_own = [
+        ET.Element("testcase", classname="tests.test_recalled_cold", name=f"test_{i}", time="162.5")
+        for i in (2, 3)
+    ]
+    recalled_done = {f"tests/test_recalled_cold.py::test_{i}": 162.5 for i in (0, 1)}
+    recalled_payload = ci.running.row_tests("tests/test_recalled_cold.py", recalled_own, recalled_done)
+    assert recalled_payload["attempt_test_seconds"] == 325.0
     rows = {
         f: [
             {
@@ -922,6 +1025,21 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
                 "peak": 4_000_000_000, "peak_scope": "task",
             },
         ],
+        # Recalled cold shard (`seconds=375` for the resumed attempt + `attempt_test_seconds=325`, merged
+        # `tests=650`): preserves the 50 s per-group setup instead of clamping setup to zero (row 19084).
+        "tests/test_recalled_cold.py": [
+            {
+                "name": "3.12:tests/test_recalled_cold.py#1/2", "exitCode": 0, "seconds": 375.0,
+                **recalled_payload,
+                "cold": [f"tests/test_recalled_cold.py::test_{i}" for i in range(4)],
+                "peak": 4_000_000_000, "peak_scope": "task",
+            },
+            {
+                "name": "3.12:tests/test_recalled_cold.py#2/2", "exitCode": 0, "seconds": 450.0,
+                "tests": {f"tests/test_recalled_cold.py::test_{i}": 100.0 for i in range(4, 8)},
+                "peak": 4_000_000_000, "peak_scope": "task",
+            },
+        ],
     }
     folded = ci.fold.entries(ci.session, record, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts)
     assert ci.session.warm_cold(folded[f"{f}::test_0"])[1] == 20.0
@@ -939,6 +1057,9 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     assert [ci.session.warm_cold(folded[f"tests/test_mixed_cold.py::test_{i}"])[1] for i in range(4)] == (
         [162.5] * 4
     )
+    assert [
+        ci.session.warm_cold(folded[f"tests/test_recalled_cold.py::test_{i}"])[1] for i in range(4)
+    ] == [162.5] * 4
     assert all(ci.session.warm_cold(folded[f"tests/test_drift.py::test_{i}"])[1] == 15.0 for i in range(20))
     # Equal-total cold redistribution (`140*8` -> `180*4 + 100*4`) refreshes stale 2-way cut idempotently.
     assert [ci.session.warm_cold(folded[f"tests/test_redist.py::test_{i}"])[1] for i in range(8)] == (
@@ -947,8 +1068,14 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     assert ci.fold.entries(
         ci.session, folded, kept, rows, ci.grading.owning, target=480.0, cuts=ci.cuts,
     ) == folded
-    # Affirmative worker attestation (`DEW_TASK_CGROUP=1`) required for `task_peak` and `peak_scope='task'`:
-    # unset (Colab / GHA / shared VM) omits peak everywhere; `peaks.py` lives outside `WHOLE_HARNESS`.
+    _assert_task_peak_attestation(ci, tmp_path, monkeypatch)
+
+
+def _assert_task_peak_attestation(ci, tmp_path, monkeypatch) -> None:
+    """Affirmative worker attestation (`DEW_TASK_CGROUP=1`) is required for `task_peak` and
+    `peak_scope='task'`; unset omits peak everywhere, and `peaks.py` stays outside `WHOLE_HARNESS`."""
+    from types import SimpleNamespace
+
     assert "tools/armada/peaks.py" not in ci.invocation.WHOLE_HARNESS
     fake_cg = SimpleNamespace(own=lambda _root: "cg", memory_peak=lambda _cg: 15_800_000_000)
     written(tmp_path, {"test_shared_peak.py": "def test_ok():\n    pass\n"})

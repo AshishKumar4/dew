@@ -86,7 +86,7 @@ def folded(record: dict[str, float], verdict: dict, target: float, rows: dict[st
         observed = {node: seconds for row_ in held for node, seconds in row_["tests"].items()}
         own = {node: seconds for node, seconds in kept.items() if ci.grading.owning(node) == name
                and ci.session.site_name(node, marked) not in marked}
-        took = sum(row_["seconds"] for row_ in held)
+        took = sum(ci.fold.measured_wall(row_) for row_ in held)
         if ci.cuts.stale(ci.session, own, observed, took, len(ordered), target):
             kept = {node: seconds for node, seconds in kept.items() if node not in own}
             kept.update({node: round(seconds, 3) for node, seconds in observed.items()})

@@ -81,10 +81,20 @@ def pytest_runtest_logreport(report) -> None:
             cold = missed(report.user_properties)
             Path(artifacts).mkdir(parents=True, exist_ok=True)
             with (Path(artifacts) / PROGRESS).open("a") as progress:
-                # The attempt's peak by then, which bounds this test (`task_peak`).
-                import host
+                # Attribute automatic teardown peak telemetry to `lifetime.SHARED` so `run_keys.MIRRORED`
+                # excludes `peaks.py` from ordinary per-test cache keys while keeping explicit test calls
+                # keyed under the test file (row 19085).
+                lifetime = sys.modules.get("lifetime")
+                pushed = lifetime is not None and getattr(lifetime, "log", None) is not None
+                if pushed:
+                    lifetime.push(lifetime.SHARED)
+                try:
+                    import host
 
-                peak = task_peak(host)
+                    peak = task_peak(host)
+                finally:
+                    if pushed:
+                        lifetime.pop()
                 progress.write(json.dumps({"node": report.nodeid, "seconds": seconds, "pid": str(os.getpid()),
                                            **({"cold": True} if cold else {}),
                                            **({"peak": peak, "peak_scope": "task"}

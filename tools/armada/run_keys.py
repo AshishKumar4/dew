@@ -804,6 +804,12 @@ def record(python: str, rows: list[dict], log: Path, common: str, network: bool 
 MIRRORED = (
     "tools/armada/prepares.py",
     "tools/armada/peaks.py",
+    "tools/armada/progress.py::_peaks",
+    "tools/armada/progress.py::task_scoped",
+    "tools/armada/progress.py::task_peak",
+    "tools/armada/eligibility.py::pytest_collection_finish",
+    "tools/armada/eligibility.py::pytest_sessionfinish",
+    "tools/armada/eligibility.py::_write",
     *(f"tools/armada/session.py::{unit}" for unit in (
         "<module>", "_beside", "entry", "warm_cold", "peak", "peak_scoped", "cost", "costs",
         "declared_marks", "declared", "drawn_from", "site_name", "unit_seconds", "cut", "planned",

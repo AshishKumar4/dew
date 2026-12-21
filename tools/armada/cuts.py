@@ -30,66 +30,61 @@ def cut_setup(tests: list[float], seconds: float, cut: int, *,
     return max(seconds - basis, 0.0) / cut
 
 
+class ShardSample(NamedTuple):
+    """One observed shard measurement paired with its optional recorded work basis and original
+    member node IDs."""
+
+    seconds: float
+    basis: float | None = None
+    members: frozenset[str] | None = None
+
+
 def _observed_prior(
     tests: list[float],
     raw_prior: list[range],
     setup: float,
     keep_limit: float,
-    measured_shards: Mapping[int, float] | None,
+    samples: Mapping[int, ShardSample] | None,
     unit_nodes: list[frozenset[str]] | None = None,
-    shard_members: Mapping[int, Collection[str]] | None = None,
 ) -> tuple[list[range], list[float], list[float], list[tuple[range, float]],
            float | None, list[tuple[frozenset[str], float]]]:
-    """Map prior `measured_shards` onto current `raw_prior` ranges without falsely assigning a shifted
-    deadline to a different surviving test (row 19072):
-    - When `shard_members` provides original node membership for shard `index`, resolve that shard against
-      `unit_nodes` by actual surviving member IDs (`member_deadlines`) rather than numeric index.
-    - When `shard_members` is absent and `raw_prior` has any empty range (test deletion shifted indices),
-      retain every over-budget observation as file-scope `orphaned_deadline` instead of binding it to a
-      shifted index.
-    - Otherwise (intact shard count without explicit member history), match positionally."""
+    """Map prior `samples` onto current `raw_prior` ranges without guessing shifted deadline ownership
+    from numeric shard indices (rows 19072, 19081):
+    - Every over-budget shard (`seconds > keep_limit`) with verified `members` resolves against
+      `unit_nodes` by actual surviving member IDs (`member_deadlines`).
+    - Every over-budget shard lacking verified `members` (or `unit_nodes`) becomes file-scope
+      `orphaned_deadline` rather than trusting an old numeric index.
+    - Normal (`seconds <= keep_limit`) shards bind positionally to intact runs."""
     runs: list[range] = []
     est_weights: list[float] = []
     obs_weights: list[float] = []
     observed: list[tuple[range, float]] = []
     orphaned: list[float] = []
     member_deadlines: list[tuple[frozenset[str], float]] = []
-    shifted = any(not run for run in raw_prior)
-    handled: set[int] = set()
-    if measured_shards and shard_members and unit_nodes:
-        for index, obs in measured_shards.items():
-            if index not in shard_members:
+    if samples:
+        for sample in samples.values():
+            if sample.seconds <= keep_limit:
                 continue
-            handled.add(index)
-            if obs <= keep_limit:
-                continue
-            surviving = frozenset(
-                node for unit in unit_nodes for node in unit if node in shard_members[index]
-            )
-            if surviving:
-                member_deadlines.append((surviving, obs))
+            if sample.members and unit_nodes:
+                surviving = frozenset(
+                    node for unit in unit_nodes for node in unit if node in sample.members
+                )
+                if surviving:
+                    member_deadlines.append((surviving, sample.seconds))
+            else:
+                orphaned.append(sample.seconds)
     for index, run in enumerate(raw_prior, start=1):
-        obs = None if index in handled else (measured_shards.get(index) if measured_shards else None)
         if not run:
-            if obs is not None and obs > keep_limit:
-                orphaned.append(obs)
             continue
         est = sum(tests[run.start:run.stop]) + setup
         runs.append(run)
         est_weights.append(est)
-        if obs is not None:
-            if shifted and obs > keep_limit:
-                orphaned.append(obs)
-                obs_weights.append(est)
-            else:
-                observed.append((run, obs))
-                obs_weights.append(max(est, obs))
+        sample = samples.get(index) if samples else None
+        if sample is not None and sample.seconds <= keep_limit:
+            observed.append((run, sample.seconds))
+            obs_weights.append(max(est, sample.seconds))
         else:
             obs_weights.append(est)
-    if measured_shards:
-        for index, obs in measured_shards.items():
-            if index not in handled and (index < 1 or index > len(raw_prior)) and obs > keep_limit:
-                orphaned.append(obs)
     return runs, est_weights, obs_weights, observed, max(orphaned, default=None), member_deadlines
 
 
@@ -115,39 +110,45 @@ class CutHistory(NamedTuple):
     """Indexed shard history of one file's row timings parsed once from `G/N` group names."""
 
     whole: float | None
-    complete: dict[int, dict[int, float]]
-    partial: dict[int, dict[int, float]]
+    complete: dict[int, dict[int, ShardSample]]
+    partial: dict[int, dict[int, ShardSample]]
 
 
 class DeadlineObservation(NamedTuple):
-    """Heavier observed multi-shard cut (`cut`, exact `shard_times`, and `heaviest` observed seconds)
+    """Heavier observed multi-shard cut (`cut`, exact `samples`, and `heaviest` observed seconds)
     that an older baseline cut or whole-file timing must not mask."""
 
     cut: int
-    shard_times: dict[int, float]
+    samples: dict[int, ShardSample]
     heaviest: float
 
 
-def history(groups: Mapping[str, float]) -> CutHistory:
-    """Parse `groups` once into `CutHistory` (ignoring collection, site-judge, and variant rows)."""
+def history(
+    groups: Mapping[str, float],
+    members: Mapping[str, Collection[str]] | None = None,
+) -> CutHistory:
+    """Parse `groups` and optional per-group `members` once into `CutHistory` (ignoring collection,
+    site-judge, and variant rows)."""
     whole = groups.get("")
-    counts: dict[int, dict[int, float]] = {}
+    counts: dict[int, dict[int, ShardSample]] = {}
     for group, seconds in groups.items():
         if found := CUT.fullmatch(group):
             total = int(found[2])
             if total > 1:
-                counts.setdefault(total, {})[int(found[1])] = seconds
+                raw_members = members.get(group) if members else None
+                kept_members = frozenset(str(m) for m in raw_members) if raw_members else None
+                counts.setdefault(total, {})[int(found[1])] = ShardSample(seconds, None, kept_members)
     complete = {count: held for count, held in counts.items() if len(held) == count}
     partial = {count: held for count, held in counts.items() if len(held) < count}
     return CutHistory(whole, complete, partial)
 
 
 def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float,
-                      measured_shards: Mapping[int, float] | None) -> list[CutGroup]:
+                      samples: Mapping[int, ShardSample] | None) -> list[CutGroup]:
     """Cut weights when no standing per-node durations exist, preserving observed shard durations without
     subtracting an over-budget deadline from an independent baseline."""
-    if cut > 1 and measured_shards:
-        known = {idx: val for idx, val in measured_shards.items() if 1 <= idx <= cut}
+    if cut > 1 and samples:
+        known = {idx: sample.seconds for idx, sample in samples.items() if 1 <= idx <= cut}
         if known:
             if len(known) == cut:
                 return [CutGroup(known[idx]) for idx in range(1, cut + 1)]
@@ -167,26 +168,27 @@ def _split_unrecorded(seconds: float, target: float, cut: int, keep_limit: float
 
 def baseline_setup(session, tests: list[float], seconds: float, cut: int, *,
                    limit: float | None = None, measured_tests: float | None = None,
-                   measured_shards: Mapping[int, float] | None = None,
-                   shard_basis: Mapping[int, float] | None = None,
-                   raw_prior: list[range] | None = None) -> float:
+                   samples: Mapping[int, ShardSample] | None = None,
+                   raw_prior: list[range] | None = None,
+                   fallback_setup: float | None = None) -> float:
     """Reusable per-group setup derived strictly from matched non-over-budget shard observations when a
-    cut mixes normal and over-budget shards (honoring per-shard warm/cold `shard_basis` on mixed cuts,
-    row 19073), otherwise `cut_setup` against `measured_tests`."""
+    cut has over-budget shards (honoring each shard's `ShardSample.basis`, rows 19073, 19083); if every
+    measured shard in the cut exceeded `limit`, return `fallback_setup` (or 0.0) instead of converting
+    deadline overruns into shared setup."""
     cap = session.WALL_CAP * session.WALL_FILL if limit is None else limit
-    if cut > 1 and measured_shards and (measured_tests is None or shard_basis is not None):
+    if cut > 1 and samples and any(sample.seconds > cap for sample in samples.values()):
         prior = session.groups(tests, cut) if raw_prior is None else raw_prior
         normal = [
             (
-                obs,
-                shard_basis[idx] if shard_basis is not None and idx in shard_basis
-                else sum(tests[run.start:run.stop]),
+                sample.seconds,
+                sample.basis if sample.basis is not None else sum(tests[run.start:run.stop]),
             )
             for idx, run in enumerate(prior, start=1)
-            if run and (obs := measured_shards.get(idx)) is not None and obs <= cap
+            if run and (sample := samples.get(idx)) is not None and sample.seconds <= cap
         ]
-        if normal and any(obs > cap for obs in measured_shards.values()):
+        if normal:
             return max(sum(obs - work for obs, work in normal), 0.0) / len(normal)
+        return 0.0 if fallback_setup is None else fallback_setup
     return cut_setup(tests, seconds, cut, measured_tests=measured_tests)
 
 
@@ -251,22 +253,21 @@ def _finer_groups(tests: list[float], runs: list[range], setup: float, keep_limi
 
 def split_plan(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
                measured_tests: float | None = None,
-               measured_shards: Mapping[int, float] | None = None,
-               shard_basis: Mapping[int, float] | None = None,
+               samples: Mapping[int, ShardSample] | None = None,
                unit_nodes: list[frozenset[str]] | None = None,
-               shard_members: Mapping[int, Collection[str]] | None = None) -> list[CutGroup]:
+               fallback_setup: float | None = None) -> list[CutGroup]:
     """The planned groups (`CutGroup`: additive weight plus optional non-additive `unresolved_deadline`
     provenance) for a file that took `seconds` as `cut` groups."""
     keep_limit = _keep_limit(session, target)
     test_total = sum(tests)
     if test_total <= 0:
-        return _split_unrecorded(seconds, target, cut, keep_limit, measured_shards)
+        return _split_unrecorded(seconds, target, cut, keep_limit, samples)
     basis = test_total if measured_tests is None else measured_tests
     raw_prior = session.groups(tests, cut) if cut > 1 else []
     setup = baseline_setup(
         session, tests, seconds, cut, limit=keep_limit,
-        measured_tests=measured_tests, measured_shards=measured_shards,
-        shard_basis=shard_basis, raw_prior=raw_prior,
+        measured_tests=measured_tests, samples=samples,
+        raw_prior=raw_prior, fallback_setup=fallback_setup,
     )
     total = (
         max(seconds, test_total + cut * setup)
@@ -274,8 +275,8 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
         else seconds
     )
     prior_runs, est_prior, obs_prior, observed, orphaned, member_deadlines = _observed_prior(
-        tests, raw_prior, setup, keep_limit, measured_shards if cut > 1 else None,
-        unit_nodes=unit_nodes, shard_members=shard_members,
+        tests, raw_prior, setup, keep_limit, samples if cut > 1 else None,
+        unit_nodes=unit_nodes,
     )
     needed = math.ceil(session.KEPT * total / target)
     if cut > 2 * needed:
@@ -307,11 +308,11 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
 
 def split(session, tests: list[float], seconds: float, target: float, cut: int = 1, *,
           measured_tests: float | None = None,
-          measured_shards: Mapping[int, float] | None = None) -> list[float]:
+          samples: Mapping[int, ShardSample] | None = None) -> list[float]:
     """The additive group weights of `split_plan`."""
     return [group.weight for group in split_plan(
         session, tests, seconds, target, cut,
-        measured_tests=measured_tests, measured_shards=measured_shards,
+        measured_tests=measured_tests, samples=samples,
     )]
 
 
@@ -322,7 +323,7 @@ def measured_rows(groups: Mapping[str, float] | CutHistory) -> list[float] | Non
     hist = groups if isinstance(groups, CutHistory) else history(groups)
     if hist.complete:
         held = hist.complete[max(hist.complete)]
-        return [held[index] for index in sorted(held)]
+        return [held[index].seconds for index in sorted(held)]
     return [hist.whole] if hist.whole is not None else None
 
 
@@ -337,25 +338,25 @@ class Imputed(NamedTuple):
     """A file's estimated seconds where no run measured every group of one cut of it (`imputed_cut`, ci.py's
     `estimated`): the cut its estimate is of (None where it is its tests' record alone), how many of that
     cut's groups no run measured (each imputed), the heaviest measured group's seconds if any, and the
-    known 1-indexed shard durations for that cut."""
+    known 1-indexed shard samples for that cut."""
 
     seconds: float
     cut: int | None
     imputed: int
     heaviest: float | None = None
-    shard_times: Mapping[int, float] | None = None
+    samples: Mapping[int, ShardSample] | None = None
 
 
-def _imputed_for(session, count: int, held: Mapping[int, float], tests: list[float]) -> Imputed:
+def _imputed_for(session, count: int, held: Mapping[int, ShardSample], tests: list[float]) -> Imputed:
     recorded = [sum(tests[run.start:run.stop]) for run in session.groups(tests, count)] if tests else []
     wall_budget = session.WALL_CAP * session.WALL_FILL
-    normal = {index: seconds for index, seconds in held.items() if seconds <= wall_budget}
+    normal = {index: sample.seconds for index, sample in held.items() if sample.seconds <= wall_budget}
     their = sum(recorded[index - 1] for index in normal) if recorded else 0.0
     pace = sum(normal.values()) / their if their > 0 else None
     middle = statistics.median(normal.values()) if normal else 0.0
     missing = count - len(held)
     # Build baseline total strictly from non-over-budget evidence so timeout observations never inflate
-    # reusable setup projected onto siblings or finer cuts (while `heaviest` & `shard_times` retain them).
+    # reusable setup projected onto siblings or finer cuts (while `heaviest` & `samples` retain them).
     baseline_parts = [
         normal[index] if index in normal else (
             recorded[index - 1] * pace if pace is not None
@@ -367,7 +368,7 @@ def _imputed_for(session, count: int, held: Mapping[int, float], tests: list[flo
         sum(baseline_parts),
         count,
         missing,
-        max(held.values()),
+        max(sample.seconds for sample in held.values()),
         dict(held) if count > 1 else None,
     )
 
@@ -397,12 +398,16 @@ def deadline_observation(
     exceeds the wall budget (`WALL_CAP * WALL_FILL`), so older baselines never mask a newer shard deadline."""
     wall_budget = session.WALL_CAP * session.WALL_FILL
     candidates = [
-        (max(held.values()), count, held)
+        (max(sample.seconds for sample in held.values()), count, held)
         for table in (hist.complete, hist.partial)
         for count, held in table.items()
         if count != exclude_cut
-        and max(held.values()) > heavier_than
-        and (exclude_cut is None or count > exclude_cut or max(held.values()) > wall_budget)
+        and max(sample.seconds for sample in held.values()) > heavier_than
+        and (
+            exclude_cut is None
+            or count > exclude_cut
+            or max(sample.seconds for sample in held.values()) > wall_budget
+        )
     ]
     if not candidates:
         return None
@@ -412,16 +417,15 @@ def deadline_observation(
 
 def weighed_groups(session, tests: list[float], seconds: float, target: float,
                    measured: tuple[float, int] | None, *, measured_tests: float | None = None,
-                   measured_shards: Mapping[int, float] | None = None,
-                   shard_basis: Mapping[int, float] | None = None,
+                   samples: Mapping[int, ShardSample] | None = None,
                    unit_nodes: list[frozenset[str]] | None = None,
-                   shard_members: Mapping[int, Collection[str]] | None = None) -> list[CutGroup]:
+                   fallback_setup: float | None = None) -> list[CutGroup]:
     """The planned groups (`CutGroup`) the plan runs a file as, from its recorded `tests`."""
     if measured is not None and measured[1] > 1:
         return split_plan(
             session, tests, measured[0], target, measured[1],
-            measured_tests=measured_tests, measured_shards=measured_shards,
-            shard_basis=shard_basis, unit_nodes=unit_nodes, shard_members=shard_members,
+            measured_tests=measured_tests, samples=samples,
+            unit_nodes=unit_nodes, fallback_setup=fallback_setup,
         )
     seconds = seconds if measured is None else measured[0]
     total = sum(tests)
@@ -432,11 +436,11 @@ def weighed_groups(session, tests: list[float], seconds: float, target: float,
 
 def weighed(session, tests: list[float], seconds: float, target: float,
             measured: tuple[float, int] | None, *, measured_tests: float | None = None,
-            measured_shards: Mapping[int, float] | None = None) -> list[float]:
+            samples: Mapping[int, ShardSample] | None = None) -> list[float]:
     """The additive group weights of `weighed_groups`."""
     return [group.weight for group in weighed_groups(
         session, tests, seconds, target, measured,
-        measured_tests=measured_tests, measured_shards=measured_shards,
+        measured_tests=measured_tests, samples=samples,
     )]
 
 

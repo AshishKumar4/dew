@@ -612,12 +612,16 @@ def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float]
     set aside (`progress.resumed`); those of them pytest skipped (`skipped`); and the post-deselection
     `cpu_eligible`/`device_only` node IDs recorded during collection so fresh and cached rows alike carry
     skip eligibility without re-collecting (rows 14313, 18996)."""
+    recalled = {node: seconds for node, seconds in done_before.items() if ci.grading.holds(name, node)}
+    own_times = {ci.grading.node_of(case): float(case.get("time") or 0) for case in own}
     out: dict[str, Any] = {
-        "tests": {**{node: seconds for node, seconds in done_before.items()
-                     if ci.grading.holds(name, node)},
-                  **{ci.grading.node_of(case): float(case.get("time") or 0) for case in own}},
+        "tests": {**recalled, **own_times},
         "skipped": sorted({ci.grading.node_of(case) for case in own if case.find("skipped") is not None}),
     }
+    if recalled:
+        # Attempt-scoped test duration for setup inference after recall (row 19084): `row['seconds']`
+        # measures only the current attempt's wall time while `tests` merges recalled cases for grading.
+        out["attempt_test_seconds"] = round(sum(own_times.values()), 3)
     if "cpu_eligible" in collection_info or "device_only" in collection_info:
         out["cpu_eligible"] = sorted(
             node for node in collection_info.get("cpu_eligible", ()) if ci.grading.holds(name, node)
