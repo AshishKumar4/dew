@@ -88,6 +88,7 @@ from dew.nn.programs import (
 if TYPE_CHECKING:
     from dew.algebra import terms
     from dew.nn.kernels import fused_gemm, tuning
+    from dew.nn.kernels.templates.hooks import Hook
 
 CAPTURED = (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p)
 """The layout equations a region takes of a captured operand only it reads (a bias broadcast over rows), so
@@ -886,33 +887,32 @@ def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None,
         lambda *inputs: fused_gemm.fused(replay, *inputs)))
 
 
-def _gradient_chain(jaxpr: jcore.Jaxpr, region: Region) -> list[jcore.JaxprEqn] | None:
-    """The unary chain a gradient store can emit without changing its sums. The store handles
-    trailing widening casts via `out_dtype`, preserving the original rounding before widening."""
-    from dew.nn.kernels.templates.product import declared
+def _gradient_chain(jaxpr: jcore.Jaxpr, region: Region) -> tuple[list[jcore.JaxprEqn], tuple] | None:
+    """Entrywise updates on a rounded gradient. A full matrix follows the same tile coordinates
+    as the accumulator. The launch handles trailing widening casts via `out_dtype`."""
 
     if not region.form.transpose_lhs or len(region.places) < 2:
         return None
     product = jaxpr.eqns[region.product]
     (value,) = product.outvars
     chain = [jaxpr.eqns[place] for place in region.places if place != region.product]
+    sides = {}
     for equation in chain:
-        if (not entrywise(equation.primitive) or equation.effects or equation.invars != [value]
+        if (not entrywise(equation.primitive) or equation.effects or value not in equation.invars
                 or len(equation.outvars) != 1):
             return None
+        for var in equation.invars:
+            if var is value or isinstance(var, jcore.Literal):
+                continue
+            if var not in region.inputs or shape_of(var) != shape_of(value):
+                return None
+            sides[var] = None
         (value,) = equation.outvars
     if tuple(region.outputs) != (value,):
         return None
     while chain and _widens(chain[-1]):
         chain.pop()
-    narrow = forms.aval((chain[-1] if chain else product).outvars[0]).dtype
-    operands = tuple(forms.aval(var).dtype for var in product.invars[:2])
-
-    def summed(dtype) -> bool:
-        return declared(operands[0], product.params["precision"], outputs=(dtype,),
-                        operands=operands).promoted
-
-    return chain if summed(forms.aval(product.outvars[0]).dtype) == summed(narrow) else None
+    return chain, tuple(sides)
 
 
 def _widens(equation: jcore.JaxprEqn) -> bool:
@@ -925,26 +925,34 @@ def _widens(equation: jcore.JaxprEqn) -> bool:
     return before != after and precision_values.dtype_lossless_in(before, after)
 
 
-def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, chain: Sequence[jcore.JaxprEqn], fused_gemm
-                      ) -> Callable:
-    """`region`'s call where its stages are a kernel gradient's chain (`_gradient_chain`): one launch whose
-    epilogue rounds each fp32 sum as the product does, then binds the chain over it, stored in the region's
-    output dtype."""
+def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, plan, fused_gemm) -> Callable:
+    """Use the same rounding and side layout as a differentiated projection's matrix hook."""
+    from dew.nn.kernels.templates.gemm.hooks import MatrixCotangent
+    from dew.nn.kernels.templates.gemm.sides import GRADIENT_AXES
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    chain, captured = plan
     product = jaxpr.eqns[region.product]
     (made,), (out,) = product.outvars, region.outputs
-    rounded = forms.aval(made).dtype
     last = (chain[-1] if chain else product).outvars[0]
 
-    def epilogue(sums):
-        return stages_bound(chain, {made: sums.astype(rounded)}, sums.shape)[last]
+    def update(rounded, *sides):
+        values = dict(zip(captured, sides, strict=True))
+        values[made] = rounded
+        return stages_bound(chain, values, rounded.shape)[last]
+
+    dtypes = tuple(forms.aval(var).dtype.name for var in captured)
+    epilogue = MatrixCotangent(update, forms.aval(made).dtype.name, dtypes, ((0, 1),) * len(captured))
 
     def call(*inputs):
         if fused_gemm._stage(fused_gemm.EPILOGUE, (epilogue,)) is None:
             return _replayed(jaxpr, region, fused_gemm)(*inputs)
         values = dict(zip(region.inputs, inputs, strict=True))
         operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in product.invars]
+        axes = GRADIENT_AXES if region.form.grouped else GRADIENT_AXES[1:]
+        hook = Hook(epilogue, tuple(Side(values[var], axes) for var in captured))
         return (_product(region.form, operands, product.params["precision"], forms.aval(out).dtype,
-                         fused_gemm, direct=True, epilogue=epilogue),)
+                         fused_gemm, direct=True, epilogue=hook),)
 
     return call
 
@@ -1467,12 +1475,8 @@ def analyzed(index: Index, region: Region):
 
 @contextlib.contextmanager
 def weighed_widths(region: Region) -> Iterator[None]:
-    """The x64 setting `region` is weighed under (`analyzed`), whatever the process's: on where any of its
-    values is 64 bits wide, else off. A stored price's facts are re-asked under it (`fusion_prices.priced`),
-    as its weighing read them. The facts read within reach every enclosing recording but the x64 setting
-    itself (`_facts.x64`), which the region's widths answer, not the process: recorded, a program weighing a
-    16-bit region within an x64 process held an answer its own context never gives, and compiled again at
-    every call."""
+    """Use the region's original x64 mode for both pricing and checking held facts. Its types
+    determine the mode, so recording the process setting would invalidate the cache on every call."""
     from dew import _facts
 
     wide = any(isinstance(var.aval, ShapedArray) and var.aval.dtype.itemsize == 8
@@ -2217,7 +2221,7 @@ def _planned(jaxpr: jcore.Jaxpr, region: Region) -> Region:
 
 
 def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
-             direct: bool = False, selected=None, epilogue: Callable | None = None) -> jax.Array:
+             direct: bool = False, selected=None, epilogue: Hook | None = None) -> jax.Array:
     """A product of `form` over its equation's `operands` as the template computes it, at the dot's own
     precision and result dtype: `fused_gemm.product` where its consumers may be the launch's epilogue (x @
     W and dy @ Wᵀ, each group's rows times its matrix where grouped), `gemm.gemm` directly when `direct`

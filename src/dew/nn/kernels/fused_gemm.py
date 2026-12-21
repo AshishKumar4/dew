@@ -1045,8 +1045,8 @@ def stage_route(op: Op[Tiling], found: tuple | Refusal) -> generation.Route:
 
 
 def unavailable_store() -> Analysis:
-    """A kernel gradient whose consumer is outside the store's unary chain."""
-    reason = Refusal('gradient_store', "the consumer needs more than the rounded weight gradient")
+    """A consumer outside the gradient's entrywise update."""
+    reason = Refusal('gradient_store', "the consumer cannot be evaluated on a weight gradient tile")
     try:
         route = stage_route(EPILOGUE, reason)
     except KernelRefused as error:
