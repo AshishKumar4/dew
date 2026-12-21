@@ -13,7 +13,7 @@ from flax import linen as nn, struct
 from flax.typing import Dtype, PrecisionLike
 
 from dew._model_types import wrapper
-from dew.batch import POSITIONS_FIELD
+from dew.batch import POSITIONS_FIELD, part
 from dew.layout import (
     Coordinates,
     cached_coordinates,
@@ -323,6 +323,10 @@ class MultimodalTransformer(DecoderWrapper):
     @nn.nowrap
     def selected_logits_flops(self, lengths, columns) -> float:
         return self.language_model.selected_logits_flops(lengths, columns)
+
+    @nn.nowrap
+    def admits_output_table(self, variables) -> bool:
+        return self.language_model.admits_output_table(part(variables, "language_model"))
 
     @nn.nowrap
     def matrix_usage(self, path: tuple[str, ...], lengths, *, logits: bool = False):

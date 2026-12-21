@@ -1099,11 +1099,9 @@ def _check_b200_serving_preserves_split_pick() -> None:
     aliasing untuned `executable`."""
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
     from kernel_compile import compiling_for
-    from test_tuning_store import _timed
 
     from dew.inference import serving_kernel
-    from dew.nn.kernels import generation, tuning, tuning_run
-    from dew.nn.kernels.options import compiler_options
+    from dew.nn.kernels import generation, tuning
     from dew.nn.kernels.templates import attention_decode
 
     model = CausalTransformer(vocab_size=128, emb_features=256, num_layers=1, num_heads=32, num_kv_heads=8,

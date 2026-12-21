@@ -97,8 +97,8 @@ def document_fork_lengths(valid: np.ndarray, documents: np.ndarray | None,
     """Real token counts per packed document alongside each document's visible ancestor-chain length
     (0 for unshared/root documents), preserving row separation."""
     if documents is None:
-        lengths = np.sum(valid, axis=-1, dtype=np.int64)
-        return lengths, np.zeros_like(lengths)
+        row_lengths = np.sum(valid, axis=-1, dtype=np.int64)
+        return row_lengths, np.zeros_like(row_lengths)
     lengths: list[int] = []
     ancestors: list[int] = []
     for row_i, (row, visible) in enumerate(zip(documents, valid, strict=True)):

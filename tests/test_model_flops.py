@@ -184,7 +184,7 @@ def _check_dpo_and_ppo_scorer_flops(model) -> None:
     p_len, p_anc = dpo_packed._document_geometry(packed_win)
     p_tgt = dpo_packed.scored_tokens(packed_win)
     assert p_anc.sum() > 0 and p_len.sum() > p_tgt.sum() > 0
-    # Shared-prompt DPO adds exact prompt*branch QK/AV pairs without double-counting shared-prompt projections.
+    # Shared-prompt DPO adds exact prompt*branch QK/AV pairs without double-counting shared projections.
     p_extra = model.num_layers * 2.0 * model.num_heads * (2 * model.head_dim) * float(
         np.sum(p_anc * p_len))
     p_one = forked_flops(model, p_len, p_anc) + model.logits_flops(p_len)
@@ -227,8 +227,8 @@ def _check_rl_fork_and_head_capabilities(model) -> None:
     to full logits, and full-only `CountedLogits` protocol preservation."""
     from flax import linen as nn
 
-    from dew.nn.backbones import CausalTransformer
     from dew.batch import TEXT_KEY
+    from dew.nn.backbones import CausalTransformer
     from dew.nn.flops import counted_flops
     from dew.nn.kernels.formats import TernaryWeights
     from dew.nn.protocols import CountedLogits, CountedSelectedLogits
@@ -266,7 +266,7 @@ def _check_rl_fork_and_head_capabilities(model) -> None:
     assert grpo.model_flops(None, fork_batch) == grpo.model_flops(None, plain_batch) + fork_delta
     assert ppo.model_flops(None, fork_batch) == ppo.model_flops(None, plain_batch) + 2.0 * fork_delta
 
-    # 2. Frozen FP8 and packed ternary `lm_head` cannot form `OutputTable`, so selected-head falls back to full.
+    # 2. Frozen FP8 and packed ternary `lm_head` lack `OutputTable`, so selected-head falls back to full.
     untied = CausalTransformer(vocab_size=32, emb_features=256, num_layers=1, num_heads=4, head_dim=64,
                                mlp_features=256, max_seq_len=16, tie_embeddings=False, dtype="float32")
     fp8_model = InputQuantization(frozen_fp8=("lm_head",), measured_on="sm100").apply(untied)

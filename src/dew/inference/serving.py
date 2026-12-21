@@ -861,25 +861,31 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
-            # Its paged pool in host memory where the served model keeps it there (`KVCache.offloaded`).
-            from dew.nn.kernels import generation as kernel_generation, tuning_run
-
-            offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
-            self._tuned_picks = kernel_generation.triton_runs() or tuning_run._on_its_tpu()
-            formats, chosen = resident_formats(
-                model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
-                state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
-                stopping, grammar, progress, self.sampling.head, pooled=self.pooled)
-            step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options())
-            self._step = dispatched(step_prog, read_picks=self._tuned_picks)
-            self._admitting = dispatched(admitting_prog, read_picks=self._tuned_picks)
-            if chosen is not None:
-                # The compile that chose the layout is the decoding step: compiling it again at the
-                # formats would repeat the server's largest compile (`resident_formats`).
-                self._step = chosen
-            self._formats, self._types = formats, types
+            self._compile_steps(model, rows, shapes, decode_steps, transforms, stopping, grammar, progress)
+            self._types = types
             self._open()
-            self._move_programs(formats)
+            self._move_programs(self._formats)
+
+    def _compile_steps(self, model: nn.Module, rows: Rows, shapes, decode_steps: int,
+                       transforms: tuple[LogitsTransform, ...], stopping: Finishing,
+                       grammar: Grammar | None, progress: Progress) -> None:
+        """Resolve serving formats and build decoding/admitting dispatchers once during `__init__`."""
+        from dew.nn.kernels import generation as kernel_generation, tuning_run
+
+        offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
+        self._tuned_picks = kernel_generation.triton_runs() or tuning_run._on_its_tpu()
+        formats, chosen = resident_formats(
+            model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
+            state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
+            stopping, grammar, progress, self.sampling.head, pooled=self.pooled)
+        step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options())
+        self._step = dispatched(step_prog, read_picks=self._tuned_picks)
+        self._admitting = dispatched(admitting_prog, read_picks=self._tuned_picks)
+        if chosen is not None:
+            # The compile that chose the layout is the decoding step: compiling it again at the
+            # formats would repeat the server's largest compile (`resident_formats`).
+            self._step = chosen
+        self._formats = formats
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their

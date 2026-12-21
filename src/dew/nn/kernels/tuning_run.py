@@ -1064,9 +1064,9 @@ class Tuned(NamedTuple):
 def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
           collective: bool = True) -> Tuned:
     """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
-    lowers with every launch's config settled across the pool (or locally when `collective=False`). Process 0 takes its stored pick for each
-    launch the lowering records (`seen`), `measure` measuring and storing one for a launch without where it
-    has its device to itself; every process takes exactly process 0's configs (`_settle`), lowering again
+    lowers with every launch's config settled across the pool (or locally when `collective=False`). Process 0
+    takes its stored pick for each launch the lowering records (`seen`), `measure` measuring and storing one
+    for a launch without where it has its device to itself; every process takes exactly process 0's configs (`_settle`), lowering again
     where that changes a traced config; a launch without a pick takes its heuristic. Measuring a step
     reaching no launch of Dew's (`_reached`) whose Triton kernels are another library's is refused
     (`Untunable`). A GPU running Dew's Pallas kernels (`generation.triton_runs`) and a TPU core the trace

@@ -813,6 +813,11 @@ class CausalTransformer(LinearProducts):
         return decoder_counts.selected_logits_flops(self, lengths, columns)
 
     @nn.nowrap
+    def admits_output_table(self, variables) -> bool:
+        """Whether `variables` admit an `OutputTable` matrix head (row 17758)."""
+        return decoder_head.variables_admit_output_table(self, variables)
+
+    @nn.nowrap
     def prediction_flops(self, lengths, *, prediction_lengths=None) -> float:
         """Each trained prediction depth shortens the real sequence by one token."""
         return decoder_counts.prediction_flops(self, lengths, counted_flops, prediction_lengths)

@@ -963,20 +963,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         """Whether `model` + `self.variables` lacks an `OutputTable` matrix head (e.g. frozen FP8 or packed
         ternary `lm_head`/`project_out`), so selected scorers execute full `model_logits`."""
         held = self.variables
-        if held is None:
-            return False
-        from dew.batch import part
-        from dew.lora import unadapted
-        from dew.nn.backbones import CausalTransformer, decoder_head
-        from dew.nn.multimodal import MultimodalTransformer
-
-        base = unadapted(model)
-        if isinstance(base, MultimodalTransformer):
-            base = unadapted(base.language_model)
-            held = part(held, "language_model")
-        if not isinstance(base, CausalTransformer):
-            return False
-        return not decoder_head.variables_admit_output_table(base, held)
+        return (held is not None and isinstance(model, CountedSelectedLogits)
+                and not model.admits_output_table(held))
 
     def _selected_head_flops(self, model: CountedLogits, lengths: np.ndarray, columns: np.ndarray, *,
                              training: bool) -> float:

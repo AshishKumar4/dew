@@ -88,14 +88,14 @@ __all__ = [
     "CountedImages",
     "CountedLogits",
     "CountedLogitsTraining",
-    "CountedSelectedLogits",
-    "CountedSelectedLogitsTraining",
     "CountedMatrixUsage",
     "CountedMultimodal",
     "CountedParameters",
     "CountedPredictionParameters",
     "CountedPredictionTraining",
     "CountedPredictions",
+    "CountedSelectedLogits",
+    "CountedSelectedLogitsTraining",
     "CountedSequences",
     "CountedSpatial",
     "CountedTraining",
@@ -559,6 +559,8 @@ class CountedSelectedLogits(Protocol):
     matrix serves the head)."""
 
     def selected_logits_flops(self, lengths: np.ndarray, columns: np.ndarray) -> float: ...
+
+    def admits_output_table(self, variables: Mapping) -> bool: ...
 
 
 @runtime_checkable

@@ -104,14 +104,14 @@ from dew.nn.protocols import (
     CountedImages,
     CountedLogits,
     CountedLogitsTraining,
-    CountedSelectedLogits,
-    CountedSelectedLogitsTraining,
     CountedMatrixUsage,
     CountedMultimodal,
     CountedParameters,
     CountedPredictionParameters,
     CountedPredictions,
     CountedPredictionTraining,
+    CountedSelectedLogits,
+    CountedSelectedLogitsTraining,
     CountedSequences,
     CountedSpatial,
     CountedTraining,
@@ -1089,9 +1089,17 @@ def _logits_adapter(base: type[nn.Module]) -> type[nn.Module]:
                 raise MissingFlopsCount(f"{type(original).__name__} has no declared vocabulary-head work")
             if self._adapter_forward(lengths, logits=True) > 0 or not isinstance(
                     original, CountedSelectedLogits):
-                # Adapted or full-only head matrices lack an `OutputTable`, so selected-scoring calls full logits.
+                # Adapted or full-only head matrices lack an `OutputTable`, so scoring calls full logits.
                 return self.logits_flops(lengths)
             return original.selected_logits_flops(lengths, columns)
+
+        @nn.nowrap
+        def admits_output_table(self, variables) -> bool:
+            original = unadapted(self)
+            if self._adapter_forward(np.ones((1,), np.int64), logits=True) > 0 or not isinstance(
+                    original, CountedSelectedLogits):
+                return False
+            return original.admits_output_table(variables)
 
         @nn.nowrap
         def selected_logits_training_flops(self, lengths, columns) -> float:

@@ -263,7 +263,7 @@ class DPOObjective(TokenScorer):
 
     def model_flops(self, model, batch: Batch) -> float:
         """Forward FLOPs of policy plus frozen reference over preference windows (row 17758): full head
-        contracts every live input state before `_halves` masking, and shared prompts carry fork visibility."""
+        contracts every live input state before `_halves` masking, and shared prompts carry fork pairs."""
         model = self._counted_trunk(model)
         lengths, ancestors = self._document_geometry(batch)
         single = forked_flops(model, lengths, ancestors, training=False) + self._head_forward_flops(
