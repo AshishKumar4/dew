@@ -24,7 +24,7 @@ from pathlib import Path
 
 from dew import _environment, _xla_flags
 from dew._builds import CUDA_BUILDS, PACKAGE_INDEX, QUERY, listed_gpus, newest_build, runs_on
-from dew._pool import answered, cuda_driver, runs_on_gpu
+from dew._pool import answered, cuda_driver, runs_on_gpu, slurm_tasks_here
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -442,6 +442,8 @@ def _local_process_count() -> int:
         raw = os.environ.get(name, "").strip()
         if raw.isdigit() and int(raw) > 0:
             return int(raw)
+    if (slurm := slurm_tasks_here()) is not None and slurm > 0:
+        return slurm
     slurm_per_node = os.environ.get("SLURM_NTASKS_PER_NODE", "").strip()
     if slurm_per_node:
         leading = slurm_per_node.split("(", 1)[0].strip()

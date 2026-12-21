@@ -281,6 +281,7 @@ class SpanOffsets(NamedTuple):
 
     entered: jax.Array
     endpoints: jax.Array
+    bundle: object | None = None
 
     def materialize(self) -> jax.Array:
         wide = at_least_fp32(self.endpoints.dtype)

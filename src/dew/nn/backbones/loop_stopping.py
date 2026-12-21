@@ -1067,7 +1067,13 @@ def sown_switch(index, branches, module, *operands):
                     return filled, _shaped_like(variables, sown)
                 return run
 
-            switched = jax.lax.switch(index, [agreeing(function) for function in pure], *operands)
+            agreed = [agreeing(function) for function in pure]
+            from ..host_memory import host_switch, on_host
+            from .spanned import offloads
+
+            switched = (host_switch(index, agreed, *operands)
+                        if (offloads(module) or on_host(operands))
+                        else jax.lax.switch(index, agreed, *operands))
             draws.furthest()
             return switched
 
