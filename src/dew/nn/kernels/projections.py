@@ -32,6 +32,7 @@ from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
     MXFP8,
     NVFP4_BLOCK_OP,
+    ScaledPlan,
     blockwise_fp8_finished,
     blockwise_fp8_kernel_gradient,
     blockwise_fp8_product,
@@ -997,7 +998,7 @@ def _mx_value(x, w, group_blocks, out_dtype, interpret, rounded=None):
 class _MxPlan(NamedTuple):
     """A block-scaled product's plan (`scaled_plan`) and whether its matrices' scales are stored in its
     tiles (`_mx_planned`)."""
-    plan: object
+    plan: ScaledPlan
     tiled: bool
 
 
@@ -1100,7 +1101,7 @@ def _column_scales(width):
 class _GradientPlan(NamedTuple):
     """A kernel gradient's plan over its tokens (`_gradient_planned`): one group's as its recipe's own
     product (`one`, its live rows and blocks, `_one_group_tokens`) or each group's, and its epilogue."""
-    plan: object
+    plan: ScaledPlan
     one: tuple[jax.Array, jax.Array] | None
     finish: Hook
 

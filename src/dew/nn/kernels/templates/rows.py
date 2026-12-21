@@ -417,32 +417,17 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     joined, total = x.shape[-1], math.prod(x.shape[:-1])
     depth = joined // parts
     period = x.shape[-2] if x.ndim > 1 else 1
-    for each in orientations:
-        if (period if each else depth) % block:
-            raise ValueError(f"extent {period if each else depth} leaves a partial block of {block}")
+    layouts = _orientations(x.shape, orientations, laid_tiled, depth, block, copies)
     source = x.reshape(total, joined)
     # The rows of each period a load reads, where a caller states fewer than all: none read past them.
     bound = () if live is None else (jnp.reshape(jnp.asarray(live, jnp.int32), (1,)),)
     scale = () if tensor is None else (jnp.asarray(tensor, jnp.float32).reshape(1),)
     source, *rest = varied_alike((source, *bound, *scale))
     bound, scale = rest[:len(bound)], rest[len(bound):]
-    # Each orientation's codes `[..., rows, along]` (transposed, `[..., depth, rows]`), its scales a row and
-    # their block-scale tiles where it stores them tiled.
-    lane = mosaic_sm100.SCALE_TILE[1]
-    layouts = []
-    for each, placed in zip(orientations, laid_tiled, strict=True):
-        shape = (*x.shape[:-2], depth, period) if each else (*x.shape[:-1], depth)
-        along = period if each else depth
-        scales = along // block * copies
-        layouts.append(_Coded(each, shape, along, scales, _scale_tiles(shape, scales) if placed else None))
     if decoded:
         out_type = (jax.ShapeDtypeStruct(source.shape, code_dtype),)
     else:
-        # Tiled, the scale bytes as rows of a tile's lanes' bytes (`mosaic_sm100.scale_tile_place`'s).
-        out_type = (*(each for layout in layouts for each in (
-                        jax.ShapeDtypeStruct((layout.across, layout.along // pack * copies), code_dtype),
-                        jax.ShapeDtypeStruct((layout.across, layout.scales) if layout.tiles is None else
-                                             (layout.across * layout.scales // lane, lane), jnp.uint8))),
+        out_type = (*(each for layout in layouts for each in layout.out_types(code_dtype, pack, copies)),
                     *(() if kept is None else (jax.ShapeDtypeStruct((total, depth), kept),)))
 
     def entry(src, *refs):
@@ -497,12 +482,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                      warps=_warps() if warps is None else warps, interpret=interpret)
     if decoded:
         return mapped[0].reshape(x.shape)
-    coded = []
-    for at, layout in enumerate(layouts):
-        codes, scale_bytes = mapped[2 * at:2 * at + 2]
-        coded += [codes.reshape(*layout.shape[:-1], layout.along // pack * copies),
-                  scale_bytes.reshape(*layout.shape[:-1], layout.scales) if layout.tiles is None
-                  else scale_bytes.reshape(layout.tiles)]
+    coded = [each for at, layout in enumerate(layouts)
+             for each in layout.laid(*mapped[2 * at:2 * at + 2], pack, copies)]
     return (*coded, *(each.reshape(*x.shape[:-1], depth) for each in mapped[2 * len(layouts):]))
 
 
@@ -521,6 +502,39 @@ class _Coded:
     @property
     def across(self) -> int:
         return math.prod(self.shape[:-1])
+
+    def out_types(self, code_dtype, pack: int, copies: int) -> tuple[jax.ShapeDtypeStruct, ...]:
+        """The launch's codes and scale bytes in this orientation; tiled, the scale bytes as rows of a tile's
+        lanes' bytes (`mosaic_sm100.scale_tile_place`'s)."""
+        from dew.nn.kernels.templates import mosaic_sm100
+
+        lane = mosaic_sm100.SCALE_TILE[1]
+        rows = (self.across, self.scales)
+        scales = rows if self.tiles is None else (self.across * self.scales // lane, lane)
+        return (jax.ShapeDtypeStruct((self.across, self.along // pack * copies), code_dtype),
+                jax.ShapeDtypeStruct(scales, jnp.uint8))
+
+    def laid(self, codes, scale_bytes, pack: int, copies: int) -> tuple[jax.Array, jax.Array]:
+        """The launch's codes and scale bytes laid over the source's leading axes (`out_types`')."""
+        return (codes.reshape(*self.shape[:-1], self.along // pack * copies),
+                scale_bytes.reshape(*self.shape[:-1], self.scales) if self.tiles is None
+                else scale_bytes.reshape(self.tiles))
+
+
+def _orientations(shape: tuple[int, ...], orientations: tuple[bool, ...], tiled: tuple[bool, ...],
+                  depth: int, block: int, copies: int) -> list[_Coded]:
+    """Each orientation `map_blocks` codes a source of `shape` in (`_Coded`), one part `depth` wide: its
+    codes `[..., rows, depth]`, or transposed `[..., depth, rows]`, whole blocks along the axis they run."""
+    period = shape[-2] if len(shape) > 1 else 1
+    layouts = []
+    for transpose, placed in zip(orientations, tiled, strict=True):
+        along = period if transpose else depth
+        if along % block:
+            raise ValueError(f"extent {along} leaves a partial block of {block}")
+        laid = (*shape[:-2], depth, period) if transpose else (*shape[:-1], depth)
+        scales = along // block * copies
+        layouts.append(_Coded(transpose, laid, along, scales, _scale_tiles(laid, scales) if placed else None))
+    return layouts
 
 
 def _scale_tiles(shape: tuple[int, ...], scales: int) -> tuple[int, ...]:
