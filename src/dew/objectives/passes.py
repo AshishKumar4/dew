@@ -13,15 +13,17 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 import jax
+import jax.numpy as jnp
 from flax import struct
 
 from dew._records import JSON
 from dew.artifacts import Artifacts
+from dew.batch import LOOP_PASSES, Batch
 from dew.nn.protocols import Looped, Looping
 from dew.objectives.base import Ratio, Weighted
 from dew.objectives.refinement import RefinementLoss
@@ -198,8 +200,82 @@ class PassReports:
     """What a validation scored of each pass of a looped model, its passes in order, beside the run's own
     report of its last pass (`Objective._validation_scores`, `Objective.evaluate`): each pass's loss
     statistics, the run's loss had it weighed that pass alone (None where no loss was asked), and the
-    artifacts its metrics read. A validation that scores metrics reports each of them, and of each pass
-    under `<split>/pass_<k>/` beside the loss of each pass where it scores the loss
-    (`dew.training.evaluation`); one of the loss alone reports the run's."""
+    artifacts its metrics read. `depths` names each reported pass count explicitly when non-contiguous
+    (e.g. `(1, 2, 4, 8)`), defaulting to `1..len(passes)`."""
 
-    passes: tuple[tuple[Ratio | Weighted | None, Artifacts], ...]
+    passes: tuple[tuple[Ratio | Weighted | None, Artifacts | None], ...]
+    depths: tuple[int, ...] | None = struct.field(pytree_node=False, default=None)
+
+
+def validate_val_passes(
+    model: object, val_passes: tuple[int, ...], val_primary_pass: int | None, *,
+    has_layer_adaptation: bool,
+) -> None:
+    """Validate explicit validation pass depths against `model`'s loop configuration and count support."""
+    if not val_passes and val_primary_pass is None:
+        return
+    from dew.nn.backbones.looping import model_count_refusal
+
+    loop = model.loop if isinstance(model, Looped) else None
+    if loop is None:
+        raise ValueError("val_passes and val_primary_pass require a looped model")
+    if (refused := model_count_refusal(model)) is not None:
+        raise ValueError(refused)
+    if has_layer_adaptation:
+        raise ValueError("val_passes and val_primary_pass cannot be combined with "
+                         "ChunkAdaptation(layers=...)")
+    if val_passes and (
+        len(set(val_passes)) != len(val_passes)
+        or any(isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= loop.steps
+               for k in val_passes)
+    ):
+        raise ValueError(f"val_passes must be unique ints in [1, {loop.steps}], got {val_passes}")
+    if val_primary_pass is not None and (
+        isinstance(val_primary_pass, bool) or not isinstance(val_primary_pass, int)
+        or not 1 <= val_primary_pass <= loop.steps
+    ):
+        raise ValueError(
+            f"val_primary_pass must be an int in [1, {loop.steps}], got {val_primary_pass}")
+
+
+def primary_val_depth(val_passes: tuple[int, ...], val_primary_pass: int | None) -> int | None:
+    """Primary validation pass depth from `val_primary_pass` or the last entry of `val_passes`."""
+    return val_primary_pass if val_primary_pass is not None else (val_passes[-1] if val_passes else None)
+
+
+def with_primary_pass(batch: Batch, val_passes: tuple[int, ...], val_primary_pass: int | None) -> Batch:
+    """Attach `LOOP_PASSES` for the primary validation pass depth when not already present in `batch`."""
+    primary = primary_val_depth(val_passes, val_primary_pass)
+    return {**batch, LOOP_PASSES: jnp.asarray(primary, jnp.int32)} if (
+        primary is not None and LOOP_PASSES not in batch) else batch
+
+
+def map_val_passes(
+    val_passes: tuple[int, ...], val_primary_pass: int | None, score_depth: Callable,
+):
+    """Evaluate `score_depth` once per requested validation depth via a single `lax.map`."""
+    primary = primary_val_depth(val_passes, val_primary_pass)
+    scored = val_passes if primary is None or primary in val_passes else (*val_passes, primary)
+    stacked = jax.lax.map(score_depth, jnp.asarray(scored, jnp.int32))
+    by_depth = {d: jax.tree.map(lambda leaf, i=i: leaf[i], stacked) for i, d in enumerate(scored)}
+    return by_depth[val_passes[-1] if primary is None else primary], by_depth, val_passes
+
+
+def reported_exit_passes(scores, batch: Batch, *, pass_weights, row_mean: Callable,
+                         token_scores_cls: type, losses: bool):
+    """Last pass's token scores, plus per-pass `PassReports` when `pass_weights` and `scores.exits` hold."""
+    assert scores.correct is not None
+    scored = token_scores_cls(scores.losses, scores.weights, scores.correct)
+    if pass_weights is None or scores.exits is None:
+        return scored
+    terms, _, right, ran = scores.exits
+    assert right is not None, "a scoring predicts every pass"
+    ran = (*ran, True) if ran else (True,) * len(terms)
+    reported = []
+    for term, correct, each in zip(terms, right, ran, strict=True):
+        weights = scores.weights if isinstance(each, bool) else scores.weights * each.astype(
+            scores.weights.dtype)
+        mass = jax.lax.stop_gradient(row_mean(weights, batch).total) if losses else None
+        loss = None if mass is None else Ratio(row_mean(term, batch, weights=weights).total, mass)
+        reported.append((loss, token_scores_cls(term, weights, correct)))
+    return scored, PassReports(tuple(reported))
