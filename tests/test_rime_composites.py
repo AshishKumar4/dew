@@ -320,7 +320,7 @@ def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
     assert ext_outs[10].dtype == jnp.uint8
     np.testing.assert_allclose(np.asarray(ext_outs[11], np.float32), np.asarray(ext_outs[13], np.float32), atol=0)
     np.testing.assert_allclose(np.asarray(ext_outs[12], np.float32), np.asarray(ext_outs[14], np.float32), atol=0)
-    np.testing.assert_allclose(np.asarray(ext_outs[15])[1], 3.0 + math.log(4.0), rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(ext_outs[15])[1], 3.0 + float(np.log(4.0)), rtol=1e-5)
 
 
 def test_dew_public_kernel_seams_emit_rime_composites():
