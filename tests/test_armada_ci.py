@@ -87,6 +87,12 @@ def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_
         )
         with pytest.raises(subprocess.CalledProcessError):
             ci.main()
+    _assert_plan_packing_and_kept_fallback(ci, tmp_path, monkeypatch)
+
+
+def _assert_plan_packing_and_kept_fallback(ci, tmp_path, monkeypatch) -> None:
+    """Verify mixed bundle `row_weights`, `active_deadlines[...]['extra']` propagation (row 19182),
+    and kept-bundle cold-weight capping with non-additive `fallback_weight` (row 19236)."""
     written(tmp_path, {
         "test_light_a.py": "def test_a():\n    pass\n",
         "test_light_b.py": "def test_b():\n    pass\n",
@@ -112,8 +118,6 @@ def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_
             "3.12:tests/test_light_a.py": 35.0,
             "3.12:tests/test_light_b.py": 45.0,
         }
-        # Same-label `active_deadlines[...]['extra']` protects uncovered members in the emitted plan
-        # even when the primary `#1/2` bound covers a different subset (row 19182).
         extra_timings = {
             "rows": {
                 "3.12:tests/test_extra_dl.py#1/3": 50.0,
@@ -139,6 +143,65 @@ def test_an_unreaped_deadline_keeps_the_stall_without_claiming_a_signal(ci, tmp_
             if entry["python"] == "3.12"
         ]
         assert [e.get("unresolved_deadline") for e in extra_entries] == [300.0, 300.0, 250.0]
+        kept_timings = {
+            "rows": {"3.12:tests/test_light_a.py": 140.0, "3.12:tests/test_light_b.py": 150.0},
+            "files": {},
+        }
+        with monkeypatch.context() as mp:
+            mp.setenv("DEW_TEST_CACHE", "on")
+            mp.setattr(ci, "shared", lambda _py: "common")
+            mp.setattr(ci, "reusable", lambda _py, rows_of, *_a, **_kw: dict.fromkeys(rows_of, "c:k"))
+            kept_entries = [
+                entry for entry in ci.plan(
+                    200.0, kept_timings,
+                    selected=("3.12", ["tests/test_light_a.py", "tests/test_light_b.py"]),
+                )
+                if entry["python"] == "3.12"
+            ]
+            # Kept recuts preserve `unresolved_deadline` risk in their bundle's `fallback_weight`
+            # without inflating additive `weight` or splitting lookup bundles (row 19259).
+            kept_dl_entries = [
+                entry for entry in ci.plan(
+                    200.0, extra_timings, selected=("3.12", ["tests/test_extra_dl.py"]),
+                )
+                if entry["python"] == "3.12"
+            ]
+            # Lookup-only check-1 judges (`site_found`) stay in one bundle with no `fallback_weight` (19255).
+            site_mark = ci.costs.Mark(64, 16, 1, 64)
+            mp.setattr(
+                ci.run_keys, "sites",
+                lambda name: (
+                    {"test_a": site_mark} if name in ("tests/test_light_a.py", "tests/test_light_b.py")
+                    else {}
+                ),
+            )
+            site_kept = [
+                entry for entry in ci.plan(
+                    200.0, kept_timings,
+                    selected=("3.12", ["tests/test_light_a.py", "tests/test_light_b.py"]),
+                )
+                if entry["python"] == "3.12" and any("#test_a" in row for row in entry["rows"])
+            ]
+            # Lookup-only dry prepares (`prepares.entries`) stay bundled without `fallback_weight` (19258).
+            mp.setattr(ci, "prepare_shared", lambda _py: "prep-common")
+            mp.setattr(
+                ci.prepares, "collected_plan",
+                lambda *_a, **_kw: ([], [
+                    ("tests/test_light_a.py", "1/1@prepare-sm90", 150.0),
+                    ("tests/test_light_b.py", "1/1@prepare-sm90", 150.0),
+                ]),
+            )
+            prep_kept = ci.prepares.entries(
+                ci, "3.12", {}, 200.0, "on", {"cache": "on", "census": "0", "main": ""}, object(),
+            )
+        assert len(kept_entries) == 1
+        assert [(e["weight"], e["fallback_weight"]) for e in kept_entries] == [(2.0, 290.0)]
+        assert len(kept_dl_entries) == 1
+        assert [(e["weight"], e["fallback_weight"]) for e in kept_dl_entries] == [(3.0, 850.0)]
+        assert len(site_kept) == 1 and site_kept[0]["weight"] == 2.0
+        assert "fallback_weight" not in site_kept[0] and len(site_kept[0]["rows"]) == 2
+        assert len(prep_kept) == 1 and prep_kept[0]["weight"] == 2.0
+        assert "fallback_weight" not in prep_kept[0] and len(prep_kept[0]["rows"]) == 2
     finally:
         if prev_dur is None:
             dur_path.unlink(missing_ok=True)

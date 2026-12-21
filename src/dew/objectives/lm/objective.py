@@ -335,16 +335,25 @@ def with_adaptation_provenance(training: JSON, artifact: JSON, *,
     (rows 18771, 18849, 18947)."""
     if not needs_adaptation_provenance(training):
         return training
-    resolved = weighted if isinstance(weighted, bool) else None
-    if (resolved is None and isinstance(artifact, dict) and "unrecorded" not in artifact
+    authoritative: bool | None = None
+    if (isinstance(artifact, dict) and "unrecorded" not in artifact
             and isinstance(artifact.get("adaptation"), dict)):
         from dew.registry import from_record
 
         from .adaptation import InContext
 
-        resolved = from_record(InContext, artifact["adaptation"]).token_weights is not None
-    if resolved is None and clean_revision is not None:
-        resolved = _CLEAN_ADAPTATION_REVISIONS.get(clean_revision)
+        authoritative = from_record(InContext, artifact["adaptation"]).token_weights is not None
+    if authoritative is None and clean_revision is not None:
+        authoritative = _CLEAN_ADAPTATION_REVISIONS.get(clean_revision)
+    if authoritative is not None:
+        if isinstance(weighted, bool) and weighted != authoritative:
+            raise ValueError(
+                f"explicit adaptation_weighted binding ({weighted}) conflicts with save-owned "
+                f"adaptation provenance ({authoritative})"
+            )
+        resolved: bool | None = authoritative
+    else:
+        resolved = weighted if isinstance(weighted, bool) else None
     if resolved is None:
         return training
     assert isinstance(training, dict)

@@ -280,24 +280,33 @@ with past 131,071 bytes (MAX_ARG_STRLEN); half of that, for the entry's other fi
 de315f9a05's kept rows were one task, whose 149,515-byte argument started none)."""
 
 
-def kept_tasks(python: str, found: Mapping[tuple[str, str], str],
-               target: float) -> list[list[tuple[str, str]]]:
-    """The rows `found` kept (`reusable`), in tasks of at most the target's lookups, a lookup a row in
-    seconds, so no kept task outlasts the rest of the run, and at most `KEPT_BYTES` of their tokens and
-    names."""
-    tasks: list[list[tuple[str, str]]] = []
+def kept_tasks(
+    python: str,
+    found: Mapping[tuple[str, str], str],
+    target: float,
+    weighed: Mapping[tuple[str, str], float] | None = None,
+) -> list[tuple[list[tuple[str, str]], float]]:
+    """The rows `found` kept (`reusable`), packed into `(rows, cold_total)` lookup tasks of at most
+    `target` lookups and `KEPT_BYTES` of tokens and names so unchanged files share one container rather
+    than scaling containers with total suite size. When `weighed` is supplied for rows that can run cold
+    on miss, `cold_total` accumulates their non-additive fallback cost (capped at `session.DEADLINE`) so
+    the scheduler runs kept bundles early instead of at the end of LPT queues (row 19236); lookup-only
+    callers omit `weighed` (`cold_total == 0.0`)."""
+    tasks: list[tuple[list[tuple[str, str]], float]] = []
     held: list[tuple[str, str]] = []
-    size = 0
+    size, cold_sum = 0, 0.0
     for name, group in sorted(found):
         # Its token, its row's name, and the JSON quotes and separators around them.
         token = kept_token(name, group, found[(name, group)])
         cost = len(f"{token} {rows.row(python, name, group)}".encode()) + 6
+        row_cold = max(float(weighed.get((name, group), 1.0)), 1.0) if weighed is not None else 0.0
         if held and (len(held) >= max(int(target), 1) or size + cost > KEPT_BYTES):
-            tasks.append(held)
-            held, size = [], 0
+            tasks.append((held, min(cold_sum, float(session.DEADLINE))))
+            held, size, cold_sum = [], 0, 0.0
         held.append((name, group))
         size += cost
-    return tasks + ([held] if held else [])
+        cold_sum += row_cold
+    return tasks + ([(held, min(cold_sum, float(session.DEADLINE)))] if held else [])
 
 
 def kept_of(tests: list[str]) -> tuple[list[str], dict[tuple[str, str], tuple[str, str]]]:

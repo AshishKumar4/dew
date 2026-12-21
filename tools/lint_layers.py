@@ -22,7 +22,7 @@ from tools import lint_scopes as scopes
 FEATURES = ("dew.nn", "dew.data", "dew.inputs", "dew.objectives", "dew.training", "dew.inference",
             "dew.interop", "dew.rl", "dew.decision", "dew._cli", "dew.config", "dew.checkpoints",
             "dew.diffusion", "dew.sampling", "dew.eval", "dew.lora", "dew.quantization", "dew.telemetry",
-            "dew.io", "dew._cleanup", "dew.figures")
+            "dew.io", "dew.figures")
 """Dew's feature packages, which the layers below them import none of."""
 
 
@@ -41,7 +41,7 @@ LAYERS: Mapping[str, Contract] = {
     "conditioning inputs import no objective or trainer": Contract(
         ("dew.inputs",), (), ("dew.objectives", "dew.training", "dew.inference", "dew.rl", "dew.decision",
                               "dew._cli", "dew.config", "dew.checkpoints", "dew.sampling", "dew.eval",
-                              "dew.lora", "dew.quantization", "dew.io", "dew._cleanup", "dew.figures")),
+                              "dew.lora", "dew.quantization", "dew.io", "dew.figures")),
     "the data layer imports no feature package": Contract(
         ("dew.data",), (), tuple(name for name in FEATURES if name != "dew.data")),
     "telemetry imports nothing above the network layer": Contract(
@@ -84,6 +84,9 @@ LAYERS: Mapping[str, Contract] = {
         ("dew.batch",), (), (*FEATURES, "dew.algebra", "dew.distributed")),
     "the mesh imports no feature package": Contract(
         ("dew.mesh",), (), (*FEATURES, "dew.algebra", "dew.distributed")),
+    # Process-group teardown is stdlib-only base infrastructure shared across kernels, distributed, and RL.
+    "process cleanup imports no feature package": Contract(
+        ("dew._cleanup",), (), (*FEATURES, "dew.algebra", "dew.distributed")),
     "pool agreement imports no network or data module": Contract(
         ("dew._coordination",), (), ("dew.nn", "dew.data")),
 }

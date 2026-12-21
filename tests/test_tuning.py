@@ -1997,7 +1997,12 @@ def _assert_ahead_oracle_gating(nvgpu_home, monkeypatch) -> None:
 
 
 def _assert_oracle_env_and_target_gates(nvgpu_home, target, monkeypatch) -> None:
-    """Rows 19164/19167: verify explicit `DEW_NVGPU_ORACLE` modes and custom-SM catalog mismatch."""
+    """Rows 19164/19167/19238: verify explicit `DEW_NVGPU_ORACLE` modes, custom-SM catalog mismatch,
+    and `_cleanup.start`/`_cleanup.stop` child-group teardown + work-dir retention on surviving PIDs."""
+    import shutil
+    from pathlib import Path
+
+    from dew import _cleanup
     from dew.nn.kernels import silicon_cal
 
     with generation.assumed(target), monkeypatch.context() as mp:
@@ -2018,8 +2023,50 @@ def _assert_oracle_env_and_target_gates(nvgpu_home, target, monkeypatch) -> None
         assert not silicon_cal.oracle_enabled_for(custom_sm90)
         assert tuning_run.tuning_mode(tune_kernels=True, physical=False, target=custom_sm90) == "off"
 
+        # Row 19238: verify `oracle_time_finalists` runs through `_cleanup.start`/`_cleanup.stop` on
+        # both normal exit and timeout, removing work_root on clean stop and retaining it on survivors.
+        specs = [jax.ShapeDtypeStruct((4,), jnp.float32)]
+        timed_by_cfg = {"a": lambda x: x + 1.0, "b": lambda x: x + 2.0}
+        started_dirs: list[Path] = []
+        stop_calls: list[int] = []
+        fake_survivors: list[list[int]] = [[], [999_999]]
+        real_start, real_stop = _cleanup.start, _cleanup.stop
 
-def _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch) -> None:
+        def _spy_start(cmd, **kw):
+            started_dirs.append(Path(cmd[-1]).parent)
+            return real_start(cmd, **kw)
+
+        def _spy_stop(procs, *a, **kw):
+            stop_calls.append(len(procs))
+            real_stop(procs, *a, **kw)
+            return fake_survivors.pop(0) if fake_survivors else []
+
+        mp.setattr(silicon_cal, "_export_candidate", lambda *_a, **_kw: b"stub")
+        mp.setattr(_cleanup, "start", _spy_start)
+        mp.setattr(_cleanup, "stop", _spy_stop)
+        ok_env = nvgpu_home / "env.sh"
+        ok_env.write_text(
+            "#!/bin/bash\n"
+            'echo \'NVGPU_ORACLE {"timings": [[0, 200000, 2032.0, 0.05], [1, 100000, 2032.0, 0.05]]}\'\n'
+            "exit 0\n"
+        )
+        # Normal exit: `_cleanup.stop` runs and work_root is cleaned up.
+        res = silicon_cal.oracle_time_finalists(
+            timed_by_cfg, specs, ["a", "b"], target=target, timeout_s=5.0,
+        )
+        assert res is not None and res["b"][0] == 100_000 and len(stop_calls) == 1
+        assert not started_dirs[-1].exists()
+        # Surviving processes reported by `_cleanup.stop`: work_root MUST be retained (not deleted).
+        ok_env.write_text("#!/bin/bash\nsleep 10 &\nsleep 10\n")
+        timed_out = silicon_cal.oracle_time_finalists(
+            timed_by_cfg, specs, ["a", "b"], target=target, timeout_s=0.1,
+        )
+        assert timed_out is None and len(stop_calls) == 2 and started_dirs[-1].exists()
+        shutil.rmtree(started_dirs[-1], ignore_errors=True)
+        ok_env.write_text("#!/bin/bash\nreturn 0\n")
+
+
+def _assert_off_gpu_oracle_dispatch(nvgpu_home, target, monkeypatch) -> None:
     """Verify target-driven off-GPU `tuning_run.tuned(lower, measure=False)` under `assumed('sm103')`
     on a 2-device abstract mesh captures admitted hooked `MosaicForward(output_mod=...)` replay graphs
     without concrete parent allocation, exports a finalist cleanly through `programs.meshless()`, and
@@ -2031,30 +2078,22 @@ def _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch) -> None:
     from dew.nn.kernels.templates import attention as attn_tpl, attention_mosaic
     from dew.nn.sharding import manual_map
 
-    _assert_distributed_oracle_agreement(monkeypatch)
-    nvgpu_home = tmp_path / "nvgpu-lean"
-    nvgpu_home.mkdir()
-    (nvgpu_home / "env.sh").write_text("#!/bin/bash\nreturn 0\n")
-    target = generation.gpu_target("sm103")
     target_kind = target.device_kind
     assert target.shared_limit is not None
-    _assert_ahead_oracle_gating(nvgpu_home, monkeypatch)
-    _assert_oracle_env_and_target_gates(nvgpu_home, target, monkeypatch)
     mesh2 = generation.gpu_mesh(jax.sharding.AbstractMesh((2,), ("data",)), target)
     data_spec = jax.sharding.PartitionSpec("data")
     sharding = jax.sharding.NamedSharding(mesh2, data_spec)
-    q_s = jax.ShapeDtypeStruct((2, 256, 4, 64), jnp.bfloat16, sharding=sharding)
-    g_s = jax.ShapeDtypeStruct((2, 256, 4, 64), jnp.bfloat16, sharding=sharding)
+    q_s = g_s = jax.ShapeDtypeStruct((2, 256, 4, 64), jnp.bfloat16, sharding=sharding)
     spans = attn_tpl.spans(256, 256, 1, causal=True)
-    comp_f = tuple(1.0 if i == 3 else (1.0 if i == 21 else 0.0) for i in range(23))
-
-    def scale_out(o, gate):
-        return o * (gate + jnp.float32(1.0))
+    comp_f = tuple(1.0 if i in (3, 21) else 0.0 for i in range(23))
 
     def forward_fn(q, gate):
         def local(q_shard, g_shard):
             hooks = attn_tpl.Hooks(
-                output=attn_tpl.Hook(scale_out, (attn_tpl.Side(g_shard, attn_tpl.Kind.OUTPUT),)),
+                output=attn_tpl.Hook(
+                    lambda o, g: o * (g + jnp.float32(1.0)),
+                    (attn_tpl.Side(g_shard, attn_tpl.Kind.OUTPUT),),
+                ),
             )
             return attention_mosaic.forward(
                 q_shard, q_shard, q_shard, spans, hooks, residuals=attn_tpl.Kept.NONE,
@@ -2064,10 +2103,15 @@ def _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch) -> None:
 
     lower_calls = 0
     oracle_winner: list[object] = []
+    seen_pool: list[object] = []
     exported_bytes: list[bytes] = []
+    recorded_sels: list[tuning_run._OracleSelection] = []
+    real_oracle_measured = tuning_run._oracle_measured
 
-    def _forbid_alloc(*_a, **_kw):
-        raise AssertionError("off-GPU oracle tuning must not materialize concrete parent arrays")
+    def _spy_oracle_measured(*args, **kwargs):
+        sel = real_oracle_measured(*args, **kwargs)
+        recorded_sels.append(sel)
+        return sel
 
     def _real_lower():
         nonlocal lower_calls
@@ -2078,23 +2122,24 @@ def _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch) -> None:
     def _fake_oracle_time(
         timed_by_cfg, specs, finalists, *, kind=None, target=None, placed=None, op=None, **_kw
     ):
-        assert target is not None and target.device_kind == target_kind
-        assert placed is not None and len(finalists) >= 2 and specs and op is not None
-        assert all(timed_by_cfg.get(c) is not None for c in finalists)
-        # Exercise real StableHLO export from inside the active 2-device abstract mesh.
+        assert (
+            target is not None and target.device_kind == target_kind
+            and placed is not None and len(finalists) >= 2 and specs and op is not None
+            and all(timed_by_cfg.get(c) is not None for c in finalists)
+        )
         raw = silicon_cal._export_candidate(
             timed_by_cfg[finalists[0]], specs, export_platforms=("cuda",), target=target, placed=placed,
         )
-        deser = jax.export.deserialize(bytearray(raw))
-        assert deser.out_avals[0].shape == (1, 256, 4, 64)
+        assert jax.export.deserialize(bytearray(raw)).out_avals[0].shape == (1, 256, 4, 64)
         exported_bytes.append(raw)
+        seen_pool[:] = list(finalists)
         base_cfg = dataclasses.replace(finalists[0], mode=None)
-        winner = next(c for c in finalists if dataclasses.replace(c, mode=None) != base_cfg)
+        winner = next(c for c in finalists[1:] if dataclasses.replace(c, mode=None) != base_cfg)
         oracle_winner.append(winner)
-        # Row 19165: return observed timings for only the first two finalists when >2 exist so we prove
-        # untimed finalists are NOT fabricated into BenchmarkData.
-        observed = finalists[:2] if winner in finalists[:2] else [finalists[0], winner]
-        return {cfg: (160_000 if cfg == winner else 406_400, 2032.0, 0.05) for cfg in observed}
+        return {
+            cfg: (120_000 if cfg == winner else 406_400, 2032.0, 0.05)
+            for cfg in (finalists[0], winner)
+        }
 
     with (
         generation.assumed(target),
@@ -2103,9 +2148,10 @@ def _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch) -> None:
     ):
         mp.setenv("NVGPU_LEAN_HOME", str(nvgpu_home))
         mp.delenv("DEW_NVGPU_ORACLE", raising=False)
-        mp.setattr(tuning_run, "materialized", _forbid_alloc)
+        mp.setattr(tuning_run, "materialized", lambda *_a, **_kw: pytest.fail("must not allocate"))
         mp.setattr(silicon_cal, "oracle_time_finalists", _fake_oracle_time)
         mp.setattr(tuning_run, "_TIMINGS", {})
+        mp.setattr(tuning_run, "_oracle_measured", _spy_oracle_measured)
         mp.setattr(
             tuning_run, "_priced",
             lambda _fn, _specs: tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 1),
@@ -2116,19 +2162,132 @@ def _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch) -> None:
         try:
             admission = obs.admission
             assert admission is not None and len(admission.programs) >= 2
-            assert len(exported_bytes) == 1 and len(oracle_winner) == 1
-            assert lower_calls == 2 and obs.op.tuning_config(obs.config) == obs.op.tuning_config(
-                oracle_winner[0]
-            ), (lower_calls, obs.config, oracle_winner)
-            # Row 19165: `_TIMINGS` contains ONLY the 2 observed oracle finalists (never fabricated priors).
+            assert seen_pool and seen_pool[0] == admission.derived and len(exported_bytes) == 1
+            assert len(oracle_winner) == 1 and lower_calls == 2
+            assert obs.op.tuning_config(obs.config) == obs.op.tuning_config(oracle_winner[0])
             ident, lkey = tuning_run._launch_key(obs.keyed)
-            held_oracle = tuning_run._TIMINGS[(ident, target_kind)][lkey]
-            assert len(held_oracle) == 2 and oracle_winner[0] in held_oracle
+            sel = recorded_sels[-1]
+            assert len(recorded_sels) == 1 and len(sel.observations) == 2
+            assert oracle_winner[0] in sel.observations and sel.winner == oracle_winner[0]
+            assert list(tuning_run._TIMINGS[(ident, target_kind)][lkey]) == [oracle_winner[0]]
             _assert_oracle_timings_replaced_by_silicon(
                 mp, res.reached, obs, admission, oracle_winner[0], target, target_kind
             )
+            _assert_oracle_uncompared_incumbent(
+                mp, _real_lower, obs, admission, seen_pool, recorded_sels, ident, lkey, target_kind,
+                comp_f,
+            )
         finally:
             obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
+
+
+def _assert_oracle_uncompared_incumbent(
+    mp, real_lower, obs, admission, seen_pool, recorded_sels, ident, lkey, target_kind, comp_f
+) -> None:
+    """Rows 19241 & 19269: (1) regret winner persists across two consecutive settlements even when a
+    runner-up has a lower median; (2) export-omitted incumbent stays installed; (3) `xla_seconds > 0`
+    incumbent stays installed; (4) timed incumbent + untimed `xla_seconds > 0` challenger leading
+    after fusion leaves the incumbent installed without caching runner-ups or leaking globals."""
+    from dew.nn.kernels import silicon_cal
+
+    derived_cfg = admission.derived
+    challengers = [c for c in seen_pool if c != derived_cfg]
+    assert len(challengers) >= 2
+    runner_up, regret_winner = challengers[0], challengers[1]
+
+    # 1. Two consecutive settlements with a lower-median, higher-uncertainty runner-up:
+    #    `runner_up` (175k, σ=0.9) has the lowest median, while competing against uncertain
+    #    `derived_cfg` (185k, σ=0.9) makes low-variance `regret_winner` (180k, σ=0.02) strictly win
+    #    `CandidateSelection.best_regret_index` AND stay installed on a second `tuning_run.tuned()`
+    #    pass (never flipped to lower-median `runner_up` via `_TIMINGS`).
+    recorded_sels.clear()
+    mp.setattr(tuning_run, "_TIMINGS", {})
+    mp.setattr(
+        silicon_cal, "oracle_time_finalists",
+        lambda _t, _s, finalists, **_kw: {
+            cfg: (
+                (175_000, 2032.0, 0.9)
+                if cfg == runner_up
+                else (
+                    (180_000, 2032.0, 0.02)
+                    if cfg == regret_winner
+                    else ((185_000, 2032.0, 0.9) if cfg == derived_cfg else (300_000, 2032.0, 0.05))
+                )
+            )
+            for cfg in finalists
+        },
+    )
+    obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
+    first_pass = tuning_run.tuned(real_lower, measure=False)
+    second_pass = tuning_run.tuned(real_lower, measure=False)
+    assert first_pass.reached is not None and second_pass.reached is not None
+    assert first_pass.reached.observed[0].op.tuning_config(
+        first_pass.reached.observed[0].config
+    ) == obs.op.tuning_config(regret_winner)
+    assert second_pass.reached.observed[0].op.tuning_config(
+        second_pass.reached.observed[0].config
+    ) == obs.op.tuning_config(regret_winner)
+    assert list(tuning_run._TIMINGS[(ident, target_kind)][lkey]) == [regret_winner]
+    assert len(recorded_sels) == 1 and runner_up in recorded_sels[-1].observations
+
+    # 2. Export-omitted incumbent stays installed while `_TIMINGS` stays empty.
+    recorded_sels.clear()
+    mp.setattr(tuning_run, "_TIMINGS", {})
+    mp.setattr(
+        silicon_cal, "oracle_time_finalists",
+        lambda _t, _s, finalists, **_kw: {
+            c: (80_000, 2032.0, 0.05) for c in finalists if c != derived_cfg
+        },
+    )
+    obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
+    uncompared = tuning_run.tuned(real_lower, measure=False)
+    assert uncompared.reached is not None and len(uncompared.reached.observed) == 1
+    uncomp_obs = uncompared.reached.observed[0]
+    assert uncomp_obs.op.tuning_config(uncomp_obs.config) == uncomp_obs.op.tuning_config(derived_cfg)
+    assert len(recorded_sels) == 1 and recorded_sels[-1].observations and recorded_sels[-1].winner is None
+    assert lkey not in tuning_run._TIMINGS.get((ident, target_kind), {})
+
+    # 3 & 4. Real public `tuning_run.tuned`: (3) `xla_seconds > 0` incumbent stays installed and
+    #    excluded from `seen_finalists`; (4) timed incumbent + untimed `xla_seconds > 0` challenger
+    #    leading `CandidateSelection` after fusion also leaves incumbent installed (never picks a
+    #    slower simulated challenger).
+    real_timed = tuning_run._timed
+    timed_cfg: dict[int, object] = {}
+
+    def _tagged_timed(op, fill, cfg, replays):
+        fn = real_timed(op, fill, cfg, replays)
+        if fn is not None:
+            timed_cfg[id(fn)] = cfg
+        return fn
+
+    mp.setattr(tuning_run, "_timed", _tagged_timed)
+    for xla_owner, sim_cycles in ((derived_cfg, 50_000), (runner_up, 400_000)):
+        seen_finalists: list[object] = []
+
+        def _priced_with_xla(fn, _specs, *, owner=xla_owner):
+            assert fn is not None
+            if timed_cfg.get(id(fn)) == owner:
+                return tuning_run._Priced(0.6e-4, 0.3e-4, 0.3e-4, comp_f, 1)
+            return tuning_run._Priced(1.0e-4, 1.0e-4, 0.0, comp_f, 1)
+
+        def _capture_oracle(_t, _s, finalists, *, cycles=sim_cycles, seen=seen_finalists, **_kw):
+            seen.extend(finalists)
+            return dict.fromkeys(finalists, (cycles, 2032.0, 0.05))
+
+        recorded_sels.clear()
+        mp.setattr(tuning_run, "_TIMINGS", {})
+        mp.setattr(tuning_run, "_priced", _priced_with_xla)
+        mp.setattr(silicon_cal, "oracle_time_finalists", _capture_oracle)
+        obs.op.get_autotuning_cache(target_kind).pop(obs.keyed.autotuning_cache_key, None)
+        xla_res = tuning_run.tuned(real_lower, measure=False)
+        assert xla_res.reached is not None and len(xla_res.reached.observed) == 1
+        xla_obs = xla_res.reached.observed[0]
+        assert xla_owner not in seen_finalists and len(seen_finalists) >= 2
+        if xla_owner != derived_cfg:
+            assert derived_cfg in seen_finalists
+        assert xla_obs.op.tuning_config(xla_obs.config) == xla_obs.op.tuning_config(derived_cfg)
+        assert len(recorded_sels) == 1 and recorded_sels[-1].observations and recorded_sels[-1].winner is None
+        assert lkey not in tuning_run._TIMINGS.get((ident, target_kind), {})
 
 
 def _assert_oracle_ranker_and_measured_probe(shipped, small_ba, tmp_path, monkeypatch) -> None:
@@ -2140,7 +2299,14 @@ def _assert_oracle_ranker_and_measured_probe(shipped, small_ba, tmp_path, monkey
     b300_kind = "NVIDIA B300 SXM6 AC"
     _assert_silicon_probe_lifecycle(shipped, b300_kind, tmp_path, monkeypatch)
     _assert_hooked_oracle_export_and_worker(b300_kind, tmp_path, monkeypatch)
-    _assert_off_gpu_oracle_dispatch(tmp_path, monkeypatch)
+    _assert_distributed_oracle_agreement(monkeypatch)
+    nvgpu_home = tmp_path / "nvgpu-lean"
+    nvgpu_home.mkdir()
+    (nvgpu_home / "env.sh").write_text("#!/bin/bash\nreturn 0\n")
+    sm103_target = generation.gpu_target("sm103")
+    _assert_ahead_oracle_gating(nvgpu_home, monkeypatch)
+    _assert_oracle_env_and_target_gates(nvgpu_home, sm103_target, monkeypatch)
+    _assert_off_gpu_oracle_dispatch(nvgpu_home, sm103_target, monkeypatch)
 
     g_fast = facts.schedule_graph_of(
         b300_kind,

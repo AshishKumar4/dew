@@ -892,6 +892,17 @@ def _check_multiproc_local_adaptation_provenance(tmp_path, pers_dir, local_dir, 
         mp.setattr(Checkpoints, "_local_latest", lambda self, pinned=None: 2)
         mp.setattr(sr, "from_every_process", lambda val: all_ts if val == r0_ns else [val, val, val])
         ckpts_all.bind_adaptation_weighted(2, weighted=True)
+    # Row 19091: explicit `weighted` binding cannot override save-owned `artifact['adaptation']` evidence.
+    from dew.objectives.lm.adaptation import InContext
+    from dew.objectives.lm.objective import ProbabilityWeights, with_adaptation_provenance
+    from dew.registry import to_record
+
+    save_owned_art = {"adaptation": to_record(
+        InContext(ChunkAdaptation(), token_weights=ProbabilityWeights(floor=0.1)), InContext)}
+    markerless_tr = {"adaptation": {"levels": 1}, "token_weights": {"floor": 0.1}}
+    assert with_adaptation_provenance(markerless_tr, save_owned_art, weighted=True)[weighted_key] is True
+    with pytest.raises(ValueError):
+        with_adaptation_provenance(markerless_tr, save_owned_art, weighted=False)
     for rank in (0, 1, 2):
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(sr, "pool_size", lambda: 3)

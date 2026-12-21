@@ -1757,22 +1757,22 @@ class RunConfig:
                     )
 
                     admitted_extra: tuple[StepProvenance, ...] = ()
-                    admitted_modern = False
-                    if admitted.step is not None and admitted.step == read.selected.step:
-                        if read.selected.custom.get("ramp_stated") is True:
-                            admitted_modern = read.selected.local is None
-                        else:
-                            raw_save = read.selected.custom.get("save")
-                            admitted_extra = (StepProvenance(
-                                run_directory=checkpoints.directory,
-                                step=admitted.step,
-                                save=raw_save if isinstance(raw_save, str) else None,
-                                commit_ns=read.selected.commit_ns,
-                                is_latest=True,
-                                attestation_ns=read.selected.attestation_ns,
-                            ),)
-                    preserve_legacy_ramp(checkpoints.directory, extra=admitted_extra,
-                                         admitted_modern=admitted_modern)
+                    if (admitted.step is not None and admitted.step == read.selected.step
+                            and read.selected.custom.get("ramp_stated") is not True):
+                        raw_save = read.selected.custom.get("save")
+                        admitted_extra = (StepProvenance(
+                            run_directory=checkpoints.directory,
+                            step=admitted.step,
+                            save=raw_save if isinstance(raw_save, str) else None,
+                            commit_ns=read.selected.commit_ns,
+                            is_latest=True,
+                            attestation_ns=read.selected.attestation_ns,
+                        ),)
+                    from dew.data.ramp import recorded_ramp_record
+
+                    preserve_legacy_ramp(
+                        checkpoints.directory, extra=admitted_extra,
+                        incoming_ramped=recorded_ramp_record(self.to_dict()) is not None)
                     with preserved_run_directory(checkpoints.directory):
                         self.save(checkpoints.directory)
                     tracker.artifact(RunRecord(name, tracker_json(self.to_dict()),

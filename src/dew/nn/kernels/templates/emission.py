@@ -2468,6 +2468,7 @@ def emitted_launch(
     name = kernel_names.kernel_of(kernel.params.get("name") or "")[0]
     emitted = EmittedLaunch(
         name, counted.work, launch_programs(kernel), eff_resident, counted.warps, counted.live,
+        shared_bytes_cta=resources.shared_bytes_of(kernel),
     )
     return emitted, held
 

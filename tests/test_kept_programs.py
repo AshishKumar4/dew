@@ -15,7 +15,7 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
 
     from dew.nn.kernels.options import owned_program, placed, program_digest
     from dew.telemetry.compiles import Costs
-    from dew.training.ahead import _KEPT_BINDING_VERSION, AheadPrograms, keeping, kept
+    from dew.training.ahead import _BINDING_VERSION, AheadPrograms, keeping, kept
 
     # Multi-output lowerings carry distinct ordered `global_out_aval.<idx>` keys and never collide.
     probe = jnp.ones(4, dtype=jnp.float32)
@@ -32,7 +32,7 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
         np.asarray(out_a), np.asarray(out_b)
     saved = programs.save(tmp_path / "kept.programs")
     assert saved.kept is not None and len(saved.kept) == 2
-    assert saved.kept_binding_version == _KEPT_BINDING_VERSION
+    assert saved.kept_binding_version == _BINDING_VERSION
     assert all("@" not in key and len(key) == 64 for key in saved.kept)
 
     # Row 19163: pre-cutover keyed `keeping().save()` archives (missing `kept_binding_version`) and

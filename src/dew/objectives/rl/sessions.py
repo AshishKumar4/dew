@@ -48,12 +48,13 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
+from dew import _cache
 from dew._records import JSON, finite, json_value, record as section, text
 from dew.batch import Variables
 from dew.data.forked_rows import ForkedRows, token_keys, windows_needed
 from dew.inference.rollouts import Draw, Routing, routing_rows
 from dew.layout import Coordinates, Forks, coordinates
-from dew.nn.inputs import local_rows
+from dew.nn.inputs import aligned_local_chunks, local_rows
 from dew.objectives.base import joined_moments
 from dew.rl import group_advantage, rloo_advantage
 
@@ -601,10 +602,15 @@ class SampledCalls:
         self.owners = (np.asarray(packed[SESSION_INDEX_KEY])[self.sampled],
                        np.asarray(packed[CALL_INDEX_KEY])[self.sampled])
 
-    def penalties(self, sessions: Sequence[Session], reference: np.ndarray, weight: float):
-        """Sum the proximal/reference log-ratio per call in float64 (RLOO, eq. 3)."""
+    def sampled_ratios(self, reference: np.ndarray) -> np.ndarray:
+        """Proximal/reference log-ratio at sampled positions in float64, computed once per batch (19005)."""
         old = np.asarray(self.packed[OLD_LOG_PROBS_KEY])[self.sampled].astype(np.float64)
-        ratios = old - np.asarray(reference)[self.sampled].astype(np.float64)
+        return old - np.asarray(reference)[self.sampled].astype(np.float64)
+
+    def penalties(self, sessions: Sequence[Session], reference: np.ndarray, weight: float, *,
+                  ratios: np.ndarray | None = None):
+        """Sum the proximal/reference log-ratio per call in float64 (RLOO, eq. 3)."""
+        ratios = self.sampled_ratios(reference) if ratios is None else ratios
         calls = max((len(session.calls) for session in sessions), default=0)
         summed = np.zeros((len(sessions), calls), np.float64)
         np.add.at(summed, self.owners, ratios)
@@ -810,7 +816,7 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
          support_capacity: int | None = None, overlong: tuple[int, int] | None = None,
          shaping: Mapping[int, Sequence[float]] | None = None,
          whitening: tuple[float, float] | None = None, share: bool = False,
-         centered: bool = False) -> dict[str, np.ndarray]:
+         centered: bool = False, estimate: bool = True) -> dict[str, np.ndarray]:
     """Strictly merge each trained session's calls, then pack the chains into `[rows, width]`.
 
     A call joins the chain of the call before it only when its prompt ids
@@ -857,8 +863,8 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
         raise ValueError("a packed row holds at least two ids")
     if rows is not None and (type(rows) is not int or rows < 1):
         raise ValueError("rows is a positive integer, or None for as many as the chains need")
-    values = advantages(sessions, estimator, truncation=truncation, credit=credit, overlong=overlong,
-                        shaping=shaping, whitening=whitening)
+    values = (advantages(sessions, estimator, truncation=truncation, credit=credit, overlong=overlong,
+                         shaping=shaping, whitening=whitening) if estimate else None)
     built = _built(sessions, width, truncation)
     trainable = np.zeros(len(sessions), np.int64)
     for chain in built:
@@ -893,7 +899,8 @@ def pack(sessions: Sequence[Session], width: int, *, rows: int | None = None,
         versions[row, columns] = chain.versions
         session_index[row, columns] = chain.session
         call_index[row, columns] = chain.calls
-        advantage[row, columns] = values[chain.session][_owners(chain)]
+        if values is not None:
+            advantage[row, columns] = values[chain.session][_owners(chain)]
         weights[row, columns] = sampled / max(int(trainable[chain.session]), 1)
         session = sessions[chain.session]
         for call, first, count in chain.members:
@@ -1155,17 +1162,33 @@ def centered_heads(packed: Mapping[str, object], *, require_columns: bool = True
     at a nonnegative id (legitimate `-inf` absence is allowed), or indexes past `vocab_size` (the policy's
     declared scored logits width; rows 17775, 17793, 17838, 18750). Shared by `pack(..., centered=True)` and
     learner admission (`GRPOObjective.admit`)."""
-    if any(isinstance(v, jax.Array) and not v.is_fully_addressable for v in packed.values()):
-        packed = {k: local_rows(v) if isinstance(v, jax.Array) and not v.is_fully_addressable else v
-                  for k, v in packed.items()}
+    from dew.batch import VALID_ROWS
+
     if not centered_heads_schema(packed, require_columns=require_columns):
         return
-    rows, columns = np.nonzero(_centered_head_invalid(np, packed, vocab_size))
-    if rows.size:
-        named = SESSION_INDEX_KEY in packed and CALL_INDEX_KEY in packed
-        owners = sorted({(int(np.asarray(packed[SESSION_INDEX_KEY])[row, column]),
-                          int(np.asarray(packed[CALL_INDEX_KEY])[row, column])) if named else (row, column)
-                         for row, column in zip(rows.tolist(), columns.tolist(), strict=True)})
+    needed = (HEAD_IDS_KEY, HEAD_LOG_PROBS_KEY, RESPONSE_MASK_KEY, VALID_ROWS,
+              SESSION_INDEX_KEY, CALL_INDEX_KEY)
+    present = {k: packed[k] for k in needed if k in packed}
+    if (not _cache.in_executable_only() and present
+            and all(isinstance(v, jax.Array) for v in present.values())
+            and bool(jax.device_get(centered_heads_valid(present, vocab_size=vocab_size)))):
+        return
+    named = SESSION_INDEX_KEY in present and CALL_INDEX_KEY in present
+    owners_set: set[tuple[int, int]] = set()
+    for box_slices, chunk in aligned_local_chunks(present):
+        rows, columns = np.nonzero(_centered_head_invalid(np, chunk, vocab_size))
+        if not rows.size:
+            continue
+        r0 = int(box_slices[0].start or 0) if len(box_slices) >= 1 else 0
+        c0 = int(box_slices[1].start or 0) if len(box_slices) >= 2 else 0
+        for row, column in zip(rows.tolist(), columns.tolist(), strict=True):
+            if named:
+                owners_set.add((int(chunk[SESSION_INDEX_KEY][row, column]),
+                                int(chunk[CALL_INDEX_KEY][row, column])))
+            else:
+                owners_set.add((r0 + row, c0 + column))
+    if owners_set:
+        owners = sorted(owners_set)
         bound = "" if vocab_size is None else f" within scored vocabulary {vocab_size}"
         raise ValueError(f"score centering reads each trained sampled id's sampler head{bound}, which the "
                          f"{'(session, call)s' if named else '(row, column)s'} {owners} recorded none of, or "
