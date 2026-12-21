@@ -544,6 +544,36 @@ def test_ungated_template_attention_coalesces_context_and_attention_kept():
         )
 
 
+def test_a_quantized_models_template_attention_names_its_context_which_its_forward_keeps_none_of():
+    """An int8 Qwix model's ungated template attention (`attention_quantized.attend`, under its rule's dynamic
+    absmax activations), whose forward names no `ATTENTION_KEPT`, names its output `CONTEXT` under a rung
+    offloading both (`minimal_with_context_offload_all`), so the rung offloads its context: coalescing it
+    into the template forward's `ATTENTION_KEPT` dropped it, saved by no name (row 19290)."""
+    qwix = pytest.importorskip("qwix")
+    from model_support import attending
+
+    from dew.nn.programs import equations
+    from dew.quantization import entry_methods, quantize_with
+
+    ids = batch()["text"]
+    base = model_for("dense", remat="minimal_with_context_offload_all", dropout_rate=0.0, output_gate=False)
+    rule = qwix.QtRule(module_path=".*", weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    model = quantize_with(base, qwix.QtProvider([rule]), methods=entry_methods(base))
+
+    @attending("template")
+    def named() -> int:
+        variables = nn.unbox(model.init(jax.random.key(0), ids))
+
+        def loss(params):
+            return jnp.mean(model.apply({**variables, "params": params}, ids, train=True) ** 2)
+
+        traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
+        return sum(eqn.primitive.name == "name" and eqn.params.get("name") == Residual.CONTEXT
+                   for eqn in equations(traced.jaxpr))
+
+    assert named() > 0
+
+
 def _check_grouped_query_context_tag() -> None:
     """Row 19268: single-query noncausal grouped-query `attention_kernel(..., context_named=True)` preserves
     the `Residual.CONTEXT` checkpoint tag on the final regrouped output (with and without an `output_hook`)

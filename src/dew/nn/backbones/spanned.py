@@ -42,18 +42,19 @@ from ..attention_residuals import (
     merge_period_rows,
     span_reading,
     span_reading_slots,
-    split_finished,
     split_period_rows,
 )
 from ..derivatives import (
     Realization,
     Statement,
+    added_cotangent,
     bind,
     differentiable,
     with_cotangent_arrived,
     zero_cotangent,
     zero_like,
 )
+from ..pass_rules import split_slots
 from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope
@@ -241,7 +242,7 @@ def _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed,
             opened, finished = carried
             index, weights_i, others_i, rng_i, row_i = xs
             read = [metadata[place] for place in moving]
-            finished_arg = None if finished is None else (split_finished(finished) if pulled else finished)
+            finished_arg = None if finished is None else (split_slots(finished)[:-1] if pulled else finished)
             row_arg = (split_period_rows(row_i, index, groups=row_groups, fixed_count=len(fixed_in),
                                          finished_count=count - 1)
                        if row_groups and row_i is not None else row_i)
@@ -324,7 +325,7 @@ def _staged(row: Callable, operands: tuple, metadata: list, moving: tuple[int, .
     weights, others, rngs, rows, stream, initial, fixed, row_weights = operands
     first = jax.eval_shape(lambda *stacked: jax.tree.map(lambda leaf: leaf[0], stacked),
                            others, rngs, weights, rows)
-    finished_sample = (jax.eval_shape(split_finished, initial)
+    finished_sample = (jax.eval_shape(lambda finished: split_slots(finished)[:-1], initial)
                        if not forward and initial is not None else initial)
     row_sample = (jax.eval_shape(
         functools.partial(split_period_rows, groups=row_groups, fixed_count=len(fixed),
@@ -416,7 +417,7 @@ def _pulled(replayed, count: int, moving: tuple[int, ...], has_pulls: bool,
         if has_pulls:
             d_sown_restored = jax.tree.map(lambda zero, cot: cot if zero is None else zero, inert, d_sown_i,
                                            is_leaf=lambda leaf: leaf is None)
-            finished_slots = None if finished is None else split_finished(finished)
+            finished_slots = None if finished is None else split_slots(finished)[:-1]
             row_arg = (split_period_rows(row_i, index, groups=row_groups, fixed_count=len(fixed),
                                          finished_count=count - 1)
                        if row_groups and row_i is not None else row_i)
@@ -440,19 +441,21 @@ def _pulled(replayed, count: int, moving: tuple[int, ...], has_pulls: bool,
                 d_read = jnp.concatenate(parts, axis=0)
             d_finished = d_finished + jnp.where(before, d_read, jnp.zeros_like(d_read))
             d_initial = d_initial + jnp.where(before, jnp.zeros_like(d_read), d_read)
+        # Each operand's cotangent summed on the mesh it is typed on (`added_cotangent`), a hoisted integer's
+        # placeholder held.
         carried = (d_opened - own, d_finished, d_initial,
-                   jax.tree.map(jnp.add, d_fixed, d_fixed_i),
-                   jax.tree.map(jnp.add, d_row_weights, d_row_weights_i),
-                   jax.tree.map(jnp.add, d_moving, d_moving_i),
-                   jax.tree.map(lambda held, each, leaf: held + (each if differentiable(leaf) else 0),
-                                d_hoisted, d_hoisted_i, hoisted))
+                   *(jax.tree.map(added_cotangent, held, arrived) for held, arrived in (
+                       (d_fixed, d_fixed_i), (d_row_weights, d_row_weights_i), (d_moving, d_moving_i))),
+                   jax.tree.map(lambda held, each, leaf: added_cotangent(held, each) if differentiable(leaf)
+                                else held, d_hoisted, d_hoisted_i, hoisted))
         return carried, (d_weights_i, d_row_i)
 
-    # Each cotangent the walk carries at zero, none where the span reads no finished offsets.
-    zeros = [jax.tree.map(jnp.zeros_like, each) for each in (stream, final, initial, fixed, row_weights)]
+    # Each cotangent the walk carries at zero, typed as its cotangent (`zero_cotangent`: a reduced hoisted
+    # coefficient's unreduced, a Manual varying one's varying), none where the span reads no finished offsets.
+    zeros = [jax.tree.map(zero_cotangent, each) for each in (stream, final, initial, fixed, row_weights)]
     # What the program closes over, each its own cotangent: an integer's a placeholder (no float0 carried).
-    start = (*zeros, [jnp.zeros_like(metadata[place]) for place in moving],
-             jax.tree.map(lambda leaf: jnp.zeros_like(leaf) if differentiable(leaf)
+    start = (*zeros, [zero_cotangent(metadata[place]) for place in moving],
+             jax.tree.map(lambda leaf: zero_cotangent(leaf) if differentiable(leaf)
                           else jnp.zeros((), jnp.float32), hoisted))
     steps = (jnp.arange(count, dtype=jnp.int32), weights, others, rngs, rows, opened_all, d_endpoints, d_sown,
              saved_steps)
@@ -614,9 +617,9 @@ def _chunked_step(apply, slices: tuple[tuple[int, int], ...], path: tuple[str, .
                 d_op_acc = d_op_c if d_op_acc is None else d_op_acc + d_op_c
             if d_rd_c is not None:
                 d_rd_acc = d_rd_c if d_rd_acc is None else d_rd_acc + d_rd_c
-            d_fx_acc = d_fx_c if d_fx_acc is None else jax.tree.map(jnp.add, d_fx_acc, d_fx_c)
-            d_rw_acc = d_rw_c if d_rw_acc is None else jax.tree.map(jnp.add, d_rw_acc, d_rw_c)
-            d_mv_acc = d_mv_c if d_mv_acc is None else jax.tree.map(jnp.add, d_mv_acc, d_mv_c)
+            d_fx_acc = d_fx_c if d_fx_acc is None else jax.tree.map(added_cotangent, d_fx_acc, d_fx_c)
+            d_rw_acc = d_rw_c if d_rw_acc is None else jax.tree.map(added_cotangent, d_rw_acc, d_rw_c)
+            d_mv_acc = d_mv_c if d_mv_acc is None else jax.tree.map(added_cotangent, d_mv_acc, d_mv_c)
         d_opened_total = d_x if d_op_acc is None else d_x + d_op_acc
         return (tuple(d_w_parts), tuple(d_r_parts), d_opened_total, d_rd_acc, d_fx_acc, d_rw_acc, d_mv_acc,
                 d_h_parts)

@@ -1598,6 +1598,27 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     _assert_shifts_launch(launched, tokens.size // rows, 3 * 8, looped.emb_features, looped.dtype)
 
 
+def test_a_b300s_scalar_time_adapted_read_takes_xla_departure_only_where_no_grouped_kernel_is_named():
+    """A scalar-time adapted read (`at` `[rows]`, one weight a pass) on a B300, whose receipt measured XLA's
+    departure ahead of the hooked shift (`grouped_cells.adapted_shift_prefers_xla`), takes XLA's departure
+    where no grouped kernel is named or XLA's is, and the shift's launch where the grouped products are named
+    Mosaic's (`generation.chosen(grouped_matmul='mosaic')`): the one decision the read and its pass's
+    fixed-source precompute read (`scalar_time_prefers_xla`; row 19292: the receipt overrode a named
+    kernel)."""
+    from dew.nn.attention_residuals import scalar_time_prefers_xla
+    from dew.nn.kernels import generation
+
+    values = tuple(jnp.zeros((2, 8, 128), jnp.bfloat16) for _ in range(3))
+    at = jnp.zeros((3,), jnp.float32)
+    with generation.assumed("sm103"):
+        automatic = scalar_time_prefers_xla(values, at)
+        with generation.chosen(grouped_matmul="mosaic"):
+            named = scalar_time_prefers_xla(values, at)
+        with generation.chosen(grouped_matmul="xla"):
+            portable = scalar_time_prefers_xla(values, at)
+    assert automatic and not named and portable
+
+
 def test_an_adapted_reads_shift_reads_its_one_adapter_matrix_by_batch_rows_and_sums_its_gradient_once():
     """An adapted anchored read (`attention_residuals._adapted_shift`) whose time rows weigh each of two
     batch rows apart (`at` `[2, rows]`: a refined walk's rows each at its own time), differentiated, lowered
@@ -2283,6 +2304,41 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
     truth_step = _step(m_f64, dt=jnp.float64)
     for m_chk, lbl in ((m_c2, "spanned_chunk=2 bf16"), (m_off, "spanned_chunk=3 offload bf16")):
         assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step)
+
+
+def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_their_checkpoints():
+    """A `spanned_local` rung of replay chunks of two that offloads a named residual (`Residual.Q_PROJ`)
+    runs a span's layers outside their checkpoints as the same rung offloading none does, its host placement
+    the span's own (`recomputed_pass` offloads its `SPANNED_ENDPOINTS`): no checkpoint of a layer its
+    replay would recompute again (row 19293: an offload list turned `spanned_local` off, a checkpoint a
+    layer inside the chunks' replay)."""
+    from jax.extend.core import primitives
+
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.programs import equations
+    from dew.nn.residuals import Residual
+
+    rule = ResidualReads(block_size=4, read_at=TimeReads(knots=2, anchor_shift=True), adapter_rank=4)
+    kw = {"vocab_size": VOCAB, "num_layers": 8, "emb_features": 64, "num_heads": 4, "num_kv_heads": 2,
+          "head_dim": 16, "mlp_features": 128, "dtype": jnp.bfloat16,
+          "loop": Loop(steps=4, step_norm=False, remat=True, backprop_steps=4, sampler="exp", rule=rule)}
+    tok = ids(length=16, seed=5)
+    variables = CausalTransformer(**kw).init(jax.random.key(5), tok, train=True)
+    local = RematPolicy(save=(Residual.O_PROJ,), spanned_local=True, spanned_chunk=2)
+
+    def checkpoints(remat: RematPolicy) -> int:
+        model = CausalTransformer(**kw, remat=remat)
+
+        def loss(params):
+            return jnp.sum(jnp.asarray(model.apply({**variables, "params": params}, tok, train=True),
+                                       jnp.float32))
+
+        traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
+        return sum(eqn.primitive is primitives.remat_p for eqn in equations(traced.jaxpr))
+
+    # A span's layers checkpointed apart where the rung keeps none local: the spans run here.
+    apart = checkpoints(dataclasses.replace(local, spanned_local=False, spanned_chunk=None))
+    assert checkpoints(dataclasses.replace(local, offload=(Residual.Q_PROJ,))) == checkpoints(local) < apart
 
 
 def test_span_offsets_shared_slots_cancelling_cotangents():
