@@ -1236,15 +1236,19 @@ class Checkpoints:
     def _step_metadata(self, step: int, *, local: bool = False) -> _StepFacts:
         """Share Orbax's array metadata across reads until a save or close while the step's stored generation
         holds (`_planes.step_generation`), its planes validated as it is read (row 19176); a missing local
-        copy's, its first surviving holder's for every rank (`_from_holder`), read anew each time."""
+        copy's, its first surviving holder's for every rank (`_from_holder`), every holder's planes validated
+        first, read anew each time."""
         root = epath.Path(self.local_path) / str(step) if local else epath.Path(self.path(step))
         recovery = self._recovering(step) if local else None
         stored: str | None = None
         if recovery is not None:
-            # The first surviving holder's copy, validated and read once inside the read every rank agrees on
-            # (`_from_holder`), its refusal the pool's, every rank taking it alike.
+            # Every surviving holder's copy validated under one agreement before any restores from its own, a
+            # refusal the pool's (row 19321: a second holder's alone, raised in its restore while its peers
+            # waited in `_from_replicas`); the first's read for every rank (`_from_holder`).
+            agreed("the surviving copies' planes", lambda: None if recovery.lost else
+                   _planes.validate_step_planes(root, use_zarr3=True))
+
             def read() -> JSON:
-                _planes.validate_step_planes(root, use_zarr3=True)
                 own = _facts(self._open_local().metadata(step))
                 return {"custom": own.custom_metadata, "tree": _tree_record(_item_metadata(own))}
 

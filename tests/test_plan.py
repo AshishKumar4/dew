@@ -593,14 +593,11 @@ def test_a_steps_named_values_are_priced_off_its_trace_as_a_remat_policy_reads_t
     assert named_saves(state, 0.5) == {}
 
 
-def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_split_and_its_matrixs_whole():
-    """A rung keeping an MX projection's codes (`Residual.MX_CODES`, `RematPolicy(save=("mx_codes",))`), on a
-    B200: the walk prices the rows' codes, coded transposed off the rows' lead, at a split's share of the
-    rows, and the matrix's codes whole at every split (`keeping.CODED`), where it read the name as unpriced
-    and no plan weighed it against the room it takes."""
+def _mx_projection_step(retained: tuple[str, ...]):
+    """An MX projection's step (its product and both gradients) over a B200's shapes, traced with `retained`
+    the names its rung keeps (`recomputing`)."""
     from dew.nn.kernels import generation, projections
-    from dew.nn.residuals import Residual, recomputing
-    from dew.training.keeping import named_saves
+    from dew.nn.residuals import recomputing
 
     shapes = ((384, 256), (1, 256, 128), (384, 128))
     blocks = jnp.asarray([3], jnp.int32)
@@ -610,13 +607,39 @@ def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_spl
         out, pull = jax.vjp(project, rows_of(x), w)
         return out, pull(cotangent)
 
-    with (recomputing((), retained=(Residual.MX_CODES,)), generation.assumed("sm100"),
+    with (recomputing((), retained=retained), generation.assumed("sm100"),
           jax.default_device(generation.compile_only_gpus("sm100")[0])):
-        jaxpr = jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
+        return jax.make_jaxpr(step)(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes)).jaxpr
+
+
+def test_a_rung_keeping_an_mx_projections_codes_prices_its_rows_codes_by_the_split_and_its_matrixs_whole():
+    """A rung keeping an MX projection's codes (`Residual.MX_CODES`, `RematPolicy(save=("mx_codes",))`), on a
+    B200: the walk prices the rows' codes, coded transposed off the rows' lead, at a split's share of the
+    rows, and the matrix's codes whole at every split (`keeping.CODED`), where it read the name as unpriced
+    and no plan weighed it against the room it takes."""
+    from dew.nn.residuals import Residual
+    from dew.training.keeping import named_saves
+
+    jaxpr = _mx_projection_step((Residual.MX_CODES,))
     priced = {ratio: named_saves(jaxpr, 1.0, ratio)[Residual.MX_CODES][0] for ratio in (1.0, 0.5)}
     rows = 2 * (priced[1.0] - priced[0.5])
     matrix = priced[1.0] - rows
     assert 384 * 256 <= rows < 2 * 384 * 256 and 256 * 128 <= matrix < 2 * 256 * 128, priced
+
+
+def test_a_planner_offers_the_codes_an_mx_projection_makes_only_where_its_rung_keeps_them():
+    """An MX projection's step at a rung keeping nothing codes none of its operands for its backward in its
+    forward (`projections._held_codes`), so its trace marks no codes and offered none to a planner keeping
+    beside a place's saves; the planner prices them off the step keeping them (`keeping.made_where_kept`,
+    row 19320): the bytes and making that step marks them by."""
+    from dew.nn.residuals import Residual
+    from dew.training.keeping import made_where_kept, named_saves
+
+    plain = named_saves(_mx_projection_step(()), 1.0)
+    assert Residual.MX_CODES not in plain, plain
+    offered = made_where_kept(plain, frozenset(), lambda names: named_saves(_mx_projection_step(names), 1.0))
+    kept = named_saves(_mx_projection_step((Residual.MX_CODES,)), 1.0)[Residual.MX_CODES]
+    assert offered[Residual.MX_CODES] == kept and min(kept) > 0, (offered, kept)
 
 
 def test_a_names_rows_are_proven_by_each_operation_that_keeps_them_leading():

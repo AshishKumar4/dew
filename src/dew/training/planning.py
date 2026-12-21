@@ -1766,21 +1766,39 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             self.moved(at, candidates[jump.first], jump.freed, jump.short)
         return split
 
-    def kept(self, place: Rung, candidate: Candidate | None, room: int,
-             ratio: float) -> list[tuple[str, int]]:
+    def kept(self, place: Rung, candidate: Candidate | None, room: int, ratio: float,
+             split: int) -> list[tuple[str, int]]:
         """What `place`, a remat that saves by a list of names, keeps beside its saves within `room` (what a
         measured miss of it reads as left, a device's bytes, `kept_walk`): each name the traced step of
-        `candidate` marks values by (`keeping.named_saves`, `ratio` of its rows at the place's) that the place
-        recomputes, chosen within `room` (`keeping.chosen`), those every process keeps (`gather`, which every
-        process calls), sorted, each process's bytes its own. Empty where the place saves by no list; with no
-        room, its step's names unread, an empty offer still gathered (row 15919)."""
+        `candidate` (at `split`) marks values by (`keeping.named_saves`, `ratio` of its rows at the place's),
+        and each it makes only where kept, priced off the step keeping them (`keeping.made_where_kept`,
+        `traced_keeping`), that the place recomputes, chosen within `room` (`keeping.chosen`), those every
+        process keeps (`gather`, which every process calls), sorted, each process's bytes its own. Empty where
+        the place saves by no list; with no room, its step's names unread, an empty offer still gathered (row
+        15919)."""
         kept = keeping.saved(place.modules)
         named = ({} if kept is None or candidate is None or candidate.traced is None or room <= 0
-                 else keeping.named_saves(candidate.traced, candidate.share, ratio))
+                 else keeping.made_where_kept(
+                     keeping.named_saves(candidate.traced, candidate.share, ratio), kept,
+                     lambda names: self.traced_keeping(place, names, split, ratio)))
         taken = keeping.chosen([(name, held, made) for name, (held, made) in named.items()
                                 if name not in (kept or ())], room)
         common = set.intersection(*(set(each) for each in self.gather([name for name, _ in taken])))
         return sorted((name, held) for name, held in taken if name in common)
+
+    def traced_keeping(self, place: Rung, names: Sequence[str], split: int,
+                       ratio: float) -> dict[str, tuple[int, int]]:
+        """The names `place`'s step keeping `names` beside its saves (`keeping.saving`) marks values by, as
+        `kept` prices them (`keeping.named_saves`, at `ratio` of `split`'s rows), off that step lowered at
+        `split` (`lowering`), nothing compiled; the rung installed before installed again."""
+        now = self.rung_now()
+        self.at(dataclasses.replace(place, modules=keeping.saving(place.modules, names)))
+        try:
+            with handed(self.ahead):
+                traced = self.lowering(split)
+        finally:
+            self.at(now)
+        return {} if traced.traced is None else keeping.named_saves(traced.traced, traced.share, ratio)
 
     def kept_walked(self, candidates: Sequence[int], first: int, place: Rung,
                     after: Callable[[int], int | None], coarsest: int = 0) -> int | None:
@@ -1808,7 +1826,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if last is not None and keeps:  # each process gathers (`kept`); one with no miss read offers none
                 miss = self.misses.get(last[::-1])
                 room = 0 if miss is None else miss.room_at(split)
-                kept = [name for name, _ in self.kept(base, self.lowered.get(last), room, last[0] / split)]
+                kept = [name for name, _ in self.kept(base, self.lowered.get(last), room, last[0] / split,
+                                                      last[0])]
             asked = (place if last is None else base if not kept else
                      dataclasses.replace(base, modules=keeping.saving(base.modules, kept)))
             self.at(asked)

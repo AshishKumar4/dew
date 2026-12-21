@@ -1218,21 +1218,21 @@ def local_committed(directory: Path, process: int, step: int) -> Path:
     return committed(directory / "local" / f"process{process}", step)
 
 
-def killed_pool(directory: Path, **flags) -> Path:
-    """`directory`'s killed pool run (`local_flags`, with `flags`): two processes, both SIGKILLed once every
-    process has committed local step eight, with persistent steps three and six."""
-    channels = [channel(directory / f"blocked{index}") for index in range(2)]
+def killed_pool(directory: Path, processes: int = 2, **flags) -> Path:
+    """`directory`'s killed pool run (`local_flags`, with `flags`): `processes` processes, each SIGKILLed once
+    every process has committed local step eight, with persistent steps three and six."""
+    channels = [channel(directory / f"blocked{index}") for index in range(processes)]
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (directory / "killed").mkdir()
-    pool = [spawn("fit", directory / "killed" / f"process{index}.json", processes=2,
+    pool = [spawn("fit", directory / "killed" / f"process{index}.json", processes=processes,
                   process_id=index, coordinator=coordinator,
                   **local_flags(directory, block_after=LOCAL_KILL_AFTER, notify=path, **flags))
             for index, path in enumerate(channels)]
     handed = told(list(zip(pool, channels, strict=True)))
     assert all(process.returncode == -signal.SIGKILL for process in pool)
-    assert handed == [LOCAL_KILL_AFTER] * 2
+    assert handed == [LOCAL_KILL_AFTER] * processes
     # Each process waited on its writes before it told: local step eight on each, persistent six.
-    assert all(local_committed(directory, index, LOCAL_KILL_AFTER).exists() for index in range(2))
+    assert all(local_committed(directory, index, LOCAL_KILL_AFTER).exists() for index in range(processes))
     assert committed(worker.checkpoint_dir(directory / "run", "local"), 2 * SAVE_EVERY).exists()
     return directory
 
@@ -1340,33 +1340,40 @@ def test_a_local_save_that_fails_in_the_background_ends_the_pool(tmp_path):
 
 
 @pytest.mark.distributed
-def test_a_pool_reading_a_lost_replica_from_a_corrupt_planes_manifest_ends_together(tmp_path):
-    """A pool resuming its local checkpoints coded in planes (`PlaneCodec`), one process's copy lost and the
-    survivor's `_planes` manifest disagreeing with the planes it stores: the survivor refuses the read
-    inside the read every process agrees on (`agreed`, row 19176's validation of a pooled cold read), so
-    the pool ends together, its peer refused at the agreement, with no failure watch's grace to end it."""
+@pytest.mark.parametrize("processes, corrupt", [(2, 0), (4, 1)], ids=["first-holder", "second-holder"])
+def test_a_pool_reading_a_lost_replica_from_a_corrupt_planes_manifest_ends_together(tmp_path, processes,
+                                                                                   corrupt):
+    """A pool resuming its local checkpoints coded in planes (`PlaneCodec`), its last process's copy lost and
+    a surviving holder's `_planes` manifest disagreeing with the planes it stores, the first holder's, whose
+    read every process takes, or the second's, which restores from its own copy: every surviving copy is
+    validated under one agreement before any restores from it (`agreed`; row 19176's validation of a pooled
+    cold read, row 19321's of each holder's), so the pool ends together, the corrupt holder refused and its
+    peers at the agreement, with no failure watch's grace to end it."""
     from dew.checkpoints._planes import PLANES_MANIFEST
 
-    directory = killed_pool(tmp_path, plane_codec=True)
-    shutil.rmtree(directory / "local" / "process1")
-    manifest = next((directory / "local" / "process0" / str(LOCAL_KILL_AFTER)).rglob(PLANES_MANIFEST))
+    directory = killed_pool(tmp_path, processes, plane_codec=True)
+    shutil.rmtree(directory / "local" / f"process{processes - 1}")
+    copy = directory / "local" / f"process{corrupt}" / str(LOCAL_KILL_AFTER)
+    manifest = next(copy.rglob(PLANES_MANIFEST))
     described = json.loads(manifest.read_text())
     entry = next(iter(described.values()))
     entry["shape"] = [2 * dim for dim in entry["shape"]]
     manifest.write_text(json.dumps(described))
     coordinator = f"127.0.0.1:{coordinator_port()}"
     (tmp_path / "resumed").mkdir()
-    pool = [spawn("fit", tmp_path / "resumed" / f"process{index}.json", processes=2, process_id=index,
+    pool = [spawn("fit", tmp_path / "resumed" / f"process{index}.json", processes=processes, process_id=index,
                   coordinator=coordinator, **local_flags(directory, plane_codec=True), failure_grace=3600)
-            for index in range(2)]
+            for index in range(processes)]
     outputs = []
     for process in pool:
         try:
             outputs.append(output(process, 180))
         except subprocess.TimeoutExpired as late:
             raise stuck(pool, "end after a refused planes manifest") from late
-    assert pool[0].returncode != 0 and "CorruptPlanesManifest" in outputs[0], outputs[0][-4000:]
-    assert pool[1].returncode != 0, outputs[1][-4000:]
+    refused = outputs[corrupt]
+    assert pool[corrupt].returncode != 0 and "CorruptPlanesManifest" in refused, refused[-4000:]
+    for index, process in enumerate(pool):
+        assert process.returncode != 0, outputs[index][-4000:]
 
 
 @pytest.mark.distributed
