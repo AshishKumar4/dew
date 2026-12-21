@@ -117,7 +117,7 @@ if TYPE_CHECKING:
     from dew.state import TrainState
     from dew.training._fit import FitArguments, FitPlan, Resumed, Start
     from dew.training.compiler import HostStartup
-    from dew.training.planning import Planned
+    from dew.training.planning import Companion, Planned
     from dew.training.trainer import Trainer
 
 _log = logging.getLogger(__name__)
@@ -393,6 +393,8 @@ class AheadOfTime:
     """Capacity used in the allocator check, or None for a TPU."""
     sampled: AheadProgram | None = None
     """The inspection variant, sharing the step's XLA options."""
+    prepare: AheadProgram | None = None
+    """The split `DeviceStep` + admission companion, sharing the step's XLA options (row 18939)."""
     built: BuildTarget | None = None
     """Compatibility facts checked before loading."""
     refusals: tuple = ()
@@ -473,10 +475,12 @@ class AheadOfTime:
         if "autotuned" not in record(step.plan, "plan"):
             raise ValueError(f"{path} holds a step compiled ahead before its plan said whether XLA tuned it "
                              "(`autotuned`); compile it ahead again")
-        sampled = [] if step.sampled is None else [step.sampled.executable]
-        if step.sampled is not None:
-            _same_fields(path, step.sampled, "a sampled step")
-        _current(path, "step", [step.executable, *sampled])
+        companions: list[Executable] = []
+        for companion, label in ((step.sampled, "a sampled step"), (step.prepare, "a prepare companion")):
+            if companion is not None:
+                _same_fields(path, companion, label)
+                companions.append(companion.executable)
+        _current(path, "step", [step.executable, *companions])
         return step
 
     def loaded(self) -> jax.stages.Compiled:
@@ -542,12 +546,13 @@ class AheadOfTime:
         return self.loaded()
 
     def pretrace_admits(self, live_key: dict[str, JSON] | None, *, devices: Sequence,
-                        has_sampled: bool) -> bool:
+                        has_sampled: bool, has_prepare: bool = False) -> bool:
         """Whether this artifact's local pre-trace key, target, and build facts match `live_key` and
         `devices` without deserializing executables (checked across ranks before loading, rows 18790,
-        18876)."""
+        18876, 18939)."""
         if (self.pretrace_key is None or live_key is None or live_key != self.pretrace_key
-                or self.built is None or (has_sampled and self.sampled is None)):
+                or self.built is None or (has_sampled and self.sampled is None)
+                or (has_prepare != (self.prepare is not None))):
             return False
         found = list(devices)
         if not compiling.compiled_as_here(found, tuned=self.tuned, at_run=self.at_run):
@@ -560,24 +565,42 @@ class AheadOfTime:
                 return False
         return not (found and found[0].platform == "gpu" and not self._supports_device(gpu_target()))
 
-    def load_pretraced(self, *, devices: Sequence,
-                       has_sampled: bool) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None]:
-        """Deserialize the step (and optional sampled companion) after `pretrace_admits` was agreed across
-        every rank (row 18790)."""
+    def load_pretraced(
+        self, *, devices: Sequence, has_sampled: bool, has_prepare: bool = False,
+        load_exe: Callable[[Executable, list], jax.stages.Compiled | None] | None = None,
+    ) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None, jax.stages.Compiled | None] | None:
+        """Deserialize the step and its admitted companions (`sampled`, `prepare`) after `pretrace_admits`
+        was agreed across every rank (rows 18790, 18939, 18941)."""
         found = list(devices)
-        step_exe = self.executable.loaded(found)
-        sampled_exe = (None if not has_sampled or self.sampled is None
-                       else self.sampled.executable.loaded(found))
-        return step_exe, sampled_exe
-
-    def pretrace_loaded(self, live_key: dict[str, JSON] | None, *, devices: Sequence,
-                        has_sampled: bool) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None] | None:
-        """Load the step (and optional sampled companion) without tracing JAX, Rime, or Mosaic when
-        `pretrace_admits` holds (row 18761); returns None on legacy artifacts or any mismatch so the caller
-        falls back to trace-and-verify (`taken`)."""
-        if not self.pretrace_admits(live_key, devices=devices, has_sampled=has_sampled):
+        loader = (lambda exe, devs: exe.loaded(devs)) if load_exe is None else load_exe
+        step_exe = loader(self.executable, found)
+        if step_exe is None:
             return None
-        return self.load_pretraced(devices=devices, has_sampled=has_sampled)
+        sampled_exe = None
+        if has_sampled and self.sampled is not None:
+            sampled_exe = loader(self.sampled.executable, found)
+            if sampled_exe is None:
+                return None
+        prepare_exe = None
+        if has_prepare:
+            if self.prepare is None:
+                return None
+            prepare_exe = loader(self.prepare.executable, found)
+            if prepare_exe is None:
+                return None
+        return step_exe, sampled_exe, prepare_exe
+
+    def pretrace_loaded(
+        self, live_key: dict[str, JSON] | None, *, devices: Sequence,
+        has_sampled: bool, has_prepare: bool = False,
+    ) -> tuple[jax.stages.Compiled, jax.stages.Compiled | None, jax.stages.Compiled | None] | None:
+        """Load the step and admitted companions without tracing JAX, Rime, or Mosaic when `pretrace_admits`
+        holds (rows 18761, 18939); returns None on legacy artifacts or any mismatch so the caller falls back
+        to trace-and-verify (`taken`)."""
+        if not self.pretrace_admits(live_key, devices=devices, has_sampled=has_sampled,
+                                    has_prepare=has_prepare):
+            return None
+        return self.load_pretraced(devices=devices, has_sampled=has_sampled, has_prepare=has_prepare)
 
 
 def autotune_digest(devices: Sequence) -> str:
@@ -2002,7 +2025,8 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
     from dew.distributed.placement import placed_shapes
 
     devices, generation, capacity, start, _ = targeted
-    sampled = _sampled_ahead(planned)
+    sampled = _companion_ahead(planned.sampled, planned.options, "a sampled step")
+    prepare = _companion_ahead(planned.prepare, planned.options, "a prepare companion")
     seconds = time.perf_counter() - began
     lowered, compiled = planned.candidate.lowered, planned.executable
     memory = compiled_memory(compiled)
@@ -2035,7 +2059,7 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
         planned_seconds=seconds,
         capacity=capacity, links=dict(trainer.links), target=target,
         built=dataclasses.replace(built, memory=need),
-        refusals=refusals.refused_launches(), sampled=sampled,
+        refusals=refusals.refused_launches(), sampled=sampled, prepare=prepare,
         at_run=any(compiling.left_at_run(executable) for executable, _, _ in programs),
         starts={digest: Executable.of(executable) for digest, (executable, _) in starts.items()},
         pretrace_key=pretrace_key, copies=copies)
@@ -2043,15 +2067,23 @@ def _packaged[L, E](trainer: Trainer[L, E], targeted: _Targeted, planned: Planne
 
 def _step_programs(planned: Planned, starts: Started, placed: TrainState
                    ) -> list[tuple[jax.stages.Compiled, int, int]]:
-    """Pair each executable with the bytes held beside it and built on first call.
-    Count unread state once and exclude its arguments when charging an auxiliary executable."""
+    """Pair each executable with its external held/built bytes via shared `role_memory` (18939, 18942)."""
+    from dew.distributed.placement import placed_bytes
+    from dew.training.candidate import role_memory
+
     candidate = planned.candidate
     memory = compiled_memory(planned.executable)
     assert memory is not None
+    state_resident = candidate.state_resident or placed_bytes(placed, memory="device")
     unread = _unread(planned.executable, placed, candidate.built)
     resident = memory.argument - candidate.built + candidate.held + unread
-    steps = [planned.executable, *([] if planned.sampled is None else [planned.sampled.executable])]
-    return [*((step, candidate.held + unread, candidate.built) for step in steps),
+    inventory = [
+        (executable, *role_memory(role, candidate.held, candidate.built, candidate.prepared_live,
+                                  unread=unread, state_resident=state_resident,
+                                  prepared_arg=candidate.prepared_arg, simulated=True, placed=True))
+        for role, executable in planned.inventory()
+    ]
+    return [*inventory,
             *((executable, 0 if among is None else max(0, resident - among), 0)
               for executable, among in starts.values())]
 
@@ -2076,15 +2108,14 @@ def _unread(step: jax.stages.Compiled, placed: TrainState, built: int) -> int:
     return max(0, placed_bytes(placed, memory="device") - (placed_bytes(read, memory="device") - built))
 
 
-def _sampled_ahead(planned: Planned) -> AheadProgram | None:
-    """A step's sampled step where the run inspects, as a program compiled ahead (`AheadOfTime.sampled`). Its
-    program is what the search lowered (the plan unreleased, its lowering held), digested as the step's is:
-    a program no file can hold is refused by name."""
-    if planned.sampled is None:
+def _companion_ahead(companion: Companion | None, options: jax.stages.CompilerOptions | None,
+                     label: str) -> AheadProgram | None:
+    """Package an admitted companion (`sampled` or `prepare`) alongside the step (row 18939)."""
+    if companion is None:
         return None
-    if planned.sampled.lowered is None:
-        raise ValueError("a sampled step's plan was released before it was compiled ahead")
-    return AheadProgram.of(_fingerprint(planned.sampled.lowered, planned.options), planned.sampled.executable)
+    if companion.lowered is None:
+        raise ValueError(f"{label}'s plan was released before it was compiled ahead")
+    return AheadProgram.of(_fingerprint(companion.lowered, options), companion.executable)
 
 
 def prepare_host_step[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, *,

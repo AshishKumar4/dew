@@ -54,10 +54,10 @@ from dew.nn.backbones.layer_names import layer_index
 from dew.nn.inspection import unscaled, unscaling
 from dew.nn.kernels.options import Option, owned_program, program
 from dew.training.memory import compiled_if_it_fits, step_options
-from dew.training.model_flops import with_admitted
 from dew.training.transaction import Realization, discovered_probes, placed_as_rows, refuse_unread_probes
 
 if TYPE_CHECKING:
+    from dew.batch import Batch
     from dew.data.pipeline import DeviceStep
     from dew.distributed.placement import Placement
     from dew.state import TrainState
@@ -171,12 +171,12 @@ def _bank_shardings(placed, accelerator, count):
 
 def _after(device: tuple[DeviceStep, ...], objective, variables, batch, execution):
     """`objective._loss` over the batch the dataset's `device` steps make of `batch`, carrying any
-    post-`DeviceStep` admission verdict (`Objective.admit_device`, row 18751)."""
+    post-`DeviceStep` admission verdict (`Objective.admit_device`, row 18804) outside `Aux`."""
     for step in device:
         batch = step(batch)
     admitted = objective.admit_device(batch) if device else None
     stats, aux = objective._loss(variables, batch, execution)
-    return stats, with_admitted(aux, admitted)
+    return stats, (aux, admitted)
 
 
 def _forward(loss, primal, frozen, store, batch, execution, scale=None, *, layout):
@@ -205,9 +205,9 @@ def _forward(loss, primal, frozen, store, batch, execution, scale=None, *, layou
     def evaluate(trainable, probes):
         return loss({**store, "params": merged(trainable), PROBES: probes}, batch, execution)
     with unscaled(scale):
-        stats, back, aux = jax.vjp(evaluate, primal, probes, has_aux=True)
+        stats, back, (aux, admitted) = jax.vjp(evaluate, primal, probes, has_aux=True)
     refuse_unread_probes(probes, aux)
-    return stats, back, aux
+    return stats, back, (aux, admitted)
 
 
 def _probed_cotangent(back, cotangent, *, sites, paths, layout):
@@ -300,7 +300,7 @@ class HostExecution:
     state of its own between attempts.
     """
     def __init__(self, objective, layout, accelerator, cpu, sites: tuple[DecoderBank, ...],
-                 device: tuple[DeviceStep, ...] = (), gathered: int | None = None):
+                 device: tuple[DeviceStep, ...] = (), gathered: int | None = None, split: int = 1):
         self.objective, self.layout = objective, layout
         # The bytes its step's all-gathers combine up to (`layer_gathers`), its plan's.
         self.gathered = gathered
@@ -309,18 +309,37 @@ class HostExecution:
         # a gradient reaches the run's own stacks alone, a nested root (a teacher) training nothing.
         self.sites, self.own = sites, _own(sites)
         self.device = device
+        self.split = split
+        self._pre_transformed = bool(device) and split > 1
         self.unstack = functools.partial(program(logical, static_argnames="sites"), sites=self.own)
         self._stacked = program(_stack)
+
+    def prepare_split(self, batch):
+        """Transform all `self.split` microbatches once on the accelerator and compute one logical step
+        admission verdict before any host microbatch advances (`prepare_split_batch`, row 18804)."""
+        from dew.training._candidates import prepare_split_batch
+
+        moved = _Collected(self) if isinstance(jax.tree.leaves(batch)[0], jax.ShapeDtypeStruct) else self
+        with on_mesh(self.accelerator):
+            placed = moved.placed(batch, batch_shardings(self.accelerator, batch))
+            prep = self.objective.program(
+                f"host_prepare:{self.split}",
+                functools.partial(prepare_split_batch, self.device, self.objective, split=self.split),
+                holds=self.device,
+            )
+            prepared, admitted = prep(placed)
+        return moved._moved((prepared, admitted), self.cpu)
 
     def forward(self, step: Mapping[str, Option]):
         """The loss and its pullback, compiled for the objective's modules as they are now, under the
         `step`'s XLA options (`step_options`): the objective owns the program, which its fit ladder
         replaces with its model. The dataset's device steps run in it, on the accelerator, before the
         loss, so it holds them (`holds`)."""
+        step_device = () if self._pre_transformed else self.device
         return self.objective.program(
             "host_forward",
-            functools.partial(_forward, functools.partial(_after, self.device, self.objective)),
-            static_argnames=("layout",), holds=self.device, step=step)
+            functools.partial(_forward, functools.partial(_after, step_device, self.objective)),
+            static_argnames=("layout",), holds=step_device, step=step)
 
     def step_options(self, variables, batch) -> dict[str, Option]:
         """The XLA options the resident step compiles under (`step_compiler_options`), which the host
@@ -461,6 +480,21 @@ class HostExecution:
         rest = {name: tree for name, tree in store.items() if name != "params"}
         return primal, frozen, rest, batch, here, (treedef, held)
 
+    def compiled_prepare(self, batch) -> tuple[jax.stages.Compiled | None, Batch]:
+        """Compile the full-logical-batch GPU `prepare` executable over abstract `batch` shapes and return
+        `(executable, prepared_microbatch_shapes)` for streamed admission and pricing (row 19022)."""
+        from dew.training._candidates import prepare_split_batch
+
+        with on_mesh(self.accelerator):
+            placed = _Abstract().placed(batch, batch_shardings(self.accelerator, batch))
+            prep = owned_program(
+                functools.partial(prepare_split_batch, self.device, self.objective, split=self.split))
+            prepared_micros, _ = jax.eval_shape(prep, placed)
+            refusals: list[Exception] = []
+            executable = compiled_if_it_fits(prep.lower(placed), prep.options, refusals,
+                                             relower=lambda: prep.lower(placed))
+        return executable, prepared_micros[0]
+
     def compiled_whole(self, variables, batch, step) -> tuple[jax.stages.Compiled | None, tuple]:
         """The accelerator's work of one realization and its pullback as one program over the shapes of
         `variables`, `batch` and `step` as a realization hands them over (`inputs`), compiled for the
@@ -473,7 +507,8 @@ class HostExecution:
         primal, frozen, rest, placed, here, layout = self.inputs(variables, batch, step, moved=_Abstract())
         moving = tuple(tuple(entry.key for entry in path) for path, _ in
                        jax.tree_util.tree_leaves_with_path(variables["params"]))
-        loss = functools.partial(_after, self.device, self.objective)
+        step_device = () if self._pre_transformed else self.device
+        loss = functools.partial(_after, step_device, self.objective)
 
         # A watching step's pullback hands its probes' cotangents beside the moving leaves', as a sampled
         # step's realization does (`_realized`'s `probed`): one program holding both, its outputs counted.
@@ -481,9 +516,9 @@ class HostExecution:
                   else _trainable_cotangent)
 
         def whole(primal, frozen, rest, batch, step):
-            stats, back, aux = _forward(loss, primal, frozen, rest, batch, step, layout=layout)
-            return stats, aux, pulled(back, jax.tree.map(jnp.ones_like, stats), sites=self.own, paths=moving,
-                                      layout=layout)
+            stats, back, (aux, admitted) = _forward(loss, primal, frozen, rest, batch, step, layout=layout)
+            return stats, aux, admitted, pulled(back, jax.tree.map(jnp.ones_like, stats), sites=self.own,
+                                                paths=moving, layout=layout)
 
         with on_mesh(self.accelerator):
             compiled = owned_program(whole, step=self.step_options(variables, batch))
@@ -529,8 +564,9 @@ class HostExecution:
             scale = moved._moved(held, self.accelerator)
         with on_mesh(self.accelerator):
             options = self.step_options(variables, batch)
-            stats, back, aux = self.forward(options)(primal, frozen, rest, batch, here, scale, layout=layout)
-        stats, aux = moved._moved((stats, aux), self.cpu)
+            stats, back, (aux, admitted) = self.forward(options)(
+                primal, frozen, rest, batch, here, scale, layout=layout)
+        stats, aux, admitted = moved._moved((stats, aux, admitted), self.cpu)
         if aux.variables is not None:
             with jax.set_mesh(self.cpu):
                 aux = dataclasses.replace(aux, variables=self.unstack(aux.variables))
@@ -551,7 +587,7 @@ class HostExecution:
 
         probed = (None if watched is None or not watched.cotangents
                   else pulled_by(_probed_cotangent))
-        return Realization(stats, aux, pulled_by(_trainable_cotangent), probed)
+        return Realization(stats, aux, pulled_by(_trainable_cotangent), probed, admitted)
 
 
 def banked_frozen(objective, variables, stack, release=None):
