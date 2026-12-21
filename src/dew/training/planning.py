@@ -637,7 +637,7 @@ def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Run
         if found is None:
             # Different scheduling may help, but until a pair measures that saving prefer
             # alternatives that actually shrink the graph over a change of XLA defaults.
-            if rung.options != undone(rung).options:
+            if rung.xla_defaults != undone(rung).xla_defaults:
                 continue
             return None
         predicted -= max(found, 0)
@@ -1649,6 +1649,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
             return split
 
+        # A start missing at XLA's effort asks its own place at the default effort first: the same program,
+        # scheduled without the buffers its pipelined collectives and twice-unrolled loops hold.
+        if start.pipelined and not start.xla_defaults and pipelines(self.mesh.devices.size):
+            unpipelined = dataclasses.replace(start, pipelined=False)
+            split = ask(unpipelined, "the step does not fit the devices at XLA's effort O1; compiling it "
+                        "again at XLA's default effort (%s)")
+            if split is not None:
+                return split
+            self.at(start)
         # Try the most promising place first. Every split left untried remains available below.
         split, jumped = self.jumps(start, resumed, narrow, group, candidates, named, ask, parted)
         if split is not None:
