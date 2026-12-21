@@ -147,7 +147,7 @@ from dew.nn.inputs import (
     request_key,
 )
 from dew.nn.kernels import generation
-from dew.nn.kernels.options import Fetched, compiler_options, program as outer_program
+from dew.nn.kernels.options import Fetched, OuterProgram, compiler_options, program as outer_program
 from dew.nn.kv_cache import GROUPS, POOLED, ROUNDING_KEYS, KVCache, is_paged, leaf_name, row_axis, unpaged
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
@@ -861,21 +861,35 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
-            # Its paged pool in host memory where the served model keeps it there (`KVCache.offloaded`).
-            offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
-            formats, chosen = resident_formats(
-                model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
-                state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
-                stopping, grammar, progress, self.sampling.head)
-            self._step, self._admitting = map(dispatched, decode_programs(formats, self._admitted,
-                                                                          compiler_options()))
-            if chosen is not None:
-                # The compile that chose the layout is the decoding step: compiling it again at the
-                # formats would repeat the server's largest compile (`resident_formats`).
-                self._step = chosen
-            self._formats, self._types = formats, types
+            self._compile_steps(model, rows, shapes, decode_steps, transforms, stopping, grammar, progress)
+            self._types = types
             self._open()
-            self._move_programs(formats)
+            self._move_programs(self._formats)
+
+    def _compile_steps(self, model: nn.Module, rows: Rows, shapes, decode_steps: int,
+                       transforms: tuple[LogitsTransform, ...], stopping: Finishing,
+                       grammar: Grammar | None, progress: Progress) -> None:
+        """Resolve serving formats and build decoding/admitting dispatchers once during `__init__`."""
+        from dew.nn.kernels import generation as kernel_generation, tuning_run
+
+        offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
+        self._tuned_picks = kernel_generation.triton_runs() or tuning_run._on_its_tpu()
+        formats, chosen = resident_formats(
+            model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
+            state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
+            stopping, grammar, progress, self.sampling.head, pooled=self.pooled)
+        step_prog, admitting_prog = decode_programs(formats, self._admitted, compiler_options())
+        self._step = self._dispatch(step_prog)
+        self._admitting = self._dispatch(admitting_prog)
+        if chosen is not None:
+            # The compile that chose the layout is the decoding step: compiling it again at the
+            # formats would repeat the server's largest compile (`resident_formats`).
+            self._step = chosen
+        self._formats = formats
+
+    def _dispatch(self, program: OuterProgram) -> Step:
+        """Build a step dispatcher honoring this server's tuning-pick and pooled-collective policy."""
+        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -1016,7 +1030,7 @@ class Server:
         (`Dense.counted`), over the state's formats as the server's own steps: made at the first step a row's
         request gives one, and kept, one program of every count."""
         step, admitting = decode_programs(self._formats, self._admitted, compiler_options())
-        return dispatched(step), dispatched(admitting)
+        return self._dispatch(step), self._dispatch(admitting)
 
     def _move_programs(self, formats) -> None:
         """The programs that move row states between the cache and their store (`state_programs`) and the

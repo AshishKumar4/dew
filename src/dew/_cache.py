@@ -541,6 +541,7 @@ UNPRICED_STATES: set[int] = set()
 and no launch's body reads, so a kernel launched alike under two of them is one kernel."""
 
 STATE_LABELS: dict[int, str] = {}
+STATE_INDEX: dict[object, int] = {}
 """Each of Dew's contexts (`_CONTEXTS`) by its place in JAX's trace context, as a price states it
 (`dew.nn.kernels.options.price_states`): by its order among them, the same in every process. JAX names every
 user context alike ("user_context"), and places each state at its registration, so a process that imported
@@ -574,6 +575,7 @@ def _registered(context, *, priced: bool, portable: bool = True) -> None:
         states = jax_config.trace_context()
     at = next(at for at, value in enumerate(states) if value is marker)
     STATE_LABELS[at] = f"{CONTEXT_LABEL}{len(_CONTEXTS)}"
+    STATE_INDEX[context] = at
     _CONTEXTS.append(context)
     if not priced:
         UNPRICED_STATES.add(at)
@@ -1229,9 +1231,14 @@ program traced naming them is never run, nor a body rewritten under it reused, w
 other way; no kernel's price or name states it (a name of no launch's). Made after every other context, so
 none's label (`STATE_LABELS`, by its order) moves and no price kept under one is named anew."""
 
+TUNING_READS = _context(default_value=None, priced=False)
+"""Whether traces read stored tuning picks (`tuning.reading`), keyed in JAX's trace context so a tuned
+trace never aliases an earlier untuned trace of the same `jax.jit` callable without renumbering earlier
+`STATE_LABELS` entries (row 18968)."""
+
 OFFLOADED = _context((), priced=False)
 """The names a block's remat rung offloads to pinned host memory (`dew.nn.residuals.recomputing`), keyed on
-as `RECOMPUTED` and `RETAINED` are; registered after `NAMED_DECISIONS` so existing context labels never
+as `RECOMPUTED` and `RETAINED` are; registered after `TUNING_READS` so existing context labels never
 shift."""
 
 

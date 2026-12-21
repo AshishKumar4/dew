@@ -117,10 +117,10 @@ def _preserves(eqn: core.JaxprEqn) -> bool:
 
 
 @dataclasses.dataclass(frozen=True)
-class RowProgram(FieldHook):
+class RowProgram[Function: Callable](FieldHook):
     """The logical domain belongs to the callable, including across rebinding and serialization.
     Two products padding to the same launch shape may take different branches in the original hook."""
-    function: Callable
+    function: Function
     inputs: tuple
     axes: tuple
     unit: int

@@ -40,7 +40,7 @@ def holds(width: int, rows: int) -> bool:
 
 def widest(rows: int) -> int:
     """The widest row of 32-bit entries whose `rows` rows a warpgroup holds at once (`holds`) on the target
-    its launches derive for: a power of two times its threads."""
+    its launches derive for."""
     return _capacity(generation.gpu_target(), rows)
 
 
@@ -49,10 +49,13 @@ def _target():
 
 
 def _capacity(target, vectors: int, reserved: int = 0) -> int:
-    """Power-of-two tile under the register budget for the live fp32 vectors, beside `reserved` registers a
-    thread holds whatever the tile's width (its scalars)."""
-    available = max(1, (_held(target, scan.THREADS) - reserved) // vectors)
-    return scan.THREADS << (available.bit_length() - 1)
+    """All columns held by a warpgroup beside each thread's scalar registers."""
+    return scan.THREADS * max(1, (_held(target, scan.THREADS) - reserved) // vectors)
+
+
+def _power_tile(capacity: int) -> int:
+    """The masked and block-map layouts need a power-of-two range."""
+    return 1 << (capacity.bit_length() - 1)
 
 
 def _held(target, threads: int) -> int:
@@ -94,16 +97,20 @@ def held_programs(target, width: int, vectors: int, *, scalars: int = 0, scratch
                                          targets.shared_budget(target))
 
 
+def residency(target, grid, width, vectors, *, scalars=0, scratch=()):
+    """Programs resident per SM, bounded by both the resources and the grid issued."""
+    available = held_programs(target, width, vectors, scalars=scalars, scratch=scratch)
+    return max(1, min(available, pl.cdiv(math.prod(grid), target.multiprocessors or 1)))
+
+
 def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=(), cluster=1,
-               scalars: int = 0, stated: "cost.Stated | None" = None):
+               scalars: int = 0, stated: "cost.Stated | None" = None, aliases: tuple = ()):
     target = _target()
     family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
     if family is None:
         raise ValueError(f"{name} requires a GPU family for {target.generation}")
     reduction = scan.THREADS * jnp.dtype(jnp.float32).itemsize
-    available = held_programs(target, width, vectors, scalars=scalars, scratch=scratch)
-    # Residency capped at the programs issued.
-    resident = max(1, min(available, pl.cdiv(math.prod(grid), target.multiprocessors or 1)))
+    resident = residency(target, grid, width, vectors, scalars=scalars, scratch=scratch)
     compiled = mosaic.compiler_params(reduction_scratch=reduction, resident=resident)
     # A missing gate, weight or stream is a structural None. Only actual refs occupy
     # argument positions in the launch metadata and the shared-buffer check.
@@ -119,7 +126,7 @@ def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpr
     # A program a step, its body counted (`emission.costed`): the cost XLA's analysis reads of the call.
     kernel = mosaic.kernel(issue, out_type=tuple(written), grid=grid, grid_names=axes, warpgroups=1,
                            interpret=interpret, family=family.name, compiled=compiled, scratch=scratch,
-                           name=name, cluster=cluster,
+                           name=name, cluster=cluster, aliases=aliases,
                            cost=cost.Stated(math.prod(grid)) if stated is None else stated)
     return structure.unflatten(kernel(*given))
 
@@ -317,12 +324,12 @@ def radix_top_k(values, top_k: int, *, tile: int, pad, name: str = "top_k_mask",
         stage_dtype=stage_dtype, held=held, scalars=scalars)
 
 
-def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
+def _masked(entry, operands, out_type, *, name, grid, warps, interpret, aliases: tuple = ()):
     # Mosaic's GMEM load/store primitives have no lane mask. These tiles need
     # masked gathers or scatters, or a lane count different from a warpgroup.
     params = triton.CompilerParams(num_warps=warps, num_stages=1)
     return launches.pallas_call(entry, name=name, grid=grid, out_shape=out_type, interpret=interpret,
-                                compiler_params=params,
+                                compiler_params=params, input_output_aliases=dict(aliases),
                                 cost_estimate=_no_products(operands, out_type))(*operands)
 
 
@@ -356,7 +363,7 @@ def block_shape(block: int) -> tuple[int, int]:
     """Fit whole scale groups on either axis, the tile its two live fp32 vectors' register budget holds
     (`_capacity`): a warp's rows (at least a warpgroup's threads a row), its columns the budget's rest."""
     target = _target()
-    capacity = _capacity(target, 2)
+    capacity = _power_tile(_capacity(target, 2))
     height = max(block, min(target.multiprocessor.warp_threads, capacity // max(block, scan.THREADS)))
     return height, max(block, capacity // height)
 
@@ -371,11 +378,11 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
                tile: tuple[int, int] | None = None, warps: int | None = None,
                tiled: bool = False, parts: int = 1, kept=None,
-               slices: tuple[int, ...] = ()) -> tuple[jax.Array, ...]: ...
+               copies: int = 1) -> tuple[jax.Array, ...]: ...
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
                tile: tuple[int, int] | None = None, warps: int | None = None, tiled: bool = False,
-               parts: int = 1, kept=None, slices: tuple[int, ...] = ()):
+               parts: int = 1, kept=None, copies: int = 1):
     """A masked block map. The hook sees fp32 rows in the blocked orientation and returns
     the codes and scale bytes in that orientation. A decoded hook returns only the values,
     which are placed back in source order. Packed codes occupy one byte per `pack` entries. `tiled`: the
@@ -386,9 +393,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     up), each tile read in each at its column, the hook given one fp32 tile a part and its codes and scales
     one part's wide, `depth`, in either orientation; none decoded. `kept`, a dtype: the hook returns the
     values it coded too, stored in `kept` in the source's layout one part wide (`[..., rows, depth]`, a gated
-    MLP's hidden activation kept beside its codes), a third output; none decoded. With `slices`, the map
-    returns a tuple of code tiles and a tuple of scale tiles. Each block writes them in that index order
-    along the contraction, including repeated indices, directly in row or tiled order."""
+    MLP's hidden activation kept beside its codes), a third output; none decoded. With multiple `copies`
+    the transform returns ordered code and scale tiles for each block along the contraction."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     height, width = block_shape(block) if tile is None else tile
@@ -415,7 +421,6 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     source, *rest = varied_alike((source, *bound, *scale))
     bound, scale = rest[:len(bound)], rest[len(bound):]
     shape = (*x.shape[:-2], depth, period) if transpose else (*x.shape[:-1], depth)
-    copies = len(slices) or 1
     across, scales = math.prod(shape[:-1]), along // block * copies
     tiles = _scale_tiles(shape, scales) if tiled else None
     if decoded:
@@ -460,8 +465,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                 mask = (index[0] < total) & (index[1] < depth // stride)
             row, column = index
             unit = block // stride
-            for at, part in enumerate(tuple(array[i] for i in slices) if slices else (array,)):
-                position = (column // unit * copies + at) * unit + column % unit if slices else column
+            for at, part in enumerate(array if copies > 1 else (array,)):
+                position = (column // unit * copies + at) * unit + column % unit if copies > 1 else column
                 cell = mosaic_sm100.scale_tile_place(row, position, scales) if placed else (row, position)
                 triton.store(dest.at[cell], part, mask=mask)
 
@@ -522,12 +527,15 @@ def _laid(part: Part, rows: int, width: int) -> tuple[int, ...]:
 
 def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[Part, ...],
               output_parts: tuple[int | Planes, ...], dtypes: tuple, interpret: bool,
-              block: int | None = None, warps: int | None = None, mosaic: bool = True):
+              block: int | None = None, warps: int | None = None, mosaic: bool = True,
+              aliases: tuple[tuple[int, int], ...] = ()):
     """Map corresponding column ranges, splitting packed operands before and packing after the hook.
     `parts` and `output_parts` count equal-width ranges in each matrix (`Part`): packed along its columns,
     stacked along a leading axis (`Planes`) or a value a row (`Scalars`), which the hook takes spread along
     the row. Index the original views so the lowering widens row strides for matrices past four GiB.
-    `mosaic`, whether the hook lowers on Mosaic GPU (`_warpgroups`)."""
+    `mosaic`, whether the hook lowers on Mosaic GPU (`_warpgroups`). Each `aliases` pair
+    reuses an input buffer for an output with the same layout. Each program owns its
+    ranges and reads them all before storing any of them."""
     inputs = tuple(varied_alike(operands))
     first = next(at for at, part in enumerate(parts) if not isinstance(part, Scalars))
     reference, held = inputs[first], parts[first]
@@ -544,6 +552,8 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
     whole = (block is None or pl.next_power_of_2(width) >= block) and threads == _warps()
     tile = pointwise_columns(width, elements, mosaic=mosaic) if whole else None
     direct = tile is not None
+    if not direct and block is None:
+        elements = _power_tile(elements)
     columns = tile or min(elements, pl.next_power_of_2(width))
     height = 1 if direct or (block is None and width % scan.THREADS == 0) else elements // columns
     grid = (pl.cdiv(rows, height), pl.cdiv(width, columns))
@@ -592,8 +602,9 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
 
     if direct:
         return _warpgroup(entry, inputs, out_type, name=name, grid=grid, width=columns,
-                          vectors=live, interpret=interpret)
-    return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret)
+                          vectors=live, interpret=interpret, aliases=aliases)
+    return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret,
+                   aliases=aliases)
 
 
 class _Span(NamedTuple):
@@ -637,20 +648,30 @@ def _program(direct: bool, axis: int):
     return lax.axis_index(("rows", "columns")[axis]) if direct else pl.program_id(axis)
 
 
+def gather_plan(target, width: int, tokens: int, routes: int, *, started=False, mosaic=True):
+    """The gather's tile and live vectors, shared by the dot, sum and route price.
+    The route loads overlap the sum and rounding, or the dot's row and product."""
+    live = routes + 2 + started
+    most = _capacity(target, live)
+    columns = _dividing(width, most) if warpgroups(target, mosaic) else None
+    tile = columns or min(_power_tile(most), pl.next_power_of_2(width))
+    return columns is not None, tile, live, (tokens, pl.cdiv(width, tile))
+
+
 def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
-               initial: jax.Array | None = None, name: str, interpret: bool,
+               initial: jax.Array | None = None, dtype=None, name: str, interpret: bool,
                mosaic: bool = True) -> jax.Array:
     """Each output row the sum of the rows of `rows` its row of `table` names, each scaled by its weight where
     `weights` is given: `out[t] = sum_k rows[table[t, k]] * weights[t, k]`, each term widened to fp32 at
-    least (and to the weights' dtype), summed in the order `k` runs, from 0, and rounded once to the rows'
-    dtype; each output row written once by the one program owning it, no atomics, whatever repeats the table
+    least (and to the weights' dtype), summed in the order `k` runs, from 0, and rounded once to
+    `dtype` (the rows' by default). Each output row written once by its program, whatever repeats the table
     holds: a routed combine (tokens summing the rows their routes name). With `initial` `[T, D]` (a shared
     expert's output beside the routed ones), the sum starts from its row, widened as the terms are (and to
     its dtype): `out[t] = initial[t] + sum_k ...`, its rows read once beside the routes', no second pass
     adding them. `rows` `[N, D]`, `table` `[T, K]` int32, each index in range (unchecked: an index past `N`
-    reads past the rows), `weights` `[T, K]`; `[T, D]` of the rows' dtype. A program a tile of a row's
+    reads past the rows), `weights` `[T, K]`. A program a tile of a row's
     columns, its `K` rows' loads issued together, on the warpgroup (`_warpgroup`, a tile of `scan.THREADS`
-    columns times a power of two dividing the width); a masked launch where none does or the warpgroup takes
+    columns per vector element dividing the width). A masked launch where none does or the warpgroup takes
     none (`warpgroups`, `mosaic` the caller's admission)."""
     scaled, started = weights is not None, initial is not None
     given = (*((weights,) if scaled else ()), *((initial,) if started else ()))
@@ -663,18 +684,11 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
                          f"row a token: table {operands[1].shape}, weights "
                          f"{None if weights is None else weights.shape}, initial "
                          f"{None if initial is None else initial.shape}")
-    wide = jnp.promote_types(operands[0].dtype, jnp.float32)
-    for each in operands[2:]:
-        wide = jnp.promote_types(wide, each.dtype)
-    target = _target()
-    # Each route's loaded tile live beside the sum and its rounding, and the initial row's where given.
-    live = routes + 2 + started
-    most = min(_capacity(target, live), pl.next_power_of_2(width))
-    columns = _dividing(width, most) if width % scan.THREADS == 0 else None
-    out_type = outputs.output(operands[0].dtype, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
-
-    direct = warpgroups(target, mosaic) and columns is not None
-    tile = columns if direct and columns is not None else most
+    stored = operands[0].dtype if dtype is None else jnp.dtype(dtype)
+    wide = functools.reduce(jnp.promote_types, (stored, operands[0].dtype, jnp.float32,
+                                                *(each.dtype for each in operands[2:])))
+    direct, tile, live, grid = gather_plan(_target(), width, tokens, routes, started=started, mosaic=mosaic)
+    out_type = outputs.output(stored, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
 
     def entry(source, table_ref, *refs):
         *inputs, out = refs
@@ -693,7 +707,6 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
             total = total + term(k)
         span.store(out, t, total)
 
-    grid = (tokens, pl.cdiv(width, tile))
     if direct:
         (summed_rows,) = _warpgroup(entry, operands, (out_type,), name=name, grid=grid, width=tile,
                                     vectors=live, interpret=interpret)
@@ -710,7 +723,7 @@ def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, 
     token's cotangent), its rows read as `gather_sum` reads them. `rows` `[N, D]`, `table` `[T, K]` int32,
     each index in range (unchecked), `against` `[T, D]`; `[T, K]` of `dtype`. A program a row, its columns
     walked a tile at a time, each tile's `K` rows' loads issued together, on the warpgroup where a tile of
-    `scan.THREADS` columns times a power of two divides the width (`_warpgroup`), else a masked launch."""
+    `scan.THREADS` columns per vector element divides the width (`_warpgroup`), else a masked launch."""
     operands = tuple(varied_alike((rows, table, against)))
     _, width = operands[0].shape
     tokens, routes = operands[1].shape
@@ -718,16 +731,8 @@ def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, 
         raise ValueError(f"a gathered dot takes one route a row at least, a row of `against` a table's row: "
                          f"table {operands[1].shape}, against {operands[2].shape}, rows {operands[0].shape}")
     wide = functools.reduce(jnp.promote_types, (operands[0].dtype, operands[2].dtype, dtype, jnp.float32))
-    target = _target()
-    # Each route's loaded tile, the row against it and the product live at once.
-    live = routes + 2
-    most = min(_capacity(target, live), pl.next_power_of_2(width))
-    columns = _dividing(width, most) if width % scan.THREADS == 0 else None
+    direct, tile, live, (_, tiles) = gather_plan(_target(), width, tokens, routes, mosaic=mosaic)
     out_type = outputs.output(dtype, outputs.axis(operands[1], 0), outputs.axis(operands[1], 1))
-
-    direct = warpgroups(target, mosaic) and columns is not None
-    tile = columns if direct and columns is not None else most
-    tiles = pl.cdiv(width, tile)
 
     def entry(source, table_ref, against_ref, out):
         t = _program(direct, 0)
@@ -985,7 +990,6 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         return _grouped_reduce_rows(
             arrays, weight, statistics, terms, finish, name=name, dtypes=dtypes, interpret=interpret,
             size=size, width=width, height=height, live=live, asked=programs if reverse else None)
-    columns = min(pl.next_power_of_2(width), max(scan.THREADS, capacity // height))
     groups = pl.cdiv(size, height * period)
     one_row = height == 1 and threads == _warps()
     if reverse:
@@ -996,16 +1000,10 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     # A warpgroup's launch, where it walks the rows (one a step) at the warps a caller asks (another count a
     # masked launch's: a spill's relief).
     warpgroup = one_row and whole_programs(target, size, width, period, groups, mosaic=mosaic) is not None
-    if warpgroup and width % columns:
-        # A row whose width a power of two of the tile does not divide (Qwen's 2560, 5120) walks whole
-        # warpgroup tiles where some divide it, the widest within the registers (2560: 512 x 5), so it
-        # takes the warpgroup's path and its staging rather than masking off part of each tile.
-        columns = _dividing(width, columns) or columns
-    direct = warpgroup and width % columns == 0 and columns % scan.THREADS == 0
-    scratch, staged, paired, staged_partial = (), 0, False, False
+    columns, direct, scratch, staged, paired, staged_partial = _reduction_layout(
+        target, rowed, width, capacity // height, warpgroup=warpgroup,
+        partial=partial, pair=not (interpret or reverse or along))
     if direct:
-        scratch, staged, paired, staged_partial = _reduction_scratch(
-            target, rowed, width, columns, partial=partial, pair=not (interpret or reverse or along))
         groups = _wave(target, size, width, period, columns, live, scratch, paired=paired,
                        asked=asked, mosaic=mosaic)
     count = groups * period
@@ -1037,6 +1035,28 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         return _warpgroup(body, args, out_type, name=name, grid=(count,), width=columns, vectors=live,
                           interpret=interpret, scratch=scratch, cluster=2 if paired else 1, stated=stated)
     return _masked(body, args, out_type, grid=(count,), name=name, warps=threads, interpret=interpret)
+
+
+def _reduction_layout(target, rowed, width, capacity, *, warpgroup, partial, pair
+                      ) -> tuple[int, bool, tuple, int, bool, bool]:
+    """Choose a tile and the storage carrying its source rows through the reduction."""
+    columns = min(pl.next_power_of_2(width), max(scan.THREADS, capacity))
+    if warpgroup and (tile := _dividing(width, columns)) is not None:
+        scratch, staged, paired, buffered = _reduction_scratch(
+            target, rowed, width, tile, partial=partial, pair=pair)
+        return tile, True, scratch, staged, paired, buffered
+    return _power_tile(columns), False, (), 0, False, False
+
+
+def rereads_row(target, source: jax.ShapeDtypeStruct, *, weighted: bool) -> bool:
+    """Does a plain forward normalization have to load its input twice?
+    A single tile keeps it in registers, and staged tiles replay shared memory."""
+    count, width = source.shape
+    direct = whole_programs(target, count, width, 1, 1, mosaic=True) is not None
+    columns, _, _, staged, *_ = _reduction_layout(
+        target, ((source, 1),), width, _capacity(target, 2 + weighted),
+        warpgroup=direct, partial=False, pair=True)
+    return columns < width and not staged
 
 
 def _reduction_scratch(target, rowed, width, columns, *, partial: bool, pair: bool):
@@ -1183,7 +1203,7 @@ def whole_programs(target, size: int, width: int, period: int, most: int, *, mos
     """The programs a residue of `period` at which `reduce_rows` walks `size` rows of `width` on the
     warpgroup, a row a step at the default warps: `most`, at most the residue's rows (a decode's few, a
     program each); on a warpgroup launch of `target` (`warpgroups`), a tile of `scan.THREADS` columns times
-    a power of two dividing the width (`_dividing`), every residue's rows as many; None where it walks none.
+    a vector width dividing the row (`_dividing`), every residue's rows as many; None where it walks none.
     The one statement of that walk's eligibility, which a caller choosing its warps reads (a norm's
     reverse)."""
     if not (warpgroups(target, mosaic) and width % scan.THREADS == 0 and size % period == 0 and size):
@@ -1192,11 +1212,10 @@ def whole_programs(target, size: int, width: int, period: int, most: int, *, mos
 
 
 def _dividing(width: int, most: int) -> int | None:
-    """The widest warpgroup tile (`scan.THREADS` times a power of two) of at most `most` columns that divides
-    `width`, None where none does."""
-    # The least set bit is the largest power of two dividing the width.
-    tile = min(width & -width, 1 << (most.bit_length() - 1)) if most else 0
-    return tile if tile >= scan.THREADS else None
+    """Widest whole warpgroup tile within the register budget. The strided layout
+    requires an equal vector per thread, including non-power-of-two vectors."""
+    vectors = min(width, most) // scan.THREADS
+    return next((n * scan.THREADS for n in range(vectors, 0, -1) if width % (n * scan.THREADS) == 0), None)
 
 
 def pointwise_columns(width: int, most: int, *, mosaic: bool = True) -> int | None:
@@ -1572,10 +1591,10 @@ def _column_geometry(target, width: int, walk: ColumnWalk, *, size: int,
     back to masked Triton with its full `walk.sums` reservation."""
     if warpgroups(target, mosaic) and size > 0:
         capacity = _capacity(target, walk.vectors, walk.scalars_for(direct=True))
-        tile = _dividing(width, min(pl.next_power_of_2(width), capacity))
+        tile = _dividing(width, capacity)
         if tile is not None:
             return True, capacity, tile
-    capacity = _capacity(target, walk.vectors, walk.scalars_for(direct=False))
+    capacity = _power_tile(_capacity(target, walk.vectors, walk.scalars_for(direct=False)))
     return False, capacity, max(scan.THREADS, min(pl.next_power_of_2(width), capacity))
 
 
@@ -1617,7 +1636,7 @@ def _row_plan(width: int, walk: ColumnWalk, *, kept: int, mosaic: bool,
     row_scalars = walk.scalars_for(direct=False) + kept
     peak_vectors = _row_walk_vectors(walk)
     capacity = _capacity(target, peak_vectors, row_scalars)
-    columns = _dividing(width, min(pl.next_power_of_2(width), capacity))
+    columns = _dividing(width, capacity)
     if columns is None:
         return None
     rows_summed = sum(walk.accumulated)

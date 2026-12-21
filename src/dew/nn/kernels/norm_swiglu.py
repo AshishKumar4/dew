@@ -1731,14 +1731,14 @@ def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementat
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
-             inverse_rounded: bool = False, weight_first: bool = False, epilogue=None):
+             inverse_rounded: bool = False, weight_first: bool = False, epilogue=None, total=None):
     """The fused RMSNorm alone, `portable(x, scale)` its arithmetic in XLA, differentiated as
     `stream_rms_norm` is. With `inverse_rounded` the inverse RMS rounds to `dtype` before it
     multiplies, as `unweighted_rmsnorm` rounds it; `weight_first` and `epilogue` as `stream_rms_norm`'s."""
     norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(inverse_rounded=inverse_rounded,
                                                                      weight_first=weight_first,
                                                                      epilogue=epilogue)
-    return _normed(norm, portable, axes, x, None, scale)
+    return _normed(norm, portable, axes, x, None, scale, total=total)
 
 
 def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, portable, *, axes=None,
@@ -1756,30 +1756,39 @@ def gated_rms_norm(x, gate, scale, epsilon: float, dtype, activation: str, porta
     return _normed(norm, portable, axes, x, gate, scale)
 
 
-def _normed(norm: _Norm, portable, axes, x, gate, scale):
+def _normed(norm: _Norm, portable, axes, x, gate, scale, *, total=None):
     """`norm`'s launch over `x` (gated by `gate`, None for none) and the weight `scale`, bound by its
     meaning, `portable` over the same operands (`x, scale` or `x, gate, scale`), each map's shard its own
     rows (`_per_shard`): its forward the norm and each row's mean square, its reverse every operand's
     cotangent in one pass."""
-    operands = (x, scale) if gate is None else (x, gate, scale)
+    projected = total is not None
+    operands = (x, total, scale) if projected else (x, scale) if gate is None else (x, gate, scale)
 
     # The rules read whether the norm is gated from their own operands' count, closing over no array (a
     # closure's arrays key its bound spans, `derivatives.bind`).
-    def held(operands):
-        return (operands[0], None, operands[1]) if len(operands) == 2 else operands
-
     def forward(*operands):
-        x, gate, scale = held(operands)
-        (_, y), mean_square = _rms_with_mean_square(x, None, scale, gate, norm)
+        x, *side, scale = operands
+        if projected:
+            from dew.nn.precision import rms_of_total
+
+            mean, inverse = rms_of_total(side[0], x.shape[-1], norm.epsilon)
+            stored = None if scale is None else scale.astype(norm.stored)
+            return portable(x, stored, inverse=inverse), (mean + norm.epsilon).reshape(-1)
+        (_, y), mean_square = _rms_with_mean_square(x, None, scale, side[0] if side else None, norm)
         return y, mean_square
 
     def backward(mean_square, operands, dy):
-        x, gate, scale = held(operands)
+        x, *side, scale = operands
+        gate = side[0] if side and not projected else None
         dx, dgate, dscale, _, _ = _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
-        return (dx, dscale) if gate is None else (dx, dgate, dscale)
+        return (dx, dgate, dscale) if side else (dx, dscale)
 
-    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
-                           meaning=_Stored(portable, norm, len(operands) - 1, gated=gate is not None)),
+    def projected_meaning(rows, total, weight):
+        return portable(rows, None if weight is None else weight.astype(norm.stored))
+
+    meaning = projected_meaning if projected else _Stored(portable, norm, len(operands) - 1,
+                                                         gated=gate is not None)
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=meaning),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, operands, (False,) * (len(operands) - 1) + (True,),
                       _norm_whole(x, scale, None))

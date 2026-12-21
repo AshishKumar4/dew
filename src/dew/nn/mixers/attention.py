@@ -67,7 +67,7 @@ from dew.nn.inputs import (
     intersected_runs,
 )
 from dew.nn.inspection import QK
-from dew.nn.joined import members_apart, side_by_side
+from dew.nn.joined import members_apart, side_by_side, squared_dense
 from dew.nn.kernels import generation
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.selection import select
@@ -929,8 +929,14 @@ class CausalSelfAttention(nn.Module):
         """Whether causality alone keeps each real query off trailing padding, unless QK-Clip is sowing."""
         return metadata is not None and metadata.right_padded and causal and not self._sows
 
+    @property
+    def writes_squares(self) -> bool:
+        """Whether the mixer returns the output projection's rows unchanged."""
+        return (type(self).__call__ is CausalSelfAttention.__call__
+                and type(self)._output is CausalSelfAttention._output)
+
     @nn.compact
-    def __call__(self, x, call: MixerCall = PLAIN_CALL, train: bool = False):
+    def __call__(self, x, call: MixerCall = PLAIN_CALL, train: bool = False, *, _squares: bool = False):
         decode, kv_store, attention_metadata = call.decode, call.kv_store, call.metadata
         if self.qsa is not None and (unread := call.given(QSA_UNREAD)):
             # A QSA layer reads no pairwise mask or key runs (`QSA_UNREAD`), refused however it is built or
@@ -995,13 +1001,14 @@ class CausalSelfAttention(nn.Module):
         if attention_metadata is not None and attention_metadata.rotary_positions is not None:
             rotary_positions = attention_metadata.rotary_positions
         own_value = value
+        project = functools.partial(self._output, squares=True) if _squares else self._output
         query, key, prologues = self._placed_heads(query, key, value, positions, places, rotary_positions,
                                                    tokens, deferred, decode, kv_store)
         if decode and attention_metadata is not None and attention_metadata.admitted is not None:
             attention = self._mixed_attended(query, key, value, positions, attention_metadata, x=x,
                                              rotary_positions=rotary_positions,
                                              key_input=(call.site_inputs or {}).get('k'))
-            return self._output(attention, gate, B, S, own_value, progress)
+            return project(attention, gate, B, S, own_value, progress)
         sinks = self.sink_proj(x).astype(at_least_fp32(x.dtype)) if self.projected_sinks else self.sinks
         if reference is not None and sinks is not None:
             sinks = paired_heads(sinks, sinks, axis=-1)
@@ -1017,7 +1024,7 @@ class CausalSelfAttention(nn.Module):
                 force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
                 sinks=sinks,
                 softcap=self.ctx.attn_logit_softcap), Residual.CONTEXT)
-            return self._output(self._referenced(attention, reference), gate, B, S, own_value, progress)
+            return project(self._referenced(attention, reference), gate, B, S, own_value, progress)
         if refused := self._unhonoured(attention_metadata, "general"):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
         masking = self._masking(query, key, value, positions, counted, held, rotary_positions, append,
@@ -1042,8 +1049,8 @@ class CausalSelfAttention(nn.Module):
                           and reference is None and not apart) else None)
         attention = self._attended(masking, positions, append, sinks, train, bias=bias,
                                    prologues=prologues, gate=taken)
-        return self._output(self._referenced(attention, reference), None if taken is not None else gate, B, S,
-                            own_value, progress)
+        return project(self._referenced(attention, reference), None if taken is not None else gate, B, S,
+                       own_value, progress)
 
     def _placed_heads(self, query, key, value, positions, places, rotary_positions, tokens, deferred: bool,
                       decode: bool, kv_store) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook] | None]:
@@ -2088,7 +2095,7 @@ class CausalSelfAttention(nn.Module):
         return tuple(name for name in sorted(self.reads - self.honours[route])
                      if getattr(metadata, name) is not None)
 
-    def _output(self, attention, gate, batch: int, length: int, own_value, progress):
+    def _output(self, attention, gate, batch: int, length: int, own_value, progress, squares=False):
         """Apply optional DEX, XSA, output gating, nGPT norm, and output projection."""
         if self.ctx.dex is not None:
             # Lambda annealed over the run's updates, one row's apiece (`dew.nn.progress`), its learned value
@@ -2112,6 +2119,8 @@ class CausalSelfAttention(nn.Module):
         joined = attention.reshape(batch, length, self.ctx.num_heads * self.value_dim)
         if self.ctx.ngpt is not None:
             joined = l2norm(joined)
+        if squares and (out := squared_dense(self.o_proj, joined, Residual.O_PROJ)) is not None:
+            return out
         return checkpoint_name(self.o_proj(joined), Residual.O_PROJ)
 
 

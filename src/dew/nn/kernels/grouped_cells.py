@@ -159,12 +159,9 @@ class Timed(NamedTuple):
     """The groups a grouped receipt's call held (its experts), which a call's own count is held to; None
     where it states none (a dense product's, one group)."""
 
-    def holds_operands(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None,
-                       groups: int | None = None) -> bool:
-        """Whether `matrix`, `rows`, operand `dtype`, output `stored`, and `groups` match this receipt
-        before inspecting any hook form (shared by `holds` and deferred narrow-TGMM matching, row 18040)."""
-        return (matrix in self.matrices and self.fewest <= rows <= self.most and dtype == self.dtype
-                and self.stored in (None, stored) and self.groups in (None, groups))
+    def arithmetic(self, dtype: str, stored: str | None, groups: int | None) -> bool:
+        """The operand, storage and grouping regime measured by this receipt."""
+        return dtype == self.dtype and self.stored in (None, stored) and self.groups in (None, groups)
 
     def holds(self, matrix: tuple, rows: int, dtype: str = 'bfloat16', stored: str | None = None,
               epilogue: tuple | None = None, prologue: tuple | None = None,
@@ -173,7 +170,8 @@ class Timed(NamedTuple):
         formed by a prologue stating `prologue`, stored in `stored` through an epilogue stating `epilogue`
         (`hooks.consumer_form`, `hooks.prologue_form`, where these receipts timed one), is one these receipts
         timed."""
-        return (self.holds_operands(matrix, rows, dtype, stored, groups)
+        return (matrix in self.matrices and self.fewest <= rows <= self.most
+                and self.arithmetic(dtype, stored, groups)
                 and (self.epilogue is None or self.epilogue.form == epilogue)
                 and (self.prologues is None or any(each.form == prologue for each in self.prologues)))
 
@@ -810,13 +808,9 @@ NARROW_TGMM_CELLS: tuple[tuple[str, Timed], ...] = (
     ('sm103', Timed(frozenset(((8192, 4),)), 32768, 32768, stored='float32')),
     ('sm103', Timed(frozenset(((8192, 4),)), 32768, 32768, stored='float32', epilogue=CAST_BF16_TO_F32)),
 )
-"""Measured padded narrow dense kernel-gradient cells where B300 (`sm103`) CUPTI receipts showed unpadded
-XLA/cuBLAS faster than the padded Mosaic launch (`grouped_matmul._preferred_grouped`, rows 17916, 18014):
-indexed in `MEASURED` and qualified by exact output dtype (`stored`) and consumer form (`CONVERTED`,
-`CAST_BF16_TO_F32`)."""
-
-NARROW_TGMM_RECEIPTS: frozenset[Timed] = frozenset(timed for _, timed in NARROW_TGMM_CELLS)
-"""The `Timed` receipts of `NARROW_TGMM_CELLS` that attach full-region pricing in `_preferred_grouped`."""
+"""B300 dense gradient cells where the unpadded dot beat the padded launch. They qualify
+`grouped_matmul._preferred_grouped`'s comparison in their arithmetic and epilogue regimes.
+Only the original cells count as measured. Each live shape has its own price."""
 
 MEASURED = _measured()
 """The products each generation's receipts timed (`timings`, `NARROW_TGMM_CELLS`), by what the product makes,

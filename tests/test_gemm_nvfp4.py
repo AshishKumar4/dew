@@ -27,7 +27,7 @@ from dew.nn.kernels import formats, gemm, generation, grouped_quantized, mx_quan
 from dew.nn.kernels.templates import axes, bundles, refusals
 from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, pricing, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
-from dew.nn.numerics import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role
+from dew.nn.numerics import DTYPE_PRESETS, FP8, NVFP4, LowPrecision, Numerics, projection_role
 from dew.nn.precision import twice_scaled
 from dew.quantization import QUANTIZATION, packed_values
 
@@ -224,6 +224,30 @@ def test_an_nvfp4_block_products_tensor_scales_are_its_launchs_epilogue():
             return jax.vjp(project, w)[1](dy)[0]
 
     np.testing.assert_array_equal(np.asarray(gradient("mosaic")), np.asarray(gradient("xla")))
+
+    # Distinct tensor scales meet inside a tile. Both sides of the boundary
+    # must round exactly as two independent projections do.
+    x = lhs.decoded(jnp.bfloat16)
+    left, right = jnp.split(matrices.decoded(jnp.bfloat16), (96,), axis=-1)
+    right = right * jnp.bfloat16(8)
+
+    def project(x, w, spans=None):
+        return projections.nvfp4_projection(x, w, blocks, out_dtype=x.dtype, spans=spans,
+                                            interpret_on_cpu=True)
+
+    def apart(x, w):
+        return jnp.concatenate([project(x, part) for part in jnp.split(w, (96,), axis=-1)], axis=-1)
+
+    # The two cotangents have different tensor scales, in the opposite order
+    # to their weight scales. They share one contraction over the tokens.
+    dy = x.at[:, :96].multiply(jnp.bfloat16(32))
+    inputs = (x, jnp.concatenate([left, right], axis=-1), dy)
+    with generation.assumed("sm100"), generation.chosen(nvfp4_block="xla"):
+        reference = jax.jit(with_gradients(apart))(*inputs)
+    with generation.assumed("sm100"), generation.chosen(nvfp4_block="mosaic"):
+        joined = jax.jit(with_gradients(functools.partial(project, spans=(96, 160))))(*inputs)
+    for got, wanted in zip(joined, reference, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(wanted))
 
 
 @INTERPRETS
@@ -708,6 +732,50 @@ def test_the_mainloops_nvfp4_decode_lowers_for_cuda(family, decoded):
                               gather=table if gathered else None, packed_rows=packed_rows)
 
     lowered_for(decoding, (rows, words, scales, table), "sm90" if family == "wgmma" else "sm80")
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize(("preset", "rows", "widths"), [(NVFP4, 385, (96, 160)), (FP8, 4096, (256, 256))],
+                         ids=["independent tensor scales", "blockwise scales"])
+def test_grouped_projection_training_moves_only_live_rows_and_scales_its_columns_in_the_launch(
+        preset, rows, widths):
+    from dew.nn.kernels.lowered import kernel_launches
+    from dew.telemetry import hlo
+
+    def step(x, weights, sizes, dy):
+        def joined(x, weights):
+            return projections.recipe_joined(x, weights, sizes, out_dtype=x.dtype)
+
+        values, pull = jax.vjp(joined, x, weights)
+        return values, pull(dy)
+
+    groups, depth = 4, 512
+    sizes = jax.ShapeDtypeStruct((groups,), jnp.int32)
+    x = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16)
+    weights = tuple(x.update(shape=(groups, depth, width)) for width in widths)
+    dy = tuple(x.update(shape=(rows, width)) for width in widths)
+    with generation.run_precision(preset), projection_role("experts"):
+        lowered = lowered_for(step, (x, weights, sizes, dy), "sm103")
+        compiled = lowered.compile()
+        module, = hlo.compiled_modules(compiled)
+    # A lossless layout and its inverse need no scatter of activations or
+    # their cotangents, including the unassigned tail of the routed rows.
+    assert not [op.name for op in hlo.instructions(module) if op.opcode in ("scatter", "copy")
+                and len(op.proto.shape.dimensions) == 2 and op.proto.shape.dimensions[-1] == depth]
+    calls = kernel_launches(lowered)
+    products = [out for call, _ in calls if call.name.startswith("dew_gmm")
+                for out in call.signature[1]
+                if len(out[0]) == 2 and out[0][1] == sum(widths) and out[0][0] >= rows]
+    assert products and {dtype for _, dtype in products} == {"bf16"}, products
+    gradients = [(out, count) for call, count in calls if call.name.startswith("dew_tgmm")
+                 for out in call.signature[1]]
+    assert gradients == [(((groups, depth, sum(widths)), "bf16"), 1)]
+    if preset is FP8:
+        # One staged BF16 copy and one E4M3 encoding per operand and its
+        # cotangent suffice. Widening the routed rows before reducing their
+        # block maxima holds both full matrices in FP32 at the peak.
+        elements = x.size + sum(v.size for v in (*weights, *dy))
+        assert compiled.memory_analysis().temp_size_in_bytes <= 2 * elements * (x.dtype.itemsize + 1)
 
 
 def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
