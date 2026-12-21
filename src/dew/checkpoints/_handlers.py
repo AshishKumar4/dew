@@ -36,6 +36,17 @@ def _types(plane_codec: PlaneCodec | None = None,
         for kind in ocp.type_handlers.supported_types()))
 
 
+def _local_types(codec: CompressionSpec | PlaneCodec) -> ocp.type_handlers.TypeHandlerRegistry:
+    """Type handler registry for process-local checkpoint managers."""
+    pcodec = codec if isinstance(codec, PlaneCodec) else None
+    budget = DEFAULT_CONCURRENT_GB * 10**9
+    return ocp.type_handlers.create_type_handler_registry(
+        (jax.Array, SubmeshArrays(primary_host=None, replica_id=None,
+                                  use_replica_parallel=False, plane_codec=pcodec,
+                                  concurrent_bytes=budget)),
+        (np.ndarray, PlaneNumpyArrays(concurrent_bytes=budget)))
+
+
 CODEC: CompressionSpec | PlaneCodec = PlaneCodec()
 """Default lossless codec for Dew checkpoints (`Checkpoints.codec`, row 17534): ZipNN-style `rotl1`
 exponent-plane Zstd-1 with adaptive mantissa bypass for `>= 64 KiB` `bf16`/`fp16`/`fp32` arrays, falling

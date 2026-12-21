@@ -244,7 +244,7 @@ def _set_plane_compressor(spec: dict, compressed: bool, level: int) -> None:
 
 
 def _limiter_cap(limiter, fallback_bytes: int | None) -> int:
-    """Maximum in-flight byte ceiling of Orbax's `LimitInFlightBytes` (or `fallback_bytes`, 0 if unbounded)."""
+    """In-flight byte ceiling of Orbax's `LimitInFlightBytes` (or `fallback_bytes`, 0 if unbounded)."""
     for attr in ("max_bytes", "_max_bytes"):
         limit = getattr(limiter, attr, None)
         if isinstance(limit, int) and limit > 0:
@@ -293,7 +293,7 @@ def _slice_chunks(
         split_axis = max(range(len(shape)), key=lambda ax: shape[ax])
     unit_bytes = max(1, total_bytes // max(1, shape[split_axis]))
     step = max(1, max_raw_bytes // unit_bytes)
-    start0, stop0 = bounds[split_axis]
+    start0, _ = bounds[split_axis]
     out: list[tuple[tuple[slice, ...], tuple[slice, ...], int]] = []
     for offset in range(0, shape[split_axis], step):
         width = min(step, shape[split_axis] - offset)
@@ -372,7 +372,7 @@ async def write_plane_arrays(
             # Reserve 3x chunk bytes: raw host chunk + `rotl1` rotation scratch + output byte planes.
             async with _reserved_bytes(limiter, 3 * chunk_bytes, concurrent_bytes):
                 raw_chunk = await asyncio.to_thread(
-                    lambda arr=shard_arr, sl=l_idx: np.asarray(jax.device_get(arr[sl])))
+                    lambda shard=shard_arr, sl=l_idx: np.asarray(jax.device_get(shard[sl])))
                 planes = dict(await asyncio.to_thread(split_planes, raw_chunk))
                 del raw_chunk
                 await asyncio.gather(*(stores[pname][g_idx].write(planes[pname]) for pname in pnames))

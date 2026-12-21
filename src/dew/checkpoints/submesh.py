@@ -359,58 +359,10 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
 
         recording = primary in (None, jax.process_index())
         futures: list = []
-        # Stage plane-encoded arrays on this `serialize` loop BEFORE `super().serialize` spawns its own
-        # `CommitFuture` threads so all `ParamInfo.byte_limiter` reservations stay on one event loop and
-        # all device-to-host copies complete before `async_save` returns (so the next donated step never
-        # races live buffers).
         if planed:
-            codec = self._plane_codec
-            assert codec is not None
-            me = jax.process_index()
-            rep_id = None if local else self._replica
-            meta_writers = {index: (local or (_owner(values[index].sharding) == me
-                                              if index in held_apart_indices else primary == me))
-                            for index in planed}
-            # Exchange per-leaf compression decisions keyed by string param name (JSON-safe across ranks),
-            # sampling only a bounded prefix on device without eagerly hosting every full tensor.
-            local_maps = {infos[index].name: decide_compress_device(values[index], codec, replica_id=rep_id)
-                          for index in planed if meta_writers[index]}
-            if not local and pool_size() > 1:
-                agreed_maps = {name: cmap for rank_map in from_every_process(local_maps)
-                               for name, cmap in rank_map.items()}
-            else:
-                agreed_maps = local_maps
-            plane_entries = [
-                PlaneWriteEntry(
-                    shards=_unique_shards(values[index], replica_id=rep_id),
-                    shape=tuple(values[index].shape),
-                    shard_shape=tuple(values[index].sharding.shard_shape(values[index].shape)),
-                    dtype=np.dtype(values[index].dtype),
-                    param=infos[index],
-                    arg=args[index],
-                    compress_map=agreed_maps[infos[index].name],
-                    write_meta=meta_writers[index],
-                )
-                for index in planed
-            ]
-            plane_commit = await write_plane_arrays(
-                plane_entries, codec, concurrent_bytes=self._concurrent_bytes)
-            if plane_commit is not None:
-                futures.append(future.CommitFutureAwaitingContractedSignals(
-                    plane_commit, name="serialize_plane_arrays"))
-            if recording:
-                manifest_entries = [
-                    (entry.param, {
-                        "format": "zipnn_v1",
-                        "dtype": entry.dtype.name,
-                        "shape": list(entry.shape),
-                        "chunks": list(entry.shard_shape),
-                        "planes": list(plane_names_for(entry.dtype)),
-                        "compressed": {k: bool(v) for k, v in entry.compress_map.items()},
-                    }) for entry in plane_entries
-                ]
-                futures.append(future.CommitFutureAwaitingContractedSignals(
-                    write_planes_manifest(manifest_entries), name="serialize_planes_manifest"))
+            futures.extend(await self._serialize_planes(
+                values, infos, args, planed, held_apart_indices,
+                primary=primary, local=local, recording=recording))
         if whole:
             futures.extend(await super().serialize(*picked(whole)))
         for owner, members in shared.items():
@@ -439,6 +391,60 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
                 _stored([hosted(physical[index]) for index in alone], [infos[index] for index in alone],
                         [args[index] for index in alone]),
                 name="serialize_submesh_arrays"))
+        return futures
+
+    async def _serialize_planes(
+        self, values, infos, args, planed: list[int], held_apart_indices: set[int], *,
+        primary: int | None, local: bool, recording: bool,
+    ) -> list:
+        """Stage plane-encoded arrays on this `serialize` loop before `super().serialize` so all
+        `ParamInfo.byte_limiter` reservations stay on one loop and all D2H copies finish before return."""
+        codec = self._plane_codec
+        assert codec is not None
+        me = jax.process_index()
+        rep_id = None if local else self._replica
+        meta_writers = {index: (local or (_owner(values[index].sharding) == me
+                                          if index in held_apart_indices else primary == me))
+                        for index in planed}
+        local_maps = {infos[index].name: decide_compress_device(values[index], codec, replica_id=rep_id)
+                      for index in planed if meta_writers[index]}
+        if not local and pool_size() > 1:
+            agreed_maps = {name: cmap for rank_map in from_every_process(local_maps)
+                           for name, cmap in rank_map.items()}
+        else:
+            agreed_maps = local_maps
+        plane_entries = [
+            PlaneWriteEntry(
+                shards=_unique_shards(values[index], replica_id=rep_id),
+                shape=tuple(values[index].shape),
+                shard_shape=tuple(values[index].sharding.shard_shape(values[index].shape)),
+                dtype=np.dtype(values[index].dtype),
+                param=infos[index],
+                arg=args[index],
+                compress_map=agreed_maps[infos[index].name],
+                write_meta=meta_writers[index],
+            )
+            for index in planed
+        ]
+        futures: list = []
+        plane_commit = await write_plane_arrays(
+            plane_entries, codec, concurrent_bytes=self._concurrent_bytes)
+        if plane_commit is not None:
+            futures.append(future.CommitFutureAwaitingContractedSignals(
+                plane_commit, name="serialize_plane_arrays"))
+        if recording:
+            manifest_entries = [
+                (entry.param, {
+                    "format": "zipnn_v1",
+                    "dtype": entry.dtype.name,
+                    "shape": list(entry.shape),
+                    "chunks": list(entry.shard_shape),
+                    "planes": list(plane_names_for(entry.dtype)),
+                    "compressed": {k: bool(v) for k, v in entry.compress_map.items()},
+                }) for entry in plane_entries
+            ]
+            futures.append(future.CommitFutureAwaitingContractedSignals(
+                write_planes_manifest(manifest_entries), name="serialize_planes_manifest"))
         return futures
 
     async def metadata(self, infos):

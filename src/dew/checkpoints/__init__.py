@@ -70,7 +70,7 @@ import math
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from types import TracebackType
-from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -93,6 +93,7 @@ from dew.checkpoints._handlers import (
     CompressionSpec,
     PlaneCodec as PlaneCodec,
     _handler,
+    _local_types,
 )
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
@@ -189,7 +190,7 @@ from dew.checkpoints.averaging import (
     averaged as averaged,
     averaged_pinned as averaged_pinned,
 )
-from dew.checkpoints.submesh import PlaneNumpyArrays, SubmeshArrays, save_args
+from dew.checkpoints.submesh import save_args
 from dew.mesh import LogicalAxes
 from dew.nn import sharding
 from dew.nn.finite import refuse_non_finite
@@ -1280,15 +1281,7 @@ class Checkpoints:
             me = jax.process_index()
             multiprocessing = MultiprocessingOptions(primary_host=me, active_processes={me},
                                                      barrier_sync_key_prefix=f'local{me}')
-            from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import DEFAULT_CONCURRENT_GB
-
-            pcodec = self.codec if isinstance(self.codec, PlaneCodec) else None
-            budget = DEFAULT_CONCURRENT_GB * 10**9
-            registry = ocp.type_handlers.create_type_handler_registry(
-                (jax.Array, SubmeshArrays(primary_host=None, replica_id=None,
-                                          use_replica_parallel=False, plane_codec=pcodec,
-                                          concurrent_bytes=budget)),
-                (np.ndarray, PlaneNumpyArrays(concurrent_bytes=budget)))
+            registry = _local_types(self.codec)
             # orbax creates no directory for a manager over a subset of the pool.
             epath.Path(self.local_path).mkdir(parents=True, exist_ok=True)
             options = ocp.CheckpointManagerOptions(

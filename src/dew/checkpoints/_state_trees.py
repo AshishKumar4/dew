@@ -578,16 +578,16 @@ def _decode_profile_averages_device(
         loaded = _by_path(avgs[slot])
         next_prev = dict(stored_prev)
         slot_out: dict = {}
-        for keys, val in loaded.items():
+        for keys, loaded_leaf in loaded.items():
             if keys in slot_decode and keys in slot_stored:
-                stored_val = _decode_delta(val, stored_prev[keys], np.dtype(slot_stored[keys].dtype),
+                stored_val = _decode_delta(loaded_leaf, stored_prev[keys], np.dtype(slot_stored[keys].dtype),
                                            encoding)
                 next_prev[keys] = stored_val
                 if keys in slot_targets:
                     slot_out[keys] = _cast_and_place(stored_val, slot_targets[keys])
             else:
-                slot_out[keys] = val
-                next_prev[keys] = val
+                slot_out[keys] = loaded_leaf
+                next_prev[keys] = loaded_leaf
         decoded_by_slot[slot] = slot_out
         stored_prev = next_prev
     rebuilt = tuple(
