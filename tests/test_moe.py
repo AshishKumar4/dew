@@ -260,13 +260,14 @@ def test_an_expert_layers_dispatch_traced_again_is_the_program_its_first_trace_m
     assert first and len(calls) == first, (first, len(calls))
 
 
-@pytest.mark.parametrize(("activation", "width", "hidden", "k_minor"), [
+@pytest.mark.parametrize(("activation", "width", "hidden", "contiguous"), [
     ("swiglu", 95, 73, False), ("geglu", 95, 73, False), ("relu2", 95, 73, False),
     ("swiglu", 31, 59, True), ("geglu", 31, 59, True), ("swiglu", 129, 131, True)])
 def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_combine(
-        activation, width, hidden, k_minor):
+        activation, width, hidden, contiguous):
     from reference_error import FEWEST_SEEDS, assert_as_exact
 
+    from dew import _cache
     from dew.nn import activations, moe
     from dew.nn.kernels import combined, generation
 
@@ -292,7 +293,9 @@ def test_decode_reads_only_the_routed_expert_matrices_and_rounds_before_the_comb
         params = {name: {'kernel': bank}
                   for name, bank in zip(names, banks, strict=True)}
         variables = moe.at_iteration({moe.BANKED_EXPERTS: params}, jnp.int32(1))
-        with moe.inference_exchanges(k_minor=k_minor):
+        # A server's banks laid with each expert's depth contiguous, read where they lie.
+        laid = frozenset(('params', name, 'kernel') for name in names) if contiguous else frozenset()
+        with moe.inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=laid):
             return layer.apply(variables, x, weights, ids, initial=prior)
 
     def reference(x, banks, weights, prior):

@@ -184,6 +184,27 @@ def test_a_float32_products_projections_run_apart_where_16_bit_ones_join():
         assert not joined(jnp.float32)
 
 
+def test_a_packed_delta_nets_gates_run_apart_where_a_run_names_them_apart():
+    """A server packs a gated delta net's input maps into one `in_proj_all` (`projection_groups`); under
+    `delta_gates='apart'` each gate is still its own product, beside one product of the queries, keys,
+    values and z: one product more than the packed layer's own and one fewer than the maps apart, its
+    outputs the unpacked layer's."""
+    layer = GatedDeltaNet(emb_features=128, num_k_heads=4, num_v_heads=16, head_k_dim=32, head_v_dim=32)
+    x = jax.random.normal(jax.random.key(1), (2, 8, 128), jnp.float32)
+    params = nn.unbox(layer.init(jax.random.key(0), x))
+    members = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+    held = params["params"]
+    packed = {"params": {**{name: leaf for name, leaf in held.items() if name not in members},
+                         "in_proj_all": {"kernel": jnp.concatenate([held[name]["kernel"] for name in members],
+                                                                   axis=-1)}}}
+    project = functools.partial(layer.apply, method=GatedDeltaNet._project)
+    assert dots(project, packed, x) == 1
+    with generation.chosen(delta_gates="apart"):
+        assert (dots(project, params, x), dots(project, packed, x)) == (4, 3)
+        for apart, gated in zip(project(params, x), project(packed, x), strict=True):
+            np.testing.assert_allclose(gated, apart, rtol=1e-6, atol=1e-6)
+
+
 @pytest.mark.parametrize("recipe", [
     "blockwise_fp8", "mxfp8",
     # NVFP4's emulated quantization of every arm's products and gradients took its cell past one group's

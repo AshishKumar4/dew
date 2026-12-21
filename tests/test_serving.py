@@ -300,8 +300,8 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
             server.transforms, server.stopping, server.grammar, server.progress, server.sampling.head,
             weights=weights)
         decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options(), weights=weights)
-        compiled, settled = serving_kernel.settled_executable(decode_program.executable, arguments,
-                                                            k_minor=weights is not None)
+        compiled, settled = serving_kernel.settled_executable(
+            decode_program.executable, arguments, contiguous=serving_kernel.contiguous_paths(weights))
         if slots == 1:
             inputs = unboxed(compiled.input_formats[0][0])
             kernels = [fmt for path, fmt in jax.tree_util.tree_leaves_with_path(inputs)
@@ -316,6 +316,68 @@ def test_a_servers_step_reads_weights_in_its_resident_layout(target, slots):
     assert settled is True
     assert settled_count(compiled) > 0
     assert settled_count(unstated) == 0
+
+
+def test_a_one_row_servers_prompt_rows_read_its_depth_contiguous_weights_where_they_lie():
+    """A one-row server lays its dense kernels and expert banks depth-contiguous (`parameter_formats`), and
+    its mixed step multiplies a prompt's rows by the same weights. Each product reads its matrix as it lies:
+    the decode row reduces along the contiguous depth (XLA), a prompt's rows take the launches a row-major
+    weight's would, and no kernel or bank is transposed for either (sm103, compile-only)."""
+    import re
+
+    from jax.experimental.layout import Format, Layout
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew import _cache
+    from dew.nn import moe
+    from dew.nn.dense import Dense
+    from dew.nn.kernels import generation
+
+    mesh = Mesh(np.array(generation.compile_only_gpus("sm103")), ("data",))
+    on_gpu = NamedSharding(mesh, PartitionSpec())
+    width, hidden, experts, slots = 1024, 256, 16, 4
+    names = ("gate_proj", "up_proj", "down_proj")
+    dense = Dense(width, use_bias=False, dtype=jnp.bfloat16)
+    mixture = moe.ExpertMLP(experts, hidden, width, dtype=jnp.bfloat16)
+
+    def spec(shape, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=on_gpu)
+
+    kernel = spec((width, width))
+    banks = (spec((experts, width, hidden)), spec((experts, width, hidden)), spec((experts, hidden, width)))
+    weights = {f"bf16[{','.join(map(str, leaf.shape))}]" for leaf in (kernel, *banks)}
+
+    def step(x, kernel, banks, routing, ids):
+        y = dense.apply({"params": {"kernel": kernel}}, x)
+        held = {name: {"kernel": bank} for name, bank in zip(names, banks, strict=True)}
+        return mixture.apply({"params": held}, y, routing, ids)
+
+    def compiled(rows: int, laid: bool):
+        placed = ((Format(Layout((1, 0)), on_gpu), tuple(Format(Layout((0, 2, 1)), on_gpu) for _ in banks))
+                  if laid else (on_gpu, (on_gpu,) * len(banks)))
+        contiguous = frozenset({("params", "kernel"), *(("params", name, "kernel") for name in names)})
+        arguments = (spec((rows, width)), kernel, banks, spec((rows, slots), jnp.float32),
+                     spec((rows, slots), jnp.int32))
+        with (compiling_for("sm103", mesh), moe.inference_exchanges(),
+              _cache.DEPTH_CONTIGUOUS(new_value=contiguous if laid else frozenset()),
+              generation.routes() as routes):
+            lowered = jax.jit(step, in_shardings=(on_gpu, *placed, on_gpu, on_gpu)).lower(*arguments)
+            executable = lowered.compile()
+        text = executable.as_text()
+        # A weight-sized array the step writes is a copy of a weight in another layout.
+        written = [line for line in text[text.find("ENTRY"):].splitlines()
+                   if re.search(r"= (bf16\[[\d,]+\])\{[\d,]+\} (fusion|copy|transpose)\(", line)
+                   and re.search(r"= (bf16\[[\d,]+\])", line)[1] in weights]
+        chosen = sorted((route.choice.value, route.kernel) for route in routes
+                        if route.choice is generation.Choice.GROUPED_MATMUL)
+        return written, chosen
+
+    decoded, decoded_routes = compiled(1, laid=True)
+    assert not decoded and ("grouped_matmul", "xla") in decoded_routes
+    prompt, prompt_routes = compiled(256, laid=True)
+    assert not prompt, prompt
+    assert prompt_routes == compiled(256, laid=False)[1]
 
 
 def hybrid_model(vocab_size: int = VOCAB, width: int = 16, delta_net: dict = DELTA_NET) -> CausalTransformer:

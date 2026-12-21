@@ -43,7 +43,7 @@ from jax.sharding import PartitionSpec as P
 from dew.algebra.scan import RESET_DECAY
 from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_bounds, valid_order
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, inferred_like, mesh_axes
-from dew.nn.dense import Dense, watched_or_owned
+from dew.nn.dense import Dense, column_product, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
 from dew.nn.kv_cache import (
     AdmittedRows,
@@ -1563,6 +1563,23 @@ class GatedDeltaNet(nn.Module):
             active=None if valid is None else valid[:, 0]))
         return out[:, None], final
 
+    def _gates_apart(self, x, group: ProjectionGroup) -> tuple[jax.Array, ...]:
+        """The packed input maps' outputs where `delta_gates='apart'` names each gate's own product: the
+        gates' columns of `in_proj_all` each multiplied alone and the queries, keys, values and z in one
+        product (`dense.column_product`), as the unpacked layer runs them. A wrapper owning the packed
+        product (an adapter, a quantization) leaves no column product to take, which is refused."""
+        qkv, z, *gates = group.widths
+        spans = ((0, qkv + z), *((start, start + width) for start, width in
+                                 zip(np.cumsum((qkv + z, *gates[:-1])).tolist(), gates, strict=True)))
+        products = [column_product(self.in_proj_all, x, (span,)) for span in spans]
+        if any(product is None for product in products):
+            raise ValueError(f"{'/'.join(self.path)}: delta_gates='apart' names each gate's own product, and "
+                             "a wrapper multiplies this layer's packed in_proj_all whole; serve its maps "
+                             "unpacked or name no delta_gates kernel")
+        rest, *gated = products
+        mixed, z = jnp.split(checkpoint_name(constrain(rest, RESIDUAL), Residual.DELTA_PROJ), [qkv], axis=-1)
+        return mixed, z, *(checkpoint_name(constrain(gate, HEADS[:3]), Residual.DELTA_PROJ) for gate in gated)
+
     def _project(self, x):
         """(mixed, z, b, a) of `x`: the conv's input `[B, S, conv_features]`, the
         queries, keys and values flat over heads in that order, z
@@ -1584,7 +1601,11 @@ class GatedDeltaNet(nn.Module):
             return checkpoint_name(constrain(dense(x), axes), Residual.DELTA_PROJ)
 
         if self.has_variable('params', 'in_proj_all'):
-            parts = self._input_group().split(projected(self.in_proj_all))
+            group = self._input_group()
+            if self.fused_in_proj or generation.kernel_named(Choice.DELTA_GATES) != 'apart':
+                parts = group.split(projected(self.in_proj_all))
+            else:
+                parts = self._gates_apart(x, group)
             if not self.fused_in_proj:
                 mixed, z, b, a = parts
                 return mixed, z, constrain(b, HEADS[:3]), constrain(a, HEADS[:3])

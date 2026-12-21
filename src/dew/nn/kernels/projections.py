@@ -1512,7 +1512,7 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
                     hook = _column_hook(side, out_dtype, rounded_once=False)
                     hook = _supported_bias(lhs, rhs, hook, out_dtype, precision)
                     if hook is not None:
-                        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
+                        return _launched_biased(lhs, rhs, hook, out_dtype, precision, path)
                 out = product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
                               tensor_scale=tensor_scale)
                 return out if side is None else biased(out, side)
@@ -1538,7 +1538,9 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             rows_shape = jax.ShapeDtypeStruct((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs.dtype)
             matrix_shape = jax.ShapeDtypeStruct(rhs.shape, rhs.dtype)
             if launches(rows_shape, matrix_shape, out_dtype, precision, whole=launched_whole(lhs, rhs)):
-                out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, out_dtype=out_dtype, precision=precision)
+                matrix, transposed = presented(rhs, path)
+                out = gemm(lhs.reshape(-1, lhs.shape[-1]), matrix, transpose_rhs=transposed,
+                           out_dtype=out_dtype, precision=precision)
                 return added(out.reshape(*lhs.shape[:-1], rhs.shape[1]))
         elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes()
               and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
@@ -1573,13 +1575,13 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
     if path is not None:
         (rhs,) = held_whole(lhs, (rhs,), (path,))
     if widened is None:
-        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
+        return _launched_biased(lhs, rhs, hook, out_dtype, precision, path)
 
     def launched(lhs, rhs, bias):
         hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=True)
         if hook is None:
             raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
-        return _launched_biased(lhs, rhs, hook, out_dtype, precision)
+        return _launched_biased(lhs, rhs, hook, out_dtype, precision, path)
 
     return _fused_bias(launched, widened, out_dtype, lhs, rhs, bias)
 
@@ -1640,9 +1642,12 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     return value if name is None else jax.tree.map(lambda leaf: checkpoint_name(leaf, name), value)
 
 
-def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision) -> jax.Array:
-    """`lhs @ rhs` with the accepted bias epilogue, its rows `lhs`'s leading axes."""
-    out = gemm(lhs.reshape(-1, lhs.shape[-1]), rhs, epilogue=hook, out_dtype=out_dtype, precision=precision)
+def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision, path=None) -> jax.Array:
+    """`lhs @ rhs` with the accepted bias epilogue, its rows `lhs`'s leading axes, the matrix read as the
+    weight at `path` lies (`presented`)."""
+    matrix, transposed = presented(rhs, path)
+    out = gemm(lhs.reshape(-1, lhs.shape[-1]), matrix, transpose_rhs=transposed, epilogue=hook,
+               out_dtype=out_dtype, precision=precision)
     return out.reshape(*lhs.shape[:-1], rhs.shape[1])
 
 
@@ -1823,6 +1828,23 @@ def _placed_beside(spec: jax.sharding.PartitionSpec, auto: jax.sharding.Partitio
         return None if not axes else axes[0] if len(axes) == 1 else tuple(axes)
 
     return spec.update(partitions=tuple(entry(dimension) for dimension in range(ndim)))
+
+
+def depth_contiguous(path) -> bool:
+    """Whether the weight at `path` (`kernel_path`'s, a module's own) lies with its depth contiguous in the
+    program traced (`dew._cache.DEPTH_CONTIGUOUS`, a server's `parameter_formats`), read at its stored path
+    (`stored_path`: a scanned run's layer at its bank)."""
+    held = _cache.DEPTH_CONTIGUOUS.value
+    return bool(held) and path is not None and tuple(entry.key for entry in stored_path(path)) in held
+
+
+def presented(matrix, path) -> tuple[jax.Array, bool]:
+    """`matrix` as a launch reads it where it lies, and whether that view is its transpose (`gemm`'s
+    `transpose_rhs`): `[..., width, depth]` where the weight at `path` lies depth-contiguous
+    (`depth_contiguous`), so a launch's copy reads its bytes in place, as XLA's own product does."""
+    if depth_contiguous(path):
+        return jnp.swapaxes(matrix, -1, -2), True
+    return matrix, False
 
 
 def kernel_path(layer) -> tuple:

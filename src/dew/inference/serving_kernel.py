@@ -27,6 +27,7 @@ from jax.experimental import checkify
 from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
+from dew import _cache
 from dew.batch import Variables, unboxed
 from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
@@ -666,6 +667,7 @@ def joined(resident: Slots, carried: Slots) -> Slots:
                         is_leaf=lambda leaf: leaf is None)
 
 
+@inference_exchanges()
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
@@ -748,25 +750,30 @@ def parameter_formats(params: Variables, rows: int) -> Variables | None:
 
     # Read each parameter's own path through any Flax axis metadata.
     # The compiled argument keeps the original boxes around its formats.
-    formats = [order(path, value) for path, value in jax.tree_util.tree_leaves_with_path(unboxed(params))]
+    leaves = jax.tree_util.tree_leaves_with_path(unboxed(params))
+    formats = [order(path, value) for path, value in leaves]
+    # An expert layer's banks share one order: its paired and chained products read them as one walk.
+    banks: dict[tuple, list[int]] = {}
+    for at, (path, _) in enumerate(leaves):
+        if leaf_name(path) == 'kernel' and leaf_name(path[:-1]) in EXPERT_AXES:
+            banks.setdefault(tuple(path[:-2]), []).append(at)
+    for members in banks.values():
+        if not all(formats[at] is not None for at in members):
+            for at in members:
+                formats[at] = None
     return jax.tree.unflatten(jax.tree.structure(params), formats) if any(formats) else None
 
 
-def layout_parameters(params: Variables, formats: Variables | None) -> Variables:
-    """Install the decode weight layout once per snapshot, before compiling or invoking a step."""
+def contiguous_paths(formats: Variables | None) -> frozenset[tuple[str, ...]]:
+    """The stored path (key names) of each weight `formats` lays depth-contiguous (`parameter_formats`), as
+    a projection names the weight it reads (`dew.nn.kernels.projections.depth_contiguous`)."""
     if formats is None:
-        return params
-
-    def place(value, target):
-        if target is None or value.format == target:
-            return value
-        return jax.device_put(value, target)
-
-    return jax.tree.map(place, params, formats)
+        return frozenset()
+    laid = jax.tree_util.tree_leaves_with_path(formats, is_leaf=lambda leaf: isinstance(leaf, Format))
+    return frozenset(tuple(entry.key for entry in path if isinstance(entry, jax.tree_util.DictKey))
+                     for path, leaf in laid if isinstance(leaf, Format))
 
 
-_DECODE = inference_exchanges()(_stepped)
-_CONTIGUOUS_DEPTH = inference_exchanges(k_minor=True)(_stepped)
 
 
 def _bound_weights(compiled: jax.stages.Compiled, params: Variables) -> jax.stages.Compiled:
@@ -875,10 +882,9 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     and the admitting step's); pass XLA_FLAGS to change the backend's
     defaults. See docs/performance.md for the measurements.
     """
-    run = _DECODE if weights is None else _CONTIGUOUS_DEPTH
     # JAX places constants as a contiguous prefix. Keep unused weights in
     # the ABI even when one branch reads only some of a model's matrices.
-    return outer_program(run, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
+    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12, 13), donate_argnums=(5,),
                          keep_unused=True,
                          in_shardings=(weights, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
@@ -925,7 +931,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
     # process servers under jax.distributed never enter a pool-wide collective; row 18968).
     compiled, settled = settled_executable(
         functools.partial(tuning_run.tuned_compiled, program, collective=pooled), arguments,
-        k_minor=weights is not None)
+        contiguous=contiguous_paths(weights))
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, settled, formats, bindings)
 
@@ -968,7 +974,7 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
 
 
 def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], arguments: tuple, *,
-                       k_minor: bool = False
+                       contiguous: frozenset[tuple[str, ...]] = frozenset()
                        ) -> tuple[jax.stages.Compiled, bool]:
     """The executable `compiled_by` compiles of a server's step (`OuterProgram.executable`, `compiled`) at
     `arguments` (`_stepped`'s), stating its weights settled
@@ -976,12 +982,11 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
     wait, the step's projections' weight streams beside the launch before them, row 17550) where its compile
     writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
     weight); else, the refusal logged, its executable stating none. The executable and whether it states
-    them."""
+    them. Its projections read the weights `contiguous` names where they lie (`parameter_formats`), the
+    compiler's consumer rewrites after the model's trace among them."""
     # `_stepped`'s last static argument, whether its weights are stated settled.
     stated, unstated = (*arguments, True), (*arguments, False)
-    # The compiler's consumer rewrites run after the model returns.
-    # Keep the weight order in scope for both the trace and those rewrites.
-    with inference_exchanges(k_minor=k_minor):
+    with inference_exchanges(), _cache.DEPTH_CONTIGUOUS(new_value=contiguous):
         compiled = compiled_by(*stated)
         try:
             compiling.settled_reads(compiled)
@@ -1150,7 +1155,8 @@ def opened_in(formats: Formats) -> OuterProgram:
 
 
 def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool = False,
-               bindings: Bindings | None = None) -> Step:
+               bindings: Bindings | None = None, contiguous: frozenset[tuple[str, ...]] = frozenset()
+               ) -> Step:
     """`program`, a server's step, as a `Step` that runs its executables (`settled_executable`), one
     for each size of admission its bucketing pads to and each trace context it runs in (`Fetched`'s), called
     with the dynamic arguments alone: a server's weights, cache and policies keep their shapes and placements
@@ -1172,17 +1178,16 @@ def dispatched(program: OuterProgram, *, read_picks: bool = False, pooled: bool 
                      stopping, grammar, progress, head)
         held = executables.get(key)
         if held is None:
-            k_minor = program.function is _CONTIGUOUS_DEPTH
             if read_picks and pooled:
                 from dew.nn.kernels import tuning_run
 
                 held = executables[key] = settled_executable(
                     functools.partial(tuning_run.tuned_compiled, program, collective=True), arguments,
-                    k_minor=k_minor)
+                    contiguous=contiguous)
             else:
                 with tuning.reading() if read_picks else contextlib.nullcontext():
                     held = executables[key] = settled_executable(program.executable, arguments,
-                                                                k_minor=k_minor)
+                                                                contiguous=contiguous)
         executable, settled = held
         return _invoke(program, executable, bindings, arguments, settled)
     return step

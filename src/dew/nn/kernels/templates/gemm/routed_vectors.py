@@ -15,7 +15,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton
 from jax.sharding import PartitionSpec as P
 
-from dew import _cache
 from dew.mesh import TENSOR_AXIS, kept_axes, logical_spec
 from dew.nn.kernels import combined, generation, launches, routed
 from dew.nn.kernels.templates import copies, outputs
@@ -101,10 +100,12 @@ def _panel(matrix, bank, k, tile, valid, live, *, contiguous, aligned):
     return triton.load(matrix.at[position], mask=mask.T if contiguous else mask, other=0)
 
 
-def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation=None, limit=None):
+def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation=None, limit=None,
+              contiguous: bool = False):
     """One strip of every bank per program. A vector splits over depth,
     with every step visited once, even for non-divisible split counts.
     A dense vmap can fold onto multiple uniform groups of several strips.
+    `contiguous` banks lie `[expert, column, depth]` and are read so.
     """
     from dew.algebra.error import triton_dot
 
@@ -118,7 +119,6 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
     per_strip = pl.cdiv(per_group, height)
     strips = groups * per_strip
     copies_per_row = count // x.shape[0]
-    contiguous = ids is not None and _cache.EXPERT_WIRE.value == _cache.K_MINOR
     step, columns, warps, splits = _schedule(
         generation.gpu_target(), strips, depth, width, matrices[0].dtype, height, count, len(matrices),
         contiguous)
@@ -220,9 +220,10 @@ def dense(x, matrix, *, dtype):
 
 
 def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, dropped: bool, dtype,
-         precision):
+         precision, contiguous: bool = False):
     """Bind the local rows and split the hidden dimension over a remaining
-    tensor axis. Return the launch without running it, or None for grouped dispatch."""
+    tensor axis. Return the launch without running it, or None for grouped dispatch.
+    `contiguous` banks are read where they lie, each expert's depth contiguous."""
     from dew.nn.kernels.generation import Choice
 
     # A named projection owns its product and the sort feeding it.
@@ -254,9 +255,10 @@ def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, 
         flat = x.reshape(-1, x.shape[-1]).astype(dtype)
         flat_ids = ids.reshape(-1, slots)
         mid, = _contract(flat, tuple(inputs), flat_ids, index, name='expert_vectors_in', dtype=dtype,
-                         dropped=dropped, activation=activation, limit=limit)
+                         dropped=dropped, activation=activation, limit=limit, contiguous=contiguous)
         products, = _contract(mid, (down,), flat_ids, index, name='expert_vectors_out',
-                              dtype=jnp.float32 if parts is not None else dtype, dropped=dropped)
+                              dtype=jnp.float32 if parts is not None else dtype, dropped=dropped,
+                              contiguous=contiguous)
         if parts is not None:
             products = jax.lax.psum(products, parts)
             products = rounded_to(products, dtype).astype(dtype)

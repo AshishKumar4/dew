@@ -423,7 +423,8 @@ def _padded_region(case: GroupedCase, *, checked=None):
 
 def _vector(case: GroupedCase) -> bool:
     """An ordinary matrix or equal groups of rows (`batched_gemm`'s fold
-    of per-example matrices). A group may span several warp tiles."""
+    of per-example matrices), each `[depth, width]` as it lies. A group may
+    span several warp tiles."""
     from .templates.gemm import row_tiles
 
     binding = case.call.bound.get(MosaicGmm.name)
@@ -434,7 +435,7 @@ def _vector(case: GroupedCase) -> bool:
     groups = args['kernel'].shape[0]
     uniform = case.kind.dense or (row_tiles.static(sizes) and groups == case.groups
                                    and bool((sizes * groups == case.extents[0]).all()))
-    return (uniform and not case.paired and not case.gathered and not case.scattered
+    return (uniform and not case.paired and not case.gathered and not case.scattered and not args['trans_rhs']
             and args.get('first') is None and not case.kind.promoted and not targets.tpu(case.call.target)
             and hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes
             and args['tokens'].dtype == args['kernel'].dtype and args['tokens'].dtype in (
@@ -443,13 +444,14 @@ def _vector(case: GroupedCase) -> bool:
 
 
 def _decode_dot(case: GroupedCase) -> bool:
-    """Rows that fit one warp's matrix tile instead of a larger tensor-memory tile."""
+    """A draw's rows that fit one warp's matrix tile: its local rows as the executed product holds them, a
+    prompt's or a verified block's past them keeping their own tiles and epilogues."""
     from .templates.mosaic_sm80 import MmaIssuer
 
     target = case.call.target
     if (not _cache.EXPERT_WIRE.value or not case.kind.dense or case.kind.made is not Made.FORWARD
             or case.kind.fp8 or case.kind.promoted or not case.whole or case.product.refusal
-            or case.product.compute not in (jnp.float16, jnp.bfloat16)):
+            or case.product.compute not in (jnp.float16, jnp.bfloat16) or case.extents[0] > MmaIssuer.rows):
         return False
     binding = case.call.bound.get(MosaicGmm.name)
     if binding is None:
@@ -457,9 +459,9 @@ def _decode_dot(case: GroupedCase) -> bool:
     op, ba = binding
     if not isinstance(op, MosaicGmm) or op._scaled or op.chosen(ba) is not None:
         return False
-    if _cache.EXPERT_WIRE.value == _cache.K_MINOR:
+    if ba.arguments['trans_rhs']:
         return not case.required
-    if not target.tmem_columns or case.extents[0] > MmaIssuer.rows:
+    if not target.tmem_columns:
         return False
     if ba.arguments.get("joined") is not None or ba.arguments.get("chained"):
         return False
@@ -472,10 +474,9 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     Receipts qualify the hardware and arithmetic. The current operands determine the cost. Raw
     hooks are traced only on automatic selection and only at their actual matrix shape."""
     if _decode_dot(case):
-        # A consumer attached during rewriting must preserve the matrix
-        # layout too. Both a vector load and a Mosaic epilogue would
-        # transpose the resident weight for every token.
-        if _cache.EXPERT_WIRE.value == _cache.K_MINOR:
+        # A matrix read with its depth contiguous is reduced along that depth where it lies, its
+        # consumers' hooks in XLA's program.
+        if case.call.bound[MosaicGmm.name][1].arguments['trans_rhs']:
             return XLA.name
         if case.paired:
             return APART.name

@@ -107,12 +107,12 @@ from dew.inference.serving_kernel import (
     StateTypes,
     Step,
     admitted_types,
+    contiguous_paths,
     decode_programs,
     dispatched,
     entry_programs,
     entry_shapes,
     joined,
-    layout_parameters,
     mixed_refusal,
     opened,
     opened_in,
@@ -864,6 +864,14 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
+            # The weights in the layout the step reads them (`parameter_formats`), written there once.
+            with held_by_stage(self._scanned[0]):
+                self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
+            if self._weight_formats is not None:
+                self.variables = reloaded(self.variables, self.variables, borrowed=True,
+                                          formats=self._weight_formats)
+            self._contiguous = contiguous_paths(self._weight_formats)
+            self._bindings: Bindings = {}
             self._compile_steps(model, rows, shapes, decode_steps, transforms, stopping, grammar, progress)
             self._types = types
             self._open()
@@ -877,10 +885,6 @@ class Server:
 
         offloaded = isinstance(model, Layered) and model.kv_cache.offloaded
         self._tuned_picks = kernel_generation.triton_runs() or tuning_run._on_its_tpu()
-        self._bindings: Bindings = {}
-        with held_by_stage(self._scanned[0]):
-            self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
-        self.variables = layout_parameters(self.variables, self._weight_formats)
         formats, chosen = resident_formats(
             model, self.variables, self.pad_id, rows.placement, decode_steps, shapes,
             state_shardings(self.mesh, shapes, offloaded=offloaded), self._admitted, transforms,
@@ -898,7 +902,8 @@ class Server:
 
     def _dispatch(self, program: OuterProgram) -> Step:
         """Build a step dispatcher honoring this server's tuning-pick and pooled-collective policy."""
-        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled, bindings=self._bindings)
+        return dispatched(program, read_picks=self._tuned_picks, pooled=self.pooled, bindings=self._bindings,
+                          contiguous=self._contiguous)
 
     def _hold_layout(self, model: nn.Module, variables: Variables) -> None:
         """The layout the served weights hold, which `reload` lays the weights it is handed out in: their
@@ -1259,12 +1264,12 @@ class Server:
                     incoming = normalized(restaged(sites, incoming, served), self._source_shapes)
         # Packed where its members are, a group holding a host member on the host
         # (`projections._concatenated`), each leaf placed once, on the served placement (`reloaded`,
-        # row 10822).
+        # row 10822), straight into the layout the step reads it in (`parameter_formats`); a prefill mesh's
+        # copy placed from it on its own.
         packed = pack_projections(incoming, self._weight_groups)
-        incoming = reloaded(packed, self.variables, borrowed=borrowed)
+        self.variables = reloaded(packed, self.variables, borrowed=borrowed, formats=self._weight_formats)
         if self.prefill_mesh is not None:
-            self._prefill_variables = _on_mesh(incoming, self.prefill_mesh)
-        self.variables = layout_parameters(incoming, self._weight_formats)
+            self._prefill_variables = _on_mesh(self.variables, self.prefill_mesh)
         self._bindings.clear()
         if progress is not None:
             self.progress = progress

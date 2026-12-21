@@ -936,7 +936,7 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array
                       group_sizes: jax.Array, dtype: Dtype | None, implementation: str,
                       precision: PrecisionLike, bias: jax.Array | None = None,
                       scatter: jax.Array | Combined | None = None,
-                      tensor_scale: jax.Array | None = None) -> jax.Array:
+                      tensor_scale: jax.Array | None = None, contiguous: bool = False) -> jax.Array:
     """The grouped matmul of `x`'s expert-sorted rows, `[rows, in]`, through
     each expert's matrix in `kernel`, `[experts, in, out]`, `group_sizes`
     counting each expert's leading rows, under one precision contract for both
@@ -957,6 +957,8 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array
     gathered; with `scatter`, each output row lands at its entry's row (`gemm.gemm`'s `scatter`, a
     permutation). `tensor_scale`, the rows' NVFP4 tensor scale under a delayed-scaling recipe that takes the
     experts (`ExpertLinear.history`, `projections.recipe_projection`'s), which it requires (row 12721).
+    `contiguous`, a bank laid with each expert's depth contiguous (`ExpertProjection.contiguous`), read as
+    it lies (`_laid`).
 
     `gemm.gemm` selects each grouped launch where it runs. Both 'auto' and
     'pallas' use this selection. 'xla' forces ragged dot, also the CPU route.
@@ -982,9 +984,9 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array
         # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
         # layer or biased (`combined.Combined`'s), whose rows are summed after (`_combined_with`).
         apart = _sums_after(scatter, packed or layer is not None or bias is not None)
-        out = gemm.gemm(tokens, stack, group_sizes, compute=compute, out_dtype=compute, precision=precision,
-                        layer=layer, gather=rows, scatter=None if apart else scatter, **prologue,
-                        **_biased(bias, compute))
+        out = gemm.gemm(tokens, _laid(stack, contiguous), group_sizes, compute=compute, out_dtype=compute,
+                        precision=precision, transpose_rhs=contiguous, layer=layer, gather=rows,
+                        scatter=None if apart else scatter, **prologue, **_biased(bias, compute))
         return _combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out
 
 
@@ -1029,7 +1031,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
                   precision: PrecisionLike, activation: GatedActivation, limit: float | None,
                   scatter: jax.Array | Combined | None = None,
                   scales: tuple[jax.Array | None, ...] | None = None,
-                  noted: Callable[[jax.Array], None] | None = None) -> jax.Array:
+                  noted: Callable[[jax.Array], None] | None = None, contiguous: bool = False) -> jax.Array:
     """A gated expert MLP's output (gate, up and down projections of `x`'s expert-sorted rows, the gated
     product of `activation` between them, clamped by `limit`), as `dew.nn.gated_mlp.fused_products` runs a
     dense one (row 1376): the gate and up projections one paired product, their roundings and their gated
@@ -1098,27 +1100,30 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
             return _scattered(chained, scatter)
         gate_scale, up_scale, down_scale = scales or (None, None, None)
         gate_rows, up_rows = (_apart(x, (gate, up), group_sizes, compute, implementation, precision,
-                                     (gate_scale, up_scale))
+                                     (gate_scale, up_scale), contiguous)
                               if paired is None else
-                              _paired_call(paired, group_sizes, compute, implementation, precision))
+                              _paired_call(paired, group_sizes, compute, implementation, precision,
+                                           contiguous=contiguous))
         gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                               checkpoint_name(up_rows, Residual.UP_PROJ))
         hidden = named_gated_product(gated_product(activation)(*swiglu_clamped(gate_rows, up_rows, limit)))
         if noted is not None:
             noted(hidden)
         return _computed(expert_projection(hidden, down, group_sizes, compute, implementation, precision,
-                                           scatter=scatter, tensor_scale=down_scale), compute)
+                                           scatter=scatter, tensor_scale=down_scale, contiguous=contiguous),
+                         compute)
     gate_rows, up_rows, hidden = _paired_call(
         paired, group_sizes, compute, implementation, precision, epilogue=rounded_gated(hook, compute),
-        named=(Residual.GATE_PROJ, Residual.UP_PROJ, None))
+        named=(Residual.GATE_PROJ, Residual.UP_PROJ, None), contiguous=contiguous)
     # Named where a remat policy reads them too, as the down projection's operands (`fused_products`).
     gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                           checkpoint_name(up_rows, Residual.UP_PROJ))
     with _named(implementation):
         # A packed down bank's or a stacked layer's product takes no combine in its call (`_sums_after`).
         apart = _sums_after(scatter, down_layer is not None or isinstance(down_stack, formats.NvFp4))
-        out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute, out_dtype=compute,
-                        precision=precision, layer=down_layer, scatter=None if apart else scatter,
+        out = gemm.gemm(gate_rows, _laid(down_stack, contiguous), group_sizes, compute=compute,
+                        out_dtype=compute, precision=precision, transpose_rhs=contiguous, layer=down_layer,
+                        scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
                         applied_name=kept_gated_product(explicit=permutation is not None))
     return _computed(_combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out,
@@ -1127,7 +1132,8 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
 
 def _apart(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array, compute: Dtype,
            implementation: str, precision: PrecisionLike,
-           scales: tuple[jax.Array | None, ...] | None = None) -> tuple[jax.Array, ...]:
+           scales: tuple[jax.Array | None, ...] | None = None, contiguous: bool = False
+           ) -> tuple[jax.Array, ...]:
     """`expert_projection` of `x` through each of `kernels` on its own, at its delayed-scaling NVFP4 tensor
     scale of `scales` where given, each output the compute dtype's; under a run's recipe that takes them all
     with no delayed scale, one recipe product of their columns side by side (`_recipe_joined`)."""
@@ -1136,7 +1142,7 @@ def _apart(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes:
             joined := _recipe_joined(x, kernels, group_sizes, compute)) is not None:
         return joined
     return tuple(_computed(expert_projection(x, kernel, group_sizes, compute, implementation, precision,
-                                             tensor_scale=scale), compute)
+                                             tensor_scale=scale, contiguous=contiguous), compute)
                  for kernel, scale in zip(kernels, scales, strict=True))
 
 
@@ -1198,17 +1204,25 @@ def _scattered(rows: jax.Array, scatter: jax.Array | Combined | None) -> jax.Arr
 
 
 def _paired_call(paired: tuple, group_sizes: jax.Array, compute: Dtype, implementation: str,
-                 precision: PrecisionLike, *, epilogue=None, named: tuple = ()) -> tuple[jax.Array, ...]:
+                 precision: PrecisionLike, *, epilogue=None, named: tuple = (), contiguous: bool = False
+                 ) -> tuple[jax.Array, ...]:
     """The paired product `_paired` describes (`paired`), its outputs the compute dtype's: the two products,
     or what `epilogue` makes of their accumulators, `named` naming them (`gemm.gemm`'s)."""
     tokens, rows, prologue, first_stack, second_stack, layer = paired
     count = len(named) if named else 2
     hooks = {} if epilogue is None else {"epilogue": Hook(epilogue), "named": named}
     with _named(implementation):
-        outputs = gemm.gemm(tokens, first_stack, group_sizes, compute=compute, out_dtype=compute,
-                            out_dtypes=(compute,) * count, precision=precision, paired=second_stack,
-                            layer=layer, gather=rows, **prologue, **hooks)
+        outputs = gemm.gemm(tokens, _laid(first_stack, contiguous), group_sizes, compute=compute,
+                            out_dtype=compute, out_dtypes=(compute,) * count, precision=precision,
+                            transpose_rhs=contiguous, paired=_laid(second_stack, contiguous), layer=layer,
+                            gather=rows, **prologue, **hooks)
     return tuple(_computed(output, compute) for output in outputs)
+
+
+def _laid(stack, contiguous: bool):
+    """An expert `stack` as a launch reads it where it lies: `[..., width, depth]`, `gemm.gemm`'s
+    `transpose_rhs`, where each expert's depth is contiguous (`ExpertProjection.contiguous`)."""
+    return jnp.swapaxes(stack, -1, -2) if contiguous else stack
 
 
 def _computed(output: jax.Array, compute: Dtype) -> jax.Array:
@@ -1273,13 +1287,13 @@ def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
 
 
 @contextlib.contextmanager
-def inference_exchanges(*, k_minor: bool = False) -> Iterator[None]:
+def inference_exchanges() -> Iterator[None]:
     """Trace the calls inside as draws (`_cache.EXPERT_WIRE`): a server's step and prefill, a sampler's
     generation, the boundaries that own them, each of which takes no derivative. An expert layer's exchange
     moves its rows there as its recipe's codes and scales (`ExpertMLP`, `rows_wire`); anywhere else, a
     training step writing a cache among them, as they are, whose weight gradient the recipe reads (row
     17329's EP review: a cache's write permission named no draw)."""
-    with _cache.EXPERT_WIRE(new_value=_cache.K_MINOR if k_minor else True):
+    with _cache.EXPERT_WIRE(new_value=True):
         yield
 
 
@@ -2119,6 +2133,9 @@ class ExpertProjection:
     swiglu_limit: float | None
     dtype: Dtype
     delayed: tuple[bool, ...]
+    contiguous: bool = False
+    """Whether its banks lie with each expert's depth contiguous (a server's `parameter_formats`), each
+    product reading them where they lie (`_laid`, `routed_vectors.plan`)."""
     accepts_mxfp8: ClassVar[bool] = True
 
     def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
@@ -2139,7 +2156,7 @@ class ExpertProjection:
             return None
         return routed_vectors.plan(tokens, banks, ids, weights, initial, layer, activation=self.activation,
                                    limit=self.swiglu_limit, dropped=dropped, precision=self.precision,
-                                   dtype=jnp.dtype(self.dtype))
+                                   dtype=jnp.dtype(self.dtype), contiguous=self.contiguous)
 
     def __call__(self, tokens: jax.Array | Gathered | formats.MxFp8, sizes: jax.Array,
                  _expert_ids: jax.Array, parameters: tuple) -> Projected:
@@ -2164,7 +2181,7 @@ class ExpertProjection:
                    tensor_scale: jax.Array | None = None) -> jax.Array:
             return jnp.asarray(expert_projection(
                 x, kernel, sizes, self.dtype, self.implementation, self.precision, scatter=scatter,
-                tensor_scale=tensor_scale))
+                tensor_scale=tensor_scale, contiguous=self.contiguous))
 
         # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
         slots = tokens.slots if isinstance(tokens, Gathered) else None
@@ -2183,7 +2200,8 @@ class ExpertProjection:
         out = checkpoint_name(gated_experts(
             tokens, gate, up, down, sizes, self.dtype, self.implementation, self.precision, self.activation,
             self.swiglu_limit, slots, scales=scales if any(self.delayed) else None,
-            noted=hidden_rows.append if self.delayed[-1] else None), Residual.DOWN_PROJ)
+            noted=hidden_rows.append if self.delayed[-1] else None, contiguous=self.contiguous),
+            Residual.DOWN_PROJ)
         return out, observed()
 
 
@@ -2295,8 +2313,11 @@ class ExpertMLP(nn.Module):
                         if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
         histories = tuple(layer.history for layer in self._projections())
+        # Its banks read where a server lays them (`projections.depth_contiguous`), every one alike.
+        contiguous = all(projections.depth_contiguous(projections.kernel_path(getattr(self, name)))
+                         for name in names)
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
-                                   compute, tuple(history is not None for history in histories))
+                                   compute, tuple(history is not None for history in histories), contiguous)
         scales = delayed_scales(histories)
         joined = (initial if initial is not None and not self.scale_inputs
                   and initial.dtype == jnp.dtype(compute) else None)

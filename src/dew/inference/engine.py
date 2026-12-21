@@ -25,6 +25,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax.core import FrozenDict
+from jax.experimental.layout import Format
 
 from dew._coordination import stop_at_exit
 from dew.batch import Variables
@@ -87,20 +88,29 @@ def normalized(variables: Variables, served: Variables, *, place: bool = False) 
                             for new, old in zip(incoming, source, strict=True)])
 
 
-def _placed(new, old, borrowed: bool):
-    """Cast and take ownership in one allocation. A CPU placement may alias its host buffer."""
-    placement = old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None
+def _placed(new, old, borrowed: bool, form: Format | None = None):
+    """Cast and take ownership in one allocation, on `form` where the kind reads the leaf in a physical layout
+    of its own: a relayout is the kind's own buffer, and a borrowed leaf laid out so already stays where it
+    is. A CPU placement may alias its host buffer."""
+    placement = form if form is not None else (
+        old.sharding if isinstance(old, jax.Array | jax.ShapeDtypeStruct) else None)
     if not isinstance(new, jax.Array):
         return jax.device_put(np.array(new, dtype=old.dtype, copy=None if borrowed else True), placement)
+    if form is not None:
+        cast = new if new.dtype == old.dtype else new.astype(old.dtype)
+        return jax.device_put(cast, form, may_alias=None if borrowed else False)
     placed = jax.device_put(new, placement)
     return jnp.asarray(placed, dtype=old.dtype) if borrowed else jnp.array(placed, dtype=old.dtype, copy=True)
 
 
-def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False) -> Variables:
-    """Place a packed tree after its original layers were checked and cast by `normalized`."""
+def reloaded(incoming: Variables, served: Variables, *, borrowed: bool = False,
+             formats: Variables | None = None) -> Variables:
+    """Place a packed tree after its original layers were checked and cast by `normalized`, each leaf
+    written once into its `formats` entry where one is given (`serving_kernel.parameter_formats`)."""
     leaves, structure = jax.tree.flatten(served)
-    return structure.unflatten([_placed(new, old, borrowed)
-                                for new, old in zip(jax.tree.leaves(incoming), leaves, strict=True)])
+    forms = [None] * len(leaves) if formats is None else structure.flatten_up_to(formats)
+    return structure.unflatten([_placed(new, old, borrowed, form) for new, old, form in
+                                zip(jax.tree.leaves(incoming), leaves, forms, strict=True)])
 
 
 class Waiting[T]:
