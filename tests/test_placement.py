@@ -977,6 +977,14 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
     with jax.set_mesh(seq_mesh):
         got_c = jax.jit(lambda x, k, v, d: causal_conv1d(x, k, valid=v, segments=d))(sh_x, sh_k, sh_v, sh_d)
         got_e = jax.jit(entered_conv1d)(sh_x, sh_k, sh_v, sh_d, sh_h, sh_e)
+        # Sequence-replicated activations with Explicit sequence-sharded document IDs must still normalize
+        # the padded metadata operand (e.g. 2-tap conv on sequence=2 where padded width is odd).
+        sh_x_rep = jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P("fsdp", None, None)))
+        sh_k2 = jax.device_put(jnp.asarray(k_np[:, :2]), NamedSharding(seq_mesh, P()))
+        ref_rep = np.asarray(causal_conv1d(jnp.asarray(x_np), jnp.asarray(k_np[:, :2]),
+                                           valid=jnp.asarray(v_np), segments=jnp.asarray(d_np)))
+        got_rep = jax.jit(lambda x, k, v, d: causal_conv1d(x, k, valid=v, segments=d))(
+            sh_x_rep, sh_k2, sh_v, sh_d)
         # Divisible `slice_sequence` on `P(None, 'sequence', None, reduced={'fsdp'})` stays gather-free.
         plain_seq = jax.device_put(jnp.asarray(x_np), NamedSharding(seq_mesh, P(None, "sequence", None)))
         red_sh = NamedSharding(seq_mesh, P(None, "sequence", None, reduced={"fsdp"}))
@@ -1001,21 +1009,36 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
     np.testing.assert_allclose(np.asarray(exp_sliced), x_np[:, :4], rtol=0, atol=0)
     assert isinstance(got_c.sharding, NamedSharding) and got_c.sharding.spec == P("fsdp", "sequence", None)
     assert isinstance(got_e.sharding, NamedSharding) and got_e.sharding.spec == P("fsdp", "sequence", None)
+    assert isinstance(got_rep.sharding, NamedSharding) and got_rep.sharding.spec == P("fsdp", None, None)
     assert not [i for i in hlo_instructions(red_exe).values() if i.op == "all-gather"]
     np.testing.assert_allclose(np.asarray(red_sliced), x_np[:, :4], rtol=0, atol=0)
     assert_rows_near(np.asarray(got_c, np.float64).reshape(-1, 4), ref_c.reshape(-1, 4),
                      "sequence causal_conv1d", scaled=1e-5)
     assert_rows_near(np.asarray(got_e, np.float64).reshape(-1, 4), ref_e.reshape(-1, 4),
                      "sequence entered_conv1d", scaled=1e-5)
+    assert_rows_near(np.asarray(got_rep, np.float64).reshape(-1, 4), ref_rep.reshape(-1, 4),
+                     "replicated-x sequence-doc causal_conv1d", scaled=1e-5)
 
-    # Eager and jitted `leading_row` on a multi-row `stage=2` bank communicate 1 row, never all 8 rows.
+    # Eager and jitted `leading_row` on a multi-row `stage=2` bank communicate 1 row, reuse one cached
+    # transfer program across distinct row indices, and preserve exact `-0.0` bits (float32 & bfloat16).
+    from dew.nn import sharding as sharding_mod
+
     bank8 = rng.standard_normal((8, 2, 4)).astype(np.float32)
+    bank8[5, 0, 0] = np.float32(-0.0)
     bank8_sh = jax.device_put(jnp.asarray(bank8), NamedSharding(stage_mesh, P("stage", "fsdp", None)))
+    bank8_bf = jax.device_put(jnp.asarray(bank8, jnp.bfloat16),
+                              NamedSharding(stage_mesh, P("stage", "fsdp", None)))
+    sharding_mod._stage_row_program.cache_clear()
     with jax.set_mesh(stage_mesh):
         eager_r5 = leading_row(bank8_sh, (5,))
+        eager_r2 = leading_row(bank8_sh, (2,))
+        eager_bf5 = leading_row(bank8_bf, (5,))
         lead_exe = jax.jit(lambda b: leading_row(b, (5,))).lower(bank8_sh).compile()
+    assert sharding_mod._stage_row_program.cache_info().hits >= 2
     assert isinstance(eager_r5.sharding, NamedSharding) and eager_r5.sharding.spec == P("fsdp", None)
-    np.testing.assert_allclose(np.asarray(eager_r5), bank8[5], rtol=0, atol=0)
+    assert np.array_equal(np.asarray(eager_r5).view(np.uint32), bank8[5].view(np.uint32))
+    assert np.array_equal(np.asarray(eager_r2).view(np.uint32), bank8[2].view(np.uint32))
+    assert bool(np.signbit(np.asarray(eager_bf5, np.float32)[0, 0]))
     lead_comms = [i for i in hlo_instructions(lead_exe).values()
                   if i.op in ("all-reduce", "all-gather", "collective-permute")]
     assert lead_comms and all(8 not in (i.dims or ()) for i in lead_comms), lead_comms

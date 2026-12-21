@@ -202,20 +202,31 @@ def conv(x, taps, bias, valid, documents, parts, *, activation: bool, eps: float
 
 
 def with_whole_sequence(x, seq_operands: tuple, body):
-    """Run `body(x, *seq_operands)` with Explicit axis-1 sequence splits made whole before padding/shifts,
-    then restore axis-1 placement on every returned array (rows 18819, 19013)."""
+    """Run `body(x, *seq_operands)` with Explicit axis-1 sequence splits made whole independently on every
+    padded operand before padding/shifts, then restore `x`'s axis-1 placement on returned arrays."""
     from dew.mesh import explicit_placement, mesh_axes, spec_partitions, whole_along, with_partitions
 
-    placed = explicit_placement(jax.typeof(x))
-    seq_entry = None if placed is None or x.ndim < 2 else spec_partitions(placed.spec, x.ndim)[1]
-    seq_axes = () if placed is None else tuple(
-        a for a in mesh_axes(seq_entry) if a in placed.mesh.explicit_axes)
-    if not seq_axes:
+    def _axis1_split(operand) -> tuple[bool, object]:
+        if not isinstance(operand, jax.Array) or operand.ndim < 2:
+            return False, None
+        placed = explicit_placement(jax.typeof(operand))
+        if placed is None:
+            return False, None
+        entry = spec_partitions(placed.spec, operand.ndim)[1]
+        axes = tuple(a for a in mesh_axes(entry) if a in placed.mesh.explicit_axes)
+        return bool(axes), entry
+
+    x_split, seq_entry = _axis1_split(x)
+    op_splits = tuple(_axis1_split(op)[0] for op in seq_operands)
+    if not x_split and not any(op_splits):
         return body(x, *seq_operands)
-    assert placed is not None
-    x_whole = whole_along(x, 1)
-    seq_whole = tuple(None if arr is None else whole_along(arr, 1) for arr in seq_operands)
+    x_whole = whole_along(x, 1) if x_split else x
+    seq_whole = tuple(
+        whole_along(op, 1) if is_split else op
+        for op, is_split in zip(seq_operands, op_splits, strict=True))
     out = body(x_whole, *seq_whole)
+    if not x_split:
+        return out
 
     def restore(leaf):
         if not isinstance(leaf, jax.Array) or leaf.ndim < 2:

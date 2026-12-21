@@ -406,11 +406,14 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
                                    mlp_features=16, max_seq_len=16)
     ppo_nofork = PPOObjective(fork_actor, 12, critic=_NoForkCritic())
     assert ppo_nofork.actor.shares_prefixes(train=True) and not ppo_nofork.shares_prefixes(train=True)
-    assert sched_mod._objective_shares(ppo_nofork, train=True) is False
-    assert sched_mod._objective_shares(ppo_nofork.actor, train=False) is True
+    assert sched_mod._objective_shares(ppo_nofork, fallback=True) is False
+    assert sched_mod._objective_shares(ppo_nofork.actor, fallback=False) is True
 
     class _SupportCollector:
         width = 12
+
+        def __init__(self, *, record_support: bool = True):
+            self.record_support = record_support
 
         def rows(self, tasks: int, samples: int) -> int:
             return tasks * samples
@@ -423,7 +426,8 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
                 for idx in range(samples):
                     call = Call(
                         (1, 2, 3), (4, 5), (-1.0, -1.0), "stop", 0,
-                        raw_log_probs=(-1.0, -1.0), support=((4, 5, 6), (5, 6, 7)),
+                        raw_log_probs=(-1.25, -1.75),
+                        support=((4, 5, 6), (5, 6, 7)) if self.record_support else None,
                     )
                     group.append(Session(task=str(task.id), group=str(task.id), sample=idx, attempt=0,
                                          calls=(call,), reward=float(idx), status=Status.COMPLETED))
@@ -446,7 +450,8 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
     # Construction scorer refuses sharing (`ppo_nofork`), while live objective enables it (`actor_unit`).
     sched = RolloutScheduler(Synchronous(_SupportCollector()), groups=2, scorer=ppo_nofork,
                              support_capacity=24)
-    assert sched.share is False and Synchronous(_SupportCollector(), rescores=True).rescores_for(None)
+    rescores_pos = True
+    assert sched.share is False and Synchronous(_SupportCollector(), rescores_pos).rescores_for(None)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(sched_mod, "planned", spy_planned)
         packed = sched(unit_state, task_batch, jax.random.key(9), objective=actor_unit)
@@ -454,6 +459,21 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
     assert FORK_PARENTS_KEY in packed and SUPPORT_KEY in packed
     expected_lp = scored_rows(actor_unit, unit_state.variables, packed, Progress(unit_state.updates))
     np.testing.assert_array_equal(np.asarray(packed[OLD_LOG_PROBS_KEY]), expected_lp)
+    # Configuring `support_capacity` when the collected batch records no support must NOT trigger a
+    # redundant policy forward; recorded `raw_log_probs` are reused directly.
+    no_support_sched = RolloutScheduler(Synchronous(_SupportCollector(record_support=False)), groups=2,
+                                        scorer=actor_unit, support_capacity=24)
+    score_calls = 0
+
+    def forbid_scored_rows(*_args, **_kwargs):
+        nonlocal score_calls
+        score_calls += 1
+        raise AssertionError("unit-temperature synchronous rollout without support must not rescore")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sched_mod, "scored_rows", forbid_scored_rows)
+        packed_plain = no_support_sched(unit_state, task_batch, jax.random.key(11), objective=actor_unit)
+    assert score_calls == 0 and SUPPORT_KEY not in packed_plain
     # Invoking the same scheduler under `ppo_nofork` keeps `share=False` in both admission and pack.
     seen_shares.clear()
     with pytest.MonkeyPatch.context() as mp:

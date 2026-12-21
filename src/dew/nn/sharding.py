@@ -1277,6 +1277,67 @@ def drop_leading(sharding: jax.sharding.NamedSharding, count: int = 1, *,
                                       memory_kind=kind)
 
 
+def _broadcast_owned_bits(row: jax.Array, owns: jax.Array,
+                          lead_axes: tuple[str, ...]) -> jax.Array:
+    """Broadcast `row` from the single shard along `lead_axes` where `owns` is True without floating-point
+    arithmetic, preserving exact bit patterns including `-0.0`, subnormals, and NaN payloads."""
+    dt = row.dtype
+    if dt == jnp.bool_:
+        contrib = jnp.where(owns, row.astype(jnp.uint8), jnp.uint8(0))
+        return jax.lax.psum(contrib, lead_axes) != 0
+    if jnp.issubdtype(dt, jnp.complexfloating):
+        real = _broadcast_owned_bits(row.real, owns, lead_axes)
+        imag = _broadcast_owned_bits(row.imag, owns, lead_axes)
+        return jax.lax.complex(real, imag)
+    itemsize = int(dt.itemsize)
+    uint_dtype = {1: jnp.uint8, 2: jnp.uint8, 4: jnp.uint32, 8: jnp.uint64}.get(itemsize)
+    if uint_dtype is None:
+        contrib = jnp.where(owns, row.astype(jnp.uint8), jnp.uint8(0))
+        return jax.lax.psum(contrib, lead_axes).astype(dt)
+    bits = jax.lax.bitcast_convert_type(row, uint_dtype)
+    contrib = jnp.where(owns, bits, uint_dtype(0))
+    return jax.lax.bitcast_convert_type(jax.lax.psum(contrib, lead_axes), dt)
+
+
+@functools.lru_cache(maxsize=64)
+def _stage_row_program(
+    mesh: jax.sharding.Mesh,
+    lead_shape: tuple[int, ...],
+    lead_parts_exp: tuple[tuple[str, ...], ...],
+    lead_spec: jax.sharding.PartitionSpec,
+    out_spec: jax.sharding.PartitionSpec,
+    lead_axes: tuple[str, ...],
+):
+    """Reusable compiled program selecting a single indexed row across Explicit split leading axes, taking
+    the normalized index vector as a dynamic operand so repeated row reads compile once."""
+    from dew.nn.kernels.options import owned_program
+
+    def take_one(local, indices):
+        owns = jnp.ones((), dtype=bool)
+        loc_idx: list[jax.Array] = []
+        for dim, dim_axes in enumerate(lead_parts_exp):
+            pos = indices[dim]
+            if not dim_axes:
+                loc_idx.append(pos)
+                continue
+            shards = math.prod(mesh.shape[a] for a in dim_axes)
+            local_dim = lead_shape[dim] // shards
+            rank = jax.lax.axis_index(dim_axes[0] if len(dim_axes) == 1 else dim_axes)
+            start = rank * local_dim
+            owns = owns & (pos >= start) & (pos < start + local_dim)
+            loc_idx.append(jnp.clip(pos - start, 0, local_dim - 1))
+        inner_mesh = jax.sharding.get_abstract_mesh()
+        inner_out = jax.sharding.NamedSharding(inner_mesh, out_spec)
+        row = local.at[tuple(loc_idx)].get(out_sharding=inner_out)
+        return _broadcast_owned_bits(row, owns, lead_axes)
+
+    return owned_program(jax.shard_map(
+        take_one, mesh=mesh, axis_names=frozenset(lead_axes),
+        in_specs=(lead_spec, jax.sharding.PartitionSpec()),
+        out_specs=jax.sharding.PartitionSpec(), check_vma=False,
+    ))
+
+
 def leading_row(stacked, index: tuple[int, ...]):
     """`stacked`'s row at `index`, the indices of its leading (stacked) axes, taken where it lies: a JAX array
     an Explicit axis splits (a stage-local store's leaf on its `stage` axis, `StageLocal`) placed as its own
@@ -1295,49 +1356,21 @@ def leading_row(stacked, index: tuple[int, ...]):
     parts = spec_partitions(raw.spec, stacked.ndim)
     lead_parts = parts[:len(index)]
     exp = frozenset(raw.mesh.explicit_axes) - frozenset(raw.mesh.manual_axes)
-    lead_axes = tuple(a for entry in lead_parts for a in mesh_axes(entry) if a in exp)
+    lead_parts_exp = tuple(tuple(a for a in mesh_axes(entry) if a in exp) for entry in lead_parts)
+    lead_axes = tuple(a for axes in lead_parts_exp for a in axes)
     if not lead_axes:
         return stacked.at[index].get(out_sharding=out_sharding)
-    def _lead_entry(entry):
-        kept = tuple(a for a in mesh_axes(entry) if a in exp)
-        return kept if kept else None
-
     lead_spec = jax.sharding.PartitionSpec(
-        *(_lead_entry(entry) for entry in lead_parts),
+        *(axes if axes else None for axes in lead_parts_exp),
         *(None,) * (stacked.ndim - len(index)),
     )
-    normalized = tuple(pos % stacked.shape[d] for d, pos in enumerate(index))
-
-    def take_one(local):
-        owns = jnp.ones((), dtype=bool)
-        loc_idx: list[int | jax.Array] = []
-        for d, pos in enumerate(normalized):
-            dim_axes = tuple(a for a in mesh_axes(lead_parts[d]) if a in exp)
-            if not dim_axes:
-                loc_idx.append(pos)
-                continue
-            shards = math.prod(raw.mesh.shape[a] for a in dim_axes)
-            local_dim = stacked.shape[d] // shards
-            rank = jax.lax.axis_index(dim_axes[0] if len(dim_axes) == 1 else dim_axes)
-            start = rank * local_dim
-            owns = owns & (pos >= start) & (pos < start + local_dim)
-            loc_idx.append(jnp.clip(pos - start, 0, local_dim - 1))
-        inner_mesh = jax.sharding.get_abstract_mesh()
-        inner_out = jax.sharding.NamedSharding(inner_mesh, out_sharding.spec)
-        row = local.at[tuple(loc_idx)].get(out_sharding=inner_out)
-        if row.dtype == jnp.bool_:
-            contrib = jnp.where(owns, row.astype(jnp.uint8), jnp.uint8(0))
-            return jax.lax.psum(contrib, lead_axes) != 0
-        contrib = jnp.where(owns, row, jnp.zeros((), row.dtype))
-        return jax.lax.psum(contrib, lead_axes)
-
-    from dew.nn.kernels.options import owned_program
-
+    normalized = jnp.asarray([pos % stacked.shape[dim] for dim, pos in enumerate(index)], dtype=jnp.int32)
+    prog = _stage_row_program(
+        raw.mesh, tuple(stacked.shape[:len(index)]), lead_parts_exp, lead_spec,
+        out_sharding.spec, lead_axes,
+    )
     with typed_mesh(stacked):
-        return owned_program(jax.shard_map(
-            take_one, mesh=raw.mesh, axis_names=frozenset(lead_axes),
-            in_specs=(lead_spec,), out_specs=jax.sharding.PartitionSpec(), check_vma=False,
-        ))(stacked)
+        return prog(stacked, normalized)
 
 
 def explicit_spec(x: jax.Array, trailing: int = 0) -> jax.sharding.NamedSharding | None:

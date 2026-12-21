@@ -342,7 +342,7 @@ class Synchronous:
 
     lag = 0
 
-    def __init__(self, collector: Collector, *, rescores: bool = False):
+    def __init__(self, collector: Collector, rescores: bool = False):
         """Synchronous collection draws from the step's live variables; whether packed rows are rescored
         is resolved per call from explicit `rescores`, recorded top-p support, or the live actor objective
         (`rescores_for`; row 18991)."""
@@ -1091,8 +1091,8 @@ class RolloutScheduler:
                              "its stream (further=), and this call was handed none")
         self._own_policy(objective)
         actor, subtree = _rollout_actor(objective)
-        rescores = self.acquisition.rescores_for(actor, support=self.support_capacity is not None)
-        if rescores and actor is None:
+        base_rescores = self.acquisition.rescores_for(actor)
+        if base_rescores and actor is None:
             raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
                             f"{type(objective).__name__}")
         share = _objective_shares(objective, self.share)
@@ -1120,15 +1120,14 @@ class RolloutScheduler:
         # A share's packing that fails (a support past its capacity) fails every process, not one.
         packed = _within(mesh, "rollout packing",
                          lambda: self._packed(entries[0], rollouts, whitening=whitening,
-                                              rescores=rescores, share=share,
+                                              rescores=base_rescores, share=share,
                                               estimate=estimate_at_pack) if sampling else {})
         if mesh is not None:
             packed = first_reader_batch(mesh, agreed_records(packed, self.support_capacity))
-        if not rescores and SUPPORT_KEY in packed:
-            if actor is None:
-                raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
-                                f"{type(objective).__name__}")
-            rescores = True
+        rescores = self.acquisition.rescores_for(actor, support=SUPPORT_KEY in packed)
+        if rescores and actor is None:
+            raise TypeError("the call rescores its rows, a policy objective's, and the step trains a "
+                            f"{type(objective).__name__}")
         if rescores and actor is not None:
             # At the updates the step's loss reads its policy at (`Objective.progress`).
             packed[OLD_LOG_PROBS_KEY] = scored_rows(actor, state.variables, packed, Progress(state.updates),
