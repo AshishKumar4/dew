@@ -724,11 +724,16 @@ def revocation_targets(
     tokens = str(entry.get("tests") or "").split()
     if not tokens:
         return {}
-    row_names = [
-        r["name"] if isinstance(r, Mapping) and isinstance(r.get("name"), str) else r
-        for r in (entry.get("rows") or ())
-        if isinstance(r, str) or (isinstance(r, Mapping) and isinstance(r.get("name"), str))
-    ]
+    raw_rows = entry.get("rows")
+    row_names: list[str] = []
+    if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes)):
+        for item in raw_rows:
+            if isinstance(item, str):
+                row_names.append(item)
+            elif isinstance(item, Mapping):
+                row_name = item.get("name")
+                if isinstance(row_name, str):
+                    row_names.append(row_name)
     if any(t.startswith(prepares.TOKEN) for t in tokens):
         if not prepare_common or not row_names:
             return {}
@@ -877,6 +882,23 @@ MIRRORED = (
 outside `invocation.WHOLE_HARNESS` so updating them never forces a shared result-cache rebuild."""
 
 
+def _settle_failed_rotations(rows: list[dict], failed_rotations: Sequence[tuple[int, str, str, str]]) -> None:
+    """Delegate unrevoked red epochs to trainci's durable outbox when enabled, else raise `Unread`."""
+    owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
+    if os.environ.get("DEW_OUTBOX_REVOCATION") == "1" and owned and owned == os.environ.get("DEW_XLA_CACHE_URL"):
+        by_row: dict[int, set[str]] = {}
+        for row_idx, _, _, key in failed_rotations:
+            by_row.setdefault(row_idx, set()).add(key)
+        for row_idx, keys in by_row.items():
+            rows[row_idx]["pending_revocations"] = sorted(keys)
+        print(f"ci: delegated {len(failed_rotations)} unrevoked epoch(s) to trainci outbox", file=sys.stderr)
+        return
+    # A red the Worker took no revocation of leaves an earlier green standing: the task fails for it, so
+    # its run is tried again, never taken for one whose revocation stands.
+    named = ", ".join(f"{target} on {each}" for _, target, each, _ in failed_rotations)
+    raise Unread(f"no epoch revoked for {named}: an earlier green of each may stand")
+
+
 def _record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
             opened: set[str] | None = None, unkeyed: Container[str] = (),
             changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
@@ -994,20 +1016,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
             elif current not in (None, UNREAD):
                 result_pointer(row_, held, key, retry=None if kept_green else body)
     if failed_rotations:
-        owned = os.environ.get("DEW_REQUIRED_OUTBOX_STORE")
-        if (os.environ.get("DEW_OUTBOX_REVOCATION") == "1"
-                and owned and owned == os.environ.get("DEW_XLA_CACHE_URL")):
-            by_row: dict[int, set[str]] = {}
-            for row_idx, _, _, key in failed_rotations:
-                by_row.setdefault(row_idx, set()).add(key)
-            for row_idx, keys in by_row.items():
-                rows[row_idx]["pending_revocations"] = sorted(keys)
-            print(f"ci: delegated {len(failed_rotations)} unrevoked epoch(s) to trainci outbox", file=sys.stderr)
-            return unnamed
-        # A red the Worker took no revocation of leaves an earlier green standing: the task fails for it, so
-        # its run is tried again, never taken for one whose revocation stands.
-        named = ", ".join(f"{target} on {each}" for _, target, each, _ in failed_rotations)
-        raise Unread(f"no epoch revoked for {named}: an earlier green of each may stand")
+        _settle_failed_rotations(rows, failed_rotations)
     return unnamed
 
 
