@@ -452,6 +452,39 @@ MIXTRAL = ROOT / "tests" / "fixtures" / "hf" / "mixtral-tiny"
 
 
 @attending("reference")
+def test_an_adapter_training_one_expert_of_a_bank_whole_moves_that_expert_alone_and_saves_it(tmp_path):
+    """An adapter that trains one expert of a Mixtral source's bank whole (`LoRA.trained` naming
+    `...experts.3.w1`, which its checkpoint writes apart, `WeightLayout.expert_index`): the bank stays frozen
+    and the expert trains as a leaf of its own (`lora.KEPT_EXPERTS`), so a gradient step moves its matrix
+    alone, every other expert of the bank as it was; merged, the bank holds the trained expert at its row;
+    saved, the expert's own tensor is the trained one (row 19306: the bank trained whole while a save wrote
+    the expert alone)."""
+    decoder = Pretrained.load(MIXTRAL, dtype="float32")
+    tokens = np.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
+    spec = LoRA(rank=2, modules=("w2",), trained=("layers.0.block_sparse_moe.experts.3.w1",))
+    adapter = spec.apply(decoder.model, decoder.variables, key=0, layouts=decoder.layouts)
+    (name,) = adapter.trained
+    variables = adapter.variables
+
+    def loss(params):
+        return jnp.sum(jnp.square(adapter.model.apply({**variables, "params": params}, tokens)))
+
+    gradient = jax.grad(loss)(variables["params"])
+    stepped = {**variables, "params": jax.tree.map(lambda leaf, step: leaf - 0.01 * step,
+                                                   variables["params"], gradient)}
+    gate = ("layers_0", "mlp", "experts", "gate_proj", "kernel")
+
+    def bank(tree):
+        return np.asarray(functools.reduce(lambda node, key: node[key], gate, adapter.merge(tree)["params"]))
+
+    before, after = bank(variables), bank(stepped)
+    assert not np.array_equal(after[3], before[3])
+    np.testing.assert_array_equal(np.delete(after, 3, axis=0), np.delete(before, 3, axis=0))
+    adapter.save(stepped, tmp_path)
+    written = load_file(tmp_path / lora.PEFT_WEIGHTS)
+    np.testing.assert_array_equal(written[lora.PEFT_PREFIX + name], after[3].T)
+
+
 def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_experts_own(tmp_path):
     """An adapter over a Mixtral source's experts, which its checkpoint writes an expert apart
     (`block_sparse_moe.experts.3.w1.weight`, `WeightLayout.expert_index`) and Dew holds as one bank: its
