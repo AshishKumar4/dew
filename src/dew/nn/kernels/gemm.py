@@ -912,25 +912,20 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             shape = (group_sizes.shape[0], lhs.shape[1] // parts, rhs.shape[1])
             for term in plan.previews(shape, epilogue, epilogue_arrays, epilogue_axes, (out_dtype,), stages,
                                       prior_axes=hook_sides.GRADIENT_AXES):
-                store = term.gradient()
-                bound = Hooks(fn, axes, store.hook, store.axes, prologue_broadcast=broadcast, ranges=parts)
-                call = called(*operands, out_dtype=store.outputs[0], hooks=bound,
-                              promoted=product.promoted, summed_as=jnp.float32, epilogue_operands=store.sides)
-                yield call, product, store.stages
+                bound = Hooks(fn, axes, term.hook, term.axes, prologue_broadcast=broadcast, ranges=parts)
+                call = called(*operands, out_dtype=term.outputs[0], hooks=bound,
+                              promoted=product.promoted, summed_as=jnp.float32, epilogue_operands=term.sides)
+                yield call, product, term.stages
 
         split = partial if counts and (prologue is None or counts[0] == 1) else None
         forms, plan = parts_route(own, counts, whole, split, stages=stages, epilogue=epilogue)
         if plan is not None:
             def part(left, right, term):
-                store = term.gradient()
-                out = _gemm_t(left, right, None if dense else group_sizes, prologue, prologue_arrays,
-                              prologue_axes, out_dtype=store.outputs[0],
-                              precision=precision, interpret_on_cpu=interpret_on_cpu,
-                              gather=tables if tabled else None, summed_as=jnp.dtype(jnp.float32),
-                              epilogue=store.hook, epilogue_sides=(store.sides, store.axes),
-                              stages=store.stages)
-                return out if store is term else _stored_through(
-                    term.hook, out, term.outputs[0], (term.sides, term.axes))
+                return _gemm_t(left, right, None if dense else group_sizes, prologue, prologue_arrays,
+                               prologue_axes, out_dtype=term.outputs[0], precision=precision,
+                               interpret_on_cpu=interpret_on_cpu, gather=tables if tabled else None,
+                               summed_as=jnp.dtype(jnp.float32), epilogue=term.hook,
+                               epilogue_sides=(term.sides, term.axes), stages=term.stages)
 
             sums = plan.issue(part, lhs, rhs, epilogue, epilogue_arrays, epilogue_axes,
                               (out_dtype,), prior_axes=hook_sides.GRADIENT_AXES, stages=stages)
