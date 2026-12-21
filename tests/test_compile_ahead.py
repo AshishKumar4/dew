@@ -1189,7 +1189,7 @@ def _check_aot_b1_handed_autotune_and_resume(cpu_mesh, batch, fit_ahead, tmp_pat
     assert TrainerConfig(name=None, checkpoint_dir=str(ckpt_root), resume="require").source_placement(
         frozen=False) == {"weights": False}
     empty_ckpt = Checkpoints(str(tmp_path / "empty_aot"))
-    empty_gpu_mesh = MeshSpec().build(list(gpus("sm90", count=1, memory=80 * 2**30)))
+    empty_gpu_mesh = MeshSpec().build(list(gpus("sm90", count=1, limit=80 * 2**30)))
     empty_tr = Trainer(
         LMObjective(models.build("causal_transformer", vocab_size=VOCAB, **TINY_DECODER, num_kv_heads=2), 7),
         optax.sgd(0.1), mesh=empty_gpu_mesh, checkpoints=empty_ckpt, key=jax.random.key(0),
