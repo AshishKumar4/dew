@@ -2336,7 +2336,10 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
                                                         spanned_local=True, spanned_chunk=3))
     truth_step = _step(m_f64, dt=jnp.float64)
     for m_chk, lbl in ((m_c2, "spanned_chunk=2 bf16"), (m_off, "spanned_chunk=3 offload bf16")):
-        assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step)
+        # Each row held to its own float64 value, no cancelling row sized by its terms (`terms=False`): the
+        # stricter verdict, where sizing them walked the float64 program, 300 s of the site's 420.
+        assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step,
+                        terms=False)
 
 
 def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_their_checkpoints():
