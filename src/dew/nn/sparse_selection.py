@@ -276,31 +276,22 @@ def _top_k_xla(scores, keep, *, top_k: int) -> jax.Array:
     return ((above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))) & keep).astype(jnp.int8)
 
 
-TOP_K_TILE = 1024
-"""Tile width (8 keys per thread across 128 warpgroup threads) for 8-bit SMEM radix selection: keeps every
-width (1024..65536) around 40-48 registers/thread with zero spills and high SM occupancy while staging wide
-rows in shared memory."""
-
-
 def _top_k_found(scores, keep, *, top_k: int) -> jax.Array:
-    """`top_k_keys` of scores `[R, T]` on the toolkit radix walk (`rows.radix_top_k`, row 17946): single-tile
-    rows (`<= TOP_K_TILE`) and rows whose tiled stage fits in shared memory (`rows.stages_row_tiles`) read
-    `scores` and `keep` directly and form order keys on first load without a standalone `int32` key tensor;
-    wider unstaged rows form order keys once before walking tiles."""
-    from dew.nn.kernels.templates import rows
+    """`top_k_keys` of scores `[R, T]` via the `rime.top_k_mask` StableHLO composite."""
+    rows_n, entries = scores.shape
+    if top_k <= 0:
+        return jnp.zeros((rows_n, entries), dtype=jnp.int8)
+    if top_k >= entries:
+        return keep.astype(jnp.int8)
+    from dew._rime import composites
 
-    entries = scores.shape[1]
-    least = jnp.iinfo(jnp.int32).min
-    inline = entries <= TOP_K_TILE or rows.stages_row_tiles(entries, tile=TOP_K_TILE, dtype=jnp.int32,
-                                                            radix=True)
-    if inline:
-        return rows.radix_top_k(
-            scores.astype(at_least_fp32(scores.dtype)), top_k, tile=TOP_K_TILE, pad=0, name="top_k_mask",
-            beside=((keep.astype(jnp.int8), 0),), form=lambda s, k: _order_keys(s, k != 0),
-            mask_least=True, stage_dtype=jnp.int32, held=2, scalars=24)
-    return rows.radix_top_k(
-        _order_keys(scores, keep), top_k, tile=TOP_K_TILE, pad=least, name="top_k_mask",
-        mask_least=True, stage_dtype=jnp.int32, held=2, scalars=24)
+    sf = scores.astype(at_least_fp32(scores.dtype))
+    sf = jnp.where(sf == jnp.float32(0.0), jnp.float32(0.0), sf)
+    eff = jnp.where(keep, sf, jnp.float32(-jnp.inf))
+    _, idx = composites.top_k_mask(eff, top_k=top_k, emit_indices=True)
+    row_i = jnp.arange(rows_n, dtype=jnp.int32)[:, None]
+    chosen = jnp.zeros((rows_n, entries), dtype=jnp.int8).at[row_i, idx].set(jnp.int8(1))
+    return (chosen & keep.astype(jnp.int8)).astype(jnp.int8)
 
 
 def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:

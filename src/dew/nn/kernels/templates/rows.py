@@ -159,16 +159,6 @@ class Row:
         """Reduce with the same lane layout and scratch as a warpgroup scan."""
         return scan.summed(values.astype(jnp.float32), self.held, interpret=self.interpret)
 
-    def radix_top_k(self, held, top_k: int, *, mask_least: bool = False):
-        """Top-`k` `int8` selection mask of signed 32-bit order keys `held` via the shared radix pass
-        scheduler (`scan.radix_top_k`)."""
-        return scan.radix_top_k(held, top_k, self.exchanged, mask_least=mask_least, interpret=self.interpret)
-
-    def radix_select_tiles(self, tiles, top_k: int, *, mask_least: bool = False) -> None:
-        """Select top-`k` across multi-tile row `tiles` via the shared radix pass scheduler
-        (`scan.radix_select_tiles`)."""
-        scan.radix_select_tiles(tiles, top_k, self.exchanged, mask_least=mask_least, interpret=self.interpret)
-
 
 def _padded_row(array, width: int, fill):
     """Pad a 2D array's columns to `width` with `fill` when narrower than `width`."""
@@ -176,11 +166,10 @@ def _padded_row(array, width: int, fill):
     return array if width == size else jnp.pad(array, ((0, 0), (0, width - size)), constant_values=fill)
 
 
-def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, radix: bool = False,
+def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0,
              beside: tuple = (), held: int | None = None, scalars: int = 0):
     """Map one warpgroup per row. `out_type` receives the padded operand for axis provenance.
-    A vector result is a whole-program output, so exactly one row can write it. With `radix`, allocates the
-    256-bin shared histogram scratch (`scan.radix_scratch`). With
+    A vector result is a whole-program output, so exactly one row can write it. With
     `beside`, further rows each `(array, pad)` of `x`'s shape, loaded beside its own and handed to
     `transform` after them (a prologue's inputs the program forms its row from). `held`, the rows a program
     holds at once, which its residency is sized by: every operand's and output's where not given."""
@@ -204,124 +193,10 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
             dest = output.at[index] if len(output.shape) == 2 else output
             gpu.store(dest, value, optimized=False)
 
-    scratch = (scan.scratch(), *((scan.radix_scratch(),) if radix else ()))
+    scratch = (scan.scratch(),)
     vectors = len(given) + len(declared) if held is None else held
     return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width, vectors=vectors,
                             interpret=interpret, scratch=scratch, scalars=scalars))
-
-
-@dataclasses.dataclass(frozen=True)
-class Tiles:
-    """A row's tiles as `map_row_tiles`' transform walks them: `count` tiles of `width` entries, each loaded
-    whole into the warpgroup's registers (`load`) and its output's written whole (`store`), at a tile index
-    a Python value or a runtime loop's (`lax.fori_loop`). With `form` and `extra`, forms the staged tile
-    (e.g. order keys from scores and keep) on the fly when reading from global memory."""
-
-    source: Any
-    destination: Any
-    staged: Any
-    """The shared memory the row's tiles are kept in past its first pass, or None: a row wider than a
-    block's shared memory holds beside its scratch reloaded from global memory at each pass."""
-    width: int
-    count: int
-    extra: tuple = ()
-    form: Callable | None = None
-
-    def load(self, at, *, staging: bool = False):
-        """Tile `at`, `[width]` in `scan.blocked`'s layout. The transform's first pass over the row reads it
-        from the row and stages it where the row is staged (`staging`, as `_Reduction.tile`'s first pass
-        does); every later pass reads the stage. Each thread reads and stages its own positions, so the stage
-        takes no barrier."""
-        if self.staged is not None and not staging:
-            return gpu.load(self.staged.at[at], layout=scan.blocked(self.width), optimized=False)
-        tile = gpu.load(self.source.at[pl.ds(at * self.width, self.width)], layout=scan.blocked(self.width),
-                        optimized=False)
-        if self.form is not None:
-            others = [gpu.load(ref.at[pl.ds(at * self.width, self.width)], layout=scan.blocked(self.width),
-                               optimized=False) for ref in self.extra]
-            tile = self.form(tile, *others)
-        if self.staged is not None:
-            scan.owned_store(self.staged.at[at], tile)
-        return tile
-
-    def store(self, at, value) -> None:
-        """Write `value` `[width]` as tile `at` of the row's output."""
-        gpu.store(self.destination.at[pl.ds(at * self.width, self.width)], value, optimized=False)
-
-
-def _row_tiles_scratch(size: int, *, tile: int, dtype, radix: bool = False) -> tuple[tuple, bool]:
-    """Scratch allocation plan `(scratch, staging)` for `map_row_tiles`: allocates the row stage in shared
-    memory beside the base/radix scratch whenever `_fits` admits it on the active GPU target."""
-    count = pl.cdiv(size, tile)
-    base = (scan.scratch(), *((scan.radix_scratch(),) if radix else ()))
-    target = _target()
-    family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
-    stage = gpu.SMEM((count, tile), dtype)
-    staging = family is not None and _fits(family, target, (*base, stage))
-    return ((*base, stage) if staging else base), staging
-
-
-def stages_row_tiles(size: int, *, tile: int, dtype, radix: bool = False) -> bool:
-    """Whether `map_row_tiles` stages a row of `size` `dtype` entries in shared memory beside its scratch
-    on the active GPU target."""
-    return _row_tiles_scratch(size, tile=tile, dtype=dtype, radix=radix)[1]
-
-
-def map_row_tiles(x, transform: Callable, *, tile: int, out_dtype, name: str, pad, radix: bool = False,
-                  beside: tuple = (), form: Callable | None = None, stage_dtype=None, held: int = 2,
-                  scalars: int = 0):
-    """Map one warpgroup per row of `x` `[R, T]` in tiles of `tile` entries: `transform(row, tiles)` walks
-    the row's tiles as many passes as it needs (`Tiles.load`, its first pass `staging`), and writes its
-    output's (`Tiles.store`), padding past `T` with `pad`. Stages the row (in `stage_dtype` when `form`
-    transforms tiles on load) in shared memory where it fits beside `scratch`, avoiding global re-reads. With
-    `radix`, allocates the 256-bin shared histogram scratch (`scan.radix_scratch`)."""
-    rows, size = x.shape
-    count = pl.cdiv(size, tile)
-    width = count * tile
-    x = _padded_row(x, width, pad)
-    given = (x, *(_padded_row(array, width, fill) for array, fill in beside))
-    declared = (outputs.output(out_dtype, outputs.axis(x, 0), outputs.axis(x, 1)),)
-    interpret = generation.backend() != "gpu"
-    staged_dtype = x.dtype if stage_dtype is None else stage_dtype
-    all_scratch, staging = _row_tiles_scratch(size, tile=tile, dtype=staged_dtype, radix=radix)
-    base_len = len(all_scratch) - int(staging)
-
-    def entry(*refs):
-        sources, rest = refs[:len(given)], refs[len(given):]
-        destination, rest = rest[0], rest[1:]
-        held_scratch, *exchanged = rest[:base_len]
-        staged = rest[base_len] if staging else None
-        index = lax.axis_index("rows")
-        transform(Row(held_scratch, interpret, *exchanged),
-                  Tiles(sources[0].at[index], destination.at[index], staged, tile, count,
-                        tuple(src.at[index] for src in sources[1:]), form))
-
-    (out,) = _warpgroup(entry, given, declared, name=name, grid=(rows,), width=tile, vectors=held,
-                        interpret=interpret, scratch=all_scratch, scalars=scalars)
-    return out[:, :size]
-
-
-def radix_top_k(values, top_k: int, *, tile: int, pad, name: str = "top_k_mask", beside: tuple = (),
-                form: Callable | None = None, mask_least: bool = False, stage_dtype=jnp.int32,
-                held: int = 2, scalars: int = 24):
-    """One toolkit radix top-`k` walk over rows `[R, T]` (row 17946): single-tile rows (`<= tile`) take the
-    register-resident `map_rows` specialization (`Row.radix_top_k`), while wider rows walk `tile`-entry tiles
-    via `map_row_tiles` (`Row.radix_select_tiles`, auto-staging in SMEM when `_row_tiles_scratch` fits)."""
-    if values.shape[1] <= tile:
-        def choose_single(row, loaded, *extra):
-            keys = form(loaded, *extra) if form is not None else loaded
-            return (row.radix_top_k(keys, top_k, mask_least=mask_least),)
-
-        def out_type(padded_x):
-            return (outputs.output(jnp.int8, outputs.axis(padded_x, 0), outputs.axis(padded_x, 1)),)
-
-        (chosen,) = map_rows(values, choose_single, out_type=out_type, name=name, pad=pad, radix=True,
-                             beside=beside, held=held, scalars=scalars)
-        return chosen[:, :values.shape[1]]
-    return map_row_tiles(
-        values, lambda row, tiles: row.radix_select_tiles(tiles, top_k, mask_least=mask_least),
-        tile=tile, out_dtype=jnp.int8, name=name, pad=pad, radix=True, beside=beside, form=form,
-        stage_dtype=stage_dtype, held=held, scalars=scalars)
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret, aliases: tuple = ()):
@@ -685,33 +560,23 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
                          f"{None if weights is None else weights.shape}, initial "
                          f"{None if initial is None else initial.shape}")
     stored = operands[0].dtype if dtype is None else jnp.dtype(dtype)
-    wide = functools.reduce(jnp.promote_types, (stored, operands[0].dtype, jnp.float32,
+    del name, interpret, mosaic
+    src = operands[0]
+    tbl = operands[1].astype(jnp.int32)
+    w = operands[2].astype(jnp.float32) if scaled else None
+    init = operands[-1].astype(src.dtype) if started else None
+    if src.dtype in (jnp.bfloat16, jnp.float16, jnp.float32):
+        from dew._rime import composites
+
+        out = composites.gather_row(src, tbl, kind="gather_sum", weights=w, initial=init)
+        return out if out.dtype == stored else out.astype(stored)
+    wide = functools.reduce(jnp.promote_types, (stored, src.dtype, jnp.float32,
                                                 *(each.dtype for each in operands[2:])))
-    direct, tile, live, grid = gather_plan(_target(), width, tokens, routes, started=started, mosaic=mosaic)
-    out_type = outputs.output(stored, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
-
-    def entry(source, table_ref, *refs):
-        *inputs, out = refs
-        scale, first = (inputs[0] if scaled else None), (inputs[-1] if started else None)
-        t = _program(direct, 0)
-        span = _Span.of(direct, _program(direct, 1) * tile, tile, width)
-
-        def term(k: int) -> jax.Array:
-            value = span.load(source, table_ref[t, k]).astype(wide)
-            return value if scale is None else value * scale[t, k].astype(wide)
-
-        # From the initial row where given, then route by route from the first: the sum the order of `k`
-        # states, never a tree's.
-        total = term(0) if first is None else span.load(first, t).astype(wide) + term(0)
-        for k in range(1, routes):
-            total = total + term(k)
-        span.store(out, t, total)
-
-    if direct:
-        (summed_rows,) = _warpgroup(entry, operands, (out_type,), name=name, grid=grid, width=tile,
-                                    vectors=live, interpret=interpret)
-        return summed_rows
-    return _masked(entry, operands, out_type, name=name, grid=grid, warps=_warps(), interpret=interpret)
+    gathered = src[tbl].astype(wide)
+    acc = jnp.sum(gathered * operands[2].astype(wide)[:, :, None] if scaled else gathered, axis=1)
+    if started:
+        acc = acc + operands[-1].astype(wide)
+    return acc.astype(stored)
 
 
 def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, name: str, interpret: bool,
@@ -730,30 +595,18 @@ def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, 
     if not routes or operands[2].shape != (tokens, width):
         raise ValueError(f"a gathered dot takes one route a row at least, a row of `against` a table's row: "
                          f"table {operands[1].shape}, against {operands[2].shape}, rows {operands[0].shape}")
-    wide = functools.reduce(jnp.promote_types, (operands[0].dtype, operands[2].dtype, dtype, jnp.float32))
-    direct, tile, live, (_, tiles) = gather_plan(_target(), width, tokens, routes, mosaic=mosaic)
-    out_type = outputs.output(dtype, outputs.axis(operands[1], 0), outputs.axis(operands[1], 1))
+    del name, interpret, mosaic
+    src = operands[0]
+    tbl = operands[1].astype(jnp.int32)
+    against_op = operands[2]
+    out_dtype = jnp.dtype(dtype)
+    if src.dtype in (jnp.bfloat16, jnp.float16, jnp.float32) and against_op.dtype == src.dtype:
+        from dew._rime import composites
 
-    def entry(source, table_ref, against_ref, out):
-        t = _program(direct, 0)
-        indices = [table_ref[t, k] for k in range(routes)]
-
-        def walked(c, sums):
-            span = _Span.of(direct, c * tile, tile, width)
-            row = span.load(against_ref, t).astype(wide)
-            return tuple(total + jnp.sum(span.load(source, index).astype(wide) * row)
-                         for total, index in zip(sums, indices, strict=True))
-
-        started = tuple(jnp.zeros((), wide) for _ in range(routes))
-        sums = walked(0, started) if direct and tiles == 1 else lax.fori_loop(0, tiles, walked, started)
-        for k, total in enumerate(sums):
-            out[t, k] = total.astype(out.dtype)
-
-    if direct:
-        (dots,) = _warpgroup(entry, operands, (out_type,), name=name, grid=(tokens,), width=tile,
-                             vectors=live, interpret=interpret)
-        return dots
-    return _masked(entry, operands, out_type, name=name, grid=(tokens,), warps=_warps(), interpret=interpret)
+        dots = composites.gather_row(src, tbl, kind="gather_dot", against=against_op)
+        return dots if dots.dtype == out_dtype else dots.astype(out_dtype)
+    wide = functools.reduce(jnp.promote_types, (src.dtype, against_op.dtype, out_dtype, jnp.float32))
+    return jnp.sum(src[tbl].astype(wide) * against_op.astype(wide)[:, None, :], axis=-1).astype(out_dtype)
 
 
 LEAF_CHUNK = 4096

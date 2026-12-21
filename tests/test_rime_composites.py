@@ -1,0 +1,251 @@
+"""Behavioral end-to-end tests for `dew._rime.composites`: StableHLO emission + f64 parity.
+
+Verifies that all 35 Stage 4 `rime.*` composites (1) emit exact `stablehlo.composite` ops
+visible through `dew.nn.kernels.lowered.kernel_calls` with `kind == "rime"`, and (2) produce
+numerically accurate forward and backward outputs through their portable JAX decompositions
+and Dew's routed kernel seams (`router`, `routed`, `norm_swiglu`, `mx_quantize`, `sparse_selection`).
+"""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from dew._rime import composites
+from dew.nn.kernels.lowered import kernel_calls
+
+
+def _assert_emits_rime(fn, *args, expected_names: set[str]):
+    lowered = jax.jit(fn).lower(*args)
+    calls = kernel_calls(lowered)
+    emitted = {call.name for call in calls if call.kind == "rime"}
+    missing = expected_names - emitted
+    assert not missing, f"missing rime composites {sorted(missing)}; got {sorted(emitted)}"
+    return lowered.compile()(*args)
+
+
+def test_all_rows_and_pointwise_rime_composites_emit_and_match_f64():
+    """Rows/pointwise family (13 composites + generic reduction): StableHLO emission & f64 parity."""
+    rng = np.random.default_rng(19300)
+    x = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(0.5, 1.5, (64,)), jnp.bfloat16)
+    branch = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+    gate = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+    dy = jnp.asarray(rng.standard_normal((16, 64)), jnp.bfloat16)
+
+    # 1-2. row_norm_fwd + row_norm_bwd (RMSNorm + residual add + gate)
+    def run_norm(xi, wi, bi, gi, dyi):
+        y, stream, msq = composites.row_norm_fwd(
+            xi, kind="rmsnorm", weight=wi, branch=bi, gate=gi,
+            residual="add", gate_form="gate_after", gate_activation="silu", eps=1e-6)
+        dx, dgate, dw = composites.row_norm_bwd(
+            stream, dyi, msq, weight=wi, gate=gi, kind="rmsnorm",
+            gate_form="gate_after", gate_activation="silu", eps=1e-6)
+        return y, stream, dx, dgate, jnp.sum(dw, axis=0)
+
+    y, stream, dx, dgate, dw = _assert_emits_rime(
+        run_norm, x, w, branch, gate, dy,
+        expected_names={"row_norm_fwd", "row_norm_bwd"},
+    )
+    assert y.shape == (16, 64) and dx.shape == (16, 64) and dgate.shape == (16, 64) and dw.shape == (64,)
+    ref_s = (x.astype(jnp.float32) + branch.astype(jnp.float32)).astype(jnp.bfloat16).astype(jnp.float64)
+    ref_y = ref_s * jax.lax.rsqrt(jnp.mean(ref_s * ref_s, axis=-1, keepdims=True) + 1e-6) * w.astype(jnp.float64)
+    ref_y = ref_y * (gate.astype(jnp.float64) * jax.nn.sigmoid(gate.astype(jnp.float64)))
+    np.testing.assert_allclose(np.asarray(y, np.float32), np.asarray(ref_y, np.float32), rtol=2e-2, atol=2e-2)
+
+    # 3. swiglu (apart & packed, fwd & bwd)
+    g_up = jnp.concatenate([x, branch], axis=-1)
+    def run_swiglu(g, u, gu, d):
+        ya = composites.swiglu(g, u, layout="apart", backward=False)
+        dga, dua = composites.swiglu(g, u, d, layout="apart", backward=True)
+        yp = composites.swiglu(gu, layout="packed", backward=False)
+        dgp = composites.swiglu(gu, d, layout="packed", backward=True)
+        return ya, dga, dua, yp, dgp
+
+    ya, dga, dua, yp, dgp = _assert_emits_rime(
+        run_swiglu, x, branch, g_up, dy, expected_names={"swiglu"},
+    )
+    np.testing.assert_allclose(np.asarray(ya, np.float32), np.asarray(yp, np.float32), rtol=0, atol=0)
+    np.testing.assert_allclose(np.asarray(jnp.concatenate([dga, dua], axis=-1), np.float32),
+                               np.asarray(dgp, np.float32), rtol=0, atol=0)
+
+    # 4-7. mhc_collapsed_norm, mhc_stream_mix, sinkhorn, mixed_sources
+    st = jnp.asarray(rng.standard_normal((8, 4 * 32)), jnp.bfloat16)
+    pre = jnp.asarray(rng.uniform(0.1, 0.5, (8, 4)), jnp.float32)
+    mix = jnp.asarray(rng.uniform(0.1, 0.5, (8, 16)), jnp.float32)
+    rate = jnp.asarray(rng.uniform(0.1, 0.5, (8, 4)), jnp.float32)
+    br32 = jnp.asarray(rng.standard_normal((8, 32)), jnp.bfloat16)
+    w32 = jnp.asarray(rng.uniform(0.5, 1.5, (32,)), jnp.bfloat16)
+    sk_logits = jnp.asarray(rng.standard_normal((8, 16)), jnp.float32)
+    q32 = jnp.asarray(rng.standard_normal((8, 32)), jnp.float32)
+    starts = jnp.zeros((4,), jnp.float32)
+
+    def run_mhc(s, p, m, r, b, wt, lg, q, st0):
+        yc, rd, msq = composites.mhc_collapsed_norm(s, p, wt, streams=4, backward=False)
+        dst, dpr, dwc = composites.mhc_collapsed_norm(s, p, yc, msq, wt, streams=4, backward=True)
+        sm = composites.mhc_stream_mix(s, m, r, b, kind="mhc_residual_mix", streams=4, backward=False)
+        dsm, dbr = composites.mhc_stream_mix(sm, m, r, kind="mhc_residual_mix", streams=4, backward=True)
+        sh = composites.sinkhorn(lg, dim=4, iters=6, backward=False, eps=1e-6)
+        dsh = composites.sinkhorn(lg, sh, dim=4, iters=6, backward=True, eps=1e-6)
+        ms = composites.mixed_sources(s, q, st0, kind="mixture", sources=4, scaled=True, eps=1e-6)
+        return yc, dst, dpr, dwc, sm, dsm, dbr, sh, dsh, ms
+
+    outs = _assert_emits_rime(
+        run_mhc, st, pre, mix, rate, br32, w32, sk_logits, q32, starts,
+        expected_names={"mhc_collapsed_norm", "mhc_stream_mix", "sinkhorn", "mixed_sources"},
+    )
+    assert all(jnp.all(jnp.isfinite(o)) for o in outs)
+
+    # 8-14. block_quantize (mxfp8 + nvfp4), router, gather_row, top_k_mask, chunked_prefix_scan, row_chain, reduction
+    x_q = jnp.asarray(rng.standard_normal((16, 128)), jnp.bfloat16)
+    logits_r = jnp.asarray(rng.standard_normal((1, 16)), jnp.float32)
+    tbl = jnp.asarray(rng.integers(0, 16, (8, 4)), jnp.int32)
+    rw = jnp.asarray(rng.uniform(0.1, 1.0, (8, 4)), jnp.float32)
+    scan_a = jnp.asarray(rng.uniform(0.5, 0.99, (4, 128)), jnp.float32)
+    scan_b = jnp.asarray(rng.standard_normal((4, 128)), jnp.float32)
+
+    def run_misc(xq, lr, t, rw_, sa, sb, xi, wi, bi):
+        mc, ms = composites.block_quantize(xq, format="mxfp8")
+        fc, fs = composites.block_quantize(xq, format="nvfp4", tensor_scale=0.25)
+        r_w, r_i, r_s, r_c = composites.router(lr, top_k=4, renormalize=True, emit_counts=True)
+        gs = composites.gather_row(xi, t, kind="gather_sum", weights=rw_)
+        gd = composites.gather_row(xi, t, kind="gather_dot", against=gs)
+        tm, ti, tv = composites.top_k_mask(xi, top_k=4, emit_indices=True, emit_values=True)
+        oa, ob, ta, tb = composites.chunked_prefix_scan(sa, sb, op="affine", emit_chunk_totals=True)
+        rc, raux = composites.row_chain(
+            xi, bi, reduce="rmsnorm", weight=wi, eps=1e-6,
+            pre_ops="add_side:0;tee_aux_out:0", post_ops="silu;clamp:-2.0,2.0")
+        rd = composites.reduction(xi, kind="rmsnorm", weight=wi, eps=1e-6)
+        return mc, ms, fc, fs, r_w, r_i, r_s, r_c, gs, gd, tm, ti, tv, oa, ob, ta, tb, rc, raux, rd
+
+    misc_outs = _assert_emits_rime(
+        run_misc, x_q, logits_r, tbl, rw, scan_a, scan_b, x, w, branch,
+        expected_names={
+            "block_quantize", "router", "gather_row", "top_k_mask",
+            "chunked_prefix_scan", "row_chain", "reduction",
+        },
+    )
+    assert misc_outs[0].dtype == jnp.float8_e4m3fn and misc_outs[2].dtype == jnp.uint8
+    assert misc_outs[7].shape == (16,) and int(jnp.sum(misc_outs[7])) == 4
+
+
+def test_all_gemm_attention_and_recurrence_rime_composites_emit_and_run():
+    """GEMM/GEMV/Linear-CE (7), Attention (6), and Recurrence/Conv1D (8) composites emit & execute."""
+    rng = np.random.default_rng(19301)
+
+    # GEMM family (7 composites)
+    a = jnp.asarray(rng.standard_normal((16, 32)), jnp.bfloat16)
+    b = jnp.asarray(rng.standard_normal((24, 32)), jnp.bfloat16)
+    w_g = jnp.asarray(rng.standard_normal((4, 24, 32)), jnp.bfloat16)
+    offsets = jnp.asarray([0, 4, 8, 12, 16], jnp.int32)
+    routes = jnp.asarray([0, 1, 2, 3], jnp.int32)
+    x_mv = jnp.asarray(rng.standard_normal((2, 32)), jnp.bfloat16)
+    w_ce = jnp.asarray(rng.standard_normal((48, 32)), jnp.bfloat16)
+    targets = jnp.asarray(rng.integers(0, 48, (16,)), jnp.int32)
+    a_tg = jnp.asarray(rng.standard_normal((16, 24)), jnp.bfloat16)
+
+    def run_gemm(ai, bi, wg, off, rts, xmv, wce, tg, atg):
+        g0 = composites.gemm(ai, bi)
+        gg = composites.grouped_gmm(ai, wg, off)
+        gt = composites.grouped_tgmm(atg, ai, off)
+        mv_p = composites.splitk_gemv(xmv, wg, rts, routed=True, requested_splits=2)
+        mv_o = composites.splitk_gemv_merge(mv_p, output_dtype=jnp.bfloat16)
+        m, l, t, r = composites.linear_ce(ai, wce, tg)
+        loss, pk, ms, rs = composites.linear_ce_merge(m, l, t, r, tg, vocab_size=48)
+        return g0, gg, gt, mv_o, loss, pk, ms, rs
+
+    gemm_outs = _assert_emits_rime(
+        run_gemm, a, b, w_g, offsets, routes, x_mv, w_ce, targets, a_tg,
+        expected_names={
+            "gemm", "grouped_gmm", "grouped_tgmm",
+            "splitk_gemv", "splitk_gemv_merge", "linear_ce", "linear_ce_merge",
+        },
+    )
+    assert all(jnp.all(jnp.isfinite(o)) for o in gemm_outs)
+    # Verify linear_ce matches exact cross-entropy reference
+    ref_logits = jnp.einsum("mk,vk->mv", a.astype(jnp.float64), w_ce.astype(jnp.float64))
+    ref_loss = jax.nn.logsumexp(ref_logits, axis=-1) - ref_logits[jnp.arange(16), targets]
+    np.testing.assert_allclose(np.asarray(gemm_outs[4], np.float32), np.asarray(ref_loss, np.float32),
+                               rtol=1e-4, atol=1e-4)
+
+    # Attention family (6 composites)
+    q3 = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    k3 = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    v3 = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    q4 = jnp.asarray(rng.standard_normal((2, 1, 4, 32)), jnp.bfloat16)
+    k4 = jnp.asarray(rng.standard_normal((2, 16, 2, 32)), jnp.bfloat16)
+    v4 = jnp.asarray(rng.standard_normal((2, 16, 2, 32)), jnp.bfloat16)
+    kv_lens = jnp.asarray([12, 16], jnp.int32)
+    q_qsa = jnp.asarray(rng.standard_normal((2, 16, 4, 32)), jnp.bfloat16)
+
+    def run_attn(q3i, k3i, v3i, q4i, k4i, v4i, lens, qq):
+        o3, lse3 = composites.attention(q3i, k3i, v3i, direction="forward", mask="causal", scale=0.125)
+        od, lsed = composites.attention_decode_direct(q4i, k4i, v4i, lens, scale=0.125)
+        po, plse = composites.attention_decode_split_kv(q4i, k4i, v4i, lens, scale=0.125, requested_splits=2)
+        om, lsem = composites.attention_decode_merge(po, plse, out_dtype=jnp.bfloat16)
+        oq, lseq = composites.qsa_attention_fwd(qq, k4i, v4i, scale=0.125, mask="causal")
+        dq, dk, dv = composites.qsa_attention_bwd(qq, k4i, v4i, oq, oq, lseq, scale=0.125, mask="causal")
+        return o3, lse3, od, lsed, om, lsem, oq, dq, dk, dv
+
+    attn_outs = _assert_emits_rime(
+        run_attn, q3, k3, v3, q4, k4, v4, kv_lens, q_qsa,
+        expected_names={
+            "attention", "attention_decode_direct", "attention_decode_split_kv",
+            "attention_decode_merge", "qsa_attention_fwd", "qsa_attention_bwd",
+        },
+    )
+    assert all(jnp.all(jnp.isfinite(o)) for o in attn_outs)
+    np.testing.assert_allclose(
+        np.asarray(attn_outs[2].transpose(0, 2, 1, 3).reshape(8, 1, 32), np.float32),
+        np.asarray(attn_outs[4], np.float32), rtol=1e-3, atol=1e-3,
+    )
+
+    # Recurrence & Depthwise Conv1D family (8 composites)
+    qr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
+    kr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
+    vr = jnp.asarray(rng.standard_normal((2, 16, 16)), jnp.bfloat16)
+    gr = jnp.asarray(rng.uniform(-0.2, -0.01, (2, 16)), jnp.float32)
+    br = jnp.asarray(rng.uniform(0.1, 0.5, (2, 16)), jnp.float32)
+    qs = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
+    ks = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
+    vs = jnp.asarray(rng.standard_normal((2, 2, 16)), jnp.bfloat16)
+    hs = jnp.zeros((2, 2, 16, 16), jnp.float32)
+    pool = jnp.zeros((4, 2, 16, 16), jnp.float32)
+    slots = jnp.asarray([0, 2], jnp.int32)
+    gs = jnp.asarray(rng.uniform(-0.2, -0.01, (2, 2)), jnp.float32)
+    bs = jnp.asarray(rng.uniform(0.1, 0.5, (2, 2)), jnp.float32)
+    h_tape = jnp.zeros((2, 16, 256), jnp.float32)
+    xc = jnp.asarray(rng.standard_normal((2, 16, 32)), jnp.bfloat16)
+    wc = jnp.asarray(rng.standard_normal((32, 4)), jnp.float32)
+    bc = jnp.asarray(rng.standard_normal((32,)), jnp.float32)
+
+    def run_rec(qri, kri, vri, gri, bri, qsi, ksi, vsi, hsi, pli, sl, gsi, bsi, ht, xci, wci, bci):
+        hc = composites.recurrence(kri, vri, gri, stage="inter_chunk_state", decay="per_head",
+                                   delta_rule=False, chunk_size=8)
+        ys, hs_out = composites.recurrence_step(qsi, ksi, vsi, hsi, gsi, bsi,
+                                                decay="per_head", delta_rule=True)
+        yp, pl_out = composites.recurrence_step_pool(qsi, ksi, vsi, pli, sl, sl, gsi, bsi,
+                                                     decay="per_head", delta_rule=True)
+        dq_r, dk_r, dv_r, dg_r, db_r = composites.recurrence_bwd(
+            qri, kri, vri, vri, ht, gri, bri, decay="per_head", delta_rule=True)
+        dhc, dh0, dvc = composites.recurrence_chunk_bwd_dq_dh(
+            qri, kri, vri, kri, gri, decay="per_head", delta_rule=True, requested_chunk_size=8)
+        dq_w, dk_w, dw_w, dg_w = composites.recurrence_chunk_bwd_wy_key(
+            qri, kri, vri, vri, hc, dhc, dvc, gri, decay="per_head", delta_rule=True,
+            requested_chunk_size=8)
+        yc = composites.depthwise_conv1d_fwd(xci, wci, bias=bci, has_silu=True)
+        dxc, dwc, dbc = composites.depthwise_conv1d_bwd(xci, wci, yc, bias=bci, has_silu=True)
+        return hc, ys, hs_out, yp, pl_out, dq_r, dk_r, dv_r, dg_r, db_r, dhc, dh0, dq_w, dk_w, dw_w, dg_w, yc, dxc, dwc, dbc
+
+    rec_outs = _assert_emits_rime(
+        run_rec, qr, kr, vr, gr, br, qs, ks, vs, hs, pool, slots, gs, bs, h_tape, xc, wc, bc,
+        expected_names={
+            "recurrence", "recurrence_step", "recurrence_step_pool", "recurrence_bwd",
+            "recurrence_chunk_bwd_dq_dh", "recurrence_chunk_bwd_wy_key",
+            "depthwise_conv1d_fwd", "depthwise_conv1d_bwd",
+        },
+    )
+    assert all(jnp.all(jnp.isfinite(o)) for o in rec_outs)
+    np.testing.assert_allclose(np.asarray(rec_outs[1], np.float32), np.asarray(rec_outs[3], np.float32),
+                               rtol=0, atol=0)

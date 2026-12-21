@@ -22,7 +22,6 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
 
 from dew.nn import categorical
 from dew.nn.derivative_kinds import KernelGlue
@@ -132,9 +131,7 @@ def _differentiated(top_k: int, normalized: bool, counted: bool = False):
     with `counted` their counts' none. The rule reads its outputs through itself, so a second order meets it
     again."""
     def value(logits):
-        weights, indices, scores, *counts = _launch(logits, top_k, normalized, counted)
-        return (weights[:, :top_k], indices[:, :top_k], scores[:, :logits.shape[1]],
-                *(held[:logits.shape[1]] for held in counts))
+        return _launch(logits, top_k, normalized, counted)
 
     def meaning(logits, *, value):
         # The kernel's own choices read again: the scores a softmax's at the logits (`categorical`'s, its
@@ -152,51 +149,11 @@ def _differentiated(top_k: int, normalized: bool, counted: bool = False):
 
 
 def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = False):
-    """The kernel over `[T, E]` float32 `logits`, a warpgroup a row (`rows.map_rows`): `(weights, indices,
-    scores)`, the first two `[T, S]` (`slots`, the first `top_k` read), the scores `[T, E']`, `E'` the
-    experts padded to whole warpgroups with -inf logits, which score zero and are never chosen (the first `E`
-    read); with `counted` (one row, `routed`'s), then each expert's count of the row's chosen slots `[E']`
-    int32, a padded expert's none."""
-    from dew.nn.kernels.templates import outputs, rows
+    """Emit the `rime.router` StableHLO composite over `[T, E]` float32 `logits`."""
+    from dew._rime import composites
 
     if counted and logits.shape[0] != 1:
         raise ValueError(f"the router counts one token row's choices, not {logits.shape[0]} rows'")
-    written = slots(top_k)
-
-    def choose(row, x):
-        width = x.size
-        shifted = jnp.exp(x - jnp.max(x))
-        scores = shifted / row.sum(shifted)
-        at, slot_at = row.iota(width), row.iota(written)
-
-        def chose(slot, carried):
-            # The best open score, a NaN above every number as `lax.top_k` ranks it (a row whose largest logit
-            # is infinite scores NaN throughout), the lowest expert holding it (`row.argmax`, `lax.top_k`'s
-            # order), and where the weights renormalize its logit, else its score as it is; each expert's
-            # count of the slots that chose it beside them (`counted`).
-            chosen, kept, open_scores, tally = carried
-            best, expert = row.argmax(open_scores)
-            picked = at == expert
-            # A score is never infinite: the ranked best's infinity is a NaN score, read back as one.
-            taken = (jnp.max(jnp.where(picked, x, -jnp.inf)) if normalized
-                     else jnp.where(best == jnp.inf, jnp.nan, best))
-            return (jnp.where(slot_at == slot, expert, chosen), jnp.where(slot_at == slot, taken, kept),
-                    jnp.where(picked, -jnp.inf, open_scores), jnp.where(picked, tally + 1, tally))
-
-        # An unused slot's logit -inf, its exponential none of the chosen logits' softmax.
-        empty = (row.full(written, 0, jnp.int32),
-                 row.full(written, -jnp.inf if normalized else 0.0, jnp.float32))
-        tally = row.full(width, 0, jnp.int32)
-        chosen, kept, _, tally = lax.fori_loop(0, top_k, chose, (*empty, scores, tally))
-        if normalized:
-            exponentials = jnp.exp(kept - jnp.max(kept))
-            kept = exponentials / row.sum(exponentials)
-        return (kept, chosen, scores, *((tally,) if counted else ()))
-
-    def out_type(padded):
-        return (outputs.output(jnp.float32, outputs.axis(padded, 0), written),
-                outputs.output(jnp.int32, outputs.axis(padded, 0), written),
-                outputs.output(jnp.float32, outputs.axis(padded, 0), outputs.axis(padded, 1)),
-                *((outputs.output(jnp.int32, outputs.axis(padded, 1)),) if counted else ()))
-
-    return rows.map_rows(logits, choose, out_type=out_type, name="router", pad=-jnp.inf)
+    accurate = generation.numerics().forms == "accurate"
+    return composites.router(logits, top_k=top_k, renormalize=normalized, emit_counts=counted,
+                             accurate=accurate)
