@@ -2443,6 +2443,12 @@ def test_a_distillation_sharing_its_students_frozen_leaves_holds_one_copy_and_tr
     )
     with pytest.raises(ValueError):
         bad_obj.held_variables()
+    # A student holding its leaves trainable (no `FROZEN`) shares none with its teacher, held or drawn anew.
+    unfrozen = DistillationObjective(LMObjective(model, 8, ema_decay=None, variables=base_vars), teacher_obj,
+                                     alpha=0.25, shared_frozen=shared_paths)
+    for draw in (unfrozen.held_variables, lambda: unfrozen.init(jax.random.key(0))):
+        with pytest.raises(ValueError, match="FROZEN"):
+            draw()
 
 
 def _check_shared_frozen_hosted_and_featured(shared, student_obj, teacher_obj, shared_paths, batch) -> None:
@@ -2452,13 +2458,15 @@ def _check_shared_frozen_hosted_and_featured(shared, student_obj, teacher_obj, s
     drawn alike and held once."""
     from flax.traverse_util import flatten_dict
 
+    from dew.nn.kernels import generation
     from dew.objectives.base import TEACHER
     from dew.objectives.distillation import DistillationObjective
     from dew.training import Layout, Trainer, TrainerAdvanced
 
-    hosted = Trainer(shared, optax.sgd(0.01), key=jax.random.key(7), advanced=TrainerAdvanced(
-        layout=Layout(host=("variables",), min_shard=1, tolerance=1.)))
-    assert int(hosted.fit(batch, steps=1, log_every=100).step) == 1
+    with generation.chosen(layer_scan="scanned"):
+        hosted = Trainer(shared, optax.sgd(0.01), key=jax.random.key(7), advanced=TrainerAdvanced(
+            layout=Layout(host=("variables",), min_shard=1, tolerance=1.)))
+        assert int(hosted.fit(batch, steps=1, log_every=100).step) == 1
     featured = DistillationObjective(student_obj, teacher_obj, alpha=0.25, beta=0.5, features=((1, 1),),
                                      shared_frozen=shared_paths)
     assert featured.parameter_axes

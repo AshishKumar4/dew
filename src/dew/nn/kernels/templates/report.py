@@ -66,6 +66,7 @@ from dew.nn.kernels.templates.refusals import (
     _snapshot,
     _withdrawn_captures,
     called,
+    config_text,
     names,
     reading,
     refusals_of,
@@ -898,23 +899,28 @@ def _agreed_refusals(
     pool_gather: Callable[[bool | list[list[str]]], list] | None,
 ) -> list[tuple[tuple[str, Hashable], Refused]]:
     """Agree certification spill refusals across a pooled compile before any rank enters collective retuning
-    (row 19211): exchanges JSON `(identity, config, kernel, spilled_in)` quadruples, each config by its
-    canonical text (`repr`, what one launch signature's tiles a pinned tuning takes tell apart), and resolves
-    each to the launch the pool-identical lowered `program` makes at it, in the pool's order, so asymmetric
-    local `_kept()` state never splits the pool; a refusal no launch of it holds is refused on every rank."""
+    (row 19211): exchanges JSON `(identity, config, kernel, spilled_in)` quadruples, each config by the text
+    every process tells it apart by (`config_text`, one launch signature's tiles a pinned tuning takes among
+    them), and resolves each to the launch the pool-identical lowered `program` makes at it, in the pool's
+    order, so asymmetric local `_kept()` state never splits the pool; where any rank resolves one to no
+    launch of its program, the pool agrees so and every rank refuses the vote before any retunes."""
     if pool_gather is None or jax.process_count() <= 1:
         return refusals
-    local_wire = [[identity, repr(config), kernel, spilled_in]
+    local_wire = [[identity, config_text(config), kernel, spilled_in]
                   for (identity, config), (kernel, spilled_in) in refusals]
-    launches = {(identity, repr(config)): (identity, config) for identity, config in _launches(program)}
+    launches = {(identity, config_text(config)): (identity, config)
+                for identity, config in _launches(program)}
     merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
+    unresolved: list[tuple[str, str]] = []
     for rank_items in pool_gather(local_wire):
         for identity, config, kernel, spilled_in in rank_items:
-            launch = launches.get((identity, config))
-            if launch is None:
-                raise RuntimeError(f"a process of the pool refused launch {identity} at {config}, which this "
-                                   "process's program makes at no such config: the pool compiled apart")
-            merged.setdefault((launch, (kernel, spilled_in)), None)
+            if (launch := launches.get((identity, config))) is None:
+                unresolved.append((identity, config))
+            else:
+                merged.setdefault((launch, (kernel, spilled_in)), None)
+    if any(pool_gather(bool(unresolved))):
+        raise RuntimeError(f"a pooled spill vote names launches some process's program makes at no such "
+                           f"config ({unresolved[:3]} here): the pool compiled apart, and none retunes")
     return list(merged)
 
 def kept(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,

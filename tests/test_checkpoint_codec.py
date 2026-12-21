@@ -548,15 +548,18 @@ def _check_aged_profiles_and_manifest_domain_validation(
     dom_ckpt = Checkpoints(str(dom_dir), codec=PlaneCodec(min_bytes=16384))
     dom_ckpt.save(1, {"a": big})
     dom_ckpt.wait()
-    assert Checkpoints(str(dom_dir)).stored(1)["a"].shape == big.shape
+    # One instance read before each edit (`warm`) re-validates its read rather than serve the shapes it held.
+    warm = Checkpoints(str(dom_dir))
+    assert warm.stored(1)["a"].shape == big.shape
     manifest_path = dom_dir / "1" / "default" / _planes.PLANES_MANIFEST
     orig_manifest = json.loads(manifest_path.read_text())
     shrunk = json.loads(json.dumps(orig_manifest))
     entry = next(iter(shrunk.values()))
     entry["shape"] = [2, 4]
     manifest_path.write_text(json.dumps(shrunk))
-    with pytest.raises(_planes.CorruptPlanesManifest):
-        Checkpoints(str(dom_dir)).stored(1)
+    for reading in (warm, Checkpoints(str(dom_dir))):
+        with pytest.raises(_planes.CorruptPlanesManifest):
+            reading.stored(1)
     with pytest.raises(_planes.CorruptPlanesManifest):
         Checkpoints(str(dom_dir)).restore(None, 1)
     placed_a = {"a": jax.ShapeDtypeStruct(big.shape, big.dtype, sharding=NamedSharding(mesh1, P()))}
@@ -574,8 +577,9 @@ def _check_aged_profiles_and_manifest_domain_validation(
     ts_ctx = ts.Context({"cache_pool#ocdbt": {"total_bytes_limit": 0}})
     ts.open(ts_spec, create=True, delete_existing=True, context=ts_ctx).result()[...].write(
         np.zeros((2, 4), dtype=np.uint8)).result()
-    with pytest.raises(_planes.CorruptPlanesManifest):
-        Checkpoints(str(dom_dir)).stored(1)
+    for reading in (warm, Checkpoints(str(dom_dir))):
+        with pytest.raises(_planes.CorruptPlanesManifest):
+            reading.stored(1)
     with pytest.raises(_planes.CorruptPlanesManifest):
         Checkpoints(str(dom_dir)).restore(None, 1)
     with pytest.raises(_planes.CorruptPlanesManifest):

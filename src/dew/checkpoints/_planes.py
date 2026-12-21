@@ -720,18 +720,23 @@ async def place_plane_slice(
     }
 
 
-def validate_step_planes(root: epath.Path, *, use_zarr3: bool) -> None:
+def validate_step_planes(root: epath.Path, *, use_zarr3: bool) -> tuple[tuple[str, str], ...]:
     """Check every `_planes` manifest under the step directory `root` against its item's stored plane domains
     (`open_validated_plane_stores`), raising `CorruptPlanesManifest` where one disagrees, as a read of the
     step's metadata takes it (`Checkpoints.stored`) before any template or restore trusts its shapes (row
-    19176). Dew's items are OCDBT stores, Zarr 3 where `use_zarr3` (the local tier's)."""
+    19176). Dew's items are OCDBT stores, Zarr 3 where `use_zarr3` (the local tier's). What it validated:
+    each manifest's item and its text, by which a read of the step's metadata is kept."""
     directories = _manifested(root)
-    if directories:
-        run_sync(_validated_directories(directories, use_zarr3))
+    if not directories:
+        return ()
+    manifests = run_sync(_validated_directories(directories, use_zarr3))
+    return tuple(sorted((directory.name, json.dumps(manifest, sort_keys=True))
+                        for directory, manifest in zip(directories, manifests, strict=True)))
 
 
-async def _validated_directories(directories: Sequence[epath.Path], use_zarr3: bool) -> None:
-    """`validate_step_planes` over `directories`, items' directories each holding a `_planes` manifest."""
+async def _validated_directories(directories: Sequence[epath.Path], use_zarr3: bool) -> list[Mapping]:
+    """`validate_step_planes` over `directories`, items' directories each holding a `_planes` manifest: their
+    manifests, each validated."""
     context = ts.Context({"cache_pool#ocdbt": {"total_bytes_limit": 0}})
 
     def info(directory: epath.Path, name: str) -> ocp.type_handlers.ParamInfo:
@@ -747,3 +752,4 @@ async def _validated_directories(directories: Sequence[epath.Path], use_zarr3: b
             assert isinstance(desc, Mapping)
             checks.append(open_validated_plane_stores(info(directory, manifest_name(key)), desc))
     await asyncio.gather(*checks)
+    return manifests

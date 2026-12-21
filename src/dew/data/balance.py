@@ -27,7 +27,7 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import JSON, integer
+from dew._records import JSON, integer, record
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
@@ -172,12 +172,15 @@ def prior_dealings(phase: int, dealings: Mapping[int, str]) -> tuple[str, ...]:
     return tuple(dealings.get(index, WorkBalance.DEALING) for index in range(phase))
 
 
-def carried_dealings(plans: Sequence[object], phase: int, alike: Callable[[int, Mapping], bool]
+def carried_dealings(saved: Mapping[str, object], phase: int, alike: Callable[[int, Mapping], bool]
                      ) -> tuple[dict[str, list], dict[int, str]]:
     """The plans and balance dealings of the phases before `phase` a restart carries (row 19276): each phase's
-    saved plan (`plans`) that `alike` admits, dealt by the rule it was drawn by (`resolved_dealing`), so a
-    later phase continuing a corpus they share reads it as the run did; any other phase none, dealt by the
-    run's own rule. The plans ride the restart's position, its own phase planless."""
+    plan of a saved position's (`saved`, its plan record) that `alike` admits, dealt by the rule it was drawn
+    by (`resolved_dealing`), so a later phase continuing a corpus they share reads it as the run did; any
+    other phase none, dealt by the run's own rule. The plans ride the restart's position, its own phase
+    planless."""
+    plans = saved.get("phases") if "phases" in saved else [saved]
+    plans = plans if isinstance(plans, list) else []
     carried: list[Mapping | None] = []
     dealings: dict[int, str] = {}
     for index in range(phase):
@@ -189,6 +192,11 @@ def carried_dealings(plans: Sequence[object], phase: int, alike: Callable[[int, 
         else:
             carried.append(None)
     return {"phases": [*carried, None]}, dealings
+
+
+def plan_dealing(plan: Mapping[str, object]) -> str:
+    """The balance dealing a saved plan's rules state (`resolved_dealing`)."""
+    return resolved_dealing(record(plan.get("rules", {}), "saved data plan rules"))
 
 
 def matched_dealings(saved: bytes, phase: int,

@@ -120,7 +120,9 @@ def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_t
         return None if jump.rung == release else 1
 
     fake.jumped, fake.asked_jump = jumped, asked_jump
+    # Its start asks no other effort (`at_default_effort`: one compiling at a single device's).
     fake.at, fake.floored = (lambda rung: None), (lambda *args: None)
+    fake.at_default_effort = lambda start, ask: None
     split, _ = FitSearch.jumps(fake, start, None, narrow=True, group=None, candidates=(1,), named=["start"],
                                ask=None, parted=lambda rung: None)
     assert split == 1 and fake.asked == [start, release, recomputing], fake.asked

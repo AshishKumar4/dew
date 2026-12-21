@@ -1465,10 +1465,13 @@ class GlobalStream(Cursored):
         themselves."""
         return self._plan.identity()
 
-    def reads_alike(self, plan: Mapping[str, object]) -> bool:
-        """Whether this read makes again the rows a saved `plan` made (`plan_alike`): no reader opened."""
+    def reads_alike(self, plan: Mapping[str, object], records: int) -> bool:
+        """Whether this read makes again the rows a saved `plan` made to `records` (`plan_alike`), lowered
+        there under its dealing to name its rules, none of it started or restored."""
+        from dew.data.balance import plan_dealing
         from dew.data.plan import plan_alike
-        return plan_alike(self._base_plan, plan, self._resume)
+        made = self._open(records, balance_dealing=plan_dealing(plan))
+        return plan_alike(self._base_plan, plan, self._resume, made.rules)
 
     def set_state(self, state: bytes) -> None:
         saved = _position.read(state)
@@ -1538,7 +1541,7 @@ class GlobalReader(Protocol):
     def seek(self, records: int) -> None: ...
     def close(self) -> None: ...
     def identity(self) -> str: ...
-    def reads_alike(self, plan: Mapping[str, object]) -> bool: ...
+    def reads_alike(self, plan: Mapping[str, object], records: int) -> bool: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1994,14 +1997,11 @@ class PhasedStream(Cursored):
         if place is None or place.plan is None:
             return None, self._dealings
         from dew.data.balance import carried_dealings
-
-        plans = place.plan.get("phases") if "phases" in place.plan else [place.plan]
         done = [end for _, end in place.completed]
-        if len(done) < phase and place.records == self._start(len(done) + 1):
-            done.append(place.records)
-        return carried_dealings(plans if isinstance(plans, list) else [], phase, lambda index, plan: (
-            index < len(done) and done[index] == self._start(index + 1)
-            and self._stream(index).reads_alike(plan)))
+        done += [place.records] if len(done) < phase and place.records == self._start(len(done) + 1) else []
+        return carried_dealings(place.plan, phase, lambda index, plan: (
+            index < len(done) and done[index] == self._start(index + 1) and self._stream(index).reads_alike(
+                plan, done[index] - self._start(index) - place.shifted.get(index, 0))))
 
     def _order(self, phase: int, shifts: Mapping[int, int], dealings: Mapping[int, str] | None = None) -> str:
         """Phase `phase`'s order where a restart opened the phases past `shifts` dealt by `dealings`."""

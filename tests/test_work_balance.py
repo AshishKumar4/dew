@@ -1986,6 +1986,24 @@ def test_a_phased_read_refusing_a_later_phases_windows_reads_on_in_the_phase_it_
         assert "rules.windows" in why.value.differs, why.value.differs
         assert indices(running, 4) == whole[1:]
 
+    # A restart past a finished phase an earlier Dew saved under no windows rule, its phases one global order
+    # (`Phases`, `PhasedStream.restarted`), carries no plan of that phase, whose lowering this run reads
+    # otherwise (`reads_alike`), so the restart's own cursor restores and reads on (row 19276).
+    from dew.data.pipeline import Phases
+
+    ordered = compile(Pipeline(Phases((Pipeline(Memory(corpus(100)), name="b").shuffle(3, window=8).repeat(),
+                                       Pipeline(Memory(corpus(0)), name="a").repeat()), (2, None))).batch(4),
+                      read="indexed", loading=READ)
+    with contextlib.closing(ordered.train(DataPartition())) as saving:
+        indices(saving, 3)
+        saved = saving.get_state()
+    past = json.dumps(earlier(json.loads(saved))).encode()
+    assert any(held.get("windows") == "pass-remainder" for held in plan_rules(saved))
+    assert not any(held.get("windows") for held in plan_rules(past))
+    with contextlib.closing(ordered.train(DataPartition())) as again:
+        again.set_state(again.restarted(3, past))
+        assert len(indices(again, 2)) == 2
+
 
 class Stated(pygrain.MapDataset):
     """Rows of `count` records whose source states their spec, as an indexed source that exposes one does."""

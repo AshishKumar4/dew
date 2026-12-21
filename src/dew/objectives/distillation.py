@@ -495,19 +495,22 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
         return {name: value for name, value in teacher.items() if name != "params"}
 
     def _validate_shared(self, student: Variables, teacher: Variables | None, *,
-                         require_teacher_leaves: bool) -> None:
-        """Refuse a `shared_frozen` path that is no frozen leaf of the student's, is trainable there too,
-        or that the teacher holds as another leaf, by shape and dtype (`_leaf_spec`, no host leaf read); one
+                         require_teacher_leaves: bool, drawn: bool = False) -> None:
+        """Refuse a `shared_frozen` path that is no frozen leaf of the student's (`FROZEN`; a fresh draw's,
+        `drawn`, holding its frozen leaves among its parameters, `_shared_leaf`), is trainable there too, or
+        that the teacher holds as another leaf, by shape and dtype (`_leaf_spec`, no host leaf read); one
         `teacher` holds none of where its leaves are `require_teacher_leaves`."""
         if not self.shared_frozen:
             return
         frozen = student.get(FROZEN)
+        if not drawn and not isinstance(frozen, Mapping):
+            raise ValueError("shared_frozen shares the student's frozen leaves, and it holds none (FROZEN)")
         student_params = student.get("params")
         teacher_params = teacher.get("params") if isinstance(teacher, Mapping) else None
         for path in self.shared_frozen:
             s_leaf = _shared_leaf(student, path)
             if s_leaf is None or isinstance(s_leaf, Mapping):
-                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is not a leaf of the student's")
+                raise ValueError(f"shared_frozen path {'/'.join(path)!r} is no frozen leaf of the student's")
             if (isinstance(frozen, Mapping) and isinstance(student_params, Mapping)
                     and at_path(student_params, path) is not None):
                 raise ValueError(f"shared_frozen path {'/'.join(path)!r} cannot also be trainable in params")
@@ -574,9 +577,10 @@ class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generi
             teacher_tree = self._prune_teacher(self.teacher.init(teacher_key, given))
         elif self.shared_frozen:
             # A teacher drawn anew: each leaf it shares drawn as the student's is, refused otherwise, then
-            # held as the student's alone.
+            # held as the student's alone; the student's frozen leaves among its parameters where it is drawn
+            # anew too (`fresh_draw`, its axes' draw).
             drawn = self.teacher.init(teacher_key, teacher_held)
-            self._validate_shared(student_tree, drawn, require_teacher_leaves=True)
+            self._validate_shared(student_tree, drawn, require_teacher_leaves=True, drawn=fresh_draw)
             teacher_tree = self._prune_teacher(drawn)
         else:
             teacher_tree = self.teacher.init(teacher_key, teacher_held)
