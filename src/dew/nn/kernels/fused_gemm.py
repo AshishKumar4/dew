@@ -223,6 +223,11 @@ class Analysis:
         denied = (error.choice, error.kernel, tuple(error.refusals)) if stage else None
         return cls(None, None, None, refused=str(error), denied=denied)
 
+    @property
+    def template(self) -> bool:
+        """Whether the product has an accepted native launch for this region."""
+        return self.launch is not None and self.launch.refusal is None and self.launch.kernel != "xla"
+
 
 def analysis(region, *inputs) -> Analysis:
     """`fused(region, *inputs)` traced for its shapes alone, nothing run: what its selectors decide, and
