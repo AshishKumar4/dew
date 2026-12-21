@@ -629,9 +629,14 @@ def test_a_gathered_sum_over_more_tokens_than_a_grids_y_takes_launches_them_alon
 
     with generation.assumed("sm100"), refusals.scope():
         lowered = lowered_for(combined, args, "sm100")
-    grids = [mosaic_grid(call.ir) for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
-    assert grids and all(x >= tokens and y <= launches.CUDA_GRID[1] and z <= launches.CUDA_GRID[2]
-                         for x, y, z in grids), grids
+    calls = kernel_calls(lowered, unrun=True)
+    rime_gather = [call for call in calls if call.kind == "rime" and call.name == "gather_row"]
+    if rime_gather:
+        assert any((tokens, routes) in call.operands for call in rime_gather), rime_gather
+    else:
+        grids = [mosaic_grid(call.ir) for call in calls if call.kind == "mosaic_gpu"]
+        assert grids and all(x >= tokens and y <= launches.CUDA_GRID[1] and z <= launches.CUDA_GRID[2]
+                             for x, y, z in grids), grids
 
 
 def test_a_mosaic_grid_folded_past_z_is_ordered_within_cudas_grid():

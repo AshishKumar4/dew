@@ -560,23 +560,39 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
                          f"{None if weights is None else weights.shape}, initial "
                          f"{None if initial is None else initial.shape}")
     stored = operands[0].dtype if dtype is None else jnp.dtype(dtype)
-    del name, interpret, mosaic
     src = operands[0]
-    tbl = operands[1].astype(jnp.int32)
-    w = operands[2].astype(jnp.float32) if scaled else None
-    init = operands[-1].astype(src.dtype) if started else None
-    if src.dtype in (jnp.bfloat16, jnp.float16, jnp.float32):
+    if stored == src.dtype and src.dtype in (jnp.bfloat16, jnp.float16, jnp.float32):
         from dew._rime import composites
 
-        out = composites.gather_row(src, tbl, kind="gather_sum", weights=w, initial=init)
-        return out if out.dtype == stored else out.astype(stored)
-    wide = functools.reduce(jnp.promote_types, (stored, src.dtype, jnp.float32,
+        tbl = operands[1].astype(jnp.int32)
+        w = operands[2].astype(jnp.float32) if scaled else None
+        init = operands[-1].astype(src.dtype) if started else None
+        return composites.gather_row(src, tbl, kind="gather_sum", weights=w, initial=init)
+    wide = functools.reduce(jnp.promote_types, (stored, operands[0].dtype, jnp.float32,
                                                 *(each.dtype for each in operands[2:])))
-    gathered = src[tbl].astype(wide)
-    acc = jnp.sum(gathered * operands[2].astype(wide)[:, :, None] if scaled else gathered, axis=1)
-    if started:
-        acc = acc + operands[-1].astype(wide)
-    return acc.astype(stored)
+    direct, tile, live, grid = gather_plan(_target(), width, tokens, routes, started=started, mosaic=mosaic)
+    out_type = outputs.output(stored, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
+
+    def entry(source, table_ref, *refs):
+        *inputs, out = refs
+        scale, first = (inputs[0] if scaled else None), (inputs[-1] if started else None)
+        t = _program(direct, 0)
+        span = _Span.of(direct, _program(direct, 1) * tile, tile, width)
+
+        def term(k: int) -> jax.Array:
+            value = span.load(source, table_ref[t, k]).astype(wide)
+            return value if scale is None else value * scale[t, k].astype(wide)
+
+        total = term(0) if first is None else span.load(first, t).astype(wide) + term(0)
+        for k in range(1, routes):
+            total = total + term(k)
+        span.store(out, t, total)
+
+    if direct:
+        (summed_rows,) = _warpgroup(entry, operands, (out_type,), name=name, grid=grid, width=tile,
+                                    vectors=live, interpret=interpret)
+        return summed_rows
+    return _masked(entry, operands, out_type, name=name, grid=grid, warps=_warps(), interpret=interpret)
 
 
 def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, name: str, interpret: bool,
