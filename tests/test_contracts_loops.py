@@ -487,8 +487,11 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
 def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
     """With `Loop.remat=False` and a saving `RematPolicy`, later residual-read passes retain their sub-block
     pullbacks via `jax.vjp(..., saveable_args=False)` without duplicating `finished`/`fixed` across
-    sub-blocks, matching an independent unrolled (`layer_scan='plain'`) reference on both VJP and JVP."""
-    from reference_error import as_given, assert_as_exact, dew_path
+    sub-blocks, computing what an independent unrolled (`layer_scan='plain'`) reference computes on both VJP
+    and JVP: in float64, where the two programs' sums differ by their order alone (in float32 their errors
+    against float64 are of no one ratio over draws: paired, K=6's scalars and two gradients resolve in no
+    512 seeds, K=2's in 512)."""
+    import numpy as np
     from test_loop import VOCAB, tiny
     from test_residual_reads import moved_reads
 
@@ -508,7 +511,6 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
                "mlp_features": 64, "loop": loop_cfg}
     m_saved = tiny(**wide_kw, dtype="float32", remat=pol)
     m_ref = tiny(**wide_kw, dtype="float32", remat=None)
-    m_f64 = tiny(**wide_kw, dtype="float64", remat=None)
 
     init_saved = jax.jit(lambda k, tok: m_ref.init(k, tok, train=True))
 
@@ -539,19 +541,14 @@ def test_a_later_pass_without_loop_remat_reuses_saved_pullbacks():
 
         return jax.jit(_run)
 
-    run_saved = _eval(m_saved, scan_mode="scanned", forward_jvp=True)
-    run_ref = dew_path(_eval(m_ref, scan_mode="plain", forward_jvp=False))
-    run_f64 = as_given(_eval(m_f64, scan_mode="plain", wide=True, forward_jvp=False))
-    for k_passes in (2, 6):
-        k_arr = jnp.int32(k_passes)
-        assert_as_exact(
-            run_saved,
-            run_ref,
-            lambda seed, _k=k_arr: (*_draw(seed), _k),
-            f"saved later-pass pullbacks K={k_passes}",
-            seeds=8,
-            truth_fn=run_f64,
-        )
+    run_saved = _eval(m_saved.clone(dtype=jnp.float64), scan_mode="scanned", wide=True, forward_jvp=True)
+    run_ref = _eval(m_ref.clone(dtype=jnp.float64), scan_mode="plain", wide=True, forward_jvp=False)
+    with jax.enable_x64(new_val=True):
+        for k_passes, seed in ((2, 0), (2, 1), (6, 0), (6, 1)):
+            given = (*_draw(seed), jnp.int32(k_passes))
+            jax.tree.map(functools.partial(np.testing.assert_allclose, rtol=1e-9, atol=1e-12,
+                                           err_msg=f"saved later-pass pullbacks K={k_passes}"),
+                         run_saved(*given), run_ref(*given))
 
     # Confirm no sub-block scan duplicates the `[blocks, B, S, D]` finished bank across sub-blocks.
     v0, t0, c0, _ = _draw(0)
