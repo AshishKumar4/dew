@@ -491,7 +491,7 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     with generation.assumed(mosaic):
         op = merged._mosaic_op(launch, mosaic)
         ba = op.bind(launch.padded, launch.stacked, ())
-        with refusals.kept():
+        with refusals.scope():
             refusals.keep_refusal(op, ba, merged.MergeConfig(base_block))
             assert merged.launch_work(eq, mosaic) == alt_work
             assert merged.priced_launch(launch, mosaic) == alt_cand.seconds
