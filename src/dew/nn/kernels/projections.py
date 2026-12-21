@@ -1609,6 +1609,14 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     key = inputs, weight, original, before, held, norm, precision, interpret_on_cpu, choice_context()
 
     def priced():
+        from dew.nn.kernels import norm_swiglu
+
+        output = inputs.update(shape=(inputs.shape[0], weight.shape[-1]))
+        case = norm_swiglu.norm_case(output, norm.scale, norm.dtype or dtype, axes=None)
+        if selection.selected(norm_swiglu.NORM, case) is not norm_swiglu.FUSED_NORM:
+            # Only the row launch consumes a supplied total. The portable
+            # norm forms its own reduction from the rounded projection.
+            return False
         return gemm_route.stores_consumer(inputs, weight, original, after, outputs, norm,
                                           prologue=before, applied=held, precision=precision,
                                           interpret_on_cpu=interpret_on_cpu)

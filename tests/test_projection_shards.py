@@ -345,8 +345,11 @@ def test_a_gathered_bf16_projection_prices_the_dots_its_shards_run():
         step = jax.jit(with_gradients(project)).trace(x, w, dy)
         compiled = step.lower().compile()
     assert preview is projections._Placement.LOCAL_DOT
-    dots = [eq.outvars[0].aval for eq in equations(step.jaxpr.jaxpr) if eq.primitive is jax.lax.dot_general_p]
-    assert len(dots) == 3 and all(dot.dtype == jnp.bfloat16 for dot in dots)
+    # A retained primal can occur in more than one differentiated body.
+    # Matrix gradients can also be formed transposed.
+    dots = {eq.outvars[0].aval for eq in equations(step.jaxpr.jaxpr) if eq.primitive is jax.lax.dot_general_p}
+    assert {(math.prod(dot.shape), dot.dtype) for dot in dots} == {
+        (size, jnp.dtype(jnp.bfloat16)) for size in (dy.size // 2, x.size // 2, w.size)}
     assert {kind for kind, _ in _transfers(compiled)} == {"all-gather", "reduce-scatter"}
     assert compiled.memory_analysis().temp_size_in_bytes < x.size * jnp.dtype(jnp.float32).itemsize // 2
 
