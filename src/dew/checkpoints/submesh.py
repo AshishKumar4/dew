@@ -342,7 +342,8 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         if plane_idx:
             exp_infos = [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_idx]
             exp_metas, sharding_map = await asyncio.gather(
-                super().metadata(exp_infos), read_json_manifest(infos[0], SHARDINGS))
+                ocp.type_handlers.NumpyHandler().metadata(exp_infos),
+                read_json_manifest(infos[0], SHARDINGS))
             for i, exp_meta in zip(plane_idx, exp_metas, strict=True):
                 key = manifest_key(infos[i].name)
                 desc = manifest[key]

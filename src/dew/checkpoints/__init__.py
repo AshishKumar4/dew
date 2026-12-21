@@ -1680,7 +1680,7 @@ class Checkpoints:
             path = tuple(tree.split('/'))
             templates = None if held is None else held.get(tree, {})
             collections = _at(restored, path)
-            if collections is None and templates:
+            if collections is None and names and (templates is None or templates):
                 collections = {}
             if isinstance(collections, Mapping):
                 wanted = names if templates is None else {name: names[name] for name in templates}
