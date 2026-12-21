@@ -203,6 +203,10 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
         leaves, structure = jax.tree.flatten((x, inputs, held))
         rows = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array | np.ndarray)]
 
+        # Read as no step's compute copies stand in for them (`COPIES`): a read through a copy reads no
+        # master, and every read here states the dtype it computes the master in.
+        uncopied = {name: tree for name, tree in model.variables.items() if name != COPIES}
+
         def one_pass(matrices, given):
             tree = {**flatten_dict(nn.unbox(params)), **dict(zip(paths, matrices, strict=True))}
             handed = list(leaves)
@@ -210,7 +214,7 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
                 handed[index] = value
             entering, read, published = jax.tree.unflatten(structure, handed)
             out = unbound.apply(
-                {**model.variables, 'params': unflatten_dict(tree)}, entering, method=_one_pass, span=span,
+                {**uncopied, 'params': unflatten_dict(tree)}, entering, method=_one_pass, span=span,
                 train=train, inputs=read, store=None if published is None else dict(published),
                 mutable=mutable, rngs=rngs)
             # What the pass computes and the collections it makes: a collection it was handed comes back
@@ -455,8 +459,10 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
     Mamba layer's `A_log`) whole, its uses' gradients reduced as an Auto axis reduces them. A handed copy is
     read as the caller made it: its gradient is its own; where the caller holds a compute copy of it at its
     path (`COPIES`), that copy is handed over beside it, which the passes' reads take
-    (`dew.nn.copies.read_narrow`), and a matrix gathered for its summed reads gathers its copy alike; a leaf
-    the region places otherwise drops its copy, and one it reads as stored keeps it."""
+    (`dew.nn.copies.read_narrow`), and a matrix gathered for its summed reads gathers its copy in its own
+    place where every read narrows to it (row 19288: the fp32 master gathered beside it, read by no forward,
+    was a collective XLA keeps); a leaf the region places otherwise drops its copy, and one it reads as
+    stored keeps it."""
     layout, mesh, scope, decoder, span = gathering
     loop = decoder.loop
     handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
@@ -486,16 +492,21 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
         reduced = summed and path not in reads.mixed
         spec = layout.leaf_spec(mesh, keys, raw)
+        dtype = reads.dtypes.get(path) if reduced else None
         if reduced and copy is not None:
-            # The copy gathered as its master, gathered as stored, which each of the passes' reads takes
-            # through the copy (`dew.nn.copies.read_narrow`): the master's gather is then read by no forward,
-            # and its transpose reduce-scatters the passes' widened sum once.
-            copies[path] = gathered_over(unboxed(copy), spec, axes)
-            return gathered_over(raw, spec, axes, reduced=True)
+            # Where every read narrows to the copy's dtype, the copy's shards gathered in the master's place
+            # (`gathered_over`'s `copy`), so the master never moves; else the master gathered as stored for
+            # its other reads. Either way its transpose reduce-scatters the passes' widened sum once, and the
+            # copy each pass's narrowing reads take (`dew.nn.copies.read_narrow`) is the gathered bits' cast,
+            # no second gather.
+            held = unboxed(copy)
+            master = gathered_over(raw, spec, axes, reduced=True,
+                                   **({"dtype": dtype, "copy": held} if dtype == held.dtype else {}))
+            copies[path] = master.astype(held.dtype)
+            return master
         # A matrix gathered in the narrower dtype its reads compute it in is narrowed where a copy of it
         # would be read (`sharding.narrowly`'s cast, under `NARROW_READ`), so a step's plan gives it one.
-        return gathered_over(raw, spec, axes, reduced=reduced,
-                             dtype=reads.dtypes.get(path) if reduced else None)
+        return gathered_over(raw, spec, axes, reduced=reduced, dtype=dtype)
 
     params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
                                               is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
