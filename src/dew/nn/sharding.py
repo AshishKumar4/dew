@@ -1209,22 +1209,22 @@ def leading_row(stacked, index: tuple[int, ...]):
         *(tuple(a for a in mesh_axes(entry) if a in exp) or None for entry in lead_parts),
         *(None,) * (stacked.ndim - len(index)),
     )
-    normalized = tuple(idx % stacked.shape[d] for d, idx in enumerate(index))
+    normalized = tuple(pos % stacked.shape[d] for d, pos in enumerate(index))
 
     def take_one(local):
-        owns = jnp.asarray(True)
+        owns = jnp.bool_(True)
         loc_idx: list[int | jax.Array] = []
-        for d, idx in enumerate(normalized):
+        for d, pos in enumerate(normalized):
             dim_axes = tuple(a for a in mesh_axes(lead_parts[d]) if a in exp)
             if not dim_axes:
-                loc_idx.append(idx)
+                loc_idx.append(pos)
                 continue
             shards = math.prod(raw.mesh.shape[a] for a in dim_axes)
             local_dim = stacked.shape[d] // shards
             rank = jax.lax.axis_index(dim_axes[0] if len(dim_axes) == 1 else dim_axes)
             start = rank * local_dim
-            owns = owns & (idx >= start) & (idx < start + local_dim)
-            loc_idx.append(jnp.clip(idx - start, 0, local_dim - 1))
+            owns = owns & (pos >= start) & (pos < start + local_dim)
+            loc_idx.append(jnp.clip(pos - start, 0, local_dim - 1))
         inner_mesh = jax.sharding.get_abstract_mesh()
         inner_out = jax.sharding.NamedSharding(inner_mesh, out_sharding.spec)
         row = local.at[tuple(loc_idx)].get(out_sharding=inner_out)
@@ -1234,8 +1234,10 @@ def leading_row(stacked, index: tuple[int, ...]):
         contrib = jnp.where(owns, row, jnp.zeros((), row.dtype))
         return jax.lax.psum(contrib, lead_axes)
 
+    from dew.nn.kernels.options import owned_program
+
     with typed_mesh(stacked):
-        return jax.jit(jax.shard_map(
+        return owned_program(jax.shard_map(
             take_one, mesh=raw.mesh, axis_names=frozenset(lead_axes),
             in_specs=(lead_spec,), out_specs=jax.sharding.PartitionSpec(), check_vma=False,
         ))(stacked)

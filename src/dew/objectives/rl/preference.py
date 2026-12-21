@@ -115,8 +115,8 @@ def _row_sequence_reduce(anchor: jax.Array, operands: tuple[jax.Array, ...], loc
     seq_axis = seq_exp[0] if len(seq_exp) == 1 else seq_exp
 
     def mapped(*args):
-        result = local_fn(*args)
-        return jax.tree.map(lambda leaf: jax.lax.psum(leaf, seq_axis), result) if seq_exp else result
+        reduced = local_fn(*args)
+        return jax.tree.map(lambda leaf: jax.lax.psum(leaf, seq_axis), reduced) if seq_exp else reduced
 
     out_specs = jax.tree.map(lambda _: out_spec, out_tree)
     with anchor_mesh_scope(anchor)[0]:

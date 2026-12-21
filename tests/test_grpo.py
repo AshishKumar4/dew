@@ -384,8 +384,6 @@ def _check_ppo_rescoring_and_kl_advantage_skip(sched_mod, sessions_mod) -> None:
 def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
     """Verify PPO critic `ForkedCalls` contract on live `share`, unified admission+pack share policy on phase
     switch, and unit-temperature synchronous rescoring when rollouts carry recorded top-p support."""
-    import dataclasses
-
     import optax
     from flax import linen as nn
 
@@ -412,8 +410,8 @@ def _check_scheduler_prefix_and_support_rescore(sched_mod, task_batch) -> None:
                                    mlp_features=16, max_seq_len=16)
     ppo_nofork = PPOObjective(fork_actor, 12, critic=_NoForkCritic())
     assert ppo_nofork.actor.shares_prefixes(train=True) and not ppo_nofork.shares_prefixes(train=True)
-    assert sched_mod._objective_shares(ppo_nofork, True) is False
-    assert sched_mod._objective_shares(ppo_nofork.actor, False) is True
+    assert sched_mod._objective_shares(ppo_nofork, train=True) is False
+    assert sched_mod._objective_shares(ppo_nofork.actor, train=False) is True
 
     class _SupportCollector:
         width = 12

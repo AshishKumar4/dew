@@ -992,6 +992,7 @@ def _check_sequence_conv_reduced_slice_and_stage_row(P, seq_mesh, stage_mesh, rn
         exp_red = jax.device_put(
             jnp.asarray(x_np), NamedSharding(exp_seq_mesh, P(None, "sequence", None, reduced={"fsdp"})))
         exp_sliced = jax.jit(lambda t: slice_sequence(t, 0, 4))(exp_red)
+    assert isinstance(exp_sliced.sharding, NamedSharding)
     assert exp_sliced.sharding.spec == P(None, "sequence", None, reduced={"fsdp"})
     np.testing.assert_allclose(np.asarray(exp_sliced), x_np[:, :4], rtol=0, atol=0)
     assert got_c.sharding.spec == P("fsdp", "sequence", None)
