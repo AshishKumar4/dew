@@ -65,16 +65,16 @@ class LowRank:
     def added(self, out: jax.Array, x, product: Product, scatter=None) -> jax.Array:
         """`out`, the bank's product of the rows `x`, with the update of the same rows added, each output row
         where `scatter` places the product's."""
-        rows = x if self.seeds is None else self._dropped(x)
+        rows = x if self.seeds is None else self._dropped(x, self.seeds)
         delta = product(product(rows, self.a), self.b, scatter)
         return out + (jnp.asarray(self.site.scale, delta.dtype) * delta).astype(out.dtype)
 
-    def _dropped(self, rows: jax.Array) -> jax.Array:
+    def _dropped(self, rows: jax.Array, seeds: jax.Array) -> jax.Array:
         """`rows` (whole, `[rows, in]`) dropped at the site's rate, as `dropout.Dropout` drops a layer's
         input, the mask drawn from the first of the seeds the device holds."""
         keep = 1.0 - self.site.rate
         key = jax.random.key(lax.convert_element_type(
-            lax.stop_gradient(self.seeds[0]) * jnp.float32(2 ** 24), jnp.uint32))
+            lax.stop_gradient(seeds[0]) * jnp.float32(2 ** 24), jnp.uint32))
         return lax.select(kept(key, keep, rows.shape), rows / jnp.asarray(keep, rows.dtype),
                           jnp.zeros_like(rows))
 

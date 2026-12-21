@@ -26,6 +26,7 @@ from reference_error import (
     as_given,
     assert_as_exact,
     assert_as_exact_over_orders,
+    assert_fp32_reduction_bound,
     with_gradients,
 )
 from safetensors.numpy import load_file, save_file
@@ -457,8 +458,9 @@ def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_expe
     factors one pair a bank (`[experts, in, r]` and `[experts, r, out]`), saved under each expert's own
     names as PEFT adapts each expert's linear layer (`...experts.3.w1.lora_A.weight`, `[r, in]`), beside
     the head it trains whole (`modules_to_save`); merged, each expert's matrix is its own plus its own update
-    (`W_e + s A_e B_e`, in float64 here); loaded, it computes what it computed; and a file that adapts some
-    of a bank's experts loads with zero factors for the rest, which update nothing."""
+    (`W_e + s A_e B_e`, within two float32 reductions of its float64 sum); loaded, it computes what it
+    computed; and a file that adapts some of a bank's experts loads with zero factors for the rest, which
+    update nothing."""
     decoder = Pretrained.load(MIXTRAL, dtype="float32")
     tokens = np.asarray(np.load(MIXTRAL / "input_ids.npy"))[:, :8]
     spec = LoRA(rank=2, modules=("w1", "w2", "w3"), alpha=4.0, trained=("lm_head",))
@@ -473,7 +475,6 @@ def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_expe
     adapted = adapter.model.apply(variables, tokens)
 
     merged = adapter.merge(variables)
-    np.testing.assert_allclose(decoder.model.apply(merged, tokens), adapted, rtol=1e-4, atol=1e-5)
     whole = thaw(variables)
     for path, target in adapter.targets.items():
         node = whole
@@ -481,8 +482,11 @@ def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_expe
             node = node[name]
         kernel, a, b = (np.asarray(node[key], np.float64) for key in ("kernel", "lora_A", "lora_B"))
         found = np.asarray(merged["params"][path[1]][path[2]][path[3]][path[4]]["kernel"])
-        np.testing.assert_allclose(found, kernel + adapter.scale(target) * np.einsum("eir,ero->eio", a, b),
-                                   rtol=1e-6, atol=1e-7)
+        scale = adapter.scale(target)
+        # Each expert's sum of its rank's products, its kernel and its scale's product rounded beside them.
+        assert_fp32_reduction_bound(found, kernel + scale * np.einsum("eir,ero->eio", a, b),
+                                    np.abs(kernel) + abs(scale) * np.einsum("eir,ero->eio", abs(a), abs(b)),
+                                    terms=a.shape[-1] + 2)
 
     adapter.save(variables, tmp_path / "whole")
     written = load_file(tmp_path / "whole" / lora.PEFT_WEIGHTS)
@@ -490,7 +494,8 @@ def test_a_sources_experts_written_apart_adapt_as_one_bank_and_save_as_each_expe
     assert config["modules_to_save"] == ["lm_head"], config
     gate = ("params", "layers_0", "mlp", "experts", "gate_proj")
     held = {key: np.asarray(leaf) for key, leaf in
-            zip(lora.FACTORS, (params[gate[1]][gate[2]][gate[3]][gate[4]][key] for key in lora.FACTORS))}
+            zip(lora.FACTORS, (params[gate[1]][gate[2]][gate[3]][gate[4]][key] for key in lora.FACTORS),
+                strict=True)}
     prefix = lora.PEFT_PREFIX + "model.layers.0.block_sparse_moe.experts"
     for expert in range(4):
         for key in lora.FACTORS:

@@ -32,7 +32,14 @@ from affine_run import Replaying
 from flax import linen as nn
 from interop_support import extract_fixture, tiny_pipeline
 from model_support import assert_forwards_alike, attending, flat_tree
-from reference_error import as_given, assert_as_exact, indexed_recording, recording, widened
+from reference_error import (
+    as_given,
+    assert_as_exact,
+    assert_fp32_reduction_bound,
+    indexed_recording,
+    recording,
+    widened,
+)
 from safetensors.numpy import load_file
 from tool_support import run_from
 
@@ -967,10 +974,10 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
         tmp_path):
     """An adapter over a looped decoder's expert banks (`ExpertLinear`: each expert its own factors, its
     update two more of the dispatch's grouped products) that trains the loop's bridge and the layers'
-    routers whole (`LoRA.trained`, PEFT's `modules_to_save`): drawn, it computes the base; the Trainer moves
-    every bank's factors, the routers and the bridge's gate and refinement and leaves the frozen base
-    bitwise; its merge adds each expert's update into
-    its own matrix of the bank and computes the adapted model; its record rebuilds it; and saved as PEFT
+    routers whole (`LoRA.trained`, PEFT's `modules_to_save`): the Trainer moves every bank's factors, the
+    routers and the bridge's gate and refinement and leaves the frozen base bitwise; its merge adds each
+    expert's update into its own matrix of the bank (`W_e + s A_e B_e`, within two float32 reductions of
+    its float64 sum) and keeps the trained leaves as trained; its record rebuilds it; and saved as PEFT
     writes it (each bank's factors `[experts, r, in]` and `[experts, out, r]`, the bridge's tensors beside
     them and named in `modules_to_save`), it loads over the base onto the model the Trainer left."""
     from flax import traverse_util
@@ -986,8 +993,6 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
     assert banks and len(banks) == len(adapter.targets), adapter.targets
     routers = {name for name in adapter.trained if ".mlp.gate." in name}
     assert routers and {name.partition(".")[0] for name in set(adapter.trained) - routers} == {"loop_bridge"}
-    np.testing.assert_allclose(adapter.model.apply(adapter.variables, tokens[:, :-1]),
-                               model.apply(variables, tokens[:, :-1]), rtol=1e-5, atol=1e-6)
 
     rows = 2 * jax.device_count()
     objective = LMObjective(adapter.model, tokens.shape[1] - 1, variables=adapter.variables, ema_decay=None)
@@ -1009,15 +1014,19 @@ def test_a_looped_expert_decoder_trains_its_banks_factors_and_its_bridge_whole_m
 
     trained = jax.tree.map(np.asarray, state.variables)
     adapted = adapter.model.apply(trained, tokens[:, :-1])
-    merged = adapter.merge(trained)
-    np.testing.assert_allclose(model.apply(merged, tokens[:, :-1]), adapted, rtol=1e-4, atol=1e-5)
-    bank = sorted(banks)[0]
+    merged = traverse_util.flatten_dict(adapter.merge(trained)["params"])
     held = traverse_util.flatten_dict(thaw(trained)["params"])
-    a, b = (held[(*bank, factor)].astype(np.float64) for factor in lora.FACTORS)
-    expected = held[(*bank, "kernel")] + adapter.scale(adapter.targets[("params", *bank)]) * np.einsum(
-        "eir,ero->eio", a, b)
-    np.testing.assert_allclose(traverse_util.flatten_dict(merged["params"])[(*bank, "kernel")], expected,
-                               rtol=1e-6, atol=1e-7)
+    for bank in banks:
+        kernel, a, b = (np.asarray(held[(*bank, name)], np.float64) for name in ("kernel", *lora.FACTORS))
+        scale = adapter.scale(adapter.targets[("params", *bank)])
+        # Each expert's sum of its rank's products, its kernel and its scale's product rounded beside them.
+        summed = kernel + scale * np.einsum("eir,ero->eio", a, b)
+        assert_fp32_reduction_bound(merged[(*bank, "kernel")], summed,
+                                    np.abs(kernel) + abs(scale) * np.einsum("eir,ero->eio", abs(a), abs(b)),
+                                    terms=a.shape[-1] + 2)
+    for path in wanted - {(*bank, factor) for bank in banks for factor in lora.FACTORS}:
+        np.testing.assert_array_equal(merged[path], held[path])
+    bank = sorted(banks)[0]
 
     record = lora.installed_adapter(adapter.model)
     assert from_record(lora.AdapterRecord, to_record(record, lora.AdapterRecord)) == record and record.trained

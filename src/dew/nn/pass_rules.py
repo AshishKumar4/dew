@@ -270,11 +270,10 @@ class LoopBridge(nn.Module):
         def identity(_, shape, kind):
             return jnp.eye(shape[0], dtype=kind)
 
-        matrix, source, target, scale = (jax.lax.stop_gradient(held(*leaf)) for leaf in (
-            ('align_matrix', identity, (width, width), jnp.bfloat16),
-            ('align_src_mean', nn.initializers.zeros, (width,)),
-            ('align_dst_mean', nn.initializers.zeros, (width,)),
-            ('align_scale', nn.initializers.ones, (1,))))
+        matrix = jax.lax.stop_gradient(held('align_matrix', identity, (width, width), jnp.bfloat16))
+        source, target = (jax.lax.stop_gradient(held(name, nn.initializers.zeros, (width,)))
+                          for name in ('align_src_mean', 'align_dst_mean'))
+        scale = jax.lax.stop_gradient(held('align_scale', nn.initializers.ones, (1,)))
         logit = math.log(self.init_gate / (1.0 - self.init_gate))
         gate = held('gate_logit', nn.initializers.constant(logit), (self.knots,))
         down = held('adapter_a', nn.initializers.normal(width ** -0.5), (width, self.rank))

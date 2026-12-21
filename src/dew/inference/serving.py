@@ -104,7 +104,7 @@ from dew._records import JSON
 from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
 from dew.inference.engine import Timed, Waiting, normalized, reloaded, settled
-from dew.inference.pages import Pages, States
+from dew.inference.pages import Pages
 from dew.inference.serving_kernel import (
     Admission,
     Dense,
@@ -531,11 +531,6 @@ class Server:
         # Its rows' keys' PRNG implementation, and the trace states it was made under (`_context`).
         self.decode_steps, self.steps, self.prng, self._made_under = (decode_steps, 0, rows.placement.prng,
                                                                       _cache.carried())
-        plan = rows.placement.plan
-        self.written = decode_steps * (1 if plan is None else plan.block)
-        """The slots a drawing row's call writes at most: a token an iteration, a speculative block's `block`
-        (its pending token and the candidates its verify feeds), which its pages (`Row.due`) and its step's
-        reach hold."""
         self._waiting: Waiting[Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
         self.arrived: Callable[[], None] = _nothing
@@ -570,18 +565,7 @@ class Server:
                 opened, model, pad_id=self.pad_id, slots=slots, capacity=capacity, plan=rows.placement.plan,
                 impl=self.prng, types=(types := self._admitted_types())), variables)
             rows.check(shapes.decoder.cache)
-            held = {leaf_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(shapes.decoder.cache)}
-            self.group_fields = frozenset(name for name, leaf in GROUPS.items() if leaf in held)
-            """The group fields some layer reads whole (`dew.nn.kv_cache.GROUPS`), whose groups its cache
-            keeps beside the keys: the ones a served prompt's slot beside its tokens."""
-            self.keyed = ROUNDING_KEYS in held
-            """Whether a layer's decode cache holds its rows' rounding keys (`dew.nn.kv_cache.ROUNDING_KEYS`),
-            so a prompt's state follows its request's key, which then names its prefix too (`_prepared`)."""
-            self._reaches = isinstance(rows, PagedRows) or bool(held & SLOT_LEAVES)
-            """Whether a decoding step reads less of the cache at a shorter reach (`Dense.reach`): a pool's
-            rows through their tables' first pages, a dense row's slot leaves (a QSA layer's windows) at
-            their first entries; a dense cache of keys alone reads each row to its cursor whatever its
-            reach. A row drawing speculative blocks reaches the block its call writes (`written`)."""
+            self._read_leaves(rows, shapes.decoder.cache)
             # None selects the one mixed forward of `_mixed_step`.
             self.mixed_refusal = ("its prompts prefill on a mesh of their own" if prefill_mesh is not None
                                   else mixed_refusal(model, shapes, rows.placement))
@@ -601,6 +585,30 @@ class Server:
             self._types = types
             self._open()
             self._move_programs(self._formats)
+
+    def _read_leaves(self, rows: Rows, cache: Variables) -> None:
+        """What the server reads off its free slots' decode cache (`cache`, its types): the leaves a prompt's
+        slot holds beside its tokens and whether its steps read to a reach."""
+        held = {leaf_name(path) for path, _ in jax.tree_util.tree_leaves_with_path(cache)}
+        self.group_fields = frozenset(name for name, leaf in GROUPS.items() if leaf in held)
+        """The group fields some layer reads whole (`dew.nn.kv_cache.GROUPS`), whose groups its cache
+        keeps beside the keys: the ones a served prompt's slot beside its tokens."""
+        self.keyed = ROUNDING_KEYS in held
+        """Whether a layer's decode cache holds its rows' rounding keys (`dew.nn.kv_cache.ROUNDING_KEYS`),
+        so a prompt's state follows its request's key, which then names its prefix too (`_prepared`)."""
+        self._reaches = isinstance(rows, PagedRows) or bool(held & SLOT_LEAVES)
+        """Whether a decoding step reads less of the cache at a shorter reach (`Dense.reach`): a pool's
+        rows through their tables' first pages, a dense row's slot leaves (a QSA layer's windows) at
+        their first entries; a dense cache of keys alone reads each row to its cursor whatever its
+        reach. A row drawing speculative blocks reaches the block its call writes (`written`)."""
+
+    @property
+    def written(self) -> int:
+        """The slots a drawing row's call writes at most: a token an iteration, a speculative block's `block`
+        (its pending token and the candidates its verify feeds), which its pages (`Row.due`) and its step's
+        reach hold."""
+        plan = self.rows.placement.plan
+        return self.decode_steps * (1 if plan is None else plan.block)
 
     def _compile_steps(self, model: nn.Module, rows: Rows, shapes, decode_steps: int,
                        transforms: tuple[LogitsTransform, ...], stopping: Finishing,
@@ -2158,7 +2166,8 @@ def _pages_some(task: TextGeneration, paged: KVCache, capacity: int) -> bool:
     adapters = bool(adapter_names(sized))
 
     def opened(variables: Variables) -> Variables:
-        return empty_cache(sized, variables, 1, 0, False, jnp.full((1,), -1, jnp.int32) if adapters else None)
+        return empty_cache(sized, variables, 1, 0, drafter=False,
+                           adapters=jnp.full((1,), -1, jnp.int32) if adapters else None)
 
     with contextlib.nullcontext() if task.mesh is None else jax.set_mesh(task.mesh), whole():
         return is_paged(jax.eval_shape(opened, task.placed))

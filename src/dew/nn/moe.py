@@ -2144,7 +2144,7 @@ class ExpertProjection:
         # projections' its rows', the down projection's its hidden rows'.
         scales = tuple(next(held) if delayed else None for delayed in self.delayed)
         updates = (tuple(None if site is None else site.bound(held) for site in self.updates)
-                   or (None,) * len(self.delayed))
+                   if self.updates else (None,) * len(self.delayed))
         hidden_rows: list[jax.Array] = []
 
         def observed() -> tuple[jax.Array, ...]:

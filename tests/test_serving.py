@@ -1012,30 +1012,29 @@ def test_a_pool_its_rows_outgrow_preempts_the_row_seated_last_which_draws_what_i
         assert_same_draws(ticket.result(), alone)
 
 
-def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_them_to_their_reach(
-        monkeypatch):
-    """A server whose caller names no cache, its crossover at 16 slots (`SHARED_PAGES_FROM`): over rows of
-    128 slots it pages its rows itself (`_laid`), its pool beginning at a page a slot and doubling as its
-    rows' draws reach a second (`Server._grow_pool`), each decoding step reading its rows to the power of
-    two their slots reach (`Dense.reach`), every request drawing what it draws alone; a stack of recurrent
-    mixers alone, which keeps no keys to page, holds its rows whole."""
-    from dew.inference import serving
-    from dew.inference.serving import PagedRows, served_layout
+def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_them_to_their_reach():
+    """A server whose caller names no cache, over rows of the measured crossover's capacity
+    (`SHARED_PAGES_FROM`), pages its rows itself (`_laid`): its pool begins at a page a slot and doubles as
+    its rows' draws reach a second (`Server._grow_pool`), short rows holding a small part of the pool's
+    most, each decoding step reading its rows to the power of two their slots reach (`Dense.reach`), and
+    every request draws what it draws alone; a stack of recurrent mixers alone, which keeps no keys to page,
+    holds its rows whole."""
+    from dew.inference.serving import SHARED_PAGES_FROM, PagedRows, served_layout
 
-    monkeypatch.setattr(serving, "SHARED_PAGES_FROM", 16)
-    lone = task(Sampling(temperature=0.0))
-    server = Server.from_task(lone, slots=3, capacity=128)
+    lone = task(Sampling(temperature=0.0), capacity=SHARED_PAGES_FROM)
+    server = Server.from_task(lone, slots=3, capacity=SHARED_PAGES_FROM)
     assert isinstance(server.rows, PagedRows)
     begun = server.rows.pages[0].count
     budgets = [70] * 3
     tickets = [server.submit(prompt, budget, key=key)
                for key, (prompt, budget) in enumerate(zip(PROMPTS, budgets, strict=False))]
     server.run()
-    assert begun < server.rows.pages[0].count == server.rows.most
+    assert begun < server.rows.pages[0].count < server.rows.most
     for key, (ticket, prompt) in enumerate(zip(tickets, PROMPTS, strict=False)):
         assert_same_draws(ticket.result(), lone(prompt, budgets[key], key=key))
-    recurrent = decoder("recurrent").clone(max_seq_len=128)
-    assert served_layout(TextGeneration(recurrent, initialized(recurrent)), 128).page_size is None
+    recurrent = decoder("recurrent").clone(max_seq_len=SHARED_PAGES_FROM)
+    laid = served_layout(TextGeneration(recurrent, initialized(recurrent)), SHARED_PAGES_FROM)
+    assert laid is not None and laid.page_size is None
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():

@@ -44,7 +44,7 @@ from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, S
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path as FilePath
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -72,6 +72,7 @@ from dew.batch import (
 from dew.distributed.host import frozen_as_stored
 from dew.interop.safetensors_io import read_file, write_file
 from dew.interop.streaming import WeightLayout
+from dew.mesh import LogicalAxes
 from dew.nn.backbones.layer_names import (
     Deferred,
     RunCut,
@@ -96,7 +97,7 @@ from dew.nn.kernels import low_rank, selection
 from dew.nn.kernels.options import owned_program
 from dew.nn.kernels.projections import recipe_takes
 from dew.nn.kernels.templates.gemm import launched_whole
-from dew.nn.moe import ExpertLinear, expert_kernel
+from dew.nn.moe import expert_kernel
 from dew.nn.precision import accumulated, at_least_fp32, biased, exact_float32, float32_dot_general
 from dew.nn.projections import model_tree, split_held_groups, targeted_groups, unpacked
 from dew.nn.protocols import (
@@ -118,6 +119,7 @@ from dew.nn.protocols import (
     CountedSpatial,
     CountedTraining,
     CountedVideo,
+    ExpertBank,
     ProjectionGroup,
     StagedStacks,
 )
@@ -971,14 +973,15 @@ class _Branch:
                 self.dropout and module.has_rng("dropout")
                 and any(_targets_under(self.targets, root + path)
                         for path in stored_paths((*module.path, name))))
-        if context.method_name == "setup" and isinstance(module, ExpertLinear):
+        if context.method_name == "setup" and isinstance(module, ExpertBank):
             # A targeted expert bank's factors, declared where its parameters are (a bank's setup).
             next_fun(*args, **kwargs)
             if (target := _stored_target(self.targets, root, module.path)) is not None:
-                _expert_factors(module, target.rank)
+                _expert_factors(module, (module.num_experts, module.in_features, module.features),
+                                module.kernel_axes or (), target.rank)
             return None
-        if context.method_name == "low_rank" and isinstance(module, ExpertLinear):
-            # An expert bank's update (`ExpertLinear.low_rank`), which its layer's dispatch adds to each of
+        if context.method_name == "low_rank" and isinstance(module, ExpertBank):
+            # An expert bank's update (`ExpertBank.low_rank`), which its layer's dispatch adds to each of
             # its grouped products (`expert_low_rank`).
             target = _stored_target(self.targets, root, module.path)
             if target is None:
@@ -987,7 +990,7 @@ class _Branch:
                 raise ValueError(f"{'/'.join((*root, *module.path))} is an expert bank, whose grouped "
                                  "products add one adapter's update to every row; an adapter set adds each "
                                  "row's own, so serve this model's expert adapters one at a time")
-            return _expert_update(module, target, self.rslora,
+            return _expert_update(module, module.num_experts, _scale(target, self.rslora),
                                   self.dropout if self.dropout and module.has_rng("dropout") else 0.0)
         if context.method_name == "applied_kernel":
             # A model asks for the kernel its submodule multiplies by
@@ -1096,24 +1099,22 @@ class _Branch:
         return rows, jnp.asarray(_stored_target(self.bound.scales, self.root, module.path), jnp.float32)
 
 
-def _expert_factors(module: ExpertLinear, rank: int) -> None:
-    """Declare an expert bank's factors at `rank` in its setup: each expert's, `[experts, in, r]` and
-    `[experts, r, out]`, with the bank's axes on each one's side of the rank (its experts on both,
-    `factor_axes`)."""
-    shape = (module.num_experts, module.in_features, module.features)
-    axes = module.kernel_axes or ()
+def _expert_factors(module: nn.Module, shape: tuple[int, int, int], axes: LogicalAxes, rank: int) -> None:
+    """Declare the factors at `rank` of an expert bank (`ExpertBank`) of `shape` over `axes` in its setup:
+    each expert's, `[experts, in, r]` and `[experts, r, out]`, with the bank's axes on each one's side of the
+    rank (its experts on both, `factor_axes`)."""
     for factor, init, side in zip(LOW_RANK_FACTORS, (INIT_A_EXPERTS, INIT_B),
                                   factor_shapes(shape, 1, rank, batch=1), strict=True):
         module.param(factor, declared(init, factor_axes(axes, factor, 3, batch=1) if axes else None), side,
                      FACTOR_DTYPE)
 
 
-def _expert_update(module: ExpertLinear, target: Target, rslora: bool, rate: float) -> LowRank:
-    """An expert bank's update at `target` (`ExpertLinear.low_rank`): its factors (`_expert_factors`) at
-    its scale, and where its branch drops its input (`rate`), one stream an expert of the dropout's."""
+def _expert_update(module: nn.Module, experts: int, scale: float, rate: float) -> LowRank:
+    """The update of an expert bank of `experts` (`ExpertBank.low_rank`): its factors (`_expert_factors`)
+    at `scale`, and where its branch drops its input (`rate`), one stream an expert of the dropout's."""
     a, b = (meta.unbox(module.get_variable("params", factor)) for factor in LOW_RANK_FACTORS)
-    seeds = jax.random.uniform(module.make_rng("dropout"), (module.num_experts,)) if rate else None
-    return LowRank(LowRankSite(_scale(target, rslora), rate), a, b, seeds)
+    seeds = jax.random.uniform(module.make_rng("dropout"), (experts,)) if rate else None
+    return LowRank(LowRankSite(scale, rate), a, b, seeds)
 
 
 def _low_rank(module: nn.Module, x: jax.Array, a: jax.Array, b: jax.Array, scale: float | jax.Array,
@@ -1582,12 +1583,14 @@ def _record(bound: _Bound) -> AdapterRecord:
 
 def _binding(layouts: Sequence[WeightLayout]) -> AdapterBinding:
     """One target's binding of its `layouts`: its matrix's, or each expert's of a bank written apart."""
-    first = min(layouts, key=lambda layout: layout.expert_index or 0)
-    if first.expert_index is None:
-        return AdapterBinding(first.name, first.shape, first.transpose)
-    named = {layout.expert_index: layout.name for layout in layouts}
+    named = {index: layout for layout in layouts if (index := layout.expert_index) is not None}
+    if not named:
+        whole, = layouts
+        return AdapterBinding(whole.name, whole.shape, whole.transpose)
+    first = named[min(named)]
     return AdapterBinding(first.name, first.shape, first.transpose,
-                          tuple(named.get(index) for index in range(max(named) + 1)))
+                          tuple(None if (layout := named.get(index)) is None else layout.name
+                                for index in range(max(named) + 1)))
 
 
 def _site_codes(variables: Variables, path: Path) -> Mapping | None:
@@ -1616,7 +1619,8 @@ def _kernel_shape(variables: Variables, path: Path) -> tuple[int, ...]:
     return tuple(reversed(np.shape(codes[FROZEN_FP8[0]])))
 
 
-def _node(tree: Mapping, path: Path) -> Mapping:
+def _node(tree: Mapping, path: Path) -> Any:
+    """What `tree` holds at `path`: a subtree or a leaf."""
     node = tree
     for name in path:
         node = node[name]
@@ -1899,8 +1903,8 @@ class _Config:
             raise ValueError(f"{where} is a {fixed['peft_type']} adapter, not LoRA")
         read = {field: left.pop(name, absent) for field, (name, absent) in _PEFT_FIELDS.items()}
         name, revision = (left.pop(field, None) for field in _PEFT_BASE)
-        trained = left.pop(_PEFT_SAVED, None) or ()
-        if isinstance(trained, str) or not all(isinstance(module, str) for module in trained):
+        trained = left.pop(_PEFT_SAVED, None) or []
+        if not isinstance(trained, list) or not all(isinstance(module, str) for module in trained):
             raise ValueError(f"{where} names its {_PEFT_SAVED} as a list of module names")
         # A field unset is absent, null, false, zero or empty, as PEFT writes every field it leaves at rest.
         unset = (None, False, 0, "", [], {})
@@ -2071,13 +2075,14 @@ def _place(model: nn.Module, layouts: Mapping[str, WeightLayout], variables: Var
                              "pair holds a bank's experts at one rank and scale")
         bound[entry.module] = layout
         shape_a, shape_b = factors.shapes(rank)
-        if layout.expert_index is None:
+        expert = layout.expert_index
+        if expert is None:
             _insert_factors(leaves, factors.module, factors.a.restore(a, shape_a),
                             factors.b.restore(b, shape_b))
             continue
         # One expert's matrices, its slices of the bank's factors.
-        one = [dataclasses.replace(layout, expert_index=None) for layout in (factors.a, factors.b)]
-        banks.setdefault(factors.module, (shape_a, shape_b, {}))[2][layout.expert_index] = (
+        one = [dataclasses.replace(part, expert_index=None) for part in (factors.a, factors.b)]
+        banks.setdefault(factors.module, (shape_a, shape_b, {}))[2][expert] = (
             one[0].restore(a, shape_a[1:]), one[1].restore(b, shape_b[1:]))
     for module, (shape_a, shape_b, held) in banks.items():
         bank_a, bank_b = np.zeros(shape_a, np.float32), np.zeros(shape_b, np.float32)
@@ -2111,17 +2116,18 @@ def _restored(store: Variables, shapes: Variables, trained: Mapping[str, WeightL
     restored: dict = {}
     for name, layout in trained.items():
         leaves = [_node(shapes, path) for path in layout.paths]
-        sliced = layout.expert_index is not None
-        values = layout.restored(tensors[name], [tuple(np.shape(leaf))[sliced:] for leaf in leaves])
+        expert = layout.expert_index
+        values = layout.restored(tensors[name],
+                                 [tuple(np.shape(leaf))[expert is not None:] for leaf in leaves])
         for path, leaf, value in zip(layout.paths, leaves, values, strict=True):
             value = np.asarray(value, leaf.dtype)
-            if sliced:
-                bank = restored.get(path)
-                if bank is None:
-                    bank = restored[path] = np.array(_node(held, path), leaf.dtype)
-                bank[layout.expert_index] = value
-            else:
+            if expert is None:
                 restored[path] = value
+                continue
+            bank = restored.get(path)
+            if bank is None:
+                bank = restored[path] = np.array(_node(held, path), leaf.dtype)
+            bank[expert] = value
     tree: dict = {}
     for path, value in restored.items():
         _insert(tree, path, value)
