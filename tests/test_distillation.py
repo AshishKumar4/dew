@@ -1968,7 +1968,10 @@ def _check_sm103_distillation_hlo(short_batch, long_batch) -> None:
     def assert_tiled_contractions(instrs, forbidden_vocab: set[int]):
         distill_ops = [
             (n, i.op, i.dims) for n, i in instrs.items()
-            if i.op in ("dot", "custom-call") and any("_distill_" in t for t in i.traced) and i.dims
+            if (i.op == "dot" or "dot" in i.fused
+                or (i.op == "custom-call" and i.flops is not None and i.flops > 0))
+            and any("_distill_" in t or "head_distillation" in t for t in i.traced)
+            and i.dims
         ]
         assert distill_ops, "expected traced _distill_ contractions in compiled sm103 HLO"
         assert any(20 in dims and any(d <= 4 for d in dims) for _, _, dims in distill_ops), distill_ops
