@@ -848,6 +848,15 @@ def _check_offloaded_manual_and_host_defaults(m_off, m_save, variables, tok, cot
 
     # `_cache.OFFLOADED` is appended after `NAMED_DECISIONS` so existing context IDs never shift.
     assert _cache._CONTEXTS.index(_cache.OFFLOADED) > _cache._CONTEXTS.index(_cache.NAMED_DECISIONS)
+    _check_host_memory_defaults()
+
+
+def _check_host_memory_defaults() -> None:
+    """Verify `preallocate_gpu_pool` derives per-rank pinned host memory from `_pool.slurm_tasks_here`,
+    `SLURM_NTASKS_PER_NODE`, and cgroup/RAM limits without flooring above measured share."""
+    import os
+
+    from dew import _devices
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_devices, "backend_open", lambda: False)

@@ -212,10 +212,10 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
             call_operands, hoisted, step_fwd, replayed = _chunked_step(
                 apply, slices, path, first, period, reading, moving, arrays, metadata_of, operands)
 
+        capture_bundle = bool(not pulled and reading is not None and reading.capture_bundle)
+        replay_record = reading.replay_record if (not pulled and reading is not None) else None
         return _bind_spanned(call_operands, arrays, hoisted, step_fwd, run_block, replayed, count, moving,
-                             pulled, row_groups,
-                             capture_bundle=bool(not pulled and reading is not None and reading.capture_bundle),
-                             replay_record=reading.replay_record if (not pulled and reading is not None) else None)
+                             pulled, row_groups, capture_bundle=capture_bundle, replay_record=replay_record)
 
     endpoints, sown, bundle = applied_in_scope(run, spanning, rows=count)
     for name, tree in with_stacked_axes(sown, 1).items():

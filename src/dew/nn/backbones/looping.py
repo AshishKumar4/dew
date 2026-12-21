@@ -58,9 +58,9 @@ from ..attention_residuals import (
     LayerRows,
     PassRead,
     ReadBank,
-    SpannedRecord,
     SpanReads,
     SpanState,
+    SpannedRecord,
 )
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import clocked, message_pass
