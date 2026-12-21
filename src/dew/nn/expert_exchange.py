@@ -402,9 +402,7 @@ def _closes_over_tracer(projected: Callable) -> bool:
             continue
         seen.add(node_id)
         excluded = node.__globals__ if isinstance(node, types.FunctionType) else None
-        for ref in gc.get_referents(node):
-            if ref is not excluded:
-                stack.append(ref)
+        stack.extend(ref for ref in gc.get_referents(node) if ref is not excluded)
     return False
 
 

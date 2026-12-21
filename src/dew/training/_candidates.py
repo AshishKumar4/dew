@@ -48,7 +48,6 @@ from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import (
     Link,
     Schedule,
-    handed_aligned_spec,
     spread_axes,
     spread_over,
     stacked_axes,
