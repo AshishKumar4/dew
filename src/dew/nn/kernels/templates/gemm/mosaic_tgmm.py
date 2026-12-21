@@ -57,6 +57,7 @@ from dew.nn.kernels.templates.gemm.boundaries import (
     zeroed_pieces,
     zeroing_columns,
 )
+from dew.nn.kernels.templates.gemm.hooks import formation_pairs
 from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     APPROX_MATH,
     MOVES,
@@ -100,7 +101,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
          mx_scales: tuple | None = None, gather: tuple | None = None, whole_steps: bool = False,
          registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
          runs: int = 1, beside: tuple = (), epilogue=None, epilogue_operands: tuple = (),
-         epilogue_axes: tuple = (), outputs: Beside | None = None, output_rows: int | None = None
+         epilogue_axes: tuple = (), outputs: Beside | None = None, output_rows: int | None = None,
+         formation: tuple[int, int] | None = None
          ) -> jax.Array | tuple[jax.Array, ...]:
     """Compute each group's `lhs.T @ rhs` over its rows, producing a
     `[groups, depth, width]` array in `out_dtype` with zeros for empty groups.
@@ -119,8 +121,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     fill whole scale tiles, but only `output_rows` rows need to be stored.
     The optional epilogue reads the sum and its side tiles before the store."""
     block_m, block_k = tiles.block_m, tiles.block_k
-    family, formed = _tgmm_family(tiles, lhs, rhs, exact_sums, (prologue, step_scales, mx_scales,
-                                                                k_major or None, beside or None))
+    family, formed = _tgmm_family(tiles, lhs, rhs, exact_sums, formation, (
+        prologue, step_scales, mx_scales, k_major or None, beside or None))
     _layout_refused(tiles, family, k_major=k_major, prologue=prologue, scales=(step_scales, mx_scales),
                     exact_sums=exact_sums, apart=(gather, beside), ranged=(lhs, ranges))
     tables = (None, None) if (gather := grouped_launch.tgmm_gather(gather)) is None else gather
@@ -157,7 +159,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                            multiprocessors=multiprocessors, interpret=interpret, prologue=prologue,
                            prologue_operands=prologue_operands, prologue_axes=prologue_axes,
                            exact_sums=exact_sums, gather=gather, dense=dense, registers=registers,
-                           shared=shared, epilogue=(epilogue, epilogue_operands, epilogue_axes))
+                           shared=shared, epilogue=(epilogue, epilogue_operands, epilogue_axes),
+                           formation=formed)
     # Pad tables to whole steps. Operands with bounded loads need only whole copy units.
     multiple = tgmm_row_multiple(tiles, family, unstaged=unstaged, interpret=bool(interpret))
     lhs, rhs, beside, tables, slots = _tgmm_rows_padded((lhs, rhs), beside, tables, row_axis=int(k_major),
@@ -205,12 +208,12 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         slots=slots, epilogue_operands=tuple(epilogue_operands), scale_loads=scale_loads)
 
 
-def _tgmm_family(tiles: Tiles, lhs, rhs, exact_sums: bool, parts: tuple) -> tuple:
+def _tgmm_family(tiles: Tiles, lhs, rhs, exact_sums: bool, formation, parts: tuple) -> tuple:
     """Dew: `tgmm`'s family and the bf16 parts it forms each operand as (`mosaic_gpu.formed_count`): an
     exactly summed fp32 gradient's, each step's formed by its consumers (`_formed_stages`), refused but on a
     family that forms them, of no prologue, scales, rows-contiguous layout or cotangents beside (`parts`,
     `mosaic_gpu.formed_on`); else none, its family its rows' dtype's."""
-    formed = formed_count(lhs.dtype, rhs.dtype, exact_sums)
+    formed = formed_count(lhs.dtype, rhs.dtype, exact_sums, formation)
     family = walked_family(tiles, lhs.dtype if formed is None else jnp.bfloat16)
     if formed is not None and not formed_on(family, parts):
         raise ValueError(f"an fp32 gradient's bf16 parts form on {family.name}'s consumers alone, of no "
@@ -275,7 +278,7 @@ def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis
 def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype, multiprocessors: int,
                 interpret, prologue, prologue_operands: tuple, prologue_axes: tuple, exact_sums: bool, gather,
                 dense: bool, registers: int | None, shared: int | None, origin: int,
-                epilogue: tuple = (None, (), ())) -> jax.Array:
+                epilogue: tuple = (None, (), ()), formation=None) -> jax.Array:
     """Dew: `tgmm` at a split tile (`Tiles.splits`, `shape` its groups, depth and width): each group's rows in
     `splits` runs of whole steps from the group's first step (at `origin`, the launch's
     `boundaries.step_origin`), the first and last clipped to its rows, each run a group of its own, its fp32
@@ -303,7 +306,8 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
         lhs, rhs, sliced, tiles=dataclasses.replace(tiles, splits=1), out_dtype=jnp.float32,
         multiprocessors=multiprocessors, interpret=interpret, prologue=prologue,
         prologue_operands=prologue_operands, prologue_axes=prologue_axes, exact_sums=exact_sums,
-        gather=gather, whole_steps=dense, registers=registers, shared=shared, runs=tiles.splits)
+        gather=gather, whole_steps=dense, registers=registers, shared=shared, runs=tiles.splits,
+        formation=formation)
     assert not isinstance(partials, tuple)  # one gradient, no cotangents side by side
     summed = partials.reshape(g, tiles.splits, m, n).sum(axis=1)
     # The epilogue on each group's matrix as a launch's tiles run it (`sides.gradient_epilogue`).
@@ -738,7 +742,7 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
 
 def _tgmm_allocated(family: mosaic.Family, tiles: Tiles, operands: tuple, prologue: tuple, *, out_dtype,
                     m: int, interpret: bool, unstaged: bool, k_major: bool, plain: bool,
-                    scaled: bool, blocked: bool = False, formed: int | None = None,
+                    scaled: bool, blocked: bool = False, formed: tuple[int, int] | None = None,
                     ranges: int = 1, epilogue: tuple = ((), ()), scale_loads=None) -> tuple:
     """Dew: a streamed `tgmm`'s allocations (`tgmm_allocations`) and its cotangent's column parts
     (`parts_staged`, None where staged whole): parts where its stages are read as loaded (`unstaged`) in its
@@ -1152,7 +1156,7 @@ def _walked_gradient(family: mosaic.Family, walk, staged, held: tuple, exact_sum
             lhs, rhs = staged(index, slots)
             if formed:
                 return running + family.summed(running.shape, lambda acc: family.issued(
-                    acc, lhs, rhs, interpret)), accumulators
+                    acc, lhs, rhs, interpret, terms=formation_pairs((len(lhs), len(rhs))))), accumulators
             scale = None if scaling is None else scaling(index, slots)
             return family.summed_apart(running, lhs, rhs, scale), accumulators
 
