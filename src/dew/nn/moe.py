@@ -957,8 +957,7 @@ def expert_projection(x: jax.Array | Gathered | formats.MxFp8, kernel: jax.Array
     gathered; with `scatter`, each output row lands at its entry's row (`gemm.gemm`'s `scatter`, a
     permutation). `tensor_scale`, the rows' NVFP4 tensor scale under a delayed-scaling recipe that takes the
     experts (`ExpertLinear.history`, `projections.recipe_projection`'s), which it requires (row 12721).
-    `contiguous`, a bank laid with each expert's depth contiguous (`ExpertProjection.contiguous`), read as
-    it lies (`_laid`).
+    `contiguous`, a bank laid with each expert's depth contiguous, is read where it lies (`_laid`).
 
     `gemm.gemm` selects each grouped launch where it runs. Both 'auto' and
     'pallas' use this selection. 'xla' forces ragged dot, also the CPU route.
@@ -1132,8 +1131,7 @@ def gated_experts(x: jax.Array | Gathered | formats.MxFp8, gate: jax.Array | Lay
 
 def _apart(x: jax.Array | Gathered | formats.MxFp8, kernels: tuple, group_sizes: jax.Array, compute: Dtype,
            implementation: str, precision: PrecisionLike,
-           scales: tuple[jax.Array | None, ...] | None = None, contiguous: bool = False
-           ) -> tuple[jax.Array, ...]:
+           scales: tuple[jax.Array | None, ...] | None = None, contiguous=False) -> tuple[jax.Array, ...]:
     """`expert_projection` of `x` through each of `kernels` on its own, at its delayed-scaling NVFP4 tensor
     scale of `scales` where given, each output the compute dtype's; under a run's recipe that takes them all
     with no delayed scale, one recipe product of their columns side by side (`_recipe_joined`)."""
@@ -1204,8 +1202,7 @@ def _scattered(rows: jax.Array, scatter: jax.Array | Combined | None) -> jax.Arr
 
 
 def _paired_call(paired: tuple, group_sizes: jax.Array, compute: Dtype, implementation: str,
-                 precision: PrecisionLike, *, epilogue=None, named: tuple = (), contiguous: bool = False
-                 ) -> tuple[jax.Array, ...]:
+                 precision: PrecisionLike, *, epilogue=None, named: tuple = (), contiguous=False) -> tuple:
     """The paired product `_paired` describes (`paired`), its outputs the compute dtype's: the two products,
     or what `epilogue` makes of their accumulators, `named` naming them (`gemm.gemm`'s)."""
     tokens, rows, prologue, first_stack, second_stack, layer = paired
@@ -1220,8 +1217,7 @@ def _paired_call(paired: tuple, group_sizes: jax.Array, compute: Dtype, implemen
 
 
 def _laid(stack, contiguous: bool):
-    """An expert `stack` as a launch reads it where it lies: `[..., width, depth]`, `gemm.gemm`'s
-    `transpose_rhs`, where each expert's depth is contiguous (`ExpertProjection.contiguous`)."""
+    """An expert `stack` as it lies: `[..., width, depth]` where depth-contiguous (`transpose_rhs`)."""
     return jnp.swapaxes(stack, -1, -2) if contiguous else stack
 
 
@@ -2134,8 +2130,7 @@ class ExpertProjection:
     dtype: Dtype
     delayed: tuple[bool, ...]
     contiguous: bool = False
-    """Whether its banks lie with each expert's depth contiguous (a server's `parameter_formats`), each
-    product reading them where they lie (`_laid`, `routed_vectors.plan`)."""
+    """Whether its banks lie depth-contiguous (a server's), each product reading them so (`_laid`)."""
     accepts_mxfp8: ClassVar[bool] = True
 
     def decode(self, tokens, ids, parameters, weights, initial, *, dropped: bool):
@@ -2313,7 +2308,6 @@ class ExpertMLP(nn.Module):
                         if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
         histories = tuple(layer.history for layer in self._projections())
-        # Its banks read where a server lays them (`projections.depth_contiguous`), every one alike.
         contiguous = all(projections.depth_contiguous(projections.kernel_path(getattr(self, name)))
                          for name in names)
         project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,

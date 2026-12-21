@@ -1563,7 +1563,7 @@ class GatedDeltaNet(nn.Module):
             active=None if valid is None else valid[:, 0]))
         return out[:, None], final
 
-    def _gates_apart(self, x, group: ProjectionGroup) -> tuple[jax.Array, ...]:
+    def _gates_apart(self, x, group: ProjectionGroup) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         """The packed input maps' outputs where `delta_gates='apart'` names each gate's own product: the
         gates' columns of `in_proj_all` each multiplied alone and the queries, keys, values and z in one
         product (`dense.column_product`), as the unpacked layer runs them. A wrapper owning the packed
@@ -1572,13 +1572,15 @@ class GatedDeltaNet(nn.Module):
         spans = ((0, qkv + z), *((start, start + width) for start, width in
                                  zip(np.cumsum((qkv + z, *gates[:-1])).tolist(), gates, strict=True)))
         products = [column_product(self.in_proj_all, x, (span,)) for span in spans]
-        if any(product is None for product in products):
+        taken = [product for product in products if product is not None]
+        if len(taken) != len(products):
             raise ValueError(f"{'/'.join(self.path)}: delta_gates='apart' names each gate's own product, and "
                              "a wrapper multiplies this layer's packed in_proj_all whole; serve its maps "
                              "unpacked or name no delta_gates kernel")
-        rest, *gated = products
+        rest, *gated = taken
         mixed, z = jnp.split(checkpoint_name(constrain(rest, RESIDUAL), Residual.DELTA_PROJ), [qkv], axis=-1)
-        return mixed, z, *(checkpoint_name(constrain(gate, HEADS[:3]), Residual.DELTA_PROJ) for gate in gated)
+        b, a = (checkpoint_name(constrain(gate, HEADS[:3]), Residual.DELTA_PROJ) for gate in gated)
+        return mixed, z, b, a
 
     def _project(self, x):
         """(mixed, z, b, a) of `x`: the conv's input `[B, S, conv_features]`, the

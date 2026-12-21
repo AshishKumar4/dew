@@ -404,16 +404,14 @@ def test_a_reload_writes_each_leaf_once_into_the_format_its_server_reads():
     """`engine.reloaded` places each leaf straight into its server's format (`formats`, a one-row server's
     depth-contiguous kernels): owned, a buffer of the server's own in that format, the incoming one left as
     it was; borrowed, a leaf already laid out so stays where it lies, no second copy made."""
-    from jax.experimental.layout import Format, Layout
-
     from dew.inference.engine import reloaded
 
     sharding = jax.sharding.make_single_device_sharding(jax.devices()[0])
-    laid = Format(Layout(major_to_minor=(0, 1)), sharding)
     served = {"kernel": jax.device_put(jnp.zeros((4, 8), jnp.bfloat16), sharding),
               "bias": jax.device_put(jnp.zeros((8,), jnp.float32), sharding)}
-    incoming = {"kernel": jax.device_put(jnp.ones((4, 8), jnp.bfloat16), laid),
+    incoming = {"kernel": jax.device_put(jnp.ones((4, 8), jnp.bfloat16), sharding),
                 "bias": jax.device_put(jnp.ones((8,), jnp.float32), sharding)}
+    laid = incoming["kernel"].format
     formats = {"kernel": laid, "bias": None}
     owned = reloaded(incoming, served, formats=formats)
     assert owned["kernel"].format == laid

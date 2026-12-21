@@ -202,7 +202,7 @@ def test_a_packed_delta_nets_gates_run_apart_where_a_run_names_them_apart():
     with generation.chosen(delta_gates="apart"):
         assert (dots(project, params, x), dots(project, packed, x)) == (4, 3)
         for apart, gated in zip(project(params, x), project(packed, x), strict=True):
-            np.testing.assert_allclose(gated, apart, rtol=1e-6, atol=1e-6)
+            np.testing.assert_array_equal(gated, apart)
 
 
 @pytest.mark.parametrize("recipe", [

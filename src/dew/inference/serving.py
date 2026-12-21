@@ -864,18 +864,22 @@ class Server:
                                  f"which this model cannot take: {self.mixed_refusal}")
             else:
                 _log.info("the admitting step prefills in a forward of its own: %s", self.mixed_refusal)
-            # The weights in the layout the step reads them (`parameter_formats`), written there once.
-            with held_by_stage(self._scanned[0]):
-                self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
-            if self._weight_formats is not None:
-                self.variables = reloaded(self.variables, self.variables, borrowed=True,
-                                          formats=self._weight_formats)
-            self._contiguous = contiguous_paths(self._weight_formats)
-            self._bindings: Bindings = {}
+            self._lay_weights()
             self._compile_steps(model, rows, shapes, decode_steps, transforms, stopping, grammar, progress)
             self._types = types
             self._open()
             self._move_programs(self._formats)
+
+    def _lay_weights(self) -> None:
+        """The weights in the layout the step reads them (`parameter_formats`), each written there once, and
+        the order each projection reads its weight in (`contiguous_paths`); no step bound to them yet."""
+        with held_by_stage(self._scanned[0]):
+            self._weight_formats = parameter_formats(self.variables, self.slots // self.groups)
+        if self._weight_formats is not None:
+            self.variables = reloaded(self.variables, self.variables, borrowed=True,
+                                      formats=self._weight_formats)
+        self._contiguous = contiguous_paths(self._weight_formats)
+        self._bindings: Bindings = {}
 
     def _compile_steps(self, model: nn.Module, rows: Rows, shapes, decode_steps: int,
                        transforms: tuple[LogitsTransform, ...], stopping: Finishing,

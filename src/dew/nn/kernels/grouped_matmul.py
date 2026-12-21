@@ -424,8 +424,7 @@ def _padded_region(case: GroupedCase, *, checked=None):
 def _vector(case: GroupedCase) -> bool:
     """An ordinary matrix or equal groups of rows (`batched_gemm`'s fold
     of per-example matrices). A group may span several warp tiles. One row
-    reads its matrix with its depth contiguous where it lies so, and runs
-    hooks of no side operands on its own loads and sums (`_row_hooks`)."""
+    reads its matrix with its depth contiguous where it lies so."""
     from .templates.gemm import row_tiles
 
     binding = case.call.bound.get(MosaicGmm.name)
@@ -436,11 +435,10 @@ def _vector(case: GroupedCase) -> bool:
     groups = args['kernel'].shape[0]
     uniform = case.kind.dense or (row_tiles.static(sizes) and groups == case.groups
                                    and bool((sizes * groups == case.extents[0]).all()))
-    plain = hooks.epilogue is None and hooks.prologue is None and not args['trans_rhs']
     return (uniform and not case.paired and not case.gathered and not case.scattered
-            and (plain or (case.extents[0] == 1 and _row_hooks(hooks)))
+            and (not args['trans_rhs'] or case.extents[0] == 1)
             and args.get('first') is None and not case.kind.promoted and not targets.tpu(case.call.target)
-            and not hooks.out_dtypes
+            and hooks.epilogue is None and hooks.prologue is None and not hooks.out_dtypes
             and args['tokens'].dtype == args['kernel'].dtype and args['tokens'].dtype in (
                 jnp.float16, jnp.bfloat16) and jnp.dtype(args['out_dtype']) in (
                     jnp.float16, jnp.bfloat16, jnp.float32))
@@ -452,14 +450,6 @@ def _drawn(case: GroupedCase) -> bool:
     call's kind states as an input gradient's."""
     return case.kind.made is Made.FORWARD or (
         bool(_cache.EXPERT_WIRE.value) and case.kind.made is Made.INPUT_GRADIENT)
-
-
-def _row_hooks(hooks: Hooks) -> bool:
-    """Whether a row's vector launch runs `hooks` (`routed_vectors.dense`): entrywise functions of its loaded
-    tile and of its sums alone, no side operand, range, form or second accumulator."""
-    return (not hooks.prologue_axes and not hooks.epilogue_axes and hooks.out_forms is None
-            and hooks.accumulators == 1 and hooks.ranges == 1 and not hooks.depth_masked
-            and hooks.handed is None and not hooks.store_required)
 
 
 def _decode_dot(case: GroupedCase) -> bool:
@@ -495,12 +485,8 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     if _decode_dot(case):
         # A matrix read with its depth contiguous is reduced along that depth where it lies, its
         # consumers' hooks in XLA's program.
-        hooks = case.call.bound[MosaicGmm.name][1].arguments['hooks']
-        hooked = hooks.prologue is not None or hooks.epilogue is not None
         if case.call.bound[MosaicGmm.name][1].arguments['trans_rhs']:
-            # XLA's reduction takes no consumer into its kernel: a row's hooks
-            # run in the vector launch, which reads the matrix where it lies.
-            return VECTOR.name if hooked and _vector(case) else XLA.name
+            return XLA.name
         if case.paired:
             return APART.name
         if _vector(case):
@@ -904,11 +890,10 @@ def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
         from .templates.gemm import routed_vectors
 
         args, options = case.stated
-        hooks, transposed = options['hooks'], options['trans_rhs']
+        transposed = options['trans_rhs']
         return functools.partial(routed_vectors.dense, args[0],
                                  jnp.swapaxes(args[1], -1, -2) if transposed else args[1],
-                                 dtype=options['out_dtype'], contiguous=transposed, prologue=hooks.before(),
-                                 epilogue=hooks.after())
+                                 dtype=options['out_dtype'], contiguous=transposed)
     if route.kernel == 'xla':
         # A hook no tiled launch takes runs on the complete call, its original row tables kept (row 13734).
         untiled = MosaicGmm.name in case.call.bound and not case.tiled_hooks(MosaicGmm.name)

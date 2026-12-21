@@ -1512,7 +1512,8 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
                     hook = _column_hook(side, out_dtype, rounded_once=False)
                     hook = _supported_bias(lhs, rhs, hook, out_dtype, precision)
                     if hook is not None:
-                        return _launched_biased(lhs, rhs, hook, out_dtype, precision, path)
+                        return _launched(lhs, rhs, path, epilogue=hook, out_dtype=out_dtype,
+                                         precision=precision)
                 out = product(lhs, rhs, dimension_numbers, precision, preferred_element_type,
                               tensor_scale=tensor_scale)
                 return out if side is None else biased(out, side)
@@ -1538,10 +1539,7 @@ def dot_general(xla, path: tuple | None = None, columns: Callable[[jax.Array], j
             rows_shape = jax.ShapeDtypeStruct((math.prod(lhs.shape[:-1]), lhs.shape[-1]), lhs.dtype)
             matrix_shape = jax.ShapeDtypeStruct(rhs.shape, rhs.dtype)
             if launches(rows_shape, matrix_shape, out_dtype, precision, whole=launched_whole(lhs, rhs)):
-                matrix, transposed = presented(rhs, path)
-                out = gemm(lhs.reshape(-1, lhs.shape[-1]), matrix, transpose_rhs=transposed,
-                           out_dtype=out_dtype, precision=precision)
-                return added(out.reshape(*lhs.shape[:-1], rhs.shape[1]))
+                return added(_launched(lhs, rhs, path, out_dtype=out_dtype, precision=precision))
         elif (nonempty and not kwargs and lhs.dtype == rhs.dtype and batch[0] and not automatic_axes()
               and (out := _grouped_product(lhs, rhs, dimension_numbers, out_dtype, precision)) is not None):
             return added(out)
@@ -1575,13 +1573,13 @@ def _biased_whole(lhs, rhs, bias, out_dtype, precision, path, widened) -> jax.Ar
     if path is not None:
         (rhs,) = held_whole(lhs, (rhs,), (path,))
     if widened is None:
-        return _launched_biased(lhs, rhs, hook, out_dtype, precision, path)
+        return _launched(lhs, rhs, path, epilogue=hook, out_dtype=out_dtype, precision=precision)
 
     def launched(lhs, rhs, bias):
         hook = bias_epilogue(bias, rhs.shape[1], out_dtype, rounded_once=True)
         if hook is None:
             raise ValueError(f"a {jnp.shape(bias)} bias is no epilogue of a {rhs.shape[1]}-column product")
-        return _launched_biased(lhs, rhs, hook, out_dtype, precision, path)
+        return _launched(lhs, rhs, path, epilogue=hook, out_dtype=out_dtype, precision=precision)
 
     return _fused_bias(launched, widened, out_dtype, lhs, rhs, bias)
 
@@ -1642,12 +1640,11 @@ def squared_product(rows, matrix, name, norm, *, precision, interpret_on_cpu=Fal
     return value if name is None else jax.tree.map(lambda leaf: checkpoint_name(leaf, name), value)
 
 
-def _launched_biased(lhs, rhs, hook: Hook, out_dtype, precision, path=None) -> jax.Array:
-    """`lhs @ rhs` with the accepted bias epilogue, its rows `lhs`'s leading axes, the matrix read as the
-    weight at `path` lies (`presented`)."""
+def _launched(lhs, rhs, path, **options) -> jax.Array:
+    """`lhs @ rhs` through the template's dense product (`gemm`'s `options`: an accepted bias epilogue), its
+    rows `lhs`'s leading axes, the matrix read where the weight at `path` lies (`presented`)."""
     matrix, transposed = presented(rhs, path)
-    out = gemm(lhs.reshape(-1, lhs.shape[-1]), matrix, transpose_rhs=transposed, epilogue=hook,
-               out_dtype=out_dtype, precision=precision)
+    out = gemm(lhs.reshape(-1, lhs.shape[-1]), matrix, transpose_rhs=transposed, **options)
     return out.reshape(*lhs.shape[:-1], rhs.shape[1])
 
 

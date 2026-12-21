@@ -15,7 +15,6 @@ import dataclasses
 import functools
 import logging
 from collections.abc import Callable, Hashable, Mapping
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -786,7 +785,11 @@ def _bound_weights(compiled: jax.stages.Compiled, params: Variables) -> jax.stag
     """
     call = compiled._params
     prefix = [*call.const_args, *jax.tree.leaves(params)]
-    descriptor = cast(pxla.MeshExecutable, call.executable)._unloaded_executable
+    executable = call.executable
+    descriptor = executable._unloaded_executable if isinstance(executable, pxla.MeshExecutable) else None
+    if descriptor is None:
+        raise TypeError(f"a server binds its weights into a mesh executable's dispatch, not "
+                        f"{type(executable).__name__}'s")
     dynamic = descriptor.dispatch_in_layouts[len(prefix):]
     dispatch = dataclasses.replace(descriptor, dispatch_in_layouts=(None,) * len(prefix) + tuple(dynamic))
     args, kwargs = compiled.args_info
