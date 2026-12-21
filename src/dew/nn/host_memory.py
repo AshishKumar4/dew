@@ -11,17 +11,21 @@ optimization barrier, so the slice stays the dynamic one a scanned layer takes.
 """
 
 import contextlib
+import dataclasses
 import functools
-from collections.abc import Mapping
+from collections.abc import Callable, Sequence
 
 import jax
-import jax.extend.core as jcore
 import jax.numpy as jnp
-from jax._src.interpreters import partial_eval
+import numpy as np
 from jax.core import ShapedArray
+from jax.custom_derivatives import zero_from_primal
+from jax.dtypes import float0
 from numpy.lib.array_utils import normalize_axis_tuple
 
-from .programs import opaque, with_bodies, with_bodies_of, with_equations, within_map
+from dew.mesh import explicit_placement
+
+from .derivatives import Realization, Statement, bind
 
 
 def on_host(tree) -> bool:
@@ -105,113 +109,268 @@ def stored_at(bank: jax.Array, value: jax.Array, index: Index | tuple[Index, ...
                         lambda bank: bank, bank)
 
 
-_EMPTY_PADDING_OPS = frozenset({"relayout", "broadcast_in_dim", "pvary"})
+def _is_float_leaf(leaf) -> bool:
+    return isinstance(leaf, jax.Array | np.ndarray) and jnp.issubdtype(leaf.dtype, jnp.inexact)
 
 
-def _is_host_empty2(atom, producers: Mapping[jcore.Var, jcore.JaxprEqn]) -> bool:
-    """Whether `atom` is an inactive-branch host residual placeholder built by JAX's
-    `empty_like_shaped_array` (`empty2 -> [pvary] -> broadcast_in_dim [-> relayout]`)."""
-    current = atom
-    while isinstance(current, jcore.Var):
-        eqn = producers.get(current)
-        if eqn is None:
-            return False
-        name = eqn.primitive.name
-        if name == "empty2":
-            return True
-        if name not in _EMPTY_PADDING_OPS or len(eqn.invars) != 1:
-            return False
-        current = eqn.invars[0]
-    return False
+def _zero_for(leaf):
+    if isinstance(leaf, jax.Array):
+        own_mesh = jax.typeof(leaf).sharding.mesh
+        if not own_mesh.empty and own_mesh != jax.sharding.get_abstract_mesh():
+            with jax.sharding.use_abstract_mesh(own_mesh):
+                return zero_from_primal(leaf)
+    return zero_from_primal(leaf)
 
 
-def _host_empty_equations(
-    aval: ShapedArray, *, in_manual: bool = False,
-) -> tuple[list[jcore.JaxprEqn], jcore.Var]:
-    """Equations allocating an uninitialized host-colored buffer (`:S(5)`) with `aval`'s exact shape,
-    dtype, sharding, manual varying axes, and layout via `device_put(lax.empty(...), Space.Host)` so
-    XLA's `HostOffloader` colors the single-user `AllocateBuffer` directly in host memory."""
+def _empty_for_aval(aval: ShapedArray) -> jax.Array:
+    """Allocate an uninitialized buffer matching `aval` (shape, dtype, Explicit sharding, host memory space,
+    Manual varying axes, and layout) via `device_put(lax.empty(...), Space.Host)` for host residuals so XLA's
+    `HostOffloader` colors every conditional branch `:S(5)` under both `jax.jit` and `options.jit`."""
     from jax._src import pjit
 
-    sharding = (aval.sharding if isinstance(aval.sharding, jax.sharding.NamedSharding)
-                and not aval.sharding.mesh.empty else None)
-
-    def _allocate():
-        ctx = (contextlib.nullcontext() if in_manual
-               else jax.sharding.use_abstract_mesh(aval.sharding.mesh))
-        with ctx:
-            out = jax.device_put(jax.lax.empty(aval.shape, aval.dtype, out_sharding=sharding),
-                                 jax.memory.Space.Host)
-            if aval.mat.varying:
-                out = jax.lax.pcast(out, tuple(sorted(aval.mat.varying)), to="varying")
-            if jax.typeof(out).layout != aval.layout:
-                out = pjit.relayout(out, aval.layout)
-            return out
-
-    closed = jax.make_jaxpr(_allocate)()
-    assert not closed.consts, closed.consts
-    (allocated,) = closed.jaxpr.outvars
-    assert isinstance(allocated, jcore.Var)
-    assert allocated.aval == aval, (allocated.aval, aval)
-    return list(closed.jaxpr.eqns), allocated
+    placed = explicit_placement(aval) if isinstance(aval.sharding, jax.sharding.NamedSharding) else None
+    cur_mesh = jax.sharding.get_abstract_mesh()
+    own_mesh = aval.sharding.mesh if isinstance(aval.sharding, jax.sharding.NamedSharding) else cur_mesh
+    mesh_ctx = (contextlib.nullcontext()
+                if cur_mesh.manual_axes or own_mesh.empty or own_mesh == cur_mesh
+                else jax.sharding.use_abstract_mesh(own_mesh))
+    with mesh_ctx:
+        buf = jax.lax.empty(aval.shape, aval.dtype, out_sharding=placed)
+        if aval.memory_space is jax.memory.Space.Host:
+            buf = jax.device_put(buf, jax.memory.Space.Host)
+        if aval.mat.varying:
+            buf = jax.lax.pcast(buf, tuple(sorted(aval.mat.varying)), to="varying")
+        if jax.typeof(buf).layout != aval.layout:
+            buf = pjit.relayout(buf, aval.layout)
+        return buf
 
 
-def _rewrite_cond_branch(branch: jcore.Jaxpr, *, in_manual: bool = False) -> jcore.Jaxpr:
-    """Replace host-memory `empty2` branch outputs with direct host-colored `AllocateBuffer`s."""
-    producers = {outvar: eqn for eqn in branch.eqns for outvar in eqn.outvars}
-    new_eqns = list(branch.eqns)
-    new_outvars = list(branch.outvars)
-    changed = False
-    for output_slot, atom in enumerate(branch.outvars):
-        if (isinstance(atom, jcore.Var)
-                and isinstance(atom.aval, ShapedArray)
-                and atom.aval.memory_space is jax.memory.Space.Host
-                and _is_host_empty2(atom, producers)):
-            alloc_eqns, alloc_var = _host_empty_equations(atom.aval, in_manual=in_manual)
-            new_eqns.extend(alloc_eqns)
-            new_outvars[output_slot] = alloc_var
-            changed = True
-    if not changed:
+def _align_cotangent(grad: jax.Array, target: ShapedArray) -> jax.Array:
+    """Align a switch backward branch's cotangent to the joined branch aval (Explicit placement + Manual
+    varying axes)."""
+    own = jax.typeof(grad)
+    if own.sharding != target.sharding:
+        target_placed = (explicit_placement(target)
+                         if isinstance(target.sharding, jax.sharding.NamedSharding) else None)
+        if target_placed is not None:
+            grad = jax.sharding.reshard(grad, target_placed)
+    missing = target.mat.varying - jax.typeof(grad).mat.varying
+    if missing:
+        grad = jax.lax.pcast(grad, tuple(sorted(missing)), to="varying")
+    return grad
+
+
+def _pool_residuals(branch_res_avals: Sequence[Sequence[ShapedArray]]
+                    ) -> tuple[tuple[ShapedArray, ...], tuple[tuple[int, ...], ...]]:
+    """Share matching residual slots across switch branches by exact aval key so inactive/sibling branches
+    never duplicate host or device residual buffers."""
+    pool_avals: list[ShapedArray] = []
+    key_slots: dict[tuple, list[int]] = {}
+    branch_slot_maps: list[tuple[int, ...]] = []
+    for res_avals in branch_res_avals:
+        seen: dict[tuple, int] = {}
+        slots_i: list[int] = []
+        for aval in res_avals:
+            key = (aval.shape, aval.dtype, aval.sharding, aval.mat, aval.memory_space, aval.layout)
+            occ = seen.get(key, 0)
+            seen[key] = occ + 1
+            bucket = key_slots.setdefault(key, [])
+            if occ == len(bucket):
+                bucket.append(len(pool_avals))
+                pool_avals.append(aval)
+            slots_i.append(bucket[occ])
+        branch_slot_maps.append(tuple(slots_i))
+    return tuple(pool_avals), tuple(branch_slot_maps)
+
+
+@dataclasses.dataclass(frozen=True)
+class _StagedSwitch:
+    """Immutable staged contract for `host_switch`: closure-converted branches, shared residual pool, and
+    joined backward cotangent target avals."""
+
+    progs: tuple[Callable, ...]
+    hoist_maps: tuple[tuple[int, ...], ...]
+    op_treedef: object
+    op_flags: tuple[bool, ...]
+    branch_treedefs: tuple[object, ...]
+    pool_avals: tuple[ShapedArray, ...]
+    slot_maps: tuple[tuple[int, ...], ...]
+    cot_treedef: object
+    cot_flags: tuple[bool, ...]
+    cot_inert: tuple[object, ...]
+    bwd_targets: tuple[ShapedArray, ...]
+
+
+def _host_switch_forward(staged: _StagedSwitch, idx, ops, hoisted):
+    all_leaves = jax.tree.leaves((ops, hoisted))
+    diff_init = [leaf for leaf, flag in zip(all_leaves, staged.op_flags, strict=True) if flag]
+    inert_init = [leaf for leaf, flag in zip(all_leaves, staged.op_flags, strict=True) if not flag]
+
+    def call_diff(branch_idx: int, diff_in):
+        it_d, it_i = iter(diff_in), iter(inert_init)
+        ops_i, hoisted_i = staged.op_treedef.unflatten(
+            [next(it_d) if flag else next(it_i) for flag in staged.op_flags])
+        return staged.progs[branch_idx](
+            *ops_i, *(hoisted_i[slot] for slot in staged.hoist_maps[branch_idx]))
+
+    def make_fwd(branch_idx: int):
+        def branch(diff_in):
+            out_i, pull_i = jax.vjp(functools.partial(call_diff, branch_idx), diff_in)
+            placed: list[jax.Array | None] = [None] * len(staged.pool_avals)
+            for leaf, slot in zip(jax.tree.leaves(pull_i), staged.slot_maps[branch_idx], strict=True):
+                placed[slot] = leaf
+            packed = tuple(
+                _empty_for_aval(aval) if entry is None else entry
+                for entry, aval in zip(placed, staged.pool_avals, strict=True))
+            return out_i, packed
         return branch
-    rebuilt = with_equations(branch, new_eqns, outvars=new_outvars)
-    cleaned, _ = partial_eval.dce_jaxpr(rebuilt, used_outputs=True, instantiate=True)
-    return cleaned
+
+    return jax.lax.switch(idx, [make_fwd(i) for i in range(len(staged.progs))], diff_init)
 
 
-def host_branch_allocations(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
-    """Replace inactive `cond_p` branch host-memory `empty2` AD residual padding with direct
-    `device_put(lax.empty(...), Space.Host)` allocations so XLA's `HostOffloader` colors every branch
-    to `:S(5)` before post-layout HLO verification without device-to-host copies."""
-    from jax._src import shard_map
+def _host_switch_pulled(staged: _StagedSwitch, saved, operands, cotangent, live):
+    idx, ops, hoisted = operands
+    cot_diff = [leaf for leaf, flag in zip(jax.tree.leaves(cotangent), staged.cot_flags, strict=True)
+                if flag]
 
-    memo: dict[tuple[int, bool], jcore.Jaxpr] = {}
+    def make_bwd(branch_idx: int):
+        def branch(pool, cot_d):
+            it_d, it_i = iter(cot_d), iter(staged.cot_inert)
+            full_cot = staged.cot_treedef.unflatten(
+                [next(it_d) if flag else next(it_i) for flag in staged.cot_flags])
+            pull_i = staged.branch_treedefs[branch_idx].unflatten(
+                [pool[slot] for slot in staged.slot_maps[branch_idx]])
+            (d_diff,) = pull_i(full_cot)
+            return [_align_cotangent(grad, target)
+                    for grad, target in zip(d_diff, staged.bwd_targets, strict=True)]
+        return branch
 
-    def _walk(body: jcore.Jaxpr, *, in_manual: bool) -> jcore.Jaxpr:
-        cache_key = (id(body), in_manual)
-        if cache_key in memo:
-            return memo[cache_key]
-        changed = False
-        out_eqns: list[jcore.JaxprEqn] = []
-        for eqn in body.eqns:
-            if not opaque(eqn):
-                if eqn.primitive is shard_map.shard_map_p:
-                    with within_map(eqn.params["mesh"], eqn.params["newly_manual_axes"],
-                                    check_vma=eqn.params["check_vma"]):
-                        params = with_bodies(eqn.params, functools.partial(_walk, in_manual=True))
-                else:
-                    params = with_bodies(eqn.params, functools.partial(_walk, in_manual=in_manual))
-                if eqn.primitive is jax.lax.cond_p:
-                    branches = params["branches"]
-                    rebuilt_branches = tuple(
-                        _rewrite_cond_branch(branch, in_manual=in_manual) for branch in branches)
-                    if any(new is not old for new, old in zip(rebuilt_branches, branches, strict=True)):
-                        params = {**params, "branches": rebuilt_branches}
-                if any(params[key] is not eqn.params[key] for key in params):
-                    eqn = with_bodies_of(eqn, params)
-                    changed = True
-            out_eqns.append(eqn)
-        rebuilt = with_equations(body, out_eqns) if changed else body
-        memo[cache_key] = rebuilt
-        return rebuilt
+    d_diff = jax.lax.switch(idx, [make_bwd(i) for i in range(len(staged.progs))], saved, cot_diff)
+    it_d = iter(d_diff)
+    raw_leaves = jax.tree.leaves((ops, hoisted))
+    idx_leaves = jax.tree.leaves(idx)
+    slots: list[tuple] = [(None, leaf) for leaf in idx_leaves]
+    for leaf, flag in zip(raw_leaves, staged.op_flags, strict=True):
+        slots.append((next(it_d), None) if flag else (None, leaf))
+    return tuple(_zero_for(leaf) if grad is None else grad for grad, leaf in (slots[i] for i in live))
 
-    return _walk(jaxpr, in_manual=False)
+
+def _stage_switch_branches(branches: Sequence[Callable], operands: tuple
+                           ) -> tuple[tuple[Callable, ...], list, tuple[tuple[int, ...], ...]]:
+    """Closure-convert every switch branch over `operands` and unify closed-over leaves by identity."""
+    converted = [jax.closure_convert(branch, *operands) for branch in branches]
+    unified: list = []
+    seen_hoist: dict[int, int] = {}
+    hoist_maps: list[tuple[int, ...]] = []
+    for _, hoist in converted:
+        indices = []
+        for leaf in hoist:
+            key = id(leaf)
+            if key not in seen_hoist:
+                seen_hoist[key] = len(unified)
+                unified.append(leaf)
+            indices.append(seen_hoist[key])
+        hoist_maps.append(tuple(indices))
+    return tuple(prog for prog, _ in converted), unified, tuple(hoist_maps)
+
+
+def _probe_switch_branches(progs: tuple[Callable, ...], hoist_maps: tuple[tuple[int, ...], ...],
+                           op_treedef, op_flags: tuple[bool, ...], diff_init: list, inert_init: list
+                           ) -> _StagedSwitch | None:
+    """Probe each branch's VJP and backward cotangents; return None when no branch offloads to host."""
+    branch_treedefs: list = []
+    branch_res_avals: list[list[ShapedArray]] = []
+    out_avals: list[ShapedArray] | None = None
+    out_treedef = None
+    for branch_idx in range(len(progs)):
+        holder: list = []
+
+        def _probe(diff_in, inert_in, _idx=branch_idx, _holder=holder):
+            def _call(d_in):
+                it_d, it_i = iter(d_in), iter(inert_in)
+                ops_i, hoisted_i = op_treedef.unflatten(
+                    [next(it_d) if flag else next(it_i) for flag in op_flags])
+                return progs[_idx](*ops_i, *(hoisted_i[k] for k in hoist_maps[_idx]))
+
+            out_i, pull_i = jax.vjp(_call, diff_in)
+            res_leaves, td_i = jax.tree.flatten(pull_i)
+            _holder.append(td_i)
+            return out_i, res_leaves
+
+        closed, (out_shape, _) = jax.make_jaxpr(_probe, return_shape=True)(diff_init, inert_init)
+        td_i = holder[0]
+        n_res = td_i.num_leaves
+        n_out = len(closed.out_avals) - n_res
+        if out_avals is None:
+            out_avals = [aval for aval in closed.out_avals[:n_out] if isinstance(aval, ShapedArray)]
+            out_treedef = jax.tree.structure(out_shape)
+        res_avals = [aval for aval in closed.out_avals[n_out:] if isinstance(aval, ShapedArray)]
+        assert len(res_avals) == n_res, res_avals
+        branch_treedefs.append(td_i)
+        branch_res_avals.append(res_avals)
+
+    if not any(aval.memory_space is jax.memory.Space.Host
+               for avs in branch_res_avals for aval in avs):
+        return None
+
+    assert out_avals is not None and out_treedef is not None
+    pool_avals, slot_maps = _pool_residuals(branch_res_avals)
+    cot_flags = tuple(bool(jnp.issubdtype(aval.dtype, jnp.inexact)) for aval in out_avals)
+    cot_inert = tuple(np.zeros(aval.shape, float0) for aval, flag in zip(out_avals, cot_flags, strict=True)
+                      if not flag)
+    cot_structs = [
+        jax.ShapeDtypeStruct(ct.shape, ct.dtype, sharding=ct.sharding, manual_axis_type=ct.mat)
+        for aval, flag in zip(out_avals, cot_flags, strict=True)
+        if flag for ct in (aval.to_ct_aval(),)
+    ]
+    bwd_avals: list[list[ShapedArray]] = []
+    for branch_idx in range(len(progs)):
+        def _probe_bwd(cot_d, _idx=branch_idx):
+            pool = tuple(_empty_for_aval(aval) for aval in pool_avals)
+            it_d, it_i = iter(cot_d), iter(cot_inert)
+            full_cot = out_treedef.unflatten([next(it_d) if flag else next(it_i) for flag in cot_flags])
+            pull_i = branch_treedefs[_idx].unflatten([pool[slot] for slot in slot_maps[_idx]])
+            (d_diff,) = pull_i(full_cot)
+            return d_diff
+
+        closed_bwd = jax.make_jaxpr(_probe_bwd)(cot_structs)
+        bwd_avals.append([aval for aval in closed_bwd.out_avals if isinstance(aval, ShapedArray)])
+
+    bwd_targets = tuple(
+        bwd_avals[-1][slot_idx].update(manual_axis_type=jax.sharding.ManualAxisType(
+            varying=frozenset().union(*(avs[slot_idx].mat.varying for avs in bwd_avals))))
+        for slot_idx in range(len(diff_init)))
+    return _StagedSwitch(
+        progs, hoist_maps, op_treedef, op_flags, tuple(branch_treedefs), pool_avals, slot_maps,
+        out_treedef, cot_flags, cot_inert, bwd_targets)
+
+
+def host_switch(index: jax.Array, branches: Sequence[Callable], *operands):
+    """`jax.lax.switch` whose reverse pass allocates host-colored (`Space.Host`) placeholders via
+    `device_put(lax.empty(...), Space.Host)` on inactive branches whenever any branch offloads residuals to
+    pinned host memory, so XLA's `HostOffloader` accepts conditional host offloading under both public
+    `jax.jit(jax.grad(...))` and `options.jit` without a compiler-entry peephole."""
+    progs, unified, hoist_maps_t = _stage_switch_branches(branches, operands)
+
+    def meaning(idx, ops, hoisted):
+        return jax.lax.switch(
+            idx,
+            [lambda o, h, _p=p, _m=m: _p(*o, *(h[k] for k in _m))
+             for p, m in zip(progs, hoist_maps_t, strict=True)],
+            ops, hoisted)
+
+    raw_leaves, op_treedef = jax.tree.flatten((operands, unified))
+    op_flags = tuple(_is_float_leaf(leaf) for leaf in raw_leaves)
+    diff_init = [leaf for leaf, flag in zip(raw_leaves, op_flags, strict=True) if flag]
+    inert_init = [leaf for leaf, flag in zip(raw_leaves, op_flags, strict=True) if not flag]
+    if not diff_init:
+        return meaning(index, operands, unified)
+    staged = _probe_switch_branches(progs, hoist_maps_t, op_treedef, op_flags, diff_init, inert_init)
+    if staged is None:
+        return meaning(index, operands, unified)
+    bound = bind(
+        Statement("test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu",
+                  meaning=meaning),
+        Realization(meaning, forward=functools.partial(_host_switch_forward, staged), nested=False,
+                    pulled=functools.partial(_host_switch_pulled, staged)))
+    return bound(index, operands, unified)

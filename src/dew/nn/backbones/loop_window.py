@@ -34,8 +34,10 @@ from dew import _cache
 from dew.batch import sows_appended
 from dew.layout import coordinates as build_coordinates
 
+from ..attention_residuals import SpannedBundle, SpannedRecord
 from ..derivatives import Realization, Statement, bind
 from ..dropout import adapter_dropout
+from ..host_memory import fetched, fetched_at, on_host
 from ..inputs import AttentionMetadata
 from ..kv_cache import AdmittedRows, holding
 from ..kv_retention import kept_rows
@@ -58,7 +60,7 @@ from ..protocols import fixed_remat
 from ..scoped import applied_in_scope, with_rngs
 from ..sharding import explicit_placement
 from .loop_stopping import eval_avals, sown_switch, zero_like
-from .spanned import SpannedRecord, capturing_spanned, in_recomputed, recomputed_pass, replaying_spanned
+from .spanned import in_recomputed, offloads, recomputed_pass
 
 
 def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
@@ -367,7 +369,7 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
             enter_stop=at_cut, block=looped.pass_block, exits=exits)
         return state, exited, taps_relayed(taps)
 
-    passed = recomputed_pass(passed, looped.model, offload=not skips) if recomputes_later else passed
+    passed = recomputed_pass(passed, looped.model) if recomputes_later else passed
 
     def later(module, carry, step_inputs):
         rows, step = step_inputs
@@ -400,20 +402,28 @@ def _span_endpoints_of(bank):
     return raw.endpoints if isinstance(raw, SpanOffsets) else None
 
 
+def _strip_bundle(bank):
+    if isinstance(bank, MemoryBank):
+        assert isinstance(bank.point, SpanOffsets)
+        return bank._replace(point=bank.point._replace(bundle=None))
+    assert isinstance(bank, SpanOffsets)
+    return bank._replace(bundle=None)
+
+
 def _strip_endpoints(bank):
     if isinstance(bank, MemoryBank):
         assert isinstance(bank.point, SpanOffsets)
-        return bank._replace(point=bank.point._replace(endpoints=()))
+        return bank._replace(point=bank.point._replace(endpoints=(), bundle=None))
     assert isinstance(bank, SpanOffsets)
-    return bank._replace(endpoints=())
+    return bank._replace(endpoints=(), bundle=None)
 
 
 def _with_endpoints(bank_no_ep, endpoints):
     if isinstance(bank_no_ep, MemoryBank):
         assert isinstance(bank_no_ep.point, SpanOffsets)
-        return bank_no_ep._replace(point=bank_no_ep.point._replace(endpoints=endpoints))
+        return bank_no_ep._replace(point=bank_no_ep.point._replace(endpoints=endpoints, bundle=None))
     assert isinstance(bank_no_ep, SpanOffsets)
-    return bank_no_ep._replace(endpoints=endpoints)
+    return bank_no_ep._replace(endpoints=endpoints, bundle=None)
 
 
 def _is_float_leaf(leaf) -> bool:
@@ -491,7 +501,7 @@ def _split_diff(tree):
 @dataclasses.dataclass(frozen=True)
 class _StagedWindow:
     """Single typed staged contract for `_dedup_window_passes` (plain meaning, forward capture, and reverse
-    replay programs, unified hoisted index maps, and saved output avals)."""
+    replay programs, unified hoisted index maps, saved output avals, and shared endpoint offload policy)."""
 
     plain: Callable
     forward: Callable
@@ -501,14 +511,18 @@ class _StagedWindow:
     idx_rep: tuple[int, ...]
     sown_avals: object
     extra_avals: object
+    offload_endpoints: bool
 
 
 def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, rows_in,
                           steps_in, cut_in, op_in, hoisted_in):
     """Forward scan for `_dedup_window_passes`: saves `init_ep` once and each step's outgoing endpoint bank
-    `out_eps` (`W + 1` banks total instead of `2W`)."""
+    `out_eps` (`W + 1` banks total instead of `2W`), offloaded to pinned host memory when `staged.offload_endpoints`
+    holds (`spanned.offloads`)."""
     h_f = [hoisted_in[i] for i in staged.idx_fwd]
+    offload_ep = staged.offload_endpoints
     init_ep = _span_endpoints_of(b0)
+    init_ep_saved = jax.device_put(init_ep, jax.memory.Space.Host) if offload_ep else init_ep
     zero_sows = jax.tree.map(zero_like, staged.sown_avals)
     zero_extra = jax.tree.map(zero_like, staged.extra_avals)
 
@@ -524,11 +538,15 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
 
         new_carry, sown_i, extra_i = jax.lax.cond(s_i >= 1, run_s, skip_s, carry)
         next_endpoints = _span_endpoints_of(new_carry[1])
-        return new_carry, (x_in, _strip_endpoints(b_in), bf_in, next_endpoints, extra_i, sown_i)
+        saved_ep = jax.device_put(next_endpoints, jax.memory.Space.Host) if offload_ep else next_endpoints
+        saved_extra = (jax.tree.map(
+            lambda leaf: jax.device_put(leaf, jax.memory.Space.Host) if _is_float_leaf(leaf) else leaf,
+            extra_i) if offload_ep else extra_i)
+        return new_carry, (x_in, _strip_endpoints(b_in), bf_in, saved_ep, saved_extra, sown_i)
 
     final_carry, (x_ins, b_no_ep_ins, bf_ins, out_eps, extras, sows_all) = jax.lax.scan(
         step, (x0, b0, bf0), (rows_in, steps_in, rngs_in))
-    return (final_carry, sows_all), (init_ep, x_ins, b_no_ep_ins, bf_ins, out_eps, extras)
+    return (final_carry, sows_all), (init_ep_saved, x_ins, b_no_ep_ins, bf_ins, out_eps, extras)
 
 
 def _leaf_mesh_ctx(leaf):
@@ -557,10 +575,11 @@ def _ct_add(acc, grad):
 
 
 def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, cotangent, live):
-    """Reverse scan for `_dedup_window_passes`: reads `ep_in` from `init_ep` / `out_eps[t - 1]`, hands
-    `out_eps[t]` to `spanned_run` via `replaying_spanned`, and differentiates every trainable operand (`w`,
-    static/caller-mesh params `s`, floating collections `o`, operators, and hoisted captures)."""
+    """Reverse scan for `_dedup_window_passes`: reads `ep_in` from `init_ep` / `out_eps[t - 1]` (fetching
+    from host memory when offloaded), hands `out_eps[t]` and its typed `SpannedBundle` directly to
+    `spanned_run` via `SpanReads.replay_record`, and differentiates every trainable operand."""
     init_ep, x_ins, b_no_ep_ins, bf_ins, out_eps, extras = saved
+    offload_ep = staged.offload_endpoints
     w, s, o, rngs_in, _x0, _b0, _bf0, rows_in, steps_in, cut_in, op_in, hoisted_in = operands
     d_final_carry, d_sows_all = cotangent
     inert_sow = jax.tree.map(
@@ -574,13 +593,21 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
     zero_row = None if rows_in is None else jax.tree.map(lambda leaf: jnp.zeros_like(leaf[0]), rows_in)
 
     def back(carried, xs):
-        t, r_i, s_i, rng_i, x_in, b_no_ep, bf_in, ep_out, extra_i, d_sow_i = xs
-        ep_in = jax.lax.cond(
-            t == 0,
-            lambda _: init_ep,
-            lambda _: jax.lax.dynamic_index_in_dim(out_eps, jnp.maximum(t - 1, 0), 0, keepdims=False),
-            None,
-        )
+        t, r_i, s_i, rng_i, x_in, b_no_ep, bf_in, d_sow_i = xs
+        prev_t = jnp.maximum(t - 1, 0)
+        if offload_ep:
+            ep_in = jax.lax.cond(
+                t == 0, lambda _: fetched(init_ep), lambda _: fetched_at(out_eps, prev_t, 0), None)
+            ep_out = fetched_at(out_eps, t, 0)
+        else:
+            ep_in = jax.lax.cond(
+                t == 0, lambda _: init_ep,
+                lambda _: jax.lax.dynamic_index_in_dim(out_eps, prev_t, 0, keepdims=False), None)
+            ep_out = jax.lax.dynamic_index_in_dim(out_eps, t, 0, keepdims=False)
+        extra_i = jax.tree.map(
+            lambda leaf: (fetched_at(leaf, t, 0) if on_host(leaf)
+                          else jax.lax.dynamic_index_in_dim(leaf, t, 0, keepdims=False)),
+            extras)
         b_in = _with_endpoints(b_no_ep, ep_in)
         d_sow_restored = jax.tree.map(
             lambda zero, cot: cot if zero is None else zero, inert_sow, d_sow_i,
@@ -610,7 +637,7 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
              jax.tree.map(_ct_zeros, o_diff), jax.tree.map(_ct_zeros, op_diff),
              jax.tree.map(_ct_zeros, h_diff))
     xs = (jnp.arange(window, dtype=jnp.int32), rows_in, steps_in, rngs_in, x_ins, b_no_ep_ins, bf_ins,
-          out_eps, extras, d_sows_scan)
+          d_sows_scan)
     ((d_x0, d_b0, d_bf0), d_w_total, d_s_total, d_o_total, d_op_diff_total,
      d_h_diff_total), d_rows_all = jax.lax.scan(back, start, xs, reverse=True)
     computed = (d_w_total, s_cotangents(d_s_total), o_cotangents(d_o_total), None, d_x0, d_b0, d_bf0,
@@ -626,7 +653,8 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
 
 def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tuple, *, exits: bool):
     """Run a cut window whose `SpanOffsets` endpoints match each step's single `spanned_run` output with
-    one `W + 1` endpoint history (`init_ep` + `out_eps`) instead of duplicating `W - 1` adjacent banks."""
+    one `W + 1` endpoint history (`init_ep` + `out_eps`) instead of duplicating `W - 1` adjacent banks,
+    honoring the shared `spanned.offloads(model)` host placement policy."""
     window = looped.loop.backprop_steps
     model = looped.model
     view, mapped = looped.pass_stack(range(1, window + 1), stacked=True)
@@ -640,14 +668,14 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
         lambda leaf: isinstance(leaf, jax.Array | np.ndarray),
     )
 
-    def run_step(module, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in):
+    def run_step(module, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in, span_exchange=None):
         inputs_, prelude_, injected_, theta_, ambient_ = rebuild_ops(op_in)
         at_cut = step_i == cut_in
         with _cache.ambient_as(ambient_):
             (x_out, bank_out), exited, _ = looped.stepped(
                 module, (x_in, bank_in), theta_ if rows_i is None else rows_i, step=step_i,
                 exit_stop=at_cut, enter_stop=at_cut, operands=(inputs_, prelude_, injected_),
-                block=looped.pass_block, exits=exits)
+                block=looped.pass_block, exits=exits, span_exchange=span_exchange)
         index = jnp.maximum(step_i - 1, 0)
         return x_out, bank_out, exits_filled(buffers_in, exited, index)
 
@@ -655,16 +683,17 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
         eligible = [True]
 
         def fwd_fn(w, s, o, rng_i, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in):
-            with in_recomputed(), capturing_spanned() as cap:
+            with in_recomputed():
                 (x_out, bank_out, buffers_out), written = apply(
                     {"params": _merge_window_params(s, w), **o}, rng_i,
-                    x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in)
-            ep_out = _span_endpoints_of(bank_out)
-            if len(cap) != 1 or ep_out is None or cap[0].endpoints is not ep_out:
+                    x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in, span_exchange="capture")
+            raw_out = bank_out.point if isinstance(bank_out, MemoryBank) else bank_out
+            if not isinstance(raw_out, SpanOffsets) or not isinstance(raw_out.bundle, SpannedBundle):
                 eligible[0] = False
-                return (x_out, bank_out, buffers_out), {}, ()
-            return (x_out, bank_out, buffers_out), {k: v for k, v in written.items() if k in mapped_set}, (
-                cap[0].sown, cap[0].saved_steps)
+                return (x_out, bank_out, buffers_out), {}, SpannedBundle((), None)
+            bundle = raw_out.bundle
+            return ((x_out, _strip_bundle(bank_out), buffers_out),
+                    {k: v for k, v in written.items() if k in mapped_set}, bundle)
 
         def plain_fn(w, s, o, rng_i, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in):
             out, written = apply(
@@ -673,11 +702,12 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
             return out, {k: v for k, v in written.items() if k in mapped_set}
 
         def replay_fn(w, s, o, rng_i, x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in, ep_out,
-                      extra_saved):
-            with in_recomputed(), replaying_spanned([SpannedRecord(ep_out, extra_saved[0], extra_saved[1])]):
+                      extra_saved: SpannedBundle):
+            record = SpannedRecord(ep_out, extra_saved.sown, extra_saved.saved_steps)
+            with in_recomputed():
                 out, written = apply(
                     {"params": _merge_window_params(s, w), **o}, rng_i,
-                    x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in)
+                    x_in, bank_in, buffers_in, rows_i, step_i, cut_in, op_in, span_exchange=record)
             return out, {k: v for k, v in written.items() if k in mapped_set}
 
         rng_0 = jax.tree.map(lambda leaf: leaf[0], streams)
@@ -693,7 +723,7 @@ def _dedup_window_passes(looped, x, bank, cut, rows, theta, steps, buffers: tupl
             replay_fn, *base_sample, _span_endpoints_of(bank), extra_avals)
         hoisted_all, (idx_plain, idx_fwd, idx_rep) = _unify_hoisted(hoist_plain, hoist_fwd, hoist_rep)
         staged = _StagedWindow(plain_prog, fwd_prog, replay_prog, tuple(idx_plain), tuple(idx_fwd),
-                               tuple(idx_rep), sown_avals, extra_avals)
+                               tuple(idx_rep), sown_avals, extra_avals, offloads(model))
 
         def value(w, s, o, rngs_in, x0, b0, bf0, rows_in, steps_in, cut_in, op_in, hoisted_in):
             h_p = [hoisted_in[i] for i in staged.idx_plain]

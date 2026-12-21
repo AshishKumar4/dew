@@ -213,6 +213,31 @@ def _check_exit_coda_rng_keys_across_drivers() -> None:
         assert_rows_near(a.reshape(-1, a.shape[-1]), b.reshape(-1, b.shape[-1]), "dropout grad",
                          scaled=1e-5)
 
+    # A dropout-enabled LoRA adapter targeting an exit-coda projection on a dropout-free loop block must
+    # preserve native Linen scan RNG splitting (`pass_rngs is None`) for exact resume compatibility.
+    from dew.lora import LoRA
+    from dew.nn.backbones import looping
+
+    plain_model = CausalTransformer(
+        vocab_size=32, emb_features=32, num_layers=7, num_heads=2, mlp_features=64, max_seq_len=16,
+        loop=loop, dtype="float32", dropout_rate=0.0, attention_dropout_rate=0.0)
+    plain_tree = nn.unbox(plain_model.init(jax.random.key(0), ids))
+    adapted = LoRA(rank=2, modules=("q_proj",), dropout=0.2).apply(plain_model, plain_tree, key=0)
+    seen_pass_rngs: list[object] = []
+    orig_opened = looping._Passes.opened
+
+    def _spy_opened(self, module, x):
+        out = orig_opened(self, module, x)
+        seen_pass_rngs.append(self.pass_rngs)
+        return out
+
+    looping._Passes.opened = _spy_opened
+    try:
+        adapted.apply(ids, train=True, rngs={"dropout": jax.random.key(7)})
+    finally:
+        looping._Passes.opened = orig_opened
+    assert seen_pass_rngs == [None], seen_pass_rngs
+
 
 def check_singleton_window_skip_and_sm103_carry_aliasing(tiny, vocab: int, switches_fn,
                                                          handing_on_fn) -> None:

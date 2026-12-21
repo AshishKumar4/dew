@@ -54,7 +54,14 @@ from dew.batch import sows_appended
 from dew.nn.dense import captures_any_method, watched_or_owned
 from dew.nn.inspection import INSPECTED
 
-from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
+from ..attention_residuals import (
+    LayerRows,
+    PassRead,
+    ReadBank,
+    SpannedRecord,
+    SpanReads,
+    SpanState,
+)
 from ..block_draft import VISITS_SKIPPED, CheckedPasses
 from ..cross_pass import clocked, message_pass
 from ..dropout import adapter_dropout
@@ -341,7 +348,7 @@ def pass_entries(loop: Loop, layers: int, runs: Sequence[tuple[int, int]] | None
 
 
 def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, decode: bool, store=None,
-            **inputs):
+            span_exchange: Literal["capture"] | SpannedRecord | None = None, **inputs):
     """One pass of a loop's block over `x`, reading the bank the pass before left, and the bank it leaves
     with the store it leaves: under `Loop.messages` the block a message block at a time, each block's
     summary banked (`cross_pass.message_pass`); else the block at once and no bank. The pass's layers read
@@ -355,7 +362,8 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     # The block's like layers one scan a pass where the run names no layer scan (`_part`).
     with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
         if residual_reads(module.loop) is not None:
-            return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store, **inputs)
+            return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store,
+                              span_exchange=span_exchange, **inputs)
         if messages is None:
             return (module.stack(x, span=block, train=train, decode=decode, kv_store=store, **inputs), None,
                     store)
@@ -388,7 +396,8 @@ def _compact_bank(module, reads: ResidualReads) -> bool:
             and not module.is_mutable_collection(REFINEMENT))
 
 
-def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, decode: bool, store, **inputs):
+def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, decode: bool, store,
+               span_exchange: Literal["capture"] | SpannedRecord | None = None, **inputs):
     """One pass of a residual-read loop's block (`ResidualReads`) over its input `x`: its first (`bank` None),
     the block as the decoder runs it, its sub-blocks' offsets recorded in at least float32 where a later
     evaluation or a caller reads them (`_forms_offsets`; none else); a later one, the evaluation of the point
@@ -426,7 +435,7 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
         bank = initial_bank(reads, point, _stream_dtype(module, x))
         return first_core_read(module, reads, x, point, state), bank, store
     point, weights = bank
-    state, offsets = _evaluated(module, reads, x, point, weights, span, stack)
+    state, offsets = _evaluated(module, reads, x, point, weights, span, stack, span_exchange=span_exchange)
     return state, offsets, store
 
 
@@ -464,8 +473,8 @@ def _span_buffer(x, blocks: int, dtype) -> jax.Array:
     return stacked_zeros(x, blocks, dtype)
 
 
-def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tuple, entered, weights
-                ) -> SpanReads:
+def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tuple, entered, weights, *,
+                span_exchange: Literal["capture"] | SpannedRecord | None = None) -> SpanReads:
     """A later evaluation's sub-blocks as one scan of their period (`_spans`), opened at `entered`: each layer
     reads the stream's `fixed` sources (the block's input, the last estimate's offsets, the memory's read),
     the pass's finished sub-blocks and its partial offset, its site's bias and weights `ω` placed at those
@@ -501,8 +510,11 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
                            stacked(module.loop_mid_reads, mid=True) if reads.sublayers else None)
     finished, written = _span_buffer(entered, blocks, entered.dtype), _span_buffer(entered, blocks, wide)
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
-    return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled,
-                     reads.differential_attention, reads.read_at.active_rows)
+    return SpanReads(
+        fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled,
+        reads.differential_attention, reads.read_at.active_rows,
+        capture_bundle=span_exchange == "capture",
+        replay_record=span_exchange if isinstance(span_exchange, SpannedRecord) else None)
 
 
 def _batched_fixed_scores(tables, fixed: tuple, weights, *, eps: float, scaled: bool) -> jax.Array | None:
@@ -545,7 +557,8 @@ def _scan_reads(module) -> bool:
             and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
 
 
-def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack):
+def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack, *,
+               span_exchange: Literal["capture"] | SpannedRecord | None = None):
     """One later evaluation of the block `span` from its input `a` at the point `point` (`[blocks, B, S, D]`,
     a pass's offsets) under the reads' row `weights`: the stream starts at the anchor (`a`, moved by its
     shift where the reads hold one, `TimeReads.anchor_shift`) plus `previous_weight` times the point's sum,
@@ -555,10 +568,11 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     float32. Its routers read the reads' row weights on their rows of change (`Loop.router_deltas`),
     whoever evaluates it: a pass, a refined query."""
     with passed_with(weights if module.loop.router_deltas else None):
-        return _evaluation(module, reads, a, incoming, weights, span, stack)
+        return _evaluation(module, reads, a, incoming, weights, span, stack, span_exchange=span_exchange)
 
 
-def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack):
+def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack, *,
+                span_exchange: Literal["capture"] | SpannedRecord | None = None):
     """`_evaluated`'s evaluation, under its routers' weights."""
     from ..attention_residuals import partial_offset
 
@@ -597,7 +611,8 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
     layers = module.loop_reads
     grouped = _grouped(module, reads, stack.keywords["train"], stack.keywords["decode"])
     if grouped and _spans(module, reads, span):
-        spanning = _span_reads(module, reads, span, (shifted_anchor, *last), entered, weights)
+        spanning = _span_reads(module, reads, span, (shifted_anchor, *last), entered, weights,
+                               span_exchange=span_exchange)
         carried = stack(entered, span=span, prior_bank=spanning)
         return _write_offsets(module, reads, point_in, lanes, anchor, entered, carried.stream,
                               carried.state.written, weights, defer=defer, keep_pending=keep_pending)
@@ -1428,9 +1443,11 @@ class _Passes:
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)
         # Whether the block or its exit coda draws from a stream of the call's (`make_rng`, rows 15800,
-        # 17710), each later pass alike. Only when a deterministic block has a stochastic exit coda do we
-        # pre-split per-pass RNG keys (`self.pass_rngs`), preserving Flax's existing dropout schedule for
-        # ordinary stochastic loops.
+        # 17710), each later pass alike. Only when a deterministic block with no model/adapter dropout flag
+        # (`not dropped`) has a stochastic exit coda do we pre-split per-pass RNG keys (`self.pass_rngs`),
+        # preserving native Linen scan RNG splitting for exact resume on every previously working dropout /
+        # LoRA-dropout route.
+        dropped = module.drops_masks or adapter_dropout()
         self.draws = _draws(module) > before
         coda_draws = (not self.draws and self.exiting and self.span[1] < module.num_layers
                       and not module.is_initializing()
@@ -1438,7 +1455,7 @@ class _Passes:
                           module, lambda lifted: self.exit_of(lifted, x, None, stop=True))))
         if coda_draws:
             self.draws = True
-        if (coda_draws and loop.steps > 1 and not module.is_initializing()
+        if (coda_draws and not dropped and loop.steps > 1 and not module.is_initializing()
                 and module.scope is not None):
             streams = sorted(name for name in module.scope.rngs if name != "params")
             if streams:
@@ -1562,12 +1579,13 @@ class _Passes:
             x = endpoint.astype(_stream_dtype(module, self.injected))
         return x, latest
 
-    def pass_block(self, module, x, bank=None, *, store=None, **inputs):
+    def pass_block(self, module, x, bank=None, *, store=None,
+                   span_exchange: Literal["capture"] | SpannedRecord | None = None, **inputs):
         """One pass of the block (`_passed`) over `x` and `bank`, reading `store`'s publications."""
         # The whole stack's block reads no span; every other its own.
         block = None if self.loop.layers is None and self.loop.blocks is None else self.span
         return _passed(module, x, bank, block=block, train=self.train, decode=self.decode, store=store,
-                       **inputs)
+                       span_exchange=span_exchange, **inputs)
 
     def coda(self, module, x, inputs: dict, store):
         """Run the layers after the repeated block over this pass's output and publications."""
@@ -1844,7 +1862,8 @@ class _Passes:
         return x, bank
 
     def stepped(self, module, carry, theta=None, *, step=None, view=None, normed=None, exit_stop=False,
-                enter_stop=False, operands=None, block=None, exits=True):
+                enter_stop=False, operands=None, block=None, exits=True,
+                span_exchange: Literal["capture"] | SpannedRecord | None = None):
         """One later pass from the state and bank `carry` the pass before left, the one step every driver
         runs (`fixed`'s forms, `counted_step`, `sampled`, `stopping`, a driven loop's): where every pass exits
         and `exits` asks it, the exit of the pass before it first (its exit state and its normed output, a
@@ -1891,11 +1910,12 @@ class _Passes:
         messages = self.loop.messages
         clock = None if messages is None else messages.clock(step)
         block_rng = self.pass_rng(step, 1)
+        extra_block = {} if span_exchange is None else {"span_exchange": span_exchange}
         with passed_with(self.loop.router_weights(step)), clocked(clock):
             out, bank, left = (
-                run(module, entered, bank, store=store, **inputs) if block_rng is None
+                run(module, entered, bank, store=store, **extra_block, **inputs) if block_rng is None
                 else with_rngs(module, block_rng,
-                               lambda m: run(m, entered, bank, store=store, **inputs)))
+                               lambda m: run(m, entered, bank, store=store, **extra_block, **inputs)))
         return (_stepped(self.loop, out, entered, injected), bank), exited, left
 
     def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False,
