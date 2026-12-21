@@ -966,7 +966,8 @@ def splits_beside(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Col
     return tuple(name for name in mesh.axis_names if name not in stacked and mesh.shape[name] > 1)
 
 
-class HandedLayout(NamedTuple):
+@dataclasses.dataclass(frozen=True)
+class HandedLayout:
     """Canonical normalized placement for a matrix shared across `stacked` axes and any retained axes
     (such as `(fsdp, tensor)` -> `(tensor, fsdp)`), shared by `handed_copy`, `handed_over`,
     `with_partials`, and `folded_partials` (row 17651)."""
