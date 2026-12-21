@@ -396,7 +396,10 @@ def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_key
     harness.mkdir(parents=True)
     (tmp_path / "tests").mkdir(exist_ok=True)
     (tmp_path / "src").mkdir(exist_ok=True)
-    (tmp_path / ".armada.json").write_text(json.dumps({"environment": {"key": []}}))
+    (tmp_path / ".armada.json").write_text(json.dumps({
+        "environment": {"key": []},
+        "task": {"cpu": {"vendor": "GenuineIntel", "family": 6, "model": 143}},
+    }))
     inv_body = 'SELECTION = ("-m", "not network")\ndef pytest_run(p):\n    return [p]\n'
     prog_exec = (
         'import json\nimport os\nfrom pathlib import Path\n\n'
@@ -420,6 +423,7 @@ def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_key
     base = git(tmp_path, "rev-parse", "HEAD").strip()
 
     out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
+    monkeypatch.setenv(ci.READ_TOKEN, "token")
     common_before = ci.shared("3.12")
     ci.task("3.12", ["tests/test_cached_cutover.py"], "", out, 120)
     assert json.loads(out.read_text())["rows"][0]["exitCode"] == 0
@@ -434,13 +438,18 @@ def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_key
     git(tmp_path, "add", "tools/armada")
     git(tmp_path, "commit", "-qm", "post-cutover")
     assert ci.policy(base) == "on" and ci.shared("3.12") == common_before
-    reused = ci.reusable("3.12", [("tests/test_cached_cutover.py", "")], common_before, {})
-    assert ("tests/test_cached_cutover.py", "") in reused
-    planned_after = [
-        e for e in ci.plan(480.0, {}, selected=("3.12", ["tests/test_cached_cutover.py"]))
-        if e["python"] == "3.12" and e["tests"] == "tests/test_cached_cutover.py"
-    ]
-    assert planned_after == []
+    key_impact: dict = {}
+    planned = ci.plan(
+        480.0, {}, key_impact=key_impact, selected=("3.12", ["tests/test_cached_cutover.py"]),
+    )
+    assert key_impact["3.12"]["kept"] == 1
+    assert any(
+        e["python"] == "3.12" and e["split"].startswith(ci.session.KEPT_AT)
+        for e in planned
+    )
+    out_after = tmp_path / ".verdict/post-cutover.json"
+    ci.task("3.12", ["tests/test_cached_cutover.py"], "", out_after, 120)
+    assert json.loads(out_after.read_text())["rows"][0].get("cached")
     # An execution-affecting edit to `progress.py` still forces cold and changes `ci.shared`.
     (harness / "progress.py").write_text(
         "import sys\n" + prog_exec.replace("DEW_SET_ASIDE", "DEW_SET_ASIDE_V2")
