@@ -16,7 +16,7 @@ import contextlib
 import dataclasses
 import json
 import math
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -320,12 +320,16 @@ class PlaneWriteEntry:
     write_meta: bool
 
 
+async def _commit_transaction(transaction: ts.Transaction) -> None:
+    await transaction.commit_async()
+
+
 async def write_plane_arrays(
     entries: Sequence[PlaneWriteEntry],
     codec: PlaneCodec,
     *,
     concurrent_bytes: int | None = None,
-) -> Awaitable[None] | None:
+) -> Coroutine[None, None, None] | None:
     """Transfer, rotate/split, and stage every plane-encoded shard chunk-by-chunk on the `serialize` loop
     under Orbax's `ParamInfo.byte_limiter` (bounding raw + rotation scratch + plane buffers to `3x` chunk
     size and completing all D2H copies before `async_save` returns so subsequent donated steps never race
@@ -382,7 +386,7 @@ async def write_plane_arrays(
             await asyncio.gather(*chunk_tasks)
 
     await asyncio.gather(*(write_one(entry) for entry in entries))
-    return None if transaction is None else transaction.commit_async()
+    return None if transaction is None else _commit_transaction(transaction)
 
 
 async def read_plane_slice(

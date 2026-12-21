@@ -33,18 +33,27 @@ if TYPE_CHECKING:
     from dew.interop.weights import Storage
 
 
-def _is_profiles(node) -> bool:
+def _is_profiles(node, *, allow_partial: bool = False) -> bool:
     """Whether `node` is a `PowerProfilesState`, or the mapping of its fields
-    a restore without a template reads it as."""
+    (or a selective mapping subset holding `"averages"` when `allow_partial=True`)."""
     from dew.optim import PowerProfilesState
-    return isinstance(node, PowerProfilesState) or (
-        isinstance(node, Mapping) and set(node) == set(PowerProfilesState._fields))
+
+    if isinstance(node, PowerProfilesState):
+        return True
+    if not isinstance(node, Mapping):
+        return False
+    fields = set(PowerProfilesState._fields)
+    if set(node) == fields:
+        return True
+    return (allow_partial and "averages" in node and set(node) <= fields
+            and isinstance(node["averages"], list | tuple))
 
 
-def _power_profiles(opt_state):
+def _power_profiles(opt_state, *, allow_partial: bool = False):
     """The `PowerProfilesState` inside `opt_state`, or its mapping, or None
     where the solver keeps none."""
-    held = [node for node in jax.tree.leaves(opt_state, is_leaf=_is_profiles) if _is_profiles(node)]
+    match = functools.partial(_is_profiles, allow_partial=allow_partial)
+    held = [node for node in jax.tree.leaves(opt_state, is_leaf=match) if match(node)]
     if len(held) > 1:
         raise ValueError(f"the optimizer state holds {len(held)} power_profiles; wrap the solver once")
     return held[0] if held else None
@@ -99,16 +108,18 @@ def _averages_of(profiles):
     return profiles['averages'] if isinstance(profiles, Mapping) else profiles.averages
 
 
-def _with_averages(opt_state, averages):
+def _with_averages(opt_state, averages, *, allow_partial: bool = False):
     """`opt_state` with the averages of its power profiles replaced by `averages`."""
+    match = functools.partial(_is_profiles, allow_partial=allow_partial)
+
     def put(node):
-        if not _is_profiles(node):
+        if not match(node):
             return node
         return (
             {**node, "averages": averages} if isinstance(node, Mapping) else node._replace(averages=averages)
         )
 
-    return jax.tree.map(put, opt_state, is_leaf=_is_profiles)
+    return jax.tree.map(put, opt_state, is_leaf=match)
 
 
 # The EMA and post-hoc profile copies are stored as byte planes of their differences from their base.
@@ -551,7 +562,7 @@ def _decode_profile_averages_device(
     if plan is None:
         return out
     opt = _at(out, plan.path)
-    found = None if opt is None else _power_profiles(opt)
+    found = None if opt is None else _power_profiles(opt, allow_partial=True)
     if found is None:
         return out
     avgs = list(_averages_of(found))
@@ -586,7 +597,7 @@ def _decode_profile_averages_device(
         )
         for slot, orig in enumerate(plan.original_avgs)
     )
-    return _with(out, plan.path, _with_averages(opt, rebuilt))
+    return _with(out, plan.path, _with_averages(opt, rebuilt, allow_partial=True))
 
 
 def _ema_deltas(metadata: _StepFacts) -> dict[TreePath, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]:
@@ -665,7 +676,7 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
     profile_plan: _ProfileRestorePlan | None = None
     if profiles_path is not None and profile_deltas:
         opt = _at(state_tree, profiles_path)
-        found = None if opt is None else _power_profiles(opt)
+        found = None if opt is None else _power_profiles(opt, allow_partial=True)
         if found is not None:
             original_avgs = tuple(_averages_of(found))
             avgs = list(original_avgs)
@@ -706,7 +717,8 @@ def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
                         decode_keys.setdefault(prev_slot, set()).add(keys)
                     avgs[prev_slot] = _insert_keypath(avgs[prev_slot], keys, ancestor)
             if any(profile_targets.values()):
-                state_tree = _with(state_tree, profiles_path, _with_averages(opt, tuple(avgs)))
+                state_tree = _with(
+                    state_tree, profiles_path, _with_averages(opt, tuple(avgs), allow_partial=True))
                 profile_plan = _ProfileRestorePlan(
                     path=profiles_path,
                     deltas=profile_deltas,
