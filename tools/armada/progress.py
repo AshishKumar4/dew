@@ -85,16 +85,16 @@ def pytest_runtest_logreport(report) -> None:
                 # excludes `peaks.py` from ordinary per-test cache keys while keeping explicit test calls
                 # keyed under the test file (row 19085).
                 lifetime = sys.modules.get("lifetime")
-                pushed = lifetime is not None and getattr(lifetime, "log", None) is not None
-                if pushed:
-                    lifetime.push(lifetime.SHARED)
+                active = lifetime if lifetime is not None and getattr(lifetime, "log", None) is not None else None
+                if active is not None:
+                    active.push(active.SHARED)
                 try:
                     import host
 
                     peak = task_peak(host)
                 finally:
-                    if pushed:
-                        lifetime.pop()
+                    if active is not None:
+                        active.pop()
                 progress.write(json.dumps({"node": report.nodeid, "seconds": seconds, "pid": str(os.getpid()),
                                            **({"cold": True} if cold else {}),
                                            **({"peak": peak, "peak_scope": "task"}

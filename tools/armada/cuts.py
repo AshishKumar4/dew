@@ -170,11 +170,12 @@ def baseline_setup(session, tests: list[float], seconds: float, cut: int, *,
                    limit: float | None = None, measured_tests: float | None = None,
                    samples: Mapping[int, ShardSample] | None = None,
                    raw_prior: list[range] | None = None,
-                   fallback_setup: float | None = None) -> float:
+                   fallback_setup: float | None = None,
+                   allow_all_over: bool = False) -> float:
     """Reusable per-group setup derived strictly from matched non-over-budget shard observations when a
     cut has over-budget shards (honoring each shard's `ShardSample.basis`, rows 19073, 19083); if every
-    measured shard in the cut exceeded `limit`, return `fallback_setup` (or 0.0) instead of converting
-    deadline overruns into shared setup."""
+    measured shard exceeded `limit`, return `fallback_setup` (or 0.0) unless `allow_all_over` sizes a
+    self-contained complete cut directly."""
     cap = session.WALL_CAP * session.WALL_FILL if limit is None else limit
     if cut > 1 and samples and any(sample.seconds > cap for sample in samples.values()):
         prior = session.groups(tests, cut) if raw_prior is None else raw_prior
@@ -188,7 +189,8 @@ def baseline_setup(session, tests: list[float], seconds: float, cut: int, *,
         ]
         if normal:
             return max(sum(obs - work for obs, work in normal), 0.0) / len(normal)
-        return 0.0 if fallback_setup is None else fallback_setup
+        if fallback_setup is not None or not allow_all_over:
+            return 0.0 if fallback_setup is None else fallback_setup
     return cut_setup(tests, seconds, cut, measured_tests=measured_tests)
 
 
@@ -268,6 +270,7 @@ def split_plan(session, tests: list[float], seconds: float, target: float, cut: 
         session, tests, seconds, cut, limit=keep_limit,
         measured_tests=measured_tests, samples=samples,
         raw_prior=raw_prior, fallback_setup=fallback_setup,
+        allow_all_over=(fallback_setup is None and samples is not None and len(samples) == cut),
     )
     total = (
         max(seconds, test_total + cut * setup)

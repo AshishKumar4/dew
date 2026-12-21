@@ -951,7 +951,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
     """Green cold jitter within deadband does not churn durations, aggregate cold drift, stale cold
     cuts, and first/real changes do (idempotently), only task-scoped uncached rows update peaks, legacy
     un-scoped >LARGE_FROM peaks are purged, and shared-cgroup samplers omit peak everywhere."""
-    from types import SimpleNamespace
     import xml.etree.ElementTree as ET
 
     f = "tests/test_setup_cold.py"
@@ -1009,9 +1008,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
                 "peak": 800_000_000, "peak_scope": "task",
             },
         ],
-        # Mixed warm/cold cut (`140 cold / 100 warm`, 4 cold at 162.5 + 50 s setup = 700 s, 4 warm at
-        # 100 + 50 s setup = 450 s): preserves 50 s setup so stale cut refreshes, and first task-scoped
-        # 4.0 GiB replaces unscoped legacy 4.8 GiB rather than retaining and certifying 4.8 GiB!
         "tests/test_mixed_cold.py": [
             {
                 "name": "3.12:tests/test_mixed_cold.py#1/2", "exitCode": 0, "seconds": 700.0,
@@ -1025,8 +1021,6 @@ def _assert_fold_cold_deadband_and_shared_peak(ci, tmp_path, monkeypatch) -> Non
                 "peak": 4_000_000_000, "peak_scope": "task",
             },
         ],
-        # Recalled cold shard (`seconds=375` for the resumed attempt + `attempt_test_seconds=325`, merged
-        # `tests=650`): preserves the 50 s per-group setup instead of clamping setup to zero (row 19084).
         "tests/test_recalled_cold.py": [
             {
                 "name": "3.12:tests/test_recalled_cold.py#1/2", "exitCode": 0, "seconds": 375.0,

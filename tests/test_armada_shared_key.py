@@ -5,7 +5,7 @@ import hashlib
 import json
 
 import pytest
-from armada_support import loaded
+from armada_support import cached_checkout, loaded
 from tool_support import git
 
 
@@ -384,7 +384,8 @@ def test_a_change_to_what_rusts_extension_is_built_from_keeps_the_cache_on(ci, t
     assert ci.digests.native_build() != before_digest
 
 
-def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_keys(ci, tmp_path, monkeypatch):
+def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_keys(
+        ci, tmp_path, monkeypatch, cache_worker):
     """Moving `MIRRORED` out of `invocation.py`, splitting `peaks.py` out of `progress.py`, and running
     automatic teardown telemetry under `SHARED` keep `ci.shared` unchanged and reuse pre-cutover green
     rows in the planner; editing `peaks.py` reuses ordinary tests while re-keying explicit callers
@@ -418,24 +419,10 @@ def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_key
     git(tmp_path, "commit", "-qm", "pre-cutover")
     base = git(tmp_path, "rev-parse", "HEAD").strip()
 
-    store_dir = tmp_path / "cache-store"
-    monkeypatch.setenv("DEW_XLA_CACHE_URL", f"file://{store_dir}")
-    monkeypatch.setenv("DEW_XLA_CACHE_TOKEN", "tok")
-    monkeypatch.setenv("DEW_XLA_CACHE_READ_TOKEN", "tok")
-    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: base)
+    out = cached_checkout(ci, tmp_path, monkeypatch, cache_worker)
     common_before = ci.shared("3.12")
-    reading = ci.run_keys.Reading()
-    row_name = "3.12:tests/test_cached_cutover.py"
-    key_before = ci.run_keys.cache_key(common_before, "tests/test_cached_cutover.py", "", [], reading)
-    store = ci.run_keys.store("tok")
-    place = ci.run_keys.row_place(ci.run_keys.device_class(False), row_name)
-    store.put(ci.run_keys.record_key(place, common_before), json.dumps({
-        "depends": [], "reads": [], "key": key_before,
-    }).encode())
-    store.put(ci.run_keys.result_key(place, key_before), json.dumps({
-        "name": row_name, "exitCode": 0, "seconds": 1.0,
-        "tests": {"tests/test_cached_cutover.py::test_ok": 1.0},
-    }).encode())
+    ci.task("3.12", ["tests/test_cached_cutover.py"], "", out, 120)
+    assert json.loads(out.read_text())["rows"][0]["exitCode"] == 0
 
     # Apply the cutover: remove `MIRRORED` from `invocation.py`, split out `peaks.py`, update `progress.py`.
     (harness / "invocation.py").write_text(inv_body)
@@ -444,11 +431,16 @@ def test_peak_policy_cutover_and_automatic_telemetry_preserve_existing_cache_key
         "import sys\n" + prog_exec + "def _peaks():\n    return None\n"
         "def task_peak(host):\n    return 1\n"
     )
-    git(tmp_path, "add", ".")
+    git(tmp_path, "add", "tools/armada")
     git(tmp_path, "commit", "-qm", "post-cutover")
     assert ci.policy(base) == "on" and ci.shared("3.12") == common_before
-    reused = ci.reusable("3.12", ["tests/test_cached_cutover.py"], common_before, {})
+    reused = ci.reusable("3.12", [("tests/test_cached_cutover.py", "")], common_before, {})
     assert ("tests/test_cached_cutover.py", "") in reused
+    planned_after = [
+        e for e in ci.plan(480.0, {}, selected=("3.12", ["tests/test_cached_cutover.py"]))
+        if e["python"] == "3.12" and e["tests"] == "tests/test_cached_cutover.py"
+    ]
+    assert planned_after == []
     # An execution-affecting edit to `progress.py` still forces cold and changes `ci.shared`.
     (harness / "progress.py").write_text(
         "import sys\n" + prog_exec.replace("DEW_SET_ASIDE", "DEW_SET_ASIDE_V2")
