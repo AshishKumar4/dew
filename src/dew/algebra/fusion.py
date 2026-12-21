@@ -1,46 +1,17 @@
-"""Fusion search (docs/design/algebra.md §2 "Fusion"): a program's products fused with their elementwise
-producers and consumers into the GEMM template's prologue and epilogue, where the template takes them and
-fusing is the cheaper.
+"""Find matrix products and their fusible producers and consumers (docs/design/algebra.md §2).
 
-The compile-time pass (`program._rewritten`) hands each body here after its algebra: the compile point at
-which a plain JAX program gets the template (row 3450). Each matrix product of the body the template takes
-(`Form`: a `dot_general` of rows, x @ W, dy @ Wᵀ or a kernel gradient's xᵀ @ dy; a `ragged_dot_general`
-of each group's rows, an MoE's; floating operands, no batch) and the elementwise equations that follow it,
-up to the first equation outside them that reads one of their values, with the broadcasts only they read of
-their captured operands (a bias's), are one region (`_regions`), a product alone among them: its inputs the
-values it reads from before it, its outputs the values read after it. A product of rows held in several axes
-(a model's `[batch, sequence, features]` projection, as Dew's layers trace them) is the template's over its
-rows flattened, its region replayed so by one layout plan (`LaidRows`): its stages fuse as a matrix's do, so a
-cast after it is the launch's epilogue, not a float32 output XLA then converts (its kernel gradient alone,
-whose rows are contracted). A product whose left operand is its rows (x @ W, dy @ Wᵀ, a group's
-rows) takes as its prologue the elementwise equations of the operand's shape that make it, back to a value
-of another shape or another kind (an RMSNorm's row statistic, a reduction, stays outside, a captured input;
-its normalization, x · inv · scale and its cast, the prologue), with the broadcasts only they read: replayed
-in the region, and removed from the program where nothing else reads them (q, k and v projections of one
-normalized row each replay it, and the row it made then goes unread). A region is substituted where its
-launch is the template's, its selector's choice (`grouped_matmul.DECLARED`, or a call's,
-`generation.chosen`), and where it has an epilogue, where the template takes it and its price says fused
-wins (`_takes`): its equations replaced by one nested program of its replay (`_replayed`, written where its
-first reader stood, `_spliced`). Only regions with a prologue or epilogue to fuse go through
-`fused_gemm.fused`, with their product lowered as `fused_gemm.product`; bare products (`gemm.gemm`) and
-kernel gradients (`gemm.gemm_t`, with any consumers after them in XLA) call their replay directly (`_fusing`)
-and skip `fused_gemm.fused`. Every other region, and every body with none, is kept as traced: the body
-itself, so an unchanged body keeps its identity (`program._within`'s). A region's decision is held by its
-structure and the context it was weighed in (`_decided`), so every layer of a stack, and every retrace,
-weighs it once.
-A softmax attention, RMSNorm or SwiGLU is written as Dew's call where the e-graph proves the region computes
-it and a kernel of Dew's takes it (`recognize`), through the same splice (`_spliced`): attention first, so a
-product inside it is none of the products' regions, the norms after the products, so an epilogue's norm is
-the product's.
+`fused_program` recognizes attention first, then product regions, then norms and activations.
+Each region reads inputs defined outside it and returns the values read after it. Shared producers
+can replay in several regions. Only private equations disappear from the enclosing program.
 
-A region's written program is Dew's call traced over the region's inputs' types (`_traced`): a program the
-step's own trace does not hold (the template's launch, Dew's attention or norm), which only a trace of that
-call makes. It is traced once a process for the region's identity (`Written.key`: its structure, the values
-of the constants its call reads, and which call writes it) in the context a kernel is chosen in
-(`choice_context`: the derivation's context and `options.trace_context`, with per-launch refusals
-validated through `_cache.holding`), and written
-relowerings, its planner's candidates and every layer of a stack share one trace, which reports its kernels'
-routes and launches where each program is written as it did when it traced.
+`LaidRows` describes how projections flatten batch and sequence axes on each device. A matrix
+is read as stored. Weight gradients contract those row axes before applying their update.
+Bare products and weight gradients call GEMM directly. Other regions use `fused_gemm.fused`.
+When a combined launch cannot execute a requested stage, search its smaller variants before
+committing the refusal. Optional stages compete on price and residency.
+
+Decisions and traced calls are reused by structural key and compilation context. Revalidation
+of the facts they read allows repeated layers to share a decision without reusing stale routes.
 """
 
 from __future__ import annotations
@@ -841,9 +812,25 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
         fewer.append(_planned(jaxpr, Region(places, region_inputs(jaxpr, sorted(computed)), made, first,
                                             product, region.form, region.prologue)))
         producer = region.prologue and grouped_matmul.stage_choice(generation.Choice.GEMM_PROLOGUE) == "fused"
-        if producer or region.form.transpose_lhs:
-            # A projection can own its cast even when the next consumer
-            # reads a separate matrix, e.g. an accumulated gradient.
+        if region.form.transpose_lhs:
+            # Shorten the private update, keeping every legal prefix ahead of the bare product.
+            value, = made
+            prefix = [product]
+            for place in region.places[:-1]:
+                if place <= product:
+                    continue
+                if index.readers[value] != {place} or value in index.escaping:
+                    break
+                prefix.append(place)
+                outputs = tuple(jaxpr.eqns[place].outvars)
+                shorter = Region(tuple(prefix), region_inputs(jaxpr, prefix), outputs, place + 1,
+                                 product, region.form)
+                if _gradient_chain(jaxpr, shorter) is None:
+                    break
+                fewer.append(shorter)
+                value, = outputs
+            fewer.reverse()
+        elif producer:
             if first < region.places[-1] and _store_cast(index, region, first):
                 outputs = tuple(jaxpr.eqns[first].outvars)
                 fewer.append(_planned(jaxpr, fewer[-1]._replace(places=(*places, first), outputs=outputs,
@@ -1541,6 +1528,12 @@ def _regions(index: Index) -> list[Region]:
                 rows = shape_of(equation.invars[0])[:-1]
         prologue = () if form.transpose_lhs else _prologue(index, equation.invars[0], claimed, rows,
                                                            mapped=mapped)
+        if prologue and _widens(jaxpr.eqns[prologue[-1]]):
+            # Keep the matrix's stored dtype visible to the same operand
+            # decision as the widened rows. Its layout stays independent.
+            matrix = index.producer.get(equation.invars[1])
+            if matrix is not None and matrix not in claimed and _widens(jaxpr.eqns[matrix]):
+                prologue = tuple(sorted({*prologue, matrix}))
         shape = shape_of(equation.outvars[0])
         # A stage making bits read past the region (its output a bool array) ends it there: rescanned
         # stopping at that stage until no output is bits (`is_bits`).
@@ -2179,6 +2172,9 @@ def along_rows(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> fro
     reads: dict[jcore.Var, bool] = {}
     for place in region.replayed:
         equation = jaxpr.eqns[place]
+        if (place in region.prologue and _widens(equation)
+                and equation.outvars[0] is jaxpr.eqns[region.product].invars[1]):
+            continue
         found = _reads(equation, rows, product=place == region.product)
         if found is None:
             return None
@@ -2200,6 +2196,7 @@ def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> Lai
     if flat is None:
         return None
     made = {var for place in region.replayed for var in jaxpr.eqns[place].outvars}
+    made.discard(jaxpr.eqns[region.product].invars[1])
     laid = [forms.aval(var) for var in (*flat, *made) if len(shape_of(var)) > 1]
     placed = all(_placeable(aval, rows) for aval in laid)
     if not placed and not (all(_placeable(aval, rows, mapped=True) for aval in laid)

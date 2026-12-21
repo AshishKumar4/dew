@@ -198,7 +198,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                   prologue=before, lhs=lhs, beside=beside and (before, after, paired, gather, scatter,
                                                                 applied, compute, layer, out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
-    parts = _widened_parts(lhs, rhs, compute, precision, stages, before)
+    read, parts, tf32 = _widened_read(lhs, rhs, compute, precision, stages, before)
     before = _prologued(before, prologue_meaning, prologue_tiling)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': group_sizes is None and layer is None}
@@ -229,9 +229,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                              scatter=scatter if final else None, summed_as=summed_as if final else (),
                              stages=stages or (generation.Choice.GEMM_PROLOGUE,), **plain)
 
-            return _in_parts(product, lhs, rhs, parts, epilogue, epilogue_arrays, epilogue_axes,
-                             dtypes, stages=stages)
-        return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
+            return _in_parts(product, lhs, _tf32(rhs) if tf32 else rhs, parts, epilogue, epilogue_arrays,
+                             epilogue_axes, dtypes, stages=stages)
+        return _gemm(lhs.astype(read), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, gather=gather, beside=beside,
                      selected=selected, rows_dtype=lhs.dtype, **shared)
 
@@ -555,18 +555,35 @@ def _rows_consumers(hook: Hook, stored_as: tuple, tokens, parts: tuple) -> tuple
             tuple(map(jnp.dtype, stored_as)))
 
 
-def _widened_parts(lhs, rhs, compute, precision, stages, before):
-    """A requested widening must read the stored rows directly. With one BF16 part on the left,
-    only the matrix needs decomposition. Concatenating terms would materialize copies of the rows."""
+def _widened_read(lhs, rhs, compute, precision, stages, before):
+    """Operand dtype, term counts and matrix rounding of a required widening read."""
     from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels.gemm_route import part_counts
+    from dew.nn.precision_values import half
 
     choice = generation.Choice.GEMM_PROLOGUE
     if before is not None or lhs.dtype == compute or choice not in grouped_matmul.required(stages):
-        return None
-    if lhs.dtype == jnp.bfloat16 and compute == jnp.float32 and stated_algorithm(precision) is None:
-        return 1, bf16_part_count(rhs.dtype)
+        return compute, None, False
+    if compute == jnp.float32 and stated_algorithm(precision) is None:
+        if lhs.dtype == rhs.dtype and half(lhs.dtype):
+            return lhs.dtype, None, False
+        if lhs.dtype == jnp.bfloat16:
+            # As for every FP32 GEMM, HIGH and HIGHEST use exact parts.
+            # At DEFAULT only the FP32 matrix needs rounding to TF32.
+            counts = part_counts(lhs.dtype, rhs.dtype, precision)
+            tf32 = counts is None and rhs.dtype == jnp.float32
+            return lhs.dtype, counts or (1, bf16_part_count(jnp.float16 if tf32 else rhs.dtype)), tf32
     reason = selection.Refusal('widened_load', f"no {compute} product reads {lhs.dtype} rows at {precision}")
     raise selection.KernelRefused(choice, 'fused', reason, iter(()))
+
+
+def _tf32(value):
+    """Round to nearest with ties away from zero as in cvt.rna.tf32.f32. TF32 has FP16's
+    significand and FP32's exponent. Two BF16 terms hold the rounded value exactly."""
+    unit = 1 << (jnp.finfo(jnp.float32).nmant - jnp.finfo(jnp.float16).nmant)
+    words = jax.lax.bitcast_convert_type(value, jnp.uint32)
+    rounded = (words + jnp.uint32(unit // 2)) & ~jnp.uint32(unit - 1)
+    return jnp.where(jnp.isfinite(value), jax.lax.bitcast_convert_type(rounded, jnp.float32), value)
 
 
 def _gemm_refused(group_sizes, *, prologue, gather, scatter, compute, applied, lhs,
