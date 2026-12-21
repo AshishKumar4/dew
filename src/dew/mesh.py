@@ -310,14 +310,7 @@ def slice_sequence(values: jax.Array, start: int | None = None, stop: int | None
     if width % shards == 0 and not placed.spec.unreduced:
         if not placed.spec.reduced:
             return values.at[:, lo:hi].get(out_sharding=placed)
-        red_axes = tuple(sorted(placed.spec.reduced))
-
-        def slice_auto(local: jax.Array) -> jax.Array:
-            inner = explicit_placement(jax.typeof(local))
-            return local[:, lo:hi] if inner is None else local.at[:, lo:hi].get(out_sharding=inner)
-
-        with jax.sharding.use_abstract_mesh(placed.mesh.abstract_mesh):
-            return jax.sharding.auto_axes(slice_auto, axes=red_axes, out_sharding=placed)(values)
+        return inferred_like(lambda t: t[:, lo:hi], like=placed.spec)(values)
     sliced = whole_along(values, 1)[:, lo:hi]
     return jax.sharding.reshard(sliced, placed) if width % shards == 0 else sliced
 
