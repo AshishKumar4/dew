@@ -599,12 +599,17 @@ def test_a_narrowed_read_reports_the_producer_it_keeps_in_the_ordinary_projectio
                and any(variant.refused for variant in region.variants) for region in plan.today)
 
 
-def test_training_keeps_the_same_named_producer_as_a_gated_read_forward():
+@pytest.mark.parametrize("placement", [None, jax.sharding.AxisType.Auto, jax.sharding.AxisType.Explicit])
+def test_training_keeps_the_same_named_producer_as_a_gated_read_forward(placement):
     from flax import linen as nn
+    from jax.sharding import Mesh, NamedSharding
 
     import dew
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
     from dew.nn.hyper_connections import GatedRead, GatedResidual, HyperConnections
     from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.sharding import placing
 
     site = GatedResidual(HyperConnections(hc_mult=4, hc_lowrank=64, head="gated"), 128, dtype=jnp.bfloat16)
     streams = jax.ShapeDtypeStruct((2, 8, 4, 128), jnp.bfloat16)
@@ -619,17 +624,26 @@ def test_training_keeps_the_same_named_producer_as_a_gated_read_forward():
         values, pull = jax.vjp(forward, variables, x)
         return values, pull(values)
 
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused"):
+    with (contextlib.ExitStack() as stack, generation.assumed("sm103"),
+          generation.chosen(grouped_matmul="mosaic", gemm_prologue="fused")):
+        if placement is not None:
+            mesh = Mesh(generation.compile_only_gpus("sm103", 2), ("data",), axis_types=(placement,))
+            stack.enter_context(jax.set_mesh(mesh))
+            stack.enter_context(nn.logical_axis_rules(DEFAULT_RULES))
+            stack.enter_context(placing(Layout(min_shard=1)))
+            params = jax.tree.map(lambda p: p.update(sharding=NamedSharding(mesh, P())), params)
+            streams = streams.update(sharding=NamedSharding(mesh, P("data")))
         for fn in (forward, train):
             with tuning.seen() as seen, generation.routes() as routes:
                 dew.jit(fn).trace(params, streams)
             # The collection includes the original program and its rewritten launches.
-            up = [args["hooks"] for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)
+            up = [args for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)
                   and (args := c.arguments.arguments)["kernel"].shape[-2:] == (64, 512)
                   and not args["trans_rhs"]]
             assert any(r.choice == "gemm_prologue" and r.kernel == "fused" for r in routes)
-            assert any(hook.prologue is not None for hook in up)
-            assert not any(getattr(form, "narrowed", 0) for hook in up for form in hook.out_forms or ())
+            assert {a["tokens"].shape[0] for a in up if a["hooks"].prologue is not None} == {
+                16 if placement is None else 8}
+            assert not any(getattr(form, "narrowed", 0) for a in up for form in a["hooks"].out_forms or ())
 
 
 def _check_gated_read_boundaries(o_args, b300, hc: int, width: int, rank: int, bf16) -> None:
