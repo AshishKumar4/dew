@@ -217,6 +217,73 @@ def test_two_losslessly_widened_fp16_operands_issue_one_native_product():
     np.testing.assert_array_equal(result, w)
 
 
+@INTERPRETS
+@pytest.mark.parametrize("precision", ["default", "highest"])
+def test_mixed_widening_preserves_both_operand_significands(precision):
+    from op_certificates import tf32_operand
+
+    from dew import algebra
+
+    def project(x, w):
+        return jnp.matmul(x.astype(jnp.float32), w, precision=precision)
+
+    # A diagonal keeps both low parts observable without any reduction error.
+    x = jnp.eye(128, dtype=jnp.float16) * jnp.float16(1 + 3 / 1024)
+    raw = np.random.default_rng(19248).integers(-8192, 8193, (128, 128)).astype(np.float32) / 4096
+    # Each factor has a nonzero last part. Their product straddles a rounding boundary.
+    raw[0, :2] = (1 + 16555 / 2**23) * np.array([1, -1], np.float32)
+    with generation.assumed("sm90", interpreted=True), generation.chosen(gemm_prologue="fused"):
+        result = jax.jit(algebra.rewritten(project, kernels=True))(x, jnp.asarray(raw))
+    matrix = tf32_operand(raw) if precision == "default" else raw
+    np.testing.assert_array_equal(result, np.asarray(matrix, np.float32) * np.float32(x[0, 0]))
+
+
+@pytest.mark.parametrize("depth", [128, 4096])
+def test_the_final_term_is_priced_with_the_depth_and_sides_it_launches(depth):
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.hooks import Hook
+
+    dtype = jnp.dtype(jnp.float32)
+    lhs = jax.ShapeDtypeStruct((256, depth), dtype)
+    matrix = jax.ShapeDtypeStruct((1, depth, 256), dtype)
+    options = {"transpose_rhs": False, "precision": jax.lax.Precision.HIGHEST,
+               "interpret_on_cpu": False, "dense": True, "first": None, "gather": None}
+
+    def signature(args):
+        return tuple(a.shape for a in (args["tokens"], args["kernel"], *args["epilogue_operands"]))
+
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"):
+        outputs = (dtype,), (dtype,)
+        found = gemm_route._launched(lhs, matrix, None, jnp.negative, (), outputs, (dtype,), options)
+        assert found is not None
+        _, (_, case) = found
+        _, bound = case.call.bound["mosaic"]
+        with tuning.seen() as seen:
+            jax.eval_shape(lambda x, w: gemm.gemm(x, w, out_dtype=dtype, precision=jax.lax.Precision.HIGHEST,
+                                                 epilogue=Hook(jnp.negative)),
+                           lhs, matrix.update(shape=matrix.shape[1:]))
+    emitted = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)]
+    assert signature(bound.arguments) == signature(emitted[-1])
+
+
+def test_a_narrow_store_rounds_after_the_promoted_matrix_terms():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def project(x, w):
+        y = jnp.matmul(x.astype(jnp.float32), w, precision=jax.lax.Precision.HIGHEST)
+        return y.astype(jnp.bfloat16)
+
+    rows = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    matrix = jax.ShapeDtypeStruct((512, 256), jnp.float32)
+    with (generation.assumed("sm90"), generation.chosen(gemm_prologue="fused", gemm_epilogue="fused"),
+          tuning.seen() as seen):
+        jax.eval_shape(algebra.rewritten(project, kernels=True), rows, matrix)
+    terms = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicGmm)]
+    assert any(jnp.dtype(t["out_dtype"]) == jnp.bfloat16 for t in terms)
+    assert all(t["exact_sums"] for t in terms)
+
+
 def test_a_bound_projection_cannot_hide_a_refused_named_stage():
     from dew import algebra
     from dew.nn.dense import Dense
@@ -289,6 +356,24 @@ def test_a_gradient_can_keep_its_private_unary_prefix_before_a_broadcast_update(
     assert store["hooks"].epilogue is not None
 
 
+def test_an_intervening_broadcast_does_not_hide_the_gradient_store():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def update(x, dy, prior):
+        dw = jax.lax.dot_general(x, dy, (((0,), (0,)), ((), ())))
+        side = prior[None, :]
+        return dw.astype(jnp.float32) + side
+
+    rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    prior = jax.ShapeDtypeStruct((128,), jnp.float32)
+    with (generation.assumed("sm90"), generation.chosen(gemm_epilogue="fused"),
+          tuning.seen() as seen):
+        jax.eval_shape(algebra.rewritten(update, kernels=True), rows, rows, prior)
+    store, = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicTgmm)]
+    assert store["hooks"].epilogue is not None and jnp.dtype(store["out_dtype"]) == jnp.float32
+
+
 def test_a_required_gradient_store_admits_only_tiles_that_run_it():
     from dew import algebra
     from dew.nn.kernels import grouped_matmul, tuning
@@ -312,6 +397,12 @@ def test_a_required_gradient_store_admits_only_tiles_that_run_it():
             pin = {grouped_matmul.MosaicTgmm: optional.config}
             with tuning.pinned(pin), pytest.raises(tuning.Unpinnable):
                 launch()
+        # A pin on a single tuning key cannot leak into the other store mode.
+        with tuning.pinned({tuning._launch_key(bound.keyed): bound.config}):
+            assert launch().config == optional.config
+        with (tuning.pinned({tuning._launch_key(optional.keyed): optional.config}),
+              generation.chosen(gemm_epilogue="fused")):
+            assert launch().config == bound.config
 
 
 def test_a_split_fp32_weight_gradient_finishes_in_the_last_product():

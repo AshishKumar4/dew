@@ -278,6 +278,8 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         # every other hook's key as it was.
         unit = local_unit(value.epilogue)
         local = () if unit is None else ('column-local',) if unit == 1 else ('column-local', unit)
+        if value.store_required:
+            local += ('required-store',)
         return "hooks:" + repr((program('prologue'), program('epilogue', value.accumulators, traced),
                                 value.prologue_axes, value.epilogue_axes, value.out_dtypes,
                                 value.prologue_broadcast, value.epilogue_broadcast, value.accumulators,

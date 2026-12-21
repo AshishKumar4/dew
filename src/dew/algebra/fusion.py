@@ -816,10 +816,9 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
             # Shorten the private update, keeping every legal prefix ahead of the bare product.
             value, = made
             prefix = [product]
-            for place in region.places[:-1]:
-                if place <= product:
-                    continue
-                if index.readers[value] != {place} or value in index.escaping:
+            while value not in index.escaping and len(index.readers[value]) == 1:
+                place, = index.readers[value]
+                if place not in region.places or place == region.places[-1]:
                     break
                 prefix.append(place)
                 outputs = tuple(jaxpr.eqns[place].outvars)
