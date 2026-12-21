@@ -92,7 +92,7 @@ assert int(state.step) == 2, int(state.step)
 assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves(state.variables["params"]))
 print("trained", int(state.step), "steps")
 # A real native Rime e-graph saturation + exact in-process HiGHS MILP solve inside the installed wheel.
-import _rime
+import rime as _rime
 from dew._rime.algebra import TypedJobBuilder
 from dew.algebra import cost as _alg_cost, engine as _alg_engine, extract as _alg_extract
 from dew.algebra import setting as _alg_setting, terms as _alg_terms

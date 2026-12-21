@@ -13,6 +13,7 @@ difference between the runs.
 from __future__ import annotations
 
 import argparse
+import functools
 import gzip
 import hashlib
 import json
@@ -37,21 +38,26 @@ EVIDENCE = Path(os.environ.get(
     "REFERENCE_RUNS_DIR", Path.home() / ".cache/dew/verification-evidence/reference-runs"))
 
 
-# Dew's host-only records and target table, read without its backend import policy: the native facts seam
-# (`dew._rime`, `dew._rime.facts`) and the table itself (`dew.nn.kernels.targets`, which imports them),
-# each the canonical module where a process imported it already (so a loaded `generation`'s and this
-# table's facts are one class, `_facts`' identities one), else loaded under its name, so the imports read
-# them and import no package of Dew's.
-if str(SOURCE.parent) not in sys.path:
-    sys.path.insert(0, str(SOURCE.parent))
-for name, rel in (
-    ("dew._rime", "_rime/__init__.py"),
-    ("dew._rime.facts", "_rime/facts.py"),
-    ("dew.nn.kernels.targets", "nn/kernels/targets.py"),
-):
-    if name not in sys.modules:
-        loaded(name, SOURCE / rel)
-gpu_target = loaded("dew_gpu_targets", SOURCE / "nn/kernels/generation.py").gpu_target
+@functools.cache
+def _load_gpu_target():
+    """Load Dew's host-only GPU target table lazily so isolated Torch reference environments that
+    do not call `peak_flops` never require the compiled `rime` wheel at import time."""
+    if str(SOURCE.parent) not in sys.path:
+        sys.path.insert(0, str(SOURCE.parent))
+    for name, rel in (
+        ("dew._rime", "_rime/__init__.py"),
+        ("dew._rime.facts", "_rime/facts.py"),
+        ("dew.nn.kernels.targets", "nn/kernels/targets.py"),
+    ):
+        if name not in sys.modules:
+            loaded(name, SOURCE / rel)
+    return loaded("dew_gpu_targets", SOURCE / "nn/kernels/generation.py").gpu_target
+
+
+def gpu_target(device_kind: str | None = None):
+    return _load_gpu_target()(device_kind)
+
+
 if TYPE_CHECKING:
     from dew.telemetry.workload import WorkloadWork
 else:

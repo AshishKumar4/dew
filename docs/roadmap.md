@@ -10,10 +10,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751, 17930, 17964]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 19174]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17525, 17827, 17914, 17947, 18984, 18985, 18986, 18987, 18988, 19006]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16506, 16564, 16566, 17525, 17827, 17914, 17947, 18984, 18985, 19006, 19169, 19170, 19171]
 - P0 findings. [16706]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
@@ -26,7 +26,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
-- Attention tests to the testing spec's rules and native qualification. [5250]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
@@ -49,7 +48,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16011, 16107, 16109, 16222, 16230, 16551, 18989, 18990, 18993, 18994, 18995, 19002]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16011, 16107, 16109, 16222, 16230, 16551, 18989, 18990, 18993, 18994, 18995, 19002, 19177, 19190, 19191]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
@@ -66,16 +65,19 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## RL and serving
 
+- Serving and RL measured where users run them. [5315, 5568, 19187]
 - P0 findings. [16709]
-- RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [18991, 18992, 19005]
-- Serving and RL measured where users run them. [5315, 5568]
+- RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [18991, 18992, 19005, 19179, 19195]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
 - H-Net dynamic chunking: general recursive architecture and Cartesia presets + interop. [12389, 12390]
 
 ## Algebra
 
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17555, 19175, 19176]
 - algebra.md and the engine agree. [17929]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
+- Attention tests to the testing spec's rules and native qualification. [5250, 19172, 19173]
+- The saved data plan as recorded rules, one last version, and the resume modes. [19180]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
@@ -91,7 +93,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580]
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17534, 17555]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
 - P0 findings. [16588]

@@ -65,6 +65,9 @@ def checkout(tmp_path: Path, version: str = "9.27.0.42",
         installed(site, name, "1")
     for tool in ("nvgpu_lean_run.sh", "nvgpu_lean_cudnn.py"):
         shutil.copy(Path(__file__).parents[1] / "tools" / tool, tools)
+    armada_link = tools / "armada"
+    if not armada_link.exists():
+        armada_link.symlink_to(Path(__file__).parents[1] / "tools/armada")
     neighbours = "absl-py==2.5.1 \\\n    --hash=sha256:00\n", "numpy==2.3.0 \\\n    --hash=sha256:11\n"
     for major in (12, 13):
         (locks / f"cuda{major}.txt").write_text(
@@ -117,6 +120,29 @@ mkdir {tmp_path}/other && tar xzf {tmp_path}/b.tgz -C {tmp_path}/other && mv -T 
     assert ran.returncode == 0, ran.stderr
     assert ran.stdout.split() == ["first", "first"]
     assert sorted(path.name for path in cache.iterdir() if "bundle" in path.name) == [published.name]
+    # A bootstrap download that stalls past `--task-deadline` tears down its whole child process group
+    # through `tools/armada/child_groups.py`, removes staging, and hands off `DEW_TASK_DEADLINE_AT=0` (19208).
+    stall_cache = tmp_path / "stall-cache"
+    child_pid_file = tmp_path / "stall-child.pid"
+    (bin_ / "curl").write_text(f"""#!/bin/sh
+sleep 60 &
+echo $! > {child_pid_file}
+wait
+""")
+    (bin_ / "curl").chmod(0o755)
+    stall_env = {**environ, "NVGPU_LEAN_CACHE": str(stall_cache)}
+    stall_env.pop("DEW_TASK_DEADLINE_AT", None)
+    stalled = subprocess.run(
+        ["bash", str(script), "sh", "-c", "echo $DEW_TASK_DEADLINE_AT", "--task-deadline=1"],
+        env=stall_env, capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert stalled.returncode == 0, stalled.stderr
+    assert stalled.stdout.strip() == "0"
+    assert not list(stall_cache.glob(".boot-stage.*"))
+    import process_support
+
+    child_pid = int(child_pid_file.read_text().strip())
+    assert not process_support.running(child_pid)
 
 
 def test_the_cuda12_locks_cudnn_is_installed_once_a_machine_first_on_the_library_path_and_anew_for_a_new_pin(

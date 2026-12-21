@@ -12,6 +12,7 @@ import itertools
 import json
 import logging
 import os
+import sys
 
 import jax
 import jax.numpy as jnp
@@ -268,6 +269,60 @@ def _check_pretrace_cache_hit(ahead, mesh, batch, tmp_path) -> None:
         target=cpu_target, plan=fit_base.plan,
         built=BuildTarget.of(cpu_devices), pretrace_key=fit_key, copies=())
     _check_pretrace_fit_and_migration(cpu_mesh, batch, fit_ahead, fit_exe, fit_key, tmp_path)
+    _check_ahead_target_pickle_migration(fit_ahead, tmp_path)
+
+
+def _check_ahead_target_pickle_migration(synthetic_ahead, tmp_path) -> None:
+    """Row 19105: verify GPU `AheadOfTime` serializes `GpuTarget` module-independently (no `_rime` global),
+    migrates pre-cutover `_rime.TargetHandle` artifacts cleanly, and rejects removed legacy symbols."""
+    import pickle
+    import types
+
+    from dew.nn.kernels import generation as gen_mod, targets as targets_mod
+    from dew.training.ahead import AheadOfTime, filed
+
+    gpu_target = gen_mod.gpu_target("sm103")
+    gpu_ahead = dataclasses.replace(synthetic_ahead, target=gpu_target)
+    modern_bytes = filed(gpu_ahead)
+    assert b"_rime" not in modern_bytes
+    modern_path = tmp_path / "modern_gpu.dew-aot"
+    modern_path.write_bytes(modern_bytes)
+    reloaded_modern = AheadOfTime.load(modern_path)
+    assert reloaded_modern.target is not None and reloaded_modern.target == gpu_target
+    assert reloaded_modern.target._rime_handle.semantic_key() == gpu_target._rime_handle.semantic_key()
+
+    legacy_mod = types.ModuleType("_rime")
+    legacy_handle_cls = type("TargetHandle", (), {"__module__": "_rime"})
+    legacy_mod.__dict__["TargetHandle"] = legacy_handle_cls
+
+    class _LegacyHandleRef:
+        def __init__(self, args: tuple) -> None:
+            self._args = args
+
+        def __reduce__(self) -> tuple:
+            return (legacy_handle_cls, self._args)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "_rime", legacy_mod)
+        mp.setattr(
+            targets_mod.GpuTarget, "__reduce__",
+            lambda self: (
+                targets_mod.GpuTarget._from_handle,
+                (_LegacyHandleRef(self._native_target.__reduce__()[1]),),
+            ),
+        )
+        legacy_rime_bytes = filed(gpu_ahead)
+    assert b"_rime" in legacy_rime_bytes and "_rime" not in sys.modules
+    with pytest.raises(ModuleNotFoundError):
+        pickle.loads(legacy_rime_bytes)
+    legacy_rime_path = tmp_path / "legacy_rime_gpu.dew-aot"
+    legacy_rime_path.write_bytes(legacy_rime_bytes)
+    reloaded_legacy = AheadOfTime.load(legacy_rime_path)
+    assert reloaded_legacy.target == gpu_target
+    removed_rime_path = tmp_path / "removed_rime.dew-aot"
+    removed_rime_path.write_bytes(b"\x80\x05\x8c\x05_rime\x94\x8c\x11RemovedLegacyType\x94\x93\x94.")
+    with pytest.raises(ValueError):
+        AheadOfTime.load(removed_rime_path)
 
 
 def _check_pretrace_fit_and_migration(

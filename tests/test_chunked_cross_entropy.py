@@ -512,3 +512,89 @@ def test_on_an_h100_a_heads_state_gradient_is_one_sum_its_vocabulary_tiles_updat
     copied = [math.prod(instruction.dims) * 4 for instruction in hlo_instructions(compiled).values()
               if instruction.op == "copy" and instruction.element == "f32"]
     assert max(copied, default=0) < tokens * features * 4, copied
+    if tile is not None:
+        _check_sm103_fsdp_untied_bf16_narrow_head_vjp()
+
+
+def _check_sm103_fsdp_untied_bf16_narrow_head_vjp() -> None:
+    """Row 18904: untied FP32-master / BF16-compute FSDP head gathers in BF16 and streams the narrow BF16
+    table directly through forward/backward without widening `[V, D]` to FP32, while preserving FP32
+    `d_table` accumulation and FP32 `reduce-scatter` across whole, tiled, and fused heads."""
+    from flax import linen as nn
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for
+    from reference_error import assert_rows_near
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.objectives.lm.chunked import fused_head_loss
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec
+
+    vocab, features, tokens = 1024, 512, 8192
+    gpu_mesh = MeshSpec(fsdp=4).build(compile_only_gpus("sm103", 4))
+    abs_states = jax.ShapeDtypeStruct((4, tokens // 4, features), jnp.bfloat16,
+                                      sharding=NamedSharding(gpu_mesh, P("fsdp", None, None)))
+    abs_table = jax.ShapeDtypeStruct((vocab, features), jnp.float32,
+                                     sharding=NamedSharding(gpu_mesh, P("fsdp", None)))
+    abs_targets = jax.ShapeDtypeStruct((4, tokens // 4), jnp.int32,
+                                       sharding=NamedSharding(gpu_mesh, P("fsdp", None)))
+    abs_weights = jax.ShapeDtypeStruct((4, tokens // 4), jnp.float32,
+                                       sharding=NamedSharding(gpu_mesh, P("fsdp", None)))
+
+    def head_loss(mode: str):
+        def fn(states, master, targets, weights):
+            head = OutputTable(master, vocab_major=True, compute=jnp.bfloat16)
+            if mode == "fused":
+                total, _ = fused_head_loss(states, head, targets, weights, tile=(64, 512))
+                return total
+            tile = None if mode == "whole" else (64, 512)
+            losses, _, _ = chunked_cross_entropy(states, head, targets, 4, tile=tile)
+            return jnp.sum(losses * weights)
+        return fn
+
+    out_shardings = (NamedSharding(gpu_mesh, P()), (abs_states.sharding, abs_table.sharding))
+    with (jax.default_matmul_precision("default"), compiling_for("sm103", gpu_mesh),
+          nn.logical_axis_rules(DEFAULT_RULES)):
+        for mode in ("whole", "tiled", "fused"):
+            exe = jax.jit(jax.value_and_grad(head_loss(mode), argnums=(0, 1)),
+                          out_shardings=out_shardings).lower(
+                abs_states, abs_table, abs_targets, abs_weights).compile()
+            insts = list(hlo_instructions(exe).items())
+            # Zero full-table FP32 `all-gather` or `convert` widening `[vocab, features]` to f32.
+            full_f32_widen = [
+                (inst.op, inst.element, inst.dims) for name, inst in insts
+                if inst.op in ("all-gather", "convert", "fusion")
+                and inst.element == "f32" and tuple(inst.dims) == (vocab, features)
+                and ("convert" in name or inst.op == "all-gather")
+            ]
+            assert not full_f32_widen, (mode, full_f32_widen)
+            assert any(inst.op == "all-gather" and inst.element == "bf16"
+                       and tuple(inst.dims) == (vocab, features) for _, inst in insts), mode
+            assert any(inst.op == "reduce-scatter" and inst.element == "f32"
+                       and tuple(inst.dims) == (vocab // 4, features) for _, inst in insts), mode
+
+    # Numerical forward + backward parity on 4-device CPU FSDP vs single-device reference.
+    rng = np.random.default_rng(18904)
+    s_np = jnp.asarray(rng.normal(size=(4, 16, 32)) * 0.25, jnp.bfloat16)
+    t_np = jnp.asarray(rng.normal(size=(128, 32)) * 0.25, jnp.float32)
+    y_np = jnp.asarray(rng.integers(0, 128, size=(4, 16)), jnp.int32)
+    w_np = jnp.asarray(rng.uniform(0.5, 1.5, size=(4, 16)), jnp.float32)
+    cpu_mesh = Mesh(np.asarray(jax.devices()[:4]), ("fsdp",))
+    for mode in ("whole", "tiled", "fused"):
+        fn = head_loss(mode)
+        ref_v, (ref_ds, ref_dt) = jax.jit(jax.value_and_grad(fn, argnums=(0, 1)))(s_np, t_np, y_np, w_np)
+        with jax.set_mesh(cpu_mesh), nn.logical_axis_rules(DEFAULT_RULES):
+            s_sh = jax.device_put(s_np, NamedSharding(cpu_mesh, P("fsdp", None, None)))
+            t_sh = jax.device_put(t_np, NamedSharding(cpu_mesh, P("fsdp", None)))
+            y_sh = jax.device_put(y_np, NamedSharding(cpu_mesh, P("fsdp", None)))
+            w_sh = jax.device_put(w_np, NamedSharding(cpu_mesh, P("fsdp", None)))
+            got_v, (got_ds, got_dt) = jax.jit(jax.value_and_grad(fn, argnums=(0, 1)))(
+                s_sh, t_sh, y_sh, w_sh)
+        assert_rows_near(np.asarray([[got_v]], np.float64), np.asarray([[ref_v]], np.float64),
+                         f"narrow head {mode} val", scaled=1e-4)
+        assert_rows_near(np.asarray(got_ds, np.float64).reshape(-1, 32),
+                         np.asarray(ref_ds, np.float64).reshape(-1, 32),
+                         f"narrow head {mode} d_states", scaled=2e-2)
+        assert_rows_near(np.asarray(got_dt, np.float64), np.asarray(ref_dt, np.float64),
+                         f"narrow head {mode} d_table", scaled=1e-4)

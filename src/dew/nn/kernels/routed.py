@@ -5,6 +5,7 @@ rows' cotangent summed back into the tokens it read (`gemm.gemm`'s `gathered`), 
 """
 
 import dataclasses
+import math
 
 import jax
 import jax.numpy as jnp
@@ -22,11 +23,12 @@ class RoutedCase:
     """A routed sum as its selector reads it (`ROUTED`): whether the target's generation is a CUDA GPU of
     sm80 or later, which the rows' launches lower for (`placed`, an interpreted check's assumed one among
     them), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a token's
-    table reads its rows across one), and the dtype its floating operands promote to."""
+    table reads its rows across one), and the floating types it reads and writes."""
 
     placed: bool
     whole: bool
-    dtype: jnp.dtype
+    dtypes: frozenset[jnp.dtype]
+    pull: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct, jnp.dtype] | None = None
 
 
 ROUTED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -38,32 +40,62 @@ ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
     Requirement('placement', lambda case: case.whole,
                 "a mesh axis splits the routes, across which a token's table reads its rows", row=INHERENT,
                 kind='handoff'),
-    Requirement('dtype', lambda case: case.dtype in ROUTED_DTYPES,
-                lambda case: f"the launches read bf16, fp16 or fp32 rows, not {case.dtype}", row=INHERENT,
+    Requirement('dtype', lambda case: case.dtypes <= ROUTED_DTYPES,
+                lambda case: f"the launches require bf16, fp16 or fp32 rows, got {case.dtypes}", row=INHERENT,
                 kind='handoff'),
 )
 """What the routed sums' launches need of a call: routes a mesh splits, and rows of another dtype (a float64
 truth's), handed to XLA's sums even where the launches are named."""
 
+
+def _preferred(case: RoutedCase) -> str:
+    """The B200's unweighted pull matched the fused XLA reduction. Compare the
+    scheduled waves including repeated table reads against a single pass. The
+    weighted combine's reverse has a separate dot and conversion and stays on XLA."""
+    from .templates import rows
+
+    if case.pull is None or not case.placed or not case.whole:
+        return 'xla'
+    target = generation.gpu_target()
+    if 'tcgen05' not in target.architecture.issuers or not target.multiprocessors:
+        return 'xla'
+    values, table, out = case.pull
+    tokens, count = table.shape
+    width = values.shape[1]
+    direct, tile, live, grid = rows.gather_plan(target, width, tokens, count)
+    if not direct or not tokens:
+        return 'xla'
+    slots = target.multiprocessors * rows.residency(target, grid, tile, live)
+    column_bytes = count * values.dtype.itemsize + out.itemsize
+    indices = count * table.dtype.itemsize
+    programs = math.prod(grid)
+    scheduled = -(-programs // slots) * slots * (tile * column_bytes + indices)
+    streamed = tokens * (width * column_bytes + indices)
+    return 'pallas' if scheduled <= generation.PARITY * streamed else 'xla'
+
+
 ROUTED: Op[RoutedCase] = Op(
     generation.Choice.ROUTED_SUM, (Kernel('pallas', ROUTED_SUPPORTS), Kernel('xla', (), generic=True)),
-    lambda case: 'xla')
-"""The routed sums' selector: XLA's gather and reduction, a token's routes' rows read at their slots and
-summed wide, no scatter; the rows' launches (`rows.gather_sum`, each output row written once by the program
-owning it, no atomics) where a call names them. A B200 timed the launches level with XLA's fusions in the
-combine's forward and the routes' reverse, and behind in the combine's reverse (433 against 355 µs): its
-weights' launch read a cotangent XLA formed apart, where XLA reduced both in its fusions. The routes'
-reverse (`routes_summed`), the combine (`moe._combined_value`) and its weights' cotangent
-(`moe._combined_pulled`)."""
+    _preferred)
 
 
-def routed_launch(rows: jax.Array, *operands: jax.Array) -> bool:
+def routed_launch(rows: jax.Array, *operands: jax.Array, output=None) -> bool:
     """Whether a routed sum over `rows` (and its table and weights, `operands`) runs on the rows' launch, as
     its selector decides (`ROUTED`), its route reported."""
     cuda = generation.capability(generation.device_generation())
+    pull = None
+    if output is not None:
+        table, = operands
+        pull = (jax.ShapeDtypeStruct(rows.shape, rows.dtype), jax.ShapeDtypeStruct(table.shape, table.dtype),
+                jnp.dtype(output))
+    # A storage type need not promote with the accumulator (FP8). The
+    # portable sum widens before reducing and casts once on the way out.
+    dtypes = {jnp.dtype(rows.dtype), *(jnp.dtype(operand.dtype) for operand in operands
+                                      if jnp.issubdtype(operand.dtype, jnp.floating))}
+    if output is not None:
+        dtypes.add(jnp.dtype(output))
     case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, *operands),
-                      jnp.result_type(rows, *(operand for operand in operands
-                                              if jnp.issubdtype(operand.dtype, jnp.floating))))
+                      frozenset(dtypes), pull)
     return select(ROUTED, case).kernel == 'pallas'
 
 
@@ -75,12 +107,12 @@ def interpreted() -> bool:
 
 
 def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
-               name: str, initial: jax.Array | None = None) -> jax.Array:
+               name: str, initial: jax.Array | None = None, dtype=None) -> jax.Array:
     """`rows.gather_sum` of `rows` at `table`, weighed by `weights` where given, each token's sum starting
     from its `initial` row where given (`ROUTED`'s launch)."""
     from .templates.rows import gather_sum as launched
 
-    return launched(rows, table, weights, initial=initial, name=name, interpret=interpreted())
+    return launched(rows, table, weights, initial=initial, dtype=dtype, name=name, interpret=interpreted())
 
 
 def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
@@ -89,8 +121,8 @@ def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
     (`routed_launch`), else XLA's gather and sum of the same terms; never a scatter, whose atomic adds JAX's
     transpose of a gather would make (row 16705). The routes' reverse (`moe._routes_pulled`) and a gathered
     product's (`gemm.gemm`'s `gathered`)."""
-    if routed_launch(cotangent, table):
-        return gather_sum(cotangent, table, name="routes_pulled").astype(dtype)
+    if routed_launch(cotangent, table, output=dtype):
+        return gather_sum(cotangent, table, name="routes_pulled", dtype=dtype)
     # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the sum.
     wide = at_least_fp32(dtype, cotangent.dtype)
     slots = cotangent[table.ravel()].astype(wide)

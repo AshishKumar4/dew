@@ -34,8 +34,6 @@ def _loaded(path: Path, name: str) -> types.ModuleType:
 followed = _loaded(Path(__file__).resolve().with_name("followed.py"), "armada_followed")
 fetched = _loaded(Path(__file__).resolve().parents[1] / "fetched_fixtures.py", "armada_fetched_fixtures")
 """tools/fetched_fixtures.py, whose `manifest` says where a fetched fixture's pin is."""
-rust_inputs = _loaded(Path(__file__).resolve().parents[1] / "rust_inputs.py", "armada_rust_inputs")
-"""tools/rust_inputs.py: single source of truth for Cargo extension vs Lean proof build inputs."""
 
 
 def code_of(name: str) -> bytes:
@@ -51,14 +49,23 @@ def code_of(name: str) -> bytes:
     return CODES[text]
 
 
-def code_digest(data: bytes, name: str) -> bytes:
-    """The hash of Python text `data` (file `name`'s, at any commit) as code: its syntax tree, with no
-    comment, no docstring and no line number, so a change of what the harness says of itself re-keys no row
-    (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not
-    compile."""
+_SHARED_EXCLUDED: dict[str, frozenset[str]] = {
+    "tools/armada/invocation.py": frozenset({"MIRRORED"}),
+    "tools/armada/progress.py": frozenset({
+        "_peaks", "PROGRESS", "SEALED", "ENDED", "_set_up", "_called", "_session",
+        "pytest_configure", "pytest_runtest_logreport", "task_scoped", "task_peak",
+        "ended", "finished", "resumed",
+    }),
+}
+"""Top-level telemetry and mirror-list definitions excluded from shared pass/fail keys (`shared_part`,
+row 19082): edits to these do not alter which tests run or their pass/fail outcome."""
+
+
+def _stripped_tree(data: bytes, name: str) -> ast.Module | None:
+    """Parsed AST of `data` with docstrings and standalone string expressions removed, or None."""
     built = compiled(data, name)
     if isinstance(built, str):
-        return hashlib.sha256(b"uncompiled\0" + data).digest()
+        return None
     tree = built[0]
     # Standalone strings also document constants and branches, not only definitions. A string
     # assigned, passed, or returned remains a real input. Keep a placeholder in required suites.
@@ -74,6 +81,60 @@ def code_digest(data: bytes, name: str) -> bytes:
                     del block[index]
             if not block and field == "body" and not isinstance(node, ast.Module):
                 block.append(ast.Pass())
+    return tree
+
+
+def code_digest(data: bytes, name: str) -> bytes:
+    """The hash of Python text `data` (file `name`'s, at any commit) as code: its syntax tree, with no
+    comment, no docstring and no line number, so a change of what the harness says of itself re-keys no row
+    (row 2730: a docstring edit to a SHARED module ran the suite cold); its bytes' where it does not
+    compile."""
+    tree = _stripped_tree(data, name)
+    if tree is None:
+        return hashlib.sha256(b"uncompiled\0" + data).digest()
+    return hashlib.sha256(ast.dump(tree).encode()).digest()
+
+
+def _filtered_code_digest(data: bytes, name: str, excluded: frozenset[str]) -> bytes:
+    """Hash `name`'s execution-affecting top-level AST after dropping `excluded` definitions and top-level
+    imports referenced only by dropped definitions (row 19082)."""
+    tree = _stripped_tree(data, name)
+    if tree is None:
+        return hashlib.sha256(b"uncompiled\0" + data).digest()
+    kept: list[ast.stmt] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.name in excluded:
+            continue
+        if isinstance(stmt, ast.Assign) and stmt.targets and all(
+            isinstance(t, ast.Name) and t.id in excluded for t in stmt.targets
+        ):
+            continue
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id in excluded
+        ):
+            continue
+        kept.append(stmt)
+    used = {
+        node.id
+        for stmt in kept
+        if not isinstance(stmt, (ast.Import, ast.ImportFrom))
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    }
+    pruned: list[ast.stmt] = []
+    for stmt in kept:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            aliases = [
+                alias for alias in stmt.names
+                if alias.name == "*" or (alias.asname or alias.name.split(".", 1)[0]) in used
+            ]
+            if not aliases:
+                continue
+            stmt.names = aliases
+        pruned.append(stmt)
+    tree.body = pruned
     return hashlib.sha256(ast.dump(tree).encode()).digest()
 
 
@@ -121,6 +182,8 @@ def shared_part(name: str, data: bytes) -> bytes:
     bump of one package or a lint setting runs only what reached it (2026-12-13: every lock or pyproject.toml
     change ran the whole suite cold)."""
     if name.endswith(".py"):
+        if excluded := _SHARED_EXCLUDED.get(name):
+            return _filtered_code_digest(data, name, excluded)
         return code_digest(data, name)
     if name.startswith("locks/") and name.endswith(".txt"):
         held = pins(data.decode())
@@ -339,33 +402,10 @@ FIXTURES = Path("tests/fixtures")
 directories up to it (`native_inputs`)."""
 
 
-NATIVE_BUILD = rust_inputs.EXTENSION_BUILD
-"""What rust/'s Python extension is built from (tools/rust_inputs.py): Cargo sources (excluding rust/lean
-and rust/target), toolchain, licenses/highs-LICENSE, and build scripts."""
-
-
-def native(path: Path) -> bool:
-    """Whether `path` is a native extension tools/build_rust.sh builds into src/ (`_rime.abi3.so`), which a
-    task builds before its tests run (session.py's `rust_built`) and a planner never does."""
-    return path.parent == Path("src") and path.name.endswith((".so", ".pyd"))
-
-
-def native_build() -> bytes:
-    """The identity of rust/'s Python extension (`native`), built here or not: the bytes of what it is built
-    from (`NATIVE_BUILD`), each file by its path, rust/'s build (`target`) and Lean proof (`lean`) trees
-    aside, so a planner, which never builds it, keys its importers as the task that built and imported it
-    does without invalidating normal CI rows on Lean-only edits (rows 17586, 17704)."""
-    return rust_inputs.extension_digest(Path("."))
-
-
 def built(path: Path) -> bool:
     """Whether `path` is a build's output, never an input: compiled bytecode, an editable install's
-    metadata (setuptools' <name>.egg-info) or rust/'s extension (`native`), in a task's checkout, which a
-    planner's lacks; or a directory holding nothing else, as a package a commit deleted leaves its bytecode
-    in a checkout the environment's snapshot carries across commits, which a planner's clean tree lacks (train
-    636: src/dew/cli/, its __pycache__ alone, listed in src/dew's entries, keyed every task's rows apart from
-    their plan's, and two tasks ran 120 kept rows each past their deadline)."""
-    if "__pycache__" in path.parts or any(part.endswith(".egg-info") for part in path.parts) or native(path):
+    metadata (setuptools' <name>.egg-info), or a directory holding nothing else."""
+    if "__pycache__" in path.parts or any(part.endswith(".egg-info") for part in path.parts):
         return True
     return path.is_dir() and not path.is_symlink() and all(
         entry.name.startswith(".") or built(entry) for entry in path.iterdir())
@@ -376,14 +416,13 @@ def contents(name: str) -> bytes:
     build's (`built`), or `MISSING`. A fetched fixture's payload is the digest its manifest pins, whether
     it is downloaded here or not, so a planner that never fetches it keys it as a task does. An execution
     limit a run read (followed.py's `LIMITS`: "limit:cpu", "limit:memory") is the one binding this process
-    (host.py's `limit`): a row green on 4 vCPUs is not reused on 8, nor on a planner, which reads its own (row
-    1998, 2026-10-28). A listing of the linker cache (followed.py's `LINKER_CACHE`) is the file its lister
+    (host.py's `limit`): a row green on 4 vCPUs is not reused on 8, nor on a planner, which reads its own.
+    A listing of the linker cache (followed.py's `LINKER_CACHE`) is the file its lister
     resolves to, that file's bytes and the cache's (`linker_cache`). A path a run probed (followed.py's
     `PROBED`: "probe:" and the path) is what a probe answers of it (`probed`), never its bytes, which no probe
     reads. An import's search of a checkout directory for a name (followed.py's `LOOKUP`) is what that search
     finds there (`looked_up`). An installed distribution a run imported a module of (followed.py's `DIST`)
-    is its pins in the locks (`distribution`). rust/'s extension under src/, which a task builds and a planner
-    never does, is what it is built from (`native_build`), built here or not."""
+    is its pins in the locks (`distribution`)."""
     if name.startswith("limit:"):
         return hashlib.sha256(host().limit(name).encode()).digest()
     if name.startswith(followed.LINKER_CACHE):
@@ -394,8 +433,6 @@ def contents(name: str) -> bytes:
         return looked_up(Path(name.removeprefix(followed.LOOKUP)))
     if name.startswith(followed.DIST):
         return distribution(name.removeprefix(followed.DIST))
-    if native(Path(name)):
-        return native_build()
     if followed.CODE in name:
         path, _, executed = name.partition(followed.CODE)
         if not Path(path).is_file():
@@ -493,9 +530,7 @@ def built_input(path: str) -> bool:
     `packages` is."""
     named = path.removeprefix(followed.PROBED).removeprefix(followed.LOOKUP)
     target = Path(named.partition(followed.CODE)[0])
-    # rust/'s extension read is kept, its importers' input keyed by what it is built from (`contents`); what a
-    # probe of it answers is its build's alone.
-    return built(target) and not (native(target) and named == path)
+    return built(target)
 
 
 @functools.cache

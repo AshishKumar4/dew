@@ -49,8 +49,7 @@ READS = {"open", "os.listdir", "os.scandir"}
 """Audit events of a read: a file opened, a directory listed."""
 LOADED = "import"
 """The audit event of an import, which names a file only where the import system loads a native extension
-(the dynamic loader opens it, so no `open` names it): rust/'s extension under src/ among them, whose loaders
-are then keyed by what it is built from (digests.py's `native_build`)."""
+(the dynamic loader opens it, so no `open` names it)."""
 LINKER_CACHE = "linker-cache:"
 """The input of a run that listed the environment's linker cache (`ldconfig -p`, as Dew's nvJitLink inventory
 and ctypes' `find_library` do), by the path that named its program (`linker_cache`): the file that path

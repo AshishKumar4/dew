@@ -199,6 +199,39 @@ connection now and then (base/kernels CI runs 44663115158 and 44670885709: a res
 redirect, a short read), which another ask gets past."""
 BACKOFF = 5.0
 """Seconds `downloaded` waits before its second ask, doubled before each ask after."""
+TRANSIENT_EXIT = 75
+"""Process exit code (EX_TEMPFAIL) when a fixture download exhausts transient network/HTTP 429/5xx errors,
+distinct from pin/checksum/404 failures (exit 1)."""
+
+
+def _is_transient_download_error(error: BaseException) -> bool:
+    """Whether `error` (or its Hub transport `__cause__`/`__context__`, e.g. `LocalEntryNotFoundError`
+    wrapping a 429/5xx or `httpx.TransportError`) is a transient download outage, never a 4xx/pin error."""
+    import http.client
+    import urllib.error
+
+    try:
+        import httpx
+
+        transport_types: tuple[type[BaseException], ...] = (httpx.TransportError,)
+    except ImportError:
+        transport_types = ()
+
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, urllib.error.HTTPError):
+            return cur.code == 429 or cur.code >= 500
+        if isinstance(cur, (urllib.error.URLError, http.client.IncompleteRead,
+                            ConnectionError, TimeoutError, *transport_types)):
+            return True
+        resp = getattr(cur, "response", None)
+        code = getattr(resp, "status_code", None) if resp is not None else getattr(cur, "code", None)
+        if isinstance(code, int):
+            return code == 429 or code >= 500
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
 
 
 def downloaded(url: str) -> bytes:
@@ -662,7 +695,13 @@ def main(argv: list[str]) -> int:
               f"{IN_GIT:,} bytes in git")
         return 1 if problems else 0
     if command == "fetch":
-        fetch(only_absent=parsed.absent)
+        try:
+            fetch(only_absent=parsed.absent)
+        except Exception as error:
+            if _is_transient_download_error(error):
+                print(f"fetched_fixtures: transient download failure: {error}", file=sys.stderr)
+                return TRANSIENT_EXIT
+            raise
     else:
         upload()
     return 0

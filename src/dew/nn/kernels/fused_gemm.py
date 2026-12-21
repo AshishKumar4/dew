@@ -59,7 +59,17 @@ from dew.algebra import bits, cost as algebra_cost, program as algebra_program
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
+from dew.nn.kernels import (
+    gemm,
+    gemm_route,
+    generation,
+    grouped_matmul,
+    launches,
+    targets,
+    tuning,
+    xla_products,
+)
+from dew.nn.kernels.gemm_xla import as_tuple
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import emission, swizzling
@@ -204,6 +214,24 @@ class Analysis:
     widened: bool = False
     """Whether its launch took its rows' producer as their base widened (`Widened`, `_prologue`): the base
     read at its own dtype, the product computing in the wider one, no prologue stage of its own."""
+    denied: tuple[str, str, tuple[Refusal, ...]] | None = None
+    """A forced stage refused during discovery. Keep the causes without caching the trace or exception."""
+
+    @classmethod
+    def rejected(cls, error: KernelRefused) -> "Analysis":
+        stage = error.choice in (Choice.GEMM_PROLOGUE, Choice.GEMM_EPILOGUE)
+        denied = (error.choice, error.kernel, tuple(error.refusals)) if stage else None
+        return cls(None, None, None, refused=str(error), denied=denied)
+
+    def raise_refusal(self) -> None:
+        if self.denied is not None:
+            choice, kernel, (first, *rest) = self.denied
+            raise KernelRefused(choice, kernel, first, iter(rest))
+
+    @property
+    def template(self) -> bool:
+        """Whether the product has an accepted native launch for this region."""
+        return self.launch is not None and self.launch.refusal is None and self.launch.kernel != "xla"
 
 
 def analysis(region, *inputs) -> Analysis:
@@ -219,7 +247,7 @@ def analysis(region, *inputs) -> Analysis:
             with generation.probing() as found, gemm.unbuilt():
                 jax.eval_shape(functools.partial(_fuse, region), inputs)
     except KernelRefused as refusal:
-        return Analysis(None, None, None, refused=str(refusal))
+        return Analysis.rejected(refusal)
     finally:
         _PRICED.reset(token)
 
@@ -277,6 +305,8 @@ class Region:
     after the scatter, does not run."""
     finish: jax_core.Jaxpr | None = None
     """The reduction and final cast of a summing consumer's stored partials."""
+    after_finish: tuple[jax_core.Jaxpr, ...] = ()
+    """Kernels consuming a finished statistic, including the application to the original rows."""
 
     launches: tuple[float | None, float | None] = (None, None)
     """Its fused and its unfused arm's launch seconds at the tile each derives (`launch_seconds`), each arm's
@@ -288,8 +318,8 @@ class Region:
     """The consumer of the materialized product where it differs from the epilogue."""
     following: tuple[jax_core.Jaxpr, ...] = ()
     """Further standalone launches on the separate path, each with its own inputs and stores."""
-    native_reverse: jax_core.Jaxpr | None = None
-    """The row kernel that replaces the prologue's standalone XLA pullback when selected."""
+    native_rows: jax_core.Jaxpr | None = None
+    """The separate arm's native row kernel, a forward norm or a prologue's pullback."""
     in_gradient: jax_core.Jaxpr | None = None
     """Where the separate arm forms its weighted rows inside the matrix gradient,
     the prologue that replaces the direct read of the fused arm's weighted rows."""
@@ -375,12 +405,13 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     launch_unfused = product + cost.Work(device_bytes=operands + written)
     walked_fused, walked_unfused = region.launches
     fused_seconds = sides + max(cost.seconds(launch_fused, target), walked_fused or 0.0)
+
     def pass_work(stage):
         moved = cost.stored(*(v.aval for v in (*stage.invars, *stage.outvars)))
         return counted(stage) + cost.Work(device_bytes=moved, kernels=1.0)
 
-    if region.finish is not None:
-        work = pass_work(region.finish)
+    for stage in filter(None, (region.finish, *region.after_finish)):
+        work = pass_work(stage)
         fused_seconds += materialized(work)
         fused_work += work
     for apart in (region.permuted_bytes, *region.extra_passes):
@@ -390,13 +421,13 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
             fused_work = fused_work + passed
     unfused_seconds = forming + max(cost.seconds(launch_unfused, target), walked_unfused or 0.0)
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
-    if region.separate is not None:
-        for stage in (region.separate, *region.following):
+    if region.separate is not None or region.native_rows is not None:
+        for stage in filter(None, (region.separate, *region.following)):
             chain = pass_work(stage)
             unfused_seconds += materialized(chain)
             unfused_work += chain
-        if region.native_reverse is not None:
-            row_work = pass_work(region.native_reverse)
+        if region.native_rows is not None:
+            row_work = pass_work(region.native_rows)
             unfused_seconds += cost.seconds(row_work, target)
             unfused_work += row_work
         if (stage := region.in_gradient) is not None:
@@ -423,9 +454,35 @@ def _sum_finish(rows: int, width: int, block: int, dtype):
     return jax.make_jaxpr(lambda x: x.sum(axis=0).astype(dtype))(partials).jaxpr
 
 
-def combined_region(hooked, h_tile, plain, p_tile, reverse, generic: bool, weights_dtype, retained,
-                    matrix_live: bool, in_kernel: bool) -> Region:
-    """A combined input gradient and its separate fp32 product, at their selected tiles.
+def _rms_passes(source, target):
+    """The original row kernel against the inverse and apply kernels after
+    a partial reduction. Count the same normalization on both paths."""
+    from dew.nn.kernels.templates import rows
+    from dew.nn.precision import rms_of_total
+
+    count, width = source.shape
+    scalar = jax.ShapeDtypeStruct((count,), jnp.float32)
+
+    def statistic(total):
+        mean, inverse = rms_of_total(total, width, 1e-6)
+        return mean + 1e-6, inverse
+
+    def apply(x, inverse):
+        return (x.astype(jnp.float32) * inverse[:, None]).astype(source.dtype)
+
+    def ordinary(x, *replayed):
+        read = replayed[0] if replayed else x
+        mean, inverse = statistic(jnp.square(read.astype(jnp.float32)).sum(axis=-1))
+        return apply(x, inverse), mean
+
+    extra = (source,) if rows.rereads_row(target, source, weighted=True) else ()
+    baseline = jax.make_jaxpr(ordinary)(source, *extra).jaxpr
+    return baseline, (jax.make_jaxpr(statistic)(scalar).jaxpr, jax.make_jaxpr(apply)(source, scalar).jaxpr)
+
+
+def consumer_region(hooked, h_tile, plain, p_tile, consumer: gemm_route.ConsumerPlan) -> Region:
+    """A product with its prior add, row statistic or route pullback, versus a separate
+    wide product materialized before the consumer, at their selected tiles.
     The slot-weight derivative reduces per-column contributions, stored as block sums on
     the fused arm. Trace the whole consumer at abstract shapes, including its row mask."""
     from dew.nn.kernels import combined
@@ -440,13 +497,27 @@ def combined_region(hooked, h_tile, plain, p_tile, reverse, generic: bool, weigh
     hook = options["hooks"]
     sides = tuple(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args[4])
     summed = jnp.dtype(p_bound.arguments["out_dtype"])
-    acc = jax.ShapeDtypeStruct((rows, width), summed)
+    acc = jax.ShapeDtypeStruct((rows, width), at_least_fp32(summed))
     after = hook.after()
+    dtypes = hook.out_dtypes or (bound.arguments["out_dtype"],)
 
     def partial(*args):
-        return quantized.stored_all(after(*args), hook.out_forms, dtypes=hook.out_dtypes)
+        return quantized.stored_all(as_tuple(after(*args)), hook.out_forms, dtypes=dtypes)
 
     program = jax.make_jaxpr(partial)(acc, *sides).jaxpr
+    region = Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
+                    cost.stored(*args[:2]), program, cost.stored(*sides),
+                    rows * width * quantized.output_bytes(dtypes, hook.out_forms),
+                    forms=hook_forms(launch.launch_family(bound, h_tile, target)),
+                    launches=(None if fused is None else fused.seconds(h_tile.splits),
+                              None if bare is None else bare.seconds(p_tile.splits)))
+    if consumer is gemm_route.Consumer.PRIOR_ADD:
+        return region
+    finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
+    if consumer is gemm_route.Consumer.RMS:
+        baseline, apply = _rms_passes(acc.update(dtype=summed), target)
+        return dataclasses.replace(region, finish=finish, after_finish=apply, native_rows=baseline)
+    reverse, generic, weights_dtype, retained, matrix_live, in_kernel = consumer()
     grouped = not options['dense']
     *tiles, scales = sides[:-1] if grouped else sides
     dtype = jnp.dtype(hooked.product.compute)
@@ -469,15 +540,8 @@ def combined_region(hooked, h_tile, plain, p_tile, reverse, generic: bool, weigh
             inside = weighted
         else:
             following.append(weighted)
-    outputs = quantized.output_bytes(hook.out_dtypes, hook.out_forms)
-    finish = _sum_finish(rows, width, hook.out_forms[-1].divisor, jnp.float32)
-    return Region(rows, depth, width, hooked.product.compute, summed, hooked.product.precision,
-                  cost.stored(*args[:2]), program, cost.stored(*sides), rows * width * outputs,
-                  forms=hook_forms(launch.launch_family(bound, h_tile, target)),
-                  finish=finish, separate=separate, following=tuple(following),
-                  native_reverse=None if generic else row_program, in_gradient=inside,
-                  launches=(None if fused is None else fused.seconds(h_tile.splits),
-                            None if bare is None else bare.seconds(p_tile.splits)))
+    return dataclasses.replace(region, finish=finish, separate=separate, following=tuple(following),
+                               native_rows=None if generic else row_program, in_gradient=inside)
 
 
 @tuning.one_call
@@ -552,6 +616,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     (precision, out_dtype), (*operand_fusions, out_fusion) = declared, fusions
     lhs_fusion, *rest_fusions = operand_fusions
     lhs, prologue, formed, compute = _prologue(lhs_fusion, gathered=has_gather)
+    stages = (Choice.GEMM_PROLOGUE,) if formed is not None or compute is not None else ()
     # The dtype its product multiplies in: a widened base's widened one (`Widened`), else its rows'.
     operands = jnp.dtype(lhs.dtype if compute is None else compute)
     # A pytree operand's fusions read as its leaves' values (a `Gather`'s table's); the matrix (`_matrix`).
@@ -574,7 +639,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # The product as its unfused path launches it, at its declared result, with `hooks`.
         return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
                          precision=precision, gather=gather, scatter=scatter, compute=compute,
-                         interpret_on_cpu=interpret_on_cpu, **hooks)
+                         interpret_on_cpu=interpret_on_cpu,
+                         stages=stages if hooks or compute is not None else (), **hooks)
 
     def weighed(call):
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
@@ -636,7 +702,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
                          out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
                          out_dtypes=dtypes if several else None, precision=precision, compute=compute,
                          gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
-                         named=(None,) * outputs + names, **prologue)
+                         named=(None,) * outputs + names, stages=(Choice.GEMM_EPILOGUE, *stages), **prologue)
 
     if collected is None:
         consumed = hooked()
@@ -972,12 +1038,12 @@ def _stage[S: tuple](op: Op[Tiling], found: S | Refusal) -> S | None:
     """The stage its analysis `found`, where `op`'s selector runs it in the kernel; None where it runs in
     XLA's program. The selector decides and reports either way: a refusal is a requirement the fused kernel
     fails, so it selects XLA, or raises where the call names the fused kernel."""
-    match found:
-        case Refusal():
-            select(op, Tiling(found))
-            return None
-        case _:
-            return found if select(op, Tiling(found)).kernel == 'fused' else None
+    # A portable product overrides an explicit fusion request. Still
+    # analyze automatic stages so the caller can inspect their refusals.
+    portable = (generation.kernel_named(op.choice) == 'fused'
+                and generation.kernel_named(Choice.GROUPED_MATMUL) == 'xla')
+    stage = select(op, Tiling(found), named='xla' if portable else None)
+    return found if not isinstance(found, Refusal) and stage.kernel == 'fused' else None
 
 
 EPILOGUE: Op[Tiling] = Op(Choice.GEMM_EPILOGUE, (

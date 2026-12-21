@@ -79,7 +79,7 @@ def test_each_rewrites_right_side_holds_check_2():
 
 EXTRACTED_IN_A_PROCESS = """import dataclasses, json, sys
 import jax, jax.numpy as jnp
-import _rime
+import rime as _rime
 from dew._cache import ALGEBRA
 from dew._rime.algebra import TypedJobBuilder
 from dew.algebra import cost, engine, extract, records, setting, terms

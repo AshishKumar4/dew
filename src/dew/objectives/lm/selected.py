@@ -115,14 +115,6 @@ def _aligned_selected_term(
     return drop_explicit_axes(term, manual, axis=0), P(), False, manual
 
 
-def _axis_rank(axes: tuple[str, ...], mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh) -> jax.Array:
-    """Linear shard rank along `axes` inside `shard_map`."""
-    rank = jnp.asarray(0, jnp.int32)
-    for axis in axes:
-        rank = rank * mesh.shape[axis] + jax.lax.axis_index(axis)
-    return rank
-
-
 def _sum_optional_grad(
     term: jax.Array | None, sharded: bool, spec: P | None, grad_sharded: jax.Array | None,
     grad_epilogue: jax.Array | None, manual: frozenset[str], overlap: tuple[str, ...],
@@ -140,13 +132,14 @@ def _sum_optional_grad(
 
 
 def _selected_local_terms(
-    mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, vocab_axes: tuple[str, ...],
+    vocab_axes: tuple[str, ...],
     embed_axes: tuple[str, ...], subscripts: str, slice_embed: bool, bf16_round: bool,
     wide: jnp.dtype, precision: jax.lax.PrecisionLike, scale_sharded: bool, bias_sharded: bool,
     loc_tbl: jax.Array,
 ):
     """Build the shard-local unrounded partial-contraction + optional scale/bias lookup callable."""
-    v_rank, e_rank = _axis_rank(vocab_axes, mesh), _axis_rank(embed_axes, mesh)
+    v_rank = jax.lax.axis_index(vocab_axes) if vocab_axes else jnp.int32(0)
+    e_rank = jax.lax.axis_index(embed_axes) if embed_axes else jnp.int32(0)
     v_offset, e_offset = v_rank * loc_tbl.shape[0], e_rank * loc_tbl.shape[1]
 
     def partial_terms(st: jax.Array, ch: jax.Array, tbl: jax.Array,
@@ -441,7 +434,7 @@ def selected_block_step(
     slice_embed = bool(embed_axes and not s_embed_axes)
     bf16_round = rounds_to_bf16(states.dtype if head.compute is None else head.compute, head.precision)
     local_terms = functools.partial(
-        _selected_local_terms, placed.mesh, vocab_axes, embed_axes, subscripts, slice_embed,
+        _selected_local_terms, vocab_axes, embed_axes, subscripts, slice_embed,
         bf16_round, wide, head.precision, scale_sharded, bias_sharded)
 
     def _apply_epilogue(dot: jax.Array, s_val: jax.Array | None, b_val: jax.Array | None,

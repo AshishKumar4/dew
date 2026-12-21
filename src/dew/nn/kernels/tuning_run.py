@@ -18,7 +18,7 @@ import math
 import statistics
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import jax
 import tokamax
@@ -57,6 +57,8 @@ from dew.nn.kernels.tuning import (
 )
 
 if TYPE_CHECKING:
+    from rime._rime import ScheduleGraphDict
+
     from dew._rime import facts as cost
     from dew.nn.kernels.pick_store import _Fresh, _Store
     from dew.nn.kernels.templates import assembled
@@ -140,10 +142,9 @@ def _gaps(stored: _Store) -> list[Gap]:
 
 
 def _mesh_kind(placed: Placement) -> str:
-    """The GPU model a launch traced at `placed` keys its picks by, as tokamax reads a launch's cache: its
-    abstract mesh's abstract device's, else the default device's; its concrete mesh states the GPU's facts
-    alone (`Placement`)."""
-    return (placed.abstract.abstract_device or get_default_device()).device_kind
+    """The GPU model a launch traced at `placed` keys its picks by, matching tokamax's cache lookup
+    (`Placement.device_kind`)."""
+    return placed.device_kind()
 
 
 @contextlib.contextmanager
@@ -207,21 +208,31 @@ def _timeable(op: KernelOp, ba: tokamax.BoundArguments, config: Hashable) -> boo
     return op.pinnable(ba, completed) and not report.certified(op, ba, completed)
 
 
+DEFAULT_GBDT_RANKING_WEIGHT = 0.25
+"""Default within-group pairwise LambdaMART ranking weight for grouped local sweep calibration."""
+
+DEFAULT_GBDT_RANKING_SIGMA = 2.0
+"""Default LambdaMART logistic slope for grouped local sweep calibration."""
+
 type _CalibrationRow = (
     tuple[str, str, float, float]
     | tuple[str, str, float, float, Sequence[float] | None]
+    | tuple[str, str, float, float, Sequence[float] | None, bool | None, str | None]
 )
 
 
 class _Priced(NamedTuple):
     """A candidate's traced analytical price (`_priced`), keeping its native launch time, non-native XLA
-    replay time, and canonical 23-feature residual vector apart so Layer 2 GBDT calibrates native launches
-    and local sweeps record feature-bearing measurements."""
+    replay time, canonical 23-feature residual vector, native launch count, and per-launch `ScheduleGraph`
+    apart so Layer 2 GBDT + `GraphScheduleRanker` hybrid ranking and online silicon calibration adjust
+    native launches accurately."""
 
     seconds: float
     native_seconds: float
     xla_seconds: float
     features: tuple[float, ...] | None = None
+    launch_count: int = 1
+    graph: ScheduleGraphDict | None = None
 
 
 def _sku(kind: str) -> str:
@@ -235,7 +246,9 @@ def _normalized_row(row: _CalibrationRow) -> _CalibrationRow:
     sku = _sku(row[0])
     if len(row) == 4:
         return sku, row[1], row[2], row[3]
-    return sku, row[1], row[2], row[3], row[4]
+    if len(row) == 5:
+        return sku, row[1], row[2], row[3], row[4]
+    return sku, row[1], row[2], row[3], row[4], row[5], row[6]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -262,23 +275,52 @@ class _Calibration:
     ignored), with local store and sweep rows (`_stored_rows`, `measured`) taking over a family once native
     fitting activates Layer 2 with real splits (and matches shipped cell coverage on pre-calibrated cells)."""
 
-    def __init__(self, rows: list[_CalibrationRow], *, baseline: cost.ResidualCalibrator | None = None):
+    def __init__(
+        self,
+        rows: list[_CalibrationRow],
+        *,
+        baseline: cost.ResidualCalibrator | None = None,
+        profile: cost.NodeSiliconProfile | None = None,
+        ranker: cost.GraphScheduleRanker | None = None,
+    ):
         self.rows = [_normalized_row(row) for row in rows]
         self.baseline = baseline
+        self.profile = profile
+        self.ranker = ranker
         self._fitted: cost.ResidualCalibrator | None = None
         self._policies: dict[tuple[str, str], _CellPolicy | None] = {}
+
+    def observe_clock(self, kind: str, sm_clock_mhz: float | None) -> cost.NodeSiliconProfile | None:
+        """Update and return this device's live `NodeSiliconProfile` from a measured SM clock (MHz),
+        discarding out-of-range idle readings while preserving previously probed bandwidth, tensor
+        throughput, and launch-gap scales."""
+        from dew._rime import facts as cost
+
+        probed = cost.validated_silicon_profile(kind, sm_clock_mhz=sm_clock_mhz, base=self.profile)
+        if probed is not None:
+            self.profile = probed
+        return self.profile
 
     def counted(self, family: str) -> int:
         """The configs of `family` measured locally beside their prices."""
         return sum(row[1] == family for row in self.rows)
 
     def fitted(self) -> cost.ResidualCalibrator:
-        """The calibration of its local rows; `baseline` or pure physics where none is measured locally."""
+        """The calibration of its local rows (with within-group LambdaMART ranking when grouped rows
+        are present); `baseline` or pure physics where none is measured locally."""
         from dew._rime import facts as cost
 
         if self._fitted is None:
             if self.rows:
-                self._fitted = cost.ResidualCalibrator.fit(self.rows)
+                has_groups = any(len(row) == 7 and row[6] is not None for row in self.rows)
+                if has_groups:
+                    self._fitted = cost.ResidualCalibrator.fit(
+                        self.rows,
+                        gbdt_ranking_weight=DEFAULT_GBDT_RANKING_WEIGHT,
+                        gbdt_ranking_sigma=DEFAULT_GBDT_RANKING_SIGMA,
+                    )
+                else:
+                    self._fitted = cost.ResidualCalibrator.fit(self.rows)
             elif self.baseline is not None:
                 self._fitted = self.baseline
             else:
@@ -316,7 +358,7 @@ class _Calibration:
             vectors = [
                 tuple(row[4])
                 for row in self.rows
-                if row[0] == sku and row[1] == family and len(row) == 5 and row[4] is not None
+                if row[0] == sku and row[1] == family and len(row) != 4 and row[4] is not None
             ]
             if len(set(vectors)) >= min_distinct:
                 width = len(vectors[0])
@@ -344,23 +386,27 @@ class _Calibration:
             self._policies.clear()
 
 
-_CALIBRATIONS: dict[tuple[str, bool], _Calibration] = {}
-"""Each GPU model's calibration (`_calibration`), its stores read once a process; a process ignoring
-tokamax's cache its own apart."""
+_CALIBRATIONS: dict[tuple[str, str | None, bool], _Calibration] = {}
+"""Each physical GPU `(kind, bus_id)` calibration (`_calibration`), its stores read once a process;
+a process ignoring tokamax's cache its own apart."""
 
 
-def _calibration(kind: str) -> _Calibration:
-    """The calibration of Dew's prices on GPUs of `kind`, seeded by Dew's shipped pre-calibrated GBDT
-    bundle and its pick stores on its first sweep; where tokamax's cache is ignored
-    (`--tokamax_ignore_autotuning_cache`, as `_timings_of` ignores the stored picks), neither is read,
-    calibrating on this process's measurements alone."""
+def _calibration(kind: str, *, bus_id: str | None = None) -> _Calibration:
+    """The calibration of Dew's prices on physical device `(kind, bus_id)`, seeded by Dew's shipped
+    pre-calibrated GBDT + `GraphScheduleRanker` bundle and its pick stores on its first sweep; where
+    tokamax's cache is ignored (`--tokamax_ignore_autotuning_cache`), neither is read."""
     from dew._rime import facts as cost
 
     ignored = bool(tokamax_config.ignore_autotuning_cache.value)
-    if (held := _CALIBRATIONS.get((kind, ignored))) is None:
-        held = _CALIBRATIONS[kind, ignored] = (
+    cache_key = (kind, bus_id, ignored)
+    if (held := _CALIBRATIONS.get(cache_key)) is None:
+        held = _CALIBRATIONS[cache_key] = (
             _Calibration([], baseline=None) if ignored
-            else _Calibration(_stored_rows(kind), baseline=cost.default_calibrator())
+            else _Calibration(
+                _stored_rows(kind),
+                baseline=cost.default_calibrator(),
+                ranker=cost.default_schedule_ranker(),
+            )
         )
     return held
 
@@ -400,23 +446,43 @@ def _calibration_code(op: KernelOp) -> str | None:
     return _calibration_code_of(type(op))
 
 
+def _sweep_group_id(ba: tokamax.BoundArguments) -> str:
+    """Canonical persisted-launch group ID shared between `_stored_rows` and `_measured`, derived from
+    the exact persisted launch identity (`_launch_json`: op identity including `pulled` mode, static
+    options, traced hooks, and keyed arguments)."""
+    from dew import _rime
+
+    payload = json.dumps(_launch_json(ba), sort_keys=True)
+    return _rime.blake3_domain_bytes("dew.tuning.sweep_group.v1", payload.encode())
+
+
 def _stored_rows(kind: str) -> list[_CalibrationRow]:
     """Every config the stores of GPUs of `kind` hold measured beside its price (`_benchmarks`'
     `priced_seconds`) whose native program, quote, and compiler build provenance still match the live op
-    (`_measured_row`)."""
-    from dew.nn.kernels.pick_store import _stored_picks
-
-    return [
-        row
-        for (op, _), picks in _stored_picks(kind).items()
-        if isinstance(op, KernelOp)
-        for code in (_calibration_code(op),)
-        if code is not None
-        for timings in picks.values()
-        for _, timing in timings._ran()
-        if (row := _measured_row(kind, op.resolved_calibration_family, timing, expected_code=code))
-        is not None
-    ]
+    (`_measured_row`), grouped by the exact persisted launch identity (`_sweep_group_id`)."""
+    if not _cache.keeps_picks():
+        return []
+    stored, _ = _read(_cache.kernel_picks_path(kind))
+    rows: list[_CalibrationRow] = []
+    for pick in stored.values():
+        op = pick.launch.op
+        if not isinstance(op, KernelOp) or not pick.timings:
+            continue
+        code = _calibration_code(op)
+        if code is None:
+            continue
+        group_id = _sweep_group_id(pick.launch)
+        for _, timing in pick.timings._ran():
+            row = _measured_row(
+                kind,
+                op.resolved_calibration_family,
+                timing,
+                expected_code=code,
+                group_id=group_id,
+            )
+            if row is not None:
+                rows.append(row)
+    return rows
 
 
 PRICE_VERSION = 3
@@ -445,12 +511,43 @@ def _valid_features(raw: JSON) -> tuple[float, ...] | None:
     return tuple(values)
 
 
+def _profile_from_metadata(
+    kind: str,
+    metadata: Mapping[str, JSON],
+    fallback: cost.NodeSiliconProfile | None = None,
+) -> cost.NodeSiliconProfile | None:
+    """Restore the `NodeSiliconProfile` recorded alongside a timed pick (else `fallback`), refined
+    with any validated per-config `sm_clock_after_mhz` so stale pre-sweep clocks never mis-scale."""
+    from dew._rime import facts as cost
+
+    base_profile = fallback
+    raw_profile = metadata.get("silicon_profile")
+    if isinstance(raw_profile, Mapping):
+        try:
+            restored = cost.NodeSiliconProfile.from_dict(raw_profile)
+            if restored.sku == cost.sku_for_device(kind, pinned_only=True):
+                base_profile = restored
+        except (ValueError, TypeError) as err:
+            _log.debug("ignoring unreadable silicon_profile metadata on %s (%s)", kind, err)
+    raw_clk = metadata.get("sm_clock_after_mhz")
+    if isinstance(raw_clk, (int, float)) and not isinstance(raw_clk, bool) and raw_clk > 0:
+        return cost.validated_silicon_profile(kind, sm_clock_mhz=float(raw_clk), base=base_profile)
+    return base_profile
+
+
 def _native_calibration_row(
-    kind: str, family: str, timing: tokamax.BenchmarkData,
+    kind: str,
+    family: str,
+    timing: tokamax.BenchmarkData,
+    *,
+    group_id: str | None = None,
+    profile: cost.NodeSiliconProfile | None = None,
 ) -> _CalibrationRow | None:
-    """Pure-native calibration row `(sku, family, priced seconds, median measured seconds[, features])`
-    for a freshly timed config in this process; None where unpriced, predating `PRICE_VERSION`, or mixed
-    with non-native XLA replay work (`xla_seconds > 0`)."""
+    """Pure-native calibration row `(sku, family, priced seconds, catalog-normalized median seconds[,
+    features[, None, group_id]])` for a timed config; None where unpriced, predating `PRICE_VERSION`,
+    or mixed with non-native XLA replay work (`xla_seconds > 0`)."""
+    from dew._rime import facts as cost
+
     if timing.metadata.get("price_version") != PRICE_VERSION:
         return None
     xla_seconds = timing.metadata.get("xla_seconds")
@@ -463,6 +560,15 @@ def _native_calibration_row(
     measured = ran[len(ran) // 2] * 1e-3
     sku = _sku(kind)
     features = _valid_features(timing.metadata.get("residual_features"))
+    row_profile = _profile_from_metadata(kind, timing.metadata, profile)
+    if row_profile is not None:
+        raw_lc = timing.metadata.get("launch_count")
+        lc = raw_lc if isinstance(raw_lc, int) and not isinstance(raw_lc, bool) and raw_lc > 0 else 1
+        measured = cost.normalize_measured_to_catalog(
+            measured, row_profile, features=features, launch_count=lc
+        )
+    if group_id is not None:
+        return sku, family, priced, measured, features, None, group_id
     if features is not None:
         return sku, family, priced, measured, features
     return sku, family, priced, measured
@@ -474,12 +580,13 @@ def _measured_row(
     timing: tokamax.BenchmarkData,
     *,
     expected_code: str,
+    group_id: str | None = None,
 ) -> _CalibrationRow | None:
     """Persisted pure-native calibration row requiring exact `calibration_code == expected_code`
     provenance (excluding stale native programs or compiler builds across process restarts)."""
     if timing.metadata.get("calibration_code") != expected_code:
         return None
-    return _native_calibration_row(kind, family, timing)
+    return _native_calibration_row(kind, family, timing, group_id=group_id)
 
 
 NVML_CLOCK_SM = 1
@@ -749,7 +856,12 @@ def _priced(timed: Callable | None, specs: Sequence[jax.ShapeDtypeStruct]) -> _P
         return None
     quote = emission.quote_launches(found, target)
     features = cost.extract_quote_features(target, quote.launches, quote.seconds)
-    return _Priced(xla + quote.seconds, quote.seconds, xla, features)
+    graph = (
+        None
+        if features is None
+        else cost.schedule_graph_of(target, quote.launches, quote.seconds, agg_features=features)
+    )
+    return _Priced(xla + quote.seconds, quote.seconds, xla, features, max(1, len(quote.launches)), graph)
 
 
 def _estimate_priced(
@@ -759,17 +871,33 @@ def _estimate_priced(
     family: str,
     *,
     use_features: bool = True,
+    profile: cost.NodeSiliconProfile | None = None,
+    ranker: cost.GraphScheduleRanker | None = None,
 ) -> cost.ResidualEstimate:
-    """Calibrated runtime distribution for `price`, applying Layer 2 GBDT features on native launches when
-    `use_features=True` and moment-matching additive non-native XLA replay work without distorting it by
-    native residual bias."""
+    """Calibrated runtime distribution for `price`, applying Layer 2 GBDT features, optional
+    `GraphScheduleRanker` hybrid blending, and optional live `NodeSiliconProfile` adjustment on native
+    launches and moment-matching additive non-native XLA replay work without distorting it by native
+    residual bias."""
     from dew._rime import facts as cost
 
     if price.xla_seconds == 0.0 or price.native_seconds <= 0.0:
         feats = price.features if (use_features and price.xla_seconds == 0.0) else None
-        return fitted.predict(price.seconds, sku=sku, family=family, features=feats)
+        est = fitted.predict(price.seconds, sku=sku, family=family, features=feats)
+        if feats is not None and ranker is not None and price.graph is not None:
+            est = cost.blend_with_schedule_ranker(
+                fitted, sku, family, price.seconds, est, price.graph, ranker=ranker
+            )
+        if profile is not None and price.xla_seconds == 0.0:
+            est = profile.adjust_estimate(est, features=price.features, launch_count=price.launch_count)
+        return est
     native_feats = price.features if use_features else None
     native = fitted.predict(price.native_seconds, sku=sku, family=family, features=native_feats)
+    if native_feats is not None and ranker is not None and price.graph is not None:
+        native = cost.blend_with_schedule_ranker(
+            fitted, sku, family, price.native_seconds, native, price.graph, ranker=ranker
+        )
+    if profile is not None:
+        native = profile.adjust_estimate(native, features=price.features, launch_count=price.launch_count)
     mean = native.mu_seconds + price.xla_seconds
     log_var = math.log1p((native.sigma_seconds / mean) ** 2)
     return cost.ResidualEstimate.from_lognormal(
@@ -777,12 +905,72 @@ def _estimate_priced(
     )
 
 
-def _ranked(space: Sequence[Hashable], prices: Mapping[Hashable, _Priced | None], derived: Hashable,
-            calibration: _Calibration, kind: str, family: str) -> tuple[list[Hashable], int]:
+def _fuse_oracle_estimates(
+    configs: Sequence[Hashable],
+    prices: Mapping[Hashable, _Priced | None],
+    oracle_timings: Mapping[Hashable, tuple[int, float, float]],
+    calibration: _Calibration,
+    policy: _CellPolicy | None,
+    sku: str,
+    family: str,
+    *,
+    profile: cost.NodeSiliconProfile | None,
+) -> tuple[list[cost.ResidualEstimate], cost.CandidateSelection]:
+    """Assemble priors, `nvgpu-lean` oracle cycle readings, 23-d features, and launch counts once
+    and fuse them through `rime-facts.refine_finalists_with_oracle` (shared by `_ranked` and
+    `_oracle_measured`)."""
+    from dew._rime import facts as cost
+
+    priors: list[cost.ResidualEstimate | None] = []
+    oracles: list[tuple[int, float, float] | None] = []
+    feats: list[Sequence[float] | None] = []
+    counts: list[int] = []
+    for cfg in configs:
+        entry = prices[cfg]
+        assert entry is not None
+        oracle_entry = oracle_timings.get(cfg)
+        if policy is not None:
+            fitted, use_features = policy.resolve(entry.features)
+            priors.append(_estimate_priced(
+                fitted, entry, sku, family, use_features=use_features, ranker=calibration.ranker,
+            ))
+        elif oracle_entry is None:
+            priors.append(
+                cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
+            )
+        else:
+            priors.append(None)
+        oracles.append(oracle_entry)
+        feats.append(entry.features)
+        counts.append(entry.launch_count)
+    return cost.refine_finalists_with_oracle(
+        priors,
+        oracles,
+        profile=profile,
+        candidate_features=feats,
+        launch_counts=counts if profile is not None else None,
+        min_prob_best=LIKELY,
+    )
+
+
+def _ranked(
+    space: Sequence[Hashable],
+    prices: Mapping[Hashable, _Priced | None],
+    derived: Hashable,
+    calibration: _Calibration,
+    kind: str,
+    family: str,
+    *,
+    profile: cost.NodeSiliconProfile | None = None,
+    oracle_timings: Mapping[Hashable, tuple[int, float, float]] | None = None,
+    oracle_provider: Callable[[Sequence[Hashable]], Mapping[Hashable, tuple[int, float, float]] | None]
+    | None = None,
+) -> tuple[list[Hashable], int]:
     """`space` in the order a sweep measures it, and how many of it the sweep measures (`_swept`): shortlists
-    the priced subset via rime's `select_candidates` (`LIKELY`), always keeps `derived` and every unpriced
-    candidate (so an unpriced Triton variant never disables calibration for priced Mosaic variants), and
-    places dominated priced configs in reserve ordered by expected relative regret."""
+    the priced subset via rime's `select_candidates` (`LIKELY`), adjusts native launches with the live
+    `NodeSiliconProfile` when probed, optionally refines top finalists through `nvgpu-lean` via
+    `refine_finalists_with_oracle`, always keeps `derived` and every unpriced candidate, and places
+    dominated priced configs in reserve ordered by expected relative regret."""
     from dew._rime import facts as cost
 
     sku = _sku(kind)
@@ -790,16 +978,73 @@ def _ranked(space: Sequence[Hashable], prices: Mapping[Hashable, _Priced | None]
     unpriced_at = [at for at, config in enumerate(space) if prices.get(config) is None]
     if not space or not priced_at:
         return list(space), len(space)
+    active_profile = calibration.profile if profile is None else profile
     policy = calibration._policy_for(sku, family)
-    if policy is None:
+    native_idx = [
+        i for i, at in enumerate(priced_at)
+        if (p := prices[space[at]]) is not None and p.xla_seconds == 0.0
+    ]
+    chosen = None
+    if policy is not None:
+        estimates = []
+        for at in priced_at:
+            entry = prices[space[at]]
+            assert entry is not None
+            fitted, use_features = policy.resolve(entry.features)
+            estimates.append(_estimate_priced(
+                fitted, entry, sku, family, use_features=use_features,
+                profile=active_profile, ranker=calibration.ranker,
+            ))
+        chosen = cost.select_candidates(estimates, min_prob_best=LIKELY)
+        if oracle_timings is None and oracle_provider is not None and len(chosen.shortlist) >= 2:
+            finalists = [
+                space[priced_at[i]] for i in chosen.shortlist
+                if (p := prices[space[priced_at[i]]]) is not None and p.xla_seconds == 0.0
+            ]
+            if len(finalists) >= 2:
+                oracle_timings = oracle_provider(finalists)
+    elif oracle_timings is None and oracle_provider is not None and len(native_idx) >= 2:
+        oracle_timings = oracle_provider([space[priced_at[i]] for i in native_idx])
+
+    has_oracle = bool(oracle_timings) and any(space[priced_at[i]] in oracle_timings for i in native_idx)
+    if policy is None and not has_oracle:
         return list(space), len(space)
-    estimates = []
-    for at in priced_at:
-        entry = prices[space[at]]
-        assert entry is not None
-        fitted, use_features = policy.resolve(entry.features)
-        estimates.append(_estimate_priced(fitted, entry, sku, family, use_features=use_features))
-    chosen = cost.select_candidates(estimates, min_prob_best=LIKELY)
+    if has_oracle:
+        assert oracle_timings is not None
+        oracle_profile = active_profile if active_profile is not None else cost.silicon_profile(kind)
+        fused_native, native_chosen = _fuse_oracle_estimates(
+            [space[priced_at[i]] for i in native_idx],
+            prices,
+            oracle_timings,
+            calibration,
+            policy,
+            sku,
+            family,
+            profile=oracle_profile,
+        )
+        if len(native_idx) == len(priced_at):
+            chosen = native_chosen
+        else:
+            fused_by_i = dict(zip(native_idx, fused_native, strict=True))
+            mixed: list[cost.ResidualEstimate] = []
+            for i, at in enumerate(priced_at):
+                if i in fused_by_i:
+                    mixed.append(fused_by_i[i])
+                else:
+                    entry = prices[space[at]]
+                    assert entry is not None
+                    if policy is not None:
+                        fitted, use_features = policy.resolve(entry.features)
+                        mixed.append(_estimate_priced(
+                            fitted, entry, sku, family, use_features=use_features,
+                            profile=active_profile, ranker=calibration.ranker,
+                        ))
+                    else:
+                        mixed.append(
+                            cost.ResidualEstimate.from_lognormal(entry.seconds, math.log(entry.seconds), 0.35)
+                        )
+            chosen = cost.select_candidates(mixed, min_prob_best=LIKELY)
+    assert chosen is not None
     regret = {priced_at[i]: chosen.expected_regret[i] for i in range(len(priced_at))}
     kept_priced = {priced_at[i] for i in chosen.shortlist} | {
         at for at in priced_at if space[at] == derived
@@ -825,13 +1070,159 @@ def _swept[Compiled](op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[O
 def _shortlist(op: KernelOp, ba: tokamax.BoundArguments, space: Sequence[Hashable],
                prices: Mapping[Hashable, _Priced | None], *,
                admission: tuning_evidence.Admission | None, placed: Placement, kind: str,
-               family: str) -> tuple[list[Hashable], int]:
+               family: str, profile: cost.NodeSiliconProfile | None = None,
+               bus_id: str | None = None,
+               timed_by_cfg: Mapping[Hashable, Callable | None] | None = None,
+               specs: Sequence[jax.ShapeDtypeStruct] | None = None,
+               oracle_timings: Mapping[Hashable, tuple[int, float, float]] | None = None
+               ) -> tuple[list[Hashable], int]:
     """Rank `space` by calibrated `prices`, keeping the normalized derived baseline (`admission.derived` when
-    admitted, else `op.tuning_config(heuristics_config)` under `placed`)."""
+    admitted, else `op.tuning_config(heuristics_config)` under `placed`) and refining top finalists through
+    `nvgpu-lean` when `NVGPU_LEAN_HOME` is provisioned for an off-GPU target."""
+    from dew.nn.kernels import silicon_cal
+
     with _placed_in(placed):
+        target = generation.gpu_target()
         derived = (admission.derived if admission is not None
                    else op.tuning_config(_live_bucket(op, ba).heuristics_config))
-    return _ranked(space, prices, derived, _calibration(kind), kind, family)
+    launch_counts = {
+        cfg: max(1, entry.launch_count)
+        for cfg, entry in prices.items()
+        if entry is not None
+    }
+    provider = (
+        None
+        if timed_by_cfg is None or specs is None
+        else lambda finalists: silicon_cal.oracle_time_finalists(
+            timed_by_cfg,
+            specs,
+            finalists,
+            kind=kind,
+            target=target,
+            placed=placed,
+            op=op,
+            launch_counts=launch_counts,
+        )
+    )
+    return _ranked(
+        space,
+        prices,
+        derived,
+        _calibration(kind, bus_id=bus_id),
+        kind,
+        family,
+        profile=profile,
+        oracle_timings=oracle_timings,
+        oracle_provider=provider,
+    )
+
+
+def _abstract_specs_and_fill(
+    ba: tokamax.BoundArguments,
+) -> tuple[list[jax.ShapeDtypeStruct], Callable]:
+    """Abstract operand specs of `ba`'s traced operands and `fill(arrays) -> (args, kwargs)`,
+    with zero concrete device allocations."""
+    from dew.nn.kernels import tuning as tuning_mod
+
+    return programs.holes((ba.args, ba.kwargs), tuning_mod._standing_in, is_leaf=tuning_mod._standing_in)
+
+
+def _oracle_measured(
+    op: KernelOp,
+    ba: tokamax.BoundArguments,
+    calls: Sequence[Observed] = (),
+    *,
+    export_platforms: tuple[str, ...] = ("cuda",),
+) -> Timings:
+    """Off-GPU target-driven finalist ranking through `nvgpu-lean` (`silicon_cal.oracle_time_finalists`
+    + `facts.refine_finalists_with_oracle`) using abstract `ShapeDtypeStruct` specs alone — zero parent
+    device allocation and zero CUPTI — returning in-process `Timings` for `_settle` to install."""
+    from dew._rime import facts as cost
+    from dew.nn.kernels import silicon_cal
+
+    placed = calls[0].placed if calls else Placement.current()
+    admission = calls[0].admission if calls else None
+    replays = tuning_evidence.bound_replays(admission) if admission is not None else None
+    with _placed_in(placed):
+        target = generation.gpu_target()
+        kind = target.device_kind
+        family = op.resolved_calibration_family
+        specs, fill = _abstract_specs_and_fill(ba)
+        space = _space(op, ba, calls)
+        timed_by_cfg = {cfg: _timed(op, fill, cfg, replays) for cfg in space}
+        prices = {cfg: _priced(timed_by_cfg[cfg], specs) for cfg in space}
+    if not silicon_cal.oracle_enabled_for(target):
+        return Timings({})
+    sku = _sku(kind)
+    cal = _calibration(kind)
+    policy = cal._policy_for(sku, family)
+    ranked, wanted = _shortlist(
+        op, ba, space, prices, admission=admission, placed=placed, kind=kind, family=family,
+        oracle_timings={},
+    )
+    finalists = [
+        cfg for cfg in ranked[:wanted]
+        if (entry := prices.get(cfg)) is not None and entry.xla_seconds == 0.0
+    ]
+    if policy is None and len(finalists) >= 2:
+        # Uncalibrated SKU: derive the oracle finalist set from analytical uncertainty via
+        # `select_candidates` instead of forwarding the whole space or a fixed cap (row 19165).
+        prior_estimates = [
+            cost.ResidualEstimate.from_lognormal(
+                entry.seconds, math.log(entry.seconds), 0.35
+            )
+            for cfg in finalists
+            if (entry := prices[cfg]) is not None
+        ]
+        prior_sel = cost.select_candidates(prior_estimates, min_prob_best=LIKELY)
+        finalists = [finalists[i] for i in prior_sel.shortlist]
+    if len(finalists) < 2:
+        return Timings({})
+    launch_counts = {
+        cfg: max(1, entry.launch_count)
+        for cfg in finalists
+        if (entry := prices.get(cfg)) is not None
+    }
+    oracle = silicon_cal.oracle_time_finalists(
+        timed_by_cfg,
+        specs,
+        finalists,
+        kind=kind,
+        target=target,
+        placed=placed,
+        op=op,
+        launch_counts=launch_counts,
+        export_platforms=export_platforms,
+    )
+    if not oracle:
+        return Timings({})
+    fused, _ = _fuse_oracle_estimates(
+        finalists,
+        prices,
+        oracle,
+        cal,
+        policy,
+        sku,
+        family,
+        profile=cost.silicon_profile(kind),
+    )
+    fused_by_cfg = dict(zip(finalists, fused, strict=True))
+    # Admit ONLY candidates that actually received observed simulator timings as BenchmarkData;
+    # untimed candidates keep their analytical priors in `fused` without fabricating timings (19165).
+    return Timings({
+        cfg: tokamax.BenchmarkData(
+            compile_time_ms=0.0,
+            lower_time_ms=0.0,
+            metadata={
+                "oracle": "nvgpu-lean",
+                **({"program": admission.programs[cfg]}
+                   if admission is not None and cfg in admission.programs else {}),
+            },
+            evaluation_times_ms=(math.exp(fused_by_cfg[cfg].log_mu) * 1e3,),
+        )
+        for cfg in finalists
+        if cfg in oracle
+    })
 
 
 def _space(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed]) -> list[Hashable]:
@@ -870,9 +1261,65 @@ def _timeable_at(call: Observed, config: Hashable) -> bool:
         return _timeable(call.op, _live_bucket(call.op, call.keyed), config)
 
 
+def _device_calibration(
+    device, kind: str, read_clock: Callable[[], int | None] | None,
+) -> tuple[_Calibration, str | None]:
+    """Resolve the PCI-scoped `_Calibration` for `device` and populate `cal.profile` on the first
+    live sweep via the host-cached CUPTI micro-probe (or validated NVML clock fallback)."""
+    from dew.nn.kernels import silicon_cal
+
+    bus_id = silicon_cal.device_bus_id(device)
+    cal = _calibration(kind, bus_id=bus_id)
+    if cal.profile is None:
+        probed = silicon_cal.probe_node_silicon(
+            device,
+            read_clock=read_clock,
+            bus_id=bus_id,
+            use_cache=not bool(tokamax_config.ignore_autotuning_cache.value),
+        )
+        if probed is not None:
+            cal.profile = probed
+        elif read_clock is not None:
+            cal.observe_clock(kind, read_clock())
+    return cal, bus_id
+
+
+def _record_measured_calibration(
+    cal: _Calibration,
+    kind: str,
+    family: str,
+    calls: Sequence[Observed],
+    op: KernelOp,
+    ba: tokamax.BoundArguments,
+    measured: Mapping[Hashable, tokamax.BenchmarkData],
+    clocks: Mapping[Hashable, float | None],
+) -> None:
+    """Update live clock drift (filtering out idle P8 spikes before taking the median) and feed
+    catalog-normalized grouped pure-native timings into in-process LambdaMART refitting."""
+    from dew._rime import facts as cost
+
+    observed_clocks = [
+        float(clock) for clock in clocks.values()
+        if clock is not None and cost.is_valid_sm_clock(kind, float(clock))
+    ]
+    if observed_clocks:
+        cal.observe_clock(kind, float(statistics.median(observed_clocks)))
+    keyed = calls[0].keyed if calls else op.keyed(ba)
+    sweep_group = _sweep_group_id(keyed)
+    cal.measured([
+        row for timing in measured.values()
+        if (
+            row := _native_calibration_row(
+                kind, family, timing, group_id=sweep_group, profile=cal.profile,
+            )
+        ) is not None
+    ])
+
+
 def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed] = ()) -> Timings:
     """Time admitted candidates individually on the device, with an eviction before each run.
     Each configuration pays for its own kernels (`dew.telemetry.benchmark.device_time`)."""
+    from dew._rime import facts as cost
     from dew.telemetry.benchmark import CuptiHeld, NoKernels, behind, device_time, eviction
 
     arrays, fill = materialized(op, ba)
@@ -915,10 +1362,13 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
     # calibrated prices: a sweep measures the configs it leaves a chance, a refused one's place the next's.
     space = _space(op, ba, calls)
     specs = [jax.ShapeDtypeStruct(array.shape, array.dtype) for array in arrays]
+    cal, bus_id = _device_calibration(device, kind, read_clock)
     with _placed_in(placed):
-        prices = {config: _priced(_timed(op, fill, config, replays), specs) for config in space}
+        timed_by_cfg = {config: _timed(op, fill, config, replays) for config in space}
+        prices = {config: _priced(timed_by_cfg[config], specs) for config in space}
     ranked, wanted = _shortlist(op, ba, space, prices, admission=admission, placed=placed, kind=kind,
-                                family=family)
+                                family=family, profile=cal.profile, bus_id=bus_id,
+                                timed_by_cfg=timed_by_cfg, specs=specs)
     timings: dict[Hashable, tokamax.BenchmarkData | Exception] = {}
     read = {}
     clocks: dict[Hashable, float | None] = {}
@@ -946,9 +1396,13 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                 runs, after = [], []
                 for _ in range(REPEATS):
                     runs.append(timer.behind(executable, flush, arrays))
-                    # Read as each timed run returns: a post-run observation, not its clock while it ran.
-                    if read_clock is not None and (clock := read_clock()) is not None:
-                        after.append(clock)
+                    # Read as each timed run returns, discarding idle P8 spikes before aggregation.
+                    if (
+                        read_clock is not None
+                        and (clock := read_clock()) is not None
+                        and cost.is_valid_sm_clock(kind, float(clock))
+                    ):
+                        after.append(float(clock))
                 clocks[config] = statistics.median(after) if after else None
             except jax.errors.JaxRuntimeError as error:
                 if not _resource_exhausted(error.payloads):
@@ -971,13 +1425,10 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                   len(read))
     evidence = {} if admission is None else admission.programs
     cal_code = _calibration_code(op)
-    measured = _benchmarks(read, evidence, prices, clocks, calibration_code=cal_code)
-    # Each pure-native config timed in this process feeds in-process calibration even on an unsealed
-    # build (`cal_code is None`); persisted replay (`_stored_rows`) still requires a matching seal.
-    _calibration(kind).measured([
-        row for timing in measured.values()
-        if (row := _native_calibration_row(kind, family, timing)) is not None
-    ])
+    measured = _benchmarks(
+        read, evidence, prices, clocks, calibration_code=cal_code, profile=cal.profile, kind=kind,
+    )
+    _record_measured_calibration(cal, kind, family, calls, op, ba, measured, clocks)
     return Timings({**timings, **measured})
 
 
@@ -1005,13 +1456,18 @@ def _benchmarks(read: Mapping, programs: Mapping,
                 prices: Mapping[Hashable, _Priced | None] | None = None,
                 clocks: Mapping | None = None,
                 *,
-                calibration_code: str | None = None) -> dict[Hashable, tokamax.BenchmarkData]:
+                calibration_code: str | None = None,
+                profile: cost.NodeSiliconProfile | None = None,
+                kind: str | None = None) -> dict[Hashable, tokamax.BenchmarkData]:
     """The configs `_measured` timed, each run's time the sum of its own kernels' (`DeviceTime.behind`),
     the kernels it ran named in its metadata (`kernels`: a pulled op's backward among them), and Dew's price
-    of it where it prices it (`priced_seconds`, optional `xla_seconds` or `residual_features`, and
-    `calibration_code` provenance for `_measured_row`) and the median SM clock NVML read as each of its runs
-    returned (`sm_clock_after_mhz`, a post-run observation)."""
+    of it where it prices it (`priced_seconds`, `launch_count`, optional `xla_seconds` or
+    `residual_features`, per-config clock-refined `silicon_profile`, and `calibration_code` provenance for
+    `_measured_row`) and the median SM clock NVML read as each of its runs returned (`sm_clock_after_mhz`)."""
+    from dew._rime import facts as cost
+
     prices, clocks = prices or {}, clocks or {}
+    clk_target = kind if kind is not None else (None if profile is None else profile.sku)
     built: dict[Hashable, tokamax.BenchmarkData] = {}
     for config, (runs, lowering, compiled_ms) in read.items():
         metadata: dict[str, JSON] = {"kernels": sorted({kernel.name for run in runs for kernel in run})}
@@ -1020,14 +1476,32 @@ def _benchmarks(read: Mapping, programs: Mapping,
         if (entry := prices.get(config)) is not None:
             metadata["priced_seconds"] = float(entry.seconds)
             metadata["price_version"] = PRICE_VERSION
+            metadata["launch_count"] = int(entry.launch_count)
             if calibration_code is not None:
                 metadata["calibration_code"] = calibration_code
             if entry.xla_seconds > 0.0:
                 metadata["xla_seconds"] = float(entry.xla_seconds)
             elif entry.features is not None:
                 metadata["residual_features"] = list(entry.features)
-        if clocks.get(config) is not None:
-            metadata["sm_clock_after_mhz"] = clocks[config]
+        clk = clocks.get(config)
+        cfg_profile = profile
+        if (
+            clk_target is not None
+            and isinstance(clk, (int, float))
+            and not isinstance(clk, bool)
+            and clk > 0
+        ):
+            cfg_profile = cost.validated_silicon_profile(
+                clk_target, sm_clock_mhz=float(clk), base=profile
+            )
+        if cfg_profile is not None:
+            metadata["silicon_profile"] = {
+                str(k): v
+                for k, v in cfg_profile.to_dict().items()
+                if isinstance(v, (str, int, float, bool)) or v is None
+            }
+        if clk is not None:
+            metadata["sm_clock_after_mhz"] = clk
         built[config] = tokamax.BenchmarkData(
             compile_time_ms=compiled_ms, lower_time_ms=lowering, metadata=metadata,
             evaluation_times_ms=tuple(sum(kernel.milliseconds for kernel in run) for run in runs),
@@ -1047,9 +1521,10 @@ def _on_its_tpu() -> bool:
 
 
 def tune(lower: Callable[[], jax.stages.Lowered], *,
-         measure: bool = False) -> jax.stages.Lowered:
-    """`tuned`'s program: what `lower()` lowers with every launch's config settled across the pool."""
-    return tuned(lower, measure=measure).lowered
+         measure: bool = False, collective: bool = True) -> jax.stages.Lowered:
+    """`tuned`'s program: what `lower()` lowers with every launch's config settled across the pool (or
+    locally when `collective=False` for a single-process server)."""
+    return tuned(lower, measure=measure, collective=collective).lowered
 
 
 class Tuned(NamedTuple):
@@ -1060,33 +1535,82 @@ class Tuned(NamedTuple):
     """The program's reach (`reach`), its last lowering's; None where it is lowered as it is, untuned."""
 
 
-def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False) -> Tuned:
+def tuned_compiled(program, *args, measure: bool = False, collective: bool = True, **kwargs
+                   ) -> jax.stages.Compiled:
+    """Compile `program` after settling its tuned lowering through `tune`, compiling the settled lowering
+    directly without discarding it or pulling `tuning_run` into `options.py`'s store digest (row 18968)."""
+    return program.compiled_with(
+        args, kwargs,
+        lower_with=functools.partial(tune, measure=measure, collective=collective),
+        relower_context=reading,
+    )
+
+
+def oracle_enabled(target: targets.GpuTarget | None = None, *, collective: bool = True) -> bool:
+    """Whether rank 0 has off-GPU `nvgpu-lean` finalist refinement active for `target` (or the current
+    target when None), agreed across all ranks when `collective=True` so every process enters or skips
+    `tuned` collectives together."""
+    from dew.nn.kernels import silicon_cal
+
+    resolved = generation.gpu_target() if target is None else target
+    if not collective:
+        return bool(silicon_cal.oracle_enabled_for(resolved))
+    _, votes = _coordination.agreed_values(
+        "nvgpu-lean finalist oracle eligibility",
+        lambda: silicon_cal.oracle_enabled_for(resolved) if jax.process_index() == 0 else False,
+        lambda enabled: bool(enabled),
+    )
+    return bool(votes[0])
+
+
+def tuning_mode(
+    *,
+    tune_kernels: bool,
+    physical: bool,
+    target: targets.GpuTarget | None = None,
+) -> Literal["off", "physical", "oracle"]:
+    """Single shared policy resolving kernel tuning (`'physical'`, `'oracle'`, or `'off'`) once the
+    target is established, shared by `_candidates`, `lower_for`, `compile_ahead`, and
+    `dew lower ... target:ahead` (row 19166)."""
+    if not tune_kernels:
+        return "off"
+    if physical:
+        return "physical"
+    return "oracle" if oracle_enabled(target) else "off"
+
+
+def tuned(lower: Callable[[], jax.stages.Lowered], *, measure: bool = False,
+          collective: bool = True) -> Tuned:
     """An opt-in tuning run's program and what it may launch (`reach`, its last lowering's): what `lower()`
-    lowers with every launch's config settled across the pool. Process 0 takes its stored pick for each
-    launch the lowering records (`seen`), `measure` measuring and storing one for a launch without where it
-    has its device to itself; every process takes exactly process 0's configs (`_settle`), lowering again
-    where that changes a traced config; a launch without a pick takes its heuristic. Measuring a step
-    reaching no launch of Dew's (`_reached`) whose Triton kernels are another library's is refused
-    (`Untunable`). A GPU running Dew's Pallas kernels (`generation.triton_runs`) and a TPU core the trace
-    targets and the process runs on (`_on_its_tpu`) are tuned alike, each timed as its device reads it
-    (`dew.telemetry.benchmark.device_time`); anywhere else the program is lowered as it is."""
-    if not (generation.triton_runs() or _on_its_tpu()):
+    lowers with every launch's config settled across the pool (or locally when `collective=False`). In a
+    multi-process pool, lowering reads only previously settled picks (`settled_only`) before `_settle`
+    broadcasts rank 0's picks and loops to fixed point so divergent local disk caches never break
+    `_agreed_reach` (row 19118)."""
+    oracle_active = oracle_enabled(collective=collective)
+    if not (generation.triton_runs() or _on_its_tpu() or oracle_active):
         return Tuned(lower(), None)
-    measurer = _measurer(measure) if jax.process_index() == 0 else None
-    with reading(), tuning_evidence.measuring(None if measurer is None else measurer.target):
-        tunes = _cache.KERNEL_TUNES.get_global()
-        with seen() as found:
-            lowered = lower()
-        reached = reach(found, lowered)
-        # Every process the same reach before any returns or raises: one settles only beside its peers.
-        _settle(reached, measurer=measurer)
-        if measure and not reached.observed and reached.foreign:
-            raise Untunable(reached.foreign)
-        if _cache.KERNEL_TUNES.get_global() != tunes:
-            # A config changed: the program lowered again, its reach its own.
-            with seen() as found:
+    from dew.nn.kernels.tuning import settled_only
+
+    local_rank = not collective or jax.process_index() == 0
+    measurer = _measurer(measure) if local_rank else None
+    evidence_target = (
+        measurer.target
+        if measurer is not None
+        else (generation.gpu_target() if oracle_active and local_rank else None)
+    )
+    use_settled = collective and _coordination.pool_size() > 1
+    with reading(), tuning_evidence.measuring(evidence_target):
+        while True:
+            tunes = _cache.KERNEL_TUNES.get_global()
+            with (settled_only() if use_settled else contextlib.nullcontext()), seen() as found:
                 lowered = lower()
             reached = reach(found, lowered)
+            # Every process the same reach before any returns or raises: one settles only beside its peers.
+            _settle(reached, measurer=measurer, collective=collective, record_settled=use_settled)
+            if measure and not reached.observed and reached.foreign:
+                raise Untunable(reached.foreign)
+            if _cache.KERNEL_TUNES.get_global() == tunes:
+                break
     return Tuned(lowered, reached)
 
 
@@ -1147,7 +1671,7 @@ def _distinct_key(observed: Observed) -> tuple[str, tokamax.Op, Hashable]:
     return _mesh_kind(observed.placed), _identity(observed.keyed.op), observed.keyed.autotuning_cache_key
 
 
-def _agreed_reach(reached: Reach) -> tuple[str | None, list[list[Observed]]]:
+def _agreed_reach(reached: Reach, *, collective: bool = True) -> tuple[str | None, list[list[Observed]]]:
     """Agree on the launch order and every call a pick must satisfy before any rank settles or leaves.
     Construct the groups inside the agreement so that a failure to name a launch reaches all ranks."""
     calls: dict[tuple[str, tokamax.Op, Hashable], dict[tuple[Placement, str], Observed]] = {}
@@ -1163,7 +1687,7 @@ def _agreed_reach(reached: Reach) -> tuple[str | None, list[list[Observed]]]:
             launches.append([_launch_json(first.keyed), sorted(signatures)])
         return [launches, sorted({kind for kind, _, _ in calls}), list(reached.foreign)]
 
-    _, kinds, _ = _coordination.agreed_same("a tuning run's reach", stated)
+    _, kinds, _ = (_coordination.agreed_same("a tuning run's reach", stated) if collective else stated())
     if len(kinds) > 1:
         raise ValueError(f"a lowering's reached launches were chosen for GPUs of several models: {kinds}")
     return (kinds[0] if kinds else None), [list(group.values()) for group in calls.values()]
@@ -1244,20 +1768,35 @@ def _effective(call: Observed) -> Hashable | None:
         return call.op._measured_pick(call.arguments, pick)
 
 
-def _timings_of(observed: Observed) -> Timings | None:
+def _is_oracle_timing(reading: tokamax.BenchmarkData | Exception) -> bool:
+    """Whether `reading` is an off-GPU `nvgpu-lean` simulator estimate rather than a physical timing."""
+    return isinstance(reading, tokamax.BenchmarkData) and reading.metadata.get("oracle") == "nvgpu-lean"
+
+
+def _filtered_timings(timings: Timings, *, allow_oracle: bool) -> Timings | None:
+    if allow_oracle:
+        return timings
+    physical = {cfg: reading for cfg, reading in timings.items() if not _is_oracle_timing(reading)}
+    return Timings(physical) if physical else None
+
+
+def _timings_of(observed: Observed, *, allow_oracle: bool = True) -> Timings | None:
     """Every timing that ran of `observed`'s launch on its GPU model (`_TIMINGS`: its store's and this
     process's measurements, whatever pick a settlement installed since), else its cached pick's, whichever
     its space at its placement holds, which `_usable` filters by every call; none where tokamax's cache is
-    ignored (`--tokamax_ignore_autotuning_cache`), as a launch's own read takes none."""
+    ignored (`--tokamax_ignore_autotuning_cache`), as a launch's own read takes none. When `allow_oracle` is
+    False (physical silicon measurement on an attached GPU), off-GPU simulator estimates are excluded so
+    they never satisfy a native `measure=True` sweep."""
     if tokamax_config.ignore_autotuning_cache.value:
         return None
     kind, (op, key) = _mesh_kind(observed.placed), _launch_key(observed.keyed)
     observed.op.get_autotuning_cache(kind)  # its store read in
-    if (held := _TIMINGS.get((op, kind), {}).get(key)) is not None:
-        return held
+    if ((held := _TIMINGS.get((op, kind), {}).get(key)) is not None
+            and (kept := _filtered_timings(held, allow_oracle=allow_oracle)) is not None):
+        return kept
     with _placed_in(observed.placed):
         stored = observed.keyed.cached_autotuning_data
-    return stored if isinstance(stored, Timings) else None
+    return _filtered_timings(stored, allow_oracle=allow_oracle) if isinstance(stored, Timings) else None
 
 
 class Measurer(NamedTuple):
@@ -1292,15 +1831,18 @@ def _chosen_for(placed: Placement, target: targets.GpuTarget) -> bool:
     return (placed.assumption is None or not placed.assumption.interpreted) and chosen == target
 
 
-def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
+def _settle(reached: Reach, *, measurer: Measurer | None, collective: bool = True,
+            record_settled: bool = False) -> int:
     """Install rank zero's choices for the agreed launches and count those with a pickless call.
     Every call must accept the chosen config at its own placement. A change on any rank relowers all."""
-    kind, calls = _agreed_reach(reached)
+    from dew.nn.kernels.tuning import _SETTLED_PICKS, settled_only
+
+    kind, calls = _agreed_reach(reached, collective=collective)
     if kind is None:
         return 0
 
     def decided() -> list[JSON] | None:
-        if jax.process_index() != 0:
+        if collective and jax.process_index() != 0:
             return None
         decisions: list[JSON] = [None] * len(calls)
         timed = {}
@@ -1308,7 +1850,8 @@ def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
         for index, group in enumerate(calls):
             observed = group[0]
             op, ba = observed.launch
-            fastest = None if (held := _timings_of(observed)) is None else _usable(held, group)
+            held = _timings_of(observed, allow_oracle=measuring is None)
+            fastest = None if held is None else _usable(held, group)
             # Timed only at the placement of the first-traced call choosing it for the attached GPU, where its
             # candidates compile (`_candidate_compiles`), with each call's legality checked there.
             timing = None if fastest is not None or measuring is None else next(
@@ -1330,6 +1873,19 @@ def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
                 with _placed_in(timing.placed):
                     timed[identity, key] = _described(timing.keyed, timing.admission), fresh
                 fastest = _usable(timings, group)
+            elif fastest is None and timing is None:
+                from dew.nn.kernels import silicon_cal
+
+                with _placed_in(observed.placed):
+                    oracle_target = generation.gpu_target()
+                    oracle_ba = _live_bucket(observed.op, observed.keyed)
+                if silicon_cal.oracle_enabled_for(oracle_target):
+                    oracle_run = _oracle_measured(observed.op, oracle_ba, group)
+                    if fresh := oracle_run.prune_errors():
+                        timings = Timings({**(held.prune_errors() if held is not None else {}), **fresh})
+                        identity, key = _launch_key(ba)
+                        _TIMINGS.setdefault((identity, kind), _Picks())[key] = timings
+                        fastest = _usable(timings, group)
             if fastest is not None:
                 decisions[index] = _timings_json(fastest)
         if timed and measuring is not None:
@@ -1337,22 +1893,33 @@ def _settle(reached: Reach, *, measurer: Measurer | None) -> int:
         return decisions
 
     # All ranks already agreed on the ordered launch identities. Only the chosen timings cross the wire.
-    _, votes = _coordination.agreed_values("settling kernel configs", decided, lambda choices: choices)
-    settled = _records.listed(votes[0], "decisions", what="one decision per launch",
+    if collective:
+        _, votes = _coordination.agreed_values("settling kernel configs", decided, lambda choices: choices)
+        chosen_decisions = votes[0]
+    else:
+        chosen_decisions = decided()
+    settled = _records.listed(chosen_decisions, "decisions", what="one decision per launch",
                               read=lambda choice, _: None if choice is None else _timings(choice))
 
     def launched() -> list[list[Hashable | None]]:
-        return [[_effective(call) for call in group] for group in calls]
+        with settled_only() if record_settled else contextlib.nullcontext():
+            return [[_effective(call) for call in group] for group in calls]
 
     traced = launched()
     for group, fastest in zip(calls, settled, strict=True):
         op, ba = group[0].launch
         picks, key = op.get_autotuning_cache(kind), ba.autotuning_cache_key
+        agreed_picks = _SETTLED_PICKS.setdefault((_identity(op), kind), _Picks())
         if fastest is None:
             picks.pop(key, None)
+            if record_settled:
+                agreed_picks.pop(key, None)
         else:
             picks[key] = fastest
+            if record_settled:
+                agreed_picks[key] = fastest
     installed = launched()
-    if any(_coordination.from_every_process(installed != traced)):
+    if (any(_coordination.from_every_process(installed != traced))
+            if collective else (installed != traced)):
         _cache.KERNEL_TUNES.set_global(_cache.KERNEL_TUNES.get_global() + 1)
     return sum(any(config is None for config in group) for group in installed)

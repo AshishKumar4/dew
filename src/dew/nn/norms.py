@@ -82,7 +82,7 @@ def normalized_in_fp32(normalize, static_argnums: tuple[int, ...] = ()):
 
 def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_cast: bool,
               fp32_statistics: bool, activation=None, weight_first: bool = False,
-              rounding: Callable = rounded_to):
+              rounding: Callable = rounded_to, *, inverse=None):
     """Normalize `x` by its root mean square, then apply `scale`.
 
     The families differ on which side of the cast the weight goes, which
@@ -101,7 +101,9 @@ def _rms_body(x, scale, epsilon: float, dtype, scale_offset: bool, scale_after_c
     weight = None if scale is None else (1.0 + scale) if scale_offset else scale
     if fp32_statistics:
         x = x.astype(at_least_fp32(x.dtype))
-        inverse, normalized = rms_statistics(x, epsilon)[1], None
+        if inverse is None:
+            inverse = rms_statistics(x, epsilon)[1]
+        normalized = None
     else:
         # The reference rounds every step to the input dtype. XLA fuses the
         # chain and carries fp32 between the ops, so each rounding is explicit.
@@ -176,6 +178,7 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     if weight_first and scale_after_cast and scale is not None:
         raise ValueError("a weight folded into the inverse (weight_first) multiplies before any cast; "
                          "scale_after_cast multiplies after one")
+    x, total = x if isinstance(x, Squared) else (x, None)
     output, injection = (branch.output, branch.injection) if isinstance(branch, Injected) else (branch, None)
     chosen = norm_swiglu.rms_kernel(implementation, x, scale, dtype, fp32_statistics, branch=output,
                                     inject=injection, axes=axes, epilogue=activation)
@@ -190,6 +193,15 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                                            fp32_statistics, activation, weight_first)
 
     if chosen == 'pallas':
+        if total is not None and branch is None:
+            # This is the projection's own sum of squares. The derivative is
+            # the whole norm's, including the dependence of that sum on x.
+            body = functools.partial(_rms_body, epsilon=epsilon, dtype=dtype, scale_offset=scale_offset,
+                                     scale_after_cast=scale_after_cast, fp32_statistics=True,
+                                     activation=activation, weight_first=weight_first)
+            return x, norm_swiglu.rms_norm(x, scale, epsilon, dtype, scale_offset, scale_after_cast,
+                                           body, axes=axes, total=total, epilogue=activation,
+                                           weight_first=weight_first)
         return norm_swiglu.stream_rms_norm(x, output, scale, epsilon, dtype, scale_offset, scale_after_cast,
                                            portable, inject=injection, axes=axes, weight_first=weight_first,
                                            epilogue=activation)
@@ -456,6 +468,14 @@ def _cast_through(x: jax.Array, dtype) -> jax.Array:
     return x.astype(dtype).astype(x.dtype)
 
 
+class Squared(NamedTuple):
+    """A projection followed immediately by RMS normalization. Its total
+    is a saved statistic of its rounded rows, never a second derivative path."""
+
+    rows: jax.Array
+    total: jax.Array
+
+
 class RMSNorm(nn.Module):
     """Normalize the last axis by its root mean square, reducing in fp32 by default.
 
@@ -493,6 +513,13 @@ class RMSNorm(nn.Module):
     residual stream sums in fp32 (`CausalTransformer.residual_in_fp32`) with no compute dtype reads it, as
     mamba_ssm's Block and transformers' Mamba blocks cast the residual to the norm weight's dtype before
     the norm (`self.norm(residual.to(dtype=self.norm.weight.dtype))`)."""
+
+    @property
+    def reads_squares(self) -> bool:
+        """A whole row's FP32 total is the statistic this norm consumes."""
+        return (self.fp32_statistics and self.groups == 1 and self.activation is None
+                and self.implementation == 'auto' and type(self).__call__ is RMSNorm.__call__
+                and type(self).seam is RMSNorm.seam)
 
     def __call__(self, x, *, axes=None):
         """The norm of `x`. `axes`, `x`'s logical axes, place the fused kernel on a mesh."""
@@ -550,6 +577,9 @@ class RMSNorm(nn.Module):
         `x + branch` (`x` for a None branch) and its norm, whose fused kernel
         owns the add and the stream's cotangent (`stream_rms_normalized`); a
         grouped norm's `Injected` branch written into each group."""
+        projected = None
+        if isinstance(x, Squared):
+            projected, x = x, x.rows
         # An injected write is formed in the stream's dtype (`Injected`).
         injected = isinstance(branch, Injected)
         stream_dtype = x.dtype if branch is None or injected else jnp.result_type(x, branch)
@@ -570,7 +600,8 @@ class RMSNorm(nn.Module):
                 x, branch = (x if branch is None else x + branch), None
             shape, x, scale = x.shape, grouped(x), grouped(scale)
             axes = None if axes is None else (*axes, None)
-        stream, normed = stream_rms_normalized(x, branch, scale, epsilon, dtype, self.scale_offset,
+        rows = projected if projected is not None and shape is None else x
+        stream, normed = stream_rms_normalized(rows, branch, scale, epsilon, dtype, self.scale_offset,
                                                self.scale_after_cast, self.fp32_statistics,
                                                implementation=self.implementation, axes=axes,
                                                activation=self.activation)

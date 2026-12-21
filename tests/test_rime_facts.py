@@ -443,10 +443,19 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
 
     _assert_gated_gbdt_calibrator()
     shipped = facts.default_calibrator()
-    assert shipped.has_gbdt and shipped.global_count >= 400
-    for sku, family in (("b200", "gemm"), ("b200", "recurrence"), ("h100", "gemm"), ("gh200", "gemm"),
-                        ("gh200", "rows")):
+    assert shipped.has_gbdt
+    for sku, family in (
+        ("a100-40", "gemm"), ("a100-40", "recurrence"),
+        ("a100-80", "gemm"),
+        ("b200", "gemm"), ("b200", "recurrence"), ("b200", "rows"),
+        ("b300", "gemm"),
+        ("gh200", "gemm"), ("gh200", "recurrence"), ("gh200", "rows"),
+        ("h100", "gemm"), ("h100", "recurrence"), ("h100", "rows"),
+        ("rtxpro6000", "recurrence"), ("rtxpro6000", "rows"),
+    ):
         assert shipped.gbdt_active_for(sku=sku, family=family), (sku, family)
+    shipped_ranker = facts.default_schedule_ranker()
+    assert shipped_ranker.param_count > 0
     assert facts.sku_for_device("NVIDIA B200", pinned_only=True) == "b200"
     assert facts.sku_for_device("NVIDIA B300 SXM6 AC", pinned_only=True) == "b300"
     assert facts.sku_for_device("NVIDIA H100 80GB HBM3", pinned_only=True) == "h100"
@@ -476,6 +485,25 @@ def _assert_bounds_and_residual_calibration() -> facts.ResidualCalibrator:
     b300_l2 = facts.sku_roofline_bound("b300", "l2-tile", l2_bytes=64 * 1024 * 1024)
     assert b300_l2["binding"] == "L2 slices"
     assert b300_l2["cycles"] > 0 and b300_l2["seconds"] > 0.0
+    # Row 18984: `EmittedLaunch.shared_bytes_cta` distinguishes unknown (`None`, omitted) vs `0` vs >0.
+    unknown_q = facts.quote_emitted(
+        [facts.EmittedLaunch("k", facts.Work(device_bytes=1e7), 128, 2, 4.0)],
+        generation.gpu_target("NVIDIA B200"),
+    )
+    zero_q = facts.quote_emitted(
+        [facts.EmittedLaunch("k", facts.Work(device_bytes=1e7), 128, 2, 4.0, shared_bytes_cta=0)],
+        generation.gpu_target("NVIDIA B200"),
+    )
+    smem_q = facts.quote_emitted(
+        [facts.EmittedLaunch("k", facts.Work(device_bytes=1e7), 128, 2, 4.0, shared_bytes_cta=65536)],
+        generation.gpu_target("NVIDIA B200"),
+    )
+    assert "shared_bytes_cta" not in unknown_q.launches[0]
+    assert zero_q.launches[0]["shared_bytes_cta"] == 0
+    assert smem_q.launches[0]["shared_bytes_cta"] == 65536
+    smem_feats = facts.extract_quote_features("NVIDIA B200", smem_q.launches, smem_q.seconds)
+    smem_idx = facts.RESIDUAL_FEATURE_NAMES.index("smem_pressure")
+    assert smem_feats is not None and smem_feats[smem_idx] > 0.0
     _assert_selector_layer2_calibration()
     return cal
 
@@ -532,6 +560,9 @@ def _assert_selector_layer2_calibration() -> None:
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     fwd_cal_calls: list[tuple[float, float]] = []
 
+    # Shipped `h100/recurrence` is natively active (zero calibrator mocks).
+    assert facts.calibration_active(h100, "recurrence")
+
     def _run_fwd_selection(prefer_first: bool):
         seen_idx = 0
 
@@ -547,18 +578,6 @@ def _assert_selector_layer2_calibration() -> None:
             return calibrated
 
         with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
-            if not facts.calibration_active(h100, "recurrence"):
-                n_feat = len(facts.RESIDUAL_FEATURE_NAMES)
-                rime_idx = facts.RESIDUAL_FEATURE_NAMES.index("rime_priced")
-                rows_h100 = [
-                    ("h100", "recurrence", 1.0e-4, 1.0e-4 * (1.35 if idx < 12 else 0.75),
-                     tuple(1.0 if dim == rime_idx else float(idx if dim == 0 else dim)
-                           for dim in range(n_feat)))
-                    for idx in range(24)
-                ]
-                fitted_h100 = facts.ResidualCalibrator.fit(rows_h100)
-                mp.setattr(facts, "default_calibrator", lambda: fitted_h100)
-            assert facts.calibration_active(h100, "recurrence")
             mp.setattr(facts, "calibrated_seconds", _spy_fwd_cal)
             mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
             base._DERIVED.clear()
@@ -596,7 +615,43 @@ def _assert_selector_layer2_calibration() -> None:
         inactive_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, uncal_sm90)
     assert inactive_fwd_tiles is not None and inactive_quotes == 0 and inactive_cals == 0, (
         inactive_fwd_tiles, inactive_quotes, inactive_cals)
+    _assert_selector_fwd_flip(fwd_bound, h100)
     _assert_merged_layer2_calibration(b200)
+
+
+def _assert_selector_fwd_flip(fwd_bound, h100: targets.GpuTarget) -> None:
+    """Confirm `SELECTIVE.derived` flips `Tiles.blocked` when `facts.calibrated_seconds` prefers the peer."""
+    from dew.nn.kernels.templates import base
+    from dew.nn.kernels.templates.recurrence import selective
+
+    fwd_seen: list[int] = []
+
+    def _record_fwd_progs(target, family, launches, physics_seconds, **kwargs):
+        if family == "recurrence":
+            fwd_seen.append(launches[0]["programs"])
+        return physics_seconds
+
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        mp.setattr(facts, "calibrated_seconds", _record_fwd_progs)
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+        base._DERIVED.clear()
+        raw_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
+    assert raw_fwd_tiles is not None and len(fwd_seen) == 2, (raw_fwd_tiles, fwd_seen)
+    walk_progs, split_progs = fwd_seen
+    assert walk_progs != split_progs, fwd_seen
+    target_progs = walk_progs if raw_fwd_tiles.blocked else split_progs
+    with pytest.MonkeyPatch.context() as mp, generation.assumed(h100):
+        mp.setattr(
+            facts, "calibrated_seconds",
+            lambda _t, fam, ls, s, **_kw: (
+                s * (1e-6 if ls[0]["programs"] == target_progs else 1e4)
+                if fam == "recurrence" else s),
+        )
+        mp.setattr(base, "_kept_derivation", lambda derive, op, ba, target, *_: derive(op, ba, target))
+        base._DERIVED.clear()
+        flipped_fwd_tiles = selective.SELECTIVE.derived(fwd_bound, h100)
+    assert flipped_fwd_tiles is not None and flipped_fwd_tiles.blocked != raw_fwd_tiles.blocked, (
+        raw_fwd_tiles, flipped_fwd_tiles)
 
 
 def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
@@ -627,7 +682,8 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(facts, "quote_emitted", _forbid_quote)
         merged._PLANNED.clear()
-        _, b300_work, b300_grid = merged._planned_block(m_launch, b300, merge=None)
+        b300_cand = merged._planned_candidate(m_launch, b300, merge=None)
+        b300_work, b300_grid = b300_cand.work, b300_cand.programs
         b300_price = merged.priced_launch(m_launch, b300)
     assert quote_calls == 0, quote_calls
     assert b300_price == facts.launch_seconds(b300_work, b300_grid, b300)
@@ -655,7 +711,8 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
         with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(facts, "calibrated_seconds", _record_merge)
             merged._PLANNED.clear()
-            _, m_work, m_grid = merged._planned_block(m_launch, gh200, merge=merge_mode)
+            m_cand = merged._planned_candidate(m_launch, gh200, merge=merge_mode)
+            m_work, m_grid = m_cand.work, m_cand.programs
             cal_merge = merged.priced_launch(m_launch, gh200)
         assert merge_seen and all(reg > 0.0 and w > 0.0 for _, reg, w, _ in merge_seen), (
             merge_mode, merge_seen)
@@ -668,7 +725,8 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
         with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(facts, "calibrated_seconds", lambda _t, _f, _l, s, **_kw: s)
             merged._PLANNED.clear()
-            raw_block, _, raw_programs = merged._planned_block(m_launch, gh200, merge=merge_mode)
+            raw_cand = merged._planned_candidate(m_launch, gh200, merge=merge_mode)
+            raw_block, raw_programs = raw_cand.block, raw_cand.programs
         with pytest.MonkeyPatch.context() as mp, scope():
             mp.setattr(
                 facts, "calibrated_seconds",
@@ -676,7 +734,7 @@ def _assert_merged_layer2_calibration(b200: targets.GpuTarget) -> None:
                     4.0 if ls[0]["programs"] == _rp else 0.25),
             )
             merged._PLANNED.clear()
-            flipped_block, _, _ = merged._planned_block(m_launch, gh200, merge=merge_mode)
+            flipped_block = merged._planned_candidate(m_launch, gh200, merge=merge_mode).block
         assert raw_block in legal_blocks and flipped_block in legal_blocks and flipped_block != raw_block, (
             merge_mode, flipped_block, raw_block, legal_blocks)
     _assert_attention_layer2_calibration(b200, b300, gh200)
@@ -815,6 +873,7 @@ def _assert_attention_serial_and_residency(q, spans, gh200, independent_fwd_quot
         a_tile = attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync")
         ind_a100 = independent_fwd_quote(a_op, a_ba, a_tile, a100)
         sched_res = a_op.resident(a_ba, a_tile, a100)
+        assert not facts.calibration_active(a100, "attention")
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(facts, "calibration_active", lambda _t, fam, **_kw: fam == "attention")
             mp.setattr(facts, "calibrated_seconds", feature_scaled)
@@ -1096,7 +1155,7 @@ def _assert_target_handle_legacy_pickle_and_provenance(h100: targets.GpuTarget) 
 
 
 def _assert_stream_and_custom_store_provenance(b300_built: targets.GpuTarget) -> None:
-    import _rime
+    import rime as _rime
 
     # Replacing driver-derived memory_bandwidth drops mem.dramBytesPerSec but retains the
     # independent source-only mem.dramStreamBytesPerSec measurement attribution.
@@ -1197,9 +1256,9 @@ def _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods: list[st
 
     real_read = _code._read
 
-    def _digests_for(raw_bundle: bytes) -> tuple[str, str, str, str]:
+    def _digests_for(resource: str, raw_bundle: bytes) -> tuple[str, str, str, str]:
         def _fake_read(relative: str) -> bytes:
-            return raw_bundle if relative == _code._CALIBRATOR_RESOURCE else real_read(relative)
+            return raw_bundle if relative == resource else real_read(relative)
 
         with monkeypatch.context() as mp:
             mp.setattr(_code, "_read", _fake_read)
@@ -1212,10 +1271,11 @@ def _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods: list[st
             )
 
     try:
-        t_a, s_a, w_a, p_a = _digests_for(payload_a)
-        t_b, s_b, w_b, p_b = _digests_for(payload_b)
-        assert t_a != t_b and s_a != s_b and w_a != w_b
-        assert p_a == p_b
+        for resource in (_code._CALIBRATOR_RESOURCE, _code._SCHEDULE_RANKER_RESOURCE):
+            t_a, s_a, w_a, p_a = _digests_for(resource, payload_a)
+            t_b, s_b, w_b, p_b = _digests_for(resource, payload_b)
+            assert t_a != t_b and s_a != s_b and w_a != w_b, resource
+            assert p_a == p_b, resource
     finally:
         _clear_caches()
 
@@ -1223,7 +1283,8 @@ def _assert_packaged_calibrator_in_code_digest(monkeypatch, stored_mods: list[st
 def test_rime_source_digest_in_code_digest_and_target_handle_single_owner(monkeypatch) -> None:
     """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest and packaged
     calibrator bundle digest, and `GpuTarget` delegates to one Rust owner."""
-    import _rime
+    import rime as _rime
+
     from dew import _code
     from dew.algebra.stored import DERIVING
 
@@ -1318,7 +1379,7 @@ def _assert_target_clocked_codec_and_tmem_key(
 ) -> None:
     """Named Rust Measured/Clocked round-trip, 1-field B200 `tmem_load` semantic key and provenance
     invalidation, and sparse/legacy dict replay."""
-    import _rime
+    import rime as _rime
 
     handle = h100._rime_handle
     assert set(targets.Measured.__dataclass_fields__) == set(handle.measured[h100.device_kind])

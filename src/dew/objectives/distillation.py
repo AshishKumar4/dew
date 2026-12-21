@@ -37,7 +37,7 @@ import copy
 import functools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Self
+from typing import TYPE_CHECKING, ClassVar, Generic, Literal, Protocol, Self, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -65,7 +65,7 @@ from dew.objectives.base import (
     Step,
     head_tile_of,
 )
-from dew.objectives.routing import RoutedStatistics
+from dew.objectives.routing import ExpertBalance, RoutedStatistics, reduce_routed
 
 Loss = TypeVar("Loss", bound=Ratio | RoutedStatistics, default=Ratio | RoutedStatistics)
 """What a distilled student's loss computes (`Objective.predict`'s statistics): its token statistics, or those
@@ -163,8 +163,19 @@ def prediction_of(statistics: Ratio | RoutedStatistics) -> Ratio:
     return statistics.prediction if isinstance(statistics, RoutedStatistics) else statistics
 
 
-class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
+@runtime_checkable
+class _Balanced(Protocol):
+    """Student objective carrying an `ExpertBalance` for routed statistics reduction."""
+
+    @property
+    def balance(self) -> ExpertBalance | None: ...
+
+
+class DistillationObjective(Objective[Ratio | RoutedStatistics, Effects], Generic[Loss, Effects]):
     """Mixes the student's own loss with a frozen teacher's soft targets."""
+
+    resumable: ClassVar[tuple[str, ...]] = ("student_validation",)
+    """Whether validation scores the student alone, which no training step reads."""
 
     untraced: ClassVar[Mapping[str, str]] = {
         "_projection_shapes": "a function of its feature pairs and the modules its programs run, which the "
@@ -196,6 +207,9 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         feature_loss: FeatureLoss = "cosine",
         divergence: Literal["full", "selected"] = "full",
         tokenizers: tuple[str, str] | None = None,
+        ce_gate: categorical.TokenGate = "none",
+        additive: bool = False,
+        student_validation: bool = False,
     ):
         """Build a distillation of `teacher` into `student` over one batch.
 
@@ -233,6 +247,20 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         """
         if divergence not in ("full", "selected"):
             raise ValueError(f"divergence is full or selected, not {divergence!r}")
+        if ce_gate not in ("none", "entropy_top20", "entropy_full", "probability"):
+            raise ValueError(f"ce_gate is none, entropy_top20, entropy_full or probability, not {ce_gate!r}")
+        if ce_gate != "none":
+            from dew.objectives.lm.objective import LMObjective
+
+            candidate: object = student
+            if isinstance(candidate, LMObjective) and (
+                candidate.pass_weights is not None or candidate.exit_entropy is not None
+            ):
+                raise ValueError(
+                    "ce_gate cannot be combined with student pass_weights or exit_entropy"
+                )
+        if divergence == "selected" and ce_gate in ("entropy_top20", "entropy_full"):
+            raise ValueError(f"ce_gate={ce_gate!r} requires full vocabulary logits (divergence='full')")
         if divergence == "selected" and (callable(temperature) or temperature != 1):
             raise ValueError("selected distillation scores the sampled tokens at temperature 1")
         if tokenizers is not None:
@@ -245,11 +273,13 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             raise ValueError(f"the selected term reads one id's likelihood on both sides, so the teacher and "
                              f"the student share a vocabulary; the student scores {logits_width(learner)} "
                              f"ids and the teacher {logits_width(source)}")
-        for name, value, ok in (("alpha", alpha, lambda v: 0 <= v <= 1),
+        alpha_ok = (lambda v: v >= 0) if additive else (lambda v: 0 <= v <= 1)
+        for name, value, ok in (("alpha", alpha, alpha_ok),
                                 ("temperature", temperature, lambda v: v > 0),
                                 ("beta", beta, lambda v: v >= 0)):
             if not callable(value) and not ok(value):
-                raise ValueError(f"{name}={value} is outside its range: alpha in [0, 1], "
+                alpha_range = "at least 0" if additive else "in [0, 1]"
+                raise ValueError(f"{name}={value} is outside its range: alpha {alpha_range}, "
                                  "temperature above 0, beta at least 0")
         self.teacher = teacher
         if (tile := head_tile_of(student)) is not None:
@@ -257,6 +287,9 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             # student stated tiled reads both heads a slice at a time from its first step (`_reads_heads`).
             teacher.restore_head(tile, fused=False)
         self.alpha, self.temperature, self.beta = alpha, temperature, beta
+        self.ce_gate: categorical.TokenGate = ce_gate
+        self.additive = additive
+        self.student_validation = student_validation
         self.features = tuple((teacher_layer, student_layer) for teacher_layer, student_layer in features)
         if not self.features and beta:
             raise ValueError(
@@ -586,9 +619,10 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         scheduled = _schedule(self.temperature)(step.step)
 
         def terms(hidden: jax.Array, targets: jax.Array, weights: jax.Array, predict: bool):
-            temperature = jnp.asarray(scheduled, at_least_fp32(jnp.result_type(hidden, final)))
+            temperature = (1.0 if not callable(self.temperature) and self.temperature == 1
+                           else jnp.asarray(scheduled, at_least_fp32(jnp.result_type(hidden, final))))
             return head_distillation(hidden, tables[0], targets, weights, final, tables[1], kept, temperature,
-                                     tile=tile, predict=predict)
+                                     tile=tile, predict=predict, gate=self.ce_gate)
 
         statistics, aux, student = self.student.predict(
             student_variables, batch, student_step, train=step.training, layers=student_layers, logits=False,
@@ -606,7 +640,51 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
             return optax.cosine_distance(student, teacher, epsilon=1e-6)
         return jnp.mean(jnp.square(student - teacher), axis=-1)
 
-    def loss(self, variables: Variables, batch: Batch, step: Step) -> tuple[Loss, Aux[Effects]]:
+    def _gated_student_terms(
+        self, student: Prediction, statistics: Ratio, aux: Aux[Effects], batch: Batch,
+        weights: jax.Array, counted: jax.Array, dtype: jnp.dtype,
+    ) -> tuple[jax.Array, jax.Array, tuple[Ratio, ...], dict[str, jax.Array | Pooled]]:
+        """Apply detached `ce_gate` to student CE while keeping non-CE terms (`z_loss`, MTP) on their
+        original ungated mass."""
+        if self.ce_gate == "none":
+            return statistics.total, statistics.mass, (), {}
+        if student.distilled is not None and student.distilled.gate is not None:
+            gate = student.distilled.gate.astype(dtype)
+        elif self.ce_gate == "probability":
+            gate = categorical.token_gate(student.losses[..., None], student.losses, self.ce_gate)
+        else:
+            assert student.logits is not None
+            gate = categorical.token_gate(student.logits, student.losses, self.ce_gate)
+        gated_weights = weights * gate
+        student_lm = self._student_lm()
+        student_mass = statistics.mass
+        retained_non_ce: tuple[Ratio, ...] = ()
+        if student_lm is not None and student_lm.token_weights is not None:
+            orig_held, _, _, normalized_tw = student_lm._targets_weighed(weights, batch, dtype)
+            orig_ce_total = self.row_mean(orig_held(student.losses), batch, weights=weights).total
+            gated_held, _, gated_mass_of, _ = student_lm._targets_weighed(gated_weights, batch, dtype)
+            gated_ce = self.row_mean(gated_held(student.losses), batch, weights=gated_weights).total
+            non_ce_total = statistics.total - orig_ce_total
+            if normalized_tw:
+                _, student_mass = gated_mass_of(lambda weigh: weigh(student.losses))
+                student_total = gated_ce
+                retained_non_ce = (Ratio(non_ce_total, statistics.mass),)
+            else:
+                student_total = gated_ce + non_ce_total
+        else:
+            raw_ce = aux.pooled.get("ce")
+            orig_ce_total = (raw_ce.total if isinstance(raw_ce, Ratio)
+                             else self.row_mean(student.losses, batch, weights=weights).total)
+            gated_ce = self.row_mean(student.losses, batch, weights=gated_weights).total
+            student_total = gated_ce + (statistics.total - orig_ce_total)
+        gate_metrics: dict[str, jax.Array | Pooled] = {
+            "distill/gate_mean": Ratio(self.row_mean(gate, batch, weights=weights).total, counted),
+            "distill/gated_ce": Ratio(gated_ce, student_mass),
+        }
+        return student_total, student_mass, retained_non_ce, gate_metrics
+
+    def loss(self, variables: Variables, batch: Batch, step: Step
+             ) -> tuple[Ratio | RoutedStatistics, Aux[Effects]]:
         """The student's own loss mixed with the teacher's soft targets over the student's token mass, the
         student's router terms (a mixture's balance and z-loss, `RoutedStatistics`) kept beside it as its own
         loss keeps them, each over its own count (`reduce_loss`; row 9071: refused)."""
@@ -653,10 +731,13 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
                                  weights=scored).total
             estimate = self.row_mean(jax.lax.stop_gradient(ratio), batch, weights=scored).total
         anchored = alpha * temperature ** 2 * soft
+        student_total, student_mass, retained_non_ce, gate_metrics = self._gated_student_terms(
+            student, statistics, aux, batch, weights, counted, dtype)
         # The student's own metrics with their statistics, and each term the ratio its mean is over the
         # student's targets, which a split step pools.
         reported: dict[str, jax.Array | Pooled] = {
-            **aux.metrics, **aux.pooled, "distill/alpha": alpha, "distill/temperature": temperature,
+            **aux.metrics, **aux.pooled, **gate_metrics, "distill/alpha": alpha,
+            "distill/temperature": temperature,
             "distill/kl": Ratio(estimate, counted),
             "distill/soft_loss": Ratio(temperature ** 2 * soft, counted),
             "distill/teacher_loss": Ratio(self.row_mean(teacher_losses, batch, weights=scored).total,
@@ -675,20 +756,32 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
                        / len(self.features))
             anchored = anchored + beta * feature
             reported.update({"distill/beta": beta, "distill/feature": Ratio(feature, counted)})
+        student_scale = 1 if self.additive else (1 - alpha)
+        scaled_non_ce = tuple(replace(term, total=student_scale * term.total) for term in retained_non_ce)
         if isinstance(routed, RoutedStatistics):
             # The teacher's terms a term of their own over the student's targets' count, beside its loss of
             # its own mass, whatever that is (its targets' probability weights: `ProbabilityWeights`).
-            own = replace(statistics, total=(1 - alpha) * statistics.total)
-            mixed = replace(routed, prediction=own, auxiliary=(*routed.auxiliary, Ratio(anchored, counted)))
+            own = replace(statistics, total=student_scale * student_total, mass=student_mass)
+            mixed = replace(routed, prediction=own,
+                            auxiliary=(*routed.auxiliary, *scaled_non_ce, Ratio(anchored, counted)))
+        elif scaled_non_ce:
+            own = replace(routed, total=student_scale * student_total, mass=student_mass)
+            mixed = RoutedStatistics(own, auxiliary=(*scaled_non_ce, Ratio(anchored, counted)))
         else:
             # One mass, the student's targets' count, for its own loss and the teacher's terms.
-            mixed = replace(routed, total=(1 - alpha) * statistics.total + anchored)
+            mixed = replace(routed, total=student_scale * student_total + anchored, mass=student_mass)
         return mixed, replace(aux, metrics=reported)
 
-    def reduce_loss(self, stats: Loss) -> tuple[jax.Array, jax.Array]:
+    def reduce_loss(self, stats: Ratio | RoutedStatistics) -> tuple[jax.Array, jax.Array]:
         """The objective value of the mixed statistics: the student's own reduction, which adds its router
         terms to the mixed token loss where it has any (`RoutedStatistics`)."""
-        return self.student.reduce_loss(stats)
+        if isinstance(stats, RoutedStatistics):
+            if not stats.routed:
+                return reduce_routed(None, stats)
+            if isinstance(self.student, _Balanced):
+                return reduce_routed(self.student.balance, stats)
+            return reduce_routed(None, stats)
+        return super().reduce_loss(stats)
 
     def apply_effects(self, variables: Variables, effects: Effects) -> Variables:
         return self.student.apply_effects(self.student_variables(variables), effects)
@@ -697,6 +790,79 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         """The student's projection of its own parameters; the feature projections as they are."""
         own = self.student_variables({"params": params})["params"]
         return {**params, **self.student.projected(own, updated=updated)}
+
+    def _student_lm(self):
+        from dew.objectives.lm.objective import LMObjective
+
+        student_obj: object = self.student
+        return student_obj if isinstance(student_obj, LMObjective) else None
+
+    def _validation_pass_losses(self, params, batch: Batch, step: Step):
+        from dew.batch import LOOP_PASSES
+        from dew.objectives.passes import PassReports, map_val_passes
+
+        student_lm = self._student_lm()
+        assert student_lm is not None
+
+        def score_depth(depth: jax.Array):
+            loss_result = self.loss(params, {**batch, LOOP_PASSES: depth}, replace(step, training=False))
+            return loss_result[0] if isinstance(loss_result, tuple) else loss_result
+
+        main, by_depth, depths = map_val_passes(
+            student_lm.val_passes, student_lm.val_primary_pass, score_depth)
+        return main, PassReports(tuple((by_depth[d], None) for d in depths), depths=depths)
+
+    def validation_loss(self, variables: Variables, batch: Batch, step: Step):
+        if self.student_validation:
+            return self.student.validation_loss(self.student_variables(variables), batch,
+                                                self._student_step(step))
+        from dew.objectives.passes import with_primary_pass
+
+        student_lm = self._student_lm()
+        dated = (batch if student_lm is None
+                 else with_primary_pass(batch, student_lm.val_passes, student_lm.val_primary_pass))
+        return super().validation_loss(variables, dated, step)
+
+    def _validation_report(self, variables: Variables, batch: Batch, step: Step, *, loss: bool,
+                           evaluate: bool) -> tuple[Ratio | RoutedStatistics | None, Artifacts | None]:
+        if self.student_validation:
+            return self.student._validation_report(self.student_variables(variables), batch,
+                                                   self._student_step(step), loss=loss, evaluate=evaluate)
+        student_lm = self._student_lm()
+        if loss and student_lm is not None and student_lm.val_passes:
+            from dew.objectives.passes import PassReports
+
+            main, loss_passes = self.program('val_pass_losses', self._validation_pass_losses)(
+                self.evaluation_variables(variables, step), batch, step)
+            if not evaluate:
+                return main, loss_passes
+            evaluated = self.evaluate(variables, batch, step)
+            if evaluated is None:
+                return main, loss_passes
+            if isinstance(evaluated, tuple):
+                merged_items = tuple(
+                    PassReports(tuple((l_stat, e_art) for (l_stat, _), (_, e_art)
+                                      in zip(loss_passes.passes, artifact.passes, strict=True)),
+                                depths=loss_passes.depths)
+                    if isinstance(artifact, PassReports) else artifact
+                    for artifact in evaluated
+                )
+                if any(isinstance(artifact, PassReports) for artifact in evaluated):
+                    return main, merged_items
+                return main, (*evaluated, loss_passes)
+            if isinstance(evaluated, PassReports):
+                merged = PassReports(
+                    tuple((l_stat, e_art) for (l_stat, _), (_, e_art)
+                          in zip(loss_passes.passes, evaluated.passes, strict=True)),
+                    depths=loss_passes.depths)
+                return main, merged
+            return main, (evaluated, loss_passes)
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+    def _reports_by_program(self, *, loss: bool, evaluate: bool) -> bool:
+        if self.student_validation:
+            return self.student._reports_by_program(loss=loss, evaluate=evaluate)
+        return super()._reports_by_program(loss=loss, evaluate=evaluate)
 
     def evaluate(self, params: Variables, batch: Batch, step: Step) -> Artifacts | None:
         return self.student.evaluate(self.student_variables(params), batch, self._student_step(step))

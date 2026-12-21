@@ -806,15 +806,22 @@ def loop_passes(batch: Batch, counts: Sequence[int]) -> Batch:
 
 def _ahead_identity(ahead: AheadOfTime | None, has_sampled: bool,
                     has_prepare: bool = False) -> dict[str, JSON] | None:
-    """JSON-comparable identity of a local `AheadOfTime` artifact: its step/sampled/prepare program
-    fingerprints and planned split (rows 18790, 18939)."""
+    """JSON-comparable identity of a local `AheadOfTime` artifact: its canonical `AheadArtifactKey`
+    (binding target, ordered mesh, build compatibility, program, companion/startup bundle, topology,
+    and XLA flags), step/sampled/prepare program fingerprints, and planned split (rows 18790, 18939)."""
     if ahead is None:
         return None
     sampled = None if not has_sampled or ahead.sampled is None else ahead.sampled.program
     prepare = None if not has_prepare or ahead.prepare is None else ahead.prepare.program
     raw_split = None if ahead.plan is None else record(ahead.plan, "plan").get("split", 1)
     split: JSON = raw_split if isinstance(raw_split, int) and not isinstance(raw_split, bool) else None
-    return {"program": ahead.program, "sampled": sampled, "prepare": prepare, "split": split}
+    return {
+        "artifact": ahead.artifact_key(has_sampled=has_sampled, has_prepare=has_prepare),
+        "program": ahead.program,
+        "sampled": sampled,
+        "prepare": prepare,
+        "split": split,
+    }
 
 
 def _gather_sizer(objective, placed_vars: Variables, devices: int) -> Callable[[Mapping], int | None]:
@@ -1253,7 +1260,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         try:
             with stepping.traced_on(mesh, links):
                 record_path, key, recorded, source, policy = self._search_start(
-                    state, batch, candidates, mesh, settings)
+                    state, batch, candidates, mesh, settings, examples=stepping.shape.examples)
                 recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
                 self.climb_to(recorded)
                 self.loop_gathered = self.stated_gathering(stepping, state.variables)
@@ -1600,7 +1607,7 @@ class StepCompiler[L, E](Ladder[L, E]):
         self._plans[(layout, passes)] = Plan(rung, split, self._plan_policy(policy))
 
     def _search_start(self, state: TrainState, batch: Batch, candidates: Sequence[int], mesh: Mesh,
-                      settings: StepSettings
+                      settings: StepSettings, *, examples: int | None = None
                       ) -> tuple[Path | None, dict[str, JSON], JSON, Path | str | None, tuple]:
         """Where the step's search starts: the plan compiled ahead, else this process's own search of the
         step, else the rung record its key keeps (`recorded_rung`, read only where neither is held), each a
@@ -1617,7 +1624,8 @@ class StepCompiler[L, E](Ladder[L, E]):
                                                    mesh, settings.step, self.remat, settings=settings,
                                                    policy=policy, device=self.phase_passes.device,
                                                    gather_rate=self.gather_rate,
-                                                   consult=ahead is None and not own)
+                                                   consult=ahead is None and not own,
+                                                   examples=examples)
         source: Path | str | None = record_path
         if ahead is not None:
             recorded, source = ahead, "the ahead step"
@@ -1649,7 +1657,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             return candidate_for(grouped, state, batch, schedule, placement, replicated, split, narrow)
 
         record_path, key, recorded, source, policy = self._search_start(
-            state, batch, candidates, mesh, settings)
+            state, batch, candidates, mesh, settings, examples=stepping.shape.examples)
         before = self.current()
         # Where the run stands before this record moves it: the ladder a frontier reads below its plan.
         # Whether the run itself stated a remat policy is the configured run's (`remat_stated`), not one a
@@ -1751,7 +1759,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             digest=step_digest(
                 self.objective.program_key(), pretrace_args, candidates, mesh, settings.step, self.remat,
                 settings=settings, policy=policy, device=self.phase_passes.device,
-                gather_rate=self.gather_rate, device_independent=True),
+                gather_rate=self.gather_rate, device_independent=True,
+                examples=stepping.shape.examples),
             gathered=gathered,
             examples=stepping.shape.examples,
             inspection=settings.inspection is not None,
@@ -1863,7 +1872,8 @@ class StepCompiler[L, E](Ladder[L, E]):
                 live_digest = step_digest(
                     self.objective.program_key(), pretrace_args, candidates, mesh, settings.step, self.remat,
                     settings=settings, policy=search_policy(), device=self.phase_passes.device,
-                    gather_rate=self.gather_rate, target_key=target_key, device_independent=True)
+                    gather_rate=self.gather_rate, target_key=target_key, device_independent=True,
+                    examples=stepping.shape.examples)
                 live_key = pretrace_key_for(
                     live_digest, target=ahead_target, devices=devices, mesh_shape=mesh.shape,
                     links=resolved_links, gathered=gathered, inspection=has_sampled,

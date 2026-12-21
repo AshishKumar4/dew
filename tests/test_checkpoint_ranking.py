@@ -304,6 +304,95 @@ def test_a_runs_implicit_best_is_kept_as_its_model_alone_once_past_its_latest(tm
             validation=two_suites())
     kept = sorted((record.step, record.kind) for record in Checkpoints(str(tmp_path / "run")).kept())
     assert kept == [(3, "weights"), (5, "state")], kept
+    _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path)
+
+
+def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
+    """Row 18907: `Keep(latest=1, ranked=False)` opts out of implicit ranked retention, `eval_every` beside
+    `checkpoint_every` prevents periodic recovery saves from forcing extra evals, and
+    `eval_every='checkpoint'` shares `run.checkpoint_due` cleanly (including `TrainerConfig`)."""
+    from dew.checkpoints import Keep
+    from dew.config import RunConfig, TrainerConfig
+
+    unranked_dir = str(tmp_path / "unranked")
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+            checkpoints=Checkpoints(unranked_dir, keep=Keep(latest=1, ranked=False))).fit(
+        dataset(train=Training), steps=5, checkpoint_every=1, eval_every=1, log_every=1,
+        validation=two_suites())
+    unranked_kept = sorted((rec.step, rec.kind) for rec in Checkpoints(unranked_dir).kept())
+    assert unranked_kept == [(5, "state")], unranked_kept
+
+    # Separate `eval_every=4` beside `checkpoint_every=2` with `Best`: recovery save at step 2 skips eval.
+    sep_tracker = RecordingTracker()
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=sep_tracker,
+            checkpoints=Checkpoints(str(tmp_path / "sep"), keep=Keep(latest=2))).fit(
+        dataset(train=Training), steps=5, checkpoint_every=2, eval_every=4, log_every=1,
+        validation=two_suites(), best=Best("near/loss", mode="min"))
+    sep_steps = sorted({at for at, scalars in sep_tracker.scalars if "near/loss" in scalars})
+    assert sep_steps == [4, 5], sep_steps
+
+    # `eval_every="checkpoint"` couples validation directly to `run.checkpoint_due`.
+    tied_tracker = RecordingTracker()
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=tied_tracker,
+            checkpoints=Checkpoints(str(tmp_path / "tied"), keep=Keep(latest=2))).fit(
+        dataset(train=Training), steps=5, checkpoint_every=2, eval_every="checkpoint", log_every=1,
+        validation=two_suites(), best=Best("near/loss", mode="min"))
+    tied_steps = sorted({at for at, scalars in tied_tracker.scalars if "near/loss" in scalars})
+    assert tied_steps == [2, 4, 5], tied_steps
+
+    cfg = RunConfig(trainer=TrainerConfig(eval_every="checkpoint", checkpoint_every=2))
+    assert cfg.trainer.eval_every == "checkpoint"
+    with pytest.raises(ValueError):
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0)).fit(
+            dataset(train=Training), steps=3, checkpoint_every=None, eval_every="checkpoint",
+            log_every=1, validation=two_suites())
+    # Timed `eval_every="checkpoint"` without `Checkpoints` consumes each timed tick once (advancing the
+    # virtual checkpoint clock instead of re-evaluating every log step), and `Keep(ranked=False)` keeps
+    # explicit `Best` winners while still rejecting `restore_best=True` with no explicit ranking.
+    import datetime
+    import time
+
+    from dew.training import Observe
+
+    clock_val = [100.0]
+
+    def fake_clock() -> float:
+        return clock_val[0]
+
+    def tick_step(_st) -> int:
+        clock_val[0] += 0.6
+        return int(_st.step)
+
+    timed_tracker = RecordingTracker()
+    timed_ckpt = Checkpoints(str(tmp_path / "timed_eval"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(time, "perf_counter", fake_clock)
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=timed_tracker,
+                checkpoints=timed_ckpt).fit(
+            dataset(train=Training), steps=5, checkpoint_every=datetime.timedelta(seconds=1.0),
+            eval_every="checkpoint", log_every=1, validation=two_suites(),
+            observe=Observe(1, tick_step))
+    timed_evals = sorted({at for at, scalars in timed_tracker.scalars if "near/loss" in scalars})
+    assert 1 <= len(timed_evals) < 5, timed_evals
+    with pytest.raises(ValueError):
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0)).fit(
+            dataset(train=Training), steps=3, checkpoint_every=datetime.timedelta(seconds=1.0),
+            eval_every="checkpoint", log_every=1, validation=two_suites())
+
+    explicit_dir = tmp_path / "explicit_unranked"
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+            checkpoints=Checkpoints(str(explicit_dir), keep=Keep(latest=1, ranked=False))).fit(
+        dataset(train=Training), steps=3, checkpoint_every=1, eval_every=1, log_every=1,
+        validation=two_suites(), best=Best("near/loss", mode="min"), restore_best=True)
+    explicit_kept = Checkpoints(str(explicit_dir)).kept()
+    assert any(entry.ranked_by == "near/loss" for entry in explicit_kept), explicit_kept
+
+    with pytest.raises(ValueError):
+        Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+                checkpoints=Checkpoints(str(tmp_path / "bad_unranked"),
+                                        keep=Keep(latest=1, ranked=False))).fit(
+            dataset(train=Training), steps=3, checkpoint_every=1, eval_every=1, log_every=1,
+            validation=two_suites(), restore_best=True)
 
 
 def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp_path):

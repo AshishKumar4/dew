@@ -1451,6 +1451,31 @@ def test_a_rung_key_states_its_modules_configuration_not_their_display():
     with assumed(h100_114):
         key_114 = key(Displayed(4))
     assert key_full is not None and key_114 is not None and key_full["program"] != key_114["program"]
+    key_ex_none = rung_key([Displayed(4)], (state, BATCH), [1, 2], trainer.device_mesh,
+                           settings=trainer._settings(), examples=None)
+    key_ex_100 = rung_key([Displayed(4)], (state, BATCH), [1, 2], trainer.device_mesh,
+                          settings=trainer._settings(), examples=100)
+    key_ex_200 = rung_key([Displayed(4)], (state, BATCH), [1, 2], trainer.device_mesh,
+                          settings=trainer._settings(), examples=200)
+    assert (key_ex_none is not None and key_ex_100 is not None and key_ex_200 is not None
+            and len({key_ex_none["program"], key_ex_100["program"], key_ex_200["program"]}) == 3)
+
+    # `rime-canon` ConfigKey refuses non-portable unordered cyclic ties and rung record keys preserve
+    # XLA flag token boundaries (`--a` + `--b` != `--a --b`).
+    from dew import _rime, _stated
+
+    assert _stated.config_key("dew.test.cfg", {"a": 1, "b": 2}, "cfg") == _stated.config_key(
+        "dew.test.cfg", {"b": 2, "a": 1}, "cfg"
+    )
+    val_a: list[object] = []
+    val_a.append(["a", val_a])
+    val_b: list[object] = []
+    val_b.append(["b", val_b])
+    with pytest.raises(ValueError):
+        _stated.config_key("dew.test.cfg", {float("nan"): val_a, float("nan"): val_b}, "cfg")
+    assert _rime.derive_rung_record_key(
+        str(key_full["program"]), ["H100"], ["--a", "--b"]
+    ) != _rime.derive_rung_record_key(str(key_full["program"]), ["H100"], ["--a --b"])
 
 
 HELD_KEY = """
@@ -1508,10 +1533,14 @@ def shifted_twice(batch):
 def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_records(monkeypatch, tmp_path):
     """Separate two device transforms over the same input layout, then reuse the first record. A record its
     path holds for another key (a stale or copied file) is a miss: the fit decides its rung again and keeps
-    it, never refused."""
+    it, never refused. Clocked runs with distinct `examples` bounds also produce distinct rung records,
+    pre-trace digests, and reject cross-bound AOT admission; `AheadOfTime.artifact_key` distinguishes mesh
+    axis order, build compatibility, and startup bundles."""
     from affine_run import Replaying
 
     from dew.data.dataset import Loader
+    from dew.nn.kernels.generation import gpu_target
+    from dew.training.ahead import AheadOfTime, BuildTarget, Executable, pretrace_key_for
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
     rows = Replaying(lambda position: {"text": np.asarray(BATCH["text"])})
@@ -1524,6 +1553,76 @@ def test_two_runs_of_one_batch_shape_under_two_device_steps_keep_two_rung_record
     for step in (shifted_once, shifted_twice):
         lm().fit(Loader(lambda partition: rows, None, None, ROWS, device=(step,)), steps=1)
     assert [json.loads(path.read_text())["key"] for path in records] == [held["key"] for held in kept]
+
+    # Production clocked runs with identical batch shape but distinct `examples` bounds keep distinct rung
+    # records and pre-trace digests so an AOT artifact from one bound hits for the same bound and rejects
+    # another bound.
+    from dew.data import Memory
+    from dew.data.pipeline import Pipeline
+
+    clocked_dir = tmp_path / "clocked"
+    clocked_dir.mkdir()
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(clocked_dir))
+    docs = [{"text": np.asarray(BATCH["text"][i % ROWS])} for i in range(ROWS * 4)]
+    stream = Pipeline(Memory(docs)).read("streamed").batch(ROWS)
+    trainers = []
+    for bound in (ROWS, ROWS * 2):
+        trainer = lm()
+        with trainer._compiler.recording_pretrace():
+            trainer.fit(stream, examples=bound, log_every=1)
+        trainers.append(trainer)
+    assert len(list(clocked_dir.glob("*.json"))) == 2
+    t1, t2 = trainers
+    info1, info2 = t1._compiler._last_pretrace, t2._compiler._last_pretrace
+    assert info1 is not None and info2 is not None and info1.digest != info2.digest
+    t_base = lm()
+    t_base._shape = t1._shape
+    with t_base._compiler.recording_pretrace():
+        t_base.compile(t_base.place()[0], BATCH)
+    base_info = t_base._compiler._last_pretrace
+    assert base_info is not None and t_base.executable is not None and t_base._shape.split is not None
+    mesh = t_base.device_mesh
+    devs = list(mesh.devices.flat)
+    target = gpu_target()
+    links = t_base._compiler.links(mesh)
+    key1 = pretrace_key_for(
+        base_info.digest, target=target, devices=devs, mesh_shape=mesh.shape, links=links,
+        gathered=base_info.gathered, inspection=base_info.inspection,
+        sampled_passes=base_info.sampled_passes, staging_sites=base_info.staging_sites,
+        split=t_base._shape.split, rung=base_info.rung, examples=base_info.examples,
+    )
+    ahead1 = AheadOfTime(
+        target.generation, len(devs), dict(mesh.shape), "a" * 64, Executable.of(t_base.executable),
+        flops=t_base.step_flops, argument_bytes=0, output_bytes=0, alias_bytes=0, temp_bytes=0,
+        code_bytes=0, links=dict(links), target=target, plan=t_base.plan,
+        built=BuildTarget.of(devs), pretrace_key=key1, copies=(),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(Executable, "loaded", lambda self, _devices: t_base.executable)
+        t_same = lm()
+        t_same._compiler.ahead = ahead1
+        t_same._shape = t1._shape
+        same_state, _, _ = t_same.place()
+        assert t_same._compiler.pretrace_admit(
+            t_same._stepping(), same_state, BATCH, same_state.variables
+        ) is not None
+        t_other = lm()
+        t_other._compiler.ahead = ahead1
+        t_other._shape = t2._shape
+        other_state, _, _ = t_other.place()
+        assert t_other._compiler.pretrace_admit(
+            t_other._stepping(), other_state, BATCH, other_state.variables
+        ) is None
+
+    # `AheadOfTime.artifact_key` binds ordered mesh axes, build-target compatibility, and bundle digests.
+    ordered_a = dataclasses.replace(ahead1, mesh={"tp": 2, "fsdp": 4})
+    ordered_b = dataclasses.replace(ahead1, mesh={"fsdp": 4, "tp": 2})
+    assert ordered_a.artifact_key() != ordered_b.artifact_key()
+    assert ahead1.built is not None
+    alt_flags = dataclasses.replace(ahead1, built=dataclasses.replace(ahead1.built, flags=("--xla_alt=1",)))
+    alt_bundle = dataclasses.replace(ahead1, starts={"b" * 64: ahead1.executable})
+    assert ahead1.artifact_key() != alt_flags.artifact_key()
+    assert ahead1.artifact_key() != alt_bundle.artifact_key()
 
 
 SCALE = 2

@@ -43,8 +43,15 @@ def targeted(python: str, arguments: list[str], report: Path, tests: Sequence[st
                               site=site is not None or named)
     environment = ci.site_child(ci.invocation.pytest_environment(ci.site_environment(site, tests)), site)
     chosen, beside = cell_selected(tests, split, site)
-    return ci.stopped_at_deadline([*run, *arguments, *ci.invocation.selection(list(tests), chosen), *beside],
-                                  environment, deadline, python)
+    elig_plug = (
+        ["-p", "eligibility"]
+        if os.environ.get("DEW_SKIP_ELIGIBILITY") and "eligibility" not in arguments
+        else []
+    )
+    return ci.stopped_at_deadline(
+        [*run, *elig_plug, *arguments, *ci.invocation.selection(list(tests), chosen), *beside],
+        environment, deadline, python,
+    )
 
 
 PID_ARTIFACT = "pytest.pid"
@@ -311,7 +318,8 @@ def stages_file() -> Path:
 def reused_rows(python: str, tests: list[str], group: str, common: str, network: bool,
                 kept: Mapping[str, tuple[str, str]] | None = None,
                 named: dict[str, tuple[str, str]] | None = None,
-                reading: "Reading | None" = None, *, inline: bool = False) -> list[dict]:
+                reading: "Reading | None" = None, *, inline: bool = False,
+                held_class: str | None = None, until: float | None = None) -> list[dict]:
     """The green rows of `tests` in `group` recorded on these inputs on this host's class (`reused`), those
     its plan kept read where it found them (`kept`), said, each one's run (its class and key) in `named` by
     its row's name. They are looked up before any test runs, from one reading of the checkout (`Reading`)."""
@@ -319,9 +327,10 @@ def reused_rows(python: str, tests: list[str], group: str, common: str, network:
     reading = ci.run_keys.Reading() if reading is None else reading
     rows = [found for name in tests
             if (found := ci.reused(python, name, group, common, network, kept.get(name), reading, named,
-                                   inline=inline, replacement=True))]
+                                   inline=inline, replacement=True, held_class=held_class, until=until))]
     if rows:
-        print(f"{len(rows)} files ran green on these inputs on {', '.join(ci.reused_classes(network))}; "
+        classes = ci.reused_classes(network, held_class=held_class)
+        print(f"{len(rows)} files ran green on these inputs on {', '.join(classes)}; "
               "their rows are reused")
     return rows
 
@@ -432,7 +441,7 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
           network: bool, kept: Mapping[str, tuple[str, str]] | None,
           judged: Callable[[list[dict]], list[dict]] | None, deadline: float,
           reading: "Reading | None" = None, afford: bool = True,
-          publish_by: float | None = None) -> tuple[list[dict], list[str]]:
+          publish_by: float | None = None, held_class: str | None = None) -> tuple[list[dict], list[str]]:
     """`tested`'s rows it need not run (reused, no site's map task; kept, `afforded` where `afford`),
     graded by `judged`, and the tests it must, from `reading`; a reused row named the commit's only as its
     grade leaves it green, its writes within `publish_by` where one is given (`tested`)."""
@@ -443,7 +452,8 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     # among them) is read here.
     rows = ([] if cache == "off" or site is not None and not site["inline"] and not kept
             else ci.reused_rows(python, tests, group, common, network, kept, named, reading,
-                                inline=bool(site and site["inline"])))
+                                inline=bool(site and site["inline"]),
+                                held_class=held_class, until=publish_by))
     tests = [name for name in tests if ci.row(python, name, group) not in {found["name"] for found in rows}]
     if kept and afford:
         tests, stale_rows = ci.afforded(python, tests, group, kept, deadline - (time.monotonic() - began))
@@ -461,49 +471,71 @@ def unrun(python: str, tests: list[str], group: str, site: re.Match[str] | None,
     return rows, tests
 
 
+def _write_json(path: Path, payload: object) -> None:
+    """Atomically replace `path` with JSON `payload` so lane verdict flushes never read torn files."""
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(path)
+
+
+def _emit_verdict(out: Path, rows: list[dict], on_local_verdict: Callable[[], None] | None) -> None:
+    _write_json(out, {"rows": rows})
+    if on_local_verdict is not None:
+        on_local_verdict()
+
+
+def _record_and_flush(
+    python: str, rows: list[dict], ran: list[dict], out: Path, files: tuple[Path, Path],
+    common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
+    reads: tuple[set[str] | None, set[str], list[set[str]] | None], publish_by: float | None,
+    held_class: str | None, on_local_verdict: Callable[[], None] | None,
+) -> None:
+    """Persist local verdict and notify the lane BEFORE `kept_records`, ensuring a failing aggregate
+    flush never prevents mandatory red revocation while refreshing `out` only when recording updates it."""
+    flush_error: BaseException | None = None
+    if on_local_verdict is not None:
+        try:
+            on_local_verdict()
+        except BaseException as error:
+            flush_error = error
+    updated = ci.kept_records(
+        python, rows, ran, out, files, common, network, began_in, recording,
+        reads, publish_by, held_class=held_class,
+    )
+    if flush_error is not None:
+        raise flush_error
+    if updated and on_local_verdict is not None:
+        on_local_verdict()
+
+
 def unstarted(out: Path, rows: list[dict], python: str, tests: list[str], group: str) -> int:
     """`rows`, and each of `tests` stale (never red for time not given), where the task's time went first."""
     why = "its task's time was spent before pytest began (its reuse and epochs read), so it ran no test"
-    out.write_text(json.dumps({"rows": rows + [ci.stale_row(python, name, group, why) for name in tests]}))
+    _write_json(out, {"rows": rows + [ci.stale_row(python, name, group, why) for name in tests]})
     return 0
 
 
 def epochs_first(python: str, tests: list[str], group: str, common: str, network: bool, ends: float,
-                 recording: bool) -> Mapping[str, str | None] | None:
+                 recording: bool, held_class: str | None = None) -> Mapping[str, str | None] | None:
     """A recording run's rows' epochs (`epochs_of`) within EPOCH_SECONDS and its task's end (`ends`)."""
     if not recording:
         return None
+    held = ci.run_keys.device_class(network) if held_class is None else held_class
     return ci.epochs_of(python, [ci.row(python, name, group) for name in tests], common,
-                        ci.run_keys.device_class(network), min(time.monotonic() + ci.EPOCH_SECONDS, ends))
+                        held, min(time.monotonic() + ci.EPOCH_SECONDS, ends))
 
 
 @dataclasses.dataclass
 class Processes:
     """A task's pytest runs (`ran_in_processes`): its last's `watched_pytest` result, each earlier one's
     reported cases and output, how many ran, what its first selected (recycle.py's `SELECTED`), and its
-    first segment's post-deselection skip eligibility (`DEW_ELIGIBILITY`)."""
+    first segment's post-deselection skip eligibility (`tools/armada/eligibility.py`)."""
     last: tuple[int | None, str, bool, str, set[str] | None, set[str], dict]
     earlier: list[ET.Element]
     outputs: list[str]
     segments: int
     first_selected: list[str]
     first_elig: dict[str, Any] = dataclasses.field(default_factory=dict)
-
-
-_ELIGIBILITY_PLUGIN = (
-    "import json, os\n"
-    "def pytest_collection_finish(session):\n"
-    "    by_file = {}\n"
-    "    for item in session.items:\n"
-    "        name = item.nodeid.split('::', 1)[0]\n"
-    "        bucket = by_file.setdefault(name, {'cpu_eligible': [], 'device_only': []})\n"
-    "        key = 'device_only' if (item.get_closest_marker('gpu') or item.get_closest_marker('tpu')) "
-    "else 'cpu_eligible'\n"
-    "        bucket[key].append(item.nodeid)\n"
-    "    out = {k: {m: sorted(v) for m, v in b.items()} for k, b in by_file.items()}\n"
-    "    with open(os.environ['DEW_ELIGIBILITY'], 'w') as fh:\n"
-    "        json.dump(out, fh)\n"
-)
 
 
 RECORDS = "DEW_RECORDS"
@@ -540,13 +572,10 @@ def ran_in_processes(base: list[str], resumes: bool,
     python, tests, group = named
     # A resuming task's, or a dry prepare's, tests set aside as they pass; a dry prepare's run past a recycle.
     sets_aside = resumes or recycle_at is not None
-    (root / "dew_eligibility.py").write_text(_ELIGIBILITY_PLUGIN)
     elig_file = root / "eligibility.json"
-    command = [*base, "-p", "dew_eligibility", *(["-p", "progress"] if sets_aside else []),
+    command = [*base, "-p", "eligibility", *(["-p", "progress"] if sets_aside else []),
                *(["-p", "recycle"] if recycle_at is not None else [])]
-    environment = environment_of(aside if sets_aside else None)
-    py_path = os.pathsep.join(filter(None, [str(root), environment.get("PYTHONPATH")]))
-    environment = {**environment, "DEW_ELIGIBILITY": str(elig_file), "PYTHONPATH": py_path}
+    environment = {**environment_of(aside if sets_aside else None), "DEW_SKIP_ELIGIBILITY": str(elig_file)}
     recycled, selected = root / "recycled", root / "recycle-selected.json"
     if recycle_at is not None:
         environment = {**environment, ci.recycle.RECYCLE_AT: str(recycle_at),
@@ -578,7 +607,7 @@ def ran_in_processes(base: list[str], resumes: bool,
         returncode, output, expired = last[0], last[1], last[2]
         if not recycles:
             first_selected = (ci.read_json(selected) or {}).get("selected", [])
-            first_elig = ci.read_json(elig_file) or {}
+            first_elig = (ci.read_json(elig_file) or {}).get("by_file", {})
         done, _ = ci.reported_cases(report)
         stopped = recycled.read_text() if recycled.is_file() else None
         if (expired or stopped is None or returncode != ci.INTERRUPTED
@@ -624,12 +653,17 @@ def row_tests(name: str, own: list[ET.Element], done_before: Mapping[str, float]
     set aside (`progress.resumed`); those of them pytest skipped (`skipped`); and the post-deselection
     `cpu_eligible`/`device_only` node IDs recorded during collection so fresh and cached rows alike carry
     skip eligibility without re-collecting (rows 14313, 18996)."""
+    recalled = {node: seconds for node, seconds in done_before.items() if ci.grading.holds(name, node)}
+    own_times = {ci.grading.node_of(case): float(case.get("time") or 0) for case in own}
     out: dict[str, Any] = {
-        "tests": {**{node: seconds for node, seconds in done_before.items()
-                     if ci.grading.holds(name, node)},
-                  **{ci.grading.node_of(case): float(case.get("time") or 0) for case in own}},
+        "tests": {**recalled, **own_times},
         "skipped": sorted({ci.grading.node_of(case) for case in own if case.find("skipped") is not None}),
+        "attempt_scope": "resumed" if recalled else "full",
     }
+    if recalled:
+        # Attempt-scoped test duration for setup inference after recall (row 19084): `row['seconds']`
+        # measures only the current attempt's wall time while `tests` merges recalled cases for grading.
+        out["attempt_test_seconds"] = round(sum(own_times.values()), 3)
     if "cpu_eligible" in collection_info or "device_only" in collection_info:
         out["cpu_eligible"] = sorted(
             node for node in collection_info.get("cpu_eligible", ()) if ci.grading.holds(name, node)
@@ -645,7 +679,8 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
            network: bool = False, kept: Mapping[str, tuple[str, str]] | None = None, recorded: bool = True,
            variant: str = "", judged: Callable[[list[dict]], list[dict]] | None = None,
            written: list[set[str]] | None = None, recycle_at: int | None = None,
-           publish_by: float | None = None) -> int:
+           publish_by: float | None = None, held_class: str | None = None,
+           on_local_verdict: Callable[[], None] | None = None) -> int:
     """`task` on the inputs `common` hashes, its pytest under `environ` beside this process's, a green row
     reused as the cache's policy (`policy`) allows. With `network`, the network-marked tests alone, with the
     Hub open, recorded on the network lane's class (`device_class`). A check-1 site's map task
@@ -660,9 +695,9 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     site, group = ci.split_site(ci.varied(split, variant))
     recycle_at = None if site is not None else recycle_at  # A site's task: one test, its draws its artifacts.
     rows, tests = ci.unrun(python, tests, group, site, cache, common, network, kept, judged, deadline,
-                           publish_by=publish_by)
+                           publish_by=publish_by, held_class=held_class)
     if not tests:
-        out.write_text(json.dumps({"rows": rows}))
+        _emit_verdict(out, rows, on_local_verdict)
         return 0
     log, collection, report, unrecorded, pid = ci.task_files(out)
     # coverage.py follows the processes the tests start (pyproject.toml's patch), into COVERAGE_FILE.
@@ -680,7 +715,7 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
     # whose earlier attempt's opens no record holds; no other read their epochs (`epochs_first`).
     recording = (recorded and coverage is None and not (environ and ci.check1_wire().CENSUS in environ)
                  and not done_before and os.environ.get(ci.RECORDS) != "off")
-    began_in = ci.epochs_first(python, tests, group, common, network, ends, recording)
+    began_in = ci.epochs_first(python, tests, group, common, network, ends, recording, held_class=held_class)
     chosen, beside = cell_selected(tests, split, site)
     with ci.temp_roots.temp_root() as root:
         processes = ci.ran_in_processes(
@@ -690,9 +725,13 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
             recycle_at, Path(root), ends, grace, (report, pid, collection), (python, tests, group), began,
             aside, done_before, out)
     if processes is None:
-        return ci.unstarted(out, rows, python, tests, group)
+        code = ci.unstarted(out, rows, python, tests, group)
+        if on_local_verdict:
+            on_local_verdict()
+        return code
     returncode, output, expired, dump, opened, wrote, evidence = processes.last
-    # This attempt's peak, and an earlier attempt's where it ran tests this row carries (`progress.resumed`).
+    # This attempt's isolated peak (progress.task_peak returns None on shared cgroups), plus any task-scoped
+    # peak carried from a recalled earlier attempt (`progress.resumed`).
     peak = max((found for found in (ci.progress.task_peak(ci.host), peak_before) if found is not None),
                default=None)
     terminal, reported = ci.reported_cases(report)
@@ -736,23 +775,26 @@ def tested(python: str, tests: list[str], split: str, out: Path, deadline: float
                     **({"cold": cold} if (cold := sorted(set(ci.grading.compiled_cold(own)) | {
                         node for node in cold_before if ci.grading.holds(name, node)})) else {}),
                     "ynn_switched": ci.grading.ynn_switched(own), "cells": ci.grading.flow_cells(own),
-                    **({"peak": peak} if peak is not None else {}),
+                    **({"peak": peak, "peak_scope": "task"} if peak is not None else {}),
                     **judging(python, name, site, ci.row(python, name, group if site or variant.startswith(
                         ci.prepares.PREPARE) else ""), seconds), **cause, **ci.asked(site),
                     **ci.stopped(site)})
     ran = judged(ran) if judged else ran
-    out.write_text(json.dumps({"rows": rows + ran}))
+    _write_json(out, {"rows": rows + ran})
     if resumes:  # Sealed once graded: a recall sets a whole file's passes aside where it graded green alone.
         ci.progress.ended(ci.read_text(pid), int(any(found["exitCode"] for found in ran)))
-    ci.kept_records(python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
-                    (opened if processes.segments == 1 else None, set(wrote), written), publish_by)
+    _record_and_flush(
+        python, rows, ran, out, (log, unrecorded), common, network, began_in, recording,
+        (opened if processes.segments == 1 else None, set(wrote), written), publish_by,
+        held_class, on_local_verdict,
+    )
     return 0
 
 
 def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, files: tuple[Path, Path],
                  common: str, network: bool, began_in: Mapping[str, str | None] | None, recording: bool,
                  reads: tuple[set[str] | None, set[str], list[set[str]] | None],
-                 until: float | None = None) -> None:
+                 until: float | None = None, held_class: str | None = None) -> bool:
     """A task's graded rows `ran`, where it is `recording`, recorded (`run_keys.record`) with what its pytest
     read (`files`: its executed log and its unrecorded files' list; `reads`: what it opened, what it wrote,
     and each earlier process's checkout writes, `written`, which it adds its own to whether it records or
@@ -760,7 +802,7 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
     than one process (what it opened None, as a blind watch's) keeps no key, what each read being no one
     record's; its red still begins its next epoch and its green still writes its baseline. Its records'
     reads and writes within `until` where one is given. Not recording, it writes only the baselines the land
-    queue's stale-row pass asks of this commit (`run_keys.BASELINES`)."""
+    queue's stale-row pass asks of this commit (`run_keys.BASELINES`). Returns whether `out` changed."""
     opened, wrote, written = reads
     carried = wrote.union(*(written or []))
     if written is not None:
@@ -769,14 +811,21 @@ def kept_records(python: str, rows: list[dict], ran: list[dict], out: Path, file
         log, unrecorded = files
         unlisted = set(json.loads(unrecorded.read_text())) if unrecorded.is_file() else set()
         unnamed = ci.run_keys.record(python, ran, log, common, network, opened, unlisted, carried, began_in,
-                                     until, ci.pinned_classes())
+                                     until, ci.pinned_classes(), held_class=held_class)
     else:
         # No record kept (a suspect's run, `RECORDS`), but the baselines the land queue's stale-row pass
-        # asks of the commit it tests (`run_keys.BASELINES`).
-        unnamed = (ci.run_keys.baselines(python, ran, ci.run_keys.device_class(network))
-                   if ci.run_keys.baselines_asked() else set())
+        # asks of the commit it tests (`run_keys.BASELINES`). Resolve `device_class` only when needed.
+        unnamed = (
+            ci.run_keys.baselines(
+                python, ran, ci.run_keys.device_class(network) if held_class is None else held_class,
+            )
+            if ci.run_keys.baselines_asked()
+            else set()
+        )
     if unnamed or any("prepare_publication" in r or "result_pointer" in r for r in ran):
-        out.write_text(json.dumps({"rows": rows + ci.unbaselined(python, ran, unnamed)}))
+        _write_json(out, {"rows": rows + ci.unbaselined(python, ran, unnamed)})
+        return True
+    return False
 
 
 INTERRUPTED = 2

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Container, Iterator, Mapping
 from pathlib import Path
@@ -36,14 +37,17 @@ plan reads here (`DURATIONS`, `SHARDS`)."""
 DURATIONS, SHARDS = invocation.DURATIONS, invocation.SHARDS
 
 
-type Entry = float | list[float | None]
+type Entry = float | list[float | str | None]
 """A durations record's entry (`DURATIONS`)."""
 
 
-def entry(warm: float, cold: float | None, peak: int | None = None) -> Entry:
+def entry(warm: float, cold: float | None, peak: int | None = None, *,
+          peak_scope: str | None = None) -> Entry:
     """A durations record's entry of a test timed `warm` warm and `cold` cold (None: never timed cold), its
-    newest task's resident peak `peak` bytes (None: none measured)."""
+    newest task's resident peak `peak` bytes (None: none measured) with optional `peak_scope='task'`."""
     if peak is not None:
+        if peak_scope == "task":
+            return [round(warm, 3), None if cold is None else round(cold, 3), int(peak), "task"]
         return [round(warm, 3), None if cold is None else round(cold, 3), int(peak)]
     return round(warm, 3) if cold is None else [round(warm, 3), round(cold, 3)]
 
@@ -53,15 +57,22 @@ def warm_cold(held: Entry) -> tuple[float, float | None]:
     if not isinstance(held, list):
         return float(held), None
     warm, cold = held[0], held[1]
-    if warm is None:
+    if not isinstance(warm, int | float):
         raise ValueError(f"a durations entry with no warm time: {held}")
-    return float(warm), None if cold is None else float(cold)
+    return float(warm), float(cold) if isinstance(cold, int | float) else None
 
 
 def peak(held: Entry) -> int | None:
     """An entry's resident peak in bytes, the newest task's that ran its test; None where none was
     measured."""
-    return int(held[2]) if isinstance(held, list) and len(held) > 2 and held[2] is not None else None
+    if isinstance(held, list) and len(held) > 2 and isinstance(held[2], int | float):
+        return int(held[2])
+    return None
+
+
+def peak_scoped(held: Entry) -> bool:
+    """Whether `held` carries a confirmed task-scoped cgroup peak (`peak_scope='task'`)."""
+    return isinstance(held, list) and len(held) > 3 and held[3] == "task"
 
 
 def cost(held: Entry) -> float:
@@ -574,34 +585,36 @@ def sized(entry: dict, heavy: set[str]) -> dict:
     return {**entry, "size": "large"} if runs & heavy else entry
 
 
-def rust_built(deadline: float) -> float:
-    """rust/'s Python extension where this checkout's tests import it (tools/build_rust.sh: a key built once on a
-    fleet, its store's copy taken after, no build where the checkout leaves rust/ as built before), within `deadline`
-    seconds, and the seconds that took, which the task's own deadline loses (ci.py's `main`). When a gang host
-    already built and verified the extension into this exact bind-mounted attempt checkout (`DEW_RUST_READY=1`),
-    verify that attempt-local file directly instead of invoking `build_rust.sh` again offline. A checkout with no
-    rust/ spends none; a missing prepared extension or a build that fails or outlasts `deadline` raises before any
-    test imports what it builds."""
+class FixtureFetchInfra(RuntimeError):
+    """Transient fixture-download infrastructure failure (HTTP 429/5xx, DNS, reset, or timeout)."""
+
+
+def fetch_fixtures(python: str, timeout: float | None, *, only_absent: bool = False) -> float:
+    """Fetch pinned fixtures (all or `--absent`) under one subprocess contract shared by ordinary tasks,
+    emulated/CUDA `gpu_lane`, and `gpu_prepared` (rows 19183, 19221): transient exit 75 or timeout raises
+    `FixtureFetchInfra`; pin/checksum/404 failures raise `CalledProcessError`."""
     began = time.monotonic()
-    if Path("rust").is_dir():
-        if os.environ.get("DEW_RUST_READY") == "1":
-            dest = Path(os.environ.get("DEW_RUST_DESTINATION") or "src") / "_rime.abi3.so"
-            if not (dest.is_file() and dest.stat().st_size > 0):
-                raise RuntimeError(f"DEW_RUST_READY=1 set but prepared extension is missing or empty: {dest}")
-            return time.monotonic() - began
-        subprocess.run(["sh", "tools/build_rust.sh"], check=True, timeout=deadline)
+    cmd = [f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch",
+           *(("--absent",) if only_absent else ())]
+    try:
+        done = subprocess.run(cmd, timeout=timeout, capture_output=True, text=True, check=False)
+    except subprocess.TimeoutExpired as error:
+        bound = f" after {timeout:.0f}s" if timeout is not None else ""
+        raise FixtureFetchInfra(f"fixture fetch timed out{bound}") from error
+    if done.stdout:
+        print(done.stdout, end="", flush=True)
+    if done.stderr:
+        print(done.stderr, end="", file=sys.stderr, flush=True)
+    if done.returncode == 75:
+        detail = (done.stderr or done.stdout).strip() or "transient fixture download failure"
+        raise FixtureFetchInfra(detail)
+    if done.returncode != 0:
+        raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
     return time.monotonic() - began
 
 
 def fetched_absent(python: str, deadline: float, lacking: Mapping[str, object]) -> float:
     """The fixtures this commit pins and its environment's store lacks (`lacking`, fetched_fixtures' `absent`)
     fetched, within `deadline` seconds, and the seconds that took, which the task's own deadline loses
-    (ci.py's `main`): the environment holds the pins of the commit it was built at, and its key reads no
-    pin (tools/armada/install.sh). Where it lacks none, as for a commit that moves no pin, nothing is
-    started. A fetch that fails or outlasts `deadline` raises, the task red with its reason, before any
-    test or collection reads a fixture it lacks."""
-    began = time.monotonic()
-    if lacking:
-        subprocess.run([f".venv-{python}/bin/python", "tools/fetched_fixtures.py", "fetch", "--absent"],
-                       check=True, timeout=deadline)
-    return time.monotonic() - began
+    (ci.py's `main`): where it lacks none, nothing is started."""
+    return fetch_fixtures(python, deadline, only_absent=True) if lacking else 0.0

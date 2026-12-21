@@ -420,33 +420,36 @@ class _Picks(dict):
 
 
 _PICKS: dict[tuple[tokamax.Op, str], _Picks] = {}
+_SETTLED_PICKS: dict[tuple[tokamax.Op, str], _Picks] = {}
 _TIMINGS: dict[tuple[tokamax.Op, str], _Picks] = {}
 """Every timing of each op's launches on each GPU model, by key, as its store holds them or this process
 measured them: what a settlement chooses its picks from (`_timings_of`); kept apart from the picks launches
-read (`_PICKS`), which a settlement replaces with the one its calls take."""
+read (`_PICKS`), which a settlement replaces with the one its calls take, and from `_SETTLED_PICKS`, the
+subset already agreed across ranks in a multi-process pool (row 19118)."""
 _LOADED: set[str] = set()
 _LOADING = threading.Lock()
-_READING = contextvars.ContextVar("dew_reading_picks", default=False)
-"""Whether launches traced here read stored picks: within an opt-in tuning run alone (`reading`)."""
+
+
+@contextlib.contextmanager
+def settled_only() -> Iterator[None]:
+    """Within this scope, `get_autotuning_cache` serves only picks settled across the pool (`_SETTLED_PICKS`)
+    by keying `_cache.TUNING_READS` at `2` (distinct from rank-local `1`), so JAX/OuterProgram trace caches
+    from prior rank-local lowerings never bypass pooled discovery (row 19118)."""
+    with _cache.TUNING_READS(2):
+        yield
 
 
 def reads_picks() -> bool:
     """Whether launches traced here read stored picks (`reading`): an opt-in tuning run's, whose picks a
     priced choice leaves to them (`attention_decode.plan`)."""
-    return _READING.get()
-
-
-def price_settings() -> tuple[contextvars.ContextVar, ...]:
-    """The tuner's state a price states by its value (`options.price_settings`): whether launches read stored
-    picks (`reading`), which a priced choice leaves to them."""
-    return (_READING,)
+    return bool(_cache.TUNING_READS.value)
 
 
 @contextlib.contextmanager
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
     `settled`); outside, the tuner is off and each takes its derived config (kernel-templates.md §7)."""
-    with _records.scoped(_READING, value=True):
+    with _cache.TUNING_READS(1):
         yield
 
 
@@ -672,14 +675,20 @@ class KernelOp(tokamax.Op):
     def taken(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
         """An explicit pin precedes a measured pick. Only a derivation is certified here."""
-        if (pin := self.pinned(ba)) is not None:
-            return self._checked(ba, pin)
-        if _READING.get():
-            pick = _pick(self, self.keyed(ba) if keyed is None else keyed, admission)
-            if (selected := self._measured_pick(ba, pick)) is not None:
-                return selected
+        if (selected := self.chosen(ba, keyed=keyed, admission=admission)) is not None:
+            return selected
         derived = self.remaining(ba)
         return None if derived is None else self._certified(ba, derived)
+
+    def chosen(self, ba: tokamax.BoundArguments, *, keyed: tokamax.BoundArguments | None = None,
+               admission: tuning_evidence.Admission | None = None) -> Hashable | None:
+        """The caller's pin or a measured pick admitted at this call. A cache
+        miss leaves the derived tile and competing routes to their usual price."""
+        if (pin := self.pinned(ba)) is not None:
+            return self._checked(ba, pin)
+        if not reads_picks():
+            return None
+        return self._measured_pick(ba, _pick(self, self.keyed(ba) if keyed is None else keyed, admission))
 
     def _checked(self, ba: tokamax.BoundArguments, config: Hashable) -> Hashable:
         if not self.pinnable(ba, config):
@@ -855,7 +864,9 @@ class KernelOp(tokamax.Op):
         store is read in at the first lookup of each GPU model."""
         from dew.nn.kernels.pick_store import _stored_picks
 
-        kind = device_kind or get_default_device().device_kind
+        kind = device_kind or Placement.current().device_kind()
+        if _cache.TUNING_READS.value == 2:
+            return _SETTLED_PICKS.setdefault((_identity(self), kind), _Picks())
         with _LOADING:
             if kind not in _LOADED:
                 for key, picks in _stored_picks(kind).items():
@@ -1308,6 +1319,13 @@ class Placement(NamedTuple):
     def current(cls) -> Placement:
         """The context's own."""
         return cls(jax.sharding.get_abstract_mesh(), mesh_lib.get_concrete_mesh(), generation.assumption())
+
+    def device_kind(self) -> str:
+        """GPU/device model keying this placement's picks: concrete mesh device, abstract mesh device, or
+        default device."""
+        if not self.concrete.empty:
+            return self.concrete.devices.flat[0].device_kind
+        return (self.abstract.abstract_device or get_default_device()).device_kind
 
     def __reduce__(self) -> tuple:
         """Rebuilt in another process (a prepare's record, `arm_store`) whole but for its concrete devices,

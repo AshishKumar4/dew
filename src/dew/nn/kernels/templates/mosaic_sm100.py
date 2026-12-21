@@ -1143,7 +1143,8 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                                       "block (`PairedRing`), or each CTA's own gathered rows "
                                       "(`gathered.Committed`'s `topology`): no copies in pieces")
         # A gathered stream's rows are its load warp's four-row gathers (`gathered.Committed`).
-        streams = {name: gathered_rows.ring(shape, dtype, stages, released_by_products=True)
+        streams = {name: gathered_rows.ring(shape, dtype, stages, released_by_products=True,
+                                            swizzle=(swizzles or {}).get(name))
                    if name in gathered else
                    rings.ring(shape, dtype, stages, swizzle=(swizzles or {}).get(name),
                                copies=(copies or {}).get(name, 1), released_by_products=True)

@@ -14,7 +14,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
-import _rime
+import rime as _rime
 
 if TYPE_CHECKING:
     from jax._src import core as jax_core
@@ -24,6 +24,12 @@ CanonSession = _rime.CanonSession
 RegionBuilder = _rime.RegionBuilder
 blake3_array_fingerprint = _rime.blake3_array_fingerprint
 blake3_domain_bytes = _rime.blake3_domain_bytes
+derive_ahead_artifact_key = _rime.derive_ahead_artifact_key
+derive_config_key = _rime.derive_config_key
+derive_placed_program_key = _rime.derive_placed_program_key
+derive_program_binding_key = _rime.derive_program_binding_key
+derive_rung_program_key = _rime.derive_rung_program_key
+derive_rung_record_key = _rime.derive_rung_record_key
 fresh_local_exec_key = _rime.fresh_local_exec_key
 
 _NAN_BITS: bytes = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"

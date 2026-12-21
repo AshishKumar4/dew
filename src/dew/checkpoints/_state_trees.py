@@ -33,18 +33,27 @@ if TYPE_CHECKING:
     from dew.interop.weights import Storage
 
 
-def _is_profiles(node) -> bool:
+def _is_profiles(node, *, allow_partial: bool = False) -> bool:
     """Whether `node` is a `PowerProfilesState`, or the mapping of its fields
-    a restore without a template reads it as."""
+    (or a selective mapping subset holding `"averages"` when `allow_partial=True`)."""
     from dew.optim import PowerProfilesState
-    return isinstance(node, PowerProfilesState) or (
-        isinstance(node, Mapping) and set(node) == set(PowerProfilesState._fields))
+
+    if isinstance(node, PowerProfilesState):
+        return True
+    if not isinstance(node, Mapping):
+        return False
+    fields = set(PowerProfilesState._fields)
+    if set(node) == fields:
+        return True
+    return (allow_partial and "averages" in node and set(node) <= fields
+            and isinstance(node["averages"], list | tuple))
 
 
-def _power_profiles(opt_state):
+def _power_profiles(opt_state, *, allow_partial: bool = False):
     """The `PowerProfilesState` inside `opt_state`, or its mapping, or None
     where the solver keeps none."""
-    held = [node for node in jax.tree.leaves(opt_state, is_leaf=_is_profiles) if _is_profiles(node)]
+    match = functools.partial(_is_profiles, allow_partial=allow_partial)
+    held = [node for node in jax.tree.leaves(opt_state, is_leaf=match) if match(node)]
     if len(held) > 1:
         raise ValueError(f"the optimizer state holds {len(held)} power_profiles; wrap the solver once")
     return held[0] if held else None
@@ -99,56 +108,98 @@ def _averages_of(profiles):
     return profiles['averages'] if isinstance(profiles, Mapping) else profiles.averages
 
 
-def _with_averages(opt_state, averages):
+def _with_averages(opt_state, averages, *, allow_partial: bool = False):
     """`opt_state` with the averages of its power profiles replaced by `averages`."""
+    match = functools.partial(_is_profiles, allow_partial=allow_partial)
+
     def put(node):
-        if not _is_profiles(node):
+        if not match(node):
             return node
         return (
             {**node, "averages": averages} if isinstance(node, Mapping) else node._replace(averages=averages)
         )
 
-    return jax.tree.map(put, opt_state, is_leaf=_is_profiles)
+    return jax.tree.map(put, opt_state, is_leaf=match)
 
 
-# The EMA copy is stored as byte planes of its difference from the weights.
+# The EMA and post-hoc profile copies are stored as byte planes of their differences from their base.
 _UNSIGNED = {1: np.uint8, 2: np.uint16, 4: np.uint32, 8: np.uint64}
+_SIGNED = {1: np.int8, 2: np.int16, 4: np.int32, 8: np.int64}
+DELTA_ENCODING = "zigzag"
+"""Default byte-plane delta encoding for EMA and chained post-hoc profile averages: bijective
+order-preserving float-to-int mapping plus ZigZag, keeping tiny float differences near zero across sign
+and exponent boundaries (row 17534). Legacy checkpoints without `delta_encoding` decode as `"xor"`."""
 
 
-def _delta_planes(average: jax.Array, live: jax.Array) -> jax.Array:
-    """Return `average` XOR `live` split into byte planes, least significant first.
+def _float_to_ordered(bits, width: int):
+    """Bijective order-preserving map from IEEE-754 unsigned bit pattern to unsigned integer."""
+    ukind = _UNSIGNED[width]
+    sign = ukind(1 << (8 * width - 1))
+    ones = ukind((1 << (8 * width)) - 1)
+    xp = jnp if isinstance(bits, jax.Array) else np
+    return bits ^ xp.where((bits & sign) != 0, ones, sign)
 
-    An average agrees with the weights it follows in its sign, exponent and
-    leading mantissa bits, so their XOR is zero there, and a plane of each
-    byte position hands zstd those zeros as long runs. Shifts, not a bitcast
-    to bytes, fix the plane order whatever the platform's byte order.
+
+def _ordered_to_float(ordered, width: int):
+    """Exact inverse of `_float_to_ordered` across every IEEE-754 bit pattern."""
+    ukind = _UNSIGNED[width]
+    sign = ukind(1 << (8 * width - 1))
+    ones = ukind((1 << (8 * width)) - 1)
+    xp = jnp if isinstance(ordered, jax.Array) else np
+    return ordered ^ xp.where((ordered & sign) != 0, sign, ones)
+
+
+def _delta_planes(average: jax.Array, live: jax.Array, encoding: str = DELTA_ENCODING) -> jax.Array:
+    """Return `average`'s difference from `live` split into byte planes, least significant first.
+
+    With `encoding="zigzag"`, maps both IEEE-754 bit patterns through `_float_to_ordered`, takes their
+    wrapping integer difference, and ZigZag-encodes it so small positive or negative shifts across
+    exponent boundaries leave all high bytes zero. Shifts fix plane order regardless of host endianness.
     """
     width = average.dtype.itemsize
-    delta = average.view(_UNSIGNED[width]) ^ live.view(_UNSIGNED[width])
-    return jnp.stack([(delta >> (8 * plane)).astype(jnp.uint8) for plane in range(width)])
+    ukind, skind = _UNSIGNED[width], _SIGNED[width]
+    if encoding == "xor":
+        delta = average.view(ukind) ^ live.view(ukind)
+    elif encoding == "zigzag":
+        diff = (_float_to_ordered(average.view(ukind), width)
+                - _float_to_ordered(live.view(ukind), width)).view(skind)
+        delta = ((diff << skind(1)) ^ (diff >> skind(8 * width - 1))).view(ukind)
+    else:
+        raise ValueError(f"unknown checkpoint delta encoding: {encoding!r}")
+    return jnp.stack([(delta >> ukind(8 * plane)).astype(jnp.uint8) for plane in range(width)])
 
 
 def _planes_of(averages: Sequence[jax.Array], lives: Sequence[jax.Array]) -> tuple[jax.Array, ...]:
-    """Each of `averages` as `_delta_planes` against the weight it follows in `lives`."""
+    """Each of `averages` as `_delta_planes` against the base leaf it follows in `lives`."""
     return tuple(_delta_planes(average, live) for average, live in zip(averages, lives, strict=True))
 
 
-def _from_delta_planes(planes, live):
+def _from_delta_planes(planes, live, encoding: str = "xor"):
     """Invert `_delta_planes`: the average whose difference from `live` is
     `planes`. Works on numpy arrays and on jax arrays alike."""
-    kind = _UNSIGNED[live.dtype.itemsize]
-    delta = planes[0].astype(kind)
+    width = live.dtype.itemsize
+    ukind = _UNSIGNED[width]
+    delta = planes[0].astype(ukind)
     for plane in range(1, len(planes)):
-        delta = delta | (planes[plane].astype(kind) << (8 * plane))
-    return (delta ^ live.view(kind)).view(live.dtype)
+        delta = delta | (planes[plane].astype(ukind) << ukind(8 * plane))
+    if encoding == "xor":
+        bits = delta ^ live.view(ukind)
+    elif encoding == "zigzag":
+        xp = jnp if isinstance(delta, jax.Array) else np
+        ones = ukind((1 << (8 * width)) - 1)
+        diff = (delta >> ukind(1)) ^ xp.where((delta & ukind(1)) != 0, ones, ukind(0))
+        bits = _ordered_to_float(_float_to_ordered(live.view(ukind), width) + diff, width)
+    else:
+        raise ValueError(f"unknown checkpoint delta encoding: {encoding!r}")
+    return bits.view(live.dtype)
 
 
-@functools.partial(program, static_argnums=2)
-def _decode_delta(planes: jax.Array, live: jax.Array, dtype) -> jax.Array:
-    """`_from_delta_planes` as one program per leaf signature: a model's
+@functools.partial(program, static_argnums=(2, 3))
+def _decode_delta(planes: jax.Array, live: jax.Array, dtype, encoding: str = "xor") -> jax.Array:
+    """`_from_delta_planes` as one program per leaf signature and encoding: a model's
     repeated blocks share a handful, where one program over every leaf
     would compile anew for every model."""
-    return _from_delta_planes(planes, live).astype(dtype)
+    return _from_delta_planes(planes, live, encoding).astype(dtype)
 
 
 logger = logging.getLogger(__name__)
@@ -200,15 +251,16 @@ def compile_ahead(key: tuple, made: Callable[[], options.OuterProgram], *args, w
         concurrent.futures.wait((begun.attempt,))
 
 
-def decoded_ahead(planes: jax.Array, live: jax.Array, dtype) -> None:
+def decoded_ahead(planes: jax.Array, live: jax.Array, dtype, encoding: str = DELTA_ENCODING) -> None:
     """Compile the program a restore reads `planes` back by (`_decode_delta`, over the planes and the
     weight they are the difference from as a restore holds them, typed `dtype`) where the save that wrote
     them runs (`compile_ahead`), so a resume compiles no program the runs before it did not (testing.md, a
     resumed run reuses its compiled programs)."""
     abstract = [jax.ShapeDtypeStruct(array.shape, array.dtype, sharding=array.sharding)
                 for array in (planes, live)]
-    key = ("ema-decode", *((each.shape, each.dtype, each.sharding) for each in abstract), np.dtype(dtype))
-    compile_ahead(key, lambda: _decode_delta, *abstract, np.dtype(dtype),
+    key = ("ema-decode", *((each.shape, each.dtype, each.sharding) for each in abstract),
+           np.dtype(dtype), encoding)
+    compile_ahead(key, lambda: _decode_delta, *abstract, np.dtype(dtype), encoding,
                   what="a checkpoint average's restore decode")
 
 
@@ -309,43 +361,243 @@ def _averages_held(tree) -> list[TreePath]:
             if name in fields and _at(tree, (*holder, name)) is not None]
 
 
-def _with_ema_deltas(state_tree: Mapping[str, object]) -> tuple[Mapping[str, object], dict[str, list[str]]]:
-    """Return `state_tree` with each average's leaves (`_averages_held`), where `_stored_as_delta`
-    allows, as byte planes of their difference from the weights they follow, and the paths of those leaves
-    in each average's tree, by its name, which the checkpoint's metadata records (`deltas`).
+def _encode_tree_deltas(tree, base):
+    """Delta-encode eligible floating leaves of `tree` against matching leaves of `base`."""
+    paths_leaves, structure = jax.tree_util.tree_flatten_with_path(tree)
+    leaves = [leaf for _, leaf in paths_leaves]
+    held = _by_path(base)
+    lives = [held[keys] for keys, _ in paths_leaves]
+    chosen = [index for index, (average, live) in enumerate(zip(leaves, lives, strict=True))
+              if _stored_as_delta(average, live)]
+    if not chosen:
+        return tree, []
+    # One program over the leaves written so on each set of devices (`_planes_of`; a pipelined run's stages
+    # each hold theirs), where a program per leaf signature compiled each.
+    together: dict[frozenset, list[int]] = {}
+    for index in chosen:
+        together.setdefault(frozenset(leaves[index].sharding.device_set), []).append(index)
+    for indices in together.values():
+        encode = program(_planes_of, out_shardings=tuple(_planes_sharding(leaves[index].sharding)
+                                                         for index in indices))
+        encoded = encode([leaves[index] for index in indices], [lives[index] for index in indices])
+        for index, planes in zip(indices, encoded, strict=True):
+            decoded_ahead(planes, lives[index], leaves[index].dtype)
+            leaves[index] = planes
+    return jax.tree.unflatten(structure, leaves), [jax.tree_util.keystr(paths_leaves[i][0]) for i in chosen]
 
-    The planes are computed on the devices the average sits on, sharded as
-    it is, so a save holds one more EMA-sized buffer there until orbax has
-    copied it to the host. A save runs between steps, when the buffers a
-    step holds beside the state, among them a gradient as large as the
-    weights, are free.
-    """
-    recorded = {}
-    for path in _averages_held(state_tree):
-        paths_leaves, structure = jax.tree_util.tree_flatten_with_path(_at(state_tree, path))
-        leaves = [leaf for _, leaf in paths_leaves]
-        held = _by_path(_at(state_tree, _averaged(path)))
-        lives = [held[keys] for keys, _ in paths_leaves]
-        chosen = [index for index, (average, live) in enumerate(zip(leaves, lives, strict=True))
-                  if _stored_as_delta(average, live)]
-        if not chosen:
+
+def _with_ema_deltas(state_tree: Mapping[str, object]
+                     ) -> tuple[Mapping[str, object], dict[str, list[str]], dict[str, list[str]]]:
+    """Return `state_tree` with each average's leaves (`_averages_held`) delta-encoded against their
+    weights and chained post-hoc profile averages (`averages[1:]`) delta-encoded against `averages[k - 1]`
+    (keeping `averages[0]` standalone so the `PROFILES` payload stays independent of `MODEL`), plus their
+    recorded delta path maps."""
+    encoded: dict[str, object] = dict(state_tree)
+    recorded: dict[str, list[str]] = {}
+    for path in _averages_held(encoded):
+        encoded_tree, names = _encode_tree_deltas(_at(encoded, path), _at(encoded, _averaged(path)))
+        if names:
+            updated = _with(encoded, path, encoded_tree)
+            assert isinstance(updated, Mapping)
+            encoded = dict(updated)
+            recorded[_named(path)] = names
+    profile_recorded: dict[str, list[str]] = {}
+    found = _profiles_at(encoded)
+    if found is not None:
+        profiles_path, profiles = found
+        raw_avgs = tuple(_averages_of(profiles))
+        if len(raw_avgs) > 1:
+            out_avgs = [raw_avgs[0]]
+            for slot in range(1, len(raw_avgs)):
+                enc_avg, names = _encode_tree_deltas(raw_avgs[slot], raw_avgs[slot - 1])
+                out_avgs.append(enc_avg)
+                if names:
+                    profile_recorded[str(slot)] = names
+            if profile_recorded:
+                opt = _at(encoded, profiles_path)
+                updated = _with(encoded, profiles_path, _with_averages(opt, tuple(out_avgs)))
+                assert isinstance(updated, Mapping)
+                encoded = dict(updated)
+    return encoded, recorded, profile_recorded
+
+
+def _delta_encoding(metadata: _StepFacts) -> str:
+    """Delta encoding recorded for a step (`"zigzag"` on new steps, `"xor"` on legacy steps)."""
+    custom = metadata.custom_metadata or {}
+    return str(custom.get("delta_encoding") or "xor")
+
+
+def _profile_deltas(
+    metadata: _StepFacts,
+) -> tuple[TreePath | None, dict[int, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]]:
+    """Chained delta-encoded leaves of `PowerProfilesState.averages[1:]`, keyed by profile index."""
+    custom = metadata.custom_metadata or {}
+    recorded = custom.get("profile_deltas")
+    if not recorded:
+        return None, {}
+    profiles = custom.get("profiles")
+    at = profiles.get("at") if isinstance(profiles, Mapping) else None
+    if at is None:
+        return None, {}
+    path = tuple(_records.text(at, "profiles at").split("/"))
+    stored = _at(dict(_item_metadata(metadata)), path)
+    found = None if stored is None else _power_profiles(stored)
+    if found is None:
+        return None, {}
+    avgs = tuple(_averages_of(found))
+    if len(avgs) < 2:
+        return None, {}
+    base = _by_path(avgs[0])
+    by_slot: dict[int, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]] = {}
+    for slot_key, paths in record(recorded, "profile_deltas").items():
+        slot = int(slot_key)
+        wanted = set(_records.strings(paths, "profile delta paths"))
+        if not wanted or slot < 1 or slot >= len(avgs):
             continue
-        # One program over the leaves the average writes so on each set of devices (`_planes_of`; a pipelined
-        # run's stages each hold theirs), where a program a leaf's signature compiled each (31 of a tiny DiT's
-        # first save, 3.4 of its 7.3 s).
-        together: dict[frozenset, list[int]] = {}
-        for index in chosen:
-            together.setdefault(frozenset(leaves[index].sharding.device_set), []).append(index)
-        for indices in together.values():
-            encode = program(_planes_of, out_shardings=tuple(_planes_sharding(leaves[index].sharding)
-                                                             for index in indices))
-            encoded = encode([leaves[index] for index in indices], [lives[index] for index in indices])
-            for index, planes in zip(indices, encoded, strict=True):
-                decoded_ahead(planes, lives[index], leaves[index].dtype)
-                leaves[index] = planes
-        state_tree = _with(state_tree, path, jax.tree.unflatten(structure, leaves))
-        recorded[_named(path)] = [jax.tree_util.keystr(paths_leaves[index][0]) for index in chosen]
-    return state_tree, recorded
+        by_slot[slot] = {keys: jax.ShapeDtypeStruct(tuple(base[keys].shape), base[keys].dtype)
+                         for keys, _ in jax.tree_util.tree_flatten_with_path(dict(avgs[slot]))[0]
+                         if jax.tree_util.keystr(keys) in wanted}
+    return path, by_slot
+
+
+def _decode_profile_averages_host(averages: Sequence, custom: Mapping[str, object]) -> tuple:
+    """Decode chained delta-encoded host profile averages (`averages[1:]`) sequentially."""
+    out = list(averages)
+    recorded = custom.get("profile_deltas")
+    if not isinstance(recorded, Mapping) or not recorded or len(out) < 2:
+        return tuple(out)
+    encoding = str(custom.get("delta_encoding") or "xor")
+    for slot in range(1, len(out)):
+        wanted = set(_records.strings(recorded.get(str(slot), ()), "profile delta paths"))
+        if not wanted:
+            continue
+        prev = _by_path(out[slot - 1])
+        out[slot] = jax.tree_util.tree_map_with_path(
+            lambda keys, leaf, wanted=wanted, prev=prev: _from_delta_planes(leaf, prev[keys], encoding)
+            if jax.tree_util.keystr(keys) in wanted else leaf,
+            out[slot],
+        )
+    return tuple(out)
+
+
+def _decode_host_deltas(restored: Mapping[str, object], snapshot: _StepFacts) -> dict:
+    """Decode both EMA byte-plane deltas and chained post-hoc profile deltas on a host-restored tree."""
+    out = dict(restored)
+    encoding = _delta_encoding(snapshot)
+    for path, deltas in _ema_deltas(snapshot).items():
+        if _at(out, path) is None:
+            continue
+        weights = _by_path(_at(out, _averaged(path)))
+        out = _with(out, path, jax.tree_util.tree_map_with_path(
+            lambda keys, leaf, deltas=deltas, weights=weights: _from_delta_planes(
+                leaf, weights[keys], encoding)
+            if keys in deltas else leaf, _at(out, path)))
+    p_path, _ = _profile_deltas(snapshot)
+    if p_path is not None and (opt := _at(out, p_path)) is not None and (
+            found := _power_profiles(opt)) is not None:
+        decoded_avgs = _decode_profile_averages_host(_averages_of(found), snapshot.custom_metadata)
+        out = _with(out, p_path, _with_averages(opt, decoded_avgs))
+    return out
+
+
+def _decode_delta_tree(tree, targets: Mapping, reference: Mapping, encoding: str):
+    """Decode delta-encoded plane leaves in `tree` against `reference` onto each `targets` sharding."""
+    def decoded(keys, planes):
+        if keys not in targets:
+            return planes
+        target = targets[keys]
+        value = _decode_delta(planes, reference[keys], np.dtype(target.dtype), encoding)
+        sharding = getattr(target, "sharding", None)
+        return value if sharding is None else jax.device_put(value, sharding)
+
+    return jax.tree_util.tree_map_with_path(decoded, tree)
+
+
+def _cast_and_place(value: jax.Array, target) -> jax.Array:
+    """Cast `value` to `target.dtype` and place it onto `target.sharding` (including `pinned_host`)."""
+    if value.dtype != target.dtype:
+        value = value.astype(target.dtype)
+    sharding = getattr(target, "sharding", None)
+    return value if sharding is None else jax.device_put(value, sharding)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ProfileRestorePlan:
+    """Chained profile restore plan carrying caller-requested leaves, injected ancestor leaves needed for
+    selective later-slot restores, and original caller templates for post-decode pruning."""
+
+    path: TreePath
+    deltas: Mapping[int, Mapping]
+    targets: Mapping[int, Mapping]
+    base_targets: Mapping
+    original_avgs: tuple
+    decode_keys: Mapping[int, frozenset]
+    injected_base: frozenset
+
+
+def _insert_keypath(tree, path: jax.tree_util.KeyPath, leaf):
+    """Return a copy of `tree` with `leaf` inserted at `path` (creating nested dicts where missing)."""
+    if not path:
+        return leaf
+    head, rest = path[0], path[1:]
+    if isinstance(head, jax.tree_util.DictKey):
+        cur = dict(tree) if isinstance(tree, Mapping) else {}
+        cur[head.key] = _insert_keypath(cur.get(head.key), rest, leaf)
+        return cur
+    if isinstance(head, jax.tree_util.SequenceKey):
+        seq = list(tree) if isinstance(tree, (list, tuple)) else []
+        if len(seq) <= head.idx:
+            seq.extend([None] * (head.idx + 1 - len(seq)))
+        seq[head.idx] = _insert_keypath(seq[head.idx], rest, leaf)
+        return tuple(seq) if isinstance(tree, tuple) else seq
+    raise ValueError(f"cannot expand selective profile ancestor path through {type(head).__name__}")
+
+
+def _decode_profile_averages_device(
+    restored: Mapping[str, object], plan: _ProfileRestorePlan | None, encoding: str,
+) -> dict:
+    """Decode chained delta-encoded device profile averages (`averages[1:]`) in their stored dtypes before
+    casting and placing each caller-requested leaf and pruning any injected predecessor leaves."""
+    out = dict(restored)
+    if plan is None:
+        return out
+    opt = _at(out, plan.path)
+    found = None if opt is None else _power_profiles(opt, allow_partial=True)
+    if found is None:
+        return out
+    avgs = list(_averages_of(found))
+    stored_prev = _by_path(avgs[0])
+    decoded_by_slot: dict[int, dict] = {
+        0: {keys: _cast_and_place(val, plan.base_targets[keys]) if keys in plan.base_targets else val
+            for keys, val in stored_prev.items() if keys not in plan.injected_base},
+    }
+    for slot in range(1, len(avgs)):
+        slot_targets = plan.targets.get(slot, {})
+        slot_decode = plan.decode_keys.get(slot, frozenset())
+        slot_stored = plan.deltas.get(slot, {})
+        loaded = _by_path(avgs[slot])
+        next_prev = dict(stored_prev)
+        slot_out: dict = {}
+        for keys, loaded_leaf in loaded.items():
+            if keys in slot_decode and keys in slot_stored:
+                stored_val = _decode_delta(loaded_leaf, stored_prev[keys], np.dtype(slot_stored[keys].dtype),
+                                           encoding)
+                next_prev[keys] = stored_val
+                if keys in slot_targets:
+                    slot_out[keys] = _cast_and_place(stored_val, slot_targets[keys])
+            else:
+                slot_out[keys] = loaded_leaf
+                next_prev[keys] = loaded_leaf
+        decoded_by_slot[slot] = slot_out
+        stored_prev = next_prev
+    rebuilt = tuple(
+        jax.tree_util.tree_map_with_path(
+            lambda keys, leaf, slot_out=decoded_by_slot[slot]: slot_out.get(keys, leaf),
+            orig,
+        )
+        for slot, orig in enumerate(plan.original_avgs)
+    )
+    return _with(out, plan.path, _with_averages(opt, rebuilt, allow_partial=True))
 
 
 def _ema_deltas(metadata: _StepFacts) -> dict[TreePath, dict[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]:
@@ -373,25 +625,110 @@ def _ema_deltas(metadata: _StepFacts) -> dict[TreePath, dict[jax.tree_util.KeyPa
     return deltas
 
 
-def _logical_averages(tree, deltas: Mapping[TreePath, Mapping[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]):
-    """`tree` (a step's shapes, or Orbax's metadata of it) with each leaf an average stores as byte planes
-    (`_ema_deltas`) the shape and dtype of the weight it holds the difference from, its own: what a reader of
-    the leaves themselves (`SavedRun.stored`, a migration's derivation, row 17315) reads, not their planes."""
+def _logical_averages(
+    tree, deltas: Mapping[TreePath, Mapping[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]],
+    profiles_path: TreePath | None = None,
+    profile_deltas: Mapping[int, Mapping[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]] | None = None,
+):
+    """`tree` (a step's shapes, or Orbax's metadata of it) with each leaf an average or chained post-hoc
+    profile stores as byte planes (`_ema_deltas`, `_profile_deltas`) restored to logical shape and dtype."""
     for path, held in deltas.items():
         tree = _with(tree, path, jax.tree_util.tree_map_with_path(
             lambda keys, leaf, held=held: held.get(keys, leaf), _at(tree, path)))
+    if profiles_path is not None and profile_deltas:
+        opt = _at(tree, profiles_path)
+        found = None if opt is None else _power_profiles(opt)
+        if found is not None:
+            avgs = list(_averages_of(found))
+            for slot, held in profile_deltas.items():
+                if slot < len(avgs):
+                    avgs[slot] = jax.tree_util.tree_map_with_path(
+                        lambda keys, leaf, held=held: held.get(keys, leaf), avgs[slot])
+            tree = _with(tree, profiles_path, _with_averages(opt, tuple(avgs)))
     return tree
 
 
-def _plane_templates(state_tree, deltas):
-    """`state_tree` (a restore's template) with each average the step stores as byte planes (`_ema_deltas`)
-    asked as its planes (`_plane_template`), and the leaves each average's planes decode into."""
+def _stored_base_template(keys, leaf, stored_base: Mapping, recorded: dict):
+    """Ask `averages[0]` in its stored dtype on device when a template requests a different dtype or
+    `pinned_host`, recording the caller's target for post-chain cast and placement."""
+    if keys not in stored_base:
+        return leaf
+    want = stored_base[keys]
+    sharding = getattr(leaf, "sharding", None)
+    if np.dtype(leaf.dtype) == np.dtype(want.dtype) and (
+            sharding is None or sharding.memory_kind != "pinned_host"):
+        return leaf
+    recorded[keys] = leaf
+    dev_sharding = None if sharding is None else sharding.with_memory_kind("device")
+    return jax.ShapeDtypeStruct(want.shape, want.dtype, sharding=dev_sharding)
+
+
+def _plane_templates(state_tree, deltas, profiles_path: TreePath | None = None,
+                     profile_deltas: Mapping[int, Mapping] | None = None):
+    """`state_tree` (a restore's template) with each average and chained post-hoc profile stored as byte
+    planes asked as its planes (`_plane_template`), expanding selective later-slot profile requests to
+    include missing predecessor leaves in stored dtype so the chain decodes cleanly."""
     targets = {}
     for path, planes in deltas.items():
         if _at(state_tree, path) is not None:
             templated, targets[path] = _plane_template(_at(state_tree, path), planes)
             state_tree = _with(state_tree, path, templated)
-    return state_tree, targets
+    profile_plan: _ProfileRestorePlan | None = None
+    if profiles_path is not None and profile_deltas:
+        opt = _at(state_tree, profiles_path)
+        found = None if opt is None else _power_profiles(opt, allow_partial=True)
+        if found is not None:
+            original_avgs = tuple(_averages_of(found))
+            avgs = list(original_avgs)
+            stored_base = next(iter(profile_deltas.values()))
+            profile_targets: dict[int, dict] = {}
+            profile_base_targets: dict = {}
+            for slot, planes in profile_deltas.items():
+                if slot < len(avgs):
+                    avgs[slot], profile_targets[slot] = _plane_template(avgs[slot], planes)
+            # Expand selective later-slot requests to read any omitted predecessor leaves in stored dtype.
+            needed_by_slot: dict[int, dict[jax.tree_util.KeyPath, object]] = {}
+            for slot, req_targets in profile_targets.items():
+                for keys, target_leaf in req_targets.items():
+                    for prev_slot in range(slot):
+                        needed_by_slot.setdefault(prev_slot, {}).setdefault(keys, target_leaf)
+            avgs[0] = jax.tree_util.tree_map_with_path(
+                lambda keys, leaf: _stored_base_template(keys, leaf, stored_base, profile_base_targets),
+                avgs[0],
+            )
+            decode_keys: dict[int, set] = {slot: set(req) for slot, req in profile_targets.items()}
+            injected_base: set = set()
+            for prev_slot, req_map in needed_by_slot.items():
+                present = _by_path(avgs[prev_slot])
+                for keys, target_leaf in req_map.items():
+                    if keys in present and present[keys] is not ocp.PLACEHOLDER:
+                        continue
+                    sh = getattr(target_leaf, "sharding", None)
+                    dev_sh = None if sh is None else sh.with_memory_kind("device")
+                    if prev_slot == 0:
+                        want = stored_base[keys]
+                        ancestor = jax.ShapeDtypeStruct(want.shape, want.dtype, sharding=dev_sh)
+                        injected_base.add(keys)
+                    else:
+                        want = profile_deltas[prev_slot][keys]
+                        ancestor = jax.ShapeDtypeStruct(
+                            (np.dtype(want.dtype).itemsize, *want.shape), np.uint8,
+                            sharding=_planes_sharding(dev_sh))
+                        decode_keys.setdefault(prev_slot, set()).add(keys)
+                    avgs[prev_slot] = _insert_keypath(avgs[prev_slot], keys, ancestor)
+            if any(profile_targets.values()):
+                state_tree = _with(
+                    state_tree, profiles_path, _with_averages(opt, tuple(avgs), allow_partial=True))
+                profile_plan = _ProfileRestorePlan(
+                    path=profiles_path,
+                    deltas=profile_deltas,
+                    targets=profile_targets,
+                    base_targets=profile_base_targets,
+                    original_avgs=original_avgs,
+                    decode_keys={slot: frozenset(ks) for slot, ks in decode_keys.items()},
+                    injected_base=frozenset(injected_base),
+                )
+    return state_tree, targets, profile_plan
 
 
 def _fields_of(template, fields: Mapping[str, object]) -> dict | None:

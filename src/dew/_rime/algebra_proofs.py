@@ -14,12 +14,11 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+import rime as _rime
 from jax._src import core as jax_core
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 from jax.typing import DTypeLike
-
-import _rime
 
 type Magnitude = int
 type ProofDType = str | np.dtype | DTypeLike | jax.dtypes.extended

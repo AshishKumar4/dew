@@ -330,9 +330,9 @@ def standing(found: dict, current: str | None) -> bool:
     return current is not None and found.get("epoch") == current
 
 
-def recorded(key: str, token: str) -> dict | None:
+def recorded(key: str, token: str, *, until: float | None = None) -> dict | None:
     """The record at `key`, read (`record_of`), or None where there is none or the Worker did not give it."""
-    found = record_of(key, token)
+    found = record_of(key, token, until=until)
     return None if found is None else json.loads(found)
 
 
@@ -372,11 +372,11 @@ def strict_record(key: str, token: str) -> dict | None:
         return None if reply.body is None else json.loads(reply.body.whole())
 
 
-def record_of(key: str, token: str) -> bytes | None:
+def record_of(key: str, token: str, *, until: float | None = None) -> bytes | None:
     """The record at `key`, or None where there is none and where the Worker did not give it, which it
     reports and which costs only a rerun."""
     try:
-        return store(token).get(key)
+        return store(token).get(key, until=until)
     except (r2.R2Error, ValueError) as error:
         print(f"the test cache did not give {key}: {error}", file=sys.stderr)
         return None

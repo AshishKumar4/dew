@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post31/a391d2061fd818dc/simple/
+--extra-index-url https://pypi.dewml.dev/staging/rime-0.1.3/7d63fc976ae0a9a7/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -6113,6 +6113,14 @@ rich-rst==2.2.0 \
     --hash=sha256:1ea1c43813dc4a8d86475fce27ffb74e0ada3d4656c9f8130ba2a59868055fe9 \
     --hash=sha256:b1e6a67f8f694a6f36035624bf73e2b1a0a4be13edaf3ba5e654d9758b61073a
     # via cyclopts
+rime==0.1.3 \
+    --hash=sha256:29d9ce0bb168c50c4ed97ad97ca9faf6045fb51b994a2822a919257332b20b47 \
+    --hash=sha256:38c809a115ac73439f28ba8668045e7a9dc3760fc9108de3362a5ccd86051f2d \
+    --hash=sha256:626efc487d240baf8ea6c3066848a455df9f07dd080bfffc0575b648a6f23050 \
+    --hash=sha256:ea68126edb7815353f9f2e4247056b253cc16a49ae1608628182bc87e0be506a
+    # via
+    #   -c constraints.txt
+    #   dewml (pyproject.toml)
 rouge-score==0.1.2 \
     --hash=sha256:c7d4da2683e68c9abf0135ef915d63a46643666f848e558a1b9f7ead17ff0f04
     # via lm-eval
@@ -8418,18 +8426,6 @@ yarl==1.25.1 \
     --hash=sha256:f61964f235a43738bfac50da46fc4254943a7eea3051aeb0b6fc7c992c29fadc \
     --hash=sha256:fe01645169a2112aa1d4ebc3e4c5f029c5c8f97adfc32e5d37c993b39a994d75
     # via aiohttp
-z3-solver==5.1.0.0 \
-    --hash=sha256:069feb3ecfa0cbf40524b6a06bf0a02d604e1710bd42012ac197e2e343e39cc0 \
-    --hash=sha256:1561efd36e06f4cb7cbf11b63a2fba8fc8fdeb9c5754df90c84f9bd7a4864552 \
-    --hash=sha256:1dcfcccb4b027951d7adf267b5b236e7a67b8433cc358d802dcb0280151587bf \
-    --hash=sha256:269a0bf62949d227a16ab42afee6750f18477e173a14de6aeaf8789f33f813b5 \
-    --hash=sha256:399a38a85d784105e5df5a05c04a581481bfdb80af7424779cf76fa843b4e66c \
-    --hash=sha256:9d0b597974c7b514d91e881fe02f71d8b31c40dd4b7f5cdf01b40dd5510c4def \
-    --hash=sha256:c5a9e796dd77e4bafcc8c70bdbe44194db2d5d3feb9e62881bf071a3745f852e \
-    --hash=sha256:c78fb5fdb4f625775f640a731743f908dce610b2e576c698396cd2294209aee1 \
-    --hash=sha256:d49a91527dc4f65e4a5a938b86a16937decadcbdbd806833d28ce25eb24cd3a9 \
-    --hash=sha256:dfad9e309d7010b1ff6bdb33f21570a1603ef4727373221c7117a74448f0cfef
-    # via dewml (pyproject.toml)
 zipp==4.1.1 \
     --hash=sha256:7ebb7a44c021b29fd8dbd7cce6812d0d7b5b454521f93cc71af6ccd155aaa70b \
     --hash=sha256:8979f52d874162f485ff2981e3891f3a3317b7a3dd43ff1e1775b9304f307a9c

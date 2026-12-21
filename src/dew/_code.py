@@ -35,7 +35,8 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, overload, runtime_checkable
 
-import _rime
+import rime as _rime
+
 from dew import _environment
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
 from dew._imports import SeededModule, Walk, beneath
@@ -203,6 +204,8 @@ def scoped_digest(*roots: str) -> str:
 
 
 _CALIBRATOR_RESOURCE = "dew/_rime/residual_calibrator.json.gz"
+_SCHEDULE_RANKER_RESOURCE = "dew/_rime/schedule_ranker.json.gz"
+_CALIBRATION_RESOURCES = (_CALIBRATOR_RESOURCE, _SCHEDULE_RANKER_RESOURCE)
 
 
 def _whole_digest(*, rust_digest: str | None = None) -> str:
@@ -215,8 +218,9 @@ def _whole_digest(*, rust_digest: str | None = None) -> str:
         return _untied_digest(str(untied))
     resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
     digest.update(f"_rime\0{resolved}\0".encode())
-    with contextlib.suppress(_Changed):
-        digest.update(f"{_CALIBRATOR_RESOURCE}\0{_contents_at(_CALIBRATOR_RESOURCE)}\0".encode())
+    for resource in _CALIBRATION_RESOURCES:
+        with contextlib.suppress(_Changed):
+            digest.update(f"{resource}\0{_contents_at(resource)}\0".encode())
     return digest.hexdigest()
 
 
@@ -240,8 +244,8 @@ def _untied_digest(why: str) -> str:
 
 def _digest(modules: Collection[str], *, rust_digest: str | None = None) -> str:
     """The digest of `modules` by their paths and contents as this process's snapshot holds them
-    (`_contents`): the files of `modules` alone are read, plus `_rime`'s build-time Rust source
-    digest whenever the closure reaches `dew._rime` or imports `_rime`, and the packaged calibrator
+    (`_contents`): the files of `modules` alone are read, plus `rime`'s build-time Rust source
+    digest whenever the closure reaches `dew._rime` or imports `rime`, and the packaged calibrator
     bundle digest whenever the closure reaches `dew._rime.facts`."""
     digest = hashlib.sha256()
     uses_rime = False
@@ -251,14 +255,16 @@ def _digest(modules: Collection[str], *, rust_digest: str | None = None) -> str:
         if not uses_rime and (
             module == "dew._rime"
             or module.startswith("dew._rime.")
-            or b"import _rime" in _read(relative)
+            or b"import rime" in _read(relative)
+            or b"from rime import" in _read(relative)
         ):
             uses_rime = True
     if uses_rime:
         resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
         digest.update(f"_rime\0{resolved}\0".encode())
     if "dew._rime.facts" in modules:
-        digest.update(f"{_CALIBRATOR_RESOURCE}\0{_contents_at(_CALIBRATOR_RESOURCE)}\0".encode())
+        for resource in _CALIBRATION_RESOURCES:
+            digest.update(f"{resource}\0{_contents_at(resource)}\0".encode())
     return digest.hexdigest()
 
 
@@ -393,7 +399,7 @@ def provenance_code(root: str, provenance: frozenset[str] | None, *,
     return [code_digest(module) if apart is None else code_digest(module, apart=apart) for module in modules]
 
 
-DATA_PACKAGES = frozenset({"builtins", "numpy", "jax", "jaxlib", "ml_dtypes", "_rime"})
+DATA_PACKAGES = frozenset({"builtins", "numpy", "jax", "jaxlib", "ml_dtypes", "rime"})
 """The packages whose instances a value holds as data, no code of their own run as Dew's code reads them."""
 
 

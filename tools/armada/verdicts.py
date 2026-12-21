@@ -28,7 +28,7 @@ def verdict_rows(verdict: dict) -> dict[str, list[dict]]:
                                  capture_output=True, text=True).stdout.split())
     rows: dict[str, list[dict]] = {}
     for row_ in verdict["rows"]:
-        if ":" not in row_["name"]:
+        if ":" not in row_["name"] or row_.get("execution_mode") not in (None, "cpu"):
             continue
         python, name, split_ = ci.parsed_row(row_["name"])
         if (python == ci.PYTHONS[0] and split_ != ci.COLLECT and not ci.invocation.SITE.fullmatch(split_)
@@ -54,47 +54,40 @@ def folded_entries(record: dict[str, "Entry"], verdict: dict, target: float,
     calm = {name: [{**row_, "tests": {node: warm[node] if node in warm and (
         node in row_.get("cold", ()) or (row_["exitCode"] == 0 and not ci.fold.evidence(row_))) else seconds
         for node, seconds in row_.get("tests", {}).items()}} for row_ in held] for name, held in rows.items()}
-    return ci.fold.entries(ci.session, record, ci.folded(warm, verdict, target, calm, marks), rows,
-                           ci.grading.owning)
+    # Classify each file's complete green timing-bearing cut ONCE and share across warm and cold folds.
+    complete_by_file = {
+        name: ordered
+        for name, held in rows.items()
+        if (ordered := ci.cuts.complete_rows(held, require_tests=True)) is not None
+    }
+    warm_folded = ci.folded(warm, verdict, target, calm, marks, complete_by_file=complete_by_file)
+    return ci.fold.entries(
+        ci.session, record, warm_folded, rows, ci.grading.owning,
+        target=target, cuts=ci.cuts, complete_by_file=complete_by_file,
+    )
 
 
 def folded(record: dict[str, float], verdict: dict, target: float, rows: dict[str, list[dict]] | None = None,
-           marks: dict[str, dict] | None = None) -> dict[str, float]:
+           marks: dict[str, dict] | None = None,
+           complete_by_file: dict[str, list[dict]] | None = None) -> dict[str, float]:
     """The durations `record` with main's CI `verdict` (`armada verdict <sha> --json`) folded in, one test
-    file at a time, each whole, as its floor Python's rows ran it. A file whose rows are all green and
-    complete (its whole row, or every group of its cut) takes the times they observed where its record is
-    stale (`stale`, its total drifted among it). A group's key holds its tests, not their seconds
-    (`cache_key`), so a refreshed file reruns the groups whose tests move, and every group of it where its
-    group count changes. A file
-    with a red or missing row keeps its entries, but for what its rows timed past them (fold.py's `raised`),
-    as does a file the verdict did not run, and one the checkout has changed since the verdict's commit, whose
-    rows observed tests it may no longer hold (2026-10-31: train 370's fold replaced a head's 66 renamed test
-    ids with main's old ones); a file the checkout no longer has loses them. A file a task's deadline cut off
-    takes the times its rows observed of the tests it finished (all but the last, which the deadline stopped)
-    where its record lacks them: no green run would ever time it, and the plan cuts it by them, a test it
-    never reached weighing their mean (2026-11-02: base/kernels' test_algebra_laws, recorded nowhere, ran 46
-    of its ~70 tests and was cut off every run). A reused row (the test cache) carries the times of the run
-    that recorded it. Each train folds main's CI so (the land queue), and nothing else writes the record. A
-    site its file's marks shard (`sites`) keeps its entries: its judge's row times its pooling, no measure of
-    its draws, so its map tasks are weighed by armada's measures of them, never by the record
-    (`site_entries`), and a judge armada did not run is a row of its task's name. Its `rows` and each file's
-    sites (`marks`) are read where not handed in."""
+    file at a time, each whole, as its floor Python's rows ran it."""
     read: dict[str, list[dict]] = ci.verdict_rows(verdict) if rows is None else rows
     kept = {node: seconds for node, seconds in record.items() if Path(ci.grading.owning(node)).is_file()}
     for name, held in read.items():
-        splits = {ci.parsed_row(row_["name"])[2] for row_ in held}
-        counts = {int(split_.split("/")[1]) for split_ in splits if split_}
-        complete = splits == {""} or (len(counts) == 1 and splits == {f"{group}/{count}" for count in counts
-                                                                      for group in range(1, count + 1)})
+        ordered = (
+            complete_by_file.get(name) if complete_by_file is not None
+            else ci.cuts.complete_rows(held, require_tests=True)
+        )
         marked = marks[name] if marks is not None else ci.run_keys.sites(name)
-        if not complete or any(row_["exitCode"] != 0 or "tests" not in row_ for row_ in held):
+        if ordered is None:
             kept.update(ci.fold.raised(ci.session, kept, held, marked))
             continue
         observed = {node: seconds for row_ in held for node, seconds in row_["tests"].items()}
         own = {node: seconds for node, seconds in kept.items() if ci.grading.owning(node) == name
                and ci.session.site_name(node, marked) not in marked}
-        took = sum(row_["seconds"] for row_ in held)
-        if ci.cuts.stale(ci.session, own, observed, took, max(counts, default=1), target):
+        took = sum(ci.fold.measured_wall(row_) for row_ in held)
+        if ci.cuts.stale(ci.session, own, observed, took, len(ordered), target):
             kept = {node: seconds for node, seconds in kept.items() if node not in own}
             kept.update({node: round(seconds, 3) for node, seconds in observed.items()})
     return dict(sorted(kept.items()))

@@ -21,23 +21,26 @@ from .sharding import explicit_placement, mapped_part, spec_partitions, with_par
 
 
 def _permute(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
-    """`x`'s rows at `permutation` (`x[permutation]`), a bijection of its rows whose inverse is `inverse`
-    (`inverse[permutation]` counts its rows): its reverse gathers the cotangent's rows at `inverse`, each
-    read once, where JAX's transpose of the gather scatters them back with atomic adds."""
+    """Gather a one-to-one map of rows. A missing row in either direction
+    carries the source's row count and reads zero. The transpose gathers
+    by the inverse, including across gaps between an expert's blocks."""
     return _permuted(x, permutation, inverse)
 
 
 def _permuted_rows(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
-    """`_permute`'s value and meaning: `x[permutation]`."""
+    """The row in the source, or zero for padding and dropped slots."""
     del inverse
-    return x[permutation]
+    if x.shape[0] == 0:
+        # A gather of even one row needs a nonempty source.
+        return jnp.zeros((*permutation.shape, *x.shape[1:]), x.dtype)
+    return x.at[permutation].get(mode="fill", fill_value=0, wrap_negative_indices=False)
 
 
 def _permuted_pulled(saved, operands, cotangent, live) -> tuple:
     """`_permute`'s reverse: the cotangent's rows at the inverse, the indices' float0 zeros."""
     del saved
-    return tuple(cotangent[operands[2]] if index == 0 else zero_from_primal(operands[index])
-                 for index in live)
+    return tuple(_permuted_rows(cotangent, operands[2], operands[1]) if index == 0
+                 else zero_from_primal(operands[index]) for index in live)
 
 
 _permuted = bind(Statement("test_an_expert_permutation_holds_every_order", meaning=_permuted_rows),

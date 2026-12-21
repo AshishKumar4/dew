@@ -128,6 +128,42 @@ _NATIVE_SCALAR_FIELDS = frozenset({
 })
 
 
+_GPU_TARGET_PICKLE_VERSION = 1
+_GPU_TARGET_HANDLE_KEYS = (
+    "generation",
+    "device_kind",
+    "shared_limit",
+    "dense_peaks",
+    "aliases",
+    "multiprocessors",
+    "clock_hz",
+    "memory_bandwidth",
+    "memory",
+    "l2_bytes",
+    "l2_partitions",
+    "measured",
+    "clocked",
+    "int8_triton_gemm",
+    "triton_gemm_fusions",
+    "dot_merger",
+    "vmem_rate",
+    "compile_topology",
+    "host_links",
+    "provenance",
+    "provenance_deps",
+)
+
+
+def _restore_gpu_target(version: int, state: object) -> GpuTarget:
+    """Reconstruct a `GpuTarget` from a versioned, module-independent pure-Python state dict."""
+    if version != _GPU_TARGET_PICKLE_VERSION or not isinstance(state, dict):
+        raise ValueError(
+            f"unsupported serialized GpuTarget format version {version} "
+            f"(expected {_GPU_TARGET_PICKLE_VERSION}): compile it ahead again"
+        )
+    return GpuTarget._from_handle(_facts.TargetHandle(**state))
+
+
 class GpuTarget(_facts.TargetView):
     """Native-backed view over Rust `rime_facts::TargetHandle` (zero eager Python field copies,
     single provenance-preserving override path via `replace`/`copy.replace`, single serialization
@@ -243,7 +279,16 @@ class GpuTarget(_facts.TargetView):
         return views[name]
 
     def __reduce__(self) -> tuple:
-        return (GpuTarget._from_handle, (self._native_target,))
+        _, args = self._native_target.__reduce__()
+        if len(args) != len(_GPU_TARGET_HANDLE_KEYS):
+            raise ValueError(
+                f"TargetHandle.__reduce__ returned {len(args)} fields, "
+                f"expected {len(_GPU_TARGET_HANDLE_KEYS)}"
+            )
+        return (
+            _restore_gpu_target,
+            (_GPU_TARGET_PICKLE_VERSION, dict(zip(_GPU_TARGET_HANDLE_KEYS, args, strict=True))),
+        )
 
     def __setstate__(self, state: dict) -> None:
         if "_native_target" in state:

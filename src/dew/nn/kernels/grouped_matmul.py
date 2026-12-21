@@ -40,7 +40,7 @@ from .grouped_cells import (
     BEHIND,
     CUTLASS_FORWARD,
     MEASURED,
-    NARROW_TGMM_RECEIPTS,
+    NARROW_TGMM_CELLS,
     REFERENCE,
     SCOREBOARDS,
     TEMPLATE,
@@ -92,6 +92,8 @@ class GroupedCase:
     side by side (`beside`) or products chained (`chained`), which Mosaic GPU's launch alone takes."""
     groups: int = 1
     """Its group sizes' count (`gmm_call`'s and `tgmm_call`'s third argument), a dense call's one."""
+    stages: tuple[generation.Choice, ...] = ()
+    """Stages admitted by the fusion planner, including a cast with no tile callback."""
     stated: tuple = dataclasses.field(kw_only=True, compare=False, repr=False)
     """The arguments and options its call was bound from (`gmm_call`'s, `tgmm_call`'s), which its launch
     takes as stated where the route hands its epilogue off (`_output_launch`): the one statement of the call
@@ -205,45 +207,121 @@ FP32_MEASURED = _Need('fp32', lambda case: not (
 """Keeps the launches off the fp32 product of one group of the generations that measured it behind XLA's
 (`FP32_ALONE`), which XLA's takes."""
 
-def _side_free_tgmm(case: GroupedCase):
-    """`(op, ba, target, memory_rate)` when `case` is an eligible side-free, prologue-free dense
-    `MosaicTgmm` kernel gradient on a GPU with memory/SM rates; None otherwise."""
-    if (case.kind.made is not Made.KERNEL_GRADIENT or not case.kind.dense or case.kind.fp8
-            or case.kind.promoted or case.kind.gathered or case.paired):
+def _side_free_dense(case: GroupedCase):
+    """A single dense projection or one of its gradients on local operands."""
+    if (not case.whole or not case.kind.dense or case.kind.fp8 or case.kind.scattered
+            or case.kind.promoted or case.kind.gathered or case.paired
+            or case.kind.made is Made.EXACT_KERNEL_GRADIENT):
         return None
     target = case.call.target
-    if (targets.tpu(target) or target.memory_rate is None or not target.memory_rate
-            or not target.multiprocessors):
+    if targets.tpu(target) or not target.memory_rate or not target.multiprocessors:
         return None
     bound = case.call.bound.get(MosaicGmm.name)
     if bound is None:
         return None
     op, ba = bound
-    if not isinstance(op, MosaicTgmm):
+    if not isinstance(op, (MosaicTgmm, MosaicGmm)) or op._scaled:
         return None
     hooks = ba.arguments['hooks']
-    if (hooks.prologue is not None or ba.arguments.get('beside')
-            or ba.arguments.get('epilogue_operands')):
+    if (hooks.prologue is not None or ba.arguments.get('beside') or ba.arguments.get('exact_sums')
+            or ba.arguments.get('epilogue_operands') or (not op.STAGED_ROWS and hooks.epilogue is not None)):
         return None
     return op, ba, target, target.memory_rate
 
 
-def _tgmm_region(case: GroupedCase, *, checked=None):
-    """`(region, target)` for a padded memory-bound dense kernel gradient (`fused_gemm.Region`), pricing
-    Mosaic's padded walk + alignment pad/slice passes against XLA's unpadded portable dot
-    (`gemm_xla.direct_dtype`) + `gemm_xla.stored_through` epilogue/cast fusion; None when ineligible."""
-    checked = _side_free_tgmm(case) if checked is None else checked
+def _split_k() -> int | None:
+    """OpenXLA's split count for this compile, zero for its cost model.
+    None denotes the library path without the Triton GEMM pipeline."""
+    from .options import DISABLED_PASSES, compiler_setting
+
+    triton = compiler_setting("xla_gpu_enable_triton_gemm")
+    if triton is not None and str(triton).lower() in ("false", "0"):
+        return None
+    disabled = str(compiler_setting(DISABLED_PASSES) or "").split(",")
+    enabled = compiler_setting("xla_enable_hlo_passes_only")
+    if "splitk-rewriter" in disabled or (enabled and "splitk-rewriter" not in str(enabled).split(",")):
+        return 1
+    return int(compiler_setting("xla_gpu_experimental_force_split_k") or 0)
+
+
+def _xla_gradient_scratch(rows: int, depth: int, width: int, result_bytes: int, processors: int, split: int
+                          ) -> tuple[int, int]:
+    """Partial and padded operand bytes for a dense Blackwell BF16 gradient.
+
+    OpenXLA's SplitKRewriter (`xla/backends/gpu/hlo/transforms/splitk_rewriter.cc`,
+    `EstimateGemmCostAfterSplitK` and `ChooseSplitK`) weighs 128-square tiles, with
+    proportionally more resident tiles on a narrow axis. Its Blackwell coefficients
+    below choose the partition count only. Dew prices the resulting traffic at the
+    device's bandwidth. Each partition starts on a 16-byte boundary.
+    """
+    tile = 128
+    area = min(depth, tile) * min(width, tile)
+    tiles = (-(-depth // tile)) * (-(-width // tile))
+    waves = tiles * area / (processors * tile * tile)
+    source_row = (depth + width) * jnp.dtype(jnp.bfloat16).itemsize
+    accumulator = depth * width * jnp.dtype(jnp.float32).itemsize
+
+    def padded(parts):
+        unit = parts * (16 // jnp.dtype(jnp.bfloat16).itemsize)
+        aligned = -(-rows // unit) * unit
+        return aligned * source_row if aligned != rows else 0
+
+    if split:
+        return (0, 0) if split == 1 else (split * accumulator, padded(split))
+    compute = 100.0 * 2 * area
+    read = source_row * rows
+    launch = 1.21563e8
+    best = max(compute * rows * max(1, waves), (read + result_bytes) * 0.0848863)
+    picked = (0, 0)
+    # Once the reduction alone costs as much as the best walk, every larger
+    # power of two loses regardless of its wave count or alignment.
+    split = 2
+    while True:
+        partial = split * accumulator
+        merge = launch + (partial + result_bytes) * 189.711
+        if merge >= best:
+            break
+        walk = max(compute * (-(-rows // split)) * max(1, waves * split),
+                   (read + partial) * 0.0848863)
+        aligned = padded(split)
+        padding = 2 * launch + read * 189.711 if aligned else 0
+        if (cost := walk + merge + padding) < best:
+            best = cost
+            picked = partial, aligned
+        split *= 2
+    return picked
+
+
+def _padded_region(case: GroupedCase, *, checked=None):
+    """Price actual padded inputs, stores and slices against the direct dot and
+    its split workspace. All three products use the same logical M, K, N order."""
+    checked = _side_free_dense(case) if checked is None else checked
     if checked is None:
         return None
     op, ba, target, memory_rate = checked
-    assert isinstance(op, MosaicTgmm)
     hooks = ba.arguments['hooks']
     families = op._families(ba, target)
-    tile = op.eligible_tile(ba, target) if families else None
-    if tile is None:
+    if not families:
         return None
     extents, whole = op._whole_extents(ba, families[0])
-    if not whole or whole == extents:
+    # The launch resolves pins and opt-in tuning picks. A quote based on a
+    # different, derived tile must not preempt that choice.
+    if whole == extents or op.chosen(ba) is not None:
+        return None
+    tile = op.eligible_tile(ba, target)
+    if tile is None:
+        return None
+    # A swapped walk aligns in the exchanged orientation. Read the actual launch's
+    # abstract operands, then account for their padding in the caller's order.
+    ran, _ = op._ran(ba, tile, target)
+    whole_depth, contraction, whole_width = op._generated_extents(ran)
+    depth, rows, width = case.extents
+    if contraction is None:
+        rows, depth = depth, rows
+    whole_rows = rows if contraction is None else contraction
+    if tile.swapped:
+        whole_depth, whole_width = whole_width, whole_depth
+    if (whole_depth, whole_rows, whole_width) == (depth, rows, width):
         return None
     walk = op._priced(ba, tile, target)
     if walk is None:
@@ -251,77 +329,108 @@ def _tgmm_region(case: GroupedCase, *, checked=None):
     from dew.nn.precision import at_least_fp32
 
     from . import fused_gemm, gemm_xla
+    from .templates import copies
     from .templates.gemm import pricing
     from .templates.gemm.hooks import hook_forms
 
-    tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']
-    rows, depth, width = case.extents
-    tok_sz = jnp.dtype(tokens.dtype).itemsize
-    cot_sz = jnp.dtype(cotangent.dtype).itemsize
+    tokens = ba.arguments['tokens']
+    rhs = ba.arguments['cotangent' if op.STAGED_ROWS else 'kernel']
+    tok_sz, cot_sz = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(rhs.dtype).itemsize
     out_dtype = jnp.dtype(ba.arguments['out_dtype'])
     out_sz = out_dtype.itemsize
     epilogue = hooks.epilogue
     wide = at_least_fp32(case.product.compute)
-    direct = not ba.arguments['interpret'] and not targets.tpu(target)
+    lhs_axis = 0 if op.STAGED_ROWS else 1
+    rhs_axis = 0 if op.STAGED_ROWS else 2 if ba.arguments['trans_rhs'] else 1
     dot_dtype = jnp.dtype(
-        gemm_xla.direct_dtype(tokens, 0, cotangent, 0, out_dtype, case.product.precision, wide)
-        if direct and epilogue is None else wide)
+        gemm_xla.direct_dtype(tokens, lhs_axis, rhs, rhs_axis, out_dtype, case.product.precision, wide)
+        if not ba.arguments['interpret'] and epilogue is None else wide)
+    dot_bytes = depth * width * dot_dtype.itemsize
     operand_bytes = float(rows * (depth * tok_sz + width * cot_sz))
-    dot_hbm_s = (operand_bytes + depth * width * dot_dtype.itemsize) / memory_rate
+    dot_hbm_s = (operand_bytes + dot_bytes) / memory_rate
     family = op.launch_family(ba, tile, target)
     step_flops = 2 * tile.block_m * pricing.tile_columns(tile, family) * tile.block_k
     achievable_rate = walk.multiprocessors * step_flops / walk.step_seconds
-    # Only memory-bound unpadded calls qualify; compute-bound shapes stay on Mosaic.
-    if dot_hbm_s < 2 * rows * depth * width / achievable_rate:
+    # Even a compute-bound projection pays for full materialization when the
+    # original row stride is not a legal TMA stride. A bounded final tile
+    # on a whole stride can keep the template's ordinary route.
+    minor = (tokens.shape[-1], rhs.shape[-1], width)
+    unaligned = any(not copies.whole_rows(size, dtype) for size, dtype in zip(
+        minor, (tokens.dtype, rhs.dtype, out_dtype), strict=True))
+    if not unaligned and (not op.STAGED_ROWS or dot_hbm_s < 2 * rows * depth * width / achievable_rate):
         return None
-    if epilogue is not None or dot_dtype != out_dtype:
+    split = _split_k()
+    partial, aligned = _xla_gradient_scratch(rows, depth, width, dot_bytes, walk.multiprocessors,
+                                             1 if split is None else split)
+    if not partial and min(depth, width) == 1:
+        # A vector dot can instead lower to a multiply followed by a reduction
+        # (`gemm_xla.direct_dtype`). Bound the live products between the two.
+        partial = rows * dot_bytes
+    merged = epilogue is not None or dot_dtype != out_dtype
+    passes = []
+    staged = 0
+    for original, padded, size in ((rows * depth, whole_rows * whole_depth, tok_sz),
+                                   (rows * width, whole_rows * whole_width, cot_sz)):
+        if original != padded:
+            staged += padded * size
+            passes.append(float((original + padded) * size))
+    original, padded = depth * width, whole_depth * whole_width
+    if tile.splits > 1:
+        # The forward and the weight gradient can share a padded input.
+        # Replacing a split must fit in the partials' own storage even
+        # when that input remains live for the forward projection.
+        staged = padded * tile.splits * jnp.dtype(jnp.float32).itemsize
+    elif original != padded or tile.swapped:
+        staged += padded * out_sz
+        if not tile.swapped:
+            passes.append(float((original + padded) * out_sz))
+    xla_walk = None
+    if partial:
+        # XLA stores fp32 partials and reads them for the reduction. A trailing
+        # conversion or hook shares that reduction and its output store.
+        extra = partial + aligned - (dot_bytes if merged else 0)
+        launches = 1 + int(not merged) + 2 * bool(aligned)
+        xla_walk = dot_hbm_s + 2 * extra / memory_rate + launches * (target.launch_seconds or 0.0)
+    if merged:
         consumers = jax.make_jaxpr(
             lambda sums: gemm_xla.stored_through(epilogue, sums[None], out_dtype)[0]
         )(jax.ShapeDtypeStruct((depth, width), dot_dtype)).jaxpr
     else:
         consumers = None
-    whole_depth, whole_width = whole['depth'], whole['width']
-    extra_passes = tuple(float(moved) for moved in (
-        rows * (depth + whole_depth) * tok_sz if whole_depth != depth else 0,
-        rows * (width + whole_width) * cot_sz if whole_width != width else 0,
-        (whole_depth * whole_width + depth * width) * out_sz,
-    ) if moved)
-    return fused_gemm.Region(
+    region = fused_gemm.Region(
         rows=depth, depth=rows, width=width, operands=case.product.compute, result=dot_dtype,
         precision=case.product.precision, operand_bytes=operand_bytes, consumers=consumers,
         captured_bytes=0.0, output_bytes=float(depth * width * out_sz), forms=hook_forms(family),
-        launches=(walk.seconds(tile.splits), None), extra_passes=extra_passes), target
+        launches=(walk.seconds(tile.splits), xla_walk), extra_passes=tuple(passes))
+    temporary = partial + aligned if partial else dot_bytes if merged else 0
+    # XLA's CublasLtBackend::GetDefaultConfig reserves 4 MiB alongside the
+    # result until autotuning chooses an algorithm with a known workspace.
+    library = 4 << 20 if split is None else 0
+    return region, temporary + library <= staged
 
 
 def _preferred_grouped(case: GroupedCase) -> str | None:
-    """Prefer XLA for measured padded memory-bound dense kernel gradients (`grouped_cells.NARROW_TGMM_CELLS`,
-    matched lazily here via `MEASURED`/`Timed.holds` so explicit `chosen(...)` and `gemm_route._bound_whole`
-    never trace raw epilogues, row 18040) when `fused_gemm.priced` prices Mosaic's full region past
-    `generation.PARITY` of XLA's unpadded portable region (rows 17916, 18014). Unmeasured cells/consumers,
-    aligned shapes, compute-bound shapes, other generations, and explicit kernel selections stay on Mosaic."""
-    checked = _side_free_tgmm(case)
+    """Compare the selected padded walk with the unpadded dot for dense projections and gradients.
+    Receipts qualify the hardware and arithmetic. The current operands determine the cost. Raw
+    hooks are traced only on automatic selection and only at their actual matrix shape."""
+    checked = _side_free_dense(case)
     if checked is None:
         return None
     _, ba, target, _ = checked
     hooks = ba.arguments['hooks']
     has_epilogue = hooks.epilogue is not None
-    rows, depth, width = case.extents
-    matrix = (depth, width)
     arithmetic = jnp.dtype(ba.arguments['tokens'].dtype).name
     stored = jnp.dtype(ba.arguments['out_dtype']).name
-    matching = tuple(
-        receipt for receipt in MEASURED.get(
-            (target.generation, Made.KERNEL_GRADIENT, True, False, has_epilogue), ())
-        if receipt in NARROW_TGMM_RECEIPTS
-        and receipt.holds_operands(matrix, rows, arithmetic, stored, case.groups))
+    matching = tuple(receipt for chip, receipt in NARROW_TGMM_CELLS
+                     if chip == target.generation and (receipt.epilogue is not None) == has_epilogue
+                     and receipt.arithmetic(arithmetic, stored, case.groups))
     if not matching:
         return None
-    stated = given_hook(hooks.epilogue) if has_epilogue else None
-    if isinstance(stated, StatedEpilogue) and not any(
-            r.holds(matrix, rows, arithmetic, stored, epilogue=stated.consumers, groups=case.groups)
-            for r in matching):
+    forms = tuple(r.epilogue.form for r in matching if r.epilogue is not None)
+    stated = given_hook(hooks.epilogue)
+    if isinstance(stated, StatedEpilogue) and stated.consumers not in forms:
         return None
-    built = _tgmm_region(case, checked=checked)
+    built = _padded_region(case, checked=checked)
     if built is None:
         return None
     from dew.nn import programs
@@ -329,13 +438,12 @@ def _preferred_grouped(case: GroupedCase) -> str | None:
     from . import fused_gemm
     from .templates.gemm.hooks import consumer_form
 
-    region, target = built
-    if has_epilogue and not isinstance(stated, StatedEpilogue):
-        if region.consumers is None:
-            return None
+    region, fits = built
+    if not fits:
+        return None
+    if has_epilogue and not isinstance(stated, StatedEpilogue) and region.consumers is not None:
         form = consumer_form(programs.flattened(region.consumers)[0], 0)
-        if not any(r.holds(matrix, rows, arithmetic, stored, epilogue=form, groups=case.groups)
-                   for r in matching):
+        if form not in forms:
             return None
     mosaic_region_s, xla_region_s, _ = fused_gemm.priced(region, target)
     if mosaic_region_s is None or xla_region_s is None:
@@ -438,7 +546,8 @@ own arguments, `_GMMS`' for a product, `_TGMMS`' for a kernel gradient."""
 
 
 @tuning.one_call
-def grouped_case(launches, arguments, options, *, product: Product, whole: bool) -> GroupedCase:
+def grouped_case(launches, arguments, options, *, product: Product, whole: bool,
+                 stages: tuple[generation.Choice, ...] = ()) -> GroupedCase:
     """The `GroupedCase` of `launches` called with `arguments` and `options` (`gmm_call`, `tgmm_call`),
     its kind of call as they state it: a kernel gradient (exactly summed or not) from `tgmm_call`'s
     launches, an input gradient or a forward from `gmm_call`'s, dense or grouped; and whether the kernels
@@ -520,7 +629,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     # A pair, matrices side by side or chained products: Mosaic GPU's launch alone takes them
     # (`_mosaic_takes`).
     return GroupedCase(placed, whole, product, call, kind, extents, paired=compound is not None,
-                       groups=groups, stated=(arguments, options))
+                       groups=groups, stated=(arguments, options), stages=stages)
 
 
 def _compound(call) -> tuple[str, tuple] | None:
@@ -648,11 +757,12 @@ def _hands_off(call) -> bool:
 
 
 def launched(launches, arguments, options, *, product: Product, whole: bool,
-             selected: generation.Route | None = None, visible_epilogue: bool = False):
+             selected: generation.Route | None = None, visible_epilogue: bool = False,
+             stages: tuple[generation.Choice, ...] = ()):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it
     (`case_launch`, its case bound here)."""
-    return case_launch(grouped_case(launches, arguments, options, product=product, whole=whole),
-                       selected=selected, visible_epilogue=visible_epilogue)
+    case = grouped_case(launches, arguments, options, product=product, whole=whole, stages=stages)
+    return case_launch(case, selected=selected, visible_epilogue=visible_epilogue)
 
 
 def case_launch(case: GroupedCase, *, selected: generation.Route | None = None,
@@ -699,9 +809,25 @@ def _chosen(case: GroupedCase, *, selected: generation.Route | None) -> generati
     """`case_launch`'s route for `case`, decided unreported (`selection.decided`): a caller's route as it
     found it unless it names a launch its operands' placement refuses (`GroupedCase.whole`; a preview of
     their shapes alone, row 13724) or whose hooks no tile runs, the call then selected again as it lies."""
+    stage = next((choice for choice in case.stages if selection.forced(choice) == 'fused'), None)
     if selected is None or (not case.whole and selected.kernel not in ('xla', APART.name)) or (
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
-        return selection.decided(GROUPED, case)
+        if stage is None:
+            return selection.decided(GROUPED, case)
+        try:
+            selected = selection.decided(GROUPED, case, preference=(MOSAIC.name, XLA.name))
+        except selection.KernelRefused as error:
+            # A smaller region can still honor the stage. Preserve the
+            # backend's causes while the planner considers those variants.
+            raise selection.KernelRefused(stage, 'fused', error.first, iter(error.refusals[1:])) from error
+    if stage is None or selected.forced == XLA.name or generation.draws():
+        return selected
+    # CUTLASS forms its inputs before the FFI call. A handed-off
+    # Mosaic epilogue likewise runs after the product.
+    if selected.kernel != MOSAIC.name or (stage == generation.Choice.GEMM_EPILOGUE and _hands_off(case.call)):
+        reason = selected.refusal or selection.Refusal(
+            'stage', f"{selected.kernel} cannot run {stage} inside this product", row=INHERENT)
+        raise selection.KernelRefused(stage, 'fused', reason, iter(()))
     return selected
 
 

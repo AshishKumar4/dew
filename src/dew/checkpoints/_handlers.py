@@ -5,12 +5,14 @@ takes both (`_handler`) and the local tier's ordered directory creation (`ORDERE
 from __future__ import annotations
 
 import jax
+import numpy as np
 import orbax.checkpoint as ocp
 from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import DEFAULT_CONCURRENT_GB
-from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, CompressionSpec
+from orbax.checkpoint._src.serialization.types import CompressionSpec
 from orbax.checkpoint.checkpoint_manager import AsyncOptions
 
-from dew.checkpoints.submesh import SubmeshArrays
+from dew.checkpoints._planes import PlaneCodec
+from dew.checkpoints.submesh import PlaneNumpyArrays, SubmeshArrays
 
 REPLICA_SLICE_BYTES = 1 << 20
 """The least a replica writes of an array whose copies the save's devices hold (Orbax's
@@ -19,44 +21,52 @@ handler cuts every replicated array across its replicas however small, a slice p
 run's saves several times slower than slices of at least 1 MiB (row 3512)."""
 
 
-def _types() -> ocp.type_handlers.TypeHandlerRegistry:
+def _types(plane_codec: PlaneCodec | None = None,
+           *, concurrent_bytes: int | None = None) -> ocp.type_handlers.TypeHandlerRegistry:
     """Orbax's standard type handlers (`supported_types`), its jax.Array handler cutting no replica's
     slice below `REPLICA_SLICE_BYTES`. Built through Orbax's public API, that handler keeps no array
     metadata store, by which alone Orbax types a key it reads, so a step records each key's
     implementation itself (`key_record`), which a restore types the key's data by (`_keyed`)."""
-    arrays = SubmeshArrays(min_slice_bytes_for_replica_parallel=REPLICA_SLICE_BYTES)
+    arrays = SubmeshArrays(min_slice_bytes_for_replica_parallel=REPLICA_SLICE_BYTES,
+                           plane_codec=plane_codec, concurrent_bytes=concurrent_bytes)
+    host_arrays = PlaneNumpyArrays(concurrent_bytes=concurrent_bytes)
     return ocp.type_handlers.create_type_handler_registry(*(
-        (kind, arrays if kind is jax.Array else ocp.type_handlers.get_type_handler(kind))
+        (kind, arrays if kind is jax.Array else host_arrays if kind is np.ndarray
+         else ocp.type_handlers.get_type_handler(kind))
         for kind in ocp.type_handlers.supported_types()))
 
 
-CODEC: CompressionSpec = BloscCompression(cname="zstd", clevel=5, shuffle=BloscShuffle.SHUFFLE)
-"""The codec each array a save writes is stored in (`Checkpoints.codec`): zstd at level 5 over its values'
-bytes shuffled into planes, each byte of a value beside the same byte of the others (blosc's byte shuffle,
-a standard zarr codec, which TensorStore and Orbax read alone). A float's exponent byte holds few values, so
-its plane takes few bytes: measured over trained GPT-2 small masters and AdamW and Muon moments in FP32,
-12.1-18.1% of their bytes saved where zstd over the values saves 6.8-9.3%, and over SmolLM2-135M's trained
-BF16 weights and BF16 moments 28.4-38.2% where zstd saves 19.9-26.2%; cross-array or dictionary-coded zstd
-saved no more than 0.4 points over zstd per array. A checkpoint written under another codec reads as it was
-written: each array's zarr metadata names its own. Orbax 0.12.13 states its compression specs in
-`orbax.checkpoint._src.serialization.types` alone, which its handlers take (`_handler`), and its default
-bytes in flight in its PyTree handler's module alone."""
+def _local_types(codec: CompressionSpec | PlaneCodec) -> ocp.type_handlers.TypeHandlerRegistry:
+    """Type handler registry for process-local checkpoint managers."""
+    pcodec = codec if isinstance(codec, PlaneCodec) else None
+    budget = DEFAULT_CONCURRENT_GB * 10**9
+    return ocp.type_handlers.create_type_handler_registry(
+        (jax.Array, SubmeshArrays(primary_host=None, replica_id=None,
+                                  use_replica_parallel=False, plane_codec=pcodec,
+                                  concurrent_bytes=budget)),
+        (np.ndarray, PlaneNumpyArrays(concurrent_bytes=budget)))
 
 
-def _handler(codec: CompressionSpec = CODEC, **options) -> ocp.PyTreeCheckpointHandler:
-    """Orbax's pytree handler as every save of Dew's takes it: its arrays stored in `codec`, which
-    Orbax's own handler takes through the implementation it is handed (`handler_impl`, whose spec each
-    array's `ParamInfo` carries into its write, `SubmeshArrays`' own included), moving its arrays to pinned
-    host memory with an explicit copy before it reads them, on every backend whose devices have that memory
-    (a CPU's do, as a GPU's), which Orbax leaves to GPUs by default. Its implicit read instead would be
-    refused under a steady state's transfer guard (tests/steady_state.py), which Dew's JAX build holds
-    a CPU array's reads to as a GPU's. Its types are Dew's (`_types`) where `options` name none."""
-    options = {"enable_pinned_host_transfer": True, "type_handler_registry": _types(), **options}
+CODEC: CompressionSpec | PlaneCodec = PlaneCodec()
+"""Default lossless codec for Dew checkpoints (`Checkpoints.codec`, row 17534): ZipNN-style `rotl1`
+exponent-plane Zstd-1 with adaptive mantissa bypass for `>= 64 KiB` `bf16`/`fp16`/`fp32` arrays, falling
+back to Blosc Zstd-1 BITSHUFFLE for smaller and non-float arrays. Legacy Zstd and Blosc checkpoints read
+transparently as written."""
+
+
+def _handler(codec: CompressionSpec | PlaneCodec = CODEC, **options) -> ocp.PyTreeCheckpointHandler:
+    """Orbax's pytree handler as every save of Dew's takes it: its arrays stored in `codec`, moving its
+    arrays to pinned host memory with an explicit copy before it reads them."""
+    plane_codec = codec if isinstance(codec, PlaneCodec) else None
+    orbax_codec = codec.fallback if isinstance(codec, PlaneCodec) else codec
     # The bytes in flight Orbax's own handler gives the implementation it builds, which one handed to it is
     # given too: the implementation alone leaves them unbounded.
     budget = DEFAULT_CONCURRENT_GB * 10**9
+    options = {"enable_pinned_host_transfer": True,
+               "type_handler_registry": _types(plane_codec=plane_codec, concurrent_bytes=budget), **options}
     return ocp.PyTreeCheckpointHandler(**options, handler_impl=ocp.BasePyTreeCheckpointHandler(
-        compression_spec=codec, save_concurrent_bytes=budget, restore_concurrent_bytes=budget, **options))
+        compression_spec=orbax_codec, save_concurrent_bytes=budget, restore_concurrent_bytes=budget,
+        **options))
 
 
 ORDERED_DIRECTORIES = AsyncOptions(create_directories_asynchronously=False)

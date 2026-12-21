@@ -15,7 +15,7 @@ from kernel_compile import lowered_for
 from reference_error import assert_rows_near
 
 from dew.nn.kernels import generation, mixed_sources
-from dew.nn.kernels.lowered import kernel_calls
+from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
 from dew.nn.kernels.templates import assembled, compiling, refusals
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
@@ -1225,11 +1225,20 @@ def _check_packed_adapted_documents_under_matmul_policies() -> None:
         assert not refusals.misses()
         bins = assembled.binaries(exe)
     assert {"dew_gmm", "dew_tgmm"} <= calls, calls
-    adapter_padded_k = ((3 * rule.adapter_rank + 63) // 64) * 64
     assert any(call.name.split("__")[0] == "dew_gmm" and any(
         op[0] == (3, 64) for op in call.signature[0]) for call in raw_calls), raw_calls
-    assert any(call.name.split("__")[0] == "dew_tgmm" and any(
-        op[0] == (1, adapter_padded_k, 128) for op in call.signature[1]) for call in raw_calls), raw_calls
+    # The compact adapter's weight gradient is a direct dot at the actual
+    # number of columns. Neither operand may be widened or padded.
+    tokens = segs.shape[0] * (segs.shape[1] - 1)
+    columns = 3 * rule.adapter_rank
+
+    def adapter_gradient(op):
+        if op.name == "stablehlo.dot_general" and typed(op.results) == (((columns, 128), "bf16"),):
+            return typed(op.operands)
+        return None
+
+    assert set(read_operations(lowered, adapter_gradient)) == {
+        (((tokens, columns), "bf16"), ((tokens, 128), "bf16"))}
     assert not any(name.startswith("mixed_anchored_adapted") for name in calls), calls
     assert bins and not any(b.spills or b.frame for b in bins), bins
 

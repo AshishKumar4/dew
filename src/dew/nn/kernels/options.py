@@ -33,7 +33,7 @@ from jax.experimental.layout import Format, Layout
 from jax.sharding import AbstractMesh, NamedSharding, Sharding
 
 from dew import _cache, _environment, _facts, _records, _stated, algebra, communicators
-from dew._devices import deviceless, run_flag
+from dew._devices import deviceless, run_flag, xla_flag
 from dew._facts import Facts, stated
 from dew._rime import facts as _rime_facts
 from dew._stated import Unestablished
@@ -52,8 +52,8 @@ if TYPE_CHECKING:
 type Option = bool | int | str
 """An XLA compiler option's value, as `jax.jit(..., compiler_options=)` takes it."""
 
-_COMPILED_WITH: contextvars.ContextVar[tuple[Mapping[str, Option], ...]] = contextvars.ContextVar(
-    "compiled_with", default=())
+_COMPILED_WITH: contextvars.ContextVar[tuple[Mapping[str, Option], ...]] = _cache.elided_at_default(
+    contextvars.ContextVar("compiled_with", default=()))
 """The options `compiled_with` holds open in this context, innermost last."""
 
 
@@ -82,6 +82,13 @@ def compiler_options() -> dict[str, Option]:
 
 DISABLED_PASSES = "xla_disable_hlo_passes"
 """XLA's option naming the passes a program compiles without, a comma-separated list (`merged`)."""
+
+
+@_facts.traced_fact
+def compiler_setting(name: str) -> Option | None:
+    """The option a nested trace inherits from the program compiling it."""
+    value = compiler_options().get(name)
+    return xla_flag(name) if value is None else value
 
 BACKEND_OPTIONS = "xla_backend_extra_options"
 """XLA's option of its backend's own options, a map of comma-separated `key=value` entries (`merged`), as
@@ -162,7 +169,7 @@ class _Identity:
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     text: str | None = None
     program: Hashable | None = None
-    constants: str | None = None
+    constants: tuple[str, ...] | None = None
 
 
 _IDENTITIES: weakref.WeakKeyDictionary[jax.stages.Lowered, _Identity] = weakref.WeakKeyDictionary()
@@ -277,25 +284,38 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
                             "cache keeps no program that calls one")
-    types = jax.tree.map(_argument_type, lowered.in_avals)
-    in_tree_digest = _stated.stated(lowered.in_tree, "a program's arguments' tree")
-    out_tree_digest = _stated.stated(lowered.out_tree, "a program's results' tree")
+    kept, global_out_avals = _untold(lowered)
+    arg_types = [
+        f"{shape}|{dtype}|{int(weak)}"
+        for shape, dtype, weak in (_argument_type(aval) for aval in jax.tree.leaves(lowered.in_avals))
+    ]
+    in_tree_digest = str(_stated.stated(lowered.in_tree, "a program's arguments' tree"))
+    out_tree_digest = str(_stated.stated(lowered.out_tree, "a program's results' tree"))
+    untold_attrs = [
+        ("kept_var_idx", ",".join(map(str, kept))),
+        *((f"global_out_aval.{idx}", str(aval)) for idx, aval in enumerate(global_out_avals)),
+    ]
     stated_opts = compiling.option_key(lowered, options)
-    held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
-    payload = (f"{text_digest(lowered)}\n{in_tree_digest}\n{out_tree_digest}\n{types}\n{_untold(lowered)}"
-               f"{stated_opts}{held}")
-    return _rime.blake3_domain_bytes("dew.program.digest.v3", payload.encode())
+    compiler_opts = [("option_key", stated_opts)] if stated_opts else []
+    const_digests = _constant_fingerprints(lowered) if constants(lowered) else ()
+    return _rime.derive_program_binding_key(
+        text_digest(lowered),
+        in_tree_digest,
+        out_tree_digest,
+        arg_types,
+        untold_attrs,
+        compiler_opts,
+        const_digests,
+    )
 
 
-def _constants_digest(lowered: jax.stages.Lowered) -> str:
-    """The digest of the constants JAX hoisted out of `lowered` (`constants`) by content: each its dtype,
-    shape and values (a key's, its data), read once a lowering. Refused (`dew._stated.Unestablished`)
-    where one spans devices of other hosts, whose values this process cannot read."""
+def _constant_fingerprints(lowered: jax.stages.Lowered) -> tuple[str, ...]:
+    """Per-constant BLAKE3 fingerprints of constants JAX hoisted out of `lowered` by content
+    (dtype, shape, and values; PRNG keys by key data), cached once per lowering. Refused
+    (`dew._stated.Unestablished`) where a constant spans other hosts' devices."""
     held = _identity(lowered)
     if held.constants is not None:
         return held.constants
-    from dew import _rime
-
     parts: list[str] = []
     for constant in constants(lowered):
         if isinstance(constant, jax.Array) and not constant.is_fully_addressable:
@@ -304,7 +324,7 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
         keyed = jax.numpy.issubdtype(constant.dtype, jax.dtypes.prng_key)
         parts.append(_fingerprint(constant.dtype, np.asarray(jax.random.key_data(constant) if keyed
                                                              else constant)))
-    held.constants = _rime.blake3_domain_bytes("dew.program.consts.v2", "\0".join(parts).encode())
+    held.constants = tuple(parts)
     return held.constants
 
 
@@ -343,11 +363,16 @@ def taken(lowered: jax.stages.Lowered,
 
 
 def placed(digest: str, devices: Sequence[int] | None) -> str:
-    """A program's fingerprint (`program_digest`) beside the ids of the devices an executable of it runs on,
-    in their order: what a kept executable is handed by (`dew.training.ahead.kept`), as it is loaded onto
-    those devices alone. The fingerprint holds no device, so one program lowered over another device of one
-    target is another executable."""
-    return digest if devices is None else f"{digest}@{','.join(map(str, devices))}"
+    """A program's fingerprint (`program_digest`) bound to the ordered ids of the devices an executable
+    of it runs on (`rime-canon::PlacedProgramKey`): what a kept executable is handed by
+    (`dew.training.ahead.kept`), as it is loaded onto those devices alone. The fingerprint holds no
+    device, so one program lowered over another device or device order of one target is another
+    executable."""
+    if devices is None:
+        return digest
+    from dew import _rime
+
+    return _rime.derive_placed_program_key(digest, [int(device) for device in devices])
 
 
 def lowered_devices(lowered: jax.stages.Lowered) -> tuple[int, ...] | None:
@@ -936,6 +961,15 @@ class OuterProgram:
         """Its jit, of a callable of its own, past JAX's trace cache (a relowering's, `compiled`)."""
         return jax.jit(_fresh(self.function), **self.arguments)
 
+    @contextlib.contextmanager
+    def _captured_options(self):
+        """Expose this jit's options to its planners, including nested traces.
+        The outer program owns those answers even when lowered in a different scope."""
+        options = self.arguments.get("compiler_options")
+        captured = (options,) if options else ()
+        with _facts.answering(compiler_setting), _records.scoped(_COMPILED_WITH, captured):
+            yield
+
     JITS_HELD = 8
     """The jits it holds, each the one call's it was validated for (`_validated`), the least recently taken
     let go past it."""
@@ -994,7 +1028,8 @@ class OuterProgram:
 
         outermost = not _PASSING.get()
         try:
-            with _records.scoped(_PASSING, value=True):
+            with (self._captured_options() if outermost else contextlib.nullcontext(),
+                  _records.scoped(_PASSING, value=True)):
                 traced = (refusals.settled_trace(traced_by, functools.partial(traced_by, fresh=True))
                           if outermost else traced_by())
                 program = traced.jaxpr
@@ -1079,7 +1114,8 @@ class OuterProgram:
             whole = _PASSING.get()
             return self._held_call(("nested", whole), lambda: self._nested(whole), args, kwargs)
         if not jax_core.trace_state_clean():
-            return self._held_call(("eager",), self._eager, args, kwargs)
+            with self._captured_options():
+                return self._held_call(("eager",), self._eager, args, kwargs)
         if (lowering := _LOWERING.get()) is not None:
             platforms, lowerings = lowering
             traced = self.trace(*args, **kwargs)
@@ -1415,8 +1451,23 @@ class OuterProgram:
         _facts.replay(accepted.reads)
         return executable
 
-    def _compiled_digested(self, args: tuple, kwargs: dict, joined: _Trace | None = None
-                           ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
+    def compiled_with(
+        self, args: tuple, kwargs: dict, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered],
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> jax.stages.Compiled:
+        """`compiled` lowering through `lower_with` (e.g. `tuning_run.tune`) without importing `tuning_run`
+        into `options.py`'s store digest closure (row 18968)."""
+        executable, _, accepted = self._compiled_digested(
+            args, kwargs, lower_with=lower_with, relower_context=relower_context)
+        _facts.replay(accepted.reads)
+        return executable
+
+    def _compiled_digested(
+        self, args: tuple, kwargs: dict, joined: _Trace | None = None, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`compiled`, the digest its collection holds it by within `collecting` (None elsewhere, and for a
         program none can state), its kept program's jit, the launches refused as it traced
         (`_accepted`), which its reservation is kept under (`_settle`), and the facts
@@ -1424,12 +1475,16 @@ class OuterProgram:
         (`telemetry.compiles.spanning`), the backend its executable targets stated on the span once it is
         compiled, which `dew.training.compiler.HostStartup` reads by backend."""
         with spanning(self.called) as span:
-            executable, digest, settled = self._compiled_spanned(span, args, kwargs, joined)
+            executable, digest, settled = self._compiled_spanned(
+                span, args, kwargs, joined, lower_with=lower_with, relower_context=relower_context)
             span.executable = executable
         return executable, digest, settled
 
-    def _compiled_spanned(self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None
-                          ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
+    def _compiled_spanned(
+        self, span: Span, args: tuple, kwargs: dict, joined: _Trace | None, *,
+        lower_with: Callable[[Callable[[], jax.stages.Lowered]], jax.stages.Lowered] | None = None,
+        relower_context: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    ) -> tuple[jax.stages.Compiled, str | None, _Accepted]:
         """`_compiled_digested`'s compile, its `span` told whether it built its executable."""
         from dew.nn.kernels.templates import compiling
 
@@ -1440,6 +1495,17 @@ class OuterProgram:
         if joined is not None:
             traced, refused, reads = joined
             lowered = traced.lower()
+        elif lower_with is not None:
+            settled_lower: list[tuple[jax.stages.Lowered, tuple, Facts]] = []
+
+            def lower_settled() -> jax.stages.Lowered:
+                relowered.clear()
+                built = self._lowered_aside(args, kwargs, relowered)
+                settled_lower.append(built)
+                return built[0]
+
+            lowered = lower_with(lower_settled)
+            _, refused, reads = settled_lower[-1]
         elif (begun is not None and begun.program is self and begun.abstract == self.abstract_of(args, kwargs)
               and _holds(begun.reads, refusals._snapshot())):
             lowered = begun.lowered
@@ -1459,9 +1525,12 @@ class OuterProgram:
                      == compiling.CompiledOnce.key(lowered, None))):
             first = begun.attempt.result()
         kept_from: list[jax.stages.Lowered] = []
-        executable = compiling.compiled(lowered,
-                                     relower=functools.partial(self._relowered, args, kwargs, relowered),
-                                     first=first, kept_from=kept_from)
+
+        def relower_fn() -> jax.stages.Lowered:
+            with relower_context():
+                return self._relowered(args, kwargs, relowered)
+
+        executable = compiling.compiled(lowered, relower=relower_fn, first=first, kept_from=kept_from)
         span.built = True
         # The program kept, a relowering's past the trace its refused config is in, or its own.
         settled = _accepted(kept_from, lowered, relowered, refused, reads)
@@ -1694,12 +1763,11 @@ def kernel_context() -> PriceContext | None:
     and for a compile-only one of its kind, where a parent on its own GPUs named every kernel its workers
     lowered on their compile-only ones apart from theirs, and lowered each again."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import compiling
 
     # Certifying a launch's reverse (`refusals._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(refusals._PULLED, value=False),
-          _records.scoped(tuning._READING, value=False),
+          _cache.TUNING_READS(0),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _cache.KERNEL_WEIGHED(None), _cache.KERNEL_BARE(None), _cache.KERNEL_BOUND(None),
@@ -1724,19 +1792,33 @@ def price_context(*, _trace: TraceContext | None = None, provenance: bool = True
     return _price_context_from(trace, names, provenance)
 
 
-def price_settings() -> tuple[contextvars.ContextVar, ...]:
-    """The context variables a price states by their values (its `selector`): whether a program lowers as
-    rewritten, its compile's options, whether a program's pass traces, whether its launches read stored
-    picks (`tuning.price_settings`: a tuned server's calls, whose every kernel was named by no price and kept
-    by no lowering store or worker, row 17283), and certification's (`refusals.price_settings`). Any other set
-    where a price is read is one it leaves out (`_cache.outside_pricing`), or it states no price there
-    (`price_context`'s None)."""
+@dataclasses.dataclass(frozen=True)
+class _TracedSelector:
+    """One traced `_cache` context serialized directly into `PriceContext.selector` with its stable label
+    and normalization rule."""
+
+    label: str
+    context: object
+    normalize: Callable[[object], Hashable]
+
+
+def _selector_schema() -> tuple[contextvars.ContextVar | _TracedSelector, ...]:
+    """Single ordered selector schema: stable label, value source (`ContextVar` or traced `_cache` context),
+    and normalization rule, preserving exact `price_context` and `kernel_context` entries."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import compiling
 
-    return (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *tuning.price_settings(),
-            *refusals.price_settings(), *compiling.price_settings())
+    return (
+        LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING,
+        _TracedSelector("dew_reading_picks", _cache.TUNING_READS,
+                        lambda raw: None if raw is None else bool(raw)),
+        *refusals.price_settings(), *compiling.price_settings(),
+    )
+
+
+def price_settings() -> tuple[contextvars.ContextVar, ...]:
+    """The `ContextVar` selector settings carried by `_selector_schema()`."""
+    return tuple(entry for entry in _selector_schema() if isinstance(entry, contextvars.ContextVar))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1744,7 +1826,8 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
-    settings = price_settings()
+    schema = _selector_schema()
+    settings = tuple(entry for entry in schema if isinstance(entry, contextvars.ContextVar))
     active = dict(scoped)
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
         _log.debug("selector context is not portable: settings %s are no price's", unstated)
@@ -1753,7 +1836,12 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance:
     try:
         priced = functools.partial(_price_state, provenance=provenance)
         states = price_states(traced, names, provenance=provenance)
-        selector = tuple((setting.name, priced(active.get(setting))) for setting in settings)
+        selector = tuple(
+            (entry.label, entry.normalize(traced[_cache.STATE_INDEX[entry.context]]))
+            if isinstance(entry, _TracedSelector)
+            else (entry.name, priced(active.get(entry)))
+            for entry in schema
+        )
         return PriceContext(states, _price_mesh(mesh, provenance), tuple(map(priced, placement)),
                             tuple(map(priced, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:

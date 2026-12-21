@@ -313,8 +313,7 @@ def main(config: BenchmarkConfig) -> list[dict]:
     for case, peak in zip(cases(config), peaks, strict=True):
         row = measure(case, config)
         # A row its kernel did not serve has no program's peak.
-        held = [value for value in peak if value is not None]
-        row["peak_device_bytes"] = max(held) if row.get("served") and len(held) == len(peak) else None
+        row["peak_device_bytes"] = peak_memory.max_peak(peak) if row.get("served") else None
         rows.append(row)
         label = (f"{row['implementation']} S={row['sequence_length']} "
                  f"D={row['head_dim']} causal={row['causal']}")
