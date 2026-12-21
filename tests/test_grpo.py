@@ -621,6 +621,8 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
         field_mm.bounded(mi)
 
     # Sparse `Observe(1000, ...)` with `DeviceStep` does not drain `read_taken` on non-due steps.
+    import optax
+
     from dew.data.pipeline import Dataset, DeviceStep
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective

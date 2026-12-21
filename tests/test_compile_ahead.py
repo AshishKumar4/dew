@@ -1128,8 +1128,12 @@ def _check_bt11_migration_and_context_contracts(
     from dew.telemetry.compiles import executable_only
 
     # 1. Pre-change `WrappedScheduleState(count)` checkpoint migration through public `Trainer.fit`.
+    from dew.data.dataset import DataPartition
+
     legacy_dir = tmp_path / "b1_legacy_wrapped"
-    base_state = make_b1_trainer().fit(batch, steps=2, log_every=2)
+    base_state = make_b1_trainer(checkpoints=Checkpoints(str(legacy_dir))).fit(
+        batch, steps=2, checkpoint_every=2, log_every=2)
+    saved_pos = Checkpoints(str(legacy_dir)).position(2, DataPartition())
 
     def to_legacy_b1(_path, node):
         if isinstance(node.hyperparams_states.get("b1"), RateState):
@@ -1139,7 +1143,7 @@ def _check_bt11_migration_and_context_contracts(
 
     legacy_state = dataclasses.replace(base_state, opt_state=injected_edited(base_state.opt_state, to_legacy_b1))
     with Checkpoints(str(legacy_dir)) as writer:
-        writer.save(2, legacy_state)
+        writer.save(2, legacy_state, saved=saved_pos, share=DataPartition())
         writer.wait()
     resumed_done = make_b1_trainer(checkpoints=Checkpoints(str(legacy_dir))).fit(batch, steps=4, log_every=4)
     for fresh_leaf, resumed_leaf in zip(
