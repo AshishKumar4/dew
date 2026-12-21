@@ -1524,9 +1524,23 @@ def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
             walk = op._priced(ba, tile, slower)
             assert walk is not None
             steps.append(walk.step_seconds)
-        # With the same width of box, a third operand slot doubles the lead.
-        assert steps[2] > steps[0] == 2 * steps[1]
+        # Saturate the producer. Four times the scale bytes on one in four
+        # steps keeps the same mean. Only the third operand slot doubles the lead.
+        assert steps[2] == steps[0] == 2 * steps[1]
         assert op._walk_seconds(ba, deeper, slower) < op._walk_seconds(ba, spanned, slower)
+        # Place the ordinary transfer under the product while exposing the
+        # wider box. Its excess shows up only at the two box boundaries.
+        codes = (narrow.block_m + narrow.block_n) * narrow.block_k // 2
+        scales = codes // 8  # one scale per sixteen FP4 codes
+        floor = op._priced_step(ba, narrow, slower, placed=False)[1]
+        assert floor is not None
+        per_byte = floor / (codes + scales)
+        clocks = dataclasses.replace(target.clocks, copy=(0.0, per_byte))
+        crossing = target.replace(clocked={**target.clocked, target.device_kind: clocks})
+        ordinary = op._priced_step(ba, narrow, crossing)[1]
+        peaked = op._priced_step(ba, spanned, crossing)[1]
+        assert peaked is not None and ordinary is not None and peaked > ordinary
+        assert peaked == pytest.approx(ordinary + scales * per_byte * (1 - 1 / spanned.scale_span))
 
 
 def _projection(name, call, operands, *launches, weights=None):
