@@ -746,7 +746,7 @@ def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
     })
     assert [e.get("unresolved_deadline") for e in localized_alt] == [None, 900.0, 900.0, None]
     assert localized_alt[0]["weight"] >= 950.0 and localized_alt[3]["weight"] < 500.0
-    # Active newer 900 s deadline with changed members beside older 950 s completed p90 localizes (19110),
+    # Active newer 900 s deadline with changed members beside older 950 s completed p90 localizes,
     # while process-variant deadlines (`#@prepare-sm90`, `#1/2@prepare-sm90`) never taint ordinary planning.
     active_dl = _planned_file(ci, 480.0, {
         "rows": {f"3.12:{f}#1/4": 50.0, f"3.12:{f}#2/4": 950.0, f"3.12:{f}#3/4": 50.0, f"3.12:{f}#4/4": 50.0},
@@ -756,12 +756,16 @@ def _assert_whole_and_alternate_deadlines(ci, tmp_path) -> None:
                 "seconds": 900.0, "members": [f"{f}::test_3", f"{f}::test_4"],
                 "graded": {"seconds": 850.0, "members": [f"{f}::test_6", f"{f}::test_7"]},
             },
-            f"3.12:{f}#@prepare-sm90": {"seconds": 900.0},
-            f"3.12:{f}#1/2@prepare-sm90": {"seconds": 900.0},
+            f"3.12:{f}#@prepare-sm90": {"seconds": 900.0}, f"3.12:{f}#1/2@prepare-sm90": {"seconds": 900.0},
         },
     })
     assert [e.get("unresolved_deadline") for e in active_dl] == [None, 900.0, 900.0, None]
     assert active_dl[3]["weight"] >= 850.0 and active_dl[0]["weight"] < 100.0
+    borrowed_dl = ci.borrowed({
+        "files": {f"3.12:{f}": 400.0},
+        "active_deadlines": {f"3.12:{f}": {"seconds": 700.0}, f"3.14:{f}": {"seconds": 950.0}},
+    }, "3.14")
+    assert borrowed_dl["active_deadlines"][f"3.14:{f}"]["seconds"] == 950.0
 
 
 def _assert_nonempty_shifted_members(ci, tmp_path) -> None:
@@ -827,56 +831,53 @@ def _assert_unrecorded_deadlines(ci, tmp_path) -> None:
     written(tmp_path, {"test_unrecorded_deadline.py": "def test_a(): pass\ndef test_b(): pass\n"})
     try:
         u_rows = {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0, f"3.12:{uf}#3/3": 50.0}
-        unrecorded_cut = [
-            (e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": u_rows}, file=uf)
-        ]
-        assert unrecorded_cut == [("1/3", 50.0), ("2/3", 900.0), ("3/3", 50.0)]
-        unrec_dl = [
-            (e["split"], e["weight"], e.get("unresolved_deadline"))
-            for e in _planned_file(ci, 480.0, {"rows": u_rows, "deadline_rows": [f"3.12:{uf}#2/3"]}, file=uf)
-        ]
-        assert unrec_dl == [("1/3", 50.0, 900.0), ("2/3", 50.0, 900.0), ("3/3", 50.0, 900.0)]
-        unrec_partial_dl = [
-            (e["split"], e["weight"], e.get("unresolved_deadline"))
-            for e in _planned_file(ci, 480.0, {
-                "rows": {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0},
-                "deadline_rows": [f"3.12:{uf}#2/3"],
-            }, file=uf)
-        ]
-        assert unrec_partial_dl == [("1/3", 50.0, 900.0), ("2/3", 50.0, 900.0), ("3/3", 50.0, 900.0)]
-        unrec_unp = [
-            (e["split"], e["weight"], e.get("unresolved_deadline"))
-            for e in _planned_file(ci, 480.0, {
-                "rows": {f"3.12:{uf}#1/3": 200.0, f"3.12:{uf}#2/3": 400.0},
-                "unproven_rows": [f"3.12:{uf}#2/3"],
-            }, file=uf)
-        ]
-        assert unrec_unp == [("1/3", 200.0, None), ("2/3", 200.0, None), ("3/3", 200.0, None)]
-        unrec_whole_fill = [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
-            "files": {f"3.12:{uf}": 900.0}, "rows": {f"3.12:{uf}#1/3": 80.0},
-        }, file=uf)]
-        assert unrec_whole_fill == [("1/3", 80.0), ("2/3", 410.0), ("3/3", 410.0)]
-        unrec_short_unp = _planned_file(
-            ci, 480.0, {"rows": {f"3.12:{uf}": 120.0}, "unproven_rows": [f"3.12:{uf}"]}, file=uf,
-        )
-        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_short_unp] == [
-            ("", 480.0, None),
-        ]
-        unrec_whole_dl = _planned_file(
-            ci, 480.0, {"rows": {f"3.12:{uf}": 900.0}, "deadline_rows": [f"3.12:{uf}"]}, file=uf,
-        )
-        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_whole_dl] == [
-            ("", 480.0, 900.0),
-        ]
-        unrec_split_unp = _planned_file(ci, 480.0, {
-            "rows": {f"3.12:{uf}#1/2": 45.0, f"3.12:{uf}#2/2": 45.0},
-            "unproven_rows": [f"3.12:{uf}#1/2", f"3.12:{uf}#2/2"],
-        }, file=uf)
-        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_split_unp] == [
-            ("", 480.0, None),
-        ]
+        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {"rows": u_rows}, file=uf)] == [
+            ("1/3", 50.0), ("2/3", 900.0), ("3/3", 50.0)]
+        for rows_in in (u_rows, {f"3.12:{uf}#1/3": 50.0, f"3.12:{uf}#2/3": 900.0}):
+            res = _planned_file(ci, 480.0, {"rows": rows_in, "deadline_rows": [f"3.12:{uf}#2/3"]}, file=uf)
+            assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in res] == [
+                ("1/3", 50.0, 900.0), ("2/3", 50.0, 900.0), ("3/3", 50.0, 900.0)]
+        unrec_unp = _planned_file(ci, 480.0, {
+            "rows": {f"3.12:{uf}#1/3": 200.0, f"3.12:{uf}#2/3": 400.0},
+            "unproven_rows": [f"3.12:{uf}#2/3"]}, file=uf)
+        assert [(e["split"], e["weight"], e.get("unresolved_deadline")) for e in unrec_unp] == [
+            ("1/3", 200.0, None), ("2/3", 200.0, None), ("3/3", 200.0, None)]
+        assert [(e["split"], e["weight"]) for e in _planned_file(ci, 480.0, {
+            "files": {f"3.12:{uf}": 900.0}, "rows": {f"3.12:{uf}#1/3": 80.0}}, file=uf)] == [
+            ("1/3", 80.0), ("2/3", 410.0), ("3/3", 410.0)]
+        for unp_in in (
+            {"rows": {f"3.12:{uf}": 120.0}, "unproven_rows": [f"3.12:{uf}"]},
+            {"rows": {f"3.12:{uf}#1/2": 45.0, f"3.12:{uf}#2/2": 45.0},
+             "unproven_rows": [f"3.12:{uf}#1/2", f"3.12:{uf}#2/2"]},
+        ):
+            got = [(e["split"], e["weight"], e.get("unresolved_deadline"))
+                   for e in _planned_file(ci, 480.0, unp_in, file=uf)]
+            assert got == [("", 480.0, None)]
+        for dl_whole in (
+            {"rows": {f"3.12:{uf}": 900.0}, "deadline_rows": [f"3.12:{uf}"]},
+            {"files": {f"3.12:{uf}": 900.0}, "deadline_files": [f"3.12:{uf}"]},
+        ):
+            got = [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
+                   for e in _planned_file(ci, 480.0, dl_whole, file=uf)]
+            assert got == [("", 480.0, 900.0, None)]
     finally:
         (tmp_path / uf).unlink(missing_ok=True)
+    # One-unit file with 900 s deadline keeps additive weight 150 s and never exports 900 s `work_seconds`.
+    of = "tests/test_one_unit_dl.py"
+    written(tmp_path, {"test_one_unit_dl.py": "def test_only(): pass\n"})
+    dur_path = tmp_path / "tests/test_durations.json"
+    old_dur = dur_path.read_text()
+    try:
+        dur_path.write_text(json.dumps({f"{of}::test_only": [150.0, None, 0]}))
+        for work_in, want_work in (({}, None), ({f"3.12:0:{of}::test_only": 140.0}, 140.0)):
+            got = _planned_file(ci, 480.0, {
+                "files": {f"3.12:{of}": 900.0}, "deadline_files": [f"3.12:{of}"],
+                **({"pytest_work": work_in} if work_in else {})}, file=of)
+            assert [(e["split"], e["weight"], e.get("unresolved_deadline"), e.get("work_seconds"))
+                    for e in got] == [("", 150.0, 900.0, want_work)]
+    finally:
+        dur_path.write_text(old_dur)
+        (tmp_path / of).unlink(missing_ok=True)
 
 
 def _assert_fine_and_unrecorded_deadlines(ci, tmp_path, monkeypatch, capsys) -> None:

@@ -711,10 +711,15 @@ def kept_words(task: str, files: Mapping[str, float], observed: str | None = Non
 
 
 def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], timings: dict,
-                      reading: "Reading") -> float | None:
+                      reading: "Reading", *,
+                      file_samples: Mapping[str, Any] | None = None) -> float | None:
     """Price executed pytest nodes, independent of their cut names and cache policy."""
     work = timings.get("pytest_work", {})
-    files = timings.get("files", {})
+    samples = (
+        file_samples
+        if file_samples is not None
+        else ci.packing.whole_file_samples([name for name, group in rows if not group], timings, python)
+    )
     prefix = f"{python}:{census}:"
     members = []
     parts = []
@@ -723,10 +728,10 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
         nodes = (ci.run_keys.members(name, group, reading) if group else reading.named(name)) if work else []
         members.extend(nodes)
         complete = complete and bool(nodes)
-        whole = files.get(ci.row(python, name, ""))
-        if not group and whole is not None:
+        whole_sample = samples.get(name) if not group else None
+        if whole_sample is not None and whole_sample.is_proven_complete():
             # The record of named nodes can lag collection; the whole file's measured cost includes new nodes.
-            parts.append(whole)
+            parts.append(whole_sample.seconds)
         elif nodes and all(prefix + n in work for n in nodes):
             parts.append(sum(work[prefix + n] for n in nodes))
         else:
@@ -779,7 +784,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                  else [name for name in every if name in ci.NEWEST_FILES])
         timings = ci.borrowed(timings, python)
         held = min(target, budget)
-        planned_files = file_weights(files, timings, python, recorded, target=held)
+        file_samples = ci.packing.whole_file_samples(files, timings, python)
+        planned_files = file_weights(files, timings, python, recorded, target=held, file_samples=file_samples)
         timed = {name: item.seconds for name, item in planned_files.items()}
         groups = file_groups(planned_files, held, recorded)
         # Each check-1 site its file's marks shard is a row of its own, its judge's.
@@ -838,8 +844,13 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             )
             tokens = [ci.kept_token(name, group, found[(name, group)]) if (name, group) in found else name
                       for name, group in held_rows]
-            seconds = (execution_seconds(python, stamped["census"], held_rows, timings, reading)
-                       if not any(row in found for row in held_rows) else None)
+            seconds = (
+                execution_seconds(
+                    python, stamped["census"], held_rows, timings, reading, file_samples=file_samples,
+                )
+                if not any(row in found for row in held_rows)
+                else None
+            )
             entries.append({"name": f"{python}-{index}", "python": python, "tests": " ".join(tokens),
                             "split": alone, **({"work_seconds": seconds} if seconds is not None else {}),
                             **({"unresolved_deadline": deadline} if deadline is not None else {}),
@@ -1018,12 +1029,13 @@ class PlannedGroup(NamedTuple):
 
 
 def file_weights(files: list[str], timings: dict, python: str, recorded, *,
-                 target: float | None = None) -> dict[str, PlannedFile]:
+                 target: float | None = None,
+                 file_samples: Mapping[str, Any] | None = None) -> dict[str, PlannedFile]:
     """Resolve each of `files` once under `python` from one parsed `CutHistory` map into one whole-file
     projection and one optional `ResolvedCut`, resolving alternate shard deadlines under the effective
     target limit without using a timeout pace to impute siblings."""
     histories = ci.cut_histories(files, timings, python)
-    timed = ci.measured_weights(files, timings, python, histories)
+    timed = ci.measured_weights(files, timings, python, histories, file_samples=file_samples)
     misses = [name for name, item in timed.items() if item is None]
     guessed = ci.estimated(misses, recorded.units, histories) if misses else {}
     if guessed:
