@@ -39,7 +39,7 @@ from .programs import (
     scan_body,
     scatter,
 )
-from .protocols import Counted, CountedParameters
+from .protocols import Counted, CountedParameters, CountedTraining
 
 
 class MissingFlopsCount(ValueError):
@@ -90,6 +90,56 @@ def _declared(kind: str, module: Counted | CountedParameters, lengths: np.ndarra
     held = np.asarray(lengths)
     key = (kind, id(module), held.dtype.str.encode() + repr(held.shape).encode() + held.tobytes())
     return _cache.holding(_counts, key, lambda: (module, float(count(held))), COUNTED)[1]
+
+
+def document_fork_lengths(valid: np.ndarray, documents: np.ndarray | None,
+                          parents: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Real token counts per packed document alongside each document's visible ancestor-chain length
+    (0 for unshared/root documents), preserving row separation."""
+    if documents is None:
+        row_lengths = np.sum(valid, axis=-1, dtype=np.int64)
+        return row_lengths, np.zeros_like(row_lengths)
+    lengths: list[int] = []
+    ancestors: list[int] = []
+    for row_i, (row, visible) in enumerate(zip(documents, valid, strict=True)):
+        docs, counts = np.unique(row[visible], return_counts=True)
+        if parents is None:
+            lengths.extend(counts.tolist())
+            ancestors.extend([0] * len(counts))
+            continue
+        by_doc = {int(doc): int(count) for doc, count in zip(docs, counts, strict=True)}
+        row_parents = parents[row_i]
+        for doc, count in zip(docs, counts, strict=True):
+            lengths.append(int(count))
+            total, cur, seen = 0, int(doc), set()
+            while 0 < cur <= len(row_parents):
+                parent = int(row_parents[cur - 1])
+                if parent <= 0 or parent in seen:
+                    break
+                seen.add(parent)
+                total += by_doc.get(parent, 0)
+                cur = parent
+            ancestors.append(total)
+    return np.asarray(lengths, np.int64), np.asarray(ancestors, np.int64)
+
+
+def forked_flops(model, lengths: np.ndarray, ancestors: np.ndarray, *,
+                 training: bool = False) -> float:
+    """Trunk FLOPs over packed documents of `lengths` tokens whose fork ancestors hold `ancestors`
+    visible prefix tokens: projections and recurrences run once per real token, while attention layers
+    include each continuation's cross-prefix pairs without double-counting shared-prompt projections."""
+    def count(seq: np.ndarray) -> float:
+        if training:
+            return (float(model.training_flops(seq)) if isinstance(model, CountedTraining)
+                    else 3.0 * counted_flops(model, seq))
+        return counted_flops(model, seq)
+
+    base = count(lengths)
+    forked = (lengths > 0) & (ancestors > 0)
+    if not np.any(forked):
+        return base
+    cont, anc = lengths[forked], ancestors[forked]
+    return base + max(0.0, count(anc + cont) - count(anc) - count(cont))
 
 
 def counted_flops(module: nn.Module | Counted, lengths: np.ndarray) -> float:

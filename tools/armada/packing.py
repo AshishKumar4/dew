@@ -255,12 +255,6 @@ def measured_weights(
     return measured
 
 
-def measured_cut(timings: dict, python: str, name: str) -> tuple[float, int] | None:
-    """What `name` took under `python` at the cut its rows in `timings` name, and that cut's count
-    (`cuts.measured_cut`, over its rows by their groups, `grouped_rows`)."""
-    return ci.cuts.measured_cut(ci.grouped_rows(timings.get("rows", {})).get((python, name), {}))
-
-
 def estimated(files: list[str], recorded: Mapping[str, list[float]],
               histories: Mapping[str, "CutHistory"]) -> dict[str, "Imputed"]:
     """For each of `files`, which no run measured whole or at every group of one cut (`measured_weights`
