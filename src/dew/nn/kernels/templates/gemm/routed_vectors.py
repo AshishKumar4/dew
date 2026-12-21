@@ -101,11 +101,13 @@ def _panel(matrix, bank, k, tile, valid, live, *, contiguous, aligned):
 
 
 def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation=None, limit=None,
-              contiguous: bool = False):
+              contiguous: bool = False, prologue=None, epilogue=None):
     """One strip of every bank per program. A vector splits over depth,
     with every step visited once, even for non-divisible split counts.
     A dense vmap can fold onto multiple uniform groups of several strips.
     `contiguous` banks lie `[expert, column, depth]` and are read so.
+    A dense row's entrywise `prologue` maps each loaded tile of its row and
+    its `epilogue` the fp32 sums, in the store or after a split's sum.
     """
     from dew.algebra.error import triton_dot
 
@@ -152,7 +154,10 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
                         triton.load(rows.at[span, k], mask=present[:, None] & valid[None, :], other=0))
             else:
                 left = (rows[source, k] if depth % step == 0 else
-                        triton.load(rows.at[source, k], mask=valid, other=0)).astype(jnp.float32)
+                        triton.load(rows.at[source, k], mask=valid, other=0))
+                if prologue is not None:
+                    left = _hooked(prologue, left.reshape(1, step)).reshape(step).astype(x.dtype)
+                left = left.astype(jnp.float32)
 
             def update(total, matrix):
                 block = _panel(matrix, (*stack, expert), k, tile, valid, live, contiguous=contiguous,
@@ -177,6 +182,8 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
             totals = tuple(jnp.sum(value, axis=1 if contiguous else 0) for value in totals)
         if fused:
             totals = (_activate(totals, dtype, activation, limit, tile=True),)
+        if epilogue is not None and not partial:
+            totals = tuple(_hooked(epilogue, total.reshape(1, columns)).reshape(columns) for total in totals)
         at = pl.ds(row, height) if batch else row
         position = (at, split, tile) if partial else (at, tile)
         for out, total in zip(outputs_, totals, strict=True):
@@ -205,6 +212,8 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
         sums = tuple(jnp.sum(value, axis=1) for value in products)
         if activation is not None:
             return (_activate(sums, dtype, activation, limit, tile=False),)
+        if epilogue is not None:
+            return tuple(epilogue(value).astype(dtype) for value in sums)
         # The combine widens these rows. Keep the intermediate rounding
         # even when XLA places the multiply in the reduction's fusion.
         if dtype != jnp.float32:
@@ -213,10 +222,19 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
     return products
 
 
-def dense(x, matrix, *, dtype):
-    """One dense matrix or a uniform vmap batch in its existing rank-three view."""
-    out, = _contract(x, (matrix,), None, None, name='dense_vector', dtype=dtype)
+def dense(x, matrix, *, dtype, contiguous: bool = False, prologue=None, epilogue=None):
+    """One dense matrix or a uniform vmap batch in its existing rank-three view, read with its depth
+    contiguous where it lies so, a row's side-free hooks (`_contract`) in the launch."""
+    out, = _contract(x, (matrix,), None, None, name='dense_vector', dtype=dtype, contiguous=contiguous,
+                     prologue=prologue, epilogue=epilogue)
     return out
+
+
+def _hooked(hook, tile):
+    """A launch's entrywise hook on `tile`, its calls opened into the kernel's own arithmetic."""
+    from dew.nn.kernels.fused_gemm import _inlined
+
+    return _inlined(jax.make_jaxpr(hook)(jax.ShapeDtypeStruct(tile.shape, tile.dtype)), tile)[0]
 
 
 def plan(tokens, banks, indices, weights, initial, layer, *, activation, limit, dropped: bool, dtype,

@@ -381,18 +381,35 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
 
 
 def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pins():
+    """A draw's rows through a dense matrix: a decode row's vector, a prompt's rows the template's tile,
+    a pin taken as named. A matrix laid depth-contiguous (`trans_rhs`, a one-row server's) reduces a decode
+    row along that depth where it lies, its hooks of no side operand in the vector launch, while a
+    prompt's rows keep the template's tile."""
     from dew.nn.kernels import gemm, generation, grouped_matmul, selection, tuning
+    from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks
+    from dew.nn.kernels.templates.hooks import Hook
     from dew.nn.kernels.templates.product import declared
     from dew.nn.moe import inference_exchanges
 
+    def doubled(rows):
+        return rows * 2
+
+    def plus_one(sums):
+        return sums + 1
+
     shape, dtype = jax.ShapeDtypeStruct, jnp.bfloat16
-    weight = shape((1, 2048, 256), dtype)
+    hooked = Hooks(prologue=doubled, epilogue=plus_one)
     with generation.assumed('sm103'), inference_exchanges():
-        for rows, route in ((1, 'vector'), (16, 'vector'), (64, 'mosaic')):
+        cases = ((1, False, NO_HOOKS, 'vector'), (16, False, NO_HOOKS, 'vector'),
+                 (64, False, NO_HOOKS, 'mosaic'), (1, True, NO_HOOKS, 'xla'), (1, True, hooked, 'vector'),
+                 (64, True, NO_HOOKS, 'mosaic'))
+        for rows, transposed, hooks, route in cases:
+            weight = shape((1, 256, 2048) if transposed else (1, 2048, 256), dtype)
             binding = grouped_matmul.gmm_call(shape((rows, 2048), dtype), weight, shape((1,), jnp.int32),
-                                               out_dtype=dtype, trans_rhs=False, interpret=False, dense=True)
+                                               out_dtype=dtype, trans_rhs=transposed, hooks=hooks,
+                                               interpret=False, dense=True)
             case = grouped_matmul.grouped_case(*binding, product=declared(dtype, None), whole=True)
-            assert selection.decided(grouped_matmul.GROUPED, case).kernel == route
+            assert selection.decided(grouped_matmul.GROUPED, case).kernel == route, (rows, transposed)
             op, ba = case.call.bound[grouped_matmul.MosaicGmm.name]
             pin = op.derived(ba, case.call.target)
             assert pin is not None
@@ -405,6 +422,13 @@ def test_decode_prices_the_dense_vector_against_the_issued_tile_and_respects_pin
         for rows in (x[:1], x):
             found = gemm.gemm(rows, w, None, out_dtype=dtype, interpret_on_cpu=True)
             np.testing.assert_array_equal(found, rows @ w)
+    with generation.assumed("sm103", interpreted=True), inference_exchanges(), generation.routes() as routes:
+        found = gemm.gemm(x[:1], w.T, None, transpose_rhs=True, prologue=Hook(doubled),
+                          epilogue=Hook(plus_one), out_dtype=dtype, interpret_on_cpu=True)
+    grouped = [route.kernel for route in routes if route.choice is generation.Choice.GROUPED_MATMUL]
+    assert grouped == ['vector'], grouped
+    np.testing.assert_array_equal(
+        found, plus_one(jnp.dot(doubled(x[:1]), w, preferred_element_type=jnp.float32)).astype(dtype))
 
 
 @pytest.mark.parametrize("mode", ["shared", "banked", "pullback"])
