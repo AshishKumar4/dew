@@ -1031,9 +1031,10 @@ def test_a_prompt_seated_behind_an_unadmitted_writer_of_its_page_computes_its_ow
     """Three slots over a prefix cache of pages of four, one prompt a step (`admission=1`): of three requests
     seated in one step, the first prefills; the second, whose full first page the third shares, waits for a
     later step, so the third names no page of the second's as written this step (`Pages.reserve`'s `whole`),
-    and withdrawn before its step, the second leaves the third to compute those keys itself: it draws what
-    it draws alone (row: the third read keys the withdrawn second never wrote)."""
-    lone = task(Sampling(temperature=0.0))
+    and withdrawn before its step, the second leaves the third to compute those keys itself, reading no
+    prompt token from a page (`prefix_hits`), and it draws what it draws alone (row: the third read keys the
+    withdrawn second never wrote)."""
+    lone = task(Sampling(temperature=1.0))
     server = Server.from_task(lone, slots=3, capacity=128, admission=1,
                               cache=PagedKV(page_size=4, pages=24, prefix_cache=True))
     first, second, third = (server.submit(prompt, 6, key=key)
@@ -1041,6 +1042,7 @@ def test_a_prompt_seated_behind_an_unadmitted_writer_of_its_page_computes_its_ow
     server.step()
     server.cancel(second)
     server.run()
+    assert server.prefix_hits == 0
     assert_same_draws(first.result(), lone("98765", 6, key=0))
     assert_same_draws(third.result(), lone("1234568", 6, key=2))
 
