@@ -195,14 +195,20 @@ def _split_slices(slices: Sequence[tuple[tuple[slice, ...], np.ndarray]]
 
 
 class _HostedArray(Protocol):
-    dtype: np.dtype
-    shape: tuple[int, ...]
-    shard_shape: tuple[int, ...]
-    slices: Sequence[tuple[tuple[slice, ...], np.ndarray]]
+    @property
+    def dtype(self) -> np.dtype: ...
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+    @property
+    def shard_shape(self) -> tuple[int, ...]: ...
+    @property
+    def slices(self) -> Sequence[tuple[tuple[slice, ...], np.ndarray]]: ...
 
 
 async def write_plane_arrays(
-    entries: Sequence[tuple[_HostedArray, ocp.type_handlers.ParamInfo, ocp.SaveArgs, Mapping[str, bool], bool]],
+    entries: Sequence[
+        tuple[_HostedArray, ocp.type_handlers.ParamInfo, ocp.SaveArgs, Mapping[str, bool], bool]
+    ],
     codec: PlaneCodec,
 ) -> None:
     """Write every plane-encoded array's Zarr planes atomically using background threads for `rotl1`."""

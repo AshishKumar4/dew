@@ -215,6 +215,42 @@ def _split_manifest_indices(params: Sequence[ocp.type_handlers.ParamInfo],
     return std_slots, plane_slots
 
 
+async def _plane_metadata(infos, base_metadata, *, with_sharding: bool):
+    """Shared metadata reader for `SubmeshArrays` and `PlaneNumpyArrays`, combining standard Zarr
+    metadata with `PLANES_MANIFEST` dtype and optional `_sharding` entries."""
+    if not infos:
+        return []
+    manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
+    if not manifest:
+        return await base_metadata(infos)
+    std_slots, plane_slots = _split_manifest_indices(infos, manifest)
+    out: list = [None] * len(infos)
+    if std_slots:
+        for i, meta in zip(std_slots, await base_metadata([infos[i] for i in std_slots]), strict=True):
+            out[i] = meta
+    if plane_slots:
+        exp_params = [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_slots]
+        if with_sharding:
+            exp_metas, sharding_map = await asyncio.gather(
+                ocp.type_handlers.NumpyHandler().metadata(exp_params),
+                read_json_manifest(infos[0], SHARDINGS))
+        else:
+            exp_metas, sharding_map = await base_metadata(exp_params), {}
+        for i, exp_meta in zip(plane_slots, exp_metas, strict=True):
+            key = manifest_key(infos[i].name)
+            desc = manifest[key]
+            assert isinstance(desc, Mapping)
+            extra = {}
+            if with_sharding:
+                raw_sharding = sharding_map.get(key)
+                sharding = (_parse_sharding_metadata(raw_sharding)
+                            if isinstance(raw_sharding, str | Mapping) else None)
+                extra["sharding"] = sharding
+            out[i] = dataclasses.replace(
+                exp_meta, name=infos[i].name, dtype=dtype_from_name(str(desc["dtype"])), **extra)
+    return out
+
+
 class SubmeshArrays(ocp.type_handlers.ArrayHandler):
     """Orbax's `ArrayHandler`, which also writes and reads an array on a strict part of the pool (module
     docstring) and large float tensors under `PlaneCodec`: the processes that hold it write its shards and
@@ -338,33 +374,7 @@ class SubmeshArrays(ocp.type_handlers.ArrayHandler):
         return futures
 
     async def metadata(self, infos):
-        if not infos:
-            return []
-        manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
-        if not manifest:
-            return await super().metadata(infos)
-        std_slots, plane_slots = _split_manifest_indices(infos, manifest)
-        out: list = [None] * len(infos)
-        if std_slots:
-            for i, meta in zip(std_slots, await super().metadata([infos[i] for i in std_slots]),
-                               strict=True):
-                out[i] = meta
-        if plane_slots:
-            exp_params = [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_slots]
-            exp_metas, sharding_map = await asyncio.gather(
-                ocp.type_handlers.NumpyHandler().metadata(exp_params),
-                read_json_manifest(infos[0], SHARDINGS))
-            for i, exp_meta in zip(plane_slots, exp_metas, strict=True):
-                key = manifest_key(infos[i].name)
-                desc = manifest[key]
-                assert isinstance(desc, Mapping)
-                raw_sharding = sharding_map.get(key)
-                sharding = (_parse_sharding_metadata(raw_sharding)
-                            if isinstance(raw_sharding, str | Mapping) else None)
-                out[i] = dataclasses.replace(
-                    exp_meta, name=infos[i].name, dtype=dtype_from_name(str(desc["dtype"])),
-                    sharding=sharding)
-        return out
+        return await _plane_metadata(infos, super().metadata, with_sharding=True)
 
     async def _deserialize_standard(self, infos, args=None):
         # Orbax's own read where every array is placed where this process holds part of it.
@@ -477,26 +487,7 @@ class PlaneNumpyArrays(ocp.type_handlers.NumpyHandler):
     `restore(None)`) without placing them on a JAX device."""
 
     async def metadata(self, infos):
-        if not infos:
-            return []
-        manifest = await read_json_manifest(infos[0], PLANES_MANIFEST)
-        if not manifest:
-            return await super().metadata(infos)
-        std_slots, plane_slots = _split_manifest_indices(infos, manifest)
-        out: list = [None] * len(infos)
-        if std_slots:
-            for i, meta in zip(std_slots, await super().metadata([infos[i] for i in std_slots]),
-                               strict=True):
-                out[i] = meta
-        if plane_slots:
-            exp_metas = await super().metadata(
-                [infos[i].replace(name=f"{infos[i].name}/exp") for i in plane_slots])
-            for i, exp_meta in zip(plane_slots, exp_metas, strict=True):
-                desc = manifest[manifest_key(infos[i].name)]
-                assert isinstance(desc, Mapping)
-                out[i] = dataclasses.replace(exp_meta, name=infos[i].name,
-                                             dtype=dtype_from_name(str(desc["dtype"])))
-        return out
+        return await _plane_metadata(infos, super().metadata, with_sharding=False)
 
     async def deserialize(self, infos, args=None):
         if not infos:
