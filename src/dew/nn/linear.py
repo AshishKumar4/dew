@@ -245,7 +245,7 @@ def entered_conv1d(x, kernel, valid, documents, held, entered, *, bias=None, par
         padded = jnp.pad(x_in, ((0, 0), (taps_count - 1, 0), (0, 0))).astype(wide)
         real = jnp.asarray(valid_in, bool)
         docs = jnp.asarray(docs_in, jnp.int32)
-        # Each real token's count of the real tokens before it in its document, and the history slot it enters.
+        # Each real token's count of earlier real tokens in its document, and the history slot it enters.
         begins = real & (jnp.pad(docs, ((0, 0), (1, 0)), constant_values=-1)[:, :-1] != docs)
         rank = document_ranks(real, begins)
         slot = jnp.take_along_axis(jnp.asarray(entered, jnp.int32), jnp.maximum(docs - 1, 0), axis=1) - 1
