@@ -2025,7 +2025,7 @@ that block gathered, and its temporaries grew 1.8%, from 291.8 to 297.0
 MB. A 6-layer decoder whose loops run only twice, and so unroll whole,
 went from 20 of 30 to 10 of 27, with temporaries 13% larger (84.3 to 95.0
 MB). Its all-gathers stayed synchronous under both option sets. On two
-compile-only H100s, a looped block read sharded peaked 4.6% higher at O1
+compile-only H100s, a looped block read sharded peaked 4 to 5% higher at O1
 (5.42 to 5.68 GB for a 2-layer block, 6.13 to 6.38 GB for a 4-layer one).
 The same block read gathered was unchanged. That cost is past the headroom
 of a run planned within 4% of its devices, and a step that misses under
