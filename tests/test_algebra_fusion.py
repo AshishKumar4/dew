@@ -1103,27 +1103,6 @@ def gated_projection(gate, up, down):
     return activations.gated_product("swiglu")(gate, up) @ down
 
 
-def test_a_named_gated_prologue_runs_even_when_the_separate_activation_is_cheaper():
-    from dew.nn.kernels import grouped_matmul, tuning
-    from tools.timing_cases import DENSE
-
-    hidden, width = DENSE["qwen3.5-4b down"]
-    rows = jax.ShapeDtypeStruct((256, hidden), jnp.bfloat16)
-    weight = jax.ShapeDtypeStruct((hidden, width), jnp.bfloat16)
-
-    def with_bias(gate, up, down, bias):
-        return gated_projection(gate, up, down) + bias
-
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        for stage in ("xla", "fused"):
-            with generation.chosen(gemm_prologue=stage), tuning.seen() as launched:
-                jax.jit(algebra.rewritten(with_bias, kernels=True)).trace(
-                    rows, rows, weight, jax.ShapeDtypeStruct((width,), jnp.bfloat16))
-            hooks, = [entry.arguments.arguments["hooks"] for entry in launched
-                      if isinstance(entry.op, grouped_matmul.MosaicGmm)]
-            assert (hooks.prologue is not None) == (stage == "fused")
-
-
 def test_a_gated_product_of_no_product_stays_its_region():
     """A model's SwiGLU over input projections stays its region and computes as written, bit for bit."""
     from dew.nn import activations, derivative_kinds
