@@ -1477,6 +1477,7 @@ def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
 
     plain = tiny(num_layers=6, dtype="float32", mixture=Mixture(experts=4, top_k=2),
                  loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
+    init = jax.jit(plain.init)
 
     def results(model, *, train: bool):
         def output(params, rest, ids):
@@ -1494,7 +1495,7 @@ def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
     def draw(seed):
         rng = np.random.default_rng([16804, seed])
         ids = jnp.asarray(rng.integers(0, VOCAB, (8, 16)), jnp.int32)
-        variables = moved_reads(nn.unbox(plain.init(jax.random.key(seed), ids)), seed)
+        variables = moved_reads(nn.unbox(init(jax.random.key(seed), ids)), seed)
         rest = {name: tree for name, tree in variables.items() if name != "params"}
         return variables["params"], rest, ids, rng.standard_normal((8, 16, VOCAB)).astype(np.float32)
 

@@ -766,9 +766,11 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     counter-based row keys too, as the RBG implementation keys them (3617: every row's own stream, whatever
     slot it sits in, where vmap would draw them all from the first), served outside the context that made
     RBG the default, as an engine's thread serves it (3943; row 17578: rows a loop's passes drafted for,
-    seated beside drafted ones, held no pending token's leaf). Speculation over paged or chunked rows is
-    refused by name, and so is a reload with a row running, whose next block would open on the old
-    weights' logits."""
+    seated beside drafted ones, held no pending token's leaf); and over a pool of pages of four, each row
+    taking its pages as its blocks reach them and the pool's rows outgrowing it, a block's rejected keys left
+    past its row's cursor in its own pages (`kv_cache.committed`), every request draws the same. Speculation
+    over chunked rows or a prefix cache is refused by name, and so is a reload with a row running, whose next
+    block would open on the old weights' logits."""
     from dew.nn.backbones.decoder_stack import Loop
 
     if drafter == "depth":
@@ -786,7 +788,14 @@ def test_a_server_drafts_speculative_blocks_as_a_lone_call_does(temperature, dec
     server, tickets = served_by(server)
     for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), lone)
-    for options in ({"cache": PagedKV(page_size=16, pages=12)}, {"chunk": 3}):
+    pooled = PagedKV(page_size=4, pages=8, prefix_cache=False)
+    with contextlib.nullcontext() if keys is None else jax.default_prng_impl(keys):
+        paged = Server.from_task(bound, slots=4, capacity=128, admission=2, decode_steps=decode_steps,
+                                 cache=pooled)
+    paged, tickets = served_by(paged)
+    for ticket, lone in zip(tickets, [*alone, alone[2]], strict=True):
+        assert_same_draws(ticket.result(), lone)
+    for options in ({"cache": PagedKV(page_size=16, pages=12, prefix_cache=True)}, {"chunk": 3}):
         with pytest.raises(ValueError):
             Server.from_task(bound, slots=2, capacity=128, **options)
     server.submit(PROMPTS[0], 50, key=0)
@@ -1060,9 +1069,12 @@ def test_a_rollout_server_serves_its_policys_eos_ids_however_many_criteria_hold_
         served(3)
 
 
-WITHDRAWN_BUDGET = 40
-"""The tokens a request draws that another withdraws as it draws: three pages of 16 with its prompt, which a
-pool of four holds once."""
+WITHDRAWN_BUDGET = 24
+"""The tokens a request draws that another withdraws as it draws: beside a 33-token prompt, four pages of 16,
+which a pool of four holds once."""
+WITHDRAWN_PROMPTS = ("1234567890" * 3 + "123", "9876543210" * 3 + "987", "2468013579" * 3 + "246")
+"""Prompts of 33 tokens, each seated with its first draw in three pages of 16 (`PagedRows.seat`), so a pool of
+four seats one at a time."""
 
 
 def withdrawing_server(sampling: Sampling) -> Server:
@@ -1089,7 +1101,7 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     lone = task(sampling)
     server = withdrawing_server(sampling)
     running, waiting, dropped = (server.submit(prompt, WITHDRAWN_BUDGET, key=key)
-                                 for key, prompt in enumerate(PROMPTS[2:5]))
+                                 for key, prompt in enumerate(WITHDRAWN_PROMPTS))
     server.step()
     server.step()
     assert running.running() and (server.occupancy, server.queued) == (1, 2)
@@ -1099,7 +1111,7 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     with pytest.raises(CancelledError):
         running.result()
     assert dropped.cancelled() and not wait([running, waiting, dropped], timeout=0).not_done
-    assert_same_draws(waiting.result(), lone(PROMPTS[3], WITHDRAWN_BUDGET, key=1))
+    assert_same_draws(waiting.result(), lone(WITHDRAWN_PROMPTS[1], WITHDRAWN_BUDGET, key=1))
     assert server.steps < 2 * WITHDRAWN_BUDGET, server.steps
 
     paired = Server.from_task(dataclasses.replace(lone, n=2), slots=1, capacity=128)
@@ -1144,6 +1156,160 @@ def test_a_request_withdrawn_as_it_draws_gives_its_slot_and_pages_to_the_next():
     steps = emptied.steps
     emptied.step()
     assert emptied.steps == steps and (emptied.occupancy, emptied.queued) == (0, 0), emptied.steps
+
+
+PREEMPTED_BUDGET = 12
+"""The tokens each of `PROMPTS` draws over a pool of eight pages of 4: three rows seat in it, their draws
+outgrow it."""
+
+
+def alternating() -> Sampling:
+    """A sampled policy under a repetition penalty and a grammar alternating odd and even ids (`Grammar`), a
+    preempted row's draws read again as its history and its grammar state."""
+    from dew.sampling.guided import Grammar
+    from dew.sampling.strategies import Sample
+
+    classes = jnp.asarray(np.arange(VOCAB) % 2, jnp.int32)
+    transitions = jnp.asarray([[1, 2], [-1, 2], [1, -1]], jnp.int32)
+    return Sampling(temperature=0.8, repetition_penalty=1.25, strategy=Sample(Grammar(transitions, classes)))
+
+
+@pytest.mark.parametrize("sampling, decode_steps", [
+    (Sampling(temperature=0.0), 1), (Sampling(temperature=0.0), 2), (alternating(), 1),
+], ids=["greedy", "greedy-two-steps", "sampled-penalized-guided"])
+def test_a_pool_its_rows_outgrow_preempts_the_row_seated_last_which_draws_what_it_draws_alone(
+        sampling, decode_steps):
+    """A server of three slots over a pool of eight pages of 4, which its rows' prompts seat in, each row
+    taking its pages as its draws reach them (`PagedRows.grow`), and which their draws outgrow: the pool
+    preempts the row seated last (`Server._preempted`), which prefills its prompt and its draws again and
+    draws on from them, at its step, its key, its history and its grammar state (`Admission.steps`), the
+    draws a call in flight made there read by no row; every request draws what it draws alone, at one or
+    two iterations a call, greedily, or sampled under a repetition penalty and a grammar."""
+    lone = task(sampling)
+    server = Server.from_task(lone, slots=3, capacity=128, decode_steps=decode_steps,
+                              cache=PagedKV(page_size=4, pages=8))
+    budgets = [PREEMPTED_BUDGET] * len(PROMPTS)
+    tickets = workload(server.submit, budgets)
+    server.run()
+    assert server.preempted
+    for ticket, alone in zip(tickets, workload(lone, budgets), strict=True):
+        assert_same_draws(ticket.result(), alone)
+
+
+def test_a_pool_of_one_page_serves_a_request_whose_footprint_fills_it():
+    """A sampled request whose prompt fills a pool's one page of four and whose budget is one draw, which no
+    step feeds, fits it (`written_slots`: four slots), is seated holding that page alone and draws what it
+    draws alone; and one whose prompt fills its rows' whole capacity, 64 slots, with a budget of one fits
+    them, as a lone call's cache does (row: admission, seating and the capacity check at its ingress charged
+    a slot for every draw)."""
+    for capacity, prompt, pages in ((8, "1234", 1), (64, "123456789" * 7 + "1", 16)):
+        lone = task(Sampling(temperature=0.0), capacity=capacity)
+        server = Server.from_task(lone, slots=1, capacity=capacity,
+                                  cache=PagedKV(page_size=4, pages=pages, prefix_cache=False))
+        ticket = server.submit(prompt[:capacity], 1, key=0)
+        server.run()
+        assert_same_draws(ticket.result(), lone(prompt[:capacity], 1, key=0))
+
+
+def test_a_prompt_seated_behind_an_unadmitted_writer_of_its_page_computes_its_own_keys():
+    """Three slots over a prefix cache of pages of four, one prompt a step (`admission=1`): of three requests
+    seated in one step, the first prefills; the second, whose full first page the third shares, waits for a
+    later step, so the third names no page of the second's as written this step (`Pages.reserve`'s `whole`),
+    and withdrawn before its step, the second leaves the third to compute those keys itself, reading no
+    prompt token from a page (`prefix_hits`), and it draws what it draws alone (row: the third read keys the
+    withdrawn second never wrote)."""
+    lone = task(Sampling(temperature=1.0))
+    server = Server.from_task(lone, slots=3, capacity=128, admission=1,
+                              cache=PagedKV(page_size=4, pages=24, prefix_cache=True))
+    first, second, third = (server.submit(prompt, 6, key=key)
+                            for key, prompt in enumerate(("98765", "1234567", "1234568")))
+    server.step()
+    server.cancel(second)
+    server.run()
+    assert server.prefix_hits == 0
+    assert_same_draws(first.result(), lone("98765", 6, key=0))
+    assert_same_draws(third.result(), lone("1234568", 6, key=2))
+
+
+def test_speculative_rows_over_a_tight_pool_write_their_own_pages_alone_and_replay_their_unfed_draw():
+    """Sampled speculative blocks (`Speculative(block=3)`) over pages of four. A row whose budget's last token
+    would land past its footprint's pages (a prompt of three and a budget of six: eight slots, two pages)
+    writes no slot past them, its verify feeding no token past its budget's last (`block_step`) and every
+    table entry past a row's pages naming the null page (`NULL_PAGE`), so the row beside it, which holds the
+    pool's first page, draws what it draws alone. A pool its rows outgrow preempts the row seated last, which
+    seats again holding its last draw unfed (`Row.unfed`), as its next block feeds it first, and every
+    request draws what it draws alone."""
+    model = decoder().clone(max_seq_len=128, num_nextn_predict_layers=1)
+    lone = TextGeneration(model, initialized(model), RunProcessor(Digits()),
+                          sampling=Sampling(temperature=1.0, strategy=Speculative(block=3)))
+    beside = Server.from_task(lone, slots=2, capacity=128, admission=2,
+                              cache=PagedKV(page_size=4, pages=16, prefix_cache=False))
+    first, short = beside.submit("1234567", 24, key=0), beside.submit("123", 6, key=1)
+    beside.run()
+    assert_same_draws(first.result(), lone("1234567", 24, key=0))
+    assert_same_draws(short.result(), lone("123", 6, key=1))
+    tight = Server.from_task(lone, slots=3, capacity=128,
+                             cache=PagedKV(page_size=4, pages=8, prefix_cache=False))
+    budgets = [PREEMPTED_BUDGET] * len(PROMPTS)
+    tickets = workload(tight.submit, budgets)
+    tight.run()
+    assert tight.preempted
+    for ticket, alone in zip(tickets, workload(lone, budgets), strict=True):
+        assert_same_draws(ticket.result(), alone)
+
+
+def test_speculative_rows_take_the_pages_of_their_kept_draws_and_their_calls_in_flight():
+    """Sampled speculative blocks (`Speculative(block=4)`) over pages of four, long budgets: a row holds the
+    pages of its prompt and its kept draws and of at most what the call in flight and the next write
+    (`Row.held`, read back to its kept draws as each call is read, `Server._settle`), whatever its
+    proposals' rejections, and draws what it draws alone (row 19309: its held slots grew by every call's
+    whole block, rejected proposals among them, and a pool grew or preempted at the block's rate)."""
+    from dew.inference.serving import PagedRows
+
+    model = decoder().clone(max_seq_len=256, num_nextn_predict_layers=1)
+    lone = TextGeneration(model, initialized(model), RunProcessor(Digits()),
+                          sampling=Sampling(temperature=1.0, strategy=Speculative(block=4)))
+    server = Server.from_task(lone, slots=2, capacity=256,
+                              cache=PagedKV(page_size=4, pages=128, prefix_cache=False))
+    rows = server.rows
+    assert isinstance(rows, PagedRows)
+    tickets = [server.submit(prompt, 96, key=index) for index, prompt in enumerate(("12", "98"))]
+    while server.busy:
+        server.step()
+        for row in server._rows.values():
+            if row.prefilled == len(row.prompt):
+                kept = len(row.asked) + len(row.tokens)
+                assert len(row.pages) <= rows.needed(kept + 2 * server.written), (kept, len(row.pages))
+    for index, (ticket, prompt) in enumerate(zip(tickets, ("12", "98"), strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, 96, key=index))
+
+
+def test_a_server_pages_long_rows_itself_its_pool_growing_and_its_steps_reading_them_to_their_reach():
+    """A server whose caller names no cache, over rows of four times the measured crossover's capacity
+    (`SHARED_PAGES_FROM`), pages its rows itself (`_laid`): its pool begins at every slot's crossover of
+    pages and doubles as its rows' draws reach past them (`Server._grow_pool`), short of its most, each
+    decoding step reading its rows to the power of two their slots reach (`Dense.reach`), and every request
+    draws what it draws alone; a stack of recurrent mixers alone, which keeps no keys to page, holds its rows
+    whole."""
+    from dew.inference.serving import SHARED_PAGES_FROM, PagedRows, served_layout
+
+    capacity = 4 * SHARED_PAGES_FROM
+    lone = task(Sampling(temperature=0.0), capacity=capacity)
+    server = Server.from_task(lone, slots=3, capacity=capacity, decode_steps=4)
+    assert isinstance(server.rows, PagedRows)
+    begun = server.rows.pages[0].count
+    # Prompts a little short of the crossover, whose draws reach past every slot's first pages.
+    prompts = [str(key + 1) * (SHARED_PAGES_FROM - 8) for key in range(3)]
+    budgets = [24] * 3
+    tickets = [server.submit(prompt, budget, key=key)
+               for key, (prompt, budget) in enumerate(zip(prompts, budgets, strict=True))]
+    server.run()
+    assert begun < server.rows.pages[0].count < server.rows.most
+    for key, (ticket, prompt) in enumerate(zip(tickets, prompts, strict=True)):
+        assert_same_draws(ticket.result(), lone(prompt, budgets[key], key=key))
+    recurrent = decoder("recurrent").clone(max_seq_len=SHARED_PAGES_FROM)
+    laid = served_layout(TextGeneration(recurrent, initialized(recurrent)), SHARED_PAGES_FROM)
+    assert laid is not None and laid.page_size is None
 
 
 def test_a_one_slot_hybrid_server_seats_the_request_behind_a_finished_rows_kept_state_at_once():
@@ -1492,14 +1658,18 @@ def test_a_chunked_server_over_row_groups_shares_pages_below_the_crossover():
     """A server sharing prompts' pages (`PagedKV(shared=True)`) whose prompts prefill in pieces (`chunk`)
     over a mesh's two row groups keeps its pages below the measured crossover (`SHARED_PAGES_FROM`): whole
     rows prefill a piece only in the mixed admitting step, which row groups refuse, so the crossover is no
-    choice there (row 13539); each row draws what the task alone draws."""
+    choice there (row 13539); each row draws what the task alone draws. A pool of named pages its groups
+    cannot split whole (five over two) is refused by name, no page of it lost to the split."""
     from dew.inference.serving import SHARED_PAGES_FROM, PagedRows
 
     sampling = Sampling(temperature=0, eos_token_ids=EOS)
     lone = banked_task(sampling)
     alone = workload(lone)
     assert SHARED_PAGES_FROM > 128
-    server, tickets = served_alongside(banked_task(sampling, devices=2), cache=PagedKV(shared=True), chunk=16)
+    grouped = banked_task(sampling, devices=2)
+    server, tickets = served_alongside(grouped, cache=PagedKV(shared=True), chunk=16)
     assert server.groups == 2 and isinstance(server.rows, PagedRows)
+    with pytest.raises(ValueError):
+        Server.from_task(grouped, slots=4, capacity=128, cache=PagedKV(page_size=4, pages=5))
     for ticket, row in zip(tickets, [*alone, alone[2]], strict=True):
         assert_same_draws(ticket.result(), row)

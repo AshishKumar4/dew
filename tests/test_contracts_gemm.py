@@ -1085,8 +1085,11 @@ def test_a_transposed_hooks_custom_derivative_holds_every_order():
 
 def test_a_stored_expert_primal_holds_every_order():
     """A stored expert, its kernel gathered in bf16, differentiates as the dispatch over that kernel, its
-    sums' initial term (`expert_dispatch`'s `initial`) among what it differentiates."""
+    sums' initial term (`expert_dispatch`'s `initial`) among what it differentiates; and so does one whose
+    gather moves a step's bf16 copy of the kernel in its place (`narrowly`'s `copy`, a gathered loop's
+    master), the kernel itself never moved."""
     from dew.nn import moe
+    from dew.nn.sharding import narrowly
 
     indices = jnp.zeros((6,), jnp.int32)
 
@@ -1104,11 +1107,18 @@ def test_a_stored_expert_primal_holds_every_order():
     def plain(x, kernel, weights, initial):
         return run(x, indices, {"kernel": bank(kernel, gathered_whole)}, weights, initial)
 
+    def handed(x, kernel, weights, initial):
+        whole = bank(kernel, lambda shard, spec: narrowly(
+            lambda part: jax.lax.all_gather(part, "bank", axis=0, tiled=True), shard, jnp.bfloat16,
+            copy=shard.astype(jnp.bfloat16)))
+        return moe._stored_primal(run, x, indices, {"kernel": whole}, weights, initial)
+
     primals = normal_draw(597, (6, 16), (16, 4), (6,), (6, 4))
     direction = normal_draw(598, (6, 16), (16, 4), (6,), (6, 4))
     (cotangent,) = normal_draw(599, (6, 4))
-    assert_contract(stored, primals, direction, cotangent, "a stored expert primal", truth_fn=plain,
-                    plain_fn=plain, taking=BOUND_ORDERS)
+    for arm, label in ((stored, "a stored expert primal"), (handed, "a stored expert primal over its copy")):
+        assert_contract(arm, primals, direction, cotangent, label, truth_fn=plain, plain_fn=plain,
+                        taking=BOUND_ORDERS)
 
 
 def test_a_compute_read_holds_every_order():

@@ -1412,9 +1412,12 @@ class DecoderBlock(nn.Module):
         the bank of block summaries the looped pass before left (`cross_pass`), None in a first pass."""
         # Under the scope its rung's values are told by (`RUNG_SCOPE`), whichever rung it runs at; in a
         # spanned run whose reverse recomputes it, outside its checkpoint where its policy says so
-        # (`spanned_local`), as the rung computes, in its forward and its reverse's replay of it alike.
+        # (`spanned_local`), as the rung computes, in its forward and its reverse's replay of it alike, an
+        # offloading rung's host placement the span's own (`spanned.recomputed_pass` offloads its endpoints,
+        # `SPANNED_ENDPOINTS`): a checkpoint of its own there would recompute in the replay what the replay
+        # recomputes (row 19293).
         policy = self.remat
-        spanned = policy is not None and policy.spanned_local and not policy.offload and _SPAN_FORWARD.get()
+        spanned = policy is not None and policy.spanned_local and _SPAN_FORWARD.get()
         retained = () if policy is None or decode else (*policy.save, *policy.offload)
         offloaded = () if policy is None or decode else policy.offload
         # Ordinary training already saves the down projection's input. Its producer

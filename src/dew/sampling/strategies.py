@@ -425,6 +425,16 @@ class Sample:
             state, drawn, ops, transform, stopping, budget, self.grammar))
 
 
+def written_slots(prompt: int, budget: int, strategy: Strategy | None = None) -> int:
+    """The slots a row's cache ever holds, its write footprint, for a `prompt` and `budget` draws under
+    `strategy` (None, a token a step): a token a step or a speculative block a step feeds every draw but its
+    last, whose scores no draw reads (`_sample_rows`, `block_step`); a tree's or a beam's every draw. What a
+    caller's cache capacity is checked by (`dew.sampling.text.check_inputs`) and a server's pool admits, seats
+    and grows a row to (`dew.inference.serving_rows.Row.most`)."""
+    unfed = budget > 0 and (strategy is None or isinstance(strategy, Sample | Speculative))
+    return prompt + budget - unfed
+
+
 def _sample_rows(state: DecoderState, start: StepState, ops: DecodeOps,
                  transform: Callable[[StepState, jax.Array], jax.Array],
                  stopping: Callable[[StepState, jax.Array], Finish],
@@ -443,8 +453,10 @@ def _sample_rows(state: DecoderState, start: StepState, ops: DecodeOps,
         # import of the sampling stack.
         from dew.nn.kernels.templates.recurrence.step import donated_state
 
+        # A row feeds the token it drew where it draws again: the budget's last is fed by none
+        # (`written_slots`).
         with donated_state():
-            following = ops.advance(state, drew.token, active)
+            following = ops.advance(state, drew.token, active & (drew.committed.step < budget))
         carry = (following, dataclasses.replace(drew.committed, active=active & ~stopped),
                  terminated | (active & drew.finished.ended), drew.automaton)
         return carry, (drew.token, active, drew.behavior, drew.raw, drew.head)
@@ -1276,8 +1288,11 @@ def block_step(state: DecoderState, step: StepState, terminated: jax.Array, plan
     drafted = _drafted(plan, ops, state, step, keys, base, active, budget, transform, stopping, pending)
     states, candidates = drafted.steps, drafted.candidates
     proposed = jnp.stack(candidates, axis=1)
-    fed = jnp.stack([active & (origin + at < budget) & ((at == 0) | ~walking) for at in range(block_size)],
-                    axis=1)
+    # A slot is fed where a token past it is drawn: its scores are the next token's, so the budget's last
+    # token, which ends the row, is fed by none, and a row writes no slot past its footprint
+    # (`dew.inference.serving_rows.written_slots`).
+    fed = jnp.stack([active & (origin + at + 1 < budget) & ((at == 0) | ~walking)
+                     for at in range(block_size)], axis=1)
     after, verified, seen = verify(state, proposed, fed, staging=True)
     raw = [state.logits.astype(jnp.float32)] + [verified[:, at].astype(jnp.float32)
                                                 for at in range(block_size)]

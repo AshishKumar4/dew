@@ -609,6 +609,12 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
     if lanes is not None:
         last += (module.loop_memory.read(lanes, weights).astype(stream),)
     entered = shifted_anchor + held * point_sum.astype(stream)
+    if reads.bridge_init is not None:
+        # The entry moved toward the pass before's end, aligned, by its knots' gate (`LoopBridge`).
+        wide = at_least_fp32(anchor.dtype)
+        end = anchor.astype(wide) + point_sum.astype(wide)
+        gate, aligned = module.loop_bridge(end, over_streams(weights, anchor.ndim), stream)
+        entered = (entered.astype(wide) + gate * (aligned - anchor.astype(wide))).astype(stream)
     layers = module.loop_reads
     grouped = _grouped(module, reads, stack.keywords["train"], stack.keywords["decode"])
     if grouped and _spans(module, reads, span):

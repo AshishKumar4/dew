@@ -641,18 +641,6 @@ class SpanReads:
                             parameters)
 
 
-def split_finished(finished: jax.Array) -> tuple[jax.Array, ...]:
-    """The pass's finished sub-blocks' offsets `[blocks, ...]` split into its `blocks - 1` readable slots
-    (every slot but the last): one full-axis split transposes via `concatenate` rather than per-slot `pad`
-    + `add` fusions."""
-    blocks = finished.shape[0]
-    slots = blocks - 1
-    if slots <= 0:
-        return ()
-    parts = jax.lax.split(finished, (1,) * blocks, axis=0)[:slots]
-    return tuple(jnp.squeeze(part, axis=0) for part in parts)
-
-
 def split_period_rows(rows: LayerRows, index: jax.Array, *, groups: tuple[tuple[int, int], ...],
                       fixed_count: int, finished_count: int) -> tuple[LayerRows, ...]:
     """Pre-slice a sub-block's stacked `LayerRows` per run group `(start, size)` and fold each layer's
@@ -728,8 +716,11 @@ def span_reading(bank: SpanReads, fixed: tuple[jax.Array, ...], weights: jax.Arr
     """The reads of a sub-block of `bank`'s pass (its form: `eps`, `scaled`, `differential`), the
     `index`th, opened at `opened`, over the stream's `fixed` sources and the pass's finished sub-blocks'
     offsets `[blocks, ...]` (those from `index` on read as none) under the reads' row `weights`, its
-    layers' rows `parameters`: its sources the fixed ones and every finished slot but the last."""
-    return span_reading_slots(bank, fixed, split_finished(finished), weights, opened, index, parameters)
+    layers' rows `parameters`: its sources the fixed ones and every finished slot but the last (`split_slots`:
+    one split of the whole axis, its transpose a concatenation)."""
+    from .pass_rules import split_slots
+
+    return span_reading_slots(bank, fixed, split_slots(finished)[:-1], weights, opened, index, parameters)
 
 
 @struct.dataclass
@@ -988,14 +979,22 @@ def _batch_rows(at, value) -> int | None:
 
 
 def scalar_time_prefers_xla(values, at) -> bool:
-    """Whether a global per-pass scalar-time adapted read (`ndim(at) == 1`) prefers XLA departure with
-    batched fixed-source scores over the hooked shift launch on the active target."""
-    from .kernels import generation, grouped_cells
+    """Whether a global per-pass scalar-time adapted read (`ndim(at) == 1`) takes XLA departure with batched
+    fixed-source scores over the hooked shift launch: where no launch runs it (`_shift_launches`), where the
+    grouped products are named XLA's (`generation.chosen(grouped_matmul=...)`), and where none is named, on
+    a target whose receipt measured XLA ahead (`grouped_cells.adapted_shift_prefers_xla`); a named launch
+    (`'mosaic'`) takes the shift. The one decision the read (`anchored_departure`) and its pass's
+    fixed-source precompute (`looping._batched_fixed_scores`) both read (row 19292)."""
+    from .kernels import generation, grouped_cells, selection
 
-    return (jnp.ndim(at) == 1
-            and (not _shift_launches(values)
-                 or (generation.backend() == "gpu"
-                     and grouped_cells.adapted_shift_prefers_xla(generation.gpu_target().generation))))
+    if jnp.ndim(at) != 1:
+        return False
+    if not _shift_launches(values):
+        return True
+    if (named := selection.forced(generation.Choice.GROUPED_MATMUL)) is not None:
+        return named == 'xla'
+    return (generation.backend() == "gpu"
+            and grouped_cells.adapted_shift_prefers_xla(generation.gpu_target().generation))
 
 
 def _shift_launches(values) -> bool:

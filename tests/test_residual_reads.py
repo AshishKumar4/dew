@@ -80,8 +80,10 @@ def moved_reads(variables, seed: int):
 
 def moved_draw(model):
     """A check-1 draw of a looped `model`'s arms: seed `seed`'s variables, its reads drawn away from their
-    starts (`moved_reads`), and its token ids."""
-    return lambda seed: (moved_reads(model.init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed))
+    starts (`moved_reads`), and its token ids; every draw's variables of one compiled init, where an eager one
+    dispatches each primitive of a loop's init apart at every draw (row 19296)."""
+    init = jax.jit(model.init)
+    return lambda seed: (moved_reads(init(jax.random.key(seed), ids(seed=seed)), seed), ids(seed=seed))
 
 
 def reached(model, variables, params, tokens, name: str) -> bool:
@@ -357,11 +359,12 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
     from dew.nn.kernels.generation import chosen
 
     looped = _streamed_memory_loop()
+    init = jax.jit(looped.init)
 
     def draw(seed):
         tokens = ids(length=6, seed=seed)
         cotangent = jax.random.normal(jax.random.key(seed + 1), (*tokens.shape, VOCAB))
-        return moved_reads(looped.init(jax.random.key(seed), tokens), seed), tokens, cotangent
+        return moved_reads(init(jax.random.key(seed), tokens), seed), tokens, cotangent
 
     held = jax.jit(_stepped(looped))
 
@@ -510,6 +513,53 @@ def test_a_loop_memorys_every_table_trains(case):
     still = [jax.tree_util.keystr(path) for path, leaf in jax.tree_util.tree_leaves_with_path(grads)
              if not np.any(np.asarray(leaf))]
     assert not still, still
+
+
+def test_a_bridged_loop_trains_its_gate_and_refinement_and_holds_its_calibrated_alignment():
+    """A loop's bridge (`ResidualReads.bridge_init`, `pass_rules.LoopBridge`): each later pass's entry moves
+    toward the end of the pass before it, aligned, by its knots' gate, so the gate and the refinement's up
+    projection (drawn at zero, its down projection's gradient through it zero as drawn) take a gradient, and
+    the calibrated alignment its caller sets takes none; drawn, it moves a pretrained decoder's later passes
+    by its gate."""
+    rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
+    looped, tokens = decoder(Loop(3, step_norm=False, rule=rule)), ids()
+    variables = looped.init(jax.random.key(0), tokens)
+    unbridged = decoder(Loop(3, step_norm=False, rule=dataclasses.replace(rule, bridge_init=None)))
+    held = {**variables, "params": {name: leaf for name, leaf in variables["params"].items()
+                                    if name != "loop_bridge"}}
+    assert not np.array_equal(looped.apply(variables, tokens), unbridged.apply(held, tokens))
+
+    def loss(params):
+        return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
+
+    grads = jax.grad(loss)(variables["params"])["loop_bridge"]
+    trained = {name for name, leaf in grads.items() if np.any(np.asarray(leaf))}
+    assert trained == {"gate_logit", "adapter_b"}, trained
+
+
+def test_a_bridged_loop_rebound_over_a_loaded_source_draws_its_calibration_among_its_constants():
+    """A loaded decoder holding no bridge rebound onto one gaining a bridged loop (`Pretrained.with_model`)
+    draws the bridge's parameters, named fresh, and its calibration among its constants (`constants`, the
+    identity as drawn), which no fresh name lists and no optimizer holds; the rebound model applies, and a
+    source holding a calibration keeps its own rebound again (row: the rebind drew parameters alone, and the
+    bridge read constants the source never held)."""
+    from pathlib import Path
+
+    from dew.interop import Pretrained
+
+    source = Path(__file__).with_name("fixtures") / "hf" / "qwen35-tiny"
+    loaded = Pretrained.load(str(source), dtype="float32")
+    looped = loaded.model.with_passes(2, (1, 4))
+    rule = ResidualReads(1, PassReads(3), bridge_init=0.08, bridge_rank=4)
+    bridged = loaded.with_model(looped.with_loop(dataclasses.replace(looped.loop, rule=rule)), key=0)
+    held = bridged.variables["constants"]["loop_bridge"]
+    assert np.array_equal(np.asarray(held["align_matrix"], np.float32), np.eye(held["align_matrix"].shape[0]))
+    assert not any("align" in name for name in bridged.fresh), bridged.fresh
+    bridged.model.apply(bridged.variables, jnp.zeros((1, 4), jnp.int32))
+    calibrated = {**bridged.variables, "constants": {**bridged.variables["constants"], "loop_bridge": {
+        **held, "align_scale": np.full_like(np.asarray(held["align_scale"]), 2.0)}}}
+    again = dataclasses.replace(bridged, variables=calibrated).with_model(bridged.model, key=1)
+    assert np.all(np.asarray(again.variables["constants"]["loop_bridge"]["align_scale"]) == 2.0)
 
 
 def _earlier(node):
@@ -1576,6 +1626,27 @@ def test_an_adapted_loops_shift_launches_on_each_shards_rows(rows):
     _assert_shifts_launch(launched, tokens.size // rows, 3 * 8, looped.emb_features, looped.dtype)
 
 
+def test_a_b300s_scalar_time_adapted_read_takes_xla_departure_only_where_no_grouped_kernel_is_named():
+    """A scalar-time adapted read (`at` `[rows]`, one weight a pass) on a B300, whose receipt measured XLA's
+    departure ahead of the hooked shift (`grouped_cells.adapted_shift_prefers_xla`), takes XLA's departure
+    where no grouped kernel is named or XLA's is, and the shift's launch where the grouped products are named
+    Mosaic's (`generation.chosen(grouped_matmul='mosaic')`): the one decision the read and its pass's
+    fixed-source precompute read (`scalar_time_prefers_xla`; row 19292: the receipt overrode a named
+    kernel)."""
+    from dew.nn.attention_residuals import scalar_time_prefers_xla
+    from dew.nn.kernels import generation
+
+    values = tuple(jnp.zeros((2, 8, 128), jnp.bfloat16) for _ in range(3))
+    at = jnp.zeros((3,), jnp.float32)
+    with generation.assumed("sm103"):
+        automatic = scalar_time_prefers_xla(values, at)
+        with generation.chosen(grouped_matmul="mosaic"):
+            named = scalar_time_prefers_xla(values, at)
+        with generation.chosen(grouped_matmul="xla"):
+            portable = scalar_time_prefers_xla(values, at)
+    assert automatic and not named and portable
+
+
 def test_an_adapted_reads_shift_reads_its_one_adapter_matrix_by_batch_rows_and_sums_its_gradient_once():
     """An adapted anchored read (`attention_residuals._adapted_shift`) whose time rows weigh each of two
     batch rows apart (`at` `[2, rows]`: a refined walk's rows each at its own time), differentiated, lowered
@@ -2163,7 +2234,8 @@ def test_a_span_stages_its_sub_block_from_its_rows_types_alone():
 def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptors():
     """`RematPolicy.spanned_chunk` splits a periodic `spanned_local` sub-block into physical replay chunks
     (both even and uneven), preserving `SPANNED_ENDPOINTS`, auxiliary sows, Flax interceptors, and Check 1
-    float64 gradient parity across Pass 1 and a later pass in BF16. Every draw's variables come of one
+    float64 gradient parity across Pass 1 and two later passes in BF16, the later ones reading each of the
+    rule's two knots and the memory carried between them (row 19319). Every draw's variables come of one
     compiled init: an eager one dispatched each primitive of the loop's init apart at each of the gate's
     draws, 8 s and a cache of programs a draw, which ran the site to 596 s and its process to 6.6 GB (row
     19296)."""
@@ -2192,7 +2264,7 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
         "vocab_size": VOCAB, "num_layers": 8, "emb_features": 64, "num_heads": 4,
         "num_kv_heads": 2, "head_dim": 16, "mlp_features": 128, "tie_embeddings": False,
         "mixture": Mixture(experts=4, top_k=2),
-        "loop": Loop(steps=2, step_norm=False, remat=True, backprop_steps=2, sampler="exp", rule=rule),
+        "loop": Loop(steps=3, step_norm=False, remat=True, backprop_steps=3, sampler="exp", rule=rule),
     }
     base_pol = dataclasses.replace(REMAT_POLICIES["save_dot_with_context_except_mlp"], spanned_local=True)
     m_ref = CausalTransformer(**base_kw, dtype=jnp.bfloat16, remat=base_pol)
@@ -2264,7 +2336,45 @@ def test_spanned_chunk_matches_unchunked_with_uneven_chunks_sows_and_interceptor
                                                         spanned_local=True, spanned_chunk=3))
     truth_step = _step(m_f64, dt=jnp.float64)
     for m_chk, lbl in ((m_c2, "spanned_chunk=2 bf16"), (m_off, "spanned_chunk=3 offload bf16")):
-        assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step)
+        # Each row held to its own float64 value, no cancelling row sized by its terms (`terms=False`): the
+        # stricter verdict, where sizing them walked the float64 program, 300 s of the site's 420.
+        assert_as_exact(_step(m_chk), dew_path(_step(m_ref)), draw, lbl, seeds=8, truth_fn=truth_step,
+                        terms=False)
+
+
+def test_a_spanned_local_rung_offloading_a_residual_replays_its_layers_outside_their_checkpoints():
+    """A `spanned_local` rung of replay chunks of two that offloads a named residual (`Residual.Q_PROJ`)
+    runs a span's layers outside their checkpoints as the same rung offloading none does, its host placement
+    the span's own (`recomputed_pass` offloads its `SPANNED_ENDPOINTS`): no checkpoint of a layer its
+    replay would recompute again (row 19293: an offload list turned `spanned_local` off, a checkpoint a
+    layer inside the chunks' replay)."""
+    from jax.extend.core import primitives
+
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.programs import equations
+    from dew.nn.residuals import Residual
+
+    rule = ResidualReads(block_size=4, read_at=TimeReads(knots=2, anchor_shift=True), adapter_rank=4)
+    kw = {"vocab_size": VOCAB, "num_layers": 8, "emb_features": 64, "num_heads": 4, "num_kv_heads": 2,
+          "head_dim": 16, "mlp_features": 128, "dtype": jnp.bfloat16,
+          "loop": Loop(steps=4, step_norm=False, remat=True, backprop_steps=4, sampler="exp", rule=rule)}
+    tok = ids(length=16, seed=5)
+    variables = CausalTransformer(**kw).init(jax.random.key(5), tok, train=True)
+    local = RematPolicy(save=(Residual.O_PROJ,), spanned_local=True, spanned_chunk=2)
+
+    def checkpoints(remat: RematPolicy) -> int:
+        model = CausalTransformer(**kw, remat=remat)
+
+        def loss(params):
+            return jnp.sum(jnp.asarray(model.apply({**variables, "params": params}, tok, train=True),
+                                       jnp.float32))
+
+        traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
+        return sum(eqn.primitive is primitives.remat_p for eqn in equations(traced.jaxpr))
+
+    # A span's layers checkpointed apart where the rung keeps none local: the spans run here.
+    apart = checkpoints(dataclasses.replace(local, spanned_local=False, spanned_chunk=None))
+    assert checkpoints(dataclasses.replace(local, offload=(Residual.Q_PROJ,))) == checkpoints(local) < apart
 
 
 def test_span_offsets_shared_slots_cancelling_cotangents():

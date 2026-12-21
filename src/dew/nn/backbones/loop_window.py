@@ -33,7 +33,15 @@ from dew.batch import sows_appended
 from dew.layout import coordinates as build_coordinates
 
 from ..attention_residuals import SpannedBundle, SpannedRecord
-from ..derivatives import Realization, Statement, bind, differentiable, on_own_mesh, zero_cotangent, zero_like
+from ..derivatives import (
+    Realization,
+    Statement,
+    added_cotangent,
+    bind,
+    differentiable,
+    zero_cotangent,
+    zero_like,
+)
 from ..dropout import adapter_dropout
 from ..host_memory import fetched, fetched_at, on_host
 from ..inputs import AttentionMetadata
@@ -524,13 +532,6 @@ def _window_dedup_forward(staged: _StagedWindow, w, s, o, rngs_in, x0, b0, bf0, 
     return (final_carry, sows_all), (init_ep_saved, x_ins, b_no_ep_ins, bf_ins, out_eps, extras)
 
 
-def _ct_add(acc, grad):
-    """Accumulate `grad` into `acc` under `acc`'s own abstract mesh so caller-mesh leaves on `Auto` never
-    collide with an enclosing `Explicit` region context."""
-    with on_own_mesh(acc):
-        return jnp.add(acc, grad)
-
-
 def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, cotangent, live):
     """Reverse scan for `_dedup_window_passes`: reads `ep_in` from `init_ep` / `out_eps[t - 1]` (fetching
     from host memory when offloaded), hands `out_eps[t]` and its typed `SpannedBundle` directly to
@@ -582,9 +583,8 @@ def _window_dedup_pulled(staged: _StagedWindow, window: int, saved, operands, co
             _, pull = jax.vjp(step_diff, w, s_diff, o_diff, x_in, b_in, bf_in, r_i, op_diff, h_diff)
             d_w, d_s, d_o, d_x, d_b, d_bf, d_r, d_op, d_h = pull((dc, d_sow_restored))
             return (
-                ((d_x, d_b, d_bf), jax.tree.map(_ct_add, dw_a, d_w), jax.tree.map(_ct_add, ds_a, d_s),
-                 jax.tree.map(_ct_add, do_a, d_o), jax.tree.map(_ct_add, dop_a, d_op),
-                 jax.tree.map(_ct_add, dh_a, d_h)),
+                ((d_x, d_b, d_bf), *(jax.tree.map(added_cotangent, held, arrived) for held, arrived in (
+                    (dw_a, d_w), (ds_a, d_s), (do_a, d_o), (dop_a, d_op), (dh_a, d_h)))),
                 d_r,
             )
 
