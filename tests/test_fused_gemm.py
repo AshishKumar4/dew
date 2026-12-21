@@ -180,6 +180,30 @@ def _weight_gradient(x, dy):
     return jax.lax.dot_general(x, dy, ((rows, rows), ((), ()))).astype(jnp.float32)
 
 
+def test_a_split_fp32_weight_gradient_finishes_in_the_last_product():
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def step(x, dy):
+        return -jax.lax.dot_general(x, dy, (((0,), (0,)), ((), ())), precision=jax.lax.Precision.HIGHEST)
+
+    rng = np.random.default_rng(19214)
+    # The low bits of x contribute nonzero terms before the last part.
+    # Every integer numerator and the final sum are exact in float32.
+    x = jnp.asarray(rng.integers(-320, 321, (256, 128)), jnp.float32) / 256
+    dy = jnp.asarray(rng.integers(-8, 9, (256, 128)), jnp.float32)
+    with (generation.assumed("sm100", interpreted=True), generation.chosen(gemm_epilogue="fused"),
+          tuning.seen() as seen):
+        result = jax.jit(algebra.rewritten(step, kernels=True))(x, dy)
+    parts = [c.arguments.arguments for c in seen if isinstance(c.op, grouped_matmul.MosaicTgmm)]
+    assert len(parts) > 1
+    stores = [part for part in parts if part["hooks"].epilogue is not None]
+    store, = stores
+    previous, = store["epilogue_operands"]
+    assert previous.shape == (1, *result.shape)
+    np.testing.assert_array_equal(result, step(x, dy))
+
+
 def test_a_weight_gradient_can_request_its_store_on_a_measured_xla_cell():
     from dew import algebra
     from dew.nn.kernels import grouped_matmul, tuning
