@@ -92,6 +92,15 @@ def _activate(values, dtype, activation, limit, *, tile: bool):
     return product(*activations.swiglu_clamped(gate, up, limit))
 
 
+def _panel(matrix, bank, k, tile, valid, live, *, contiguous, aligned):
+    """Address the matrix and its edge mask in the bank's physical order."""
+    position = (*bank, tile, k) if contiguous else (*bank, k, tile)
+    if aligned:
+        return matrix[position]
+    mask = valid[:, None] & live[None, :]
+    return triton.load(matrix.at[position], mask=mask.T if contiguous else mask, other=0)
+
+
 def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation=None, limit=None):
     """One strip of every bank per program. A vector splits over depth,
     with every step visited once, even for non-divisible split counts.
@@ -146,12 +155,8 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
                         triton.load(rows.at[source, k], mask=valid, other=0)).astype(jnp.float32)
 
             def update(total, matrix):
-                position = (*stack, expert, tile, k) if contiguous else (*stack, expert, k, tile)
-                if depth % step == width % columns == 0:
-                    block = matrix[position]
-                else:
-                    mask = valid[:, None] & live[None, :]
-                    block = triton.load(matrix.at[position], mask=mask.T if contiguous else mask, other=0)
+                block = _panel(matrix, (*stack, expert), k, tile, valid, live, contiguous=contiguous,
+                               aligned=depth % step == width % columns == 0)
                 if batch:
                     return total + triton_dot(left, block)
                 vector = left[None, :] if contiguous else left[:, None]
@@ -183,10 +188,9 @@ def _contract(x, matrices, ids, layer, *, name, dtype, dropped=False, activation
                 out[position] = value
 
     shape = outputs.output(stored, count, *((splits,) if partial else ()), width)
-    read = count * depth * tiles * x.dtype.itemsize
-    read += strips * depth * width * sum(bank.dtype.itemsize for bank in matrices)
-    if ids is not None:
-        read += ids.size * tiles * splits * ids.dtype.itemsize
+    read = (count * depth * tiles * x.dtype.itemsize
+            + strips * depth * width * sum(bank.dtype.itemsize for bank in matrices)
+            + (0 if ids is None else ids.size * tiles * splits * ids.dtype.itemsize))
     stores = 1 if fused else len(matrices)
     values = count * width
     estimate = pl.CostEstimate(flops=2 * values * len(matrices) * depth,

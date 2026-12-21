@@ -15,17 +15,18 @@ import dataclasses
 import functools
 import logging
 from collections.abc import Callable, Hashable, Mapping
+from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn, struct
 from jax._src import config as jax_config
+from jax._src.interpreters import pxla
 from jax.experimental import checkify
 from jax.experimental.layout import Format, Layout
 from jax.sharding import Mesh, NamedSharding, PartitionSpec, Sharding
 
-from dew import _cache
 from dew.batch import Variables, unboxed
 from dew.inference.tasks import merge_sized
 from dew.layout import coordinates, real_slots
@@ -778,7 +779,7 @@ def _bound_weights(compiled: jax.stages.Compiled, params: Variables) -> jax.stag
     """
     call = compiled._params
     prefix = [*call.const_args, *jax.tree.leaves(params)]
-    descriptor = call.executable._unloaded_executable
+    descriptor = cast(pxla.MeshExecutable, call.executable)._unloaded_executable
     dynamic = descriptor.dispatch_in_layouts[len(prefix):]
     dispatch = dataclasses.replace(descriptor, dispatch_in_layouts=(None,) * len(prefix) + tuple(dynamic))
     args, kwargs = compiled.args_info

@@ -882,19 +882,22 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     else:
         d_activated, d_w_down, *_ = backward(out_dtype, interpret, (activated, w_down, group_blocks),
                                             cotangent)
-    if joined is not None:
-        from dew.nn.kernels.templates.gemm import pulled
+    # Form the activation's derivative at the rounded projections. A
+    # shared FP32 gate slope would otherwise live across both down dots.
+    # The grouped chain keeps the two outputs in its joined layout.
+    from dew.nn.kernels.templates.gemm import pulled
 
-        # The grouped chain has already laid every expert's zero rows in
-        # whole blocks. Its gate and up share the projection's layout.
-        packed = pulled.launched(activation, out_dtype, d_activated, products[0], products[1:], None,
-                                 interpret_on_cpu=interpret, packed=together)
-        dy = jnp.concatenate(pull(d_activated), axis=-1) if packed is None else packed[0]
+    gradients = pulled.launched(activation, out_dtype, d_activated, products[0], products[1:], None,
+                                interpret_on_cpu=interpret, packed=together) if len(products) > 1 else None
+    if joined is not None:
+        dy = jnp.concatenate(pull(d_activated), axis=-1) if gradients is None else gradients[0]
         d_x, d_w = joined(x, w_ins, group_blocks, dy, interpret)
         pieces = d_w if isinstance(d_w, tuple) else jnp.split(d_w, len(w_ins), axis=-1)
         return d_x, tuple(part.astype(w.dtype) for part, w in zip(pieces, w_ins, strict=True)), d_w_down
+    if gradients is None:
+        gradients = pull(d_activated)
     pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks), masked(d_product))
-                   for w_in, d_product in zip(w_ins, pull(d_activated), strict=True)]
+                   for w_in, d_product in zip(w_ins, gradients, strict=True)]
     d_x = functools.reduce(jnp.add, [d_rows for d_rows, *_ in pulled_back])
     return d_x, tuple(d_w for _, d_w, *_ in pulled_back), d_w_down
 
