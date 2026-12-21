@@ -517,7 +517,7 @@ def _case(lhs, rhs, group_sizes, hooks: tuple, summed_as: tuple, options: dict, 
                             formation=counts, **called)
     parts = None if before[0] is not None or len(dtypes) > 1 else functools.partial(
         in_bf16, lhs, rhs, group_sizes, *before, *hooks, several=False, stages=stages, **called)
-    formed, plan = parts_route(own, counts, whole, parts, stages=stages)
+    formed, plan = parts_route(own, counts, whole, parts, stages=stages, epilogue=hooks[0])
     if plan is None or parts is None:
         call, product = own(formed=formed)
     else:
