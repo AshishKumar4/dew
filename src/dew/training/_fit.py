@@ -312,7 +312,8 @@ class FitPlan:
                      dict[str, EvalSuite]]:
         """`fit`'s log, validation and checkpoint cadences, its `checkpoints`' local one
         (`Checkpoints.local_every`), and its suites' (`validation_suites`), each
-        written as steps, a duration, `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
+        written as steps, a list of steps (`AtSteps`, `steps:a,b`; a log's cadence recurs), a duration,
+        `'checkpoint'` (`eval_every`), or a share of the run such as "5%"."""
         def cadence(value, name: str) -> Cadence:
             return every_step(value, steps, tokens, accumulation, name=name, examples=examples)
 
@@ -329,8 +330,6 @@ class FitPlan:
             raise ValueError(f"log_every must be a positive cadence, got {log_every!r}")
         saved = checkpoint_every if isinstance(checkpoint_every, datetime.timedelta) else cadence(
             checkpoint_every, "checkpoint_every")
-        if isinstance(saved, AtSteps):
-            raise ValueError(f"checkpoint_every does not accept step lists, got {checkpoint_every!r}")
         evaluated = eval_cadence(eval_every, "eval_every", saved)
         suites = {
             name: dataclasses.replace(suite, every=eval_cadence(suite.every, f"{name}'s every", saved))
@@ -1431,7 +1430,7 @@ class FitArguments(TypedDict, total=False):
     max_tokens: int | None
     log_every: int | str | Counted
     eval_every: int | str | Counted | None
-    checkpoint_every: int | str | Counted | datetime.timedelta | None
+    checkpoint_every: int | str | Counted | AtSteps | datetime.timedelta | None
     checkpoint_final: bool
     scored_to: str | os.PathLike[str] | None
     metrics: Sequence[Metric]

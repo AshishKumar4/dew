@@ -1245,7 +1245,8 @@ class Trainer(Generic[Loss, Effects]):
         from, which the run's checkpoints are. `cooldowns` branch the run into cooldowns, each scored by
         every suite as `cooldown/<split>/<metric>` and discarded (`dew.training.cooldown.Cooldowns`).
 
-        Every `checkpoint_every` steps (or "5%", `FitPlan.cadences`), the state and data position are written;
+        Every `checkpoint_every` steps (or "5%", or at the steps an `AtSteps` lists, `FitPlan.cadences`), the
+        state and data position are written;
         `checkpoint_final=True` also writes the final state, independently of that cadence. A duration is
         checked at each `log_every` step, so they are written at the first log step after that much time, and
         every `checkpoints.local_every` steps to the local directory. A preemption notice (a scheduler's
@@ -1355,7 +1356,7 @@ class Trainer(Generic[Loss, Effects]):
         max_tokens: int | None = None,
         log_every: int | str | Counted = 100,
         eval_every: int | str | Counted | AtSteps | None = None,
-        checkpoint_every: int | str | Counted | datetime.timedelta | None = None,
+        checkpoint_every: int | str | Counted | AtSteps | datetime.timedelta | None = None,
         checkpoint_final: bool = True,
         metrics: Sequence[Metric] = (),
         preview: bool = False,

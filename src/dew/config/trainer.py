@@ -270,8 +270,10 @@ class TrainerConfig:
     none of (a stream without a record count, a decision table a steps-bounded run reads) raises a
     ValueError, since the run can find no pass's end.
     """
-    checkpoint_every: Annotated[int | str | datetime.timedelta | None, _cadence_argument()] = PASSES
-    """The steps between checkpoints, with the same choices as `eval_every`, or a duration such as 30m.
+    checkpoint_every: Annotated[int | str | AtSteps | datetime.timedelta | None,
+                                _cadence_argument(step_list=True)] = PASSES
+    """The steps between checkpoints, with the same choices as `eval_every` but `checkpoint`, or a duration
+    such as 30m.
 
     A stream whose iterator cannot report its read position must train with None;
     the trainer refuses any other value for it.
@@ -411,7 +413,7 @@ class TrainerConfig:
             raise ValueError(f"--trainer.eval-every is steps, epoch, passes, checkpoint, steps:a,b or a "
                              f"share such as 5%, not {self.eval_every!r}")
         if (isinstance(self.checkpoint_every, str) and self.checkpoint_every not in _BASE_CADENCES
-                and not is_share(self.checkpoint_every)):
+                and not is_share(self.checkpoint_every) and parse_step_list(self.checkpoint_every) is None):
             object.__setattr__(self, 'checkpoint_every', duration(self.checkpoint_every))
         if self.stop is not None and not isinstance(self.stop, Pause | Plateau):
             # A record's stop no class reads (`registry._unnamed` keeps it as written) would train to the
@@ -553,16 +555,15 @@ class TrainerConfig:
         """Return the steps between validation passes over `data`, or None for never."""
         return self.interval(self.eval_every, dataset, "--trainer.eval-every")
 
-    def checkpoint_interval(self, dataset: Loader) -> int | str | Counted | datetime.timedelta | None:
-        """Return the steps, or a recorded duration such as 30m, between checkpoints."""
+    def checkpoint_interval(self, dataset: Loader
+                            ) -> int | str | Counted | AtSteps | datetime.timedelta | None:
+        """Return the steps, the steps listed, or a recorded duration such as 30m, between checkpoints."""
         value = self.checkpoint_every
         if isinstance(value, datetime.timedelta):
             if value.total_seconds() <= 0:
                 raise ValueError("checkpoint_every duration must be positive")
             return value
-        resolved = self.interval(self.checkpoint_every, dataset, "--trainer.checkpoint-every")
-        assert not isinstance(resolved, AtSteps)
-        return resolved
+        return self.interval(self.checkpoint_every, dataset, "--trainer.checkpoint-every")
 
     def interval(self, value, dataset: Loader, option: str) -> int | str | Counted | AtSteps | None:
         """A cadence (`eval_every`, `checkpoint_every`, a split's `RunConfig.val_every`) the command

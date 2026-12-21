@@ -340,20 +340,24 @@ def _check_unranked_opt_out_and_checkpoint_eval_cadence(tmp_path) -> None:
     tied_steps = sorted({at for at, scalars in tied_tracker.scalars if "near/loss" in scalars})
     assert tied_steps == [2, 4, 5], tied_steps
 
-    # Row 19190: CLI accepts `--trainer.eval-every checkpoint` and `steps:a,b` while rejecting them elsewhere.
+    # Row 19190: CLI accepts `--trainer.eval-every checkpoint` and step lists (`steps:a,b`) for evaluations
+    # and checkpoints alike; a log recurs, and only an evaluation follows the checkpoints.
     cfg = RunConfig.cli(["--trainer.eval-every", "checkpoint", "--trainer.checkpoint-every", "2"])
     assert cfg.trainer.eval_every == "checkpoint" and cfg.trainer.checkpoint_every == 2
-    cfg_steps = RunConfig.cli(["--trainer.eval-every", "steps:2,4"])
-    assert cfg_steps.trainer.eval_every == "steps:2,4"
-    steps_tracker = RecordingTracker()
-    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=steps_tracker).fit(
-        dataset(train=Training), steps=5, eval_every="steps:2,4", log_every=1, validation=two_suites())
+    cfg_steps = RunConfig.cli(
+        ["--trainer.eval-every", "steps:2,4", "--trainer.checkpoint-every", "steps:1,3"])
+    assert cfg_steps.trainer.eval_every == "steps:2,4" and cfg_steps.trainer.checkpoint_every == "steps:1,3"
+    steps_tracker, listed = RecordingTracker(), str(tmp_path / "listed")
+    Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0), tracker=steps_tracker,
+            checkpoints=Checkpoints(listed, keep=Keep(latest=5, ranked=False))).fit(
+        dataset(train=Training), steps=5, eval_every="steps:2,4", checkpoint_every="steps:1,3", log_every=1,
+        validation=two_suites())
     assert sorted({at for at, sc in steps_tracker.scalars if "near/loss" in sc}) == [2, 4, 5]
-    for bad_flag in ("--trainer.log-every", "--trainer.checkpoint-every"):
+    assert sorted(record.step for record in Checkpoints(listed).kept()) == [1, 3, 5]
+    for bad in (["--trainer.log-every", "checkpoint"], ["--trainer.checkpoint-every", "checkpoint"],
+                ["--trainer.log-every", "steps:2,4"]):
         with pytest.raises((SystemExit, ValueError)):
-            RunConfig.cli([bad_flag, "checkpoint"])
-        with pytest.raises((SystemExit, ValueError)):
-            RunConfig.cli([bad_flag, "steps:2,4"])
+            RunConfig.cli(bad)
     with pytest.raises(ValueError):
         Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0)).fit(
             dataset(train=Training), steps=3, checkpoint_every=None, eval_every="checkpoint",
