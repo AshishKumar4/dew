@@ -715,6 +715,8 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
     """Price executed pytest nodes, independent of their cut names and cache policy."""
     work = timings.get("pytest_work", {})
     files = timings.get("files", {})
+    deadline_files = set(timings.get("deadline_files", ()))
+    unproven_files = set(timings.get("unproven_files", ()))
     prefix = f"{python}:{census}:"
     members = []
     parts = []
@@ -723,10 +725,14 @@ def execution_seconds(python: str, census: str, rows: list[tuple[str, str]], tim
         nodes = (ci.run_keys.members(name, group, reading) if group else reading.named(name)) if work else []
         members.extend(nodes)
         complete = complete and bool(nodes)
-        whole = files.get(ci.row(python, name, ""))
-        if not group and whole is not None:
+        whole_sample = (
+            ci.packing.whole_file_sample(ci.row(python, name, ""), files, deadline_files, unproven_files)
+            if not group
+            else None
+        )
+        if whole_sample is not None and whole_sample.is_proven_complete:
             # The record of named nodes can lag collection; the whole file's measured cost includes new nodes.
-            parts.append(whole)
+            parts.append(whole_sample.seconds)
         elif nodes and all(prefix + n in work for n in nodes):
             parts.append(sum(work[prefix + n] for n in nodes))
         else:

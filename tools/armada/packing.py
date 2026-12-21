@@ -139,6 +139,26 @@ def cut_histories(files: list[str], timings: dict, python: str) -> dict[str, "Cu
     }
 
 
+def whole_file_sample(
+    file_key: str,
+    whole_files: Mapping[str, float],
+    deadline_files: Collection[str],
+    unproven_files: Collection[str],
+) -> "ShardSample | None":
+    """Typed whole-file observation (`ShardSample`) from `timings['files']`, paired with
+    `deadline_files` and `unproven_files`, shared by `measured_weights` and `planning.execution_seconds`."""
+    held = whole_files.get(file_key)
+    if held is None:
+        return None
+    return ci.cuts.ShardSample(
+        held,
+        None,
+        None,
+        file_key in deadline_files,
+        file_key in unproven_files,
+    )
+
+
 def measured_weights(
     files: list[str], timings: dict, python: str, histories: Mapping[str, "CutHistory"],
 ) -> dict[str, MeasuredWeight | None]:
@@ -156,12 +176,11 @@ def measured_weights(
         row_shards = hist.best_complete()
         rows = ci.cuts.measured_rows(hist)
         file_key = ci.row(python, name, "")
-        held = whole_files.get(file_key)
-        if held is not None:
-            whole_sample = ci.cuts.ShardSample(
-                held, None, None, file_key in deadline_files, file_key in unproven_files,
+        whole_sample = whole_file_sample(file_key, whole_files, deadline_files, unproven_files)
+        if whole_sample is not None:
+            measured[name] = MeasuredWeight(
+                whole_sample.seconds, "files", 1, whole_sample.seconds, row_shards, whole_sample,
             )
-            measured[name] = MeasuredWeight(held, "files", 1, held, row_shards, whole_sample)
         else:
             measured[name] = (
                 None if rows is None else MeasuredWeight(
@@ -318,7 +337,11 @@ def borrowed(timings: dict, python: str) -> dict:
     if isinstance(raw_members := timings.get("row_members"), Mapping) and row_donors:
         borrowed_members = {
             **raw_members,
-            **{target: raw_members[donor] for target, donor in row_donors.items() if donor in raw_members},
+            **{
+                target: raw_members[donor]
+                for target, donor in row_donors.items()
+                if donor in raw_members and target not in raw_members
+            },
         }
         updated["row_members"] = borrowed_members
     for flag_key, donors in (
@@ -336,7 +359,11 @@ def borrowed(timings: dict, python: str) -> dict:
         if all_donors:
             updated["active_deadlines"] = {
                 **raw_active,
-                **{target: raw_active[donor] for target, donor in all_donors.items() if donor in raw_active},
+                **{
+                    target: raw_active[donor]
+                    for target, donor in all_donors.items()
+                    if donor in raw_active and target not in raw_active
+                },
             }
     return updated
 
