@@ -1421,14 +1421,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # The rung the climb fit at asks its looped block read gathered as a fitting start's does (row 16021).
         return None if split is None else self.gathered_beside(self.rung_now(), split)
 
-    def at_default_effort(self, start: Rung, ask: Callable[[Rung, str], int | None]) -> int | None:
+    def at_default_effort(self, start: Rung, ask: Callable[[Rung, str, int, int], int | None]) -> int | None:
         """A start missing at XLA's effort asked at its own place at the default effort, before any jump or
         recomputation: the same program, scheduled without the buffers its pipelined collectives and
         twice-unrolled loops hold. The split it fits at, else None, the search back at `start`."""
         if not start.pipelined or start.xla_defaults or not pipelines(self.mesh.devices.size):
             return None
         split = ask(dataclasses.replace(start, pipelined=False), "the step does not fit the devices at XLA's "
-                    "effort O1; compiling it again at XLA's default effort (%s)")
+                    "effort O1; compiling it again at XLA's default effort (%s)", 0, 0)
         if split is None:
             self.at(start)
         return split
@@ -1473,8 +1473,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 parting.measured(self.shortfall_at(at, last.split), self.shortfall_at(named[-1], last.split))
             return split
 
-        if (split := self.at_default_effort(start, ask)) is not None:
-            return split
         # Try the most promising place first. Every split left untried remains available below.
         split, jumped = self.jumps(start, resumed, narrow, group, candidates, named, ask, parted)
         if split is not None:
@@ -1711,9 +1709,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def jumps(self, start: Rung, resumed: tuple[int, int] | None, narrow: bool, group: int | None,
               candidates: Sequence[int], named: list[str], ask: Callable[[Rung, str, int, int], int | None],
               parted: Callable[[Rung], int | None]) -> tuple[int | None, list[Rung]]:
-        """Price one jump from the starting miss, and on a miss there, one from that new schedule; where the
+        """Ask the start at XLA's default effort where it missed at XLA's effort (`at_default_effort`); then
+        price one jump from the starting miss, and on a miss there, one from that new schedule; where the
         start's schedule reads no place, walk the places of least memory (`floored`)."""
         jumped: list[Rung] = []
+        if (split := self.at_default_effort(start, ask)) is not None:
+            return split, jumped
         source = start
         for _ in range(2):
             jump = self.jumped(source, narrow, group, candidates, named[self.asked.index(source)])
