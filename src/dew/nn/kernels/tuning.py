@@ -446,7 +446,7 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
     `settled`); outside, the tuner is off and each takes its derived config (kernel-templates.md §7)."""
-    with _records.scoped(_READING, value=True), _cache.TUNING_READS(True):
+    with _records.scoped(_READING, value=True), _cache.TUNING_READS(1):
         yield
 
 

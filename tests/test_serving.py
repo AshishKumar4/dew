@@ -1136,14 +1136,11 @@ def _check_b200_serving_preserves_split_pick() -> None:
     with compiling_for("sm100", mesh), generation.chosen(decode="template"):
         target = generation.gpu_target()
         planned_calls: list[tuple[bool, attention_decode.Plan]] = []
-        raw_planned: list[tuple[bool, object]] = []
         split_bindings: list[tuple] = []
-        real_planned = attention_decode.planned
-        real_stream_op = attention_decode._stream_op
+        real_planned, real_stream_op = attention_decode.planned, attention_decode._stream_op
 
         def spy_planned(*args, **kwargs):
             out = real_planned(*args, **kwargs)
-            raw_planned.append((tuning.reads_picks(), None if out[0] is None else tuple(out[0].keys())))
             if out[0] and "plain" in out[0]:
                 planned_calls.append((tuning.reads_picks(), out[0]["plain"]))
             return out
@@ -1162,9 +1159,8 @@ def _check_b200_serving_preserves_split_pick() -> None:
                 model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
                 None, small_server.transforms, small_server.stopping, small_server.grammar,
                 small_server.progress, small_server.sampling.head)
-        assert planned_calls, "B200 template decode must plan a walk"
+        assert planned_calls and planned_calls[-1][1].slices > 1, planned_calls
         walk = planned_calls[-1][1]
-        assert walk.slices > 1, walk
         op, bound = next((o, b) for s, o, b in reversed(split_bindings) if s == walk.slices)
         keyed = op.keyed(bound)
         pick = next(c for c in keyed.autotuning_configs
@@ -1186,33 +1182,25 @@ def _check_b200_serving_preserves_split_pick() -> None:
                 _cache.KERNEL_TUNES.set_global(prev_tunes + 1)
                 mp.setattr(attention_decode, "planned", spy_planned)
                 planned_calls.clear()
-                raw_planned.clear()
                 formats, _ = serving_kernel.resident_formats(
                     model, variables, small_server.pad_id, small_server.rows.placement, 1, shapes, shardings,
                     None, small_server.transforms, small_server.stopping, small_server.grammar,
                     small_server.progress, small_server.sampling.head)
-                assert planned_calls and all(
-                    r and p.slices == walk.slices and p.config == expected_tile for r, p in planned_calls
-                ), (planned_calls, raw_planned)
-
+                assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
+                                             for r, p in planned_calls), planned_calls
                 decode_program, _ = serving_kernel.decode_programs(formats, None, compiler_options())
                 planned_calls.clear()
                 untuned_exe = serving_kernel.settled_executable(decode_program.executable, arguments)
-                assert planned_calls and all(
-                    (not r) and p.config == walk.config for r, p in planned_calls
-                ), planned_calls
-
-                # Cached tuned executable from `resident_formats` does not alias `executable`, and a fresh
-                # `tuned_executable` compile after `released()` preserves the live split pick.
+                assert planned_calls and all((not r) and p.config == walk.config
+                                             for r, p in planned_calls), planned_calls
                 tuned_cached = serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
                 assert tuned_cached is not untuned_exe
                 decode_program.released()
                 _cache.KERNEL_TUNES.set_global(prev_tunes + 2)
                 planned_calls.clear()
                 serving_kernel.settled_executable(decode_program.tuned_executable, arguments)
-                assert planned_calls and all(
-                    r and p.slices == walk.slices and p.config == expected_tile for r, p in planned_calls
-                ), planned_calls
+                assert planned_calls and all(r and p.slices == walk.slices and p.config == expected_tile
+                                             for r, p in planned_calls), planned_calls
                 assert formats == base_formats or formats is not None
         finally:
             _cache.KERNEL_TUNES.set_global(prev_tunes)

@@ -698,7 +698,7 @@ RETAINED = _context((), priced=False)
 """The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on as
 `RECOMPUTED` is."""
 
-TUNING_READS = _context(False, priced=False)
+TUNING_READS = _context(0, priced=False)
 """Whether traces read stored tuning picks (`tuning.reading`), keyed in JAX's trace context so a tuned
 trace never aliases an earlier untuned trace of the same `jax.jit` callable (row 18968)."""
 
