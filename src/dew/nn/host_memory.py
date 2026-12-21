@@ -128,9 +128,9 @@ def _zero_for(leaf):
 
 
 def _empty_for_aval(aval: ShapedArray) -> jax.Array:
-    """Allocate an uninitialized buffer matching `aval` (shape, dtype, Explicit sharding, host memory space,
-    Manual varying axes, and layout) via `device_put(lax.empty(...), Space.Host)` for host residuals so XLA's
-    `HostOffloader` colors every conditional branch `:S(5)` under both `jax.jit` and `options.jit`."""
+    """Allocate an inactive-branch placeholder matching `aval` (shape, dtype, Explicit sharding, memory space,
+    Manual varying axes, and layout): `device_put(lax.empty(...), Space.Host)` for host residuals so XLA's
+    `HostOffloader` colors every conditional branch `:S(5)`, and `jnp.zeros` for device residuals."""
     from jax._src import pjit
 
     placed = explicit_placement(aval) if isinstance(aval.sharding, jax.sharding.NamedSharding) else None
@@ -141,9 +141,11 @@ def _empty_for_aval(aval: ShapedArray) -> jax.Array:
                 if cur_mesh.manual_axes or target_mesh.empty or target_mesh == cur_mesh
                 else jax.sharding.use_abstract_mesh(target_mesh))
     with mesh_ctx:
-        buf = jax.lax.empty(aval.shape, aval.dtype, out_sharding=placed)
         if aval.memory_space is jax.memory.Space.Host:
-            buf = jax.device_put(buf, jax.memory.Space.Host)
+            buf = jax.device_put(jax.lax.empty(aval.shape, aval.dtype, out_sharding=placed),
+                                 jax.memory.Space.Host)
+        else:
+            buf = jnp.zeros(aval.shape, aval.dtype, out_sharding=placed)
         if aval.mat.varying:
             buf = jax.lax.pcast(buf, tuple(sorted(aval.mat.varying)), to="varying")
         if jax.typeof(buf).layout != aval.layout:
@@ -189,17 +191,20 @@ def _pool_residuals(branch_res_avals: Sequence[Sequence[ShapedArray]]
     return tuple(pool_avals), tuple(branch_slot_maps)
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class _StagedSwitch:
     """Immutable staged contract for `host_switch`: Jaxpr-staged branches with all closed-over constants
-    hoisted (including non-differentiable integer tracers), shared residual pool, and joined backward
-    cotangent target avals."""
+    hoisted (including non-differentiable integer tracers), pre-staged forward+residual Jaxprs, shared
+    residual pool, and joined backward cotangent target avals."""
 
     jaxprs: tuple[jax_core.Jaxpr, ...]
     out_treedefs: tuple[_Structure, ...]
     hoist_maps: tuple[tuple[int, ...], ...]
     op_treedef: _Structure
     op_flags: tuple[bool, ...]
+    fwd_jaxprs: tuple[jax_core.Jaxpr, ...]
+    fwd_consts: tuple[tuple, ...]
+    n_out: int
     branch_treedefs: tuple[_Structure, ...]
     pool_avals: tuple[ShapedArray, ...]
     slot_maps: tuple[tuple[int, ...], ...]
@@ -221,25 +226,16 @@ def _host_switch_forward(staged: _StagedSwitch, branch_selector, ops, hoisted):
     all_leaves = jax.tree.leaves((ops, hoisted))
     diff_init = [leaf for leaf, is_float in zip(all_leaves, staged.op_flags, strict=True) if is_float]
     inert_init = [leaf for leaf, is_float in zip(all_leaves, staged.op_flags, strict=True) if not is_float]
-    (op_treedef,) = staged.op_treedef
-
-    def call_both(diff_in, inert_in):
-        it_d, it_i = iter(diff_in), iter(inert_in)
-        ops_i, hoisted_i = op_treedef.unflatten(
-            [next(it_d) if is_float else next(it_i) for is_float in staged.op_flags])
-        return ops_i, hoisted_i
+    (out_treedef,) = staged.cot_treedef
 
     def make_fwd(branch_index: int):
         def branch(diff_in, inert_in):
-            def _run(d_in, i_in):
-                ops_i, hoisted_i = call_both(d_in, i_in)
-                return _eval_branch(
-                    staged.jaxprs[branch_index], staged.out_treedefs[branch_index],
-                    ops_i, hoisted_i, staged.hoist_maps[branch_index])
-
-            out_i, pull_i = jax.vjp(_run, diff_in, inert_in)
+            flat_all = jax_core.eval_jaxpr(
+                staged.fwd_jaxprs[branch_index], staged.fwd_consts[branch_index], *diff_in, *inert_in)
+            out_i = out_treedef.unflatten(flat_all[:staged.n_out])
+            res_leaves = flat_all[staged.n_out:]
             placed: list[jax.Array | None] = [None] * len(staged.pool_avals)
-            for leaf, slot in zip(jax.tree.leaves(pull_i), staged.slot_maps[branch_index], strict=True):
+            for leaf, slot in zip(res_leaves, staged.slot_maps[branch_index], strict=True):
                 placed[slot] = leaf
             packed = tuple(
                 _empty_for_aval(aval) if entry is None else entry
@@ -314,8 +310,11 @@ def _probe_switch_branches(jaxprs: tuple[jax_core.Jaxpr, ...], out_tds: tuple[_S
     """Probe each branch's VJP and backward cotangents; return None when no branch offloads to host."""
     branch_treedefs: list[_Structure] = []
     branch_res_avals: list[list[ShapedArray]] = []
+    fwd_jaxprs: list[jax_core.Jaxpr] = []
+    fwd_consts: list[tuple] = []
     out_avals: list[ShapedArray] | None = None
     out_treedef: _Structure | None = None
+    out_count: int | None = None
     (unflat_op,) = op_treedef
     for branch_index in range(len(jaxprs)):
         holder: list[_Structure] = []
@@ -339,8 +338,11 @@ def _probe_switch_branches(jaxprs: tuple[jax_core.Jaxpr, ...], out_tds: tuple[_S
         if out_avals is None:
             out_avals = [aval for aval in closed.out_avals[:n_out] if isinstance(aval, ShapedArray)]
             out_treedef = (jax.tree.structure(out_shape),)
+            out_count = n_out
         res_avals = [aval for aval in closed.out_avals[n_out:] if isinstance(aval, ShapedArray)]
         assert len(res_avals) == n_res, res_avals
+        fwd_jaxprs.append(closed.jaxpr)
+        fwd_consts.append(tuple(closed.consts))
         branch_treedefs.append((td_i,))
         branch_res_avals.append(res_avals)
 
@@ -348,7 +350,7 @@ def _probe_switch_branches(jaxprs: tuple[jax_core.Jaxpr, ...], out_tds: tuple[_S
                for avs in branch_res_avals for aval in avs):
         return None
 
-    assert out_avals is not None and out_treedef is not None
+    assert out_avals is not None and out_treedef is not None and out_count is not None
     pool_avals, slot_maps = _pool_residuals(branch_res_avals)
     cot_flags = tuple(bool(jnp.issubdtype(aval.dtype, jnp.inexact)) for aval in out_avals)
     cot_inert = tuple(np.zeros(aval.shape, float0)
@@ -386,8 +388,8 @@ def _probe_switch_branches(jaxprs: tuple[jax_core.Jaxpr, ...], out_tds: tuple[_S
             ct for leaf in diff_init
             if isinstance((ct := jax.typeof(leaf).to_ct_aval()), ShapedArray))
     return _StagedSwitch(
-        jaxprs, out_tds, hoist_maps, op_treedef, op_flags, tuple(branch_treedefs), pool_avals, slot_maps,
-        out_treedef, cot_flags, cot_inert, bwd_targets)
+        jaxprs, out_tds, hoist_maps, op_treedef, op_flags, tuple(fwd_jaxprs), tuple(fwd_consts), out_count,
+        tuple(branch_treedefs), pool_avals, slot_maps, out_treedef, cot_flags, cot_inert, bwd_targets)
 
 
 def host_switch(index: jax.Array, branches: Sequence[Callable], *operands):

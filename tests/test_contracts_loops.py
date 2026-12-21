@@ -44,8 +44,8 @@ def _run_manual_moe_step(model, variables, tokens, *, passes: int):
         def loss(params):
             y, st = model.apply({**v_in, "params": params}, batch_tokens, train=True,
                                 mutable=[ROUTER_COLLECTION], loop_passes=jnp.int32(passes))
-            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
-                      jnp.asarray(0.0, jnp.float32))
+            aux = sum((jnp.sum(jnp.square(a)) for a in jax.tree.leaves(st)
+                       if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
             return jnp.sum(y ** 2) + 0.01 * aux
 
         val, grads = jax.value_and_grad(loss)(v_in["params"])
@@ -448,10 +448,12 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
     abs_cot = jax.ShapeDtypeStruct((*ids.shape, vocab), jnp.float32, sharding=spec)
     abs_k = jax.ShapeDtypeStruct((), jnp.int32, sharding=spec)
 
-    def compile_all_loop(pol, use_rule, *, loop_remat: bool = True, backprop_steps: int | None = 2):
-        model = tiny(num_layers=6, dtype="float32", remat=pol,
-                     loop=Loop(steps=4, layers=(0, 6), step_norm=False, remat=loop_remat,
-                               backprop_steps=backprop_steps, sampler="exp", exits=False, rule=use_rule))
+    def compile_all_loop(pol, use_rule, *, steps: int = 3, loop_remat: bool = True,
+                         backprop_steps: int | None = 2):
+        rule_2 = dataclasses.replace(use_rule, block_size=2)
+        model = tiny(num_layers=4, dtype="float32", remat=pol,
+                     loop=Loop(steps=steps, layers=(0, 4), step_norm=False, remat=loop_remat,
+                               backprop_steps=backprop_steps, sampler="exp", exits=False, rule=rule_2))
         params = nn.unbox(model.init(jax.random.key(43), ids, train=True))["params"]
         abs_p = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=spec), params)
         with (generation.assumed("sm103"), generation.chosen(layer_scan="scanned", attention="xla"),
@@ -460,11 +462,13 @@ def _check_spanned_q_offload_and_window_policy_sm103(tiny, vocab: int, rule, ids
                 lambda w: jnp.sum(model.apply({"params": w}, x, train=True, loop_passes=k) * c))(p)
             ).lower(abs_p, abs_ids, abs_cot, abs_k).compile()
 
-    # (a) With `loop_remat=False` and `layers=(0, 6)` (zero prelude/coda, zero window endpoint offloads),
+    # (a) With `loop_remat=False` and `layers=(0, 4)` (zero prelude/coda, zero window endpoint offloads),
     # positive host temp bytes under `pol_off` vs zero under `pol_save` directly proves `Q_PROJ` inside the
     # spanned loop is offloaded to host memory.
-    an_q_save = compile_all_loop(pol_save, rule, loop_remat=False, backprop_steps=None).memory_analysis()
-    an_q_off = compile_all_loop(pol_off, rule, loop_remat=False, backprop_steps=None).memory_analysis()
+    an_q_save = compile_all_loop(
+        pol_save, rule, steps=2, loop_remat=False, backprop_steps=None).memory_analysis()
+    an_q_off = compile_all_loop(
+        pol_off, rule, steps=2, loop_remat=False, backprop_steps=None).memory_analysis()
     assert an_q_save is not None and an_q_save.host_temp_size_in_bytes == 0, an_q_save
     assert an_q_off is not None and an_q_off.host_temp_size_in_bytes > 0, an_q_off
 
@@ -575,7 +579,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     from dew.nn.residuals import Residual
 
     rule = ResidualReads(
-        block_size=2, read_at=TimeReads(knots=2, anchor_shift=True),
+        block_size=1, read_at=TimeReads(knots=2, anchor_shift=True),
         previous_weight=0.0, adapter_rank=4, memory_lanes=1,
         identity_keys=True, core_read=True,
     )
@@ -583,14 +587,16 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     mix = Mixture(experts=2, top_k=2)
 
     # 1. Cut window (`window_passes`, K=2 skipped + K=4 held & full) + MoE router sows vs float64 truth.
-    loop_win = Loop(steps=4, layers=(1, 5), step_norm=False, remat=False, backprop_steps=2,
+    loop_win = Loop(steps=4, layers=(1, 3), step_norm=False, remat=False, backprop_steps=2,
                     sampler="exp", exits=False, rule=rule)
-    m_save = tiny(num_layers=6, dtype="float32", mixture=mix, remat=pol_save, loop=loop_win)
-    m_off = tiny(num_layers=6, dtype="float32", mixture=mix, remat=pol_off, loop=loop_win)
-    m_f64 = tiny(num_layers=6, dtype="float64", mixture=mix, remat=None, loop=loop_win)
+    wide_kw = {"num_layers": 4, "emb_features": 32, "num_heads": 4, "num_kv_heads": 2, "head_dim": 8,
+               "mlp_features": 64}
+    m_save = tiny(**wide_kw, dtype="float32", mixture=mix, remat=pol_save, loop=loop_win)
+    m_off = tiny(**wide_kw, dtype="float32", mixture=mix, remat=pol_off, loop=loop_win)
+    m_f64 = tiny(**wide_kw, dtype="float64", mixture=mix, remat=None, loop=loop_win)
 
     def _draw_win(seed, k_val):
-        tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (2, 8)), jnp.int32)
+        tok = jnp.asarray(np.random.default_rng(seed + 170).integers(1, VOCAB, (4, 8)), jnp.int32)
         cot = jax.random.normal(jax.random.key(seed + 171), (*tok.shape, VOCAB), jnp.float32) * 0.1
         v = moved_reads(nn.unbox(m_save.init(jax.random.key(seed + 172), tok, train=True)), seed + 172)
         return v, tok, cot, jnp.int32(k_val)
@@ -605,7 +611,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
             def loss(p):
                 y, st = model.apply({**v_in, "params": p}, tok, train=True,
                                     mutable=[ROUTER_COLLECTION], loop_passes=k_passes)
-                aux = sum((jnp.sum(a.astype(w_dt)) for a in jax.tree.leaves(st)
+                aux = sum((jnp.sum(jnp.square(a.astype(w_dt))) for a in jax.tree.leaves(st)
                            if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, w_dt))
                 return jnp.sum(y.astype(w_dt) * c_in) + 0.01 * aux, (y, st)
 
@@ -621,15 +627,14 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
     run_f64 = _eval_win(m_f64, wide=True)
     for k_val in (2, 4):
         assert_as_exact(run_off, run_save, lambda s, _k=k_val: _draw_win(s, _k),
-                        f"unrolled offloaded window K={k_val}", seeds=8, truth_fn=run_f64,
-                        conditioning=8)
+                        f"unrolled offloaded window K={k_val}", seeds=16, truth_fn=run_f64)
 
     # 2. Non-window `counted_step` + dropout RNG split & post-loop counter parity.
     loop_drop = Loop(steps=3, layers=(1, 3), step_norm=False, remat=False, backprop_steps=None,
                      sampler="exp", exits=False, rule=rule)
-    md_save = tiny(num_layers=4, dtype="float32", attention_dropout_rate=0.2, remat=pol_save, loop=loop_drop)
-    md_off = tiny(num_layers=4, dtype="float32", attention_dropout_rate=0.2, remat=pol_off, loop=loop_drop)
-    md_f64 = tiny(num_layers=4, dtype="float64", attention_dropout_rate=0.2, remat=None, loop=loop_drop)
+    md_save = tiny(**wide_kw, dtype="float32", attention_dropout_rate=0.2, remat=pol_save, loop=loop_drop)
+    md_off = tiny(**wide_kw, dtype="float32", attention_dropout_rate=0.2, remat=pol_off, loop=loop_drop)
+    md_f64 = tiny(**wide_kw, dtype="float64", attention_dropout_rate=0.2, remat=None, loop=loop_drop)
 
     def _call_with_after(decoder_mod, ids, k_passes):
         y = decoder_mod(ids, train=True, loop_passes=k_passes)
@@ -637,7 +642,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
         return y + noise * 0.05
 
     def _draw_drop(seed):
-        tok = jnp.asarray(np.random.default_rng(seed + 190).integers(1, VOCAB, (2, 8)), jnp.int32)
+        tok = jnp.asarray(np.random.default_rng(seed + 190).integers(1, VOCAB, (4, 8)), jnp.int32)
         cot = jax.random.normal(jax.random.key(seed + 191), (*tok.shape, VOCAB), jnp.float32) * 0.1
         init_rngs = {"params": jax.random.key(seed + 192), "dropout": jax.random.key(seed + 193)}
         v = moved_reads(nn.unbox(md_save.init(init_rngs, tok, train=True)), seed + 192)
@@ -663,7 +668,7 @@ def test_an_unrolled_offloaded_pass_scan_matches_device_and_compiles_for_gpu():
 
     assert_as_exact(_eval_drop(md_off), dew_path(_eval_drop(md_save)), _draw_drop,
                     "unrolled offloaded counted_step dropout", seeds=8,
-                    truth_fn=_eval_drop(md_f64, wide=True), conditioning=8)
+                    truth_fn=_eval_drop(md_f64, wide=True))
 
     v0, tok0, cot0, _ = _draw_win(0, 3)
     _check_offloaded_manual_and_sm103(m_off, v0, tok0, cot0)
@@ -691,8 +696,8 @@ def _check_offloaded_manual_and_sm103(model, variables, tok, cot):
         def loss(p):
             y, st = model.apply({"params": p}, ids, train=True,
                                 mutable=[ROUTER_COLLECTION], loop_passes=k_passes)
-            aux = sum((jnp.sum(a) for a in jax.tree.leaves(st) if jnp.issubdtype(a.dtype, jnp.floating)),
-                      jnp.asarray(0.0, jnp.float32))
+            aux = sum((jnp.sum(jnp.square(a)) for a in jax.tree.leaves(st)
+                       if jnp.issubdtype(a.dtype, jnp.floating)), jnp.asarray(0.0, jnp.float32))
             return jnp.sum(y * c) + 0.01 * aux
 
         return jax.value_and_grad(loss)(params)
