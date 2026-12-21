@@ -1398,6 +1398,33 @@ def gemm(a: jax.Array, b: jax.Array, *extra: jax.Array, epilogue: str = "plain",
     )
 
 
+def _ragged_out_sharding(
+    a: jax.Array, w: jax.Array, sizes: jax.Array,
+) -> jax.sharding.NamedSharding | None:
+    """Derive `lax.ragged_dot` `out_sharding` on an Explicit mesh (JAX does not infer it)."""
+    shardings = [jax.typeof(arr).sharding for arr in (a, w, sizes)]
+    named = [s for s in shardings if isinstance(s, jax.sharding.NamedSharding) and s.mesh.explicit_axes]
+    if named:
+        mesh = named[0].mesh
+    else:
+        mesh = jax.sharding.get_abstract_mesh()
+        if mesh.empty or not mesh.explicit_axes:
+            return None
+    a_sh, w_sh = shardings[0], shardings[1]
+    row_ax = (a_sh.spec[0] if isinstance(a_sh, jax.sharding.NamedSharding) and len(a_sh.spec) > 0
+              else None)
+    col_ax = (w_sh.spec[1] if isinstance(w_sh, jax.sharding.NamedSharding) and len(w_sh.spec) > 1
+              else None)
+    if col_ax is not None and row_ax is not None:
+        used = {row_ax} if isinstance(row_ax, str) else set(row_ax)
+        if isinstance(col_ax, str):
+            col_ax = None if col_ax in used else col_ax
+        else:
+            kept = tuple(ax for ax in col_ax if ax not in used)
+            col_ax = kept[0] if len(kept) == 1 else (kept or None)
+    return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(row_ax, col_ax))
+
+
 def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, gather_mode: str,
                         accumulate: bool, tiled_scales: bool, persistent: bool, uses_clc: bool,
                         uses_pdl: bool, accurate: bool, output_dtype: str | None = None) -> jax.Array:
@@ -1408,7 +1435,11 @@ def _grouped_gmm_decomp(*operands: jax.Array, epilogue: str, scale_mode: str, ga
         gather_mode=gather_mode, accumulate=accumulate, output_dtype=output_dtype)
 
     sizes = jnp.diff(offsets).astype(jnp.int32)
-    acc = lax.ragged_dot(a_eff, jnp.swapaxes(w, 1, 2), sizes, preferred_element_type=jnp.float32)
+    acc = lax.ragged_dot(
+        a_eff, jnp.swapaxes(w, 1, 2), sizes,
+        preferred_element_type=jnp.float32,
+        out_sharding=_ragged_out_sharding(a_eff, w, sizes),
+    )
     if bias is not None:
         row_ids = jnp.arange(a_eff.shape[0], dtype=jnp.int32)
         group_ids = jnp.clip(jnp.searchsorted(offsets[1:], row_ids, side="right"), 0, w.shape[0] - 1)
