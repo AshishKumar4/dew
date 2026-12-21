@@ -892,20 +892,45 @@ def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
     return np.zeros(out.shape, jax.dtypes.float0)
 
 
+def _agreed_refusals(
+    refusals: list[tuple[tuple[str, Hashable], Refused]],
+    program: jax.stages.Lowered,
+    pool_gather: Callable[[bool | list[list[str]]], list] | None,
+) -> list[tuple[tuple[str, Hashable], Refused]]:
+    """Agree certification spill refusals across a pooled compile before any rank enters collective retuning
+    (row 19211): exchanges JSON `(identity, kernel, spilled_in)` triples and resolves each launch config from
+    the pool-identical lowered `program` so asymmetric local `_kept()` state never splits the pool."""
+    if pool_gather is None or jax.process_count() <= 1:
+        return refusals
+    local_wire = [[identity, kernel, spilled_in] for (identity, _), (kernel, spilled_in) in refusals]
+    by_identity: dict[str, tuple[str, Hashable]] = {
+        identity: (identity, cfg) for identity, cfg in _launches(program)}
+    for refusal, _ in refusals:
+        by_identity.setdefault(refusal[0], refusal)
+    merged: dict[tuple[tuple[str, Hashable], Refused], None] = {}
+    for rank_items in pool_gather(local_wire):
+        for identity, kernel, spilled_in in rank_items:
+            if (found_refusal := by_identity.get(identity)) is not None:
+                merged.setdefault((found_refusal, (kernel, spilled_in)), None)
+    return list(merged)
+
+
 def kept(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None = None, *,
          relower: Callable[[], jax.stages.Lowered], first: compiling.Attempt | None = None,
          read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None,
-         kept_from: list[jax.stages.Lowered] | None = None) -> jax.stages.Compiled:
+         kept_from: list[jax.stages.Lowered] | None = None,
+         pool_gather: Callable[[bool | list[list[str]]], list] | None = None) -> jax.stages.Compiled:
     """`lowered` compiled and kept (`settled`), its first compile `first` or one in this thread."""
     return settled(lowered, options, relower,
                    compiling.attempted(lowered, options) if first is None else first, read=read,
-                   kept_from=kept_from)
+                   kept_from=kept_from, pool_gather=pool_gather)
 
 
 def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | None,
             relower: Callable[[], jax.stages.Lowered], first: compiling.Attempt, *,
             read: Callable[[jax.stages.Compiled], list["Binary"]] | None = None,
-            kept_from: list[jax.stages.Lowered] | None = None) -> jax.stages.Compiled:
+            kept_from: list[jax.stages.Lowered] | None = None,
+            pool_gather: Callable[[bool | list[list[str]]], list] | None = None) -> jax.stages.Compiled:
     """The program kept of `lowered`'s first compile (`first`), read through its kernels' binaries (`read`,
     `binaries` where None): where a template launch's kernel spills, its config is refused (`refused`), the
     miss recorded (`misses`, logged), and the program `relower`ed and compiled, again while a launch spills
@@ -931,20 +956,27 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     while True:
         # Each step refuses a config no step of this compile did, of the finitely many its launches derive,
         # none its derivation offers again (`keep_refusal`): its spill is the kept program's miss.
-        kept = _kept()
-        refusals = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found
-                    if refusal is not None and refusal not in kept and (refusal, report.kernel) not in past]
+        kept_set = _kept()
+        refusals = [
+            (refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found
+            if refusal is not None and refusal not in kept_set and (refusal, report.kernel) not in past]
+        refusals = _agreed_refusals(refusals, compiled_from, pool_gather)
         if not refusals:
             break
         past.update((refusal, kernel) for refusal, (kernel, _) in refusals)
         try:
             with _proposing(refusals) as proposal:
-                program, alone = _stepped_alone(relower, options, {identity for (identity, _), _ in refusals})
+                program, alone = _stepped_alone(
+                    relower, options, {identity for (identity, _), _ in refusals},
+                    pool_gather=pool_gather)
                 # A relowering that launches every refused config again is the program just compiled:
                 # it is kept, not compiled again.
                 untaken = _untaken(program, refusals)
                 replacement, spilling = None, []
-                if len(untaken) < len(refusals):
+                take = len(untaken) < len(refusals)
+                if pool_gather is not None and jax.process_count() > 1:
+                    take = any(pool_gather(take))
+                if take:
                     replacement = compiling.xla_compiled(program, options)
                     spilling = _refused_binaries(program, replacement, read)
         except Exhausted as failed:
@@ -973,8 +1005,13 @@ def settled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | N
     return executable
 
 
-def _stepped_alone(relower: Callable[[], jax.stages.Lowered], options: jax.stages.CompilerOptions | None,
-                   stepped: set[str]) -> tuple[jax.stages.Lowered, list]:
+def _stepped_alone(
+    relower: Callable[[], jax.stages.Lowered],
+    options: jax.stages.CompilerOptions | None,
+    stepped: set[str],
+    *,
+    pool_gather: Callable[[bool | list[list[str]]], list] | None = None,
+) -> tuple[jax.stages.Lowered, list]:
     """The program `relower`ed past the refusals in scope (`_proposing`'s), the launches `stepped` names (by
     identity) relowered again past each config whose kernel spills compiled alone (`lowered.compiled_alone`)
     until none spills alone; and those misses, each now refused in the scope (`_misses_of`'s form). A kernel
@@ -991,18 +1028,31 @@ def _stepped_alone(relower: Callable[[], jax.stages.Lowered], options: jax.stage
             return launch is not None and launch.identity in stepped
 
         alone = compiled_alone(program, options, wanted)
-        if alone is None or any(each.error is not None for each in alone.values()):
-            return program, missed
-        held = _registry().refused
-        refused = _shared(program, [binary for each in alone.values() for binary in each.binaries
-                                    if binary.refused])
-        found = [(refusal, report, launch) for refusal, report, launch in _misses_of(refused)
-                 if refusal is not None and report.kernel not in names(held.get(refusal, ()))]
-        if not found:
-            return program, missed
-        for refusal, report, _ in found:
-            _record(refusal, frozenset({(report.kernel, report.spilled_in)}))
-        missed += found
+        stop = alone is None or any(each.error is not None for each in alone.values())
+        found: list = []
+        if not stop:
+            assert alone is not None
+            held = _registry().refused
+            refused = _shared(program, [binary for each in alone.values() for binary in each.binaries
+                                        if binary.refused])
+            found = [(refusal, report, launch) for refusal, report, launch in _misses_of(refused)
+                     if refusal is not None and report.kernel not in names(held.get(refusal, ()))]
+        local_items = [(refusal, (report.kernel, report.spilled_in)) for refusal, report, _ in found]
+        if pool_gather is not None and jax.process_count() > 1:
+            if any(pool_gather(stop)):
+                return program, missed
+            agreed_items = _agreed_refusals(local_items, program, pool_gather)
+            if not agreed_items:
+                return program, missed
+            for refusal, kernel in agreed_items:
+                _record(refusal, frozenset({kernel}))
+            missed += found
+        else:
+            if stop or not found:
+                return program, missed
+            for refusal, report, _ in found:
+                _record(refusal, frozenset({(report.kernel, report.spilled_in)}))
+            missed += found
 
 
 def _held(found: list, program: jax.stages.Lowered) -> None:

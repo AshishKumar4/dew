@@ -270,9 +270,27 @@ def _check_rl_fork_and_head_capabilities(model) -> None:
     grpo = GRPOObjective(model, width - 1)
     ppo = PPOObjective(model, width - 1, critic=ValueHead(model))
     # Before trailing shift (`:-1`), doc 1 has 4 tokens, doc 2 has 3, doc 3 has 2 -> 4*3 + 4*2 = 20 pairs.
+    # Row 19212: unforked packed rows project all 9 real hidden states (including doc-end states before the
+    # next doc or padding), while forked batches with a trailing padding slot gather only valid target edges
+    # (8 vs 9 trunk tokens) and keep PPO's critic on trunk lengths.
     fork_delta = model.num_layers * 2.0 * model.num_heads * (2 * model.head_dim) * (4 * 3 + 4 * 2)
     assert grpo.model_flops(None, fork_batch) == grpo.model_flops(None, plain_batch) + fork_delta
     assert ppo.model_flops(None, fork_batch) == ppo.model_flops(None, plain_batch) + 2.0 * fork_delta
+    grpo_beta = GRPOObjective(model, width - 1, beta=0.05)
+    assert grpo_beta.model_flops(None, fork_batch) == (
+        grpo_beta.model_flops(None, plain_batch) + 2.0 * fork_delta)
+    padded_segs = np.asarray([[1, 1, 1, 1, 2, 2, 2, 3, 3, 0]], np.int32)
+    padded_fork = {**fork_batch, SEGMENT_IDS_KEY: padded_segs}
+    padded_plain = {**plain_batch, SEGMENT_IDS_KEY: padded_segs}
+    padded_head_drop = (
+        model.logits_flops(np.array([9], np.int64)) - model.logits_flops(np.array([8], np.int64)))
+    assert grpo.model_flops(None, padded_fork) == (
+        grpo.model_flops(None, padded_plain) + fork_delta - padded_head_drop)
+    assert ppo.model_flops(None, padded_fork) == (
+        ppo.model_flops(None, padded_plain) + 2.0 * fork_delta - padded_head_drop)
+    assert grpo_beta.model_flops(None, padded_fork) == (
+        grpo_beta.model_flops(None, padded_plain) + 2.0 * (fork_delta - padded_head_drop))
+    _check_node_perturbation_flops(model, width)
 
     # 2. Frozen FP8 and packed ternary `lm_head` lack `OutputTable`, so selected-head falls back to full.
     untied = CausalTransformer(vocab_size=32, emb_features=256, num_layers=1, num_heads=4, head_dim=64,
@@ -286,19 +304,18 @@ def _check_rl_fork_and_head_capabilities(model) -> None:
     tern_vars = {"params": {}, QUANTIZATION: {
         "lm_head": {"kernel": TernaryWeights.of(np.ones((256, 32), np.float32))}}}
     tern_grpo = GRPOObjective(untied, width - 1, variables=tern_vars)
+    head_plain = np.array([9], np.int64)
     assert tern_grpo.model_flops(None, sup_batch) == counted_flops(untied, np.array([4, 3, 2], np.int64)) + (
-        2.0 * untied.logits_flops(np.array([4, 3, 2], np.int64)))
+        2.0 * untied.logits_flops(head_plain))
     # Support-empty microbatch (`columns == -1`) still pays the full fallback head on ineligible heads,
     # while an eligible `OutputTable` head charges 0 extra support FLOPs when `entries == 0`.
     empty_sup = {**plain_batch, SUPPORT_KEY: np.zeros((1, 2), np.int32),
                  SUPPORT_COLUMNS_KEY: np.full((1, 2), -1, np.int32)}
-    base_untied = counted_flops(untied, np.array([4, 3, 2], np.int64)) + untied.logits_flops(
-        np.array([4, 3, 2], np.int64))
+    base_untied = counted_flops(untied, np.array([4, 3, 2], np.int64)) + untied.logits_flops(head_plain)
     assert GRPOObjective(untied, width - 1).model_flops(None, empty_sup) == base_untied
-    assert tern_grpo.model_flops(None, empty_sup) == (
-        base_untied + untied.logits_flops(np.array([4, 3, 2], np.int64)))
+    assert tern_grpo.model_flops(None, empty_sup) == base_untied + untied.logits_flops(head_plain)
     assert GRPOObjective(fp8_model, width - 1).model_flops(None, empty_sup) == (
-        base_untied + untied.logits_flops(np.array([4, 3, 2], np.int64)))
+        base_untied + untied.logits_flops(head_plain))
 
     # Full-only `CountedLogits` models stay valid for language-model and policy objectives.
     class _FullOnlyHead(nn.Module):
@@ -318,6 +335,52 @@ def _check_rl_fork_and_head_capabilities(model) -> None:
     assert LMObjective(full_only, width - 1).model_flops(None, {TEXT_KEY: np.ones((1, width), np.int32)}) > 0
     assert GRPOObjective(full_only, width - 1).model_flops(None, sup_batch) == (
         16 * 9 + 2 * 64 * 9)
+
+
+def _check_node_perturbation_flops(model, width: int) -> None:
+    """Row 19210: `NodePerturbation` counts clean objective + clean capture + `2 * draws` jitter + active
+    `2 * weight_draws` weight-space passes rather than disabling MFU with `MissingFlopsCount`."""
+    from flax import linen as nn
+
+    from dew.batch import TEXT_KEY
+    from dew.objectives.lm import LMObjective
+    from dew.objectives.perturbation import NodePerturbation
+    from dew.objectives.supervised import Supervised
+
+    class _ForwardLM(NodePerturbation, LMObjective):
+        pass
+
+    lm_batch = {TEXT_KEY: np.ones((1, width), np.int32)}
+    lm_fwd = LMObjective(model, width - 1).model_flops(None, lm_batch)
+    fwd_lm = _ForwardLM(model, width - 1, draws=4, weight_draws=2, sigma=0.1)
+    fwd_lm_more = _ForwardLM(model, width - 1, draws=6, weight_draws=5, sigma=0.1)
+    assert fwd_lm.training_flops(None, lm_batch) == 14.0 * lm_fwd
+    assert fwd_lm_more.training_flops(None, lm_batch) == 24.0 * lm_fwd
+
+    class _DenseOnly(nn.Module):
+        @nn.compact
+        def __call__(self, x, train: bool = False):
+            del train
+            return nn.Dense(4)(x)
+
+    class _NormedDense(nn.Module):
+        @nn.compact
+        def __call__(self, x, train: bool = False):
+            del train
+            return nn.Dense(4)(nn.LayerNorm()(x))
+
+    class _CountedSupervised(NodePerturbation, Supervised):
+        pass
+
+    sup_in = {"x": np.ones((2, 4), np.float32), "y": np.ones((2, 4), np.float32)}
+    dense_obj = _CountedSupervised(
+        _DenseOnly(), lambda o, b: jnp.sum((o - b["y"]) ** 2, -1), inputs="x",
+        work=lambda _b: 100.0, draws=3, weight_draws=5)
+    normed_obj = _CountedSupervised(
+        _NormedDense(), lambda o, b: jnp.sum((o - b["y"]) ** 2, -1), inputs="x",
+        work=lambda _b: 100.0, draws=3, weight_draws=5)
+    assert dense_obj.training_flops(None, sup_in) == (2 + 2 * 3) * 100.0
+    assert normed_obj.training_flops(None, sup_in) == (2 + 2 * 3 + 2 * 5) * 100.0
 
 
 def test_a_world_model_run_reports_its_updates_gradient_programs_work():

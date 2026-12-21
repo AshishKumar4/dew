@@ -26,7 +26,7 @@ from dew.artifacts import TokenScores
 from dew.batch import SEGMENTS_FIELD, Batch, Variables, loop_passes_given, thaw
 from dew.data.prompts import LENGTH_KEY, PROMPT_KEY
 from dew.inputs import Field, InputSpec
-from dew.layout import real_slots
+from dew.layout import head_projected_lengths, real_slots
 from dew.nn.flops import MissingFlopsCount, document_fork_lengths, forked_flops
 from dew.nn.inputs import rotate_rows
 from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
@@ -331,6 +331,15 @@ class GRPOObjective(TokenScorer):
         return document_fork_lengths(
             valid[:, :-1], None if documents is None else documents[:, :-1], parents)
 
+    def _head_lengths(self, batch: Batch) -> np.ndarray:
+        """Real hidden-state rows per rollout row projected by the full LM head (row 19212): keeps real
+        packed document-end states when no predecessor gather runs, and counts real gathered predecessor
+        states when `FORK_PARENTS_KEY` gathers targets, separate from trunk/critic lengths and edges."""
+        tokens, fields = self._token_geometry(batch)
+        valid, documents = self._counted_tokens(tokens, fields)
+        parents = np.asarray(batch[FORK_PARENTS_KEY], np.int32) if FORK_PARENTS_KEY in batch else None
+        return head_projected_lengths(tokens, self.pad_id, valid, documents, 1, parents)
+
     def real_lengths(self, batch: Batch) -> np.ndarray:
         """Real input tokens per packed rollout document before the trailing shift."""
         return self._document_geometry(batch)[0]
@@ -378,23 +387,27 @@ class GRPOObjective(TokenScorer):
         return head
 
     def model_flops(self, model, batch: Batch) -> float:
-        """Forward FLOPs of policy trunk/heads plus optional frozen `beta > 0` reference (row 17758)."""
+        """Forward FLOPs of policy trunk/heads plus optional frozen `beta > 0` reference (rows 17758,
+        19212)."""
         model = self._counted_trunk(model)
         lengths, ancestors = self._document_geometry(batch)
+        head_rows = self._head_lengths(batch)
         policy = forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
-            model, batch, lengths, training=False, include_terms=True)
+            model, batch, head_rows, training=False, include_terms=True)
         reference = (forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
-            model, batch, lengths, training=False, include_terms=False) if self.beta > 0 else 0.0)
+            model, batch, head_rows, training=False, include_terms=False) if self.beta > 0 else 0.0)
         return policy + reference
 
     def training_flops(self, model, batch: Batch) -> float:
-        """Training FLOPs of policy trunk/heads plus 1x forward of frozen `beta > 0` reference (row 17758)."""
+        """Training FLOPs of policy trunk/heads plus 1x forward of frozen `beta > 0` reference (rows 17758,
+        19212)."""
         model = self._counted_trunk(model)
         lengths, ancestors = self._document_geometry(batch)
+        head_rows = self._head_lengths(batch)
         policy = forked_flops(model, lengths, ancestors, training=True) + self._policy_head_flops(
-            model, batch, lengths, training=True, include_terms=True)
+            model, batch, head_rows, training=True, include_terms=True)
         reference = (forked_flops(model, lengths, ancestors, training=False) + self._policy_head_flops(
-            model, batch, lengths, training=False, include_terms=False) if self.beta > 0 else 0.0)
+            model, batch, head_rows, training=False, include_terms=False) if self.beta > 0 else 0.0)
         return policy + reference
 
     def packed_log_probs(self, params: Variables, batch, *, progress: Progress = END) -> jax.Array:

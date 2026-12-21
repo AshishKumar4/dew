@@ -67,7 +67,7 @@ from dew.data.dataset import rows_of
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32, float32_einsum
-from dew.nn.protocols import COPIES, GATHERED_COPY, OutputTable, RematChoosing, head_table
+from dew.nn.protocols import COPIES, GATHERED_COPY, AffineHead, OutputTable, RematChoosing, head_table
 from dew.objectives.base import Aux, Objective, Step, _has_aux
 
 NOISE = jnp.float32
@@ -190,6 +190,7 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
             raise ValueError("node perturbation draws at least one pair of each kind of jitter")
         self.draws, self.sigma = draws, sigma
         self.weight_draws, self.weight_sigma = weight_draws, weight_sigma
+        self._weight_space_cache: dict[tuple[type, tuple[str, ...]], bool] = {}
         super().__init__(*args, **kwargs)
 
     def loss(self, variables: Variables, batch: Batch, step: Step):
@@ -249,14 +250,9 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
         scored = super().loss(variables, batch, step)
         return scored if _has_aux(scored) else (scored, Aux[EffectsT](metrics={}))
 
-    def estimate(self, params: Variables, held: Variables, batch: Batch, step: Step, cotangent) -> Variables:
-        """The estimated derivative in every trained parameter of the statistics' inner product with
-        `cotangent`, in the parameters' tree: what the trainer's reduction asks for."""
-        estimating = self._forward_only()
-        variables = {**held, "params": params}
-        sites: list[Site] = []
-        tables: list[TableUse] = []
-
+    @staticmethod
+    def _capture_interceptor(sites: list[Site], tables: list[TableUse]):
+        """Shared method interceptor recording `Site` and outermost `TableUse` calls in a clean forward."""
         def captured(next_fun, args, kwargs, context):
             output = next_fun(*args, **kwargs)
             site, table = _site(context, args, kwargs, output), _table(context, output)
@@ -266,9 +262,72 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
                 tables.append(table)
             return output
 
+        return _outermost(captured)
+
+    def _weight_space_active(self, model, batch: Batch) -> bool:
+        """Whether `estimate` runs `_remaining` (two-sided weight/table ES scan) for `model` and `batch`:
+        determined statically without concrete device allocations via `AffineHead` and abstract
+        `jax.eval_shape` clean-pass capture (row 19210)."""
+        entries = self.program_key()
+        target = entries[0].module if model is None and entries else model
+        if isinstance(target, AffineHead):
+            return True
+        key = (type(target), tuple(sorted(batch)))
+        if key in self._weight_space_cache:
+            return self._weight_space_cache[key]
+        abs_batch = jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)
+            if isinstance(leaf, jax.Array | jax.ShapeDtypeStruct) or hasattr(leaf, "shape")
+            else leaf,
+            batch,
+        )
+        estimating = self._forward_only()
+        active = False
+
+        def probe() -> None:
+            nonlocal active
+            rng = jax.random.key(0)
+            variables = estimating.fresh_variables(rng, abs_batch)
+            flat = leaves_by_path(variables["params"])
+            sites: list[Site] = []
+            tables: list[TableUse] = []
+            step = Step(jnp.zeros((), jnp.int32), rng, variables.get("ema"), training=True)
+            with nn.intercept_methods(self._capture_interceptor(sites, tables)):
+                estimating._statistics_and_shares(variables, abs_batch, step)
+            sited: set[Path] = set()
+            for site in sites:
+                if site.kind == "dense":
+                    if (*site.path, "kernel") in flat:
+                        sited.add((*site.path, "kernel"))
+                        if (*site.path, "bias") in flat:
+                            sited.add((*site.path, "bias"))
+                elif (*site.path, "embedding") in flat:
+                    sited.add((*site.path, "embedding"))
+            others = [path for path in flat if path not in sited]
+            active = bool(others or (tables and sited))
+
+        jax.eval_shape(probe)
+        self._weight_space_cache[key] = active
+        return active
+
+    def training_flops(self, model, batch: Batch) -> float:
+        """Training FLOPs of `NodePerturbation` (row 19210): clean objective forward, clean site-capture
+        forward, `2 * draws` antithetic sited jitter forwards, plus `2 * weight_draws` antithetic
+        weight/table ES forwards when `_remaining` is active."""
+        forward = super().model_flops(model, batch)
+        weight_passes = 2 * self.weight_draws if self._weight_space_active(model, batch) else 0
+        return float(2 + 2 * self.draws + weight_passes) * forward
+
+    def estimate(self, params: Variables, held: Variables, batch: Batch, step: Step, cotangent) -> Variables:
+        """The estimated derivative in every trained parameter of the statistics' inner product with
+        `cotangent`, in the parameters' tree: what the trainer's reduction asks for."""
+        estimating = self._forward_only()
+        variables = {**held, "params": params}
+        sites: list[Site] = []
+        tables: list[TableUse] = []
         flat = leaves_by_path(params)
         try:
-            with nn.intercept_methods(_outermost(captured)):
+            with nn.intercept_methods(self._capture_interceptor(sites, tables)):
                 estimating._statistics_and_shares(variables, batch, step)
             gradients = self._sited(estimating, variables, batch, step, sites, cotangent, flat)
         except jax.errors.UnexpectedTracerError as escaped:
