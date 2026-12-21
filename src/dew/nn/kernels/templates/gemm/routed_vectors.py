@@ -60,11 +60,14 @@ def _schedule(target, strips, depth, width, dtype, height, count, products):
     step = min(pl.next_power_of_2(depth), warps * warp * elements * 2 // (columns * products))
     blocks = strips * pl.cdiv(width, columns)
     wanted = pl.cdiv(target.multiprocessors, blocks)
-    splits = min(pl.cdiv(depth, step), wanted)
+    steps = pl.cdiv(depth, step)
+    splits = min(steps, wanted)
     if target.l2_bytes:
         partial = count * width * products * jnp.dtype(jnp.float32).itemsize
         splits = min(splits, max(1, target.l2_bytes // (2 * partial)))
-    return step, columns, warps, splits
+    # A split that does not shorten the longest depth range only adds
+    # scratch and a partial for the final reduction.
+    return step, columns, warps, pl.cdiv(steps, pl.cdiv(steps, splits)) if splits > 1 else 1
 
 
 def _activate(values, dtype, activation, limit, *, tile: bool):

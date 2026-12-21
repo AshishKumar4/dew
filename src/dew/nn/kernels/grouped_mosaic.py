@@ -581,8 +581,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """`tile` at the scale span its block-scale copies take least time at (`Tiles.scale_span`, row 16429,
         `_scale_traffic`, a step a slot among them): of the spans its tiles' walks' steps take
         (`_spanned_steps`, `_scale_spans`: each a tensor map's box), compare each one's depth with
-        its slots allocated. At equal step time minimize copy work including a ragged walk's
-        partly used last box, then prefer the deeper ring. A balanced tail needs unspanned rings."""
+        its slots allocated. Minimize copy work including a ragged walk's partly used last box.
+        The complete walk compares that ring's exposed latency and shared traffic with other
+        tiles. A balanced tail needs unspanned rings."""
         from .templates import resources
 
         steps = self._spanned_steps(ba, tile, target)
@@ -592,8 +593,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         def price(at):
             scales = self._scale_traffic(ba, at, target, walks)
-            _, step = self._priced_step(ba, at, target, scales=scales)
-            return step, scales.work, -at.stages
+            return scales.work, scales.seconds, -at.stages
 
         best, least = tile, price(tile)
         for span in (span for span in self._scale_spans(ba, walks) if span > 1):
@@ -888,26 +888,24 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return (left, 2 * counts[1]), (pricing.Decoded(0, 1), None)
         return ((right, left) if tile.swapped else (left, right)), (None, None)
 
-    def _priced_step(self, ba, tile, target, operands=None, *, placed=True, scales=None):
+    def _priced_step(self, ba, tile, target, operands=None, *, placed=True):
         """Operand bytes and step time for both tile selection and the emitted walk."""
         from .templates.gemm import mosaic_gpu, pricing
         from .templates.product import block_format
 
         sizes, decoded = self._operand_bytes(ba, tile) if operands is None else operands(tile)
         issued = self._operand_dtype(ba)
-        if scales is None:
-            scales = pricing.ScaleTraffic()
-            if self.BLOCK_SCALED:
-                # With unspanned loads every step pays for one box.
-                walks = SpanWalks((1,), 1, 1) if placed else None
-                if placed and tile.scale_span > 1:
-                    steps = self._spanned_steps(ba, tile, target)
-                    walks = self._span_walks(ba, tile, steps, target)
-                scales = self._scale_traffic(ba, tile, target, walks)
+        scales = pricing.ScaleTraffic()
+        if self.BLOCK_SCALED:
+            # With unspanned loads every step pays for one box.
+            walks = SpanWalks((1,), 1, 1) if placed else None
+            if placed and tile.scale_span > 1:
+                steps = self._spanned_steps(ba, tile, target)
+                walks = self._span_walks(ba, tile, steps, target)
+            scales = self._scale_traffic(ba, tile, target, walks)
         step = pricing.step_seconds(
             dataclasses.replace(tile, swapped=False) if tile.swapped else tile, target, sizes, decoded,
-            issued=issued, terms=mosaic_gpu.formed_terms(self._formed(ba)),
-            scales=scales,
+            issued=issued, terms=mosaic_gpu.formed_terms(self._formed(ba)), scales=scales,
             gathered_dtypes=self._gathered_dtypes(ba), gathered_steps=self.STAGED_ROWS)
         if self.BLOCK_SCALED:
             # Device traffic counts each scale once. Shared traffic follows
