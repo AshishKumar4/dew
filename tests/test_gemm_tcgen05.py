@@ -339,6 +339,10 @@ def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
         assert op.legal(arguments, config, generation.gpu_target()), config
         # Its matrix's scales two tiles of rows a step: a step a slot, one tcgen05.cp a step (row 16429).
         assert family.scale_spans.b_scales == 1, (config, family.scale_spans)
+        walk = op._priced(arguments, config, generation.gpu_target())
+        assert walk is not None
+        entries = sum(shape.size for shape in shapes)
+        assert walk.operand_bytes == entries + entries // 32
 
 
 def test_an_mxfp8_projection_on_a_b200_derives_the_pairs_256_column_tile_at_one_turn():
@@ -426,6 +430,10 @@ def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_st
         assert isinstance(config, tiling.Tiles), config
         assert 1 < config.scale_span <= steps and (groups > 1 or steps % config.scale_span == 0), config
         assert op.legal(arguments, config, generation.gpu_target()), config
+        walk = op._priced(arguments, config, generation.gpu_target())
+        assert walk is not None
+        entries = rows * (depth + width)
+        assert walk.operand_bytes == entries + entries // 32
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
@@ -454,7 +462,8 @@ def test_an_mx_kernel_gradient_of_stated_groups_derives_a_tile_legal_for_their_w
         assert walk is not None
         assert walk.stores * sum(size > 0 for size in held) == walk.output * len(held)
         assert walk.steps == max(held) // config.block_k
-        assert walk.operand_bytes == sum(held) * (depth + width)
+        entries = sum(held) * (depth + width)
+        assert walk.operand_bytes == entries + entries // 32
         # Replay the launch's longest-first order. Odd rounds visit their programs in
         # reverse, including a short last round. Every empty group's tile still stores.
         per_group = walk.stores // len(held)
@@ -1107,6 +1116,30 @@ def test_a_b300s_read_out_prices_each_outputs_commits_independently():
         assert round((wait(both) - wait(Hooks())) / fixed) == 4
 
 
+@COMPILES_ON_CPU
+def test_two_resident_programs_store_the_gate_and_its_logits_without_spilling():
+    """Replaying a gated read stores both arrays for the reverse pass. A
+    two-CTA pair must stage them at a width that leaves both programs resident."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+
+    def gate(acc):
+        logits = acc.astype(jnp.bfloat16)
+        return logits, (1 / (1 + jnp.exp(-logits.astype(jnp.float32)))).astype(logits.dtype)
+
+    def product(x, w):
+        return gemm.gemm(x, w, out_dtype=x.dtype, out_dtypes=(x.dtype, x.dtype),
+                         epilogue=Hook(ColumnLocal(gate)))
+
+    args = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in ((8192, 256), (256, 8192)))
+    tile = dataclasses.replace(PAIRED, block_n=64, stages=2, grid_block_n=16, programs=2)
+    with (generation.chosen(grouped_matmul="mosaic"), tuning.pinned({grouped_matmul.MosaicGmm: tile}),
+          jax.default_matmul_precision("tensorfloat32")):
+        binary, = assembled.binaries(lowered_for(product, args, "sm103").compile(), spills=True)
+    assert not binary.frame and not binary.spills
+
+
 def test_a_b300s_kernel_gradient_charges_its_side_reads_once():
     """A B300's kernel gradient through a column-local momentum update at 37 x 4 tiles, one wave
     (`_column_local_gradient`, row 17765), its accumulators in two turns, its whole side tiles copied as each
@@ -1304,7 +1337,7 @@ def test_a_b300s_combined_input_gradient_runs_its_pullback_on_its_plain_launchs_
         shape = (region.rows, region.width)
         assert [v.aval.shape for v in region.separate.outvars] == [shape, (region.rows,)]
         [weigh] = region.following
-        assert [v.aval.shape for v in region.native_reverse.outvars] == [shape, shape]
+        assert [v.aval.shape for v in region.native_rows.outvars] == [shape, shape]
         assert [v.aval.shape for v in weigh.outvars] == [shape]
         assert region.consumers.outvars[-1].aval.shape == region.finish.invars[0].aval.shape
         return priced(dataclasses.replace(region, launches=(fused + apart, region.launches[1])), target)

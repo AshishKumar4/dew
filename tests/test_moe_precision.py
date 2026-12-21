@@ -515,7 +515,9 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
     apart, the activation formed and then quantized on its own. Under a rung retaining the gated product it
     chains alike, the chain keeping that activation as its residual, where the rung ran the projections apart
     (row 17029); its value and gradients the same either way."""
+    from dew import kernels
     from dew.nn import programs
+    from dew.nn.kernels import norm_swiglu
     from dew.nn.moe import ExpertMLP
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
     from dew.nn.residuals import Residual, recomputing
@@ -540,13 +542,21 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
         return sum("mx_gated_quantize" in name for name in names)
 
     kept = Residual.GATED_PRODUCT
+    step = jax.value_and_grad(loss, argnums=(0, 1))
     with (generation.assumed("sm100"), kernel_choices(mx_quantize="pallas"),
           generation.run_precision(numerics)):
         assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
         with recomputing((), retained=(kept,)):
             assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
+        with kernels.use(swiglu="pallas"), tuning.seen() as launches:
+            trained = jax.make_jaxpr(step)(params, x)
+        assert {norm_swiglu.SwigluForward, norm_swiglu.SwigluBackward} <= {type(t.op) for t in launches}
+        assert not gated_launches(trained)
+        with kernels.use(gated_mlp="apart"), generation.routes() as routes:
+            apart = jax.make_jaxpr(step)(params, x)
+        assert any(route.choice == "swiglu" for route in routes)
+        assert not gated_launches(apart)
 
-    step = jax.value_and_grad(loss, argnums=(0, 1))
     with generation.run_precision(numerics):
         chained = jax.jit(step)(params, x)
         with recomputing((), retained=(kept,)):

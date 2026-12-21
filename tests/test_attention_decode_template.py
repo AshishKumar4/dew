@@ -151,21 +151,41 @@ def test_a_split_launchs_span_is_its_longest_slice():
 
 
 @COMPILES_ON_CPU
-def test_a_b200_decode_step_splits_its_keys_as_its_busiest_multiprocessor_streams_least():
+def test_a_b200_decode_step_splits_its_keys_as_its_busiest_multiprocessor_streams_least(monkeypatch):
     """A B200's decode step (bf16, B8 K32768 H32/KV8, width 128) prices its slice counts though the B200
     states no issue interval, among those whose programs fill its multiprocessors, each at the bytes its
     busiest multiprocessor streams (`cost.launch_seconds`): its unpriced fallback split it in 2, 128 programs
     of 148, timed at 336 us against cuDNN's 153; priced at the device's whole stream it took 3, 192 programs
     two to 44 of them, timed at 200 us, where 4, 256 programs two to 108, ran 164 against cuDNN's 147."""
+    from test_tuning_store import _timed
+
     spans = template.spans(1, 32768, 8, lengths=jnp.full((8,), 32768, jnp.int32))
     query = jnp.zeros((8, 1, 32, 128), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((8, 32768, 8, 128), jnp.bfloat16)
     with generation.assumed("sm100"):
-        processors = generation.gpu_target().multiprocessors
-        work, rows, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
+        target = generation.gpu_target()
+        processors = target.multiprocessors
+        work, rows, live, hooks = attention_decode.planned(query, key, key, spans, template.Hooks())
+        with tuning.reading():
+            uncached, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
     (walk,) = work.values()
     assert attention_decode.launch_programs(rows, walk.config) * walk.slices >= processors, walk
     assert walk.slices == 4, walk
+    assert uncached == work
+
+    # Only the live, length-bounded split has a measurement. Neither the
+    # unsplit launch nor the full-key cost proxy may hide its chosen ring.
+    with generation.assumed(target), tuning.reading():
+        op, bound = attention_decode._stream_op(rows, key, key, live, hooks, scale=None, table=None,
+                                               sources=None, partial=True, splits=walk.slices)
+        keyed = op.keyed(bound)
+        pick = next(c for c in keyed.autotuning_configs if c.block_k == walk.config.block_k
+                    and c.stages > walk.config.stages and op.pinnable(bound, op.completed(bound, c)))
+        monkeypatch.setitem(op.get_autotuning_cache(), keyed.autotuning_cache_key,
+                            tuning.Timings({pick: _timed(1.)}))
+        chosen, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
+        assert chosen["plain"].slices == walk.slices
+        assert chosen["plain"].config == op.streaming(bound, op.completed(bound, pick), target)
 
 
 @INTERPRETS

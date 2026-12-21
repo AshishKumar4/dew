@@ -473,17 +473,17 @@ def _row_scales(operand) -> jax.Array:
     return scales_in_rows(operand.scales, scale_extents(operand)) if operand.tiled else operand.scales
 
 
-def _in_whole_tiles(x, block: int, *, transpose: bool, copies: int = 1) -> bool:
+def whole_scale_tiles(x, block: int, *, transpose: bool, copies: int = 1) -> bool:
     """Whether a quantization of `x` (blocks of `block` along its last axis, along its rows where
     `transpose`) lays its scales in whole tiles (`mosaic_sm100.scales_tileable`), which its launch stores as
-    it quantizes them (`rows.map_blocks`' `tiled`); else they are padded to tiles after it (`_laid`)."""
+    it quantizes them (`rows.map_blocks`' `tiled`); else they are padded to tiles after it (`laid_scales`)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     rows, depth = (x.shape[-1], x.shape[-2]) if transpose else x.shape[-2:]
     return mosaic_sm100.scales_tileable(jax.ShapeDtypeStruct((rows, depth // block * copies), jnp.uint8))
 
 
-def _laid(scales, tiled: bool, whole: bool):
+def laid_scales(scales, tiled: bool, whole: bool):
     """A quantize launch's scales as its caller asks for them (`tiled`): as it stored them where they lie in
     whole tiles (`whole`, asked only of tiled scales) or rows are asked for, else in rows and padded to tiles
     now (`scales_in_tiles`)."""
@@ -526,12 +526,12 @@ class MxFp8:
         def quantize(x, live):
             # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes, its
             # scales stored in their tiles where they lie in whole ones.
-            whole = tiled and _in_whole_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
+            whole = tiled and whole_scale_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
             launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded,
                                              tiled=tiled and whole)
             if launched is not None:
                 codes, scales = launched
-                return cls(codes, _laid(scales, tiled, whole), tiled=tiled)
+                return cls(codes, laid_scales(scales, tiled, whole), tiled=tiled)
             return cls._arithmetic(x, transpose=transpose, live=live, rounded_to=rounded, tiled=tiled)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
@@ -561,13 +561,10 @@ class MxFp8:
         from dew.nn.kernels import mx_quantize
 
         joined = jnp.asarray(joined)
-        hidden = jax.ShapeDtypeStruct((*joined.shape[:-1], joined.shape[-1] // 2), joined.dtype)
-        whole = tiled and _in_whole_tiles(hidden, formats_of.MXFP8.depth, transpose=False)
-        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled and whole,
-                                     kept=kept)
+        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled, kept=kept)
         if launched is not None:
             codes, scales, *values = launched
-            coded = cls(codes, _laid(scales, tiled, whole), tiled=tiled)
+            coded = cls(codes, scales, tiled=tiled)
             return (coded, values[0]) if kept else coded
         # Both halves in `out_dtype`, as the launch takes them: one arithmetic whichever route runs.
         width = joined.shape[-1] // 2
@@ -788,17 +785,6 @@ def live_rows(x, live):
     return jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
 
 
-def residual_slice(blocks, decoded, tensor):
-    """Subtract a decoded block scaled by the tensor. Its six significant bits multiply each
-    half of the fp32 scale exactly, so contracting a multiply-add cannot move a residual code."""
-    if blocks.dtype == jnp.float64:
-        return blocks - decoded * tensor
-    word = jax.lax.bitcast_convert_type(tensor, jnp.uint32)
-    shift = jnp.uint32((jnp.finfo(jnp.float32).nmant + 1) // 2)
-    high = jax.lax.bitcast_convert_type((word >> shift) << shift, jnp.float32)
-    return (blocks - decoded * high) - decoded * (tensor - high)
-
-
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class NvFp4Block:
@@ -832,30 +818,32 @@ class NvFp4Block:
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
             # either forms (the fast ones Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`).
-            whole = tiled and _in_whole_tiles(x, formats_of.NVFP4.depth, transpose=transpose,
+            whole = tiled and whole_scale_tiles(x, formats_of.NVFP4.depth, transpose=transpose,
                                                copies=len(slices) or 1)
             launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live,
                                                 tiled=tiled and whole, slices=slices)
             if launched is not None:
                 codes, scales, scale = launched
-                return cls.packed(codes, _laid(scales, tiled, whole), scale, tiled=tiled)
+                return cls.packed(codes, laid_scales(scales, tiled, whole), scale, tiled=tiled)
             blocks, axis = _source_blocks(live_rows(x, live), formats_of.NVFP4.depth, transpose)
             blocks = blocks.astype(at_least_fp32(x.dtype))
-            codes, scales, scale = bits.nvfp4_blocks(blocks, axis, tensor_scale, encoded=True)
+
+            def encode(values, scale):
+                return bits.nvfp4_blocks(values, axis, scale, encoded=True)
+
+            def restore(codes, scales):
+                return bits.decoded(codes, bits.E2M1) * jnp.expand_dims(scales.astype(blocks.dtype), axis)
+
+            terms, scale = bits.nvfp4_slices(blocks, tensor_scale, slices, encode=encode, restore=restore)
+            codes, scales = terms[0]
             shape = list(x.shape)
-            if slices:
-                terms = [(codes, scales)]
-                for _ in range(max(slices)):
-                    values = bits.decoded(codes, bits.E2M1)
-                    decoded = values * jnp.expand_dims(scales.astype(blocks.dtype), axis)
-                    blocks = residual_slice(blocks, decoded, scale)
-                    codes, scales, _ = bits.nvfp4_blocks(blocks, axis, scale, encoded=True)
-                    terms.append((codes, scales))
-                shape[axis - 1] *= len(slices)
+            if len(terms) > 1:
+                shape[axis - 1] *= len(terms)
                 scale_shape = list(scales.shape)
-                scale_shape[axis - 1] *= len(slices)
-                codes = jnp.stack([terms[i][0] for i in slices], axis=axis)
-                scales = jnp.stack([terms[i][1] for i in slices], axis=axis).reshape(scale_shape)
+                scale_shape[axis - 1] *= len(terms)
+                packed, factors = zip(*terms, strict=True)
+                codes = jnp.stack(packed, axis=axis)
+                scales = jnp.stack(factors, axis=axis).reshape(scale_shape)
             codes = codes.reshape(shape)
             if transpose:
                 codes, scales = codes.swapaxes(-1, -2), scales.swapaxes(-1, -2)

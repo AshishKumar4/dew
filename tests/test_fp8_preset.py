@@ -1097,6 +1097,9 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
             name = Residual.GATED_PRODUCT
             # One chain's region, where its projections apart are each their own.
             assert len(regions(jax.make_jaxpr(retained)(variables, x))) == 1
+            with generation.chosen(gated_mlp="apart"), generation.routes() as routes:
+                assert len(regions(jax.make_jaxpr(retained)(variables, x))) > 1
+            assert any(route.choice == "swiglu" for route in routes)
             with generation.chosen(gate_up="apart"):
                 assert len(regions(jax.make_jaxpr(retained)(variables, x))) == 3
                 separate = jax.jit(with_gradients(retained))(variables, x, cotangent)

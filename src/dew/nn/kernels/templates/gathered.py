@@ -53,7 +53,7 @@ class Ring(rings.Ring):
         height, width = self.block
         [depth] = rows.rest
         source = tokens.at[:, pl.ds(depth * width, width)]
-        bytes_ = swizzled(self.block, tokens.dtype)
+        bytes_ = swizzling.swizzle_of(self.smem)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType())
         # A grouped tile's live rows alone read (`rings.Rows.live`), the rest zeroed.
@@ -70,13 +70,15 @@ class Ring(rings.Ring):
         return self.smem.at[slot]
 
 
-def ring(block: tuple, dtype, stages: int, *, consumers: int = 1, released_by_products: bool = False) -> dict:
-    """A gathered ring's `pl.run_scoped` allocations: `stages` slots of `block` in `dtype`, rows at the widest
-    swizzle that fits (`swizzled`); a load mbarrier each (`uint64`, `Ring.initialized`) and a release barrier
+def ring(block: tuple, dtype, stages: int, *, consumers: int = 1, released_by_products: bool = False,
+         swizzle: int | None = None) -> dict:
+    """A gathered ring's `pl.run_scoped` allocations: `stages` slots of `block` in `dtype`, rows at the
+    product's swizzle or the widest that fits (`swizzled`), a load mbarrier each and a release barrier
     each that `consumers` arrive at or, `released_by_products`, that the products reading a slot arrive at
     once by their commit (`Committed`'s: tcgen05's), with its two steps' table entries (`Committed.entries`),
     which its load warps read a step ahead; each in the launch's planned shared memory (`Family.streams`)."""
-    held = {'smem': swizzling.staged((stages, *block), dtype, swizzled(block, dtype)),
+    layout = swizzled(block, dtype) if swizzle is None else swizzle
+    held = {'smem': swizzling.staged((stages, *block), dtype, layout),
             'full': plgpu.SMEM((stages,), jnp.uint64)}
     if released_by_products:
         return {**held, 'consumed': plgpu.Barrier(num_barriers=stages, orders_tensor_core=True),
@@ -158,7 +160,7 @@ class Committed(Ring):
         tokens, rows = view
         height, _ = self.block
         [depth] = rows.rest
-        bytes_ = swizzled(self.block, tokens.dtype)
+        bytes_ = swizzling.swizzle_of(self.smem)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
         splat = plgpu.Layout.WG_SPLAT(())
         table, remaining = _entry_window(rows, height)

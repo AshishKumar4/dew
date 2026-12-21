@@ -108,7 +108,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     pulled_sides,
     stated_forms,
 )
-from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import (
     NVFP4 as NVFP4_BLOCKS,
     SCALE_DEPTH,
@@ -1545,7 +1545,7 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
 
 
 def _run_gradient(lhs, rhs, group_blocks, *sides, launch, case, route, interpret_on_cpu, out_dtype, decoded,
-                  hooks):
+                  hooks, banks):
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, sizes, *sides)
     stored = jnp.dtype(out_dtype)
@@ -1556,14 +1556,15 @@ def _run_gradient(lhs, rhs, group_blocks, *sides, launch, case, route, interpret
                          for each, codes, scales in pairs)
         summed = gemm_t(rows, columns, sizes, out_dtype=stored if hooks.epilogue is None else jnp.float32,
                         interpret_on_cpu=interpret_on_cpu)
-        return (summed if hooks.epilogue is None else hook_sides.gradient_epilogue(
+        out = (summed if hooks.epilogue is None else hook_sides.gradient_epilogue(
             hooks.epilogue, summed, values, hooks.epilogue_axes).astype(stored))
+        return out if banks == 1 else tuple(jnp.split(out, banks, axis=-1))
 
     def mosaic(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes_arg, *values, interpret):
         tiled = (_in_tiles(lhs, lhs_scales), _in_tiles(rhs, rhs_scales))
         groups = sizes if isinstance(sizes, np.ndarray) else sizes_arg
         return launch(lhs_codes.T, rhs_codes.T, groups, (), None, (), values, out_dtype=stored.name,
-                      interpret=interpret, mx_scales=tiled, hooks=hooks)
+                      interpret=interpret, mx_scales=tiled, hooks=hooks, banks=banks)
 
     # Either route's decoded product a protected span the algebra pass keeps whole (`ScaledPlan`'s).
     kept = marked(Protected(), portable)
@@ -1571,7 +1572,7 @@ def _run_gradient(lhs, rhs, group_blocks, *sides, launch, case, route, interpret
 
 
 def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_dtype, dense: bool = False,
-                  epilogue: Hook = NO_HOOK, decoded=jnp.bfloat16) -> ScaledPlan:
+                  epilogue: Hook = NO_HOOK, decoded=jnp.bfloat16, *, banks: int = 1) -> ScaledPlan:
     """Select and bind a gradient from the same code and scale layouts, hook and side operands."""
     from dew.nn.kernels import grouped_quantized
 
@@ -1584,7 +1585,7 @@ def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_
     def bound():
         codes = (jax.ShapeDtypeStruct(each.codes.shape[::-1], each.codes.dtype) for each in (lhs, rhs))
         return launch.bind(
-            *codes, schedule, (), None, (), _abstract(*sides),
+            *codes, schedule, (), None, (), _abstract(*sides), banks=banks,
             hooks=hooks, out_dtype=jnp.dtype(out_dtype).name, interpret=interpret, dense=dense,
             mx_scales=tuple(_in_tiles(v, _abstract(v.scales)[0]) for v in (lhs, rhs)))
 
@@ -1592,7 +1593,7 @@ def gradient_plan(lhs, rhs, group_blocks, op, interpret: bool, whole: bool, out_
     route = selection.decided(op, case)
     run = functools.partial(_run_gradient, case=case, route=route, interpret_on_cpu=interpret,
                             launch=functools.partial(launch, dense=dense), hooks=hooks,
-                            out_dtype=out_dtype, decoded=decoded)
+                            out_dtype=out_dtype, decoded=decoded, banks=banks)
     return ScaledPlan(route, (lhs, rhs, group_blocks, *sides), run)
 
 
@@ -1630,9 +1631,11 @@ class ScaledPlan(NamedTuple):
 
 def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, whole: bool | None = None,
                 mx_op: selection.Op = MXFP8, epilogue: Hook | None = None, scalars: tuple = (),
-                forms: tuple | None = None, dense: bool = False, gather=None, decoded=None) -> ScaledPlan:
+                forms: tuple | None = None, dense: bool = False, gather=None, decoded=None,
+                weight_factors: Side | None = None) -> ScaledPlan:
     """Bind concrete or abstract (`Laid`) codes and scales. The caller supplies the placement of
-    the source operands. The selected route is published only if the caller runs this product."""
+    the source operands. A joined NVFP4 bank supplies its members' individual
+    tensor scales as a column side. The selected route is published only when used."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicMxGmm()
@@ -1644,9 +1647,13 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
         decoded = jnp.float32 if op is MXFP8 else jnp.bfloat16
     rows = tables[0].shape if tables else lhs.codes.shape[:1]
     if tensor_scaled:
-        vectors = 2 + len(scalars)
-        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, vectors)
-        sides = tiles + (jax.ShapeDtypeStruct(rows, jnp.float32),) * vectors
+        row = Side(jax.ShapeDtypeStruct(rows, jnp.float32), ("rows",))
+        factors = (row, weight_factors or row, *(row for _ in scalars))
+        scale_axes = tuple(hook_sides.LAUNCH_AXES['epilogue'].index(side.axes[0]) for side in factors)
+        finish, tiles, axes = quantized.nvfp4_finish(SUMMED if epilogue is None else epilogue, scale_axes)
+        sides = tiles + tuple(side.value for side in factors)
+        if weight_factors is not None:
+            tiles += (weight_factors.value,)
     else:
         finish, tiles = (None, ()) if epilogue is None else hook_sides.finished(epilogue)
         sides = tiles
@@ -1672,9 +1679,17 @@ def scaled_plan(lhs, matrices, group_blocks, *, interpret: bool, dtypes: tuple, 
 
     def run(lhs, matrices, group_blocks, *sides):
         if tensor_scaled:
-            # The tensor factors follow the side tiles as vectors over the launch's rows.
-            sides += tuple(jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
-                           for scale in (lhs.scale, matrices.scale, *scalars))
+            # A single scale is cheapest as a row vector. A joined matrix
+            # already holds the vector of its members' checked scales.
+            def row_scale(scale):
+                return jnp.broadcast_to(bits.nvfp4_given_scale(scale), rows)
+
+            if weight_factors is None:
+                weight = row_scale(matrices.scale)
+            else:
+                weight = sides[-1] * bits.nvfp4_given_scale(matrices.scale)
+                sides = sides[:-1]
+            sides += (row_scale(lhs.scale), weight, *map(row_scale, scalars))
         operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
 
         def portable(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest):
@@ -2029,7 +2044,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     cotangent never stored, where its launch keeps the plain product's (`gemm_route.consumed`); else refused
     (`KernelRefused`), the program kept as written: its pullback as it runs unhooked (a product XLA runs, or
     one over a mesh its realization runs a device's rows of), its consumers after."""
-    from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch, consumed, prologue_pulled
+    from dew.nn.kernels.gemm_route import Consumer, _keeps_launch, _one_launch, consumed, prologue_pulled
 
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'transpose_rhs': not plain['transpose_rhs'], 'dense': plain['dense'], 'first': plain['first'],
@@ -2072,7 +2087,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                 return pulled
         out = stored if last else wide
         if d_operand is not None and _keeps_launch(d, matrix, group_sizes, _added, (d_operand,), (out,),
-                                                   (operand_dtype,), options):
+                                                   (operand_dtype,), options, consumer=Consumer.PRIOR_ADD):
             d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), _added, (d_operand,),
                                           (('rows', 'columns'),), (out,), several=False,
                                           summed_as=(operand_dtype,), **options))

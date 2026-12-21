@@ -448,6 +448,8 @@ def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
     """Row 16994: SmolLM2-135M's MX projections (576 to 1536 and back), lowered for a B200: every product
     of their training step, forward, input and kernel gradient, the template's, none refused to XLA for a
     width of no whole scale tiles."""
+    from dew.nn.kernels.lowered import kernel_launches
+
     def trained(x, up, down, cotangent):
         def mlp(x, up, down):
             hidden = projections.recipe_projection(x, up, out_dtype=x.dtype)
@@ -461,6 +463,19 @@ def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
         jax.jit(trained).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     taken = [route.kernel for route in routes if route.choice == generation.Choice.MXFP8]
     assert len(taken) == 6 and set(taken) == {"mosaic"}, taken
+
+    # A narrow expert's down gradient occupies fewer rows than its scale
+    # tile. The launch must not leave a padded fp32 bank for XLA to slice.
+    def gradient(x, dy, sizes):
+        lhs, rhs = (formats.MxFp8.quantized(v, transpose=True, tiled=True) for v in (x, dy))
+        return gemm.block_scaled_gradient(lhs, rhs, sizes, gemm.MXFP8)
+
+    spec = jax.ShapeDtypeStruct
+    with generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]):
+        lowered = jax.jit(gradient).lower(spec((896, 32), jnp.bfloat16), spec((896, 64), jnp.bfloat16),
+                                          spec((4,), jnp.int32))
+    launch, = [call for call, _ in kernel_launches(lowered) if call.name.startswith("dew_tgmm")]
+    assert launch.signature[1][0][0][:2] == (4, 32)
 
 
 @INTERPRETS
@@ -572,11 +587,16 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     for got_each, want_each in zip(kept, (*launched[False], hidden), strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                       np.asarray(want_each).view(np.uint8))
-    blockwise = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True,
-                                         tiled=True, kept=True, codec=projections._blockwise_mx_codes)
-    coded = projections.as_mx(*projections.rows_quantized(hidden), tiled=True)
-    for mine, theirs in zip(blockwise, (coded.codes, coded.scales, hidden), strict=True):
-        np.testing.assert_array_equal(np.asarray(mine).view(np.uint8), np.asarray(theirs).view(np.uint8))
+    for transpose in (False, True):
+        source = hidden.swapaxes(-1, -2) if transpose else hidden
+        for codec, coded in ((projections._blockwise_mx_codes,
+                              projections.as_mx(*projections.rows_quantized(source), tiled=True)),
+                             (None, formats.MxFp8.quantized(source, tiled=True))):
+            fused = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True,
+                                             tiled=True, kept=True, codec=codec, transpose=transpose)
+            for mine, theirs in zip(fused, (coded.codes, coded.scales, hidden), strict=True):
+                np.testing.assert_array_equal(np.asarray(mine).view(np.uint8),
+                                              np.asarray(theirs).view(np.uint8))
     # An fp32 activation of bf16 halves: each route multiplies the halves in fp32.
     exact = 1.015625 + rng.integers(0, 4, joined.shape) / 64
     joined = jnp.asarray(exact, jnp.bfloat16)
@@ -774,7 +794,11 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
     quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them, and
     its gate and up banks joined as their codes alone (`MxFp8.concatenated`), never copied whole."""
+    from jax.extend.mlir import ir
+    from jax.extend.mlir.dialects import stablehlo
+
     from dew.nn import programs
+    from dew.nn.kernels.lowered import kernel_call, kernel_launches, read_operations
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
     (rows, gate, up, down, _), activation = _gated_experts(sizes)
@@ -785,9 +809,37 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
 
     specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
-          generation.run_precision(preset), projection_role("experts"), generation.routes() as routes):
-        lowered = jax.jit(step).lower(*specs)
-        program = jax.make_jaxpr(step)(*specs)
+          generation.run_precision(preset), projection_role("experts")):
+        with generation.routes() as routes:
+            lowered = jax.jit(step).lower(*specs)
+            program = jax.make_jaxpr(step)(*specs)
+        trained = jax.jit(with_gradients(step)).lower(*specs, specs[0])
+    # The down matrix and the joined gate/up bank each contract the routed rows once.
+    gradients = [(tuple(shape for shape, _ in call.signature[1]), count)
+                 for call, count in kernel_launches(trained) if call.name.startswith("dew_tgmm")]
+    assert sorted(gradients) == [((gate.shape, up.shape), 1), ((down.shape,), 1)]
+    # The down gradient reads codes blocked over tokens. Its quantizer consumes
+    # both projections directly, keeping the hidden rows out of global memory.
+    transposed = [(call.signature[0][0], call.signature[1][0]) for call, _ in kernel_launches(trained)
+                  if call.name.startswith("mx_gated_quantize")]
+    assert any(dtype == "bf16" and n == 2 * up.shape[-1] and coded == (up.shape[-1], m)
+               for ((m, n), dtype), (coded, _) in transposed)
+
+    def reused(op):
+        if op.name != "stablehlo.custom_call":
+            return None
+        call = kernel_call(ir.StringAttr(op.attributes["call_target_name"]).value, op)
+        if call is None or not call.name.startswith("prologue_pullback"):
+            return None
+        if "output_operand_aliases" not in op.attributes:
+            return None
+        alias, = ir.ArrayAttr(op.attributes["output_operand_aliases"])
+        index = stablehlo.OutputOperandAlias(alias).operand_index
+        return call.signature[0][index], call.signature[1]
+
+    # The pullback reuses the packed gate and up input, whose last reader it is.
+    (packed, outputs), = read_operations(trained, reused)
+    assert packed[0][-1] == 2 * up.shape[-1] and outputs == (packed,)
     choice = generation.Choice.MXFP8 if preset == MXFP8 else generation.Choice.BLOCKWISE_FP8
     assert [r.kernel for r in routes if r.choice == choice] == ["mosaic"] * 2, routes
     names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
