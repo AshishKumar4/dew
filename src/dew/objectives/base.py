@@ -65,6 +65,7 @@ from dew.batch import (
 from dew.distributed.placement import Layout, RefinesLayout
 from dew.nn.dense import NVFP4_AMAX, QUANTIZATION
 from dew.nn.derivatives import contracted, surrogate
+from dew.nn.backbones.layer_names import materialized, read_shapes, stored_layers
 from dew.nn.inspection import INSPECTED, QK, Watched, watching
 from dew.nn.kernels.options import Option, compiler_options, merged, owned_program
 from dew.nn.numerics import Numerics
@@ -1410,7 +1411,6 @@ class Objective(ABC, Generic[Loss, Effects]):
         its own compilation, and the call always goes through the public `init`. Its structure holds the
         objective weakly, as caches keyed by it outlive the fit; the value keeps it alive (`bound_draw`).
         """
-        from dew.nn.backbones.layer_names import materialized
         held = materialized(self.held_variables())
         return bound_draw(self, type(self)._drawn, **({} if held is None else {"variables": held}))
 
@@ -1454,7 +1454,6 @@ class Objective(ABC, Generic[Loss, Effects]):
             # Outside any trace, one program, not each operation's, its held arrays kept (row 8682): this
             # body's, which an override calling it then changes once (row 8730's class); a placed run's
             # rows of its banks (`StoredRow`) read as arrays where they lie.
-            from dew.nn.backbones.layer_names import materialized
             return drawn_once(lambda tree, draw: self._initialized(draw, tree), materialized(held), key,
                               WHOLE, kept=(Held(self), "init"))
         return self._initialized(key, held)
@@ -1463,8 +1462,6 @@ class Objective(ABC, Generic[Loss, Effects]):
         """`init`'s body over the held tree it resolved, which an override reaches through the base alone."""
         if held is not None and "params" in held:
             # A store a stage-local run handed on is read on its stored layers, whatever this run keeps.
-            from dew.nn.backbones.layer_names import stored_layers
-
             tree = stored_layers(self, held)
         elif not held or self._held_parts:
             # None or an empty tree draws afresh: `parameter_axes` traces the objective's draw so.
@@ -2323,12 +2320,13 @@ def mean_of_totals(accumulated: tuple[float, float]) -> float:
 def traced_shapes(tree):
     """`tree` with each leaf the shape, dtype and weak type of its abstract value (`jax.typeof`): what a
     trace reads of arrays that pass to it as arguments, as `jax.eval_shape` would give them (a key's dtype,
-    a weak type), tracing nothing and converting no array."""
+    a weak type), tracing nothing and converting no array: a bank's row a placed run left in a held tree
+    (`StoredRow`) by the shape and dtype its read gives (`read_shapes`)."""
     def shaped(leaf) -> jax.ShapeDtypeStruct:
         aval = jax.typeof(leaf)
         return jax.ShapeDtypeStruct(aval.shape, aval.dtype, weak_type=aval.weak_type)
 
-    return jax.tree.map(shaped, tree)
+    return jax.tree.map(shaped, read_shapes(tree))
 
 
 def shapes_key(shapes) -> Hashable:

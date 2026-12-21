@@ -501,12 +501,13 @@ def _loaded_paths[LossT, EffectsT](objective: Objective[LossT, EffectsT]) -> set
     stage-local run handed on, its layers stacked by stage, read on its stored layers as `Objective.init`
     reads it (`stored_layers`), its shapes alone traced (row 15196: compared as stored, every layer of such
     a store was classed drawn fresh, kept narrow or narrowed)."""
-    from dew.nn.backbones.layer_names import stored_layers
+    from dew.nn.backbones.layer_names import read_shapes, stored_layers
 
     held = objective.held_variables() or {}
     if "params" not in held:
         return set()
-    laid = jax.eval_shape(lambda tree: stored_layers(objective, tree), {"params": held["params"]})
+    shapes = read_shapes({"params": held["params"]})
+    laid = jax.eval_shape(lambda tree: stored_layers(objective, tree), shapes)
     return {path for path, _ in jax.tree_util.tree_leaves_with_path(laid["params"])}
 
 

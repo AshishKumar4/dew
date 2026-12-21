@@ -175,6 +175,14 @@ def deferred(leaf) -> bool:
     return isinstance(leaf, (StoredRow, Deferred))
 
 
+def read_shapes(tree):
+    """`tree` with each leaf read as it is read (`deferred`: a bank's row, `StoredRow`, or a `Deferred`) the
+    shape and dtype its read gives (`jax.ShapeDtypeStruct`), as an abstract evaluation takes it, which JAX
+    abstracts no `__jax_array__` for; any other leaf as it is."""
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) if deferred(leaf) else leaf,
+                        tree)
+
+
 def materialized(tree):
     """`tree` with each row read as it is read (`StoredRow`) read where its bank lies, a host bank's on the
     host and a device bank's on its devices: what a store holds of the rows no run stacked again (a layer a
