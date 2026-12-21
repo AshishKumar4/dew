@@ -348,10 +348,16 @@ def test_decode_selects_active_routes_before_sort_and_preserves_the_grouped_deri
     names = ('expert_vectors_in', 'expert_vectors_out')
     calls = [c for c, _ in kernel_launches(lowered)]
     assert {c.name for c in calls} == set(names)
-    # The paired gate and up and the down projection each distribute
-    # depth across independent programs for every active route.
-    banks = [entry for c in calls for entry in c.signature[1]]
-    assert sorted((shape[0], shape[-1]) for shape, _ in banks) == [(8, 512), (8, 512), (8, 2048)]
+    # Enough independent columns to reduce each route in its producer.
+    # Only the activated hidden row and the down projection cross launches.
+    stores = sorted(entry for c in calls for entry in c.signature[1])
+    assert stores == [((8, 512), "bf16"), ((8, 2048), "bf16")]
+    # A single route has too few columns to occupy the same device.
+    # Both projections retain FP32 partials until the depth reduction.
+    with compiling_for('sm103', mesh):
+        single = dew.jit(step).trace(p, x, w.update(shape=(1, 1)), ids.update(shape=(1, 1))).lower()
+    banks = [entry for c, _ in kernel_launches(single) if c.name in names for entry in c.signature[1]]
+    assert sorted((shape[0], shape[-1]) for shape, _ in banks) == [(1, 512), (1, 512), (1, 2048)]
     assert all(len(shape) == 3 and shape[1] > 1 and dtype == "f32" for shape, dtype in banks)
     assert not any(c.name in names for program in (apart, grad) for c, _ in kernel_launches(program))
     assert any(c.name == 'dew_tgmm' for c, _ in kernel_launches(grad))

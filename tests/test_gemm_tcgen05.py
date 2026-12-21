@@ -1461,6 +1461,16 @@ def test_a_narrow_kernel_gradient_prices_the_half_swizzle_alongside_whole_swizzl
         alternative = tiling.Tiles(128, 160, 64, 3, 1, family="tcgen05")
         assert op.takes(ba, alternative, target)
         assert op._walk_seconds(ba, tile, target) <= op._walk_seconds(ba, alternative, target)
+        for operands in (shapes, shapes[::-1]):
+            bound = op.bind(*operands, jax.ShapeDtypeStruct((1,), jnp.int32), out_dtype="float32",
+                            dense=True, interpret=False)
+            selected = op.derived(bound, target)
+            walk = op._priced(bound, selected, target)
+            assert walk.holds(selected.splits)
+            slices = 1
+            while walk.holds(slices) and slices <= walk.steps:
+                assert walk.seconds(selected.splits) <= walk.seconds(slices)
+                slices += 1
 
 
 def _biased_gated(acc, bias, up):

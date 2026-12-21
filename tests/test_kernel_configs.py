@@ -1499,6 +1499,27 @@ def _block_scaled(format_: str, blocks: tuple[int, ...]):
     return run, (f32((128 * sum(blocks), 2048)), f32((len(blocks), 768, 2048)))
 
 
+def test_block_scale_copies_overlap_only_the_steps_that_give_back_their_slots():
+    """Expose a scale fetch on a shallow ring, then hide it by spanning or adding slots."""
+    target = targets.TARGETS["sm103"]
+    fixed = 1e-6
+    clocks = dataclasses.replace(target.clocks, copy=(fixed, 0.0))
+    slower = target.replace(clocked={**target.clocked, target.device_kind: clocks})
+    product, args = _block_scaled("nvfp4", (4,))
+    with generation.assumed("sm103"), tuning.seen() as seen:
+        jax.eval_shape(product, *args)
+        [call] = [c for c in seen if isinstance(c.op, grouped_quantized.MosaicMxGmm)]
+        op, ba = call.op, call.arguments
+        narrow = tiling.Tiles(128, 128, 256, 2, 1, family="tcgen05")
+        deeper = dataclasses.replace(narrow, stages=3)
+        spanned = dataclasses.replace(narrow, scale_span=4)
+        for tile in (narrow, deeper, spanned):
+            assert op.takes(ba, tile, slower)
+        steps = [op._priced(ba, tile, slower).step_seconds for tile in (narrow, deeper, spanned)]
+        assert steps[0] > steps[1] > steps[2]
+        assert op._walk_seconds(ba, spanned, slower) < op._walk_seconds(ba, narrow, slower)
+
+
 def _projection(name, call, operands, *launches, weights=None):
     """A replicated projection. When the experts must stay whole, check the shard they actually read."""
     from kernel_compile import Expected
